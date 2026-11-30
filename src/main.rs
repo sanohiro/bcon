@@ -1040,8 +1040,18 @@ fn new_term_setup(
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
 }
 
-/// Update text selection range with Shift+Arrow keys
-fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize) {
+/// Direction for a configurable text-selection keybind.
+enum SelectionMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// Update text selection range for a configured selection keybind.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, cols: usize) {
     let cur_row = term.grid.cursor_row;
     let cur_col = term.grid.cursor_col;
     let rows = term.grid.rows();
@@ -1054,11 +1064,8 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
         end_col: cur_col,
     });
 
-    // Use evdev keycodes from the keycodes module
-    use input::keycodes::{KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
-
-    match keycode {
-        KEY_LEFT => {
+    match movement {
+        SelectionMove::Left => {
             if sel.end_col > 0 {
                 sel.end_col -= 1;
             } else if sel.end_row > 0 {
@@ -1066,7 +1073,7 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = cols.saturating_sub(1);
             }
         }
-        KEY_RIGHT => {
+        SelectionMove::Right => {
             if sel.end_col < cols - 1 {
                 sel.end_col += 1;
             } else if sel.end_row < rows - 1 {
@@ -1074,19 +1081,18 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = 0;
             }
         }
-        KEY_UP => {
+        SelectionMove::Up => {
             sel.end_row = sel.end_row.saturating_sub(1);
         }
-        KEY_DOWN => {
+        SelectionMove::Down => {
             sel.end_row = (sel.end_row + 1).min(rows - 1);
         }
-        KEY_HOME => {
+        SelectionMove::Home => {
             sel.end_col = 0;
         }
-        KEY_END => {
+        SelectionMove::End => {
             sel.end_col = cols.saturating_sub(1);
         }
-        _ => {}
     }
 }
 
@@ -1183,6 +1189,102 @@ fn truncate_to_width(s: &str, max_cols: usize) -> String {
         result.push(ch);
         cols += w;
     }
+    result
+}
+
+/// Unescape common escape sequences in send_text config strings.
+/// Supports: \x1b (ESC), \xHH (hex byte), \n, \r, \t, \\, \", \'
+fn unescape_send_text(s: &str) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut chars = s.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('x') => {
+                    // \xHH - hex byte
+                    let h1 = chars.next();
+                    let h2 = chars.next();
+                    if let (Some(c1), Some(c2)) = (h1, h2) {
+                        let hex_str = format!("{}{}", c1, c2);
+                        if let Ok(byte) = u8::from_str_radix(&hex_str, 16) {
+                            result.push(byte);
+                        } else {
+                            // Invalid hex, push literal
+                            result.extend(b"\\x");
+                            result.push(c1 as u8);
+                            result.push(c2 as u8);
+                        }
+                    } else {
+                        // Incomplete, push literal
+                        result.push(b'\\');
+                        result.push(b'x');
+                        if let Some(c) = h1 {
+                            result.push(c as u8);
+                        }
+                    }
+                }
+                Some('n') => result.push(b'\n'),
+                Some('r') => result.push(b'\r'),
+                Some('t') => result.push(b'\t'),
+                Some('\\') => result.push(b'\\'),
+                Some('"') => result.push(b'"'),
+                Some('\'') => result.push(b'\''),
+                Some('0') => {
+                    // Check for octal \0oo or \ooo
+                    let mut octal = String::new();
+                    octal.push('0');
+                    for _ in 0..2 {
+                        if let Some(&c) = chars.peek() {
+                            if c.is_ascii_digit() && c <= '7' {
+                                octal.push(chars.next().unwrap());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&octal, 8) {
+                        result.push(byte);
+                    } else {
+                        result.push(b'\\');
+                        result.extend(octal.bytes());
+                    }
+                }
+                Some(c) if c.is_ascii_digit() && c <= '7' => {
+                    // Octal \ooo (1-3 digits)
+                    let mut octal = String::new();
+                    octal.push(c);
+                    for _ in 0..2 {
+                        if let Some(&nc) = chars.peek() {
+                            if nc.is_ascii_digit() && nc <= '7' {
+                                octal.push(chars.next().unwrap());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&octal, 8) {
+                        result.push(byte);
+                    } else {
+                        result.push(b'\\');
+                        result.extend(octal.bytes());
+                    }
+                }
+                Some(other) => {
+                    // Unknown escape, push both chars
+                    result.push(b'\\');
+                    result.push(other as u8);
+                }
+                None => {
+                    // Trailing backslash
+                    result.push(b'\\');
+                }
+            }
+        } else {
+            result.push(ch as u8);
+        }
+    }
+
     result
 }
 
@@ -1348,6 +1450,12 @@ fn main() -> Result<()> {
     let mut kb_font_reset = config::ParsedKeybinds::parse(&cfg.keybinds.font_reset);
     let mut kb_scroll_up = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_up);
     let mut kb_scroll_down = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_down);
+    let mut kb_select_left = config::ParsedKeybinds::parse(&cfg.keybinds.select_left);
+    let mut kb_select_right = config::ParsedKeybinds::parse(&cfg.keybinds.select_right);
+    let mut kb_select_up = config::ParsedKeybinds::parse(&cfg.keybinds.select_up);
+    let mut kb_select_down = config::ParsedKeybinds::parse(&cfg.keybinds.select_down);
+    let mut kb_select_home = config::ParsedKeybinds::parse(&cfg.keybinds.select_home);
+    let mut kb_select_end = config::ParsedKeybinds::parse(&cfg.keybinds.select_end);
     let mut kb_reset_terminal = config::ParsedKeybinds::parse(&cfg.keybinds.reset_terminal);
     let mut kb_notification_panel = config::ParsedKeybinds::parse(&cfg.keybinds.notification_panel);
     let mut kb_notification_mute = config::ParsedKeybinds::parse(&cfg.keybinds.notification_mute);
@@ -1368,6 +1476,18 @@ fn main() -> Result<()> {
     let mut kb_close_tab = config::ParsedKeybinds::parse(&cfg.keybinds.close_tab);
     let mut kb_next_tab = config::ParsedKeybinds::parse(&cfg.keybinds.next_tab);
     let mut kb_prev_tab = config::ParsedKeybinds::parse(&cfg.keybinds.prev_tab);
+
+    // Parse send_text keybinds (HashMap of key_combo -> text)
+    let mut kb_send_text: Vec<(config::ParsedKeybinds, Vec<u8>)> = cfg
+        .keybinds
+        .send_text
+        .iter()
+        .map(|(keys, text)| {
+            let parsed = config::ParsedKeybinds::parse(&[keys.clone()]);
+            let unescaped = unescape_send_text(text);
+            (parsed, unescaped)
+        })
+        .collect();
 
     // Config file change watcher (Linux only)
     // Watch the actual loaded config path, not just the default path
@@ -2560,6 +2680,12 @@ Make sure seatd/logind is running and you're on an active VT."
                 kb_font_reset = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_reset);
                 kb_scroll_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_up);
                 kb_scroll_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_down);
+                kb_select_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_left);
+                kb_select_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_right);
+                kb_select_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_up);
+                kb_select_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_down);
+                kb_select_home = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_home);
+                kb_select_end = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_end);
                 kb_reset_terminal = config::ParsedKeybinds::parse(&new_cfg.keybinds.reset_terminal);
                 kb_notification_panel =
                     config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_panel);
@@ -2582,6 +2708,17 @@ Make sure seatd/logind is running and you're on an active VT."
                 kb_close_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_tab);
                 kb_next_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.next_tab);
                 kb_prev_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.prev_tab);
+                // Re-parse send_text keybinds
+                kb_send_text = new_cfg
+                    .keybinds
+                    .send_text
+                    .iter()
+                    .map(|(keys, text)| {
+                        let parsed = config::ParsedKeybinds::parse(&[keys.clone()]);
+                        let unescaped = unescape_send_text(text);
+                        (parsed, unescaped)
+                    })
+                    .collect();
                 term.notifications_enabled = new_cfg.notifications.enabled;
                 term.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
 
@@ -3280,9 +3417,21 @@ Make sure seatd/logind is running and you're on an active VT."
                     continue 'main_loop;
                 }
 
-                // Shift+Arrow: Text selection
-                if shift && matches!(raw.keycode, 105 | 106 | 103 | 108 | 102 | 107) {
-                    handle_selection_key(term, raw.keycode, grid_cols);
+                // Text selection keybinds (configurable, default: Shift+Arrow/Home/End)
+                let selection_move = [
+                    (&kb_select_left, SelectionMove::Left),
+                    (&kb_select_right, SelectionMove::Right),
+                    (&kb_select_up, SelectionMove::Up),
+                    (&kb_select_down, SelectionMove::Down),
+                    (&kb_select_home, SelectionMove::Home),
+                    (&kb_select_end, SelectionMove::End),
+                ]
+                .into_iter()
+                .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
+                .map(|(_, movement)| movement);
+
+                if let Some(movement) = selection_move {
+                    handle_selection_key(term, movement, grid_cols);
                     needs_redraw = true;
                     continue;
                 }
@@ -3291,6 +3440,31 @@ Make sure seatd/logind is running and you're on an active VT."
                 if term.selection.is_some() && !shift {
                     term.selection = None;
                     needs_redraw = true;
+                }
+
+                // send_text keybinds (custom text/escape sequences)
+                let mut send_text_matched = false;
+                for (kb, text) in &kb_send_text {
+                    if kb.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        trace!(
+                            "send_text matched: binding={:?} keycode={} keysym={:#x} utf8={:?} mods(shift={},ctrl={},alt={}) bytes={:?}",
+                            kb,
+                            raw.keycode,
+                            keysym,
+                            raw.utf8,
+                            shift,
+                            ctrl,
+                            alt,
+                            text
+                        );
+                        let _ = term.write_to_pty(text);
+                        needs_redraw = true;
+                        send_text_matched = true;
+                        break;
+                    }
+                }
+                if send_text_matched {
+                    continue;
                 }
 
                 // Process keys: send to fcitx5 if connected, otherwise directly to PTY

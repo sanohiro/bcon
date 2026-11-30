@@ -117,6 +117,30 @@ lcd_filter = "light"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]
+# Text selection (scrollback)
+select_left  = ["shift+left"]
+select_right = ["shift+right"]
+select_up    = ["shift+up"]
+select_down  = ["shift+down"]
+select_home  = ["shift+home"]
+select_end   = ["shift+end"]
+# Custom text/escape sequences (Kitty CSI u protocol)
+send_text = {
+  "shift+enter"        = "\x1b[13;2u"
+  "ctrl+enter"         = "\x1b[13;5u"
+  "ctrl+shift+enter"   = "\x1b[13;6u"
+  "shift+tab"          = "\x1b[9;2u"
+  "ctrl+tab"           = "\x1b[9;5u"
+  "ctrl+shift+tab"     = "\x1b[9;6u"
+  "ctrl+shift+j"       = "\x1b[74;5u"
+  "ctrl+shift+k"       = "\x1b[75;5u"
+  "ctrl+shift+h"       = "\x1b[72;5u"
+  "ctrl+shift+l"       = "\x1b[76;5u"
+  "ctrl+shift+bracketleft"  = "\x1b[123;5u"
+  "ctrl+shift+bracketright" = "\x1b[125;5u"
+  "alt+shift+up"       = "\x1b[1;4A"
+  "alt+shift+down"     = "\x1b[1;4B"
+}
 
 [terminal]
 scrollback_lines = 10000

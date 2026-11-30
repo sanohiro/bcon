@@ -15,7 +15,7 @@ use input::event::gesture::{
 };
 use input::event::{Event, EventTrait, GestureEvent, PointerEvent};
 use input::{Device as LibinputDevice, Libinput, LibinputInterface};
-use log::{debug, info, warn};
+use log::{debug, info, trace, warn};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -103,12 +103,81 @@ pub struct RawKeyEvent {
     pub is_press: bool,
     /// Key action (Press, Repeat, Release)
     pub action: KeyAction,
-    /// Shift key pressed
+    /// Shift active in the XKB effective state (honors xkb_options swaps)
     pub mods_shift: bool,
-    /// Ctrl key pressed
+    /// Control active in the XKB effective state (honors xkb_options swaps)
     pub mods_ctrl: bool,
-    /// Alt key pressed
+    /// Mod1/Alt active in the XKB effective state (honors xkb_options swaps)
     pub mods_alt: bool,
+}
+
+/// XKB-derived modifier state.
+///
+/// bcon intentionally takes Shift/Ctrl/Alt from xkbcommon instead of the raw
+/// evdev modifier keycodes. Otherwise an option such as
+/// `ctrl:swap_lalt_lctl` (physical Left Ctrl becomes Alt, physical Left Alt
+/// becomes Control) would be visible in keysyms/UTF-8 but not in the flags
+/// used by keybinds, `send_text` and PTY escape sequences. Keeping one
+/// authoritative state also keeps repeats and IME forwarding consistent.
+struct ModifierState {
+    keymap: xkb::Keymap,
+    state: xkb::State,
+    shift_mod: xkb::ModIndex,
+    ctrl_mod: xkb::ModIndex,
+    alt_mod: xkb::ModIndex,
+}
+
+impl ModifierState {
+    fn new(keymap: xkb::Keymap) -> Self {
+        let shift_mod = keymap.mod_get_index("Shift");
+        let ctrl_mod = keymap.mod_get_index("Control");
+        let alt_mod = keymap.mod_get_index("Mod1");
+        let state = xkb::State::new(&keymap);
+        Self {
+            keymap,
+            state,
+            shift_mod,
+            ctrl_mod,
+            alt_mod,
+        }
+    }
+
+    fn update_key(&mut self, keycode: xkb::Keycode, direction: xkb::KeyDirection) {
+        self.state.update_key(keycode, direction);
+    }
+
+    /// Current effective (depressed + latched + locked) modifiers.
+    fn current(&self) -> (bool, bool, bool) {
+        let active = |idx| {
+            self.state
+                .mod_index_is_active(idx, xkb::STATE_MODS_EFFECTIVE)
+        };
+        (
+            active(self.shift_mod),
+            active(self.ctrl_mod),
+            active(self.alt_mod),
+        )
+    }
+
+    fn serialize(&self) -> u32 {
+        self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE)
+    }
+
+    /// Drop held/latched/locked state after device removal or VT suspension.
+    fn reset(&mut self) {
+        self.state = xkb::State::new(&self.keymap);
+    }
+}
+
+/// Refresh a key event's modifier flags from the current XKB state.
+///
+/// Used for both the initial press and generated repeats so a repeat can
+/// never carry a stale Ctrl/Alt value from when the key was first pressed.
+fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
+    let (shift, ctrl, alt) = mods.current();
+    event.mods_shift = shift;
+    event.mods_ctrl = ctrl;
+    event.mods_alt = alt;
 }
 
 /// Mouse event
@@ -192,17 +261,11 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 pub struct EvdevKeyboard {
     /// libinput context
     input: Libinput,
-    /// xkbcommon keyboard state
-    xkb_state: xkb::State,
+    /// xkbcommon keymap and effective modifier state
+    mods: ModifierState,
     /// libinput raw fd (for future poll/epoll integration)
     #[allow(dead_code)]
     fd: i32,
-    /// Shift physical key pressed tracking
-    shift_pressed: bool,
-    /// Ctrl physical key pressed tracking
-    ctrl_pressed: bool,
-    /// Alt physical key pressed tracking
-    alt_pressed: bool,
     /// Mouse X coordinate (pixels)
     mouse_x: f64,
     /// Mouse Y coordinate (pixels)
@@ -319,7 +382,7 @@ impl EvdevKeyboard {
             )
         })?;
 
-        let xkb_state = xkb::State::new(&keymap);
+        let mods = ModifierState::new(keymap);
 
         info!(
             "evdev keyboard initialized (layout={}, repeat_delay={}ms, repeat_rate={}ms)",
@@ -330,11 +393,8 @@ impl EvdevKeyboard {
 
         Ok(Self {
             input,
-            xkb_state,
+            mods,
             fd,
-            shift_pressed: false,
-            ctrl_pressed: false,
-            alt_pressed: false,
             mouse_x: screen_width as f64 / 2.0,
             mouse_y: screen_height as f64 / 2.0,
             screen_width: screen_width as f64,
@@ -435,7 +495,7 @@ impl EvdevKeyboard {
             )
         })?;
 
-        let xkb_state = xkb::State::new(&keymap);
+        let mods = ModifierState::new(keymap);
 
         info!("evdev keyboard initialized with libseat (layout={}, repeat_delay={}ms, repeat_rate={}ms)",
             if layout.is_empty() { "default" } else { layout },
@@ -443,11 +503,8 @@ impl EvdevKeyboard {
 
         Ok(Self {
             input,
-            xkb_state,
+            mods,
             fd,
-            shift_pressed: false,
-            ctrl_pressed: false,
-            alt_pressed: false,
             mouse_x: screen_width as f64 / 2.0,
             mouse_y: screen_height as f64 / 2.0,
             screen_width: screen_width as f64,
@@ -522,15 +579,15 @@ impl EvdevKeyboard {
                     let key_state = key_event.key_state();
 
                     // Get keysym and UTF-8 (before state update)
-                    let sym = self.xkb_state.key_get_one_sym(xkb_keycode);
-                    let utf8 = self.xkb_state.key_get_utf8(xkb_keycode);
+                    let sym = self.mods.state.key_get_one_sym(xkb_keycode);
+                    let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
 
                     // Update xkb state
                     let direction = match key_state {
                         KeyState::Pressed => xkb::KeyDirection::Down,
                         KeyState::Released => xkb::KeyDirection::Up,
                     };
-                    self.xkb_state.update_key(xkb_keycode, direction);
+                    self.mods.update_key(xkb_keycode, direction);
 
                     // Process only key presses (releases only update state)
                     if key_state == KeyState::Pressed {
@@ -566,65 +623,59 @@ impl EvdevKeyboard {
                         let key_state = key_event.key_state();
 
                         // Get keysym and UTF-8 (before state update)
-                        let sym = self.xkb_state.key_get_one_sym(xkb_keycode);
-                        let utf8 = self.xkb_state.key_get_utf8(xkb_keycode);
+                        let sym = self.mods.state.key_get_one_sym(xkb_keycode);
+                        let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
 
-                        // Get modifier state
-                        let mods = self.xkb_state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
-
-                        // Track physical state of modifier keys
-                        match (evdev_code, key_state) {
-                            (KEY_LEFTSHIFT | KEY_RIGHTSHIFT, KeyState::Pressed) => {
-                                self.shift_pressed = true
-                            }
-                            (KEY_LEFTSHIFT | KEY_RIGHTSHIFT, KeyState::Released) => {
-                                self.shift_pressed = false
-                            }
-                            (KEY_LEFTCTRL | KEY_RIGHTCTRL, KeyState::Pressed) => {
-                                self.ctrl_pressed = true
-                            }
-                            (KEY_LEFTCTRL | KEY_RIGHTCTRL, KeyState::Released) => {
-                                self.ctrl_pressed = false
-                            }
-                            (KEY_LEFTALT | KEY_RIGHTALT, KeyState::Pressed) => {
-                                self.alt_pressed = true
-                            }
-                            (KEY_LEFTALT | KEY_RIGHTALT, KeyState::Released) => {
-                                self.alt_pressed = false
-                            }
-                            _ => {}
-                        }
-
-                        // Update xkb state
+                        // Update xkb state first, then read the effective
+                        // modifiers. Reading after the update means the
+                        // modifier key's own event already carries its new
+                        // state, and options such as `ctrl:swap_lalt_lctl`
+                        // apply to keybinds, send_text and PTY bytes as well
+                        // as to keysyms and IME forwarding.
                         let direction = match key_state {
                             KeyState::Pressed => xkb::KeyDirection::Down,
                             KeyState::Released => xkb::KeyDirection::Up,
                         };
-                        self.xkb_state.update_key(xkb_keycode, direction);
+                        self.mods.update_key(xkb_keycode, direction);
 
                         let action = match key_state {
                             KeyState::Pressed => KeyAction::Press,
                             KeyState::Released => KeyAction::Release,
                         };
-                        let raw_event = RawKeyEvent {
+                        let mut raw_event = RawKeyEvent {
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
-                            xkb_state: mods,
+                            xkb_state: self.mods.serialize(),
                             utf8,
                             is_press: key_state == KeyState::Pressed,
                             action,
-                            mods_shift: self.shift_pressed,
-                            mods_ctrl: self.ctrl_pressed,
-                            mods_alt: self.alt_pressed,
+                            mods_shift: false,
+                            mods_ctrl: false,
+                            mods_alt: false,
                         };
+                        apply_current_mods(&mut raw_event, &self.mods);
+                        trace!(
+                            "raw key: keycode={} keysym={:#x} utf8={:?} mods(shift={},ctrl={},alt={}) action={:?}",
+                            raw_event.keycode,
+                            raw_event.keysym,
+                            raw_event.utf8,
+                            raw_event.mods_shift,
+                            raw_event.mods_ctrl,
+                            raw_event.mods_alt,
+                            raw_event.action
+                        );
 
                         // Key repeat tracking (modifiers don't repeat)
                         let is_modifier = matches!(
                             evdev_code,
-                            KEY_LEFTSHIFT | KEY_RIGHTSHIFT |
-                            KEY_LEFTCTRL | KEY_RIGHTCTRL |
-                            56 | 100 |  // Alt
-                            125 | 126 // Super
+                            KEY_LEFTSHIFT
+                                | KEY_RIGHTSHIFT
+                                | KEY_LEFTCTRL
+                                | KEY_RIGHTCTRL
+                                | KEY_LEFTALT
+                                | KEY_RIGHTALT
+                                | 125
+                                | 126 // Super
                         );
 
                         if key_state == KeyState::Pressed {
@@ -789,9 +840,9 @@ impl EvdevKeyboard {
                         // does the same thing, so users are already used to
                         // this behavior on transient state loss.
                         self.held_keys.clear();
-                        self.shift_pressed = false;
-                        self.ctrl_pressed = false;
-                        self.alt_pressed = false;
+                        // XKB state can also be stuck if a modifier was held
+                        // on the removed device; rebuild it from the keymap.
+                        self.mods.reset();
                     }
                     _ => {}
                 },
@@ -815,13 +866,14 @@ impl EvdevKeyboard {
         let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
         for (_keycode, (_, next_repeat, event)) in self.held_keys.iter_mut() {
             if now >= *next_repeat {
-                // Generate repeat event
+                // Generate repeat event. Refresh all modifiers from the
+                // current XKB state: a modifier may have been pressed or
+                // released since the original press, and stale Alt/Ctrl
+                // flags here used to make repeats disagree with the live key.
                 let mut repeat_event = event.clone();
                 repeat_event.is_press = true; // Keep as true for backward compatibility
                 repeat_event.action = KeyAction::Repeat; // Set proper action
-                                                         // Reflect current modifier state
-                repeat_event.mods_shift = self.shift_pressed;
-                repeat_event.mods_ctrl = self.ctrl_pressed;
+                apply_current_mods(&mut repeat_event, &self.mods);
                 key_events.push(repeat_event);
                 // Update next repeat time
                 *next_repeat = now + repeat_interval;
@@ -845,9 +897,7 @@ impl EvdevKeyboard {
         self.input.suspend();
         // Clear held keys to avoid stuck keys after resume
         self.held_keys.clear();
-        self.shift_pressed = false;
-        self.ctrl_pressed = false;
-        self.alt_pressed = false;
+        self.mods.reset();
     }
 
     /// Resume libinput (call when VT switches back)
@@ -895,7 +945,11 @@ const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 
 /// Check if key event is a VT switch request (Ctrl+Alt+Fn)
-/// Returns the target VT number (1-12) if it is a VT switch
+/// Returns the target VT number (1-12) if it is a VT switch.
+///
+/// Ctrl/Alt are the XKB-effective modifiers, so an `xkb_options` swap such as
+/// `ctrl:swap_lalt_lctl` is honored: the usual physical Ctrl+Alt+Fn still has
+/// both modifiers active and continues to switch VTs.
 pub fn check_vt_switch(event: &RawKeyEvent) -> Option<u16> {
     // Only on key press with Ctrl+Alt held
     if !event.is_press || !event.mods_ctrl || !event.mods_alt {
@@ -1311,7 +1365,12 @@ fn encode_kitty_keyboard(
     // === Ctrl+key, Alt+key combinations in disambiguate mode ===
     // This is the key fix: Ctrl+A should be CSI 97;5u, not 0x01
     if disambiguate_mods || force_encode {
-        if let Some(ch) = utf8_input.chars().next() {
+        // XKB's UTF-8 output is a control character when Ctrl is held (e.g.
+        // "\u{1}" for Ctrl+A), so it cannot be used to derive the CSI u key
+        // code. Use the keysym, which still carries the printable character,
+        // and fall back to UTF-8 for keys without a Unicode keysym.
+        let ch = char::from_u32(raw).or_else(|| utf8_input.chars().next());
+        if let Some(ch) = ch {
             if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() || ch == ' ' {
                 // Use lowercase codepoint for letters
                 let code = if ch.is_ascii_alphabetic() {
@@ -1431,5 +1490,158 @@ mod keypad_navigation_tests {
         let key = xkb::Keysym::new(keysyms::KEY_KP_9);
         assert_eq!(normalize_keypad_navigation(key.raw()), key.raw());
         assert_eq!(keysym_to_bytes(key, "9"), b"9");
+    }
+}
+
+#[cfg(test)]
+mod kitty_encoding_tests {
+    use super::*;
+
+    fn config() -> KeyboardConfig {
+        KeyboardConfig {
+            kitty_flags: 1, // disambiguate escape codes
+            ..KeyboardConfig::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_letters_use_keysym_when_utf8_is_a_control_character() {
+        let cfg = config();
+
+        // XKB reports UTF-8 "\u{1}" for Ctrl+A; the keysym still says 'a'.
+        let a = xkb::Keysym::new(0x61);
+        assert_eq!(
+            keysym_to_bytes_with_mods(a, "\u{1}", true, false, false, &cfg),
+            b"\x1b[97;5u".to_vec()
+        );
+
+        // Ctrl+Shift+F, with both lowercase and uppercase keysyms.
+        for sym in [0x66, 0x46] {
+            assert_eq!(
+                keysym_to_bytes_with_mods(xkb::Keysym::new(sym), "\u{6}", true, false, true, &cfg),
+                b"\x1b[102;6u".to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_punctuation_uses_keysym() {
+        let cfg = config();
+        let bracket = xkb::Keysym::new(0x5d); // ']'
+        assert_eq!(
+            keysym_to_bytes_with_mods(bracket, "\u{1d}", true, false, false, &cfg),
+            b"\x1b[93;5u".to_vec()
+        );
+    }
+}
+
+#[cfg(test)]
+mod modifier_state_tests {
+    use super::*;
+
+    fn test_keymap(swapped: bool) -> xkb::Keymap {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let options = if swapped {
+            Some("ctrl:swap_lalt_lctl".to_string())
+        } else {
+            None
+        };
+        xkb::Keymap::new_from_names(&context, "", "", "us", "", options, xkb::COMPILE_NO_FLAGS)
+            .expect("failed to build test keymap")
+    }
+
+    fn press(mods: &mut ModifierState, evdev_code: u32) {
+        mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Down);
+    }
+
+    fn release(mods: &mut ModifierState, evdev_code: u32) {
+        mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Up);
+    }
+
+    #[test]
+    fn xkb_swap_option_defines_ctrl_and_alt() {
+        let mut mods = ModifierState::new(test_keymap(true));
+
+        press(&mut mods, KEY_LEFTCTRL);
+        assert_eq!(
+            mods.current(),
+            (false, false, true),
+            "physical Left Ctrl is Alt under ctrl:swap_lalt_lctl"
+        );
+        release(&mut mods, KEY_LEFTCTRL);
+
+        press(&mut mods, KEY_LEFTALT);
+        assert_eq!(
+            mods.current(),
+            (false, true, false),
+            "physical Left Alt is Ctrl under ctrl:swap_lalt_lctl"
+        );
+
+        // Right Ctrl is not swapped. Releasing the (swapped) Left Alt must
+        // not clear Ctrl while Right Ctrl is still held.
+        press(&mut mods, KEY_RIGHTCTRL);
+        release(&mut mods, KEY_LEFTALT);
+        assert_eq!(mods.current(), (false, true, false));
+
+        press(&mut mods, KEY_RIGHTALT);
+        assert_eq!(mods.current(), (false, true, true));
+        release(&mut mods, KEY_RIGHTCTRL);
+        release(&mut mods, KEY_RIGHTALT);
+        assert_eq!(mods.current(), (false, false, false));
+
+        // Stuck state after device loss is dropped by reset().
+        press(&mut mods, KEY_LEFTCTRL);
+        mods.reset();
+        assert_eq!(mods.current(), (false, false, false));
+    }
+
+    #[test]
+    fn without_swap_modifiers_follow_physical_keys() {
+        let mut mods = ModifierState::new(test_keymap(false));
+
+        press(&mut mods, KEY_LEFTCTRL);
+        assert_eq!(mods.current(), (false, true, false));
+        release(&mut mods, KEY_LEFTCTRL);
+
+        press(&mut mods, KEY_LEFTALT);
+        assert_eq!(mods.current(), (false, false, true));
+        release(&mut mods, KEY_LEFTALT);
+
+        press(&mut mods, KEY_LEFTSHIFT);
+        assert_eq!(mods.current(), (true, false, false));
+    }
+
+    #[test]
+    fn applying_mods_refreshes_alt_on_repeats() {
+        let mut mods = ModifierState::new(test_keymap(true));
+        let mut event = RawKeyEvent {
+            keysym: keysyms::KEY_a,
+            keycode: 30,
+            xkb_state: 0,
+            utf8: "a".to_string(),
+            is_press: true,
+            action: KeyAction::Press,
+            mods_shift: false,
+            mods_ctrl: false,
+            mods_alt: false,
+        };
+
+        // Physical Left Alt is Ctrl with the swap option enabled.
+        press(&mut mods, KEY_LEFTALT);
+        apply_current_mods(&mut event, &mods);
+        assert_eq!(
+            (event.mods_shift, event.mods_ctrl, event.mods_alt),
+            (false, true, false)
+        );
+
+        // Modifier released while the key is held: repeats must not keep the
+        // stale Ctrl from the original press.
+        release(&mut mods, KEY_LEFTALT);
+        event.action = KeyAction::Repeat;
+        apply_current_mods(&mut event, &mods);
+        assert_eq!(
+            (event.mods_shift, event.mods_ctrl, event.mods_alt),
+            (false, false, false)
+        );
     }
 }
