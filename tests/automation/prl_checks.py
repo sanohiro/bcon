@@ -65,9 +65,13 @@ class VM:
 
     def key(self, name, event=None):
         code = SC[name.upper()]
-        # A tap is two separate synchronous calls: with --delay, prlctl sends
-        # the release itself and releases were seen getting lost.
-        for ev in [event] if event else ["press", "release"]:
+        # Parallels sometimes drops a key release, and bcon then repeats the
+        # key until the next release arrives. Every release is sent twice; a
+        # release for a key that is not down is ignored by libinput.
+        events = [event] if event else ["press", "release"]
+        if events[-1] == "release":
+            events.append("release")
+        for ev in events:
             subprocess.run(["prlctl", "send-key-event", self.name, "--scancode",
                             str(code), "--event", ev], check=True, capture_output=True)
 
@@ -121,19 +125,27 @@ class Runner:
         self.vm, self.failed, self.results = vm, 0, []
 
     def start(self, opts=""):
-        LOG.unlink(missing_ok=True)
+        # Parallels occasionally drops a key press as well, so a mistyped
+        # launcher line is cleared and typed again.
         launcher = f"{self.vm.guest_root}/work/prl/k"
-        self.vm.type(f"sh {launcher} {opts}".rstrip())
-        self.vm.tap("ENTER")
-        if wait_for(read_log) is None:
-            raise RuntimeError("keylog.py did not start (is a shell prompt in focus?)")
+        for _ in range(3):
+            LOG.unlink(missing_ok=True)
+            self.vm.tap("CTRL+U")
+            self.vm.type(f"sh {launcher} {opts}".rstrip())
+            self.vm.tap("ENTER")
+            if wait_for(read_log, 5) is not None:
+                return
+        raise RuntimeError("keylog.py did not start (is a shell prompt in focus?)")
 
     def stop(self):
         """Stop keylog from the keyboard: the launcher passes --stop-on qqq."""
         time.sleep(0.4)
         data = read_log()
-        self.vm.type("qqq")
-        if wait_for(lambda: True if not keylog_running() else None, 5) is None:
+        for _ in range(3):
+            self.vm.type("qqq")
+            if wait_for(lambda: True if not keylog_running() else None, 4):
+                break
+        else:
             raise RuntimeError("keylog.py did not stop on qqq")
         time.sleep(0.3)
         return data
@@ -146,6 +158,16 @@ class Runner:
             print(f"      want {want!r}\n      got  {got!r}", flush=True)
 
     def case(self, name, opts, keys, want=None, contains=None, excludes=()):
+        # One retry, since Parallels can drop an injected key; reported.
+        for attempt in (1, 2):
+            ok, got, expect = self.attempt(opts, keys, want, contains, excludes)
+            if ok:
+                break
+            if attempt == 1:
+                print(f"RETRY {name}  (got {got!r})", flush=True)
+        self.check(name, ok, got, expect)
+
+    def attempt(self, opts, keys, want, contains, excludes):
         self.start(opts)
         if callable(keys):
             keys()
@@ -153,10 +175,9 @@ class Runner:
             self.vm.tap(*keys)
         got = self.stop()
         if want is not None:
-            self.check(name, got == want, got, want)
-        else:
-            ok = got is not None and contains in got and not any(x in got for x in excludes)
-            self.check(name, ok, got, f"contains {contains!r}, none of {list(excludes)!r}")
+            return got == want, got, want
+        ok = got is not None and contains in got and not any(x in got for x in excludes)
+        return ok, got, f"contains {contains!r}, none of {list(excludes)!r}"
 
 
 def keylog_running():
@@ -246,7 +267,13 @@ def main():
         return 0
     for name in args.only or cases:
         cases[name]()
-    shot = r.vm.capture("after")
+    # A key bcon still thinks is held keeps changing the screen.
+    a, b = r.vm.capture("after-1").read_bytes(), (time.sleep(1.5), r.vm.capture("after"))[1]
+    if a != b.read_bytes():
+        print("WARNING  screen still changing: a key may be stuck; releasing all keys")
+        for name in SC:
+            r.vm.key(name, "release")
+    shot = b
     print(f"\n{r.failed} failed   (screen: {shot})")
     return 1 if r.failed else 0
 
