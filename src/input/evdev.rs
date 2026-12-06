@@ -983,6 +983,14 @@ pub fn check_vt_switch(event: &RawKeyEvent) -> Option<u16> {
     }
 }
 
+/// Whether a keysym is a modifier or lock key (Shift, Ctrl, Alt, Super,
+/// CapsLock, NumLock, AltGr, ...). Pressing one alone is not text input.
+pub fn is_modifier_keysym(raw: u32) -> bool {
+    matches!(raw, 0xffe1..=0xffee | 0xfe01..=0xfe13)
+        || raw == keysyms::KEY_Num_Lock
+        || raw == keysyms::KEY_Mode_switch
+}
+
 /// NumLock-off keypad keys have distinct XKB keysyms, but their navigation
 /// behavior should match the dedicated keys in bcon and in terminal apps.
 fn normalize_keypad_navigation(raw: u32) -> u32 {
@@ -1504,6 +1512,30 @@ mod keypad_navigation_tests {
         let key = xkb::Keysym::new(keysyms::KEY_KP_9);
         assert_eq!(normalize_keypad_navigation(key.raw()), key.raw());
         assert_eq!(keysym_to_bytes(key, "9"), b"9");
+    }
+}
+
+#[cfg(test)]
+mod modifier_keysym_tests {
+    use super::*;
+
+    #[test]
+    fn modifier_and_lock_keys_are_modifiers() {
+        for sym in [
+            keysyms::KEY_Shift_L,
+            keysyms::KEY_Control_L,
+            keysyms::KEY_Control_R,
+            keysyms::KEY_Alt_L,
+            keysyms::KEY_Super_L,
+            keysyms::KEY_Caps_Lock,
+            keysyms::KEY_Num_Lock,
+            keysyms::KEY_ISO_Level3_Shift,
+        ] {
+            assert!(is_modifier_keysym(sym), "{sym:#x}");
+        }
+        for sym in [keysyms::KEY_a, keysyms::KEY_Left, keysyms::KEY_Return, keysyms::KEY_Escape] {
+            assert!(!is_modifier_keysym(sym), "{sym:#x}");
+        }
     }
 }
 

@@ -3329,8 +3329,10 @@ Make sure seatd/logind is running and you're on an active VT."
                     continue;
                 }
 
-                // Clear selection on non-modified key input
-                if term.selection.is_some() && !shift {
+                // Clear selection on non-modified key input. A modifier
+                // pressed alone (e.g. Ctrl before Shift when typing the copy
+                // chord) is not input and must keep the selection.
+                if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
                     term.selection = None;
                     needs_redraw = true;
                 }
@@ -3880,8 +3882,12 @@ Make sure seatd/logind is running and you're on an active VT."
 
             // Return to live position on new output
             term.scroll_to_bottom();
-            // Clear selection on new output
-            term.selection = None;
+            // Clear selection on new output, except during a mouse drag:
+            // apps that redraw constantly (htop, tmux status) would otherwise
+            // drop a Shift+drag selection before the button is released.
+            if !mouse_selecting {
+                term.selection = None;
+            }
 
             // Start flash if bell notification
             if term.grid.bell_triggered {
