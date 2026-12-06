@@ -259,5 +259,13 @@ python3 tests/automation/keyboard_checks.py --locks    # CapsLock across sudo ch
 python3 tests/automation/keyboard_checks.py --swap
 ```
 
+On a Parallels VM the Mac CapsLock key may not reach the guest. To fix a
+stuck lock (or send any key) from the macOS host, without SSH or the helper:
+
+```sh
+tests/automation/prl-key CAPSLOCK      # also chords (CTRL+ALT+F2) or scan codes (58)
+```
+
+
 Mouse input, held keys and IME toggles are not covered by the helper and
 need a manual check.
