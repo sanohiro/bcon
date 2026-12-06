@@ -295,8 +295,8 @@ impl LcdTextRenderer {
                 .map_err(|e| anyhow!("Failed to create EBO: {}", e))?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
-            let mut indices: Vec<u16> = Vec::with_capacity(MAX_TEXT_QUADS * INDICES_PER_QUAD);
-            for i in 0..MAX_TEXT_QUADS as u16 {
+            let mut indices: Vec<u32> = Vec::with_capacity(MAX_TEXT_QUADS * INDICES_PER_QUAD);
+            for i in 0..MAX_TEXT_QUADS as u32 {
                 let base = i * 4;
                 indices.push(base);
                 indices.push(base + 1);
@@ -570,7 +570,7 @@ impl LcdTextRenderer {
             gl.draw_elements(
                 glow::TRIANGLES,
                 (self.glyph_count * INDICES_PER_QUAD) as i32,
-                glow::UNSIGNED_SHORT,
+                glow::UNSIGNED_INT,
                 0,
             );
 

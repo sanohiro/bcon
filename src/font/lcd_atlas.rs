@@ -26,7 +26,7 @@ struct PhasedGlyphKey {
 }
 
 /// Glyph information
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[allow(dead_code)]
 pub struct GlyphInfo {
     pub uv_x: f32,
@@ -52,6 +52,7 @@ pub enum FontStyle {
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
+    full: bool,
     texture: glow::Texture,
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
@@ -79,7 +80,7 @@ pub struct LcdGlyphAtlas {
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
     /// Dynamically loaded fallback fonts (from fontconfig, keyed by file path)
-    font_fallbacks: Vec<(String, FtFont)>,
+    font_fallbacks: Vec<((std::path::PathBuf, u32), FtFont)>,
     font_size: u32,
     /// LCD settings (stored for creating fallback fonts)
     lcd_mode: LcdMode,
@@ -94,7 +95,7 @@ pub struct LcdGlyphAtlas {
 
     // CPU-side texture data (RGB8)
     atlas_data: Vec<u8>,
-    dirty: bool,
+    dirty_rows: Option<std::ops::Range<u32>>,
 
     /// Enable subpixel phase rendering
     subpixel_positioning: bool,
@@ -106,10 +107,10 @@ impl LcdGlyphAtlas {
     /// subpixel_positioning: Enable 1/3 pixel phase rendering
     pub fn new(
         gl: &glow::Context,
-        font_data: &[u8],
+        font_data: super::fontconfig::FontData,
         font_size: u32,
-        symbols_font_data: Option<&[u8]>,
-        cjk_font_data: Option<&[u8]>,
+        symbols_font_data: Option<super::fontconfig::FontData>,
+        cjk_font_data: Option<super::fontconfig::FontData>,
         lcd_mode: LcdMode,
         lcd_filter: LcdFilterMode,
         lcd_weights: Option<[u8; 5]>,
@@ -333,6 +334,7 @@ impl LcdGlyphAtlas {
         Ok(Self {
             texture,
             glyphs,
+            full: false,
             phased_glyphs: HashMap::new(),
             glyph_id_map: HashMap::new(),
             bold_glyphs: HashMap::new(),
@@ -361,7 +363,7 @@ impl LcdGlyphAtlas {
             row_height,
             atlas_data,
             subpixel_positioning,
-            dirty: false,
+            dirty_rows: None,
         })
     }
 
@@ -384,28 +386,25 @@ impl LcdGlyphAtlas {
     }
 
     /// Try to rasterize from already-loaded fontconfig fallback fonts
-    fn rasterize_from_fallbacks(&self, ch: char) -> Option<FtGlyph> {
-        for (_path, font) in &self.font_fallbacks {
-            if let Some(g) = font.rasterize(ch) {
-                return Some(g);
-            }
-        }
-        None
+    fn rasterize_from_fallbacks(&mut self, ch: char) -> Option<FtGlyph> {
+        let (index, glyph) = self
+            .font_fallbacks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, (_, font))| font.rasterize(ch).map(|glyph| (index, glyph)))?;
+        // Recently used fonts stay at the back.
+        self.font_fallbacks[index..].rotate_left(1);
+        Some(glyph)
     }
 
     /// Load a new fallback font via fontconfig for a specific character
     fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
-        let path = super::fontconfig::find_font_for_char(ch)?;
-        let path_str = path.to_string_lossy().to_string();
-
-        // Skip if already loaded
-        if self.font_fallbacks.iter().any(|(p, _)| *p == path_str) {
-            return None;
-        }
-
-        let font_data = std::fs::read(&path).ok()?;
+        let matched = super::fontconfig::find_font_for_char(ch)?;
+        let key = (matched.path, matched.index);
+        if self.font_fallbacks.iter().any(|(existing, _)| *existing == key) { return None; }
         let font = FtFont::from_bytes(
-            &font_data,
+            super::fontconfig::FontData { bytes: std::fs::read(&key.0).ok()?.into(), index: key.1 },
             self.font_size,
             self.lcd_mode,
             self.lcd_filter,
@@ -414,23 +413,27 @@ impl LcdGlyphAtlas {
         )
         .ok()?;
 
-        let glyph = font.rasterize(ch);
+        let glyph = font.rasterize(ch)?;
         info!(
             "Fontconfig fallback loaded: {} (for U+{:04X} '{}')",
-            path_str, ch as u32, ch
+            key.0.display(), ch as u32, ch
         );
-        self.font_fallbacks.push((path_str, font));
-        glyph
+        const MAX_FALLBACK_FONTS: usize = 32;
+        if self.font_fallbacks.len() >= MAX_FALLBACK_FONTS {
+            self.font_fallbacks.remove(0);
+        }
+        self.font_fallbacks.push((key, font));
+        Some(glyph)
     }
 
     /// Ensure glyph for character
-    /// Caches all 3 phases if subpixel phase is enabled
+    /// Additional subpixel phases are cached on demand.
     /// Fallback chain: main -> symbols -> CJK -> cached fallbacks -> fontconfig -> tofu
     pub fn ensure_glyph(&mut self, ch: char) {
         // Tofu character for missing glyphs
         const TOFU: char = '\u{25A1}'; // □ WHITE SQUARE
 
-        if ch <= ' ' {
+        if self.full || ch <= ' ' {
             return;
         }
 
@@ -458,60 +461,14 @@ impl LcdGlyphAtlas {
             }
         }
 
-        // Cache all 3 phases if subpixel phase is enabled
-        if self.subpixel_positioning {
-            for phase in [
-                SubpixelPhase::Phase0,
-                SubpixelPhase::Phase1,
-                SubpixelPhase::Phase2,
-            ] {
-                let key = PhasedGlyphKey {
-                    ch,
-                    phase: phase as u8,
-                };
-                if self.phased_glyphs.contains_key(&key) {
-                    continue;
-                }
-
-                let ft_glyph = if let Some(g) = self.font_main.rasterize_with_phase(ch, phase) {
-                    g
-                } else if let Some(ref mut symbols) = self.font_symbols {
-                    if let Some(g) = symbols.rasterize_with_phase(ch, phase) {
-                        g
-                    } else if let Some(ref mut cjk) = self.font_cjk {
-                        if let Some(g) = cjk.rasterize_with_phase(ch, phase) {
-                            g
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                } else if let Some(ref mut cjk) = self.font_cjk {
-                    if let Some(g) = cjk.rasterize_with_phase(ch, phase) {
-                        g
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                };
-
-                if let Some(info) =
-                    self.pack_glyph(&ft_glyph, &format!("U+{:04X}@{}", ch as u32, phase as u8))
-                {
-                    self.phased_glyphs.insert(key, info);
-                }
-            }
-        }
     }
 
     fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
         let bw = glyph.width;
         let bh = glyph.height;
 
-        if bw == 0 || bh == 0 {
-            return None;
+        if bw == 0 || bh == 0 || bw > self.atlas_width || bh > self.atlas_height {
+            return Some(GlyphInfo { advance: glyph.advance, ..Default::default() });
         }
 
         let pad = 4u32;
@@ -523,7 +480,8 @@ impl LcdGlyphAtlas {
         }
 
         if self.cursor_y + bh > self.atlas_height {
-            warn!("LCD atlas full: {}", label);
+            if !self.full { debug!("LCD atlas full at {label}"); }
+            self.full = true;
             return None;
         }
 
@@ -547,7 +505,9 @@ impl LcdGlyphAtlas {
 
         self.cursor_x += bw + pad;
         self.row_height = self.row_height.max(bh);
-        self.dirty = true;
+        let rows = self.dirty_rows.get_or_insert(y0..y0 + bh);
+        rows.start = rows.start.min(y0);
+        rows.end = rows.end.max(y0 + bh);
 
         Some(GlyphInfo {
             uv_x: x0 as f32 / aw,
@@ -564,23 +524,24 @@ impl LcdGlyphAtlas {
 
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
-        if !self.dirty {
+        let Some(rows) = self.dirty_rows.take() else {
             return;
-        }
-        self.dirty = false;
+        };
+        let stride = self.atlas_width as usize * 3;
+        let data = &self.atlas_data[rows.start as usize * stride..rows.end as usize * stride];
 
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            gl.tex_image_2d(
+            gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGB8 as i32,
-                self.atlas_width as i32,
-                self.atlas_height as i32,
                 0,
+                rows.start as i32,
+                self.atlas_width as i32,
+                rows.len() as i32,
                 glow::RGB,
                 glow::UNSIGNED_BYTE,
-                Some(&self.atlas_data),
+                glow::PixelUnpackData::Slice(data),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -605,10 +566,8 @@ impl LcdGlyphAtlas {
         }
 
         let phase = SubpixelPhase::from_frac(x_frac);
-        let key = PhasedGlyphKey {
-            ch,
-            phase: phase as u8,
-        };
+        if phase == SubpixelPhase::Phase0 { return self.glyphs.get(&ch); }
+        let key = PhasedGlyphKey { ch, phase: phase as u8 };
         self.phased_glyphs
             .get(&key)
             .or_else(|| self.glyphs.get(&ch))
@@ -627,7 +586,7 @@ impl LcdGlyphAtlas {
             phase: phase as u8,
         };
 
-        if self.phased_glyphs.contains_key(&key) || ch <= ' ' {
+        if self.full || self.phased_glyphs.contains_key(&key) || ch <= ' ' {
             return;
         }
 
@@ -685,12 +644,15 @@ impl LcdGlyphAtlas {
 
     /// Ensure styled glyph (bold/italic/bold_italic) is cached
     /// Falls back to regular glyph if styled rasterization fails
-    pub fn ensure_glyph_styled(&mut self, ch: char, style: FontStyle) {
+    pub fn ensure_glyph_styled(&mut self, ch: char, style: FontStyle, x_frac: f32) {
         if matches!(style, FontStyle::Regular) {
             self.ensure_glyph(ch);
+            if self.subpixel_positioning && SubpixelPhase::from_frac(x_frac) != SubpixelPhase::Phase0 {
+                self.ensure_glyph_phased(ch, x_frac);
+            }
             return;
         }
-        if ch <= ' ' {
+        if self.full || ch <= ' ' {
             return;
         }
 
@@ -714,18 +676,15 @@ impl LcdGlyphAtlas {
 
         // Phased glyphs
         if self.subpixel_positioning {
-            for phase in [
-                SubpixelPhase::Phase0,
-                SubpixelPhase::Phase1,
-                SubpixelPhase::Phase2,
-            ] {
+            let phase = SubpixelPhase::from_frac(x_frac);
+            if phase != SubpixelPhase::Phase0 {
                 let key = PhasedGlyphKey {
                     ch,
                     phase: phase as u8,
                 };
                 let has_phased = self.styled_maps(style).1.contains_key(&key);
                 if has_phased {
-                    continue;
+                    return;
                 }
                 let ft_glyph = self.rasterize_styled_phased_from_chain(ch, phase, style);
                 if let Some(g) = ft_glyph {
@@ -755,8 +714,8 @@ impl LcdGlyphAtlas {
                 ch,
                 phase: phase as u8,
             };
-            if let Some(info) = phased.get(&key) {
-                return Some(info);
+            if phase != SubpixelPhase::Phase0 {
+                if let Some(info) = phased.get(&key) { return Some(info); }
             }
         }
 
@@ -876,7 +835,7 @@ impl LcdGlyphAtlas {
     /// Ensure glyph by glyph ID (for ligature support via text shaper)
     /// Rasterizes from main font using glyph ID and caches in glyph_id_map
     pub fn ensure_glyph_id(&mut self, key: GlyphKey) {
-        if self.glyph_id_map.contains_key(&key) {
+        if self.full || self.glyph_id_map.contains_key(&key) {
             return;
         }
 
@@ -912,44 +871,19 @@ impl LcdGlyphAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.dirty = true;
+        self.dirty_rows = Some(0..self.atlas_height);
     }
 
-    /// Change font size and rebuild atlas
-    pub fn resize(&mut self, new_size: f32) -> (f32, f32) {
-        let new_size_u32 = new_size as u32;
-        if new_size_u32 == self.font_size {
-            return (self.cell_width, self.cell_height);
-        }
+    pub fn is_full(&self) -> bool { self.full }
 
-        // Change FreeType font size for all fonts
-        if self.font_main.set_size(new_size_u32).is_err() {
-            warn!("FreeType size change failed");
-            return (self.cell_width, self.cell_height);
-        }
-        if let Some(ref mut symbols) = self.font_symbols {
-            let _ = symbols.set_size(new_size_u32);
-        }
-        if let Some(ref mut cjk) = self.font_cjk {
-            let _ = cjk.set_size(new_size_u32);
-        }
+    pub fn recycle_if_full(&mut self) -> bool {
+        if !self.full { return false; }
+        self.clear_glyphs();
+        true
+    }
 
-        // Recalculate line metrics
-        let (ascent, descender, line_height) = self.font_main.line_metrics();
-        let min_height = ascent - descender;
-        // +1.0 safety margin to prevent bottom clipping
-        self.cell_height = line_height.max(min_height).ceil() + 1.0;
-        self.ascent = ascent;
-
-        // Redetermine cell width from 'M' (round to integer)
-        self.cell_width = self
-            .font_main
-            .rasterize('M')
-            .map(|g| g.advance.round())
-            .unwrap_or((new_size * 0.6).round());
-
-        self.font_size = new_size_u32;
-
+    fn clear_glyphs(&mut self) {
+        self.full = false;
         // Clear atlas
         self.glyphs.clear();
         self.phased_glyphs.clear();
@@ -983,7 +917,49 @@ impl LcdGlyphAtlas {
             self.ensure_glyph(ch);
         }
 
-        self.dirty = true;
+        self.dirty_rows = Some(0..self.atlas_height);
+
+    }
+
+    /// Change font size and rebuild atlas
+    pub fn resize(&mut self, new_size: f32) -> (f32, f32) {
+        let new_size_u32 = new_size as u32;
+        if new_size_u32 == self.font_size {
+            return (self.cell_width, self.cell_height);
+        }
+
+        // Change FreeType font size for all fonts
+        if self.font_main.set_size(new_size_u32).is_err() {
+            warn!("FreeType size change failed");
+            return (self.cell_width, self.cell_height);
+        }
+        if let Some(ref mut symbols) = self.font_symbols {
+            let _ = symbols.set_size(new_size_u32);
+        }
+        if let Some(ref mut cjk) = self.font_cjk {
+            let _ = cjk.set_size(new_size_u32);
+        }
+
+        self.font_fallbacks
+            .retain_mut(|(_, font)| font.set_size(new_size_u32).is_ok());
+
+        // Recalculate line metrics
+        let (ascent, descender, line_height) = self.font_main.line_metrics();
+        let min_height = ascent - descender;
+        // +1.0 safety margin to prevent bottom clipping
+        self.cell_height = line_height.max(min_height).ceil() + 1.0;
+        self.ascent = ascent;
+
+        // Redetermine cell width from 'M' (round to integer)
+        self.cell_width = self
+            .font_main
+            .rasterize('M')
+            .map(|g| g.advance.round())
+            .unwrap_or((new_size * 0.6).round());
+
+        self.font_size = new_size_u32;
+
+        self.clear_glyphs();
 
         info!(
             "LCD font resize complete: cell={}x{:.0}, ascent={:.1}",

@@ -115,11 +115,10 @@ impl HardwareCursor {
     /// Returns `None` if the driver doesn't support hardware cursors.
     pub fn new(device: &Device, crtc_handle: crtc::Handle) -> Option<Self> {
         // Query cursor size from driver (fallback to 64x64)
-        let size = device
-            .get_driver_capability(drm::DriverCapability::CursorWidth)
-            .ok()
-            .and_then(|v| if v > 0 { Some(v as u32) } else { None })
-            .unwrap_or(DEFAULT_CURSOR_SIZE);
+        let size = [drm::DriverCapability::CursorWidth, drm::DriverCapability::CursorHeight]
+            .into_iter().map(|cap| device.get_driver_capability(cap).ok()
+                .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_CURSOR_SIZE))
+            .min().unwrap_or(DEFAULT_CURSOR_SIZE).min(256);
 
         let fd = device.as_raw_fd();
         let crtc_id: u32 = From::from(crtc_handle);

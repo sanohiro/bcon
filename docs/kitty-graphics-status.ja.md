@@ -13,7 +13,7 @@ bcon の [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-prot
 | 一時ファイル | `t=t` | Yes | Yes | Yes | Yes |
 | 共有メモリ | `t=s` | Yes | Yes | Yes | Yes |
 
-4モードすべてデフォルトで有効。`[security] allow_kitty_remote = false` で無効化可能。
+既定は直接転送です。一般ユーザーで実行する場合は `[security] allow_kitty_remote = true` でファイル・共有メモリ転送も有効にできます。root サービスでは直接転送のみ使用できます。
 
 ## アクション
 

@@ -64,6 +64,8 @@ sudo systemctl start bcon@tty2
 # Ctrl+Alt+F2
 ```
 
+The service starts each console login through the system login program. A split opened by an authenticated user also opens a PAM session for that account. The unit’s `CapabilityBoundingSet` applies to programs launched from those sessions, including sudo. For administration requiring capabilities outside this set, use a regular getty or SSH login.
+
 ## Japanese Environment Setup
 
 ```bash
@@ -123,7 +125,7 @@ sudo apt install bcon
 # 2. Install session files
 sudo cp /usr/share/bcon/bcon-session /usr/local/bin/
 sudo chmod +x /usr/local/bin/bcon-session
-sudo cp /usr/share/bcon/bcon.desktop /usr/share/xsessions/
+sudo cp /usr/share/bcon/bcon.desktop /usr/share/wayland-sessions/
 
 # 3. Generate user config
 bcon --init-config=vim,jp    # saves to ~/.config/bcon/config.toml

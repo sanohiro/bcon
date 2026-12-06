@@ -64,6 +64,8 @@ sudo systemctl start bcon@tty2
 # Ctrl+Alt+F2
 ```
 
+サービスのログインと、認証済みユーザーが開く分割ペインはシステムの login と PAM を通ります。unit の `CapabilityBoundingSet` は、そこから起動した sudo を含むプロセスにも適用されます。指定外の capability が必要な管理作業には、通常の getty または SSH ログインを使用してください。
+
 ## 日本語環境セットアップ
 
 ```bash
@@ -122,7 +124,7 @@ sudo apt install bcon
 # 2. セッションファイルをインストール
 sudo cp /usr/share/bcon/bcon-session /usr/local/bin/
 sudo chmod +x /usr/local/bin/bcon-session
-sudo cp /usr/share/bcon/bcon.desktop /usr/share/xsessions/
+sudo cp /usr/share/bcon/bcon.desktop /usr/share/wayland-sessions/
 
 # 3. ユーザー設定ファイルを生成
 bcon --init-config=vim,jp    # ~/.config/bcon/config.toml に保存

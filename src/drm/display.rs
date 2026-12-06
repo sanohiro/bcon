@@ -287,28 +287,37 @@ pub fn set_crtc(device: &Device, config: &DisplayConfig, fb: &DrmFramebuffer) ->
 /// Save and restore original CRTC configuration
 pub struct SavedCrtc {
     info: crtc::Info,
-    connector: connector::Handle,
+    connectors: Vec<connector::Handle>,
 }
 
 impl SavedCrtc {
     pub fn save(device: &Device, config: &DisplayConfig) -> Result<Self> {
         let info = device.get_crtc(config.crtc_handle)?;
-        Ok(Self {
-            info,
-            connector: config.connector_handle,
-        })
+        let mut connectors = Vec::new();
+        for &handle in device.resource_handles()?.connectors() {
+            if let Some(encoder) = device.get_connector(handle)?.current_encoder() {
+                if device.get_encoder(encoder)?.crtc() == Some(config.crtc_handle) {
+                    connectors.push(handle);
+                }
+            }
+        }
+        Ok(Self { info, connectors })
     }
 
-    pub fn restore(&self, device: &Device, crtc_handle: crtc::Handle) {
-        if let Some(fb) = self.info.framebuffer() {
-            let _ = device.set_crtc(
-                crtc_handle,
-                Some(fb),
+    pub fn handle(&self) -> crtc::Handle {
+        self.info.handle()
+    }
+
+    pub fn restore(&self, device: &Device) -> Result<()> {
+        device
+            .set_crtc(
+                self.handle(),
+                self.info.framebuffer(),
                 self.info.position(),
-                &[self.connector],
+                &self.connectors,
                 self.info.mode(),
-            );
-        }
+            )
+            .context("Failed to restore original CRTC")
     }
 }
 

@@ -24,6 +24,7 @@ mod input;
 mod pane;
 mod session;
 mod terminal;
+mod screenshot;
 mod utils;
 
 use anyhow::{anyhow, Context, Result};
@@ -64,6 +65,42 @@ fn parse_backend_mode(args: &[String]) -> Option<BackendMode> {
         return backend_mode_from_str(&env);
     }
     None
+}
+
+fn read_pollfd(fd: i32) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager) {
+    for pane in tabs.tabs.iter().flat_map(|tab| tab.panes.values()) {
+        let mut fd = read_pollfd(pane.terminal.pty_fd());
+        if pane.terminal.wants_write() { fd.events |= libc::POLLOUT; }
+        fds.push(fd);
+    }
+}
+
+fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let timeout_ms = remaining.as_micros().div_ceil(1000) as i32;
+        // The owners of all descriptors live on this thread throughout the wait.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+        if ready <= 0 || fds.iter().any(|p| p.revents & (libc::POLLIN | libc::POLLOUT) != 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0) {
+            return;
+        }
+        // A background PTY with no slave can report HUP on every poll. Ignore
+        // it for this wait so it cannot spin the loop or mask fresh input.
+        for p in fds.iter_mut().filter(|p| p.revents != 0) {
+            p.fd = -1;
+        }
+    }
 }
 
 fn has_user_session() -> bool {
@@ -311,6 +348,26 @@ fn draw_box_drawing(
     }
 }
 
+fn draw_coverage_row(
+    x: f32, y: f32, width: i32, fg: [f32; 4], bg: [f32; 3],
+    atlas: &font::lcd_atlas::LcdGlyphAtlas, tr: &mut gpu::LcdTextRendererInstanced,
+    coverage: impl Fn(i32) -> f32,
+) {
+    let mut start = 0;
+    let mut alpha = coverage(0);
+    for end in 1..=width {
+        let next = if end < width { coverage(end) } else { 0.0 };
+        if next != alpha {
+            if alpha > ALPHA_THRESHOLD {
+                let color = [fg[0], fg[1], fg[2], fg[3] * alpha];
+                tr.push_rect_with_bg(x + start as f32, y, (end - start) as f32, 1.0, color, bg, atlas);
+            }
+            start = end;
+            alpha = next;
+        }
+    }
+}
+
 /// Draw powerline triangle (E0B0/E0B2 solid, with anti-aliasing).
 ///
 /// Renders a filled triangle glyph used for powerline status line separators
@@ -369,7 +426,7 @@ fn draw_powerline_triangle(
         let dist = ((i as f32 + 0.5) - half).abs();
         let edge = (max_w_px * (1.0 - dist * inv_half) + 0.5).clamp(0.5, max_w_px + 0.5);
 
-        for px in 0..=max_w_i {
+        draw_coverage_row(start_x, row_y, max_w_i + 1, fg, bg, atlas, tr, |px| {
             let px_center = px as f32 + 0.5;
             // Signed distance: positive inside triangle, negative outside
             let d = if right {
@@ -377,12 +434,8 @@ fn draw_powerline_triangle(
             } else {
                 px_center - ((max_w_px + 0.5) - edge)
             };
-            let alpha = aa_alpha_from_distance(d, AA_WIDTH_SOLID);
-            if alpha > ALPHA_THRESHOLD {
-                let aa_fg = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(start_x + px as f32, row_y, 1.0, 1.0, aa_fg, bg, atlas);
-            }
-        }
+            aa_alpha_from_distance(d, AA_WIDTH_SOLID)
+        });
     }
 }
 
@@ -523,7 +576,7 @@ fn draw_powerline_semicircle(
         let row_y = y + i as f32;
         let py = (i as f32 + 0.5) - cy;
 
-        for px in 0..=rx_i {
+        draw_coverage_row(start_x, row_y, rx_i + 1, fg, bg, atlas, tr, |px| {
             let px_rel = px as f32 + 0.5;
             let px_f = if right {
                 px_rel
@@ -540,12 +593,8 @@ fn draw_powerline_semicircle(
             let sdf = ellipse_sdf(nx, ny, rx, ry, len);
             let d = -sdf; // Flip: positive inside for aa_alpha_from_distance
 
-            let alpha = aa_alpha_from_distance(d, AA_WIDTH_SOLID);
-            if alpha > ALPHA_THRESHOLD {
-                let aa_fg = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(start_x + px as f32, row_y, 1.0, 1.0, aa_fg, bg, atlas);
-            }
-        }
+            aa_alpha_from_distance(d, AA_WIDTH_SOLID)
+        });
     }
 }
 
@@ -850,7 +899,7 @@ fn load_test_font() -> Result<Vec<u8>> {
 
     // Fallback: system font
     eprintln!("Ligature font not found - falling back to system font");
-    font::atlas::load_system_font()
+    font::atlas::load_system_font().map(|data| data.bytes.to_vec())
 }
 
 /// Print help message
@@ -920,22 +969,12 @@ fn test_shaper_mode() -> Result<()> {
     eprintln!("=== Text Shaper Test ===\n");
 
     // Use BCON_FONT env var or prioritize ligature fonts
-    let font_data: &'static [u8] = Box::leak(
-        load_test_font()
-            .context("Failed to load font")?
-            .into_boxed_slice(),
-    );
-    let cjk_font_data: Option<&'static [u8]> =
-        font::atlas::load_cjk_font().map(|d| -> &'static [u8] { Box::leak(d.into_boxed_slice()) });
-
-    // fontdue Font (for glyph existence check)
-    let font_main = fontdue::Font::from_bytes(font_data, fontdue::FontSettings::default())
-        .map_err(|e| anyhow!("Failed to load font: {}", e))?;
-
+    let font_data = load_test_font().context("Failed to load font")?;
+    let font_main = rustybuzz::Face::from_slice(&font_data, 0).context("Invalid font")?;
     eprintln!("Font loaded");
 
     // Create shaper
-    let mut shaper = match font::shaper::TextShaper::new(font_data, cjk_font_data) {
+    let mut shaper = match font::shaper::TextShaper::new(&font_data, 0) {
         Some(s) => s,
         None => {
             eprintln!("Failed to create shaper");
@@ -974,16 +1013,16 @@ fn test_shaper_mode() -> Result<()> {
         }
 
         // Execute shaping
-        let shaped = shaper.shape_line(&grid, 0, &font_main);
+        let shaped = shaper.shape_line(&grid, 0);
 
         eprintln!("Input: \"{}\"", test);
         eprintln!("  Shaping result ({} glyphs):", shaped.len());
 
         let mut has_ligature = false;
         let mut has_calt = false;
-        for (col, sg) in &shaped {
+        for (col, sg) in shaped {
             // Compare with default glyph ID (without shaping)
-            let default_gid = font_main.lookup_glyph_index(sg.ch);
+            let default_gid = font_main.glyph_index(sg.ch).map_or(0, |id| id.0);
             let is_substituted =
                 sg.key.glyph_id != 0 && default_gid != 0 && sg.key.glyph_id != default_gid;
             let is_merged = sg.cell_span > 1;
@@ -1021,23 +1060,121 @@ fn test_shaper_mode() -> Result<()> {
     Ok(())
 }
 
+fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_w: f32, cell_h: f32) {
+    term.set_cell_size(cell_w as u32, cell_h as u32);
+    term.set_clipboard_path(&cfg.paths.clipboard_file);
+    term.grid.set_ansi_palette(cfg.colors.to_palette());
+    term.notifications_enabled = cfg.notifications.enabled;
+    term.allow_kitty_remote = cfg.security.allow_kitty_remote;
+    term.allow_clipboard_read = cfg.security.allow_clipboard_read;
+}
+
 /// Setup and split a new terminal into the active tab
 fn new_term_setup(
     cfg: &config::Config,
     tab_mgr: &mut pane::tab::TabManager,
     mut new_term: terminal::Terminal,
     direction: pane::Direction,
+    share_clipboard: bool,
     available_rect: pane::PaneRect,
     cell_w: f32,
     cell_h: f32,
 ) {
-    new_term.set_cell_size(cell_w as u32, cell_h as u32);
-    new_term.set_clipboard_path(&cfg.paths.clipboard_file);
-    new_term.grid.set_ansi_palette(cfg.colors.to_palette());
-    new_term.notifications_enabled = cfg.notifications.enabled;
-    new_term.allow_kitty_remote = cfg.security.allow_kitty_remote;
+    if share_clipboard {
+        new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
+    }
+    configure_terminal(&mut new_term, cfg, cell_w, cell_h);
     tab_mgr.split(direction, new_term, available_rect);
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+}
+
+/// Deliver delayed IME results to the pane that owns the input context.
+fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> bool {
+    let Some(client) = &state.client else { return false };
+    client.set_focus(focused);
+    let disconnected = client.disconnected();
+    let events = client.poll_events();
+    let active = !events.is_empty() || !state.preedit.is_empty() || state.candidates.is_some();
+    let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
+    if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
+        || !term.ime_foreground_allowed(owner)) {
+        *state = input::ime::PaneIme::default();
+        return true;
+    }
+    let mut redraw = false;
+    for event in events {
+        match event {
+            input::ime::ImeEvent::Commit(text) => {
+                trace!("IME commit received");
+                // Mark cursor row dirty before clearing preedit (for FBO cache)
+                term.grid.mark_dirty(term.grid.cursor_row);
+                let _ = term.write_to_pty(text.as_bytes());
+                state.preedit.clear();
+                state.candidates = None;
+                redraw = true;
+            }
+            input::ime::ImeEvent::Preedit { segments, cursor } => {
+                state.preedit.segments = segments;
+                state.preedit.cursor = cursor;
+                redraw = true;
+            }
+            input::ime::ImeEvent::PreeditClear => {
+                trace!("IME PreeditClear");
+                // Mark cursor row dirty before clearing preedit (for FBO cache)
+                term.grid.mark_dirty(term.grid.cursor_row);
+                state.preedit.clear();
+                redraw = true;
+            }
+            input::ime::ImeEvent::ForwardKey {
+                keysym,
+                state,
+                is_release,
+            } => {
+                if !is_release {
+                    // Extract modifiers from xkb state
+                    let mods_ctrl = (state & XKB_MOD_CONTROL) != 0;
+                    let mods_alt = (state & XKB_MOD_ALT) != 0;
+                    let mods_shift = (state & XKB_MOD_SHIFT) != 0;
+
+                    let sym = xkbcommon::xkb::Keysym::new(keysym);
+                    // keysym_to_utf8 may contain NUL terminator, filter it out
+                    let utf8_raw = xkbcommon::xkb::keysym_to_utf8(sym);
+                    let utf8: String = utf8_raw.chars().filter(|&c| c != '\0').collect();
+                    let kb_config = input::KeyboardConfig {
+                        application_cursor_keys: term.grid.modes.application_cursor_keys,
+                        modify_other_keys: term.grid.keyboard.modify_other_keys,
+                        kitty_flags: term.grid.keyboard.kitty_flags,
+                        key_action: input::KeyAction::Press, // IME passthrough is always press
+                    };
+                    let bytes = input::keysym_to_bytes_with_mods(
+                        sym, &utf8, mods_ctrl, mods_alt, mods_shift, &kb_config,
+                    );
+                    if !bytes.is_empty() {
+                        let _ = term.write_to_pty(&bytes);
+                    }
+                }
+            }
+            input::ime::ImeEvent::UpdateCandidates(candidates) => {
+                trace!(
+                    "IME Candidates: {} items, selected={}",
+                    candidates.candidates.len(),
+                    candidates.selected_index
+                );
+                state.candidates = Some(candidates);
+                redraw = true;
+            }
+            input::ime::ImeEvent::ClearCandidates => {
+                trace!("IME ClearCandidates");
+                state.candidates = None;
+                redraw = true;
+            }
+        }
+    }
+    if disconnected {
+        *state = input::ime::PaneIme::default();
+        redraw = true;
+    }
+    redraw
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -1105,84 +1242,6 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, 
     }
 }
 
-/// Expand ~ in path to user's home directory
-/// Expand ~ to user's home directory.
-/// Uses provided user_home if available, falls back to dirs::home_dir().
-fn expand_path(path: &str, user_home: Option<&str>) -> String {
-    if !path.starts_with('~') {
-        return path.to_string();
-    }
-
-    // Get home directory: prefer provided value, fallback to dirs
-    let home = user_home
-        .map(|h| h.to_string())
-        .or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().to_string()));
-
-    match home {
-        Some(home) if path == "~" => home,
-        Some(home) => format!("{}{}", home, &path[1..]),
-        None => path.to_string(),
-    }
-}
-
-/// Save screenshot
-fn save_screenshot(
-    gl: &glow::Context,
-    width: u32,
-    height: u32,
-    screenshot_dir: &str,
-    user_home: Option<&str>,
-) -> Result<()> {
-    use glow::HasContext;
-
-    // Expand ~ to user's home directory
-    let screenshot_dir = expand_path(screenshot_dir, user_home);
-
-    // Read pixel data from framebuffer
-    let pixel_buf_size = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    if pixel_buf_size > 256 * 1024 * 1024 {
-        anyhow::bail!("Screenshot buffer too large: {} bytes", pixel_buf_size);
-    }
-    let mut pixels = vec![0u8; pixel_buf_size];
-    unsafe {
-        gl.read_pixels(
-            0,
-            0,
-            width as i32,
-            height as i32,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(&mut pixels),
-        );
-    }
-
-    // Flip vertically since OpenGL origin is bottom-left
-    let row_size = (width * 4) as usize;
-    let mut flipped = vec![0u8; pixels.len()];
-    for y in 0..height as usize {
-        let src_row = (height as usize - 1 - y) * row_size;
-        let dst_row = y * row_size;
-        flipped[dst_row..dst_row + row_size].copy_from_slice(&pixels[src_row..src_row + row_size]);
-    }
-
-    // Generate filename
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let path = format!("{}/bcon_screenshot_{}.png", screenshot_dir, timestamp);
-
-    // Save as PNG
-    let file = std::fs::File::create(&path)?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&flipped)?;
-
-    info!("Screenshot saved: {}", path);
-    Ok(())
-}
-
 /// Truncate a string to fit within `max_cols` display columns.
 /// CJK characters count as 2 columns. Appends "…" if truncated.
 fn truncate_to_width(s: &str, max_cols: usize) -> String {
@@ -1206,6 +1265,10 @@ fn main() -> Result<()> {
 
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
+
+    if args.get(1).is_some_and(|arg| arg == "--write-screenshot") {
+        return screenshot::write_png(&args[2..]);
+    }
 
     // --help
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -1286,7 +1349,7 @@ fn main() -> Result<()> {
             preset_strs.join(",")
         };
 
-        let force = args.iter().any(|a| a == "--force" || a == "-f");
+        let mut force = args.iter().any(|a| a == "--force" || a == "-f");
 
         // Check if config file already exists at the resolved target path.
         if let Ok(config_path) = config::Config::path_for_target(&target) {
@@ -1303,6 +1366,7 @@ fn main() -> Result<()> {
                     println!("Aborted.");
                     return Ok(());
                 }
+                force = true;
             }
         }
 
@@ -1323,7 +1387,7 @@ fn main() -> Result<()> {
             println!();
         }
 
-        match config::Config::write_config_with_preset(&target, &preset_strs) {
+        match config::Config::write_config_with_preset(&target, &preset_strs, force) {
             Ok(path) => {
                 println!("Config file generated:");
                 println!("  Target:  {target_display}");
@@ -1390,16 +1454,6 @@ fn main() -> Result<()> {
     let mut kb_next_tab = config::ParsedKeybinds::parse(&cfg.keybinds.next_tab);
     let mut kb_prev_tab = config::ParsedKeybinds::parse(&cfg.keybinds.prev_tab);
 
-    // Config file change watcher (Linux only)
-    // Watch the actual loaded config path, not just the default path
-    #[cfg(target_os = "linux")]
-    let config_watcher =
-        config::Config::config_path().and_then(|path| config::ConfigWatcher::new(&path).ok());
-    #[cfg(target_os = "linux")]
-    if config_watcher.is_some() {
-        info!("Config hot-reload enabled");
-    }
-
     // Shaper test mode: log font shaping results
     let test_shaper = args.iter().any(|a| a == "--test-shaper");
     if test_shaper {
@@ -1459,21 +1513,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     #[cfg(all(target_os = "linux", feature = "seatd"))]
     if use_seatd {
         if let Some(ref seat_session) = seat_session {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut active = seat_session.borrow().is_active();
-            while !active && Instant::now() < deadline {
-                let _ = seat_session.borrow_mut().dispatch();
-                active = seat_session.borrow().is_active();
-                if active {
-                    break;
+            let fd = seat_session.borrow_mut().get_fd()?;
+            while !seat_session.borrow().is_active() {
+                if drm::shutdown_requested() {
+                    return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !active {
-                return Err(anyhow!(
-                    "libseat session did not become active. \
-Make sure seatd/logind is running and you're on an active VT."
-                ));
+                seat_session.borrow_mut().dispatch()?;
+                if !seat_session.borrow().is_active() {
+                    wait_for_activity(&mut [read_pollfd(fd)], Instant::now() + Duration::from_millis(250));
+                }
             }
         }
     }
@@ -1510,13 +1558,15 @@ Make sure seatd/logind is running and you're on an active VT."
         path
     };
 
+    // Keep the consumer FD alive across the whole DRM session.
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let seat_drm_device = seat_session.as_ref()
+        .map(|seat| seat.borrow_mut().open_device(&drm_path)).transpose()
+        .context("Cannot open DRM device via libseat")?;
     let drm_device = {
         #[cfg(all(target_os = "linux", feature = "seatd"))]
-        if let Some(ref seat_session) = seat_session {
-            let seat_drm_device = seat_session
-                .borrow_mut()
-                .open_device(&drm_path)
-                .context("Cannot open DRM device via libseat")?;
+        if let Some(ref seat_drm_device) = seat_drm_device {
+            use std::os::fd::AsRawFd;
             drm::Device::from_fd(seat_drm_device.as_raw_fd())
                 .context("Cannot create DRM device from libseat fd")?
         } else {
@@ -1538,12 +1588,13 @@ Make sure seatd/logind is running and you're on an active VT."
     if let Some(ref seat_session) = seat_session {
         // With libseat, the session is already confirmed active by the 3s wait above.
         // Use is_active() which reflects the actual state after dispatch.
-        let libseat_active = seat_session.borrow().is_active();
+
 
         // Drain any pending events so they don't pile up.
         let _ = seat_session.borrow_mut().dispatch();
         while let Some(_event) = seat_session.borrow().try_recv_event() {}
 
+        let libseat_active = seat_session.borrow().is_active();
         // Also verify the VT is actually active.
         let vt_active = match target_vt {
             Some(vt) => {
@@ -1557,11 +1608,7 @@ Make sure seatd/logind is running and you're on an active VT."
                 }
                 active
             }
-            None => {
-                // Can't determine target VT, don't risk stealing display.
-                info!("Cannot determine target VT, deferring mode set");
-                false
-            }
+            None => libseat_active,
         };
 
         let active = libseat_active && vt_active;
@@ -1597,6 +1644,15 @@ Make sure seatd/logind is running and you're on an active VT."
                 info!("VT is not active, deferring DRM master acquisition");
             }
         }
+    }
+
+    // Config file change watcher (Linux only)
+    // Watch the actual loaded config path, not just the default path
+    #[cfg(target_os = "linux")]
+    let mut config_watchers = config::ConfigWatcher::loaded_layers();
+    #[cfg(target_os = "linux")]
+    if !config_watchers.is_empty() {
+        info!("Config hot-reload enabled");
     }
 
     // Detect display configuration (prefer external monitors if configured)
@@ -1654,7 +1710,7 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Save original CRTC settings (restore on exit)
     // Note: This may fail if we don't have DRM master, but that's OK
-    let saved_crtc = drm::SavedCrtc::save(&drm_device, &display_config).ok();
+    let mut saved_crtcs: Vec<_> = drm::SavedCrtc::save(&drm_device, &display_config).into_iter().collect();
 
     // Render first frame and set mode (only if we have DRM master).
     let mut needs_initial_mode_set = !initial_drm_master;
@@ -1698,27 +1754,13 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Load font (supports both file paths and font family names via fontconfig)
     // Falls back to system monospace if the configured font cannot be resolved
-    let font_data: &'static [u8] = if !cfg.font.main.is_empty() {
-        match font::fontconfig::resolve_font(&cfg.font.main) {
-            Ok(data) => Box::leak(data.into_boxed_slice()),
-            Err(e) => {
-                warn!(
-                    "Font \"{}\" not found ({}), falling back to system monospace",
-                    cfg.font.main, e
-                );
-                Box::leak(
-                    font::atlas::load_system_font()
-                        .context("Failed to load fallback font")?
-                        .into_boxed_slice(),
-                )
-            }
-        }
+    let mut font_data: font::fontconfig::FontData = if cfg.font.main.is_empty() {
+        font::atlas::load_system_font()?
     } else {
-        Box::leak(
+        font::fontconfig::resolve_font(&cfg.font.main).or_else(|e| {
+            warn!("Cannot load configured font {}: {e}", cfg.font.main);
             font::atlas::load_system_font()
-                .context("Failed to load font")?
-                .into_boxed_slice(),
-        )
+        })?
     };
 
     // Apply display scale factor to font size
@@ -1726,7 +1768,12 @@ Make sure seatd/logind is running and you're on an active VT."
         .appearance
         .scale
         .clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
-    let font_size = (cfg.font.size * scale_factor) as u32;
+    let requested_size = cfg.font.size * scale_factor;
+    let font_size = if requested_size.is_finite() {
+        requested_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as u32
+    } else {
+        config::Config::default().font.size as u32
+    };
     if (scale_factor - 1.0).abs() > 0.01 {
         info!(
             "Display scale: {}x (font size: {}pt → {}px)",
@@ -1735,22 +1782,22 @@ Make sure seatd/logind is running and you're on an active VT."
     }
 
     // Load CJK font (supports file paths and font names, continue on failure)
-    let cjk_font_data: Option<&[u8]> = if !cfg.font.cjk.is_empty() {
+    let cjk_font_data: Option<font::fontconfig::FontData> = if !cfg.font.cjk.is_empty() {
         match font::fontconfig::resolve_font(&cfg.font.cjk) {
-            Ok(d) => Some(Box::leak(d.into_boxed_slice()) as &'static [u8]),
+            Ok(d) => Some(d),
             Err(e) => {
                 warn!("CJK font \"{}\" not found ({}), disabled", cfg.font.cjk, e);
                 None
             }
         }
     } else {
-        font::atlas::load_cjk_font().map(|d| -> &'static [u8] { Box::leak(d.into_boxed_slice()) })
+        font::atlas::load_cjk_font()
     };
 
     // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
-    let symbols_font_data: Option<&[u8]> = if !cfg.font.symbols.is_empty() {
+    let symbols_font_data: Option<font::fontconfig::FontData> = if !cfg.font.symbols.is_empty() {
         match font::fontconfig::resolve_font(&cfg.font.symbols) {
-            Ok(d) => Some(Box::leak(d.into_boxed_slice()) as &'static [u8]),
+            Ok(d) => Some(d),
             Err(e) => {
                 warn!(
                     "Symbols font \"{}\" not found ({}), disabled",
@@ -1762,7 +1809,6 @@ Make sure seatd/logind is running and you're on an active VT."
     } else {
         // Auto-detect Nerd Font via fontconfig
         font::fontconfig::load_nerd_font_fc()
-            .map(|d| -> &'static [u8] { Box::leak(d.into_boxed_slice()) })
     };
 
     // LCD filter settings (from config)
@@ -1778,19 +1824,24 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Create FreeType + LCD subpixel rendering atlas
     info!("Creating FreeType LCD atlas...");
-    let mut glyph_atlas = font::lcd_atlas::LcdGlyphAtlas::new(
+    let build_atlas = |data| font::lcd_atlas::LcdGlyphAtlas::new(
         gl,
-        font_data,
+        data,
         font_size,
-        symbols_font_data,
-        cjk_font_data,
+        symbols_font_data.clone(),
+        cjk_font_data.clone(),
         lcd_mode,
         lcd_filter,
         cfg.font.lcd_weights,
         cfg.font.lcd_subpixel_positioning,
         hinting_mode,
-    )
-    .context("Failed to create LCD glyph atlas")?;
+    );
+    let mut glyph_atlas = build_atlas(font_data.clone()).or_else(|error| {
+        if cfg.font.main.is_empty() { return Err(error); }
+        warn!("Cannot rasterize configured font: {error}");
+        font_data = font::atlas::load_system_font()?;
+        build_atlas(font_data.clone())
+    }).context("Failed to create LCD glyph atlas")?;
 
     info!(
         "FreeType LCD atlas initialized: cell={}x{:.0}, subpixel_pos={}, hinting={:?}",
@@ -1801,32 +1852,22 @@ Make sure seatd/logind is running and you're on an active VT."
     );
 
     // Text shaper for ligature support (rustybuzz)
-    let font_main_fontdue = fontdue::Font::from_bytes(
-        font_data as &[u8],
-        fontdue::FontSettings::default(),
-    )
-    .ok();
-
-    let mut text_shaper = if font_main_fontdue.is_some() {
-        font::shaper::TextShaper::new(font_data, cjk_font_data)
-    } else {
-        None
-    };
+    let mut text_shaper = font::shaper::TextShaper::new(&font_data.bytes, font_data.index);
     if text_shaper.is_some() {
         info!("Text shaper initialized (ligatures enabled)");
     }
 
     // Create emoji atlas (resolve font name to path if needed)
-    let emoji_resolved_path: Option<String> = if !cfg.font.emoji.is_empty() {
+    let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
         let p = std::path::Path::new(&cfg.font.emoji);
         if p.exists() {
-            Some(cfg.font.emoji.clone())
+            Some((cfg.font.emoji.clone(), 0))
         } else {
             // Try resolving as font family name via fontconfig
             let finder = font::fontconfig::FontFinder::new().ok();
             finder
                 .and_then(|f| f.find_font(&cfg.font.emoji))
-                .map(|m| m.path.to_string_lossy().to_string())
+                .map(|m| (m.path.to_string_lossy().to_string(), m.index))
                 .or_else(|| {
                     warn!("Emoji font not found: {}", cfg.font.emoji);
                     None
@@ -1835,7 +1876,7 @@ Make sure seatd/logind is running and you're on an active VT."
     } else {
         None
     };
-    let emoji_font_path = emoji_resolved_path.as_deref();
+    let emoji_font_path = emoji_resolved_path.as_ref().map(|(path, index)| (path.as_str(), *index));
     let mut emoji_atlas =
         font::emoji::EmojiAtlas::new(emoji_font_path, glyph_atlas.cell_height as u32);
     if emoji_atlas.is_available() {
@@ -1923,24 +1964,15 @@ Make sure seatd/logind is running and you're on an active VT."
     // Base font size (for reset)
     let base_font_size = font_size;
 
-    // IME: ensure D-Bus session and fcitx5 are available (before PTY fork so child inherits env)
-    if cfg.terminal.ime {
-        input::ime::ensure_ime_environment();
-    }
-
-    // Pass DBUS_SESSION_BUS_ADDRESS to child process.
-    // For non-root: shell is exec'd directly, so extra_env works.
-    // For root/systemd: /bin/login calls clearenv(), so this is lost —
-    // but /etc/profile.d/bcon-dbus.sh (written by ensure_ime_environment)
-    // provides the address to login shells instead.
-    let dbus_addr = input::ime::dbus_address();
+    // Prepare the desktop session bus before starting a non-root shell.
+    let dbus_addr = input::ime::ensure_ime_environment();
     let extra_env: Vec<(&str, &str)> = if let Some(ref addr) = dbus_addr {
         vec![("DBUS_SESSION_BUS_ADDRESS", addr.as_str())]
     } else {
         vec![]
     };
 
-    info!("PTY fork...");
+    info!("Starting PTY...");
     let init_term = terminal::Terminal::with_scrollback_env(
         grid_cols,
         grid_rows,
@@ -1960,24 +1992,9 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut tab_mgr = pane::tab::TabManager::new(init_term, available_rect);
     let mut prev_tab_bar_visible = false;
 
-    // Configure the initial terminal
-    {
-        let term = tab_mgr.active_terminal_mut();
-        // Set cell size for Sixel image placement
-        term.set_cell_size(cell_w as u32, cell_h as u32);
-
-        // Set clipboard path
-        term.set_clipboard_path(&cfg.paths.clipboard_file);
-
-        // Set custom ANSI 16 colors palette from config
-        term.grid.set_ansi_palette(cfg.colors.to_palette());
-
-        // Apply notification settings from config
-        term.notifications_enabled = cfg.notifications.enabled;
-
-        // Apply security settings from config
-        term.allow_kitty_remote = cfg.security.allow_kitty_remote;
-    }
+    configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
+    let persistent_login = is_root && std::env::var_os("BCON_LOGIN_CONSOLE").as_deref() == Some("1".as_ref());
+    let mut next_login = Instant::now();
 
     // Display /etc/issue (like getty does) if running as root on a VT.
     // In seatd mode this usually isn't needed, but in VT mode it improves login UX.
@@ -2087,9 +2104,21 @@ Make sure seatd/logind is running and you're on an active VT."
         anyhow::bail!("No input method available (both TTY keyboard and evdev failed)");
     }
 
+    #[cfg(target_os = "linux")]
+    if evdev_keyboard.is_some() {
+        if let Some(vt) = &vt_switcher {
+            if let Err(e) = vt.use_evdev_keyboard() { warn!("Cannot disable VT keyboard: {e}"); }
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    if let Some(seat) = &seat_session {
+        seat.borrow_mut().defer_disable_until_suspended();
+    }
+
     // Propagate display rotation to evdev so mouse coords land in logical space.
     if let Some(ref mut kb) = evdev_keyboard {
         kb.set_rotation(display_config.rotation);
+        if !initial_drm_master { kb.suspend(); }
     }
 
     info!("Phase 4 initialization complete");
@@ -2097,28 +2126,6 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Phase 5d: fcitx5 IME initialization (optional, requires terminal.ime = true)
     info!("Phase 5: IME (fcitx5)...");
-    let mut ime_client = if cfg.terminal.ime {
-        input::ime::ensure_ime_environment();
-        match input::ime::ImeClient::try_new() {
-            Ok(c) => {
-                info!("fcitx5 IME connected");
-                Some(c)
-            }
-            Err(e) => {
-                info!(
-                    "fcitx5 IME unavailable (continuing with direct input): {}",
-                    e
-                );
-                None
-            }
-        }
-    } else {
-        info!("IME disabled (terminal.ime = false)");
-        None
-    };
-    let mut preedit = input::ime::PreeditState::new();
-    let mut candidate_state: Option<input::ime::CandidateState> = None;
-
     info!("Terminal loop started");
     info!("All phases complete, entering main loop");
 
@@ -2130,15 +2137,14 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut prev_fb = initial_fb;
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
-    // Tight-poll counter: skip sleep for N iterations after input events
-    // to catch PTY responses (keystroke echo) without 8ms delay
-    let mut tight_poll_remaining: u8 = 0;
+    let mut pending_input = std::collections::VecDeque::new();
+    let mut idle_fds = Vec::new();
 
     // Mouse state
     let mut mouse_selecting = false;
     let mut mouse_x: f64 = (screen_w / 2) as f64;
     let mut mouse_y: f64 = (screen_h / 2) as f64;
-    let mut scroll_accum: f64 = 0.0;
+
     let mut mouse_button_held: Option<u8> = None;
     // Shift+click while the app has mouse reporting on: bcon handles this
     // press/drag/release itself instead of reporting it (as xterm/kitty do).
@@ -2147,13 +2153,12 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut mouse_forced_local: u8 = 0;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
-    let hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
+    let mut hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
     if hw_cursor.is_some() {
         info!("Using DRM hardware cursor");
     } else {
         warn!("Hardware cursor unavailable, falling back to software cursor");
     }
-    let use_hw_cursor = hw_cursor.is_some();
 
     // Double/triple click detection
     let mut last_click_time = std::time::Instant::now();
@@ -2165,6 +2170,8 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut bell_flash_until: Option<std::time::Instant> = None;
 
     // Cursor blink
+    let mut text_blink_visible = true;
+    let mut last_text_blink = Instant::now();
     let mut cursor_blink_visible = true;
     let mut last_blink_toggle = std::time::Instant::now();
 
@@ -2175,11 +2182,10 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut ctrl_pressed = false;
     let mut shift_pressed = false;
 
-    // Search mode
-    let mut search_mode = false;
 
     // Screenshot flag
-    let mut take_screenshot = false;
+    let mut screenshot_request = None;
+    let mut screenshot_job: Option<std::thread::JoinHandle<Result<()>>> = None;
 
     // Notification panel state
     let mut notification_panel_open = false;
@@ -2188,35 +2194,32 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Toast notification entries
     struct ToastEntry {
+        owner: Option<u32>,
         title: String,
         body: String,
         urgency: u8,
         show_until: std::time::Instant,
     }
     let mut toast_notifications: Vec<ToastEntry> = Vec::new();
-    let mut last_notification_seq: u64 = 0;
+
     // Track previous overlay state to force full FBO clear when overlays disappear
-    let mut prev_had_overlays = false;
+    let mut pane_hit_rects = Vec::new();
+    let mut tab_hit_rects = Vec::new();
+    let mut previous_layout = Vec::new();
+    let mut frame_layout = Vec::new();
+    let mut previous_background = None;
 
-    // Synchronized Update (Mode 2026) state
-    let mut sync_update_pending = false;
-    let mut sync_update_deadline: Option<std::time::Instant> = None;
-
-    // IME is always enabled when ime_client is connected
-    // User controls input method switching via fcitx5's Ctrl+Space
-    let ime_enabled = cfg.terminal.ime;
-    let mut ime_retry_at: Option<std::time::Instant> = if ime_enabled && ime_client.is_none() {
-        // Schedule first retry 5 seconds after startup
-        Some(std::time::Instant::now() + Duration::from_secs(5))
-    } else {
-        None
-    };
-    let mut fcitx5_launched = false;
+    let mut ime_states = std::collections::HashMap::<pane::PaneId, input::ime::PaneIme>::new();
+    let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
+    let mut next_ime_cleanup = Instant::now();
+    let mut pending_ime: Option<(pane::PaneId, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
 
     // DRM master state (for VT switching)
     let mut drm_master_held = initial_drm_master;
-    let mut drm_master_ever_held = initial_drm_master;
-    let drm_master_wait_start = Instant::now();
+    let mut next_master_retry = Instant::now();
+    let mut cursor_restore_pending = !initial_drm_master;
+    let mut present_retry = None;
+    let mut last_present_warning = None;
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
     let config_bg = cfg.appearance.background_rgb();
@@ -2254,32 +2257,22 @@ Make sure seatd/logind is running and you're on an active VT."
         // Capture pane hit-test data for mouse routing (before borrowing term)
         let multi_pane_mouse = tab_mgr.active_tab().pane_count() > 1
             && tab_mgr.active_tab().zoomed_pane.is_none();
-        let pane_hit_rects: Vec<(pane::PaneId, pane::PaneRect)> = if multi_pane_mouse {
-            tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)).collect()
-        } else {
-            Vec::new()
-        };
+        pane_hit_rects.clear();
+        if multi_pane_mouse {
+            pane_hit_rects.extend(tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)));
+        }
         let current_active_pid = tab_mgr.active_pane_id();
-
-        // Pre-compute tab hit rects for mouse click detection (before borrowing term)
-        let tab_hit_rects: Vec<(usize, f32, f32)> = if tab_bar_visible {
-            let pad = cell_w * 2.0;
-            let sep_w = 1.0_f32;
-            let mut tx = 0.0_f32;
-            tab_mgr.tabs.iter().enumerate().map(|(i, tab)| {
-                let label_len = if tab.title.is_empty() {
-                    format!("{}:Tab {}", i + 1, i + 1).chars().count()
-                } else {
-                    format!("{}:{}", i + 1, tab.title).chars().count()
-                };
-                let tab_w = (label_len as f32 * cell_w + pad * 2.0).min(200.0);
-                let x_start = tx;
-                tx += tab_w + sep_w;
-                (i, x_start, x_start + tab_w)
-            }).collect()
-        } else {
-            Vec::new()
-        };
+        tab_hit_rects.clear();
+        if tab_bar_visible {
+            let mut x = 0.0;
+            for (i, tab) in tab_mgr.tabs.iter().enumerate() {
+                let digits = (i + 1).ilog10() as usize + 1;
+                let title_len = if tab.title.is_empty() { 4 + digits } else { tab.title.chars().count() };
+                let width = ((digits + 1 + title_len + 4) as f32 * cell_w).min(200.0);
+                tab_hit_rects.push((i, x, x + width));
+                x += width + 1.0;
+            }
+        }
 
         // Borrow the active terminal for this iteration.
         // The borrow is released at the end of each iteration (or via `continue 'main_loop`).
@@ -2304,7 +2297,7 @@ Make sure seatd/logind is running and you're on an active VT."
 
             for event in seat_events {
                 match event {
-                    session::SessionEvent::Disable => {
+                    session::SessionEvent::Disable { needs_ack } => {
                         // Session disabled (VT switched away).
                         info!("libseat: session disabled");
 
@@ -2313,8 +2306,15 @@ Make sure seatd/logind is running and you're on an active VT."
                             log::debug!("Failed to send FocusOut event: {}", e);
                         }
 
+                        ctrl_pressed = false;
+                        shift_pressed = false;
+                        mouse_selecting = false;
+                        mouse_button_held = None;
+                        mouse_forced_local = 0;
+                        term.wheel_remainder = (false, 0.0);
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
+                            pending_input.clear();
                             evdev.suspend();
                         }
 
@@ -2326,6 +2326,7 @@ Make sure seatd/logind is running and you're on an active VT."
                             }
                         }
                         drm_master_held = false;
+                        if needs_ack { seat_session.borrow_mut().ack_disable(); }
                     }
                     session::SessionEvent::Enable => {
                         // Session enabled (VT acquired, or resume from suspend).
@@ -2345,10 +2346,7 @@ Make sure seatd/logind is running and you're on an active VT."
                                 }
                                 active
                             }
-                            None => {
-                                info!("Cannot determine target VT, deferring");
-                                false
-                            }
+                            None => seat_session.borrow().is_active(),
                         };
 
                         if !vt_active {
@@ -2382,7 +2380,7 @@ Make sure seatd/logind is running and you're on an active VT."
                             }
                         }
                         drm_master_held = true;
-                        drm_master_ever_held = true;
+                        cursor_restore_pending = true;
                         needs_redraw = true;
 
                         // If mode setting was deferred (session wasn't active at startup),
@@ -2400,6 +2398,8 @@ Make sure seatd/logind is running and you're on an active VT."
                                     {
                                         log::warn!("Failed to set CRTC: {}", e);
                                     } else {
+                                        prev_fb = Some(fb);
+                                        prev_bo = Some(bo);
                                         needs_initial_mode_set = false;
                                         info!("Deferred mode setting complete");
                                     }
@@ -2436,17 +2436,27 @@ Make sure seatd/logind is running and you're on an active VT."
                             log::debug!("Failed to send FocusOut event: {}", e);
                         }
 
+                        ctrl_pressed = false;
+                        shift_pressed = false;
+                        mouse_selecting = false;
+                        mouse_button_held = None;
+                        mouse_forced_local = 0;
+                        term.wheel_remainder = (false, 0.0);
                         // Suspend input devices before releasing VT.
                         if let Some(ref mut evdev) = evdev_keyboard {
+                            pending_input.clear();
                             evdev.suspend();
                         }
 
                         if drm_master_held {
                             if let Err(e) = drm_device.drop_master() {
-                                log::warn!("Failed to drop DRM master: {}", e);
-                            } else {
-                                drm_master_held = false;
+                                warn!("Cannot release DRM master: {e}");
+                                vt_switcher.refuse_release();
+                                if let Some(evdev) = &mut evdev_keyboard { evdev.resume(); }
+                                let _ = term.send_focus_event(true);
+                                continue;
                             }
+                            drm_master_held = false;
                         }
                         // Acknowledge release - this allows the VT switch to proceed.
                         if let Err(e) = vt_switcher.ack_release() {
@@ -2467,7 +2477,7 @@ Make sure seatd/logind is running and you're on an active VT."
                                 log::warn!("Failed to acquire DRM master: {}", e);
                             } else {
                                 drm_master_held = true;
-                                drm_master_ever_held = true;
+                                cursor_restore_pending = true;
                                 needs_redraw = true;
                                 // Restore hardware cursor after VT switch
                                 if let Some(ref hc) = hw_cursor {
@@ -2497,6 +2507,8 @@ Make sure seatd/logind is running and you're on an active VT."
                                     {
                                         log::warn!("Failed to set CRTC: {}", e);
                                     } else {
+                                        prev_fb = Some(fb);
+                                        prev_bo = Some(bo);
                                         needs_initial_mode_set = false;
                                         info!("Deferred mode setting complete");
                                     }
@@ -2526,58 +2538,97 @@ Make sure seatd/logind is running and you're on an active VT."
             break;
         }
 
+        let _ = term;
+        if tab_mgr.reap_finished(available_rect) {
+            if tab_mgr.tabs.is_empty() {
+                if !persistent_login { break 'main_loop; }
+                // Administrators may set LOGIN_TIMEOUT in login.defs. Replace the
+                // last login PTY without tearing down the VT and scanout.
+                if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
+                next_login = Instant::now() + Duration::from_secs(1);
+                let mut login = terminal::Terminal::with_scrollback_env(grid_cols, grid_rows,
+                    cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &[])?;
+                configure_terminal(&mut login, &cfg, cell_w, cell_h);
+                tab_mgr.new_tab(login, available_rect);
+                pending_input.clear();
+                toast_notifications.clear();
+                notification_panel_open = false;
+                mouse_selecting = false;
+                mouse_forced_local = 0;
+                mouse_button_held = None;
+                screenshot_request = None;
+            }
+            tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+            needs_redraw = true;
+            continue 'main_loop;
+        }
         // Skip most processing if we don't have DRM master (VT switched away)
         if !drm_master_held {
-            // If DRM master was never acquired, check for timeout.
-            // This prevents indefinite freeze when running without proper privileges.
-            if !drm_master_ever_held && drm_master_wait_start.elapsed() > Duration::from_secs(5) {
-                eprintln!("[bcon] ERROR: Cannot acquire DRM master (Permission denied).");
-                eprintln!(
-                    "[bcon] Either run as root (sudo) or use --backend=seatd with logind/seatd."
-                );
-                return Err(anyhow!(
-                    "Cannot acquire DRM master after 5s. \
-                     Run as root or use --backend=seatd with an active logind/seatd session."
-                ));
+            if Instant::now() >= next_master_retry {
+                next_master_retry = Instant::now() + Duration::from_millis(250);
+                if vt_switcher.as_ref().is_some_and(|vt| vt.is_focused()) {
+                    if drm_device.set_master().is_ok() {
+                        drm_master_held = true;
+                        cursor_restore_pending = true;
+                        if let Some(evdev) = &mut evdev_keyboard { evdev.resume(); }
+                        glyph_atlas.invalidate();
+                        emoji_atlas.invalidate();
+                        image_renderer.invalidate_all(gl);
+                        tab_mgr.active_terminal_mut().mark_all_dirty();
+                        needs_redraw = true;
+                        continue;
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tab_mgr.process_all_pty();
+            idle_fds.clear();
+            if let Some(vt) = &vt_switcher { idle_fds.push(read_pollfd(vt.as_raw_fd())); }
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if let Some(seat) = &seat_session {
+                if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
+            }
+            poll_terminals(&mut idle_fds, &tab_mgr);
+            if !tab_mgr.tabs.iter().flat_map(|t| t.panes.values()).any(|p| p.terminal.has_buffered_output()) {
+                wait_for_activity(&mut idle_fds, next_master_retry);
+            }
             if drm::shutdown_requested() {
                 info!("Shutdown signal received while VT inactive, exiting...");
                 break;
             }
             continue;
         }
+        if cursor_restore_pending {
+            cursor_restore_pending = false;
+            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
+            if let Some(cursor) = &hw_cursor {
+                cursor.show();
+                let (x,y) = display_config.cursor_position(mouse_x, mouse_y);
+                cursor.move_to(x,y);
+            }
+        }
         // Cursor blink update
         let now = std::time::Instant::now();
         if now.duration_since(last_blink_toggle).as_millis() >= CURSOR_BLINK_INTERVAL_MS as u128 {
             cursor_blink_visible = !cursor_blink_visible;
             last_blink_toggle = now;
-            // Cursor is drawn outside FBO, so only needs_redraw (for blit+cursor overlay)
-            needs_redraw = true;
+            let active = tab_mgr.active_terminal();
+            needs_redraw |= active.grid.cursor.blink && active.grid.cursor_visible();
         }
-
-        // Check child process alive — auto-close dead panes
-        if !term.is_alive() {
-            let _ = term;
-            // Try to close the dead pane; if it was the last one, exit
-            if !tab_mgr.close_active_pane(available_rect) {
-                info!("Last pane terminated, exiting");
-                let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Stopping]);
-                break 'main_loop;
-            }
-            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-            // Mark all panes dirty so FBO is fully re-rendered
+        if now.duration_since(last_text_blink) >= Duration::from_millis(CURSOR_BLINK_INTERVAL_MS) {
+            text_blink_visible = !text_blink_visible;
+            last_text_blink = now;
             for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                pane.terminal.mark_all_dirty();
+                needs_redraw |= pane.terminal.mark_visible_blinking_rows();
             }
-            needs_redraw = true;
-            continue 'main_loop;
         }
 
+        let term = tab_mgr.active_terminal_mut();
         // Config hot-reload (Linux only)
         #[cfg(target_os = "linux")]
-        if let Some(ref watcher) = config_watcher {
-            if watcher.check_reload() {
+        {
+            if config_watchers.iter().any(|watcher| watcher.check_reload()) {
+                config_watchers = config::ConfigWatcher::loaded_layers();
                 info!("Config file change detected, reloading...");
                 let new_cfg = config::Config::load();
 
@@ -2620,8 +2671,13 @@ Make sure seatd/logind is running and you're on an active VT."
                 kb_close_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_tab);
                 kb_next_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.next_tab);
                 kb_prev_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.prev_tab);
-                term.notifications_enabled = new_cfg.notifications.enabled;
-                term.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
+                for tab in &mut tab_mgr.tabs {
+                    for pane in tab.panes.values_mut() {
+                        pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
+                        pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
+                        pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
+                    }
+                }
 
                 // Display rotation is captured at startup; changing it requires a restart.
                 if new_cfg.display.normalized_rotation() != display_config.rotation {
@@ -2637,6 +2693,7 @@ Make sure seatd/logind is running and you're on an active VT."
 
                 info!("Config reload complete");
                 needs_redraw = true;
+                continue 'main_loop;
             }
         }
 
@@ -2684,6 +2741,23 @@ Make sure seatd/logind is running and you're on an active VT."
                                                 "Switching display to {:?} (same resolution)",
                                                 new_config.connector_handle
                                             );
+                                            if new_config.crtc_handle != display_config.crtc_handle {
+                                                if !saved_crtcs.iter().any(|s| s.handle() == new_config.crtc_handle) {
+                                                    match drm::SavedCrtc::save(&drm_device, &new_config) {
+                                                        Ok(saved) => saved_crtcs.push(saved),
+                                                        Err(e) => {
+                                                            warn!("Keeping current display: cannot save target CRTC: {e}");
+                                                            continue 'main_loop;
+                                                        }
+                                                    }
+                                                }
+                                                drop(hw_cursor.take());
+                                                hw_cursor = drm::HardwareCursor::new(&drm_device, new_config.crtc_handle);
+                                                if let Some(cursor) = &hw_cursor {
+                                                    let (x, y) = new_config.cursor_position(mouse_x, mouse_y);
+                                                    cursor.move_to(x, y);
+                                                }
+                                            }
                                             display_config = new_config;
                                             info!("Display switch scheduled (will apply on next frame)");
                                         } else {
@@ -2727,670 +2801,703 @@ Make sure seatd/logind is running and you're on an active VT."
 
         // Process evdev input (keyboard + mouse)
         if let Some(ref mut evdev_kb) = evdev_keyboard {
-            let (key_events, mouse_events) = evdev_kb.process_raw_events();
-
-            // Keyboard event processing
-            for raw in &key_events {
-                // Check for VT switch key combination (Ctrl+Alt+Fn)
-                // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
-                if let Some(target) = input::evdev::check_vt_switch(raw) {
-                    // The modifier releases go to the other VT; don't let the
-                    // held Ctrl/Shift copies outlive the switch (a later plain
-                    // click would act as Ctrl+click or a forced selection).
-                    ctrl_pressed = false;
-                    shift_pressed = false;
-                    let mut handled = false;
-
-                    #[cfg(all(target_os = "linux", feature = "seatd"))]
-                    if let Some(ref seat_session) = seat_session {
-                        if let Err(e) = seat_session.borrow_mut().switch_session(target as i32) {
-                            warn!("Failed to switch to VT{}: {}", target, e);
-                        }
-                        handled = true;
-                    }
-
-                    #[cfg(target_os = "linux")]
-                    if !handled {
-                        if let Some(ref mut vt_switcher) = vt_switcher {
-                            if target != vt_switcher.target_vt() {
-                                if let Err(e) = vt_switcher.switch_to(target) {
-                                    warn!("Failed to switch to VT{}: {}", target, e);
-                                }
-                            }
-                            handled = true;
-                        }
-                    }
-
-                    if handled {
-                        continue;
-                    }
-                }
-
-                // Update modifier state for mouse handling
-                ctrl_pressed = raw.mods_ctrl;
-                shift_pressed = raw.mods_shift;
-
-                if !raw.is_press {
-                    // Send release events to IME if connected
-                    if let Some(ref ime) = ime_client {
-                        ime.send_key(input::ime::ImeKeyEvent {
-                            keysym: raw.keysym,
-                            keycode: raw.keycode,
-                            state: raw.xkb_state,
-                            is_release: true,
-                        });
-                    }
-                    continue;
-                }
-
-                let shift = raw.mods_shift;
-
-                let ctrl = raw.mods_ctrl;
-                let alt = raw.mods_alt;
-                let keysym = raw.keysym;
-
-                // Scroll up (configurable)
-                if kb_scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    term.scroll_back(grid_rows / 2);
-                    needs_redraw = true;
-                    continue;
-                }
-                // Scroll down (configurable)
-                if kb_scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    term.scroll_forward(grid_rows / 2);
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Copy (configurable)
-                if kb_copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    term.copy_selection();
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Paste (configurable)
-                if kb_paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term.paste_clipboard();
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Screenshot (configurable)
-                if kb_screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    // Set screenshot flag (execute after rendering)
-                    take_screenshot = true;
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Reset terminal modes (configurable)
-                if kb_reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    term.reset_enhanced_modes();
-                    info!("Terminal modes reset by user");
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Notification mute toggle
-                if kb_notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    notification_muted = !notification_muted;
-                    info!(
-                        "Notifications {}",
-                        if notification_muted {
-                            "muted"
-                        } else {
-                            "unmuted"
-                        }
-                    );
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Notification panel toggle (configurable)
-                // Modal overlay — opens even during copy mode (higher z-order)
-                if kb_notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    notification_panel_open = !notification_panel_open;
-                    notification_panel_scroll = 0;
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Notification panel key handling (modal)
-                // Recognized keys are consumed; unrecognized keys close the panel and fall through
-                if notification_panel_open {
-                    let consumed = match raw.keysym {
-                        xkbcommon::xkb::keysyms::KEY_Escape => {
-                            notification_panel_open = false;
-                            true
-                        }
-                        xkbcommon::xkb::keysyms::KEY_Down => {
-                            let max_scroll = term.notifications.len().saturating_sub(1);
-                            if notification_panel_scroll < max_scroll {
-                                notification_panel_scroll += 1;
-                            }
-                            true
-                        }
-                        xkbcommon::xkb::keysyms::KEY_Up => {
-                            notification_panel_scroll = notification_panel_scroll.saturating_sub(1);
-                            true
-                        }
-                        xkbcommon::xkb::keysyms::KEY_Page_Down => {
-                            let page = (grid_rows / 2).max(1);
-                            let max_scroll = term.notifications.len().saturating_sub(1);
-                            notification_panel_scroll =
-                                (notification_panel_scroll + page).min(max_scroll);
-                            true
-                        }
-                        xkbcommon::xkb::keysyms::KEY_Page_Up => {
-                            let page = (grid_rows / 2).max(1);
-                            notification_panel_scroll =
-                                notification_panel_scroll.saturating_sub(page);
-                            true
-                        }
-                        xkbcommon::xkb::keysyms::KEY_c => {
-                            term.notifications.clear();
-                            toast_notifications.clear();
-                            last_notification_seq = term.notification_seq;
-                            notification_panel_scroll = 0;
-                            true
-                        }
-                        _ => {
-                            // Unrecognized key: close panel and fall through
-                            notification_panel_open = false;
-                            false
-                        }
-                    };
-                    needs_redraw = true;
-                    if consumed {
-                        continue;
-                    }
-                    // Fall through to normal key handling
-                }
-
-                // === Pane management keybinds ===
-                // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
-
-                if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let logged_uid = term.logged_in_uid();
-                    let _ = term;
-                    let new_term = if let Some(uid) = logged_uid {
-                        terminal::Terminal::with_scrollback_as_user(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                        )
-                    } else {
-                        terminal::Terminal::with_scrollback_env(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                        )
-                    };
-                    if let Ok(new_term) = new_term {
-                        new_term_setup(&cfg, &mut tab_mgr, new_term,
-                            pane::Direction::Horizontal, available_rect, cell_w, cell_h);
-                    }
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let logged_uid = term.logged_in_uid();
-                    let _ = term;
-                    let new_term = if let Some(uid) = logged_uid {
-                        terminal::Terminal::with_scrollback_as_user(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                        )
-                    } else {
-                        terminal::Terminal::with_scrollback_env(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                        )
-                    };
-                    if let Ok(new_term) = new_term {
-                        new_term_setup(&cfg, &mut tab_mgr, new_term,
-                            pane::Direction::Vertical, available_rect, cell_w, cell_h);
-                    }
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    if !tab_mgr.close_active_pane(available_rect) {
-                        info!("Last pane closed, exiting");
-                        break 'main_loop;
-                    }
-                    tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left);
-                    // Mark all panes dirty so FBO is fully re-rendered (images, dividers)
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_pane_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_pane_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_pane_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect);
-                    tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect);
-                    tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect);
-                    tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect);
-                    tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.active_tab_mut().toggle_zoom();
-                    if tab_mgr.is_zoomed() {
-                        let cols = (available_rect.width / cell_w).floor() as usize;
-                        let rows = (available_rect.height / cell_h).floor() as usize;
-                        let t = tab_mgr.active_terminal_mut();
-                        t.resize(cols.max(1), rows.max(1));
-                    } else {
-                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                    }
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let logged_uid = term.logged_in_uid();
-                    let _ = term;
-                    let new_term = if let Some(uid) = logged_uid {
-                        terminal::Terminal::with_scrollback_as_user(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                        )
-                    } else {
-                        terminal::Terminal::with_scrollback_env(
-                            grid_cols, grid_rows,
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                        )
-                    };
-                    if let Ok(mut new_term) = new_term {
-                        new_term.set_cell_size(cell_w as u32, cell_h as u32);
-                        new_term.set_clipboard_path(&cfg.paths.clipboard_file);
-                        new_term.grid.set_ansi_palette(cfg.colors.to_palette());
-                        new_term.notifications_enabled = cfg.notifications.enabled;
-                        new_term.allow_kitty_remote = cfg.security.allow_kitty_remote;
-                        tab_mgr.new_tab(new_term, available_rect);
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    if !tab_mgr.close_active_tab() {
-                        if !tab_mgr.close_active_pane(available_rect) {
-                            info!("Last tab closed, exiting");
-                            break 'main_loop;
-                        }
-                    }
-                    // Mark all panes dirty so FBO is fully re-rendered with new active tab
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.next_tab();
-                    // Mark all panes dirty so FBO is fully re-rendered
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-                if kb_prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    let _ = term;
-                    tab_mgr.prev_tab();
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-
-                // Copy mode start (configurable)
-                if kb_copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    if term.copy_mode.is_none() {
-                        term.enter_copy_mode();
-                    }
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Key input processing in copy mode
-                if term.copy_mode.is_some() {
-                    match raw.keysym {
-                        // Escape: Exit copy mode
-                        xkbcommon::xkb::keysyms::KEY_Escape => {
-                            term.exit_copy_mode();
-                        }
-                        // h / Left arrow: Move left
-                        xkbcommon::xkb::keysyms::KEY_h | xkbcommon::xkb::keysyms::KEY_Left => {
-                            term.copy_mode_move(0, -1);
-                        }
-                        // j / Down arrow: Move down
-                        xkbcommon::xkb::keysyms::KEY_j | xkbcommon::xkb::keysyms::KEY_Down => {
-                            term.copy_mode_move(1, 0);
-                        }
-                        // k / Up arrow: Move up
-                        xkbcommon::xkb::keysyms::KEY_k | xkbcommon::xkb::keysyms::KEY_Up => {
-                            term.copy_mode_move(-1, 0);
-                        }
-                        // l / Right arrow: Move right
-                        xkbcommon::xkb::keysyms::KEY_l | xkbcommon::xkb::keysyms::KEY_Right => {
-                            term.copy_mode_move(0, 1);
-                        }
-                        // v: Toggle selection
-                        xkbcommon::xkb::keysyms::KEY_v => {
-                            term.copy_mode_toggle_selection();
-                        }
-                        // y: Yank (copy and exit)
-                        xkbcommon::xkb::keysyms::KEY_y => {
-                            term.copy_mode_yank();
-                        }
-                        // g: Go to top
-                        xkbcommon::xkb::keysyms::KEY_g => {
-                            term.copy_mode_goto_top();
-                        }
-                        // G: Go to bottom
-                        xkbcommon::xkb::keysyms::KEY_G => {
-                            term.copy_mode_goto_bottom();
-                        }
-                        // 0 / Home: Line start
-                        xkbcommon::xkb::keysyms::KEY_0 | xkbcommon::xkb::keysyms::KEY_Home => {
-                            term.copy_mode_goto_line_start();
-                        }
-                        // $ / End: Line end
-                        xkbcommon::xkb::keysyms::KEY_dollar | xkbcommon::xkb::keysyms::KEY_End => {
-                            term.copy_mode_goto_line_end();
-                        }
-                        // w: Word forward
-                        xkbcommon::xkb::keysyms::KEY_w => {
-                            term.copy_mode_word_forward();
-                        }
-                        // b: Word backward
-                        xkbcommon::xkb::keysyms::KEY_b => {
-                            term.copy_mode_word_backward();
-                        }
-                        // Ctrl+u: Half page up
-                        xkbcommon::xkb::keysyms::KEY_u if ctrl => {
-                            term.copy_mode_page_up();
-                        }
-                        // Ctrl+d: Half page down
-                        xkbcommon::xkb::keysyms::KEY_d if ctrl => {
-                            term.copy_mode_page_down();
-                        }
-                        // /: Enter search mode
-                        xkbcommon::xkb::keysyms::KEY_slash => {
-                            search_mode = true;
-                            term.start_search();
-                        }
-                        _ => {}
-                    }
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Search mode start (configurable)
-                if kb_search.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    if !search_mode {
-                        search_mode = true;
-                        term.start_search();
-                        info!("Search mode started");
-                    }
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Key input processing in search mode
-                if search_mode {
-                    if let Some(ref mut search) = term.search {
-                        let has_matches = !search.matches.is_empty();
-
-                        match raw.keysym {
-                            // Escape: End search
-                            xkbcommon::xkb::keysyms::KEY_Escape => {
-                                search_mode = false;
-                                term.end_search();
-                                info!("Search mode ended");
-                            }
-                            // Enter: Execute search
-                            xkbcommon::xkb::keysyms::KEY_Return
-                            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                                term.execute_search();
-                                term.scroll_to_current_match();
-                                // If in copy mode, end search and move cursor to match position
-                                if term.copy_mode.is_some() {
-                                    if let Some(ref s) = term.search {
-                                        if !s.matches.is_empty() {
-                                            let (abs_row, start_col, _) =
-                                                s.matches[s.current_match];
-                                            let scrollback_len = term.grid.scrollback_len();
-                                            // Convert to display coordinates
-                                            if abs_row >= scrollback_len {
-                                                let display_row = abs_row - scrollback_len;
-                                                if let Some(ref mut cm) = term.copy_mode {
-                                                    cm.cursor_row = display_row;
-                                                    cm.cursor_col = start_col;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    search_mode = false;
-                                    term.end_search();
-                                }
-                            }
-                            // Backspace: Delete one character
-                            xkbcommon::xkb::keysyms::KEY_BackSpace => {
-                                search.query.pop();
-                                // Clear matches when query changes
-                                search.matches.clear();
-                            }
-                            // n / N: Move between matches (only after search executed)
-                            xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
-                                if has_matches =>
-                            {
-                                if shift {
-                                    search.prev_match();
-                                } else {
-                                    search.next_match();
-                                }
-                                term.scroll_to_current_match();
-                            }
-                            // Normal character: Add to query
-                            _ => {
-                                if !raw.utf8.is_empty() && !ctrl {
-                                    search.query.push_str(&raw.utf8);
-                                    // Clear matches when query changes
-                                    search.matches.clear();
-                                }
-                            }
-                        }
-                    }
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Font size increase (configurable)
-                // Font size change (increase / decrease / reset)
-                let font_size_change = if kb_font_increase.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    Some(font_size_delta + 2)
-                } else if kb_font_decrease.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    Some(font_size_delta - 2)
-                } else if kb_font_reset.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                    Some(0)
-                } else {
-                    None
-                };
-                if let Some(new_delta) = font_size_change {
-                    font_size_delta = new_delta;
-                    let new_size = (base_font_size as f32 + font_size_delta as f32)
-                        .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                    let (new_cell_w, new_cell_h) = glyph_atlas.resize(new_size);
-                    cell_w = new_cell_w.max(1.0);
-                    cell_h = new_cell_h.max(1.0);
-                    grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
-                    grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
-                    // Resize all panes in all tabs
-                    let _ = term;
-                    tab_mgr.relayout_all(available_rect);
-                    tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-                    // Set cell size for all panes in all tabs
-                    for tab in &mut tab_mgr.tabs {
-                        for pane in tab.panes.values_mut() {
-                            pane.terminal.set_cell_size(cell_w as u32, cell_h as u32);
-                        }
-                    }
-                    emoji_atlas.resize(cell_h as u32);
-                    needs_redraw = true;
-                    continue 'main_loop;
-                }
-
-                // Text selection keybinds (configurable, default: Shift+Arrow/Home/End).
-                // Full-screen apps (Neovim, Emacs, less, ...) run on the
-                // alternate screen and use these keys for their own selection,
-                // so pass them through there; copy mode still works.
-                let selection_move = if term.grid.is_alternate_screen() {
-                    None
-                } else {
-                    [
-                        (&kb_select_left, SelectionMove::Left),
-                        (&kb_select_right, SelectionMove::Right),
-                        (&kb_select_up, SelectionMove::Up),
-                        (&kb_select_down, SelectionMove::Down),
-                        (&kb_select_home, SelectionMove::Home),
-                        (&kb_select_end, SelectionMove::End),
-                    ]
-                    .into_iter()
-                    .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
-                    .map(|(_, movement)| movement)
-                };
-
-                if let Some(movement) = selection_move {
-                    handle_selection_key(term, movement, grid_cols);
-                    needs_redraw = true;
-                    continue;
-                }
-
-                // Clear selection on non-modified key input. A modifier
-                // pressed alone (e.g. Ctrl before Shift when typing the copy
-                // chord) is not input and must keep the selection.
-                if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
-                    term.selection = None;
-                    needs_redraw = true;
-                }
-
-                // Process keys: send to fcitx5 if connected, otherwise directly to PTY
-                if let Some(ref ime) = ime_client {
-                    ime.send_key(input::ime::ImeKeyEvent {
-                        keysym: raw.keysym,
-                        keycode: raw.keycode,
-                        state: raw.xkb_state,
-                        is_release: false,
-                    });
-                } else {
-                    // Send directly to PTY when IME client is unavailable
-                    let sym = xkbcommon::xkb::Keysym::new(raw.keysym);
-                    let kb_config = input::KeyboardConfig {
-                        application_cursor_keys: term.grid.modes.application_cursor_keys,
-                        modify_other_keys: term.grid.keyboard.modify_other_keys,
-                        kitty_flags: term.grid.keyboard.kitty_flags,
-                        key_action: raw.action,
-                    };
-                    let bytes = input::keysym_to_bytes_with_mods(
-                        sym,
-                        &raw.utf8,
-                        raw.mods_ctrl,
-                        raw.mods_alt,
-                        raw.mods_shift,
-                        &kb_config,
-                    );
-                    if !bytes.is_empty() {
-                        let _ = term.write_to_pty(&bytes);
+            if pending_input.is_empty() {
+                evdev_kb.process_raw_events(&mut pending_input);
+            }
+            if !pending_input.is_empty() {
+                if let Some(state) = ime_states.get_mut(&current_active_pid) {
+                    let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
+                    if state.client.is_some() && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
+                        *state = input::ime::PaneIme::default();
+                        term.grid.mark_all_dirty();
+                        needs_redraw = true;
                     }
                 }
             }
+            let pane_ime = ime_states.get(&current_active_pid).and_then(|state| {
+                state.client.as_ref().filter(|client| !client.disconnected()
+                    && (!is_root || state.uid.is_some()))
+            });
+            if let Some(client) = pane_ime { client.set_focus(true); }
+            // Keep undelivered events across a focus change and preserve dispatch order.
+            while let Some(event) = pending_input.pop_front() {
+                if let input::evdev::InputEvent::Key(ref raw) = event {
+                    // Check for VT switch key combination (Ctrl+Alt+Fn)
+                    // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
+                    if let Some(target) = input::evdev::check_vt_switch(raw) {
+                        // The modifier releases go to the other VT; don't let the
+                        // held Ctrl/Shift copies outlive the switch (a later plain
+                        // click would act as Ctrl+click or a forced selection).
+                        ctrl_pressed = false;
+                        shift_pressed = false;
+                        let mut handled = false;
 
-            // Mouse event processing
-            for mouse in &mouse_events {
+                        #[cfg(all(target_os = "linux", feature = "seatd"))]
+                        if let Some(ref seat_session) = seat_session {
+                            if let Err(e) = seat_session.borrow_mut().switch_session(target as i32) {
+                                warn!("Failed to switch to VT{}: {}", target, e);
+                            }
+                            handled = true;
+                        }
+
+                        #[cfg(target_os = "linux")]
+                        if !handled {
+                            if let Some(ref mut vt_switcher) = vt_switcher {
+                                if target != vt_switcher.target_vt() {
+                                    if let Err(e) = vt_switcher.switch_to(target) {
+                                        warn!("Failed to switch to VT{}: {}", target, e);
+                                    }
+                                }
+                                handled = true;
+                            }
+                        }
+
+                        if handled {
+                            continue;
+                        }
+                    }
+
+                    // Update modifier state for mouse handling
+                    ctrl_pressed = raw.mods_ctrl;
+                    shift_pressed = raw.mods_shift;
+
+                    if !raw.is_press {
+                        // Send release events to IME if connected
+                        if let Some(ime) = pane_ime {
+                            if !ime.send_key(input::ime::ImeKeyEvent {
+                                keysym: raw.keysym,
+                                keycode: raw.keycode,
+                                state: raw.xkb_state,
+                                is_release: true,
+                            }) {
+                                pending_input.push_front(event);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if !cursor_blink_visible && term.grid.cursor.blink { needs_redraw = true; }
+                    last_blink_toggle = Instant::now();
+                    cursor_blink_visible = true;
+                    let shift = raw.mods_shift;
+
+                    let ctrl = raw.mods_ctrl;
+                    let alt = raw.mods_alt;
+                    let keysym = raw.keysym;
+
+                    // Scroll up (configurable)
+                    if kb_scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        term.scroll_back(grid_rows / 2);
+                        needs_redraw = true;
+                        continue;
+                    }
+                    // Scroll down (configurable)
+                    if kb_scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        term.scroll_forward(grid_rows / 2);
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Copy (configurable)
+                    if kb_copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        term.copy_selection();
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Paste (configurable)
+                    if kb_paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term.paste_clipboard();
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Screenshot (configurable)
+                    if kb_screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        // Set screenshot flag (execute after rendering)
+                        screenshot_request = Some(current_active_pid);
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Reset terminal modes (configurable)
+                    if kb_reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        term.reset_enhanced_modes();
+                        info!("Terminal modes reset by user");
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Notification mute toggle
+                    if kb_notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        notification_muted = !notification_muted;
+                        info!(
+                            "Notifications {}",
+                            if notification_muted {
+                                "muted"
+                            } else {
+                                "unmuted"
+                            }
+                        );
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Notification panel toggle (configurable)
+                    // Modal overlay — opens even during copy mode (higher z-order)
+                    if kb_notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        notification_panel_open = !notification_panel_open;
+                        notification_panel_scroll = 0;
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Notification panel key handling (modal)
+                    // Recognized keys are consumed; unrecognized keys close the panel and fall through
+                    if notification_panel_open {
+                        let consumed = match raw.keysym {
+                            xkbcommon::xkb::keysyms::KEY_Escape => {
+                                notification_panel_open = false;
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_Down => {
+                                let max_scroll = term.notifications.len().saturating_sub(1);
+                                if notification_panel_scroll < max_scroll {
+                                    notification_panel_scroll += 1;
+                                }
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_Up => {
+                                notification_panel_scroll = notification_panel_scroll.saturating_sub(1);
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_Page_Down => {
+                                let page = (grid_rows / 2).max(1);
+                                let max_scroll = term.notifications.len().saturating_sub(1);
+                                notification_panel_scroll =
+                                    (notification_panel_scroll + page).min(max_scroll);
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_Page_Up => {
+                                let page = (grid_rows / 2).max(1);
+                                notification_panel_scroll =
+                                    notification_panel_scroll.saturating_sub(page);
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_c => {
+                                term.notifications.clear();
+                                toast_notifications.clear();
+                                term.last_notification_seq = term.notification_seq;
+                                notification_panel_scroll = 0;
+                                true
+                            }
+                            _ => {
+                                // Unrecognized key: close panel and fall through
+                                notification_panel_open = false;
+                                false
+                            }
+                        };
+                        needs_redraw = true;
+                        if consumed {
+                            continue;
+                        }
+                        // Fall through to normal key handling
+                    }
+
+                    // === Pane management keybinds ===
+                    // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
+
+                    if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let logged_uid = term.logged_in_uid();
+                        let _ = term;
+                        let new_term = if let Some(uid) = logged_uid {
+                            terminal::Terminal::with_scrollback_as_user(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
+                            )
+                        } else {
+                            terminal::Terminal::with_scrollback_env(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
+                            )
+                        };
+                        if let Ok(new_term) = new_term {
+                            new_term_setup(&cfg, &mut tab_mgr, new_term,
+                                pane::Direction::Horizontal, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                        }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let logged_uid = term.logged_in_uid();
+                        let _ = term;
+                        let new_term = if let Some(uid) = logged_uid {
+                            terminal::Terminal::with_scrollback_as_user(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
+                            )
+                        } else {
+                            terminal::Terminal::with_scrollback_env(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
+                            )
+                        };
+                        if let Ok(new_term) = new_term {
+                            new_term_setup(&cfg, &mut tab_mgr, new_term,
+                                pane::Direction::Vertical, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                        }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        if !tab_mgr.close_active_pane(available_rect) {
+                            info!("Last pane closed, exiting");
+                            break 'main_loop;
+                        }
+                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left, available_rect);
+                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
+                        // Mark all panes dirty so FBO is fully re-rendered (images, dividers)
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_pane_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right, available_rect);
+                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_pane_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up, available_rect);
+                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_pane_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down, available_rect);
+                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect);
+                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect);
+                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect);
+                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect);
+                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.active_tab_mut().toggle_zoom();
+                        tab_mgr.relayout_active(available_rect);
+                        if tab_mgr.is_zoomed() {
+                            let cols = (available_rect.width / cell_w).floor() as usize;
+                            let rows = (available_rect.height / cell_h).floor() as usize;
+                            let t = tab_mgr.active_terminal_mut();
+                            t.resize(cols.max(1), rows.max(1));
+                        } else {
+                            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                        }
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let logged_uid = term.logged_in_uid();
+                        let _ = term;
+                        let new_term = if let Some(uid) = logged_uid {
+                            terminal::Terminal::with_scrollback_as_user(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
+                            )
+                        } else {
+                            terminal::Terminal::with_scrollback_env(
+                                grid_cols, grid_rows,
+                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
+                            )
+                        };
+                        if let Ok(mut new_term) = new_term {
+                            if logged_uid.is_some() || !is_root {
+                                new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
+                            }
+                            configure_terminal(&mut new_term, &cfg, cell_w, cell_h);
+                            tab_mgr.new_tab(new_term, available_rect);
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        if !tab_mgr.close_active_tab() {
+                            if !tab_mgr.close_active_pane(available_rect) {
+                                info!("Last tab closed, exiting");
+                                break 'main_loop;
+                            }
+                        }
+                        // Mark all panes dirty so FBO is fully re-rendered with new active tab
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.next_tab();
+                        // Mark all panes dirty so FBO is fully re-rendered
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if kb_prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let _ = term;
+                        tab_mgr.prev_tab();
+                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                            pane.terminal.mark_all_dirty();
+                        }
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+
+                    // Copy mode start (configurable)
+                    if kb_copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if term.copy_mode.is_none() {
+                            term.enter_copy_mode();
+                        }
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Key input processing in copy mode
+                    if term.copy_mode.is_some() && term.search.is_none() {
+                        match raw.keysym {
+                            // Escape: Exit copy mode
+                            xkbcommon::xkb::keysyms::KEY_Escape => {
+                                term.exit_copy_mode();
+                            }
+                            // h / Left arrow: Move left
+                            xkbcommon::xkb::keysyms::KEY_h | xkbcommon::xkb::keysyms::KEY_Left => {
+                                term.copy_mode_move(0, -1);
+                            }
+                            // j / Down arrow: Move down
+                            xkbcommon::xkb::keysyms::KEY_j | xkbcommon::xkb::keysyms::KEY_Down => {
+                                term.copy_mode_move(1, 0);
+                            }
+                            // k / Up arrow: Move up
+                            xkbcommon::xkb::keysyms::KEY_k | xkbcommon::xkb::keysyms::KEY_Up => {
+                                term.copy_mode_move(-1, 0);
+                            }
+                            // l / Right arrow: Move right
+                            xkbcommon::xkb::keysyms::KEY_l | xkbcommon::xkb::keysyms::KEY_Right => {
+                                term.copy_mode_move(0, 1);
+                            }
+                            // v: Toggle selection
+                            xkbcommon::xkb::keysyms::KEY_v => {
+                                term.copy_mode_toggle_selection();
+                            }
+                            // y: Yank (copy and exit)
+                            xkbcommon::xkb::keysyms::KEY_y => {
+                                term.copy_mode_yank();
+                            }
+                            // g: Go to top
+                            xkbcommon::xkb::keysyms::KEY_g => {
+                                term.copy_mode_goto_top();
+                            }
+                            // G: Go to bottom
+                            xkbcommon::xkb::keysyms::KEY_G => {
+                                term.copy_mode_goto_bottom();
+                            }
+                            // 0 / Home: Line start
+                            xkbcommon::xkb::keysyms::KEY_0 | xkbcommon::xkb::keysyms::KEY_Home => {
+                                term.copy_mode_goto_line_start();
+                            }
+                            // $ / End: Line end
+                            xkbcommon::xkb::keysyms::KEY_dollar | xkbcommon::xkb::keysyms::KEY_End => {
+                                term.copy_mode_goto_line_end();
+                            }
+                            // w: Word forward
+                            xkbcommon::xkb::keysyms::KEY_w => {
+                                term.copy_mode_word_forward();
+                            }
+                            // b: Word backward
+                            xkbcommon::xkb::keysyms::KEY_b => {
+                                term.copy_mode_word_backward();
+                            }
+                            // Ctrl+u: Half page up
+                            xkbcommon::xkb::keysyms::KEY_u if ctrl => {
+                                term.copy_mode_page_up();
+                            }
+                            // Ctrl+d: Half page down
+                            xkbcommon::xkb::keysyms::KEY_d if ctrl => {
+                                term.copy_mode_page_down();
+                            }
+                            // /: Enter search mode
+                            xkbcommon::xkb::keysyms::KEY_slash => {
+                                term.start_search();
+                            }
+                            _ => {}
+                        }
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Search mode start (configurable)
+                    if kb_search.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if term.search.is_none() {
+                            term.start_search();
+                            info!("Search mode started");
+                        }
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Key input processing in search mode
+                    if term.search.is_some() {
+                        if let Some(ref mut search) = term.search {
+                            let has_matches = !search.matches.is_empty();
+
+                            match raw.keysym {
+                                // Escape: End search
+                                xkbcommon::xkb::keysyms::KEY_Escape => {
+                                    term.end_search();
+                                    info!("Search mode ended");
+                                }
+                                // Enter: Execute search
+                                xkbcommon::xkb::keysyms::KEY_Return
+                                | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
+                                    term.execute_search();
+                                    term.scroll_to_current_match();
+                                    // If in copy mode, end search and move cursor to match position
+                                    if term.copy_mode.is_some() {
+                                        if let Some(ref s) = term.search {
+                                            if !s.matches.is_empty() {
+                                                let (abs_row, start_col, _) =
+                                                    s.matches[s.current_match];
+                                                let scrollback_len = term.grid.scrollback_len();
+                                                // Convert to display coordinates
+                                                if abs_row >= scrollback_len {
+                                                    let display_row = abs_row - scrollback_len;
+                                                    if let Some(ref mut cm) = term.copy_mode {
+                                                        cm.cursor_row = display_row;
+                                                        cm.cursor_col = start_col;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        term.end_search();
+                                    }
+                                }
+                                // Backspace: Delete one character
+                                xkbcommon::xkb::keysyms::KEY_BackSpace => {
+                                    search.query.pop();
+                                    // Clear matches when query changes
+                                    search.matches.clear();
+                                }
+                                // n / N: Move between matches (only after search executed)
+                                xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
+                                    if has_matches =>
+                                {
+                                    if shift {
+                                        search.prev_match();
+                                    } else {
+                                        search.next_match();
+                                    }
+                                    term.scroll_to_current_match();
+                                }
+                                // Normal character: Add to query
+                                _ => {
+                                    if !raw.utf8.is_empty() && !ctrl {
+                                        search.query.push_str(&raw.utf8);
+                                        // Clear matches when query changes
+                                        search.matches.clear();
+                                    }
+                                }
+                            }
+                        }
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Font size increase (configurable)
+                    // Font size change (increase / decrease / reset)
+                    let font_size_change = if kb_font_increase.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        Some(font_size_delta + 2)
+                    } else if kb_font_decrease.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        Some(font_size_delta - 2)
+                    } else if kb_font_reset.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let Some(new_delta) = font_size_change {
+                        let bounded_delta = new_delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
+                        if font_size_delta == bounded_delta { continue; }
+                        font_size_delta = bounded_delta;
+                        let new_size = (base_font_size as f32 + font_size_delta as f32)
+                            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                        let (new_cell_w, new_cell_h) = glyph_atlas.resize(new_size);
+                        cell_w = new_cell_w.max(1.0);
+                        cell_h = new_cell_h.max(1.0);
+                        grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
+                        grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
+                        // Resize all panes in all tabs
+                        let _ = term;
+                        available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
+                        tab_mgr.relayout_all(available_rect);
+                        tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
+                        // Set cell size for all panes in all tabs
+                        for tab in &mut tab_mgr.tabs {
+                            for pane in tab.panes.values_mut() {
+                                pane.terminal.set_cell_size(cell_w as u32, cell_h as u32);
+                            }
+                        }
+                        emoji_atlas.resize(cell_h as u32);
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+
+                    // Text selection keybinds (configurable, default: Shift+Arrow/Home/End).
+                    // Full-screen apps (Neovim, Emacs, less, ...) run on the
+                    // alternate screen and use these keys for their own selection,
+                    // so pass them through there; copy mode still works.
+                    let selection_move = if term.grid.is_alternate_screen() {
+                        None
+                    } else {
+                        [
+                            (&kb_select_left, SelectionMove::Left),
+                            (&kb_select_right, SelectionMove::Right),
+                            (&kb_select_up, SelectionMove::Up),
+                            (&kb_select_down, SelectionMove::Down),
+                            (&kb_select_home, SelectionMove::Home),
+                            (&kb_select_end, SelectionMove::End),
+                        ]
+                        .into_iter()
+                        .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
+                        .map(|(_, movement)| movement)
+                    };
+
+                    if let Some(movement) = selection_move {
+                        handle_selection_key(term, movement, grid_cols);
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Clear selection on non-modified key input. A modifier
+                    // pressed alone (e.g. Ctrl before Shift when typing the copy
+                    // chord) is not input and must keep the selection.
+                    if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
+                        term.selection = None;
+                        needs_redraw = true;
+                    }
+
+                    // Process keys: send to fcitx5 if connected, otherwise directly to PTY
+                    if let Some(ime) = pane_ime {
+                        if !ime.send_key(input::ime::ImeKeyEvent {
+                            keysym: raw.keysym,
+                            keycode: raw.keycode,
+                            state: raw.xkb_state,
+                            is_release: false,
+                        }) {
+                            pending_input.push_front(event);
+                            break;
+                        }
+                    } else {
+                        // Send directly to PTY when IME client is unavailable
+                        let sym = xkbcommon::xkb::Keysym::new(raw.keysym);
+                        let kb_config = input::KeyboardConfig {
+                            application_cursor_keys: term.grid.modes.application_cursor_keys,
+                            modify_other_keys: term.grid.keyboard.modify_other_keys,
+                            kitty_flags: term.grid.keyboard.kitty_flags,
+                            key_action: raw.action,
+                        };
+                        let bytes = input::keysym_to_bytes_with_mods(
+                            sym,
+                            &raw.utf8,
+                            raw.mods_ctrl,
+                            raw.mods_alt,
+                            raw.mods_shift,
+                            &kb_config,
+                        );
+                        if !bytes.is_empty() {
+                            let _ = term.write_to_pty(&bytes);
+                        }
+                    }
+                    continue;
+                }
+
+                let input::evdev::InputEvent::Mouse(ref mouse) = event else { continue };
+                // The app receives every motion sample. Only the last consecutive
+                // position can be displayed by the hardware cursor.
+                let more_motion = matches!(pending_input.front(),
+                    Some(input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
                 // Notification panel mouse handling (modal)
                 if notification_panel_open {
                     let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
@@ -3434,7 +3541,7 @@ Make sure seatd/logind is running and you're on an active VT."
                             mouse_y = *y;
                             if let Some(ref hc) = hw_cursor {
                                 let (x, y) = display_config.cursor_position(mouse_x, mouse_y);
-                                hc.move_to(x, y);
+                                if !more_motion { hc.move_to(x, y); }
                             } else {
                                 needs_redraw = true;
                             }
@@ -3494,6 +3601,8 @@ Make sure seatd/logind is running and you're on an active VT."
                     }
                 }
 
+                let last_col = term.grid.cols().saturating_sub(1);
+                let last_row = term.grid.rows().saturating_sub(1);
                 match mouse {
                     input::MouseEvent::ButtonPress { button, x, y } => {
                         // Account for terminal margin when converting to cell coordinates
@@ -3502,8 +3611,8 @@ Make sure seatd/logind is running and you're on an active VT."
 
                         // Ctrl+Left click: Copy URL to clipboard
                         if ctrl_pressed && *button == input::BTN_LEFT {
-                            let clamped_row = row.min(grid_rows.saturating_sub(1));
-                            let clamped_col = col.min(grid_cols.saturating_sub(1));
+                            let clamped_row = row.min(last_row);
+                            let clamped_col = col.min(last_col);
                             if let Some(url) = term.detect_url_at(clamped_row, clamped_col) {
                                 term.copy_url_to_clipboard(&url);
                                 // Visual feedback with bell flash
@@ -3542,8 +3651,8 @@ Make sure seatd/logind is running and you're on an active VT."
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_press(
                                 btn,
-                                col.min(grid_cols.saturating_sub(1)),
-                                row.min(grid_rows.saturating_sub(1)),
+                                col.min(last_col),
+                                row.min(last_row),
                                 pixel_coords,
                             );
                             mouse_button_held = Some(btn);
@@ -3562,8 +3671,8 @@ Make sure seatd/logind is running and you're on an active VT."
                             last_click_col = col;
                             last_click_row = row;
 
-                            let clamped_row = row.min(grid_rows.saturating_sub(1));
-                            let clamped_col = col.min(grid_cols.saturating_sub(1));
+                            let clamped_row = row.min(last_row);
+                            let clamped_col = col.min(last_col);
 
                             match click_count {
                                 2 => {
@@ -3605,16 +3714,16 @@ Make sure seatd/logind is running and you're on an active VT."
                         if mouse_selecting {
                             // Dragging: Update selection range
                             if let Some(ref mut sel) = term.selection {
-                                sel.end_row = row.min(grid_rows.saturating_sub(1));
-                                sel.end_col = col.min(grid_cols.saturating_sub(1));
+                                sel.end_row = row.min(last_row);
+                                sel.end_col = col.min(last_col);
                             }
                             needs_redraw = true;
                         } else if term.mouse_mode_enabled() && mouse_forced_local == 0 {
                             // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_move(
-                                col.min(grid_cols.saturating_sub(1)),
-                                row.min(grid_rows.saturating_sub(1)),
+                                col.min(last_col),
+                                row.min(last_row),
                                 mouse_button_held,
                                 pixel_coords,
                             );
@@ -3624,7 +3733,7 @@ Make sure seatd/logind is running and you're on an active VT."
                         // Hardware cursor: update position directly (no frame render needed)
                         if let Some(ref hc) = hw_cursor {
                             let (x, y) = display_config.cursor_position(mouse_x, mouse_y);
-                            hc.move_to(x, y);
+                            if !more_motion { hc.move_to(x, y); }
                         } else {
                             needs_redraw = true;
                         }
@@ -3649,8 +3758,8 @@ Make sure seatd/logind is running and you're on an active VT."
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_release(
                                 btn,
-                                col.min(grid_cols.saturating_sub(1)),
-                                row.min(grid_rows.saturating_sub(1)),
+                                col.min(last_col),
+                                row.min(last_row),
                                 pixel_coords,
                             );
                         } else if *button == input::BTN_LEFT {
@@ -3672,7 +3781,7 @@ Make sure seatd/logind is running and you're on an active VT."
                         }
                         mouse_button_held = None;
                     }
-                    input::MouseEvent::Scroll { delta, x, y } => {
+                    input::MouseEvent::Scroll { delta, notches, x, y } => {
                         // Account for terminal margin when converting to cell coordinates
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
@@ -3681,29 +3790,23 @@ Make sure seatd/logind is running and you're on an active VT."
                         // (xterm sends wheel events even in X10 mode)
                         let use_mouse_wheel = term.mouse_mode_enabled();
 
+                        if term.wheel_remainder.0 != use_mouse_wheel {
+                            term.wheel_remainder = (use_mouse_wheel, 0.0);
+                        }
+                        let amount = if use_mouse_wheel { *notches } else { *delta };
+                        if !amount.is_finite() { continue; }
+                        term.wheel_remainder.1 += amount;
+                        let steps = term.wheel_remainder.1.trunc().clamp(-1024.0, 1024.0) as i32;
+                        term.wheel_remainder.1 = term.wheel_remainder.1.fract();
                         if use_mouse_wheel {
-                            let d = if *delta < 0.0 { -1i8 } else { 1i8 };
-                            let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
-                            let _ = term.send_mouse_wheel(
-                                d,
-                                col.min(grid_cols.saturating_sub(1)),
-                                row.min(grid_rows.saturating_sub(1)),
-                                pixel_coords,
-                            );
-                        } else {
-                            // Scroll accumulation (negative=up/history, positive=down/live)
-                            scroll_accum += delta;
-                            // Execute scroll when accumulated to 1 line
-                            while scroll_accum >= 1.0 {
-                                term.scroll_forward(1);
-                                scroll_accum -= 1.0;
-                                needs_redraw = true;
+                            let pixel = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
+                            for _ in 0..steps.unsigned_abs() {
+                                let _ = term.send_mouse_wheel(steps.signum() as i8, col.min(last_col), row.min(last_row), pixel);
                             }
-                            while scroll_accum <= -1.0 {
-                                term.scroll_back(1);
-                                scroll_accum += 1.0;
-                                needs_redraw = true;
-                            }
+                        } else if steps != 0 {
+                            if steps > 0 { term.scroll_forward(steps as usize); }
+                            else { term.scroll_back(steps.unsigned_abs() as usize); }
+                            needs_redraw = true;
                         }
                     }
                     input::MouseEvent::Gesture(action) => {
@@ -3732,7 +3835,9 @@ Make sure seatd/logind is running and you're on an active VT."
                                 } else {
                                     font_size_delta - 2
                                 };
-                                font_size_delta = new_delta;
+                                let bounded_delta = new_delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
+                        if font_size_delta == bounded_delta { continue; }
+                        font_size_delta = bounded_delta;
                                 let new_size = (base_font_size as f32 + font_size_delta as f32)
                                     .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                                 let (new_cell_w, new_cell_h) = glyph_atlas.resize(new_size);
@@ -3741,6 +3846,7 @@ Make sure seatd/logind is running and you're on an active VT."
                                 grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
                                 grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
                                 let _ = term;
+                                available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
                                 tab_mgr.relayout_all(available_rect);
                                 tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
                                 for tab in &mut tab_mgr.tabs {
@@ -3756,139 +3862,61 @@ Make sure seatd/logind is running and you're on an active VT."
                     }
                 }
             }
-
-            // After input events, tight-poll for a few iterations to catch
-            // PTY responses (keystroke echo) without sleeping 8ms
-            if !key_events.is_empty() || !mouse_events.is_empty() {
-                tight_poll_remaining = 2;
-            }
         }
 
-        // IME lazy connect: retry if fcitx5 wasn't available at startup
-        // When running as root (systemd), fcitx5 needs to be started as the
-        // logged-in user. We detect the user from the PTY child's UID.
-        if let Some(retry_time) = ime_retry_at {
-            if std::time::Instant::now() >= retry_time {
-                // Start fcitx5 only once; after that just retry connection
-                if !fcitx5_launched {
-                    // Root login — fcitx5 cannot run as root, stop retrying
-                    if term.logged_in_uid() == Some(0) {
-                        info!("IME: root login, fcitx5 not supported, disabling IME");
-                        ime_retry_at = None;
-                        continue;
-                    }
-                    fcitx5_launched =
-                        input::ime::start_fcitx5_as_user(term.logged_in_uid());
-                    if !fcitx5_launched {
-                        // User not yet logged in — retry later
-                        ime_retry_at =
-                            Some(std::time::Instant::now() + Duration::from_secs(10));
-                        continue;
-                    }
+        if let Some((id, uid, job)) = pending_ime.take_if(|(_,_,job)| job.is_finished()) {
+            if let Ok(result) = job.join() {
+                if let Some(bus) = result.bus {
+                    ime_buses.insert(uid, bus);
+                } else if result.client.is_err() && !ime_states.values().any(|s| s.uid == uid && s.client.as_ref().is_some_and(|ic| !ic.disconnected())) {
+                    ime_buses.remove(&uid);
                 }
-                match input::ime::ImeClient::try_new() {
-                    Ok(c) => {
-                        info!("fcitx5 IME connected (deferred)");
-                        ime_client = Some(c);
-                        ime_retry_at = None;
-                    }
-                    Err(e) => {
-                        info!("fcitx5 IME retry failed: {}", e);
-                        ime_retry_at =
-                            Some(std::time::Instant::now() + Duration::from_secs(10));
+                if let Some(state) = ime_states.get_mut(&id) {
+                    match result.client {
+                        Ok(client) => { state.uid = uid; state.client = Some(client); }
+                        Err(e) => { info!("IME connection deferred: {e}"); }
                     }
                 }
             }
         }
-
-        // Process IME events
-        if let Some(ref ime) = ime_client {
-            for event in ime.poll_events() {
-                match event {
-                    input::ime::ImeEvent::Commit(text) => {
-                        info!("IME Commit: {:?}", text);
-                        // Mark cursor row dirty before clearing preedit (for FBO cache)
-                        term.grid.mark_dirty(term.grid.cursor_row);
-                        let _ = term.write_to_pty(text.as_bytes());
-                        preedit.clear();
-                        candidate_state = None;
-                        needs_redraw = true;
-                    }
-                    input::ime::ImeEvent::Preedit { segments, cursor } => {
-                        let pe_text: String = segments.iter().map(|s| s.text.as_str()).collect();
-                        let formats: Vec<i32> = segments.iter().map(|s| s.format).collect();
-                        trace!(
-                            "IME Preedit: {:?} formats={:?} cursor={}",
-                            pe_text,
-                            formats,
-                            cursor
-                        );
-                        preedit.segments = segments;
-                        preedit.cursor = cursor;
-                        needs_redraw = true;
-                    }
-                    input::ime::ImeEvent::PreeditClear => {
-                        trace!("IME PreeditClear");
-                        // Mark cursor row dirty before clearing preedit (for FBO cache)
-                        term.grid.mark_dirty(term.grid.cursor_row);
-                        preedit.clear();
-                        needs_redraw = true;
-                    }
-                    input::ime::ImeEvent::ForwardKey {
-                        keysym,
-                        state,
-                        is_release,
-                    } => {
-                        if !is_release {
-                            // Extract modifiers from xkb state
-                            let mods_ctrl = (state & XKB_MOD_CONTROL) != 0;
-                            let mods_alt = (state & XKB_MOD_ALT) != 0;
-                            let mods_shift = (state & XKB_MOD_SHIFT) != 0;
-
-                            let sym = xkbcommon::xkb::Keysym::new(keysym);
-                            // keysym_to_utf8 may contain NUL terminator, filter it out
-                            let utf8_raw = xkbcommon::xkb::keysym_to_utf8(sym);
-                            let utf8: String = utf8_raw.chars().filter(|&c| c != '\0').collect();
-                            let kb_config = input::KeyboardConfig {
-                                application_cursor_keys: term.grid.modes.application_cursor_keys,
-                                modify_other_keys: term.grid.keyboard.modify_other_keys,
-                                kitty_flags: term.grid.keyboard.kitty_flags,
-                                key_action: input::KeyAction::Press, // IME passthrough is always press
-                            };
-                            let bytes = input::keysym_to_bytes_with_mods(
-                                sym, &utf8, mods_ctrl, mods_alt, mods_shift, &kb_config,
-                            );
-                            // Filter NUL bytes from result as well
-                            let bytes: Vec<u8> = bytes.into_iter().filter(|&b| b != 0).collect();
-                            if !bytes.is_empty() {
-                                let _ = term.write_to_pty(&bytes);
-                                needs_redraw = true;
-                            }
-                        }
-                    }
-                    input::ime::ImeEvent::UpdateCandidates(state) => {
-                        trace!(
-                            "IME Candidates: {} items, selected={}",
-                            state.candidates.len(),
-                            state.selected_index
-                        );
-                        candidate_state = Some(state);
-                        needs_redraw = true;
-                    }
-                    input::ime::ImeEvent::ClearCandidates => {
-                        trace!("IME ClearCandidates");
-                        // Mark all rows dirty to clear candidate window from FBO cache
-                        term.grid.mark_all_dirty();
-                        candidate_state = None;
-                        needs_redraw = true;
-                    }
+        let state = ime_states.entry(current_active_pid).or_default();
+        if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
+            && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
+            let uid = if is_root { term.logged_in_uid() } else { None };
+            let retry = state.next_attempt.is_some();
+            state.next_attempt = Some(Instant::now() + Duration::from_secs(if is_root && uid.is_none() { 1 } else { 5 }));
+            if (!is_root || uid.is_some()) && term.ime_foreground_allowed(uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw())) {
+                let address = ime_buses.get(&uid).map(|bus| bus.address.clone()).or_else(|| dbus_addr.clone());
+                match input::ime::connect_in_background(uid, address, retry && !ime_buses.contains_key(&uid)) {
+                    Ok(job) => pending_ime = Some((current_active_pid, uid, job)),
+                    Err(e) => warn!("Cannot start IME connection: {e}"),
                 }
             }
         }
+        let _ = term;
+        ime_states.retain(|id, state| {
+            let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
+            if !cfg.terminal.ime { return false; }
+            let focused = *id == current_active_pid;
+            if apply_ime_events(&mut pane.terminal, state, focused, is_root) && focused {
+                needs_redraw = true;
+            }
+            true
+        });
+        if !cfg.terminal.ime {
+            ime_buses.clear();
+        } else if is_root && !ime_buses.is_empty() && Instant::now() >= next_ime_cleanup {
+            next_ime_cleanup = Instant::now() + Duration::from_secs(5);
+            let owners: std::collections::HashSet<_> = tab_mgr.tabs.iter().flat_map(|t| t.panes.values())
+                .filter_map(|p| p.terminal.logged_in_uid()).collect();
+            ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
+        }
+        let overlay = ime_states.entry(current_active_pid).or_default();
+        let preedit = &overlay.preedit;
+        let candidate_state = &overlay.candidates;
 
         // Process PTY output for all panes in all tabs (prevents buffer overflow)
-        let _ = term;
-        let any_pty_output = tab_mgr.process_all_pty();
+        let (focused_output, visible_output) = tab_mgr.process_all_pty();
         // Update tab title from active pane's window title (OSC 0/2)
         let new_title = tab_mgr.active_tab().active_pane().terminal.grid.window_title.clone();
         if let Some(title) = new_title {
@@ -3896,24 +3924,9 @@ Make sure seatd/logind is running and you're on an active VT."
         }
         let term = tab_mgr.active_terminal_mut();
 
-        if any_pty_output {
-            // Synchronized Update: defer rendering while mode 2026 is active
-            if term.grid.modes.synchronized_update {
-                sync_update_pending = true;
-                if sync_update_deadline.is_none() {
-                    sync_update_deadline =
-                        Some(std::time::Instant::now() + Duration::from_millis(500));
-                }
-                // needs_redraw stays false -> skip FBO rendering
-            } else {
-                needs_redraw = true;
-                // Sync update ended -> flush pending changes
-                if sync_update_pending {
-                    sync_update_pending = false;
-                    sync_update_deadline = None;
-                }
-            }
+        needs_redraw |= visible_output;
 
+        if focused_output {
             // Return to live position on new output
             term.scroll_to_bottom();
             // Clear selection on new output, except during a mouse drag on
@@ -3929,14 +3942,15 @@ Make sure seatd/logind is running and you're on an active VT."
             // Start flash if bell notification
             if term.grid.bell_triggered {
                 term.grid.bell_triggered = false;
+                needs_redraw = true;
                 bell_flash_until =
                     Some(std::time::Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
             }
 
             // Detect new notifications and create toast entries (skip when muted)
             let current_seq = term.notification_seq;
-            if current_seq > last_notification_seq && !notification_muted {
-                let new_count = (current_seq - last_notification_seq) as usize;
+            if current_seq > term.last_notification_seq && !notification_muted {
+                let new_count = (current_seq - term.last_notification_seq) as usize;
                 let now = std::time::Instant::now();
                 // New notifications are at the tail of the deque
                 let len = term.notifications.len();
@@ -3944,6 +3958,7 @@ Make sure seatd/logind is running and you're on an active VT."
                 for i in start..len {
                     if let Some(notif) = term.notifications.get(i) {
                         toast_notifications.push(ToastEntry {
+                            owner: if is_root { term.logged_in_uid() } else { None },
                             title: notif.title.clone(),
                             body: notif.body.clone(),
                             urgency: notif.urgency,
@@ -3958,32 +3973,34 @@ Make sure seatd/logind is running and you're on an active VT."
                 }
                 needs_redraw = true;
             }
-            last_notification_seq = current_seq;
+            term.last_notification_seq = current_seq;
+        }
+
+        if let Some(job) = screenshot_job.take_if(|job| job.is_finished()) {
+            match job.join() {
+                Ok(Ok(())) => {
+                    bell_flash_until = Some(Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
+                    needs_redraw = true;
+                }
+                Ok(Err(e)) => warn!("Screenshot save failed: {e}"),
+                Err(_) => warn!("Screenshot worker exited unexpectedly"),
+            }
+            needs_redraw |= screenshot_request.is_some();
         }
 
         // Expire old toast notifications
         {
             let now = std::time::Instant::now();
-            let had_toasts = !toast_notifications.is_empty();
+            let previous_count = toast_notifications.len();
             toast_notifications.retain(|t| now < t.show_until);
-            if had_toasts && toast_notifications.is_empty() {
+            if toast_notifications.len() != previous_count {
                 needs_redraw = true; // Redraw to clear expired toasts
             }
         }
 
-        // Continue redraw if toasts or progress bar are visible
-        if !toast_notifications.is_empty() || term.active_progress.is_some() {
+        if bell_flash_until.is_some_and(|until| Instant::now() >= until) {
+            bell_flash_until = None;
             needs_redraw = true;
-        }
-
-        // Continue redraw if bell flash is active
-        if let Some(until) = bell_flash_until {
-            if std::time::Instant::now() < until {
-                needs_redraw = true;
-            } else {
-                bell_flash_until = None;
-                needs_redraw = true; // Redraw once more to clear the flash
-            }
         }
 
         // Focus events are sent when VT switch signals are processed above
@@ -3991,37 +4008,93 @@ Make sure seatd/logind is running and you're on an active VT."
 
         // IME auto-switch removed - user controls via fcitx5's Ctrl+Space
 
-        // Synchronized Update timeout (500ms safety)
-        if let Some(deadline) = sync_update_deadline {
-            if std::time::Instant::now() >= deadline {
-                needs_redraw = true;
-                sync_update_pending = false;
-                sync_update_deadline = None;
-                log::debug!("Synchronized update timeout, forcing redraw");
+        let _ = term;
+        // === Advance image animations ===
+        {
+            let now = std::time::Instant::now();
+            let tab = tab_mgr.active_tab_mut();
+            for pane in tab.panes.values_mut() {
+                let term = &mut pane.terminal;
+                let mut any_advanced = false;
+                for image in term.images.values_mut() {
+                    if image.advance_animation(now) {
+                        term.dirty_image_ids.insert(image.id);
+                        any_advanced = true;
+                    }
+                }
+                if any_advanced {
+                    term.grid.mark_all_dirty();
+                    needs_redraw = true;
+                }
             }
         }
 
-        // Sleep briefly if no changes (reduce CPU load)
-        if !needs_redraw {
+        // Keep the existing timer cadence for IME events, key repeats and overlays.
+        if present_retry.is_some_and(|at| Instant::now() >= at) {
+            present_retry = None;
+            needs_redraw = true;
+        }
+        if !needs_redraw || present_retry.is_some() {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
                 break;
             }
-            if tight_poll_remaining > 0 {
-                // After recent input: skip sleep, loop immediately to catch PTY echo
-                tight_poll_remaining -= 1;
-            } else {
-                std::thread::sleep(Duration::from_millis(8));
+            idle_fds.clear();
+            #[cfg(target_os = "linux")]
+            {
+                idle_fds.extend(config_watchers.iter().map(|watcher| read_pollfd(watcher.fd())));
+                if let Some(monitor) = &hotplug_monitor { idle_fds.push(read_pollfd(monitor.as_raw_fd())); }
             }
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if let Some(seat) = &seat_session {
+                if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
+            }
+            idle_fds.extend(ime_states.values().filter_map(|state| state.client.as_ref())
+                .map(|ime| read_pollfd(ime.wake_fd())));
+            if let Some(kb) = &evdev_keyboard {
+                idle_fds.push(read_pollfd(kb.fd()));
+            } else if keyboard.is_some() {
+                idle_fds.push(read_pollfd(libc::STDIN_FILENO));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(vt) = &vt_switcher {
+                idle_fds.push(read_pollfd(vt.as_raw_fd()));
+            }
+            poll_terminals(&mut idle_fds, &tab_mgr);
+            let now = Instant::now();
+            let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
+            for when in [present_retry, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+                         toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
+                deadline = deadline.min(when);
+            }
+            for (index, tab) in tab_mgr.tabs.iter().enumerate() {
+                for pane in tab.panes.values() {
+                    if pane.terminal.has_buffered_output() { deadline = now; }
+                    if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
+                    if index == tab_mgr.active_tab {
+                        if let Some(at) = pane.terminal.images.animation_deadline() { deadline = deadline.min(at); }
+                    }
+                }
+            }
+            if pending_ime.is_some() || screenshot_job.is_some() || !pending_input.is_empty() {
+                deadline = deadline.min(now + Duration::from_millis(8));
+            }
+            wait_for_activity(&mut idle_fds, deadline);
             continue;
         }
-        tight_poll_remaining = 0;
         needs_redraw = false;
+        let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
+        if recycled_atlas {
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+        }
 
         // Drop the active terminal borrow before rendering
         // (We'll re-borrow per-pane for multi-pane rendering)
-        let _ = term;
-
+        image_renderer.sync_textures(gl, |pane, id| {
+            tab_mgr.tabs.iter().find_map(|tab| tab.panes.get(&pane::PaneId(pane)))
+                .filter(|pane| pane.terminal.images.contains(id))
+                .map(|pane| pane.terminal.dirty_image_ids.contains(&id))
+        });
         // Render screen to FBO
         // Use OSC 11 dynamic background if set, otherwise config background
         let bg_color = {
@@ -4038,30 +4111,13 @@ Make sure seatd/logind is running and you're on an active VT."
         // Bind FBO for rendering
         fbo.bind(gl);
 
-        // === Advance image animations ===
-        {
-            let now = std::time::Instant::now();
-            let tab = tab_mgr.active_tab_mut();
-            for pane in tab.panes.values_mut() {
-                let term = &mut pane.terminal;
-                let mut any_advanced = false;
-                for image in term.images.values_mut() {
-                    if image.advance_animation(now) {
-                        term.dirty_image_ids.push(image.id);
-                        any_advanced = true;
-                    }
-                }
-                if any_advanced {
-                    term.grid.mark_all_dirty();
-                    needs_redraw = true;
-                }
-            }
-        }
-
         // Multi-pane: check if we have multiple panes
         let multi_pane = tab_mgr.active_tab().pane_count() > 1
             && tab_mgr.active_tab().zoomed_pane.is_none();
 
+        for (id, pane) in &mut tab_mgr.active_tab_mut().panes {
+            pane.terminal.invalidate_highlights(*id == current_active_pid);
+        }
         // Check if any pane has dirty content requiring FBO re-render
         let any_content_dirty = if multi_pane {
             tab_mgr.active_tab().panes.values()
@@ -4069,12 +4125,6 @@ Make sure seatd/logind is running and you're on an active VT."
         } else {
             true // single-pane handles its own dirty tracking
         };
-
-        // When multi-pane, only clear FBO if any pane has dirty content
-        // (otherwise keep cached FBO from previous frame)
-        if multi_pane && any_content_dirty {
-            fbo.clear(gl, bg_color.0, bg_color.1, bg_color.2, 1.0);
-        }
 
         // === Full rendering pipeline for all panes ===
         // Compute pane-aware margins and capture border/tab info before borrowing term
@@ -4106,47 +4156,19 @@ Make sure seatd/logind is running and you're on an active VT."
         } else {
             Vec::new()
         };
-        // If FBO was cleared in multi-pane mode, force full re-render of all panes
-        // (FBO clear wiped cached content, so all rows must be redrawn)
-        if multi_pane && any_content_dirty {
-            let tab = tab_mgr.active_tab_mut();
-            for pane in tab.panes.values_mut() {
-                pane.terminal.grid.mark_all_dirty();
+        frame_layout.clear();
+        let tab = tab_mgr.active_tab();
+        for pane in tab.panes.values() {
+            if multi_pane || pane.id == current_active_pid {
+                frame_layout.push((pane.id, pane.rect));
             }
         }
-
-        // Overlays that require full FBO clear (dynamic content that doesn't use dirty tracking)
-        // Note: toast notifications and progress bar are drawn outside FBO, so excluded here
-        let has_overlays = {
-            let term = tab_mgr.active_terminal();
-            term.selection.is_some()
-                || search_mode
-                || term.copy_mode.is_some()
-                || !preedit.is_empty()  // IME preedit changes without dirty tracking
-                || candidate_state.is_some() // IME candidate window
-                || notification_panel_open
-        };
-
-        // Force full clear when overlays just disappeared (FBO still has old overlay content)
-        let overlays_just_cleared = prev_had_overlays && !has_overlays;
-        prev_had_overlays = has_overlays;
-
-        // Clear FBO: full clear when overlays active/just-cleared or all dirty, otherwise only dirty rows
-        // (Skip if already cleared for multi-pane)
-        if !multi_pane {
-            let term = tab_mgr.active_terminal();
-            if term.grid.is_all_dirty() || has_overlays || overlays_just_cleared {
-                fbo.clear(gl, bg_color.0, bg_color.1, bg_color.2, 1.0);
-            } else if term.has_dirty_rows() {
-                for row in 0..term.grid.rows() {
-                    if term.grid.is_row_dirty(row) {
-                        fbo.clear_rows(
-                            gl, row, row, cell_h, margin_y, display_config.rotation,
-                            bg_color.0, bg_color.1, bg_color.2,
-                        );
-                    }
-                }
-            }
+        frame_layout.sort_unstable_by_key(|item| item.0.0);
+        let full_clear = frame_layout != previous_layout || previous_background != Some(bg_color);
+        previous_background = Some(bg_color);
+        std::mem::swap(&mut previous_layout, &mut frame_layout);
+        if full_clear {
+            fbo.clear(gl, bg_color.0, bg_color.1, bg_color.2, 1.0);
         }
 
         // Build pane render list: inactive panes first, active pane last
@@ -4183,7 +4205,27 @@ Make sure seatd/logind is running and you're on an active VT."
         let tab = tab_mgr.active_tab();
         let pane = &tab.panes[&render_pane_id];
         let term = &pane.terminal;
+        let mut placeholder_tiles = Vec::new();
         let grid = &term.grid;
+        if term.is_synchronized_update() { continue; }
+        let pane_dirty = grid.has_dirty_rows();
+        if !full_clear && !pane_dirty { continue; }
+        // A placement can blend over multiple rows. Redraw that pane together.
+        let partial_render = !full_clear && !grid.is_all_dirty() && grid.image_placements.is_empty();
+        if !full_clear {
+            let rect = pane.rect;
+            if partial_render {
+                let mut rows = grid.dirty_row_indices().peekable();
+                while let Some(first) = rows.next() {
+                    let mut end = first + 1;
+                    while rows.next_if_eq(&end).is_some() { end += 1; }
+                    fbo.clear_region(gl, rect.x, rect.y + first as f32 * cell_h, rect.width,
+                        (end - first) as f32 * cell_h, display_config.rotation, bg_color);
+                }
+            } else {
+                fbo.clear_region(gl, rect.x, rect.y, rect.width, rect.height, display_config.rotation, bg_color);
+            }
+        }
 
         text_renderer.begin();
         text_renderer.set_bg_color(bg_color.0, bg_color.1, bg_color.2);
@@ -4225,9 +4267,18 @@ Make sure seatd/logind is running and you're on an active VT."
             }
         };
 
+        let mut last_luma = [([f32::NAN; 3], 0.0); 2];
+        let mut luma = |slot: usize, color: &[f32]| {
+            let rgb = [color[0], color[1], color[2]];
+            if last_luma[slot].0 != rgb {
+                last_luma[slot] = (rgb, 0.2126 * srgb_to_linear(rgb[0])
+                    + 0.7152 * srgb_to_linear(rgb[1]) + 0.0722 * srgb_to_linear(rgb[2]));
+            }
+            last_luma[slot].1
+        };
         // Determine if partial rendering is possible (no overlays active)
         // When overlays are active, we must render all rows for correctness
-        let partial_render = is_active && !has_overlays && !overlays_just_cleared && !grid.is_all_dirty();
+
 
         // === Pass 1: Background color (run-length encoded) ===
         // Selection is blended into background here (not in separate pass)
@@ -4387,9 +4438,10 @@ Make sure seatd/logind is running and you're on an active VT."
 
         // === Pass 1.6: Search match highlight (one rect per match) ===
         // Only show search highlights on the active pane
-        if is_active && search_mode {
+        if is_active && term.search.is_some() {
             let current_match = term.current_search_match();
             for row in 0..grid.rows() {
+                if partial_render && !grid.is_row_dirty(row) { continue; }
                 let matches = term.get_search_matches_for_display_row(row);
                 for &(start_col, end_col, match_idx) in matches {
                     let clamped_end = end_col.min(grid.cols());
@@ -4426,7 +4478,7 @@ Make sure seatd/logind is running and you're on an active VT."
                 .and_then(|s| s.cols_for_row(row, max_cols));
 
             // Pre-compute search matches for this row (active pane only)
-            let row_search_matches = if is_active && search_mode {
+            let row_search_matches = if is_active && term.search.is_some() {
                 term.get_search_matches_for_display_row(row)
             } else {
                 &[][..]
@@ -4436,13 +4488,7 @@ Make sure seatd/logind is running and you're on an active VT."
             // Build shaped glyph map for this row (ligature detection)
             // Only shape when not scrolling back (scroll_offset == 0)
             let shaped_glyphs = if term.scroll_offset == 0 {
-                if let (Some(ref mut shaper), Some(ref fontdue_font)) =
-                    (&mut text_shaper, &font_main_fontdue)
-                {
-                    Some(shaper.shape_line(grid, row, fontdue_font))
-                } else {
-                    None
-                }
+                text_shaper.as_mut().map(|shaper| shaper.shape_line(grid, row))
             } else {
                 None
             };
@@ -4675,6 +4721,10 @@ Make sure seatd/logind is running and you're on an active VT."
                 // Check INVERSE for decorations
                 let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
 
+                if cell.attrs.contains(terminal::grid::CellAttrs::BLINK) && !text_blink_visible {
+                    continue;
+                }
+
                 // Overline rendering (CSI 53 m) — skip if HIDDEN
                 if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE)
                     && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
@@ -4696,7 +4746,7 @@ Make sure seatd/logind is running and you're on an active VT."
                 let first_ch = grapheme.chars().next().unwrap_or(' ');
 
                 // Box-drawing characters: draw programmatically for pixel-perfect alignment
-                {
+                if ('─'..='╿').contains(&first_ch) {
                     let mut fg = if is_inverse {
                         effective_bg(&cell.bg)
                     } else {
@@ -4734,7 +4784,7 @@ Make sure seatd/logind is running and you're on an active VT."
                         _ => 0,
                     };
                     // Decode placement ID from underline color
-                    let _placement_id = match cell.underline_color {
+                    let placement_id = match cell.underline_color {
                         Some(terminal::grid::Color::Rgb(r, g, b)) => {
                             ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
                         }
@@ -4751,25 +4801,17 @@ Make sure seatd/logind is running and you're on an active VT."
                         .unwrap_or(0);
 
                     // Find the image and draw the appropriate tile
-                    if image_id > 0 {
-                        if let Some(image) = term.images.get(image_id) {
-                            let key = gpu::image_key(render_pane_id.0, image_id);
-                            if !image_renderer.has_texture(key) {
-                                image_renderer.upload_image(gl, key, image);
-                            }
-                            // Find virtual placement for size info
-                            let vp = grid.image_placements.iter().find(|p| {
-                                p.id == image_id && p.is_virtual
-                            });
-                            let (total_cols, total_rows) = vp
-                                .map(|p| (p.width_cells.max(1), p.height_cells.max(1)))
-                                .unwrap_or((1, 1));
-                            // Calculate source rectangle (UV coords)
-                            let u0 = img_col as f32 / total_cols as f32;
-                            let v0 = img_row as f32 / total_rows as f32;
-                            let u1 = (img_col + 1) as f32 / total_cols as f32;
-                            let v1 = (img_row + 1) as f32 / total_rows as f32;
-                            image_renderer.draw_uv(key, x, y, cell_w, cell_h, u0, v0, u1, v1);
+                    if image_id > 0 && term.images.contains(image_id) {
+                        let key = gpu::image_key(render_pane_id.0, image_id);
+                        let virtual_placement = grid.image_placements.iter().find(|p| {
+                            p.id == image_id && p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
+                        });
+                        if let Some(p) = virtual_placement {
+                            let cols = p.width_cells.max(1) as f32;
+                            let rows = p.height_cells.max(1) as f32;
+                            let u0 = img_col as f32 / cols;
+                            let v0 = img_row as f32 / rows;
+                            placeholder_tiles.push((key, x, y, u0, v0, u0 + 1.0 / cols, v0 + 1.0 / rows));
                         }
                     }
                     continue;
@@ -4786,13 +4828,6 @@ Make sure seatd/logind is running and you're on an active VT."
                     // DIM (SGR 2): reduce foreground brightness by 50%
                     if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
                         fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
-                    }
-
-                    // BLINK (SGR 5): toggle text visibility using cursor blink timer
-                    if cell.attrs.contains(terminal::grid::CellAttrs::BLINK)
-                        && !cursor_blink_visible
-                    {
-                        fg[3] = 0.0;
                     }
 
                     // Calculate final background color (needed for LCD subpixel compositing)
@@ -4820,7 +4855,7 @@ Make sure seatd/logind is running and you're on an active VT."
                     }
 
                     // Search highlight - blend in sRGB space to match GPU blending
-                    if search_mode {
+                    if term.search.is_some() {
                         for &(start_col, end_col, match_idx) in row_search_matches {
                             if col >= start_col && col < end_col.min(grid.cols()) {
                                 let is_current = current_match_idx == Some(match_idx);
@@ -5346,22 +5381,12 @@ Make sure seatd/logind is running and you're on an active VT."
                                 let baseline_y = (y + ascent).round();
 
                                 // Apply same lcd_mix logic as normal text
-                                let srgb_to_linear = |c: f32| -> f32 {
-                                    if c <= 0.04045 {
-                                        c / 12.92
-                                    } else {
-                                        ((c + 0.055) / 1.055).powf(2.4)
-                                    }
-                                };
+
                                 let bg_chroma =
                                     bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
                                 let mut lcd_mix = ((bg_chroma - 0.06) / 0.14).clamp(0.0, 1.0);
-                                let fg_luma = 0.2126 * srgb_to_linear(fg[0])
-                                    + 0.7152 * srgb_to_linear(fg[1])
-                                    + 0.0722 * srgb_to_linear(fg[2]);
-                                let bg_luma = 0.2126 * srgb_to_linear(bg[0])
-                                    + 0.7152 * srgb_to_linear(bg[1])
-                                    + 0.0722 * srgb_to_linear(bg[2]);
+                                let fg_luma = luma(0, &fg);
+                                let bg_luma = luma(1, &bg);
                                 let contrast = (fg_luma - bg_luma).abs();
                                 let contrast_factor =
                                     1.0 - ((contrast - 0.30) / 0.30).clamp(0.0, 1.0);
@@ -5439,19 +5464,9 @@ Make sure seatd/logind is running and you're on an active VT."
                         let mut lcd_mix = ((bg_chroma - 0.06) / 0.14).clamp(0.0, 1.0);
 
                         // Preserve LCD when fg/bg contrast is high (text remains sharp)
-                        let srgb_to_linear = |c: f32| -> f32 {
-                            if c <= 0.04045 {
-                                c / 12.92
-                            } else {
-                                ((c + 0.055) / 1.055).powf(2.4)
-                            }
-                        };
-                        let fg_luma = 0.2126 * srgb_to_linear(fg[0])
-                            + 0.7152 * srgb_to_linear(fg[1])
-                            + 0.0722 * srgb_to_linear(fg[2]);
-                        let bg_luma = 0.2126 * srgb_to_linear(bg[0])
-                            + 0.7152 * srgb_to_linear(bg[1])
-                            + 0.0722 * srgb_to_linear(bg[2]);
+
+                        let fg_luma = luma(0, &fg);
+                        let bg_luma = luma(1, &bg);
                         let contrast = (fg_luma - bg_luma).abs();
                         // High contrast (>0.60) -> reduce lcd_mix, low contrast -> keep lcd_mix
                         let contrast_factor = 1.0 - ((contrast - 0.30) / 0.30).clamp(0.0, 1.0);
@@ -5520,7 +5535,7 @@ Make sure seatd/logind is running and you're on an active VT."
                         if !ligature_drawn {
                             // Ensure all glyphs in grapheme are in atlas
                             for ch in grapheme.chars() {
-                                glyph_atlas.ensure_glyph_styled(ch, font_style);
+                                glyph_atlas.ensure_glyph_styled(ch, font_style, x.fract());
                             }
 
                             // Render full grapheme with style (bold/italic/regular)
@@ -5584,9 +5599,172 @@ Make sure seatd/logind is running and you're on an active VT."
         // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
         curly_renderer.flush(gl, screen_w, screen_h);
 
+        // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
+        // to avoid cursor trails in cached content
+
+        let pane_num = render_pane_id.0;
+        // === Z-order pass 1: Images with z < 0 (below text) ===
+        image_renderer.begin();
+        for placement in &grid.image_placements {
+            if placement.is_virtual || placement.z >= 0 {
+                continue;
+            }
+            if term.images.get(placement.id).is_none() {
+                continue;
+            }
+            let pane_rows = grid.rows();
+            let display_row = if placement.overlay {
+                placement.row as isize
+            } else {
+                let scrollback_total = grid.scrollback_total();
+                let scroll_offset = term.scroll_offset as u64;
+                (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
+            };
+            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
+                continue;
+            }
+            let key = gpu::image_key(pane_num, placement.id);
+            let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
+            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
+            let draw_w = placement.width_cells as f32 * cell_w;
+            let draw_h = placement.height_cells as f32 * cell_h;
+            // Source rect → UV coords
+            if placement.src_w > 0 && placement.src_h > 0 {
+                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
+                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
+                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
+                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
+                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
+            } else {
+                image_renderer.draw(key, x, y, draw_w, draw_h);
+            }
+        }
+        image_renderer.flush(gl, screen_w, screen_h, &term.images);
+
+        // === Flush text rendering (grid + preedit) ===
+        glyph_atlas.upload_if_dirty(gl);
+        text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+
+        // === Emoji rendering (after text) ===
+        emoji_atlas.upload_if_dirty(gl);
+        emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+
+        // === Z-order pass 2: Images with z >= 0 (above text) ===
+        image_renderer.begin();
+        for (key,x,y,u0,v0,u1,v1) in placeholder_tiles {
+            image_renderer.draw_uv(key,x,y,cell_w,cell_h,u0,v0,u1,v1);
+        }
+        for placement in &grid.image_placements {
+            if placement.is_virtual || placement.z < 0 {
+                continue;
+            }
+            if term.images.get(placement.id).is_none() {
+                continue;
+            }
+            let pane_rows = grid.rows();
+            let display_row = if placement.overlay {
+                placement.row as isize
+            } else {
+                let scrollback_total = grid.scrollback_total();
+                let scroll_offset = term.scroll_offset as u64;
+                (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
+            };
+            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
+                continue;
+            }
+            let key = gpu::image_key(pane_num, placement.id);
+            let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
+            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
+            let draw_w = placement.width_cells as f32 * cell_w;
+            let draw_h = placement.height_cells as f32 * cell_h;
+            if placement.src_w > 0 && placement.src_h > 0 {
+                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
+                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
+                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
+                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
+                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
+            } else {
+                image_renderer.draw(key, x, y, draw_w, draw_h);
+            }
+        }
+        image_renderer.flush(gl, screen_w, screen_h, &term.images);
+
+        } // end of per-pane rendering loop
+
+        // Clear dirty flags for all panes after rendering
+        {
+            let tab = tab_mgr.active_tab_mut();
+            for pane in tab.panes.values_mut() {
+                if !pane.terminal.is_synchronized_update() {
+                    pane.terminal.dirty_image_ids.clear();
+                    pane.terminal.clear_dirty();
+                }
+            }
+        }
+
+        // Re-bind active terminal for post-rendering overlays (candidate window, copy mode, etc.)
+        let term = tab_mgr.active_terminal();
+        let grid = &term.grid;
+        // Restore active pane margin for overlay positioning
+        #[allow(unused_variables)]
+        let margin_x = if multi_pane {
+            tab_mgr.active_tab().active_pane().rect.x
+        } else {
+            margin_x
+        };
+        #[allow(unused_variables)]
+        let margin_y = if multi_pane {
+            tab_mgr.active_tab().active_pane().rect.y
+        } else {
+            margin_y
+        };
+
+        // Re-define effective color helpers for post-loop overlay rendering
+        let mut default_fg = if let Some((r, g, b)) = grid.colors.fg {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+        } else {
+            [config_fg.0, config_fg.1, config_fg.2, 1.0]
+        };
+        let mut default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
+        if grid.reverse_video() {
+            std::mem::swap(&mut default_fg, &mut default_bg);
+        }
+        let effective_fg = |color: &terminal::grid::Color| -> [f32; 4] {
+            if matches!(color, terminal::grid::Color::Default) {
+                default_fg
+            } else {
+                grid.color_to_rgba(color, true)
+            }
+        };
+        let effective_bg = |color: &terminal::grid::Color| -> [f32; 4] {
+            if matches!(color, terminal::grid::Color::Default) {
+                default_bg
+            } else {
+                grid.color_to_rgba(color, false)
+            }
+        };
+        let selection_color = [config_selection.0, config_selection.1, config_selection.2];
+        let selection_alpha = 0.35_f32;
+
+        // === Pane dividers (drawn in FBO, after all pane content) ===
+        // Only draw divider lines between panes (not around outer edges)
+        if !pane_dividers.is_empty() && (any_content_dirty || full_clear) {
+            text_renderer.begin();
+            let divider_color = UI_DIVIDER_COLOR;
+            for div in &pane_dividers {
+                text_renderer.push_rect(div.x, div.y, div.width, div.height, divider_color, &glyph_atlas);
+            }
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
+
+        // Unbind FBO and blit to screen
+        fbo.unbind(gl);
+        fbo.blit_to_screen(gl, display_config.width, display_config.height);
+
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
-        if is_active && !preedit.is_empty() && term.scroll_offset == 0 {
+        if !preedit.is_empty() && term.scroll_offset == 0 {
+            text_renderer.begin();
             let pe_col = grid.cursor_col;
             let pe_row = grid.cursor_row;
             let pe_y = margin_y + pe_row as f32 * cell_h;
@@ -5689,174 +5867,10 @@ Make sure seatd/logind is running and you're on an active VT."
                 }
             }
 
+            glyph_atlas.upload_if_dirty(gl);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
             preedit_total_cols = total_cols;
         }
-
-        // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
-        // to avoid cursor trails in cached content
-
-        // === Image texture management ===
-        let pane_num = render_pane_id.0;
-        for dirty_id in &term.dirty_image_ids {
-            let key = gpu::image_key(pane_num, *dirty_id);
-            if image_renderer.has_texture(key) {
-                image_renderer.remove_texture(gl, key);
-            }
-        }
-        if !grid.image_placements.is_empty() {
-            trace!(
-                "Image render: {} placements for pane {:?}",
-                grid.image_placements.len(),
-                render_pane_id
-            );
-            // Upload all image textures
-            for placement in &grid.image_placements {
-                if let Some(image) = term.images.get(placement.id) {
-                    let key = gpu::image_key(pane_num, placement.id);
-                    if !image_renderer.has_texture(key) {
-                        image_renderer.upload_image(gl, key, image);
-                    }
-                }
-            }
-        }
-
-        // === Z-order pass 1: Images with z < 0 (below text) ===
-        image_renderer.begin();
-        for placement in &grid.image_placements {
-            if placement.z >= 0 {
-                continue;
-            }
-            if term.images.get(placement.id).is_none() {
-                continue;
-            }
-            let pane_rows = grid.rows();
-            let display_row = if placement.overlay {
-                placement.row as isize
-            } else {
-                let scrollback_total = grid.scrollback_total();
-                let scroll_offset = term.scroll_offset as u64;
-                (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
-            };
-            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
-                continue;
-            }
-            let key = gpu::image_key(pane_num, placement.id);
-            let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            // Source rect → UV coords
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
-        }
-        image_renderer.flush(gl, screen_w, screen_h);
-
-        // === Flush text rendering (grid + preedit) ===
-        glyph_atlas.upload_if_dirty(gl);
-        text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-
-        // === Emoji rendering (after text) ===
-        emoji_atlas.upload_if_dirty(gl);
-        emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-
-        // === Z-order pass 2: Images with z >= 0 (above text) ===
-        image_renderer.begin();
-        for placement in &grid.image_placements {
-            if placement.z < 0 {
-                continue;
-            }
-            if term.images.get(placement.id).is_none() {
-                continue;
-            }
-            let pane_rows = grid.rows();
-            let display_row = if placement.overlay {
-                placement.row as isize
-            } else {
-                let scrollback_total = grid.scrollback_total();
-                let scroll_offset = term.scroll_offset as u64;
-                (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
-            };
-            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
-                continue;
-            }
-            let key = gpu::image_key(pane_num, placement.id);
-            let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
-        }
-        image_renderer.flush(gl, screen_w, screen_h);
-
-        } // end of per-pane rendering loop
-
-        // Clear dirty flags for all panes after rendering
-        {
-            let tab = tab_mgr.active_tab_mut();
-            for pane in tab.panes.values_mut() {
-                pane.terminal.dirty_image_ids.clear();
-                pane.terminal.clear_dirty();
-            }
-        }
-
-        // Re-bind active terminal for post-rendering overlays (candidate window, copy mode, etc.)
-        let term = tab_mgr.active_terminal();
-        let grid = &term.grid;
-        // Restore active pane margin for overlay positioning
-        #[allow(unused_variables)]
-        let margin_x = if multi_pane {
-            tab_mgr.active_tab().active_pane().rect.x
-        } else {
-            margin_x
-        };
-        #[allow(unused_variables)]
-        let margin_y = if multi_pane {
-            tab_mgr.active_tab().active_pane().rect.y
-        } else {
-            margin_y
-        };
-
-        // Re-define effective color helpers for post-loop overlay rendering
-        let mut default_fg = if let Some((r, g, b)) = grid.colors.fg {
-            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
-        } else {
-            [config_fg.0, config_fg.1, config_fg.2, 1.0]
-        };
-        let mut default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
-        if grid.reverse_video() {
-            std::mem::swap(&mut default_fg, &mut default_bg);
-        }
-        let effective_fg = |color: &terminal::grid::Color| -> [f32; 4] {
-            if matches!(color, terminal::grid::Color::Default) {
-                default_fg
-            } else {
-                grid.color_to_rgba(color, true)
-            }
-        };
-        let effective_bg = |color: &terminal::grid::Color| -> [f32; 4] {
-            if matches!(color, terminal::grid::Color::Default) {
-                default_bg
-            } else {
-                grid.color_to_rgba(color, false)
-            }
-        };
-        let selection_color = [config_selection.0, config_selection.1, config_selection.2];
-        let selection_alpha = 0.35_f32;
 
         // === Candidate window rendering (3 passes: UI background -> candidate text) ===
         if let Some(ref cands) = candidate_state {
@@ -6035,7 +6049,7 @@ Make sure seatd/logind is running and you're on an active VT."
         }
 
         // === Copy mode status (screen bottom) ===
-        if term.copy_mode.is_some() && !search_mode {
+        if term.copy_mode.is_some() && term.search.is_none() {
             let bar_h = cell_h + 8.0;
             let bar_y = screen_h as f32 - bar_h;
             let padding = 8.0_f32;
@@ -6086,7 +6100,7 @@ Make sure seatd/logind is running and you're on an active VT."
         }
 
         // === Search bar (screen bottom) ===
-        if search_mode {
+        if term.search.is_some() {
             if let Some(ref search) = term.search {
                 let bar_h = cell_h + 8.0;
                 let bar_y = screen_h as f32 - bar_h;
@@ -6377,21 +6391,6 @@ Make sure seatd/logind is running and you're on an active VT."
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
-        // === Pane dividers (drawn in FBO, after all pane content) ===
-        // Only draw divider lines between panes (not around outer edges)
-        if !pane_dividers.is_empty() && any_content_dirty {
-            text_renderer.begin();
-            let divider_color = UI_DIVIDER_COLOR;
-            for div in &pane_dividers {
-                text_renderer.push_rect(div.x, div.y, div.width, div.height, divider_color, &glyph_atlas);
-            }
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // Unbind FBO and blit to screen
-        fbo.unbind(gl);
-        fbo.blit_to_screen(gl, display_config.width, display_config.height);
-
         // === Tab bar (drawn directly to screen, outside FBO) ===
         // Drawn every frame to avoid FBO caching artifacts
         if !tab_bar_info.is_empty() {
@@ -6475,7 +6474,7 @@ Make sure seatd/logind is running and you're on an active VT."
             if !tab_bar_info.is_empty() {
                 toast_y -= cell_h + 6.0;
             }
-            if search_mode {
+            if term.search.is_some() {
                 toast_y -= cell_h + 8.0;
             }
 
@@ -6524,7 +6523,7 @@ Make sure seatd/logind is running and you're on an active VT."
             if !tab_bar_info.is_empty() {
                 toast_y -= cell_h + 6.0;
             }
-            if search_mode {
+            if term.search.is_some() {
                 toast_y -= cell_h + 8.0;
             }
 
@@ -6628,7 +6627,7 @@ Make sure seatd/logind is running and you're on an active VT."
                 if !tab_bar_info.is_empty() {
                     emoji_toast_y -= cell_h + 6.0;
                 }
-                if search_mode {
+                if term.search.is_some() {
                     emoji_toast_y -= cell_h + 8.0;
                 }
                 if term.active_progress.is_some() {
@@ -6768,7 +6767,7 @@ Make sure seatd/logind is running and you're on an active VT."
                         }
                     }
 
-                    if search_mode {
+                    if term.search.is_some() {
                         let current_match_idx = term.current_search_match();
                         for &(start_col, end_col, match_idx) in
                             term.get_search_matches_for_display_row(cursor_row)
@@ -6942,7 +6941,7 @@ Make sure seatd/logind is running and you're on an active VT."
         }
 
         // Draw software mouse cursor (only when hardware cursor is unavailable)
-        if !use_hw_cursor {
+        if hw_cursor.is_none() {
             let cursor_size = 8.0_f32;
             let mx = mouse_x as f32;
             let my = mouse_y as f32;
@@ -7022,55 +7021,69 @@ Make sure seatd/logind is running and you're on an active VT."
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
+        // Retry once on a fresh atlas even if the cursor is steady.
+        if !recycled_atlas && (glyph_atlas.is_full() || emoji_atlas.is_full()) { needs_redraw = true; }
+
         // Buffer swap (skip during Synchronized Update mode or when VT switched away)
         // CSI ? 2026 h starts buffering, CSI ? 2026 l displays all at once
-        if !term.is_synchronized_update() && drm_master_held {
+        if (multi_pane || !term.is_synchronized_update()) && drm_master_held {
             // Safety: avoid modesetting when our VT isn't actually active.
             // This prevents stealing the visible console (e.g., tty1 getty).
-            if let Some(vt) = target_vt {
-                if !drm::is_vt_active(vt) {
-                    continue;
-                }
+            if let Some(switcher) = &vt_switcher {
+                if !switcher.is_focused() { continue; }
             }
 
             // Capture the composed default framebuffer, including the tab bar,
             // terminal cursor and overlays, before swapping it out. Keep the
             // request pending while synchronized updates or VT state defer
             // presentation. DRM hardware cursor planes are not part of this PNG.
-            if take_screenshot {
-                take_screenshot = false;
-                let user_home = term.user_home_dir();
-                if let Err(e) = save_screenshot(
-                    gl,
-                    display_config.width,
-                    display_config.height,
-                    &cfg.paths.screenshot_dir,
-                    user_home.as_deref(),
-                ) {
-                    log::warn!("Screenshot save failed: {}", e);
+            if screenshot_job.is_none() && screenshot_request.take() == Some(current_active_pid) {
+                let uid = if is_root { term.logged_in_uid() } else { None };
+                // Titles of background tabs and notifications can also appear in the frame.
+                let same_account = !is_root || (uid.is_some()
+                    && tab_mgr.tabs.iter().flat_map(|t| t.panes.values()).all(|p| p.terminal.logged_in_uid() == uid)
+                    && toast_notifications.iter().all(|toast| toast.owner == uid));
+                if same_account {
+                    match screenshot::capture(gl, display_config.width, display_config.height,
+                        &cfg.paths.screenshot_dir, uid) {
+                        Ok(job) => screenshot_job = Some(job),
+                        Err(e) => warn!("Screenshot capture failed: {e}"),
+                    }
                 } else {
-                    // Acknowledge on the next frame so this capture does not
-                    // include its own success flash.
-                    bell_flash_until = Some(
-                        std::time::Instant::now()
-                            + Duration::from_millis(BELL_FLASH_DURATION_MS),
-                    );
+                    warn!("Screenshot requires all open panes and visible notifications to belong to the login user");
                 }
             }
 
-            egl_context.swap_buffers()?;
-
-            // Get front buffer and display to DRM
-            let new_bo = gbm_surface.lock_front_buffer()?;
-            let new_fb = drm::DrmFramebuffer::from_bo(&drm_device, &new_bo)?;
-            drm::set_crtc(&drm_device, &display_config, &new_fb)?;
-
-            // Release previous frame
-            prev_bo = Some(new_bo);
-            prev_fb = Some(new_fb);
+            let frame = (|| -> Result<_> {
+                egl_context.swap_buffers()?;
+                let bo = gbm_surface.lock_front_buffer()?;
+                let fb = drm::DrmFramebuffer::from_bo(&drm_device, &bo)?;
+                drm::set_crtc(&drm_device, &display_config, &fb)?;
+                Ok((fb, bo))
+            })();
+            match frame {
+                Ok((fb, bo)) => {
+                    prev_fb = Some(fb);
+                    prev_bo = Some(bo);
+                    last_present_warning = None;
+                }
+                Err(e) => {
+                    let now = Instant::now();
+                    if last_present_warning.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
+                        warn!("Display presentation failed, keeping sessions active: {e}");
+                        last_present_warning = Some(now);
+                    }
+                    present_retry = Some(now + Duration::from_millis(100));
+                    for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+                }
+            }
 
             // Dirty flags already cleared after rendering loop (all panes)
         }
+    }
+
+    if let Some(job) = screenshot_job {
+        let _ = job.join();
     }
 
     // Pre-shutdown: send SIGHUP to ALL child processes in parallel
@@ -7086,6 +7099,7 @@ Make sure seatd/logind is running and you're on an active VT."
 
     // Drop TabManager early (PTY Drop will waitpid with timeout + SIGKILL)
     drop(tab_mgr);
+    terminal::pty::finish_reaping();
 
     // Resource cleanup
     fbo.destroy(gl);
@@ -7098,15 +7112,16 @@ Make sure seatd/logind is running and you're on an active VT."
     emoji_atlas.destroy(gl);
 
     // Restore previous mode
-    drop(prev_fb);
-    drop(prev_bo);
-    if let Some(crtc) = saved_crtc {
-        crtc.restore(&drm_device, display_config.crtc_handle);
+    drop(hw_cursor);
+    if drm_master_held {
+        for crtc in saved_crtcs.iter().rev() {
+            if let Err(e) = crtc.restore(&drm_device) { warn!("{e}"); }
+        }
     }
 
-    // Delete clipboard file
-    let _ = std::fs::remove_file(&cfg.paths.clipboard_file);
 
+    drop(prev_fb);
+    drop(prev_bo);
     info!("bcon terminated");
     Ok(())
 }

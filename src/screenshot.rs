@@ -1,0 +1,125 @@
+//! Capture on the GL thread, then encode and publish with the session user's credentials.
+use anyhow::{anyhow, ensure, Context, Result};
+use glow::HasContext;
+use nix::unistd::{Uid, User};
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
+
+fn pixel_bytes(width: u32, height: u32) -> Result<usize> {
+    let size = u64::from(width) * u64::from(height);
+    ensure!(
+        size > 0 && size <= 64 * 1024 * 1024,
+        "invalid screenshot dimensions"
+    );
+    Ok(size as usize * 4)
+}
+
+pub fn capture(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    directory: &str,
+    login_uid: Option<u32>,
+) -> Result<JoinHandle<Result<()>>> {
+    let uid = Uid::effective();
+    let uid = if uid.is_root() {
+        Uid::from_raw(
+            login_uid
+                .filter(|uid| *uid != 0)
+                .context("no non-root login for this pane")?,
+        )
+    } else {
+        uid
+    };
+    let mut pixels = vec![0; pixel_bytes(width, height)?];
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            width as i32,
+            height as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut pixels),
+        );
+    }
+    let directory = directory.to_owned();
+    Ok(std::thread::Builder::new()
+        .name("bcon-screenshot".into())
+        .spawn(move || {
+            let user = User::from_uid(uid)?.context("unknown screenshot user")?;
+            let path = match Path::new(&directory).strip_prefix("~") {
+                Ok(rest) => user.dir.join(rest),
+                Err(_) => PathBuf::from(directory),
+            };
+            let mut cmd = Command::new("/proc/self/exe");
+            cmd.arg("--write-screenshot")
+                .arg(&path)
+                .arg(width.to_string())
+                .arg(height.to_string())
+                .env_clear()
+                .env("HOME", &user.dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null());
+            unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
+            if Uid::effective().is_root() {
+                use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
+                let groups = getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
+                // Resolve groups before spawning. Failed credential changes abort exec.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        setgroups(&groups)?;
+                        setgid(user.gid)?;
+                        setuid(uid)?;
+                        Ok(())
+                    });
+                }
+            }
+            let mut child = cmd.spawn()?;
+            let mut stdin = child.stdin.take().context("missing screenshot pipe")?;
+            // OpenGL delivers the bottom row first. Stream rows in PNG order.
+            let sent = pixels
+                .chunks_exact(width as usize * 4)
+                .rev()
+                .try_for_each(|row| stdin.write_all(row));
+            drop(stdin);
+            let status = child.wait()?;
+            ensure!(status.success(), "screenshot writer exited with {status}");
+            sent?;
+            Ok(())
+        })?)
+}
+
+pub fn write_png(args: &[String]) -> Result<()> {
+    ensure!(
+        !Uid::effective().is_root(),
+        "screenshot writer requires an unprivileged account"
+    );
+    let [directory, width, height] = args else {
+        return Err(anyhow!("expected directory, width and height"));
+    };
+    let (width, height) = (width.parse()?, height.parse()?);
+    let bytes = pixel_bytes(width, height)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut encoder = png::Encoder::new(file.as_file_mut(), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        let mut stream = writer.stream_writer()?;
+        let copied = std::io::copy(&mut std::io::stdin().lock().take(bytes as u64), &mut stream)?;
+        ensure!(copied == bytes as u64, "incomplete screenshot frame");
+        stream.finish()?;
+        writer.finish()?;
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
+    let path = Path::new(directory).join(format!(
+        "bcon_screenshot_{stamp}_{}.png",
+        std::process::id()
+    ));
+    file.persist_noclobber(&path)?;
+    Ok(())
+}

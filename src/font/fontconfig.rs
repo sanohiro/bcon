@@ -14,11 +14,25 @@ pub struct FontMatch {
     pub path: PathBuf,
     /// Font name
     pub family: String,
+    pub index: u32,
+}
+
+/// A font collection can contain several faces in a single file.
+#[derive(Clone)]
+pub struct FontData {
+    pub bytes: std::rc::Rc<[u8]>,
+    pub index: u32,
+}
+
+impl FontMatch {
+    fn load(&self) -> Result<FontData> {
+        Ok(FontData { bytes: load_font_file(&self.path)?.into(), index: self.index })
+    }
 }
 
 /// Search fonts using fontconfig
 pub struct FontFinder {
-    fc: Fontconfig,
+    _fc: Fontconfig,
 }
 
 impl FontFinder {
@@ -26,32 +40,20 @@ impl FontFinder {
     pub fn new() -> Result<Self> {
         let fc = Fontconfig::new().ok_or_else(|| anyhow!("fontconfig initialization failed"))?;
         info!("fontconfig initialized");
-        Ok(Self { fc })
+        Ok(Self { _fc: fc })
     }
 
     /// Search by font name
     /// Verifies that the returned font actually matches the requested family name
     /// (fontconfig always returns the "closest" match, even if completely unrelated)
     pub fn find_font(&self, family: &str) -> Option<FontMatch> {
-        // Use fontconfig's find method
-        if let Some(font) = self.fc.find(family, None) {
-            // Verify the returned font name matches the request
-            // fontconfig returns "best match" which may be completely unrelated
-            let req = family.to_ascii_lowercase();
-            let got = font.name.to_ascii_lowercase();
-            if got.contains(&req) || req.contains(&got) {
-                return Some(FontMatch {
-                    path: font.path,
-                    family: font.name,
-                });
-            }
-            warn!(
-                "fontconfig: rejected false match for \"{}\": got \"{}\"",
-                family, font.name
-            );
-            return None;
+        let name = std::ffi::CString::new(family.trim()).ok()?;
+        unsafe {
+            let pat = fontconfig_sys::FcPatternCreate();
+            if pat.is_null() { return None; }
+            fontconfig_sys::FcPatternAddString(pat, fontconfig_sys::constants::FC_FAMILY.as_ptr(), name.as_ptr().cast());
+            match_pattern(pat, Some(family.trim()))
         }
-        None
     }
 
     /// Search for monospace font
@@ -161,11 +163,11 @@ pub fn load_font_file(path: &std::path::Path) -> Result<Vec<u8>> {
 
 /// Resolve a font specifier: if it's a valid file path, read it directly.
 /// Otherwise, treat it as a font family name and search via fontconfig.
-pub fn resolve_font(specifier: &str) -> Result<Vec<u8>> {
+pub fn resolve_font(specifier: &str) -> Result<FontData> {
     let path = std::path::Path::new(specifier);
     if path.is_absolute() && path.exists() {
         info!("Font loaded from path: {}", specifier);
-        return load_font_file(path);
+        return Ok(FontData { bytes: load_font_file(path)?.into(), index: 0 });
     }
 
     // Try as font family name via fontconfig
@@ -177,13 +179,13 @@ pub fn resolve_font(specifier: &str) -> Result<Vec<u8>> {
             font_match.family,
             font_match.path.display()
         );
-        return load_font_file(&font_match.path);
+        return font_match.load();
     }
 
     // Last resort: try as relative path
     if path.exists() {
         info!("Font loaded from relative path: {}", specifier);
-        return load_font_file(path);
+        return Ok(FontData { bytes: load_font_file(path)?.into(), index: 0 });
     }
 
     Err(anyhow!(
@@ -193,7 +195,7 @@ pub fn resolve_font(specifier: &str) -> Result<Vec<u8>> {
 }
 
 /// Search and load system font using fontconfig
-pub fn load_system_font_fc() -> Result<Vec<u8>> {
+pub fn load_system_font_fc() -> Result<FontData> {
     let finder = FontFinder::new()?;
 
     if let Some(font_match) = finder.find_monospace() {
@@ -202,14 +204,14 @@ pub fn load_system_font_fc() -> Result<Vec<u8>> {
             font_match.family,
             font_match.path.display()
         );
-        return load_font_file(&font_match.path);
+        return font_match.load();
     }
 
     Err(anyhow!("Monospace font not found via fontconfig"))
 }
 
 /// Search and load CJK font using fontconfig
-pub fn load_cjk_font_fc() -> Option<Vec<u8>> {
+pub fn load_cjk_font_fc() -> Option<FontData> {
     let finder = match FontFinder::new() {
         Ok(f) => f,
         Err(e) => {
@@ -224,7 +226,7 @@ pub fn load_cjk_font_fc() -> Option<Vec<u8>> {
             font_match.family,
             font_match.path.display()
         );
-        return load_font_file(&font_match.path).ok();
+        return font_match.load().ok();
     }
 
     None
@@ -232,7 +234,7 @@ pub fn load_cjk_font_fc() -> Option<Vec<u8>> {
 
 /// Search and load emoji font using fontconfig
 #[allow(dead_code)]
-pub fn load_emoji_font_fc() -> Option<Vec<u8>> {
+pub fn load_emoji_font_fc() -> Option<FontData> {
     let finder = match FontFinder::new() {
         Ok(f) => f,
         Err(e) => {
@@ -247,44 +249,58 @@ pub fn load_emoji_font_fc() -> Option<Vec<u8>> {
             font_match.family,
             font_match.path.display()
         );
-        return load_font_file(&font_match.path).ok();
+        return font_match.load().ok();
     }
 
     None
 }
 
 /// Find a font that supports a specific Unicode codepoint using fontconfig.
-/// Uses `fc-match` command with charset query.
-/// Returns the font file path if found.
-pub fn find_font_for_char(ch: char) -> Option<PathBuf> {
-    use std::process::Command;
+pub fn find_font_for_char(ch: char) -> Option<FontMatch> {
+    let _fc = Fontconfig::new()?;
+    let query = std::ffi::CString::new(format!(":charset={:X}", ch as u32)).ok()?;
+    unsafe { match_pattern(fontconfig_sys::FcNameParse(query.as_ptr().cast()), None) }
+}
 
-    let charset_query = format!(":charset={:04X}", ch as u32);
-    let output = Command::new("fc-match")
-        .args(["-f", "%{file}", &charset_query])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let path_str = String::from_utf8(output.stdout).ok()?;
-    let path_str = path_str.trim();
-    if path_str.is_empty() {
-        return None;
-    }
-
-    let path = PathBuf::from(path_str);
-    if path.exists() {
-        Some(path)
-    } else {
-        None
-    }
+/// Takes ownership of the query. FcFontMatch returns a second owned pattern.
+unsafe fn match_pattern(pattern: *mut fontconfig_sys::FcPattern, requested: Option<&str>) -> Option<FontMatch> {
+    use fontconfig_sys as fc;
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+    if pattern.is_null() { return None; }
+    fc::FcConfigSubstitute(ptr::null_mut(), pattern, fc::FcMatchPattern);
+    fc::FcDefaultSubstitute(pattern);
+    let mut result = fc::FcResultNoMatch;
+    let matched = fc::FcFontMatch(ptr::null_mut(), pattern, &mut result);
+    fc::FcPatternDestroy(pattern);
+    if matched.is_null() { return None; }
+    let string = |key: &CStr, index: i32| {
+        let mut ptr = ptr::null_mut();
+        (fc::FcPatternGetString(matched, key.as_ptr(), index, &mut ptr) == fc::FcResultMatch && !ptr.is_null())
+            .then(|| CStr::from_ptr(ptr.cast()).to_bytes())
+    };
+    let result = (|| {
+        let mut index = 0;
+        fc::FcPatternGetInteger(matched, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
+        if let Some(name) = requested {
+            let generic = ["monospace", "sans-serif", "serif", "emoji", "system-ui"].iter().any(|s| name.eq_ignore_ascii_case(s));
+            let exact = [fc::constants::FC_FAMILY, fc::constants::FC_FULLNAME].into_iter().any(|key|
+                (0..).map_while(|i| string(key.as_cstr(), i)).any(|s| s.eq_ignore_ascii_case(name.as_bytes())));
+            if !generic && !exact { return None; }
+        }
+        Some(FontMatch {
+            path: PathBuf::from(OsStr::from_bytes(string(fc::constants::FC_FILE.as_cstr(), 0)?)),
+            family: String::from_utf8_lossy(string(fc::constants::FC_FAMILY.as_cstr(), 0)?).into_owned(),
+            index: u32::try_from(index).ok()?,
+        })
+    })();
+    fc::FcPatternDestroy(matched);
+    result
 }
 
 /// Search and load Nerd Font (symbol/icon font) using fontconfig
-pub fn load_nerd_font_fc() -> Option<Vec<u8>> {
+pub fn load_nerd_font_fc() -> Option<FontData> {
     let finder = match FontFinder::new() {
         Ok(f) => f,
         Err(e) => {
@@ -299,7 +315,7 @@ pub fn load_nerd_font_fc() -> Option<Vec<u8>> {
             font_match.family,
             font_match.path.display()
         );
-        return load_font_file(&font_match.path).ok();
+        return font_match.load().ok();
     }
 
     None

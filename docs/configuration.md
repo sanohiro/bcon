@@ -12,6 +12,8 @@ bcon loads configuration across multiple layers (XDG-style merge):
 3. `~/.config/bcon/config.toml` — per-user override. Overlays the site
    default. This is the layer most users edit.
 
+The user layer belongs to the account running bcon. The packaged system service runs as root and reads root’s configuration and system fonts. Configure a shared console in `/etc/bcon/config.toml`. Starting bcon from a personal login session uses that account’s configuration and fonts.
+
 Tables merge recursively, while scalars, arrays, and `Option` fields
 are replaced wholesale by the higher-priority layer (helix/mpv-style
 semantics). Any field a user does not set falls through to the site
@@ -147,7 +149,16 @@ enabled = true               # Enable OSC 9/99 notifications (default: true)
 
 [paths]
 screenshot_dir = "~/Pictures"
+clipboard_file = ""          # Use memory for the clipboard (default)
+
+[security]
+allow_clipboard_read = false # Permit apps to read the clipboard via OSC 52 when true
+allow_kitty_remote = false   # Permit file and shared-memory image transfers in unprivileged sessions
 ```
+
+Splits and tabs opened from a logged-in pane share its clipboard. A fresh login starts with an empty clipboard. Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.
+
+Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
 
 ### DRM Device Selection
 

@@ -5,13 +5,15 @@
 
 #![allow(dead_code)]
 
+mod clipboard;
+use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
 pub mod parser;
 pub mod pty;
 pub mod sixel;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 use log::{info, trace};
@@ -23,7 +25,7 @@ use pty::Pty;
 use sixel::SixelDecoder;
 
 /// Read buffer size
-const READ_BUF_SIZE: usize = 262144; // 256KB — one sixel frame fits in ~2 reads
+pub(crate) const READ_BUF_SIZE: usize = 64 * 1024;
 
 /// Maximum notification history entries
 const MAX_NOTIFICATIONS: usize = 100;
@@ -55,45 +57,6 @@ pub struct NotificationProgress {
 /// Maximum APC buffer size (4MB - for Kitty graphics images)
 /// Prevents memory exhaustion from malicious/corrupt input
 const MAX_APC_BUFFER_SIZE: usize = 4 * 1024 * 1024;
-
-/// Generate default clipboard file path
-/// Uses XDG_RUNTIME_DIR if available, otherwise /tmp
-/// Includes PID to make it unique per instance
-fn default_clipboard_path() -> String {
-    let pid = std::process::id();
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        format!("{}/bcon_clipboard_{}", runtime_dir, pid)
-    } else {
-        format!("/tmp/bcon_clipboard_{}", pid)
-    }
-}
-
-/// Check if buffer contains ESC _ (APC start sequence)
-/// Manual loop is faster than windows(2).any() for small patterns
-#[inline]
-fn has_esc_underscore(buf: &[u8]) -> bool {
-    if buf.len() < 2 {
-        return false;
-    }
-    for i in 0..buf.len() - 1 {
-        if buf[i] == 0x1B && buf[i + 1] == b'_' {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_esc_p(buf: &[u8]) -> bool {
-    if buf.len() < 2 {
-        return false;
-    }
-    for i in 0..buf.len() - 1 {
-        if buf[i] == 0x1B && buf[i + 1] == b'P' {
-            return true;
-        }
-    }
-    false
-}
 
 /// Copy mode state
 pub struct CopyModeState {
@@ -199,6 +162,7 @@ impl SearchState {
 }
 
 /// Text selection range (display coordinates)
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     /// Selection start point (anchor)
     pub anchor_row: usize,
@@ -470,7 +434,10 @@ impl ImageRegistry {
         self.total_bytes += new_size;
         self.images.insert(id, image);
         if id >= self.next_id {
-            self.next_id = id + 1;
+            self.next_id = id.wrapping_add(1).max(1);
+            while self.images.contains_key(&self.next_id) {
+                self.next_id = self.next_id.wrapping_add(1).max(1);
+            }
         }
         id
     }
@@ -510,6 +477,77 @@ impl ImageRegistry {
         }
     }
 
+    fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
+        use image::{Pixel, Rgba};
+        let image = self
+            .images
+            .get_mut(&frame.image_id)
+            .ok_or("ENOENT:image not found")?;
+        let total = image.total_frames();
+        let number = if frame.frame_number == 0 {
+            total + 1
+        } else {
+            frame.frame_number
+        };
+        let append = number == total + 1;
+        if number > total + 1 || number > 4096 {
+            return Err("EINVAL:invalid animation frame number");
+        }
+        if append && image.data.len() > MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_bytes) {
+            return Err("ENOMEM:animation exceeds memory budget");
+        }
+        let base = if append { frame.base_frame } else { number };
+        let mut canvas = match base {
+            0 => frame.bgcolor.to_be_bytes().repeat(image.data.len() / 4),
+            1 => image.data.clone(),
+            n => image
+                .frames
+                .get(n as usize - 2)
+                .ok_or("ENOENT:base frame not found")?
+                .data
+                .clone(),
+        };
+        let width = frame.width.min(image.width.saturating_sub(frame.x)) as usize;
+        let height = frame.height.min(image.height.saturating_sub(frame.y)) as usize;
+        if width == 0 || height == 0 {
+            return Err("EINVAL:frame outside image");
+        }
+        for row in 0..height {
+            let dst = ((frame.y as usize + row) * image.width as usize + frame.x as usize) * 4;
+            let src = row * frame.width as usize * 4;
+            let dest = &mut canvas[dst..dst + width * 4];
+            let source = &frame.data[src..src + width * 4];
+            if frame.compose_mode == 1 {
+                dest.copy_from_slice(source);
+            } else {
+                for (d, s) in dest.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                    Rgba::from_slice_mut(d).blend(Rgba::from_slice(s));
+                }
+            }
+        }
+        if number == 1 {
+            image.data = canvas;
+            image.root_gap = frame.gap;
+        } else {
+            let updated = ImageFrame {
+                number,
+                width: image.width,
+                height: image.height,
+                x: 0,
+                y: 0,
+                gap: frame.gap,
+                data: canvas,
+            };
+            if append {
+                image.frames.push(updated);
+            } else {
+                image.frames[number as usize - 2] = updated;
+            }
+        }
+        self.enforce_limits();
+        Ok(())
+    }
+
     /// Remove image by ID
     pub fn remove(&mut self, id: u32) -> Option<TerminalImage> {
         let removed = self.images.remove(&id);
@@ -531,6 +569,11 @@ impl ImageRegistry {
     }
 
     /// Mutable iterator over all images
+    pub fn animation_deadline(&self) -> Option<std::time::Instant> {
+        self.images.values().filter(|i| i.animation_state == AnimationState::Running && !i.frames.is_empty())
+            .map(|i| i.last_frame_time + std::time::Duration::from_millis(u64::from(i.current_gap().max(1)))).min()
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut TerminalImage> {
         self.images.values_mut()
     }
@@ -548,6 +591,8 @@ enum ApcState {
     Normal,
     /// ESC detected
     Escape,
+    Osc,
+    DiscardOsc,
     /// ESC _ detected, collecting APC data
     InApc,
     /// Waiting for APC termination (ESC detected)
@@ -564,6 +609,7 @@ enum ApcState {
 
 /// Terminal emulator
 pub struct Terminal {
+    pub wheel_remainder: (bool, f64),
     /// Character grid
     pub grid: Grid,
     /// VT parser
@@ -572,12 +618,15 @@ pub struct Terminal {
     pty: Pty,
     /// Read buffer
     read_buf: Vec<u8>,
+    pending_output: std::ops::Range<usize>,
     /// Scroll offset (0=live, >0=viewing history)
     pub scroll_offset: usize,
     /// Text selection range
     pub selection: Option<Selection>,
+    rendered_selection: Option<Selection>,
+    rendered_match: Option<usize>,
     /// Internal clipboard
-    pub clipboard: String,
+    pub clipboard: Clipboard,
     /// Image registry (Sixel, Kitty, etc.)
     pub images: ImageRegistry,
     /// DCS sequence handler (during Sixel parsing)
@@ -596,18 +645,19 @@ pub struct Terminal {
     pub search: Option<SearchState>,
     /// Copy mode state (None = normal mode)
     pub copy_mode: Option<CopyModeState>,
-    /// Clipboard file path
-    clipboard_path: String,
+    /// Allow OSC 52 queries from applications in this pane.
+    pub allow_clipboard_read: bool,
     /// Current directory (OSC 7)
     pub current_directory: Option<String>,
     /// PTY response buffer (reused across parser calls)
     pty_response: Vec<u8>,
     /// Image IDs whose GPU textures need re-upload (image data changed for existing ID)
-    pub dirty_image_ids: Vec<u32>,
+    pub dirty_image_ids: std::collections::HashSet<u32>,
     /// Notification history (oldest first, max MAX_NOTIFICATIONS)
     pub notifications: VecDeque<Notification>,
     /// Monotonically increasing counter for notification toast detection
     pub notification_seq: u64,
+    pub last_notification_seq: u64,
     /// Whether notifications are enabled (config: notifications.enabled)
     pub notifications_enabled: bool,
     /// Current progress bar state (OSC 9;4)
@@ -651,33 +701,37 @@ impl Terminal {
             vt_parser,
             pty,
             read_buf: vec![0u8; READ_BUF_SIZE],
+            pending_output: 0..0,
             scroll_offset: 0,
             selection: None,
-            clipboard: String::new(),
+            rendered_selection: None,
+            rendered_match: None,
+            clipboard: Clipboard::default(),
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
+            wheel_remainder: (false, 0.0),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
             cell_width: 0,
             cell_height: 0,
             search: None,
             copy_mode: None,
-            clipboard_path: default_clipboard_path(),
+            allow_clipboard_read: false,
             current_directory: None,
             pty_response: Vec::with_capacity(256),
-            dirty_image_ids: Vec::new(),
+            dirty_image_ids: Default::default(),
             notifications: VecDeque::new(),
             notification_seq: 0,
+            last_notification_seq: 0,
             notifications_enabled: true,
             active_progress: None,
             pending_notifications: HashMap::new(),
-            allow_kitty_remote: true,
+            allow_kitty_remote: false,
         })
     }
 
-    /// Initialize terminal spawning the user's shell directly (for split panes / new tabs).
-    /// Drops privileges to the specified UID instead of running /bin/login.
+    /// Continue the authenticated account in a new split or tab.
     pub fn with_scrollback_as_user(
         cols: usize,
         rows: usize,
@@ -696,28 +750,33 @@ impl Terminal {
             vt_parser,
             pty,
             read_buf: vec![0u8; READ_BUF_SIZE],
+            pending_output: 0..0,
             scroll_offset: 0,
             selection: None,
-            clipboard: String::new(),
+            rendered_selection: None,
+            rendered_match: None,
+            clipboard: Clipboard::default(),
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
+            wheel_remainder: (false, 0.0),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
             cell_width: 0,
             cell_height: 0,
             search: None,
             copy_mode: None,
-            clipboard_path: default_clipboard_path(),
+            allow_clipboard_read: false,
             current_directory: None,
             pty_response: Vec::with_capacity(256),
-            dirty_image_ids: Vec::new(),
+            dirty_image_ids: Default::default(),
             notifications: VecDeque::new(),
             notification_seq: 0,
+            last_notification_seq: 0,
             notifications_enabled: true,
             active_progress: None,
             pending_notifications: HashMap::new(),
-            allow_kitty_remote: true,
+            allow_kitty_remote: false,
         })
     }
 
@@ -738,7 +797,7 @@ impl Terminal {
 
     /// Set clipboard file path
     pub fn set_clipboard_path(&mut self, path: &str) {
-        self.clipboard_path = path.to_string();
+        self.clipboard.set_path(path);
     }
 
     /// Get the home directory of the logged-in user (child process owner)
@@ -754,6 +813,10 @@ impl Terminal {
     /// Get the UID of the logged-in user (walks process tree past login)
     pub fn logged_in_uid(&self) -> Option<u32> {
         self.pty.logged_in_uid()
+    }
+
+    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+        self.pty.ime_foreground_allowed(owner)
     }
 
     /// Get cell width
@@ -833,40 +896,62 @@ impl Terminal {
     /// Process PTY output and update Grid
     ///
     /// Returns: number of bytes read (0 if no data)
-    pub fn process_pty_output(&mut self) -> Result<usize> {
-        let n = self.pty.read(&mut self.read_buf)?;
-        if n == 0 {
-            return Ok(0);
+    pub fn process_pty_output(&mut self, budget: usize) -> Result<usize> {
+        self.grid.frame_complete = false;
+        if self.pending_output.is_empty() {
+            let limit = budget.min(self.read_buf.len());
+            let count = self.pty.read(&mut self.read_buf[..limit])?;
+            self.pending_output = 0..count;
         }
-
-        trace!("PTY read: {} bytes", n);
-
-        // Slow path is needed when we're inside (or about to enter) an APC
-        // or DCS sequence that bcon handles directly (bypassing vte).
-        let needs_slow = matches!(
-            self.apc_state,
-            ApcState::Escape
-                | ApcState::InApc
-                | ApcState::ApcEscape
-                | ApcState::DcsParams
-                | ApcState::DcsData
-                | ApcState::DcsEscape
-        ) || has_esc_underscore(&self.read_buf[..n])
-            || has_esc_p(&self.read_buf[..n]);
-
-        if needs_slow {
-            // Slow path: byte-by-byte for APC/DCS handling
-            self.process_pty_output_slow(n);
+        let start = self.pending_output.start;
+        let end = self.pending_output.end.min(start.saturating_add(budget));
+        if start == end { return Ok(0); }
+        let range = start..end;
+        let needs_slow = !matches!(self.apc_state, ApcState::Normal)
+            || self.read_buf[range.clone()].windows(2).any(|p| p[0] == 0x1b && matches!(p[1], b'_' | b'P' | b']'));
+        let consumed = if needs_slow {
+            self.process_pty_output_slow(range)
         } else {
-            // Fast path: single Performer for all bytes
-            self.process_pty_output_fast(n);
-        }
+            self.process_pty_output_fast(range)
+        };
+        self.pending_output.start = consumed;
+        self.finish_reset();
+        self.dirty_image_ids.retain(|id| self.images.contains(*id));
+        Ok(consumed - start)
+    }
 
-        Ok(n)
+    pub fn has_buffered_output(&self) -> bool {
+        !self.pending_output.is_empty()
+    }
+
+    pub fn flush_input(&self) {
+        if let Err(e) = self.pty.flush_input() {
+            log::debug!("PTY input: {e}");
+        }
+    }
+    pub fn wants_write(&self) -> bool {
+        self.pty.wants_write()
+    }
+    pub fn finished(&self) -> bool {
+        !self.pty.is_alive() && !self.has_buffered_output() && !self.pty.unread_output()
+    }
+
+    pub fn pty_fd(&self) -> i32 {
+        self.pty.master_fd()
     }
 
     /// Fast path: process all bytes with single Performer (no APC)
-    fn process_pty_output_fast(&mut self, n: usize) {
+    fn process_pty_output_fast(&mut self, range: std::ops::Range<usize>) -> usize {
+        let end = range.end;
+        let trailing_escape = self.read_buf[end - 1] == 0x1b;
+        let body_end = end - usize::from(trailing_escape);
+        let next = self.process_vte_range(range.start..body_end);
+        if self.grid.frame_complete { return next; }
+        if trailing_escape { self.apc_state = ApcState::Escape; }
+        end
+    }
+
+    fn process_vte_range(&mut self, range: std::ops::Range<usize>) -> usize {
         self.pty_response.clear();
 
         let mut performer = Performer::new(
@@ -878,7 +963,7 @@ impl Terminal {
             self.cell_width,
             self.cell_height,
             &mut self.current_directory,
-            &self.clipboard_path,
+            self.allow_clipboard_read,
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
@@ -887,8 +972,11 @@ impl Terminal {
             &self.notifications_enabled,
         );
 
-        for i in 0..n {
-            self.vt_parser.advance(&mut performer, self.read_buf[i]);
+        let mut next = range.start;
+        for &byte in &self.read_buf[range] {
+            self.vt_parser.advance(&mut performer, byte);
+            next += 1;
+            if performer.grid.frame_complete { break; }
         }
 
         drop(performer);
@@ -898,10 +986,16 @@ impl Terminal {
             self.write_response(&self.pty_response);
         }
 
-        // Track if buffer ends with ESC for cross-buffer APC detection
-        // If next buffer starts with '_', we need slow path
-        if n > 0 && self.read_buf[n - 1] == 0x1B {
-            self.apc_state = ApcState::Escape;
+        next
+    }
+
+    fn finish_reset(&mut self) {
+        if std::mem::take(&mut self.grid.just_reset) {
+            self.kitty_decoder = None;
+            self.scroll_offset = 0;
+            self.selection = None;
+            self.search = None;
+            self.copy_mode = None;
         }
     }
 
@@ -910,16 +1004,28 @@ impl Terminal {
     /// When in DcsData state (sixel streaming), uses a tight inner loop
     /// that scans for ESC/0x9C and feeds everything else to the decoder
     /// in bulk — avoiding per-byte match + Option check overhead.
-    fn process_pty_output_slow(&mut self, n: usize) {
+    fn process_pty_output_slow(&mut self, range: std::ops::Range<usize>) -> usize {
+        let n = range.end;
         self.pty_response.clear();
-        let mut i = 0;
-        while i < n {
+        let mut i = range.start;
+        while i < n && !self.grid.frame_complete {
+            if matches!(self.apc_state, ApcState::Normal) && self.read_buf[i] != 0x1b {
+                let end = self.read_buf[i..n].iter().position(|&b| b == 0x1b).map_or(n, |offset| i+offset);
+                i = self.process_vte_range(i..end);
+                continue;
+            }
             // Fast inner loop for sixel data: skip the outer match entirely
             // and scan for ESC (DCS terminator) in bulk.
             if matches!(self.apc_state, ApcState::DcsData) {
                 if let Some(DcsHandler::Sixel(ref mut dec)) = self.dcs_handler {
                     while i < n {
                         let byte = self.read_buf[i];
+                        if matches!(byte, 0x18 | 0x1a) {
+                            i += 1;
+                            self.dcs_handler = None;
+                            self.apc_state = ApcState::Normal;
+                            break;
+                        }
                         if byte == 0x1B {
                             self.apc_state = ApcState::DcsEscape;
                             i += 1;
@@ -948,6 +1054,12 @@ impl Terminal {
             let byte = self.read_buf[i];
             i += 1;
 
+            if matches!(byte, 0x18 | 0x1a) && !matches!(self.apc_state, ApcState::Normal) {
+                self.apc_buffer.clear();
+                self.dcs_handler = None;
+                self.apc_state = ApcState::Normal;
+                continue;
+            }
             match self.apc_state {
                 ApcState::Normal => {
                     if byte == 0x1B {
@@ -957,7 +1069,10 @@ impl Terminal {
                     }
                 }
                 ApcState::Escape => {
-                    if byte == b'_' {
+                    if byte == b']' {
+                        self.apc_buffer.clear();
+                        self.apc_state = ApcState::Osc;
+                    } else if byte == b'_' {
                         self.apc_state = ApcState::InApc;
                         self.apc_buffer.clear();
                     } else if byte == b'P' {
@@ -967,6 +1082,22 @@ impl Terminal {
                         self.apc_state = ApcState::Normal;
                         self.process_byte_with_vte(0x1B);
                         self.process_byte_with_vte(byte);
+                    }
+                }
+                ApcState::Osc | ApcState::DiscardOsc => {
+                    if byte == 7 || byte == 0x1b {
+                        if matches!(self.apc_state, ApcState::Osc) {
+                            self.finish_osc(byte == 7);
+                        }
+                        self.apc_state = if byte == 0x1b { ApcState::Escape } else { ApcState::Normal };
+                    } else if matches!(self.apc_state, ApcState::Osc) && byte >= 0x20 {
+                        let limit = if self.apc_buffer.starts_with(b"52;") { 10 * 1024 * 1024 + 128 } else { 65536 };
+                        if self.apc_buffer.len() < limit {
+                            self.apc_buffer.push(byte);
+                        } else {
+                            self.apc_buffer = Vec::new();
+                            self.apc_state = ApcState::DiscardOsc;
+                        }
                     }
                 }
                 ApcState::InApc => {
@@ -984,18 +1115,22 @@ impl Terminal {
                         self.process_apc();
                         self.apc_state = ApcState::Normal;
                     } else {
-                        self.apc_buffer.push(0x1B);
+                        if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
+                            self.apc_buffer.push(0x1B);
+                        }
                         if byte == 0x1B {
                             self.apc_state = ApcState::ApcEscape;
                         } else {
-                            self.apc_buffer.push(byte);
+                            if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
+                                self.apc_buffer.push(byte);
+                            }
                             self.apc_state = ApcState::InApc;
                         }
                     }
                 }
                 ApcState::DcsParams => {
                     if (0x40..=0x7E).contains(&byte) {
-                        if byte == b'q' {
+                        if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
                             self.dcs_handler = Some(DcsHandler::Sixel(
                                 SixelDecoder::new(),
@@ -1036,6 +1171,7 @@ impl Terminal {
                 }
             }
         }
+        i
     }
 
     /// Process single byte with vte parser (used in slow path)
@@ -1051,7 +1187,7 @@ impl Terminal {
             self.cell_width,
             self.cell_height,
             &mut self.current_directory,
-            &self.clipboard_path,
+            self.allow_clipboard_read,
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
@@ -1065,6 +1201,33 @@ impl Terminal {
             log::trace!("PTY response: {} bytes", self.pty_response.len());
             self.write_response(&self.pty_response);
         }
+    }
+
+    fn finish_osc(&mut self, bell: bool) {
+        use vte::Perform;
+        self.pty_response.clear();
+        let mut performer = Performer::new(
+            &mut self.grid,
+            &mut self.clipboard,
+            &mut self.dcs_handler,
+            &mut self.images,
+            &mut self.dirty_image_ids,
+            self.cell_width,
+            self.cell_height,
+            &mut self.current_directory,
+            self.allow_clipboard_read,
+            &mut self.pty_response,
+            &mut self.notifications,
+            &mut self.notification_seq,
+            &mut self.active_progress,
+            &mut self.pending_notifications,
+            &self.notifications_enabled,
+        );
+        let params: Vec<_> = self.apc_buffer.splitn(16, |b| *b == b';').collect();
+        performer.osc_dispatch(&params, bell);
+        if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
+        self.apc_buffer.clear();
+        if self.apc_buffer.capacity() > 65536 { self.apc_buffer = Vec::new(); }
     }
 
     /// Finish a DCS sixel sequence that was handled directly (bypassing vte).
@@ -1092,7 +1255,7 @@ impl Terminal {
                     last_frame_time: std::time::Instant::now(),
                 };
                 let img_id = self.images.insert(term_img);
-                self.dirty_image_ids.push(img_id);
+                self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_image(
                         img_id,
@@ -1108,7 +1271,7 @@ impl Terminal {
                     );
                     for old_id in superseded {
                         self.images.remove(old_id);
-                        self.dirty_image_ids.push(old_id);
+                        self.dirty_image_ids.insert(old_id);
                     }
                 }
             }
@@ -1117,6 +1280,7 @@ impl Terminal {
 
     /// Process APC sequence
     fn process_apc(&mut self) {
+        self.finish_reset();
         // Kitty graphics: ESC _ G ... ST
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
             return;
@@ -1181,6 +1345,10 @@ impl Terminal {
                     // Default delete target is 'a' (all) per Kitty Graphics spec
                     let target = params.delete_target.unwrap_or('a');
                     let free_data = target.is_uppercase();
+                    let mut placed_ids: HashSet<u32> = HashSet::new();
+                    if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
+                        placed_ids.extend(self.grid.image_placements.iter().map(|p| p.id));
+                    }
                     match target {
                         'a' | 'A' => {
                             self.grid.image_placements.clear();
@@ -1257,7 +1425,13 @@ impl Terminal {
                                 !(p.id >= min_id && p.id <= max_id)
                             });
                             if free_data {
-                                let ids_to_remove: Vec<u32> = (min_id..=max_id).collect();
+                                let ids_to_remove: Vec<_> = self
+                                    .images
+                                    .images
+                                    .keys()
+                                    .copied()
+                                    .filter(|id| (min_id..=max_id).contains(id))
+                                    .collect();
                                 for rid in ids_to_remove {
                                     self.images.remove(rid);
                                 }
@@ -1270,9 +1444,19 @@ impl Terminal {
                                 image.frames.clear();
                                 image.current_frame = 0;
                                 image.animation_state = AnimationState::Stopped;
+                                self.images.enforce_limits();
+                                self.dirty_image_ids.insert(id);
                             }
                         }
                         _ => {}
+                    }
+                    if !placed_ids.is_empty() {
+                        for placement in &self.grid.image_placements {
+                            placed_ids.remove(&placement.id);
+                        }
+                        for id in placed_ids {
+                            self.images.remove(id);
+                        }
                     }
                     self.grid.mark_all_dirty();
                 }
@@ -1414,7 +1598,7 @@ impl Terminal {
                                 quiet,
                                 id,
                                 false,
-                                &e,
+                                "EINVAL:image transfer failed",
                             );
                         }
                     }
@@ -1473,7 +1657,7 @@ impl Terminal {
                 // Always mark for GPU texture re-upload (handles both replacement
                 // and re-registration after resize cleared the terminal registry
                 // while GPU cache still holds the old texture)
-                self.dirty_image_ids.push(img_id);
+                self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
                     self.grid.image_placements.retain(|p| p.id != img_id);
@@ -1500,7 +1684,7 @@ impl Terminal {
                     // frame (critical under `mpv --vo=kitty`-style streaming).
                     for old_id in superseded {
                         self.images.remove(old_id);
-                        self.dirty_image_ids.push(old_id);
+                        self.dirty_image_ids.insert(old_id);
                     }
                 }
 
@@ -1521,76 +1705,19 @@ impl Terminal {
                     frame_data.height
                 );
 
-                // Find the image and add the frame
-                if let Some(image) = self.images.get_mut(frame_data.image_id) {
-                    let frame = ImageFrame {
-                        number: frame_data.frame_number,
-                        width: frame_data.width,
-                        height: frame_data.height,
-                        x: frame_data.x,
-                        y: frame_data.y,
-                        gap: frame_data.gap,
-                        data: frame_data.data,
-                    };
-
-                    // Frame numbering: 1 = root frame (stored in image.data)
-                    // 2+ = extra frames (stored in image.frames)
-                    if frame_data.frame_number == 1 {
-                        // Replace root frame
-                        image.data = frame.data;
-                    } else {
-                        // Add or replace extra frame
-                        let frame_idx = (frame_data.frame_number - 2) as usize;
-                        if frame_idx < image.frames.len() {
-                            image.frames[frame_idx] = frame;
-                        } else {
-                            // Extend frames array
-                            let gap_frame_size = (image.width as usize)
-                                .saturating_mul(image.height as usize)
-                                .saturating_mul(4);
-                            if gap_frame_size > 256 * 1024 * 1024 {
-                                log::warn!(
-                                    "Kitty: gap frame too large ({}), skipping",
-                                    gap_frame_size
-                                );
-                            } else {
-                                while image.frames.len() < frame_idx {
-                                    // Fill gaps with empty frames
-                                    image.frames.push(ImageFrame {
-                                        number: image.frames.len() as u32 + 2,
-                                        width: image.width,
-                                        height: image.height,
-                                        x: 0,
-                                        y: 0,
-                                        gap: 40,
-                                        data: vec![0u8; gap_frame_size],
-                                    });
-                                }
-                                image.frames.push(frame);
-                            }
-                        }
-                    }
-
-                    // Recalculate tracked memory after frame mutation
-                    self.images.enforce_limits();
-
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        frame_data.image_id,
-                        true,
-                        "",
-                    );
-                } else {
-                    log::warn!("Kitty frame: image {} not found", frame_data.image_id);
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        frame_data.image_id,
-                        false,
-                        "ENOENT:image not found",
-                    );
+                let id = frame_data.image_id;
+                let result = self.images.store_frame(frame_data);
+                if result.is_ok() {
+                    self.dirty_image_ids.insert(id);
+                    self.grid.mark_all_dirty();
                 }
+                self.maybe_send_kitty_response(
+                    client_requested_response,
+                    quiet,
+                    id,
+                    result.is_ok(),
+                    result.err().unwrap_or(""),
+                );
             }
             KittyDecodeResult::Compose(cmd) => {
                 info!(
@@ -1613,6 +1740,10 @@ impl Terminal {
                         cmd.compose_mode,
                     );
 
+                    if result.is_ok() {
+                        self.dirty_image_ids.insert(cmd.image_id);
+                        self.grid.mark_all_dirty();
+                    }
                     let (ok, msg) = match &result {
                         Ok(()) => (true, String::new()),
                         Err(e) => (false, e.clone()),
@@ -1653,7 +1784,8 @@ impl Terminal {
 
                     // Update current frame
                     if cmd.current_frame > 0 {
-                        image.current_frame = cmd.current_frame - 1; // Convert to 0-based
+                        image.current_frame = cmd.current_frame.min(image.total_frames()) - 1;
+                        // Convert to 0-based
                     }
 
                     // Update loop count
@@ -1707,38 +1839,31 @@ fn compose_frames(
     height: u32,
     compose_mode: u8,
 ) -> Result<(), String> {
-    // Get source data
+    let frames = 1..=image.total_frames();
+    if !frames.contains(&src_frame) || !frames.contains(&dst_frame) {
+        return Err("ENOENT:frame not found".into());
+    }
+    let width = if width == 0 { image.width } else { width };
+    let height = if height == 0 { image.height } else { height };
+    if width > image.width
+        || src_x.max(dst_x) > image.width - width
+        || height > image.height
+        || src_y.max(dst_y) > image.height - height
+    {
+        return Err("EINVAL:rectangle outside image".into());
+    }
+    if src_frame == dst_frame && src_x.abs_diff(dst_x) < width && src_y.abs_diff(dst_y) < height {
+        return Err("EINVAL:overlapping rectangles".into());
+    }
     let src_data = if src_frame == 1 {
         &image.data
     } else {
-        let idx = (src_frame - 2) as usize;
-        if idx >= image.frames.len() {
-            return Err(format!("ENOENT:source frame {} not found", src_frame));
-        }
-        &image.frames[idx].data
+        &image.frames[src_frame as usize - 2].data
     };
-
-    // Bounds check: prevent u32 underflow when src/dst exceed image dimensions
-    if src_x >= image.width
-        || src_y >= image.height
-        || dst_x >= image.width
-        || dst_y >= image.height
-    {
-        return Ok(());
-    }
-
-    // Copy source rectangle
     let img_width = image.width as usize;
-    let copy_width = width.min(image.width - src_x).min(image.width - dst_x) as usize;
-    let copy_height = height.min(image.height - src_y).min(image.height - dst_y) as usize;
-
-    let alloc_size = copy_width.saturating_mul(copy_height).saturating_mul(4);
-    if alloc_size > 256 * 1024 * 1024 {
-        return Err(format!(
-            "compose_frames: allocation too large ({})",
-            alloc_size
-        ));
-    }
+    let copy_width = width as usize;
+    let copy_height = height as usize;
+    let alloc_size = copy_width * copy_height * 4;
     let mut copied_data = vec![0u8; alloc_size];
     for row in 0..copy_height {
         let src_row_start = ((src_y as usize + row) * img_width + src_x as usize) * 4;
@@ -1839,11 +1964,6 @@ impl Terminal {
         self.pty.send_sighup();
     }
 
-    /// Get foreground process name
-    pub fn foreground_process_name(&self) -> Option<String> {
-        self.pty.foreground_process_name()
-    }
-
     /// Reset enhanced input modes (called by user via Ctrl+Shift+Escape)
     pub fn reset_enhanced_modes(&mut self) {
         self.grid.reset_enhanced_modes();
@@ -1916,8 +2036,7 @@ impl Terminal {
 
     /// Set clipboard (internal buffer + write to file)
     pub fn set_clipboard(&mut self, text: &str) {
-        self.clipboard = text.to_string();
-        if let Err(e) = std::fs::write(&self.clipboard_path, text) {
+        if let Err(e) = self.clipboard.set(text.to_owned()) {
             log::warn!("Failed to write clipboard file: {}", e);
         }
     }
@@ -2018,19 +2137,16 @@ impl Terminal {
     /// Reads from clipboard file to share clipboard across split panes.
     /// If bracketed_paste is enabled, wrap with \e[200~ and \e[201~
     pub fn paste_clipboard(&mut self) -> Result<()> {
-        // Read from shared clipboard file (enables cross-pane clipboard sharing)
-        if let Ok(text) = std::fs::read_to_string(&self.clipboard_path) {
-            if !text.is_empty() {
-                self.clipboard = text;
-            }
-        }
-        if !self.clipboard.is_empty() {
+        let text = self.clipboard.read()?;
+        if !text.is_empty() {
             if self.grid.modes.bracketed_paste {
-                self.pty.write_all(b"\x1b[200~")?;
-                self.pty.write_all(self.clipboard.as_bytes())?;
-                self.pty.write_all(b"\x1b[201~")?;
+                // Strip ESC and C1 CSI so pasted text cannot end the bracket early.
+                let mut paste = String::from("\x1b[200~");
+                paste.extend(text.chars().filter(|c| !matches!(c, '\x1b' | '\u{009b}')));
+                paste.push_str("\x1b[201~");
+                self.pty.write_all(paste.as_bytes())?;
             } else {
-                self.pty.write_all(self.clipboard.as_bytes())?;
+                self.pty.write_all(text.as_bytes())?;
             }
         }
         Ok(())
@@ -2284,7 +2400,7 @@ impl Terminal {
     /// On DRM console we cannot directly open a browser,
     /// so copy URL to clipboard and notify.
     pub fn copy_url_to_clipboard(&mut self, url: &str) {
-        info!("URL copied to clipboard: {}", url);
+        trace!("URL copied to clipboard");
         self.set_clipboard(url);
     }
 
@@ -2300,99 +2416,75 @@ impl Terminal {
         self.search = None;
     }
 
+    pub fn invalidate_highlights(&mut self, active: bool) {
+        if self.selection != self.rendered_selection {
+            for selection in [self.rendered_selection, self.selection].into_iter().flatten() {
+                let (first, _, last, _) = selection.normalized();
+                for row in first..=last.min(self.grid.rows().saturating_sub(1)) {
+                    self.grid.mark_dirty(row);
+                }
+            }
+            self.rendered_selection = self.selection;
+        }
+        let current = self.search.as_ref().filter(|_| active).map(|search| search.current_match);
+        if current != self.rendered_match {
+            self.grid.mark_all_dirty();
+            self.rendered_match = current;
+        }
+    }
+
+    pub fn mark_visible_blinking_rows(&mut self) -> bool {
+        if self.scroll_offset == 0 {
+            return self.grid.mark_blinking_rows();
+        }
+        let mut dirty = false;
+        for row in 0..self.grid.rows() {
+            if (0..self.grid.cols()).any(|col| self.display_cell(row, col).attrs.contains(grid::CellAttrs::BLINK)) {
+                self.grid.mark_dirty(row);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
     /// Execute search (search entire scrollback + grid)
     pub fn execute_search(&mut self) {
+        self.grid.mark_all_dirty();
+        if let Some(search) = &mut self.search {
+            if search.query.is_empty() {
+                search.matches.clear();
+                search.row_matches.clear();
+                search.current_match = 0;
+                return;
+            }
+        }
         let query = match &self.search {
             Some(s) if !s.query.is_empty() => s.query.clone(),
             _ => return,
         };
 
         let mut matches = Vec::new();
-        let cols = self.grid.cols();
-        let grid_rows = self.grid.rows();
-        let scrollback_len = self.grid.scrollback_len();
-
-        // Build byte→char index once per line for O(1) byte-to-column lookup.
-        // This avoids repeated O(n) chars().count() calls per match.
-        let mut byte_to_char: Vec<usize> = Vec::new();
-
-        /// Build byte-to-char-index mapping for a string.
-        /// byte_to_char[byte_offset] = char_index at that byte offset.
-        fn build_byte_to_char(s: &str, buf: &mut Vec<usize>) {
-            buf.clear();
-            buf.reserve(s.len() + 1);
-            let mut char_idx = 0;
-            for (byte_idx, _) in s.char_indices() {
-                while buf.len() <= byte_idx {
-                    buf.push(char_idx);
-                }
-                char_idx += 1;
+        let scrollback = self.grid.scrollback_len();
+        let mut line = String::new();
+        let mut columns = Vec::new();
+        for row in 0..scrollback + self.grid.rows() {
+            let cells = if row < scrollback {
+                self.grid.scrollback_row(row).unwrap()
+            } else {
+                self.grid.screen_row(row - scrollback)
+            };
+            line.clear();
+            columns.clear();
+            for (col, cell) in cells.iter().enumerate().filter(|(_, cell)| cell.width != 0) {
+                line.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
+                columns.resize(line.len(), (col, col + usize::from(cell.width)));
             }
-            // Fill remaining bytes (for slicing up to s.len())
-            while buf.len() <= s.len() {
-                buf.push(char_idx);
-            }
-        }
-
-        // Search scrollback
-        for sb_row in 0..scrollback_len {
-            if let Some(row_cells) = self.grid.scrollback_row(sb_row) {
-                let line_text: String = row_cells
-                    .iter()
-                    .filter(|c| c.width != 0)
-                    .map(|c| {
-                        if c.grapheme.is_empty() {
-                            " "
-                        } else {
-                            c.grapheme.as_str()
-                        }
-                    })
-                    .collect();
-
-                build_byte_to_char(&line_text, &mut byte_to_char);
-
-                let mut search_pos = 0;
-                while let Some(pos) = line_text[search_pos..].find(&query) {
-                    let start_byte = search_pos + pos;
-                    let end_byte = start_byte + query.len();
-
-                    let start_col = byte_to_char[start_byte];
-                    let end_col = byte_to_char[end_byte];
-
-                    matches.push((sb_row, start_col, end_col));
-                    search_pos = start_byte + 1;
-                }
-            }
-        }
-
-        // Search grid
-        for row in 0..grid_rows {
-            let mut line_text = String::new();
-            for col in 0..cols {
-                let cell = self.grid.cell(row, col);
-                if cell.width == 0 {
-                    continue;
-                }
-                if !cell.grapheme.is_empty() {
-                    line_text.push_str(&cell.grapheme);
-                } else {
-                    line_text.push(' ');
-                }
-            }
-
-            build_byte_to_char(&line_text, &mut byte_to_char);
-
-            let mut search_pos = 0;
-            while let Some(pos) = line_text[search_pos..].find(&query) {
-                let start_byte = search_pos + pos;
-                let end_byte = start_byte + query.len();
-
-                let start_col = byte_to_char[start_byte];
-                let end_col = byte_to_char[end_byte];
-
-                // Grid row is offset from scrollback_len
-                matches.push((scrollback_len + row, start_col, end_col));
-                search_pos = start_byte + 1;
+            let mut offset = 0;
+            while let Some(index) = line[offset..].find(&query) {
+                let start = offset + index;
+                let last = start + query.len() - 1;
+                matches.push((row, columns[start].0, columns[last].1));
+                offset = start + query.chars().next().unwrap().len_utf8();
             }
         }
 
@@ -2402,11 +2494,7 @@ impl Terminal {
             s.build_row_index();
         }
 
-        info!(
-            "Search '{}': {} matches",
-            query,
-            self.search.as_ref().map(|s| s.matches.len()).unwrap_or(0)
-        );
+
     }
 
     /// Scroll to current match position
@@ -2747,7 +2835,7 @@ impl Terminal {
             self.cell_width,
             self.cell_height,
             &mut self.current_directory,
-            &self.clipboard_path,
+            self.allow_clipboard_read,
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
@@ -2759,5 +2847,94 @@ impl Terminal {
         for &byte in data {
             self.vt_parser.advance(&mut performer, byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_synchronized_frames_can_be_presented_separately() {
+        let mut term = Terminal::new(16, 3).unwrap();
+        for intro in [b"".as_slice(), b"\x1b]2;demo\x07"] {
+            term.grid.reset();
+            let bytes = [intro, b"\x1b[?2026hA\x1b[?2026l\x1b[?2026hB\x1b[?2026l"].concat();
+            term.read_buf[..bytes.len()].copy_from_slice(&bytes);
+            term.pending_output = 0..bytes.len();
+            term.process_pty_output(bytes.len()).unwrap();
+            assert!(term.grid.frame_complete && term.has_buffered_output());
+            assert_eq!(term.grid.cell(0, 0).ch(), 'A');
+            assert_eq!(term.grid.cell(0, 1).ch(), ' ');
+            term.process_pty_output(bytes.len()).unwrap();
+            assert_eq!(term.grid.cell(0, 1).ch(), 'B');
+            assert!(!term.has_buffered_output());
+        }
+    }
+
+    #[test]
+    fn osc_clipboard_survives_multiple_reads() {
+        let mut term = Terminal::new(12, 3).unwrap();
+        let data = format!("\x1b]52;c;{}\x1b\\", "QUJD".repeat(1500));
+        for chunk in data.as_bytes().chunks(317) {
+            term.read_buf[..chunk.len()].copy_from_slice(chunk);
+            term.process_pty_output_slow(0..chunk.len());
+        }
+        assert_eq!(term.clipboard.read().unwrap(), "ABC".repeat(1500));
+    }
+
+    #[test]
+    fn wide_search_matches_overlap_at_cell_boundaries() {
+        let mut term = Terminal::new(12, 3).unwrap();
+        term.process_output("a界界界".as_bytes());
+        term.start_search();
+        term.search.as_mut().unwrap().query = "界界".to_string();
+        term.execute_search();
+        assert_eq!(term.search.as_ref().unwrap().matches, [(0, 1, 5), (0, 3, 7)]);
+        term.search.as_mut().unwrap().query.clear();
+        term.execute_search();
+        assert!(term.search.as_ref().unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn partial_frame_preserves_base_and_compose_updates_root() {
+        let root = TerminalImage {
+            id: 42,
+            width: 2,
+            height: 2,
+            data: [10, 20, 30, 255].repeat(4),
+            frames: Vec::new(),
+            animation_state: AnimationState::Stopped,
+            current_frame: 0,
+            loop_count: 0,
+            current_loop: 0,
+            root_gap: 0,
+            last_frame_time: std::time::Instant::now(),
+        };
+        let mut images = ImageRegistry::new();
+        images.insert(root);
+        let color = [200, 100, 50, 255];
+        images
+            .store_frame(kitty::KittyFrameData {
+                image_id: 42,
+                frame_number: 0,
+                width: 1,
+                height: 1,
+                x: 1,
+                y: 0,
+                gap: 40,
+                data: color.to_vec(),
+                base_frame: 1,
+                compose_mode: 1,
+                bgcolor: 0,
+            })
+            .unwrap();
+        let image = images.get_mut(42).unwrap();
+        assert_eq!(image.total_frames(), 2);
+        assert_eq!(&image.frames[0].data[4..8], &color);
+        assert_eq!(&image.frames[0].data[8..], &image.data[8..]);
+        compose_frames(image, 2, 1, 1, 0, 0, 1, 1, 1, 1).unwrap();
+        assert_eq!(&image.data[8..12], &color);
+        assert_eq!(images.total_bytes, 32);
     }
 }

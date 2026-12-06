@@ -8,7 +8,7 @@ use log::info;
 
 /// Vertex shader for FBO blit (full screen quad)
 const BLIT_VERTEX_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 // Full screen quad vertices (clip space)
 const vec2 positions[4] = vec2[](
@@ -35,7 +35,7 @@ void main() {
 
 /// Fragment shader for FBO blit
 const BLIT_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_uv;
 uniform sampler2D u_texture;
@@ -80,12 +80,12 @@ impl Fbo {
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
+                glow::NEAREST as i32,
             );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
+                glow::NEAREST as i32,
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -160,38 +160,24 @@ impl Fbo {
         }
     }
 
-    /// Clear specific row range (uses scissor test)
-    pub fn clear_rows(
-        &self,
-        gl: &glow::Context,
-        start_row: usize,
-        end_row: usize,
-        cell_height: f32,
-        margin_y: f32,
-        rotation: u32,
-        r: f32,
-        g: f32,
-        b: f32,
-    ) {
+    /// Clear a logical pane rectangle in physical framebuffer coordinates.
+    pub fn clear_region(&self, gl: &glow::Context, x: f32, y: f32, w: f32, h: f32,
+                        rotation: u32, color: (f32, f32, f32)) {
+        let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+        let (x1, y1) = ((x+w).ceil() as i32, (y+h).ceil() as i32);
+        let (w, h) = (x1-x0, y1-y0);
+        let (fw, fh) = (self.width as i32, self.height as i32);
+        let (sx, sy, sw, sh) = match rotation {
+            90 => (fw - y1, fh - x1, h, w),
+            180 => (fw - x1, y0, w, h),
+            270 => (y0, x0, h, w),
+            _ => (x0, fh - y1, w, h),
+        };
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
             gl.enable(glow::SCISSOR_TEST);
-
-            let y = (margin_y + start_row as f32 * cell_height) as i32;
-            let height = ((end_row - start_row + 1) as f32 * cell_height) as i32;
-
-            // Convert the logical row strip to physical framebuffer coordinates.
-            // OpenGL scissor coordinates start at the bottom left.
-            match rotation {
-                90 => gl.scissor(self.width as i32 - y - height, 0, height, self.height as i32),
-                180 => gl.scissor(0, y, self.width as i32, height),
-                270 => gl.scissor(y, 0, height, self.height as i32),
-                _ => gl.scissor(0, self.height as i32 - y - height, self.width as i32, height),
-            }
-
-            gl.clear_color(r, g, b, 1.0);
+            gl.scissor(sx, sy, sw, sh);
+            gl.clear_color(color.0, color.1, color.2, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
-
             gl.disable(glow::SCISSOR_TEST);
         }
     }

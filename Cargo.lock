@@ -227,6 +227,7 @@ dependencies = [
  "unicode-width",
  "vte",
  "xkbcommon",
+ "yeslogic-fontconfig-sys",
  "zbus",
 ]
 

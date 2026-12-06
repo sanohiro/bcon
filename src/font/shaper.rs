@@ -8,12 +8,12 @@
 
 use crate::font::atlas::GlyphKey;
 use crate::terminal::grid::Grid;
-use fontdue::Font;
 use log::debug;
 use std::str::FromStr;
 
 /// Shaped glyph
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 pub struct ShapedGlyph {
     /// Atlas lookup key (glyph_id=0 means char-based fallback)
     pub key: GlyphKey,
@@ -26,10 +26,11 @@ pub struct ShapedGlyph {
 }
 
 /// Text shaper
-pub struct TextShaper {
-    face_main: rustybuzz::Face<'static>,
-    #[allow(dead_code)]
-    face_cjk: Option<rustybuzz::Face<'static>>,
+pub struct TextShaper<'a> {
+    face_main: rustybuzz::Face<'a>,
+    buffer: Option<rustybuzz::UnicodeBuffer>,
+    row_key: Vec<(char, u8)>,
+    rows: std::collections::HashMap<Vec<(char, u8)>, Vec<(usize, ShapedGlyph)>>,
     features: Vec<rustybuzz::Feature>,
     /// Reusable buffer: result list
     result_buf: Vec<(usize, ShapedGlyph)>,
@@ -39,14 +40,11 @@ pub struct TextShaper {
     segment_cols_buf: Vec<usize>,
 }
 
-impl TextShaper {
+impl<'a> TextShaper<'a> {
     /// Create shaper from font data
-    ///
-    /// Font data requires `'static` lifetime (allocated with `Box::leak`)
-    pub fn new(font_data: &'static [u8], cjk_font_data: Option<&'static [u8]>) -> Option<Self> {
-        let face_main = rustybuzz::Face::from_slice(font_data, 0)?;
+    pub fn new(font_data: &'a [u8], index: u32) -> Option<Self> {
+        let face_main = rustybuzz::Face::from_slice(font_data, index & 0xffff)?;
 
-        let face_cjk = cjk_font_data.and_then(|data| rustybuzz::Face::from_slice(data, 0));
 
         // Enable OTF features: calt, liga, clig
         let features = ["calt", "liga", "clig"]
@@ -58,7 +56,9 @@ impl TextShaper {
 
         Some(Self {
             face_main,
-            face_cjk,
+            buffer: None,
+            row_key: Vec::new(),
+            rows: Default::default(),
             features,
             result_buf: Vec::with_capacity(256),
             segment_chars_buf: Vec::with_capacity(128),
@@ -76,10 +76,21 @@ impl TextShaper {
         &mut self,
         grid: &Grid,
         row: usize,
-        font_main: &Font,
-    ) -> Vec<(usize, ShapedGlyph)> {
+    ) -> &[(usize, ShapedGlyph)] {
         let cols = grid.cols();
 
+        // Grid attributes do not affect shaping. Key by the exact text and cell widths
+        // so moving a line during scrolling or reflow cannot produce a stale hit.
+        let cacheable = cols <= 1024;
+        self.row_key.clear();
+        if cacheable {
+            self.row_key.extend(grid.screen_row(row).iter().map(|cell| (cell.ch(), cell.width)));
+            if let Some(shaped) = self.rows.get(&self.row_key) {
+                self.result_buf.clear();
+                self.result_buf.extend_from_slice(shaped);
+                return &self.result_buf;
+            }
+        }
         // Clear and reuse internal buffers
         self.result_buf.clear();
         self.segment_chars_buf.clear();
@@ -126,7 +137,7 @@ impl TextShaper {
             }
 
             // No glyph in main font -> pass through
-            if font_main.lookup_glyph_index(ch) == 0 {
+            if self.face_main.glyph_index(ch).is_none_or(|id| id.0 == 0) {
                 self.flush_segment_internal();
                 self.result_buf.push((
                     col,
@@ -153,8 +164,11 @@ impl TextShaper {
         // Flush remaining segment at end of line
         self.flush_segment_internal();
 
-        // Return ownership of result (buffer will be reused on next call)
-        std::mem::take(&mut self.result_buf)
+        if cacheable {
+            if self.rows.len() >= 256 { self.rows.clear(); }
+            self.rows.insert(self.row_key.clone(), self.result_buf.clone());
+        }
+        &self.result_buf
     }
 
     /// Shape collected consecutive segment using internal buffers
@@ -163,7 +177,7 @@ impl TextShaper {
             return;
         }
 
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        let mut buffer = self.buffer.take().unwrap_or_else(rustybuzz::UnicodeBuffer::new);
 
         // Add each character with cluster=column number
         for (i, &ch) in self.segment_chars_buf.iter().enumerate() {
@@ -175,35 +189,20 @@ impl TextShaper {
 
         let infos = glyph_buffer.glyph_infos();
 
-        for (i, info) in infos.iter().enumerate() {
+        let segment_start = self.result_buf.len();
+        let end = self.segment_cols_buf.last().copied().unwrap() as u32 + 1;
+        let rtl = infos.first().zip(infos.last()).is_some_and(|(a, b)| a.cluster > b.cluster);
+        let mut next = end;
+        for index in 0..infos.len() {
+            // Visit clusters in descending column order in either writing direction.
+            let i = if rtl { index } else { infos.len() - 1 - index };
+            let info = &infos[i];
             let glyph_id = info.glyph_id as u16;
             let cluster = info.cluster;
-
-            // Calculate cell_span: difference from next glyph's cluster
-            let next_cluster = if i + 1 < infos.len() {
-                infos[i + 1].cluster
-            } else {
-                // Last glyph: columns to segment end
-                // Safety: segment_cols_buf is never empty here because we checked
-                // segment_chars_buf.is_empty() at the start, and both buffers
-                // are always pushed together in shape_line()
-                (self
-                    .segment_cols_buf
-                    .last()
-                    .expect("segment_cols_buf empty in flush_segment_internal")
-                    + 1) as u32
-            };
-
-            let cell_span = (next_cluster - cluster).max(1) as u8;
-
-            // Identify original character (cluster is column number)
-            let ch = self
-                .segment_chars_buf
-                .iter()
-                .zip(self.segment_cols_buf.iter())
-                .find(|(_, &c)| c as u32 == cluster)
-                .map(|(&ch, _)| ch)
-                .unwrap_or(' ');
+            let cell_span = next.saturating_sub(cluster).clamp(1, u8::MAX as u32) as u8;
+            next = cluster;
+            let ch = self.segment_cols_buf.binary_search(&(cluster as usize)).ok()
+                .map(|i| self.segment_chars_buf[i]).unwrap_or(' ');
 
             self.result_buf.push((
                 cluster as usize,
@@ -219,6 +218,8 @@ impl TextShaper {
             ));
         }
 
+        self.buffer = Some(glyph_buffer.clear());
+        if !rtl { self.result_buf[segment_start..].reverse(); }
         self.segment_chars_buf.clear();
         self.segment_cols_buf.clear();
     }

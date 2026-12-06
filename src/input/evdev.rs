@@ -10,12 +10,12 @@ use input::event::device::DeviceEvent;
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
 use input::event::pointer::{Axis, ButtonState, PointerScrollEvent};
 use input::event::gesture::{
-    GestureEventCoordinates, GestureEventTrait, GesturePinchEventTrait, GestureSwipeEvent,
+    GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GesturePinchEventTrait, GestureSwipeEvent,
     GesturePinchEvent,
 };
 use input::event::{Event, EventTrait, GestureEvent, PointerEvent};
 use input::{Device as LibinputDevice, Libinput, LibinputInterface};
-use log::{debug, info, trace, warn};
+use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -75,7 +75,7 @@ impl LibinputInterface for SeatInputInterface {
             }
         };
         match session.open_device(path) {
-            Ok(device) => Ok(device.fd),
+            Ok(fd) => Ok(fd),
             Err(e) => {
                 warn!("libseat: Cannot open device {:?}: {}", path, e);
                 Err(-libc::EACCES)
@@ -84,9 +84,13 @@ impl LibinputInterface for SeatInputInterface {
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
-        // Device is closed when OwnedFd is dropped
-        drop(fd);
+        self.session.borrow_mut().close_device(fd);
     }
+}
+
+pub enum InputEvent {
+    Key(RawKeyEvent),
+    Mouse(MouseEvent),
 }
 
 /// Raw key event to send to IME
@@ -209,7 +213,7 @@ pub enum MouseEvent {
     /// Button release
     ButtonRelease { button: u32, x: f64, y: f64 },
     /// Scroll (negative=up, positive=down)
-    Scroll { delta: f64, x: f64, y: f64 },
+    Scroll { delta: f64, notches: f64, x: f64, y: f64 },
     /// Gesture action (resolved from swipe/pinch)
     Gesture(GestureAction),
 }
@@ -296,7 +300,7 @@ pub struct EvdevKeyboard {
     /// Mouse speed multiplier
     mouse_speed: f64,
     /// Scroll accumulator (accumulate until reaching line units)
-    scroll_accum: f64,
+
     /// Held keys: keycode -> (press time, next repeat time, RawKeyEvent)
     held_keys: HashMap<u32, (Instant, Instant, RawKeyEvent)>,
     /// Key repeat delay (ms)
@@ -419,7 +423,7 @@ impl EvdevKeyboard {
             screen_width: screen_width as f64,
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
-            scroll_accum: 0.0,
+
             held_keys: HashMap::new(),
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
@@ -529,7 +533,7 @@ impl EvdevKeyboard {
             screen_width: screen_width as f64,
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
-            scroll_accum: 0.0,
+
             held_keys: HashMap::new(),
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
@@ -624,13 +628,10 @@ impl EvdevKeyboard {
     ///
     /// Keyboard: Return `RawKeyEvent` (for input via IME)
     /// Mouse: Return `MouseEvent` (for selection and scrolling)
-    pub fn process_raw_events(&mut self) -> (Vec<RawKeyEvent>, Vec<MouseEvent>) {
-        let mut key_events = Vec::new();
-        let mut mouse_events = Vec::new();
-
+    pub fn process_raw_events(&mut self, events: &mut std::collections::VecDeque<InputEvent>) {
         if let Err(e) = self.input.dispatch() {
             warn!("libinput dispatch error: {}", e);
-            return (key_events, mouse_events);
+            return;
         }
 
         while let Some(event) = self.input.next() {
@@ -676,17 +677,6 @@ impl EvdevKeyboard {
                             mods_alt: false,
                         };
                         apply_current_mods(&mut raw_event, &self.mods);
-                        trace!(
-                            "raw key: keycode={} keysym={:#x} utf8={:?} mods(shift={},ctrl={},alt={}) action={:?}",
-                            raw_event.keycode,
-                            raw_event.keysym,
-                            raw_event.utf8,
-                            raw_event.mods_shift,
-                            raw_event.mods_ctrl,
-                            raw_event.mods_alt,
-                            raw_event.action
-                        );
-
                         // Key repeat tracking (modifiers don't repeat)
                         let is_modifier = matches!(
                             evdev_code,
@@ -712,7 +702,7 @@ impl EvdevKeyboard {
                             self.held_keys.remove(&evdev_code);
                         }
 
-                        key_events.push(raw_event);
+                        events.push_back(InputEvent::Key(raw_event));
                     }
                 }
                 Event::Pointer(ptr_event) => {
@@ -725,7 +715,7 @@ impl EvdevKeyboard {
                             self.mouse_x = self.mouse_x.clamp(0.0, self.screen_width - 1.0);
                             self.mouse_y = self.mouse_y.clamp(0.0, self.screen_height - 1.0);
                             let (x, y) = self.logical_mouse();
-                            mouse_events.push(MouseEvent::Move { x, y });
+                            events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::MotionAbsolute(m) => {
                             // Absolute coordinates (touchpad, tablet, etc.)
@@ -734,25 +724,25 @@ impl EvdevKeyboard {
                             self.mouse_y =
                                 m.absolute_y_transformed(self.screen_height as u32) as f64;
                             let (x, y) = self.logical_mouse();
-                            mouse_events.push(MouseEvent::Move { x, y });
+                            events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::Button(b) => {
                             let button = b.button();
                             let (x, y) = self.logical_mouse();
                             match b.button_state() {
                                 ButtonState::Pressed => {
-                                    mouse_events.push(MouseEvent::ButtonPress {
+                                    events.push_back(InputEvent::Mouse(MouseEvent::ButtonPress {
                                         button,
                                         x,
                                         y,
-                                    });
+                                    }));
                                 }
                                 ButtonState::Released => {
-                                    mouse_events.push(MouseEvent::ButtonRelease {
+                                    events.push_back(InputEvent::Mouse(MouseEvent::ButtonRelease {
                                         button,
                                         x,
                                         y,
-                                    });
+                                    }));
                                 }
                             }
                         }
@@ -761,20 +751,38 @@ impl EvdevKeyboard {
                             if s.has_axis(Axis::Vertical) {
                                 let raw = s.scroll_value_v120(Axis::Vertical);
                                 let lines = (raw / 120.0) * 3.0;
-                                self.scroll_accum += lines;
+                                let (x, y) = self.logical_mouse();
+                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                    delta: lines,
+                                    notches: raw / 120.0,
+                                    x,
+                                    y,
+                                }));
                             }
                         }
                         PointerEvent::ScrollFinger(s) => {
                             // Touchpad: convert pixel value to lines, increase sensitivity
                             if s.has_axis(Axis::Vertical) {
                                 let raw = s.scroll_value(Axis::Vertical);
-                                self.scroll_accum += raw / 15.0;
+                                let (x, y) = self.logical_mouse();
+                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                    delta: raw / 15.0,
+                                    notches: raw / 15.0,
+                                    x,
+                                    y,
+                                }));
                             }
                         }
                         PointerEvent::ScrollContinuous(s) => {
                             if s.has_axis(Axis::Vertical) {
                                 let raw = s.scroll_value(Axis::Vertical);
-                                self.scroll_accum += raw / 15.0;
+                                let (x, y) = self.logical_mouse();
+                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                    delta: raw / 15.0,
+                                    notches: raw / 15.0,
+                                    x,
+                                    y,
+                                }));
                             }
                         }
                         other => {
@@ -798,8 +806,8 @@ impl EvdevKeyboard {
                                 self.gesture_swipe_dx += u.dx();
                                 self.gesture_swipe_dy += u.dy();
                             }
-                            GestureSwipeEvent::End(_e) => {
-                                if self.gesture_swipe_fingers == 3 {
+                            GestureSwipeEvent::End(e) => {
+                                if !e.cancelled() && self.gesture_swipe_fingers == 3 {
                                     let dx = self.gesture_swipe_dx;
                                     let dy = self.gesture_swipe_dy;
                                     let threshold = 50.0;
@@ -807,14 +815,14 @@ impl EvdevKeyboard {
                                     if dx.abs() > dy.abs() && dx.abs() > threshold {
                                         if dx > 0.0 {
                                             debug!("Gesture: 3-finger swipe right → prev tab");
-                                            mouse_events.push(MouseEvent::Gesture(
+                                            events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
                                                 GestureAction::SwipePrevTab,
-                                            ));
+                                            )));
                                         } else {
                                             debug!("Gesture: 3-finger swipe left → next tab");
-                                            mouse_events.push(MouseEvent::Gesture(
+                                            events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
                                                 GestureAction::SwipeNextTab,
-                                            ));
+                                            )));
                                         }
                                     }
                                 }
@@ -831,13 +839,13 @@ impl EvdevKeyboard {
                             GesturePinchEvent::Update(u) => {
                                 self.gesture_pinch_scale = u.scale();
                             }
-                            GesturePinchEvent::End(_) => {
+                            GesturePinchEvent::End(e) => {
                                 let scale = self.gesture_pinch_scale;
-                                if (scale - 1.0).abs() > 0.2 {
+                                if !e.cancelled() && (scale - 1.0).abs() > 0.2 {
                                     debug!("Gesture: pinch scale={:.2}", scale);
-                                    mouse_events.push(MouseEvent::Gesture(
+                                    events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
                                         GestureAction::PinchZoom(scale),
-                                    ));
+                                    )));
                                 }
                                 self.gesture_pinch_scale = 1.0;
                             }
@@ -872,20 +880,9 @@ impl EvdevKeyboard {
             }
         }
 
-        // Emit accumulated scroll as event (even small values for smoothness)
-        if self.scroll_accum.abs() >= 0.1 {
-            let (x, y) = self.logical_mouse();
-            mouse_events.push(MouseEvent::Scroll {
-                delta: self.scroll_accum,
-                x,
-                y,
-            });
-            self.scroll_accum = 0.0;
-        }
-
         // Generate key repeats
         let now = Instant::now();
-        let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
+        let repeat_interval = Duration::from_millis(self.repeat_rate_ms.max(1));
         for (_keycode, (_, next_repeat, event)) in self.held_keys.iter_mut() {
             if now >= *next_repeat {
                 // Generate repeat event, rebuilt from the current XKB state:
@@ -895,13 +892,17 @@ impl EvdevKeyboard {
                 repeat_event.is_press = true; // Keep as true for backward compatibility
                 repeat_event.action = KeyAction::Repeat; // Set proper action
                 refresh_repeat(&mut repeat_event, &self.mods);
-                key_events.push(repeat_event);
+                events.push_back(InputEvent::Key(repeat_event));
                 // Update next repeat time
-                *next_repeat = now + repeat_interval;
+                let late = now.duration_since(*next_repeat).as_nanos() % repeat_interval.as_nanos();
+                *next_repeat = now + repeat_interval - Duration::from_nanos(late as u64);
             }
         }
 
-        (key_events, mouse_events)
+    }
+
+    pub fn next_repeat(&self) -> Option<Instant> {
+        self.held_keys.values().map(|(_, at, _)| *at).min()
     }
 
     /// Get current mouse position

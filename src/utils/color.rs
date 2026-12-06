@@ -9,6 +9,9 @@
 /// Returns None on invalid input.
 pub fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
     let hex = hex.trim_start_matches('#');
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -57,6 +60,9 @@ pub fn parse_osc_color(data: &[u8]) -> Option<(u8, u8, u8)> {
 
     if let Some(hex) = s.strip_prefix('#') {
         // #RRGGBB or #RGB format
+        if hex.starts_with('#') {
+            return None;
+        }
         parse_hex_color(hex)
     } else if let Some(rgb) = s.strip_prefix("rgb:") {
         // rgb:RRRR/GGGG/BBBB or rgb:RR/GG/BB format

@@ -13,7 +13,7 @@ Last updated: 2026-03-31 (v1.3.0)
 | Temporary file | `t=t` | Yes | Yes | Yes | Yes |
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
 
-All 4 modes are enabled by default. Can be disabled via `[security] allow_kitty_remote = false` for hardening.
+Direct transfers are enabled by default. Unprivileged sessions can enable file and shared-memory transfers with `[security] allow_kitty_remote = true`. Root services accept direct transfers only.
 
 ## Actions
 

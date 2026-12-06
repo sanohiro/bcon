@@ -48,14 +48,9 @@ impl Tab {
         let rects = layout::calculate_layout(&self.tree, available);
         for (pid, rect) in &rects {
             if let Some(pane) = self.panes.get_mut(pid) {
-                pane.rect = *rect;
+                pane.rect = if self.zoomed_pane == Some(*pid) { available } else { *rect };
             }
         }
-    }
-
-    /// Get layout rects (for navigation)
-    pub fn layout_rects(&self) -> HashMap<PaneId, PaneRect> {
-        self.panes.iter().map(|(id, p)| (*id, p.rect)).collect()
     }
 
     /// Split the active pane
@@ -73,6 +68,7 @@ impl Tab {
         let pane = Pane::new(new_pane_id, terminal, PaneRect::new(0.0, 0.0, 0.0, 0.0));
         self.panes.insert(new_pane_id, pane);
 
+        self.zoomed_pane = None;
         // Focus the new pane
         self.active_pane = new_pane_id;
 
@@ -82,11 +78,16 @@ impl Tab {
 
     /// Close the active pane. Returns None if it was the last pane.
     pub fn close_active_pane(&mut self, available: PaneRect) -> Option<PaneId> {
-        let closing = self.active_pane;
+        self.close_pane(self.active_pane, available)
+    }
+
+    fn close_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<PaneId> {
         let new_focus = self.tree.remove(closing)?;
 
         self.panes.remove(&closing);
-        self.active_pane = new_focus;
+        if self.active_pane == closing {
+            self.active_pane = new_focus;
+        }
 
         // Clear zoom if the zoomed pane was closed
         if self.zoomed_pane == Some(closing) {
@@ -98,10 +99,14 @@ impl Tab {
     }
 
     /// Navigate to an adjacent pane
-    pub fn navigate(&mut self, direction: NavDirection) -> bool {
-        let rects = self.layout_rects();
+    pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
+        let rects = layout::calculate_layout(&self.tree, available);
         if let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) {
             self.active_pane = target;
+            if self.zoomed_pane.is_some() {
+                self.zoomed_pane = Some(target);
+                self.relayout(available);
+            }
             true
         } else {
             false
@@ -138,27 +143,6 @@ impl Tab {
         None
     }
 
-    /// Process PTY output for all panes. Returns true if any pane produced output.
-    pub fn process_all_pty(&mut self) -> bool {
-        let mut any_output = false;
-        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        for pid in pane_ids {
-            if let Some(pane) = self.panes.get_mut(&pid) {
-                loop {
-                    match pane.terminal.process_pty_output() {
-                        Ok(0) => break,
-                        Ok(_) => any_output = true,
-                        Err(e) => {
-                            log::warn!("PTY read error for pane {:?}: {}", pid, e);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        any_output
-    }
-
     /// Check if any pane's terminal has died
     #[allow(dead_code)]
     pub fn dead_panes(&self) -> Vec<PaneId> {
@@ -179,7 +163,7 @@ impl Tab {
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
-    next_pane_id: u16,
+    next_pane_id: u32,
 }
 
 impl TabManager {
@@ -196,9 +180,13 @@ impl TabManager {
 
     /// Allocate a new unique PaneId
     pub fn next_pane_id(&mut self) -> PaneId {
-        let id = PaneId(self.next_pane_id);
-        self.next_pane_id += 1;
-        id
+        loop {
+            let id = PaneId(self.next_pane_id);
+            self.next_pane_id = self.next_pane_id.wrapping_add(1);
+            if !self.tabs.iter().any(|tab| tab.panes.contains_key(&id)) {
+                return id;
+            }
+        }
     }
 
     /// Get the active tab
@@ -290,15 +278,72 @@ impl TabManager {
         }
     }
 
-    /// Process PTY output for ALL tabs (prevents buffer overflow in background tabs)
-    pub fn process_all_pty(&mut self) -> bool {
-        let mut any_output = false;
-        for tab in &mut self.tabs {
-            if tab.process_all_pty() {
-                any_output = true;
+    /// Give every pane a read opportunity. Bound extra draining across the turn
+    /// so sustained output cannot postpone the next input dispatch indefinitely.
+    /// Return whether the focused pane and any visible pane received output.
+    pub fn process_all_pty(&mut self) -> (bool, bool) {
+        const BYTES_PER_PANE: usize = crate::terminal::READ_BUF_SIZE;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+        let mut focused_output = false;
+        let mut visible_output = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            for (&id, pane) in &mut tab.panes {
+                pane.terminal.flush_input();
+                let mut remaining = BYTES_PER_PANE;
+                loop {
+                    match pane.terminal.process_pty_output(remaining) {
+                        Ok(0) => break,
+                        Ok(n) => remaining -= n,
+                        Err(e) => {
+                            log::warn!("PTY read error for pane {:?}: {}", id, e);
+                            break;
+                        }
+                    }
+                    if pane.terminal.grid.frame_complete || remaining == 0 || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                if let Some(transfer) = &mut pane.terminal.kitty_decoder {
+                    transfer.expire(std::time::Instant::now());
+                }
+                let expired = pane.terminal.grid.expire_synchronized_update();
+                if (expired || remaining < BYTES_PER_PANE) && index == self.active_tab {
+                    focused_output |= remaining < BYTES_PER_PANE && id == tab.active_pane;
+                    visible_output |= !pane.terminal.is_synchronized_update()
+                        && (tab.zoomed_pane.is_none() || id == tab.active_pane);
+                }
             }
         }
-        any_output
+        (focused_output, visible_output)
+    }
+
+    /// Reap every child while preserving the current tab and pane when possible.
+    pub fn reap_finished(&mut self, available: PaneRect) -> bool {
+        let mut changed = false;
+        for index in (0..self.tabs.len()).rev() {
+            let tab = &mut self.tabs[index];
+            let dead: Vec<_> = tab
+                .panes
+                .iter()
+                .filter(|(_, p)| p.terminal.finished())
+                .map(|(&id, _)| id)
+                .collect();
+            if dead.is_empty() {
+                continue;
+            }
+            changed = true;
+            if dead.len() == tab.panes.len() {
+                self.tabs.remove(index);
+                if index < self.active_tab || self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.active_tab.saturating_sub(1);
+                }
+            } else {
+                for id in dead {
+                    tab.close_pane(id, available);
+                }
+            }
+        }
+        changed
     }
 
     /// Number of tabs
