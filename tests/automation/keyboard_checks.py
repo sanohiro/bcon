@@ -147,17 +147,24 @@ def swap_cases(res):
 def lock_cases(res):
     start_keylog("")
     tap("CAPSLOCK")
-    for vt in ("3", "2"):
-        subprocess.run(["sudo", "chvt", vt], check=True)
-        time.sleep(1.0)
-    # The helper refuses all input once the foreground VT has changed.
-    input("VT switched back. Restart the input helper (Ctrl+C, then start it"
-          " again), then press Enter here: ")
-    helper("status")
-    tap("A")
-    got = stop_keylog()
-    tap("CAPSLOCK")
+    try:
+        for vt in ("3", "2"):
+            subprocess.run(["sudo", "chvt", vt], check=True)
+            time.sleep(1.0)
+        # The helper refuses all input once the foreground VT has changed.
+        input("VT switched back. Restart the input helper (Ctrl+C, then start it"
+              " again), then press Enter here: ")
+        helper("status")
+        tap("A")
+        got = stop_keylog()
+    finally:
+        subprocess.run(["pkill", "-TERM", "-f", f"keylog.py --log {LOG}"], check=False)
     res.check("locks: CapsLock survives VT switch", got == b"A", got, b"A")
+    if got == b"A":
+        tap("CAPSLOCK")
+    else:
+        print("CapsLock state in bcon is unknown now; restart bcon to clear it:"
+              " sudo systemctl restart bcon@tty2")
 
 
 def main():
