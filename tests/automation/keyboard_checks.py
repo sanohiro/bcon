@@ -8,7 +8,8 @@ keylog.py and compares the bytes it received.
 
   keyboard_checks.py              default cases (default xkb options)
   keyboard_checks.py --swap       run only with xkb_options = "ctrl:swap_lalt_lctl"
-  keyboard_checks.py --locks      CapsLock across a VT switch (runs sudo chvt)
+  keyboard_checks.py --locks      CapsLock across a VT switch (runs sudo chvt;
+                                  asks you to restart the helper midway)
 """
 
 import argparse
@@ -149,6 +150,10 @@ def lock_cases(res):
     for vt in ("3", "2"):
         subprocess.run(["sudo", "chvt", vt], check=True)
         time.sleep(1.0)
+    # The helper refuses all input once the foreground VT has changed.
+    input("VT switched back. Restart the input helper (Ctrl+C, then start it"
+          " again), then press Enter here: ")
+    helper("status")
     tap("A")
     got = stop_keylog()
     tap("CAPSLOCK")

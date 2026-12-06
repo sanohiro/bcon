@@ -254,7 +254,7 @@ reserved VT and the helper running:
 
 ```sh
 python3 tests/automation/keyboard_checks.py            # selection, Shift+nav, Kitty
-python3 tests/automation/keyboard_checks.py --locks    # CapsLock across sudo chvt
+python3 tests/automation/keyboard_checks.py --locks    # CapsLock across sudo chvt; restart the helper when asked
 # with [keyboard] xkb_options = "ctrl:swap_lalt_lctl", restart bcon and helper:
 python3 tests/automation/keyboard_checks.py --swap
 ```
