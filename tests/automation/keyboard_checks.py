@@ -13,6 +13,7 @@ keylog.py and compares the bytes it received.
 
 import argparse
 import ast
+import os
 import subprocess
 import sys
 import time
@@ -143,6 +144,9 @@ def main():
     g.add_argument("--locks", action="store_true")
     args = p.parse_args()
 
+    # The keys typed by the helper must reach bcon's shell, not this script.
+    if os.environ.get("TERM_PROGRAM") == "bcon":
+        sys.exit("Run this from an SSH session, not inside the bcon under test.")
     helper("status")
     res = Result()
     (swap_cases if args.swap else lock_cases if args.locks else default_cases)(res)

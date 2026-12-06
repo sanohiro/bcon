@@ -248,7 +248,8 @@ review candidate; this change does not claim to fix reflow.
 on the alternate screen (`--alt`), with the Kitty keyboard protocol
 (`--kitty`) or with SGR mouse reporting (`--mouse`). `keyboard_checks.py`
 types the keylog command into the shell through the input helper, sends
-keys, and compares the bytes. Start with an idle shell prompt focused on the
+keys, and compares the bytes. Run it over SSH, not inside the tested bcon.
+Start with an idle shell prompt focused on the
 reserved VT and the helper running:
 
 ```sh
