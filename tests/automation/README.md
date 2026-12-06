@@ -241,3 +241,22 @@ Local evidence: ~/.local/state/bcon-test/screenshots/composed-frame-regression.m
 Hardware cursor planes, rotation, sync-update deferral and VT recovery are not
 covered by this check. Text visibility changes on resize remain a separate
 review candidate; this change does not claim to fix reflow.
+
+## Keyboard forwarding checks
+
+`keylog.py` runs inside bcon and logs the raw bytes it receives, optionally
+on the alternate screen (`--alt`), with the Kitty keyboard protocol
+(`--kitty`) or with SGR mouse reporting (`--mouse`). `keyboard_checks.py`
+types the keylog command into the shell through the input helper, sends
+keys, and compares the bytes. Start with an idle shell prompt focused on the
+reserved VT and the helper running:
+
+```sh
+python3 tests/automation/keyboard_checks.py            # selection, Shift+nav, Kitty
+python3 tests/automation/keyboard_checks.py --locks    # CapsLock across sudo chvt
+# with [keyboard] xkb_options = "ctrl:swap_lalt_lctl", restart bcon and helper:
+python3 tests/automation/keyboard_checks.py --swap
+```
+
+Mouse input, held keys and IME toggles are not covered by the helper and
+need a manual check.
