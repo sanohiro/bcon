@@ -688,7 +688,8 @@ impl Terminal {
     ) -> Result<Self> {
         let grid = Grid::with_scrollback(cols, rows, max_scrollback);
         let vt_parser = vte::Parser::new();
-        let pty = Pty::spawn_as_user(cols as u16, rows as u16, term_env, extra_env, uid)?;
+        let pty = Pty::spawn_as_user(cols as u16, rows as u16, term_env, extra_env, uid)
+            .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?;
 
         Ok(Self {
             grid,
