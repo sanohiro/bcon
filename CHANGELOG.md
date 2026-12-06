@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-06
+
+### Fixed
+
+- The VT service waits for its console to become active and can be stopped while waiting. Leaving another console in the foreground no longer causes repeated service restarts. [#29](https://github.com/sanohiro/bcon/issues/29)
+- When bcon runs as root, split panes and new tabs now give the logged-in user ownership of their pseudo-terminal, so the same user can write to it from another session. [#26](https://github.com/sanohiro/bcon/issues/26)
+- Closing a pane now closes its PTY master file descriptor exactly once.
+
 ## [1.6.0] - 2026-12-06
 
 ### Added
