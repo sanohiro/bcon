@@ -36,6 +36,9 @@ from the cursor. While a full-screen application uses the alternate screen
 (Neovim, Emacs, less, and similar), bcon passes these keys to the application;
 use copy mode to select text there.
 
+When an application has mouse reporting enabled, hold `Shift` while
+dragging to select with the mouse anyway; `Shift+Middle click` pastes.
+
 | Action | Config key | Default |
 |--------|------------|---------|
 | Select left / right | `select_left` / `select_right` | `Shift+Left` / `Shift+Right` |

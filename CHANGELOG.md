@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Text selection keys (`select_left`, `select_right`, `select_up`, `select_down`, `select_home`, `select_end`) are configurable. An empty array passes the key to the application ([#30](https://github.com/sanohiro/bcon/pull/30)).
 - Keybinds accept `[`, `]` and `\` (`bracketleft`, `bracketright`, `backslash`).
+- `Shift+drag` selects text and `Shift+Middle click` pastes while an application has mouse reporting enabled, as in xterm and kitty.
 
 ### Changed
 - `Shift+Arrow` and `Shift+Home/End` reach full-screen applications on the alternate screen (Neovim, Emacs, less) instead of starting a bcon selection. Selection keys now require their exact modifiers, so `Ctrl+Shift+Arrow` also reaches the application.

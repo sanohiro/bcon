@@ -2126,6 +2126,9 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut mouse_y: f64 = (screen_h / 2) as f64;
     let mut scroll_accum: f64 = 0.0;
     let mut mouse_button_held: Option<u8> = None;
+    // Shift+click while the app has mouse reporting on: bcon handles this
+    // press/drag/release itself instead of reporting it (as xterm/kitty do)
+    let mut mouse_forced_local = false;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     let hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
@@ -2152,8 +2155,9 @@ Make sure seatd/logind is running and you're on an active VT."
     // Font size change request (currently log output only)
     let mut font_size_delta: i32 = 0;
 
-    // Ctrl key state tracking (for URL click)
+    // Modifier state tracking (Ctrl: URL click, Shift: forced local selection)
     let mut ctrl_pressed = false;
+    let mut shift_pressed = false;
 
     // Search mode
     let mut search_mode = false;
@@ -2741,8 +2745,9 @@ Make sure seatd/logind is running and you're on an active VT."
                     }
                 }
 
-                // Update Ctrl state (for URL click detection)
+                // Update modifier state for mouse handling
                 ctrl_pressed = raw.mods_ctrl;
+                shift_pressed = raw.mods_shift;
 
                 if !raw.is_press {
                     // Send release events to IME if connected
@@ -3488,8 +3493,16 @@ Make sure seatd/logind is running and you're on an active VT."
                             continue;
                         }
 
+                        // Shift+Left/Middle overrides the app's mouse reporting
+                        // so text can still be selected and pasted.
+                        let mouse_mode = term.mouse_mode_enabled();
+                        mouse_forced_local = mouse_mode
+                            && shift_pressed
+                            && matches!(*button, input::BTN_LEFT | input::BTN_MIDDLE);
+                        let report_to_app = mouse_mode && !mouse_forced_local;
+
                         // Send to PTY if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        if report_to_app {
                             let btn = match *button {
                                 input::BTN_LEFT => 0,
                                 input::BTN_MIDDLE => 1,
@@ -3546,8 +3559,8 @@ Make sure seatd/logind is running and you're on an active VT."
                             }
                         }
 
-                        if *button == input::BTN_MIDDLE && !term.mouse_mode_enabled() {
-                            // Middle button: Paste (only when mouse mode is disabled)
+                        if *button == input::BTN_MIDDLE && !report_to_app {
+                            // Middle button: Paste (mouse mode off, or Shift held)
                             let _ = term.paste_clipboard();
                         }
                         needs_redraw = true;
@@ -3557,8 +3570,17 @@ Make sure seatd/logind is running and you're on an active VT."
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
-                        // Send move event if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        // A local selection drag (including Shift-forced) takes
+                        // precedence over reporting motion to the app.
+                        if mouse_selecting {
+                            // Dragging: Update selection range
+                            if let Some(ref mut sel) = term.selection {
+                                sel.end_row = row.min(grid_rows.saturating_sub(1));
+                                sel.end_col = col.min(grid_cols.saturating_sub(1));
+                            }
+                            needs_redraw = true;
+                        } else if term.mouse_mode_enabled() && !mouse_forced_local {
+                            // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_move(
                                 col.min(grid_cols.saturating_sub(1)),
@@ -3566,13 +3588,6 @@ Make sure seatd/logind is running and you're on an active VT."
                                 mouse_button_held,
                                 pixel_coords,
                             );
-                        } else if mouse_selecting {
-                            // Dragging: Update selection range
-                            if let Some(ref mut sel) = term.selection {
-                                sel.end_row = row.min(grid_rows.saturating_sub(1));
-                                sel.end_col = col.min(grid_cols.saturating_sub(1));
-                            }
-                            needs_redraw = true;
                         }
                         mouse_x = *x;
                         mouse_y = *y;
@@ -3589,8 +3604,10 @@ Make sure seatd/logind is running and you're on an active VT."
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
-                        // Send to PTY if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        // Send to PTY if mouse mode is enabled, unless the press
+                        // was handled locally (the app never saw it)
+                        let forced_local = std::mem::take(&mut mouse_forced_local);
+                        if term.mouse_mode_enabled() && !forced_local {
                             let btn = match *button {
                                 input::BTN_LEFT => 0,
                                 input::BTN_MIDDLE => 1,
