@@ -1484,7 +1484,12 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut vt_switcher = if !use_seatd {
         // VtSwitcher sets up process-controlled VT switching via VT_SETMODE
         // The kernel sends SIGUSR1/SIGUSR2 signals for VT switch requests
-        Some(drm::VtSwitcher::new().context("Failed to initialize VT switcher")?)
+        let Some(switcher) =
+            drm::VtSwitcher::wait_for_activation().context("Failed to initialize VT switcher")?
+        else {
+            return Ok(());
+        };
+        Some(switcher)
     } else {
         None
     };
