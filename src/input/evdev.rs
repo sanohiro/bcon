@@ -186,6 +186,19 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     event.mods_alt = alt;
 }
 
+/// Rebuild a held key's repeat from the current XKB state.
+///
+/// Keysym and UTF-8 must follow the modifiers as well as the flags: holding
+/// Ctrl+A and then releasing Ctrl has to repeat "a", not the stale "\x01"
+/// computed at the initial press.
+fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
+    let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
+    event.keysym = normalize_keypad_navigation(mods.state.key_get_one_sym(xkb_keycode).raw());
+    event.utf8 = mods.state.key_get_utf8(xkb_keycode);
+    event.xkb_state = mods.serialize();
+    apply_current_mods(event, mods);
+}
+
 /// Mouse event
 #[derive(Debug, Clone)]
 pub enum MouseEvent {
@@ -875,14 +888,13 @@ impl EvdevKeyboard {
         let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
         for (_keycode, (_, next_repeat, event)) in self.held_keys.iter_mut() {
             if now >= *next_repeat {
-                // Generate repeat event. Refresh all modifiers from the
-                // current XKB state: a modifier may have been pressed or
-                // released since the original press, and stale Alt/Ctrl
-                // flags here used to make repeats disagree with the live key.
+                // Generate repeat event, rebuilt from the current XKB state:
+                // a modifier may have been pressed or released since the
+                // original press.
                 let mut repeat_event = event.clone();
                 repeat_event.is_press = true; // Keep as true for backward compatibility
                 repeat_event.action = KeyAction::Repeat; // Set proper action
-                apply_current_mods(&mut repeat_event, &self.mods);
+                refresh_repeat(&mut repeat_event, &self.mods);
                 key_events.push(repeat_event);
                 // Update next repeat time
                 *next_repeat = now + repeat_interval;
@@ -1641,6 +1653,31 @@ mod modifier_state_tests {
 
     fn release(mods: &mut ModifierState, evdev_code: u32) {
         mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Up);
+    }
+
+    #[test]
+    fn repeat_follows_released_ctrl() {
+        let mut mods = ModifierState::new(test_keymap(false));
+        press(&mut mods, KEY_LEFTCTRL);
+        press(&mut mods, 30); // KEY_A
+        let mut event = RawKeyEvent {
+            keysym: 0,
+            keycode: 30, // KEY_A
+            xkb_state: 0,
+            utf8: String::new(),
+            is_press: true,
+            action: KeyAction::Repeat,
+            mods_shift: false,
+            mods_ctrl: false,
+            mods_alt: false,
+        };
+        refresh_repeat(&mut event, &mods);
+        assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("\x01", true));
+
+        release(&mut mods, KEY_LEFTCTRL);
+        refresh_repeat(&mut event, &mods);
+        assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("a", false));
+        assert_eq!(event.keysym, keysyms::KEY_a);
     }
 
     #[test]
