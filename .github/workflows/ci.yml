@@ -34,5 +34,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test PTY ownership for service and rootless panes
+        run: |
+          test_bin=$(cargo test --locked --no-run --bin bcon --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
+          test_case=terminal::pty::tests::authenticated_pane_pty_is_writable_by_its_shell_user
+          BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
+          sudo env BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
+
       - name: Build
         run: cargo build --release

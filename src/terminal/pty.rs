@@ -5,18 +5,23 @@
 
 #![allow(dead_code)]
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
-use nix::pty::{forkpty, ForkptyResult, Winsize};
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
+use nix::pty::{forkpty, openpty, ForkptyResult, Winsize};
 use nix::sys::wait::{waitpid, WaitPidFlag};
-use nix::unistd::{ForkResult, Pid};
+use nix::unistd::{ForkResult, Pid, Uid, User};
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 /// PTY management structure
 pub struct Pty {
     /// Master side file descriptor
-    master: OwnedFd,
+    master: ManuallyDrop<OwnedFd>,
     /// Child process PID
     child_pid: Pid,
 }
@@ -59,102 +64,92 @@ impl Pty {
             ws_ypixel: 0,
         };
 
-        // Look up user info before fork
-        let pwd = unsafe { libc::getpwuid(uid) };
-        if pwd.is_null() {
-            return Err(anyhow!("getpwuid({}) failed", uid));
-        }
-        let (shell, home, user_name, gid) = unsafe {
-            let shell = std::ffi::CStr::from_ptr((*pwd).pw_shell)
-                .to_str()
-                .unwrap_or("/bin/sh")
-                .to_string();
-            let home = std::ffi::CStr::from_ptr((*pwd).pw_dir)
-                .to_str()
-                .unwrap_or("/")
-                .to_string();
-            let name = std::ffi::CStr::from_ptr((*pwd).pw_name)
-                .to_str()
-                .unwrap_or("")
-                .to_string();
-            let gid = (*pwd).pw_gid;
-            (shell, home, name, gid)
+        let uid = Uid::from_raw(uid);
+        let user = User::from_uid(uid)?.ok_or_else(|| anyhow!("Unknown user {uid}"))?;
+        let euid = Uid::effective();
+        ensure!(
+            euid.is_root() || euid == uid,
+            "Cannot start a shell for UID {uid} as UID {euid}"
+        );
+
+        let pty = openpty(Some(&winsize), None)?;
+        // A root-owned service bypasses /bin/login for authenticated panes.
+        // Transfer only the slave, retaining the devpts mount's terminal group.
+        let groups = if euid.is_root() {
+            nix::sys::stat::fchmod(
+                pty.slave.as_raw_fd(),
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .context("Failed to set slave PTY permissions")?;
+            nix::unistd::fchown(pty.slave.as_raw_fd(), Some(uid), None)
+                .context("Failed to set slave PTY owner")?;
+            let name = std::ffi::CString::new(user.name.as_str())?;
+            Some(nix::unistd::getgrouplist(&name, user.gid)?)
+        } else {
+            None
         };
 
-        let ForkptyResult {
-            master,
-            fork_result,
-        } = unsafe { forkpty(Some(&winsize), None)? };
+        let master = pty.master;
+        fcntl(master.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl(pty.slave.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        let flags = OFlag::from_bits_truncate(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
+        fcntl(
+            master.as_raw_fd(),
+            FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+        )?;
 
-        match fork_result {
-            ForkResult::Child => {
-                // Drop privileges: set groups, gid, uid
-                unsafe {
-                    let user_cstr = std::ffi::CString::new(user_name.as_str())
-                        .unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
-                    libc::initgroups(user_cstr.as_ptr(), gid);
-                    libc::setgid(gid);
-                    libc::setuid(uid);
+        let mut cmd = Command::new(&user.shell);
+        let shell_name = user
+            .shell
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
+        cmd.arg0(format!("-{}", shell_name.to_string_lossy()))
+            .stdin(pty.slave.try_clone()?)
+            .stdout(pty.slave.try_clone()?)
+            .stderr(pty.slave)
+            .env("TERM", term_env)
+            .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "bcon")
+            .env("HOME", &user.dir)
+            .env("USER", &user.name)
+            .env("LOGNAME", &user.name)
+            .env("SHELL", &user.shell)
+            .envs(extra_env.iter().copied());
+
+        let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
+        let gid = user.gid;
+        // stdio is already attached to the slave. Command reports pre_exec and
+        // exec errors to the parent; a failed credential change aborts the spawn.
+        unsafe {
+            cmd.pre_exec(move || {
+                nix::unistd::setsid()?;
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-
-                // Set environment
-                std::env::set_var("TERM", term_env);
-                std::env::set_var("COLORTERM", "truecolor");
-                std::env::set_var("TERM_PROGRAM", "bcon");
-                std::env::set_var("HOME", &home);
-                std::env::set_var("USER", &user_name);
-                std::env::set_var("LOGNAME", &user_name);
-                std::env::set_var("SHELL", &shell);
-
-                for (key, value) in extra_env {
-                    std::env::set_var(key, value);
+                if let Some(groups) = &groups {
+                    nix::unistd::setgroups(groups)?;
+                    nix::unistd::setgid(gid)?;
+                    nix::unistd::setuid(uid)?;
                 }
-
-                // cd to home directory
-                let _ = std::env::set_current_dir(&home);
-
-                // Exec user's shell as login shell
-                let shell_cstr = match std::ffi::CString::new(shell.as_str()) {
-                    Ok(s) => s,
-                    Err(_) => std::process::exit(1),
-                };
-                let shell_name = std::path::Path::new(&shell)
-                    .file_name()
-                    .map(|n| format!("-{}", n.to_string_lossy()))
-                    .unwrap_or_else(|| "-sh".to_string());
-                let argv0 = match std::ffi::CString::new(shell_name) {
-                    Ok(s) => s,
-                    Err(_) => std::process::exit(1),
-                };
-
-                match nix::unistd::execvp(&shell_cstr, &[&argv0]) {
-                    Ok(infallible) => match infallible {},
-                    Err(e) => {
-                        eprintln!("bcon: failed to spawn shell: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-            }
-            ForkResult::Parent { child } => {
-                info!(
-                    "PTY spawned: pid={}, master_fd={} (as user uid={})",
-                    child,
-                    master.as_raw_fd(),
-                    uid
-                );
-
-                // Set master fd to non-blocking
-                let flags = nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL)?;
-                let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
-                flags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-                nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(flags))?;
-
-                Ok(Self {
-                    master,
-                    child_pid: child,
-                })
-            }
+                // As before, allow login shells whose home is unavailable.
+                libc::chdir(home.as_ptr());
+                Ok(())
+            });
         }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to start shell for UID {uid}"))?;
+        let child_pid = Pid::from_raw(child.id() as i32);
+        info!(
+            "PTY spawned: pid={}, master_fd={} (as user uid={})",
+            child_pid,
+            master.as_raw_fd(),
+            uid
+        );
+        Ok(Self {
+            master: ManuallyDrop::new(master),
+            child_pid,
+        })
     }
 
     /// Create PTY and spawn shell (with pixel size)
@@ -264,7 +259,7 @@ impl Pty {
                 nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(flags))?;
 
                 Ok(Self {
-                    master,
+                    master: ManuallyDrop::new(master),
                     child_pid: child,
                 })
             }
@@ -641,11 +636,8 @@ impl Drop for Pty {
     fn drop(&mut self) {
         // Close master fd first — this causes EIO on the slave side,
         // prompting well-behaved children to exit on their own.
-        // Note: OwnedFd::drop will try to close this fd again (EBADF), which is harmless
-        // during single-threaded shutdown.
-        unsafe {
-            libc::close(self.master.as_raw_fd());
-        }
+        // This is the sole drop of the master, before we wait for its child.
+        unsafe { ManuallyDrop::drop(&mut self.master) };
 
         // Send SIGHUP to the entire process group (bash + all its children).
         // forkpty calls setsid(), so child_pid == process group ID.
@@ -823,4 +815,48 @@ fn get_domainname() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "(none)")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    #[ignore = "requires BCON_TEST_USER to name a non-root test account with a login shell"]
+    fn authenticated_pane_pty_is_writable_by_its_shell_user() {
+        let name = std::env::var("BCON_TEST_USER").expect("set BCON_TEST_USER");
+        let user = User::from_name(&name).unwrap().unwrap();
+        assert!(!user.uid.is_root());
+
+        let reference = openpty(None, None).unwrap();
+        let tty_gid = nix::sys::stat::fstat(reference.slave.as_raw_fd())
+            .unwrap()
+            .st_gid;
+        let pty = Pty::spawn_as_user(80, 24, "xterm", &[], user.uid.as_raw()).unwrap();
+        let mut index: libc::c_uint = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCGPTN, &mut index) },
+            0
+        );
+        let path = format!("/dev/pts/{index}");
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.uid(), user.uid.as_raw());
+        assert_eq!(meta.gid(), tty_gid);
+        if Uid::effective().is_root() {
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        }
+
+        let mut writer = Command::new("/bin/sh");
+        writer.args([
+            "-c",
+            r#"printf 'pane ownership check\n' > "$1""#,
+            "writer",
+            &path,
+        ]);
+        if Uid::effective().is_root() {
+            writer.gid(user.gid.as_raw()).uid(user.uid.as_raw());
+        }
+        assert!(writer.status().unwrap().success());
+    }
 }

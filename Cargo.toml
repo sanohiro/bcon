@@ -1,6 +1,6 @@
 [package]
 name = "bcon"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 authors = ["Hironobu Sano"]
 description = "GPU-accelerated terminal emulator for Linux console"
@@ -60,7 +60,7 @@ thiserror = "1.0"
 log = "0.4"
 env_logger = "0.10"
 libc = "0.2"
-nix = { version = "0.27", features = ["term", "ioctl", "fs", "process", "signal"] }
+nix = { version = "0.27", features = ["term", "ioctl", "fs", "process", "signal", "user"] }
 memmap2 = "0.9"
 bitflags = "2.4"
 
