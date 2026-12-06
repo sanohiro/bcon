@@ -226,9 +226,32 @@ def default_cases(r, copy, paste):
                      time.sleep(1.0), vm.key("CTRL", "release"),
                      time.sleep(0.6), vm.key("A", "release")),
             contains=b"\x01a", excludes=[b"a\x01"]),
+        # NumLock (a locked modifier) must survive switching VTs away and
+        # back. NumLock rather than CapsLock: Parallels resyncs CapsLock.
+        "locks-vt": lambda: lock_case(r),
         "right-ctrl": lambda: r.case(
             "right Ctrl+C is Ctrl+C", "", ["RCTRL+C"], want=b"\x03"),
     }
+
+
+def lock_case(r):
+    vm = r.vm
+    r.start("--kitty")
+    vm.tap("NUMLOCK")
+    time.sleep(0.5)
+    vm.tap("CTRL+ALT+F3")
+    time.sleep(2)
+    vm.capture("locks-vt3")
+    vm.tap("CTRL+ALT+F2")
+    time.sleep(2)
+    vm.tap("ALT+KP1")
+    got = r.stop()
+    want = b"\x1b[49;3u"
+    if got == want:
+        vm.tap("NUMLOCK")
+    else:
+        print("      NumLock state unknown; restart bcon to reset it")
+    r.check("locks: NumLock survives a VT switch", got == want, got, want)
 
 
 def swap_cases(r, copy, paste):

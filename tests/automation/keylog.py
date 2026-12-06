@@ -6,7 +6,7 @@ application would use, so a controller can check what bcon forwards:
 
   --alt     alternate screen (DECSET 1049)
   --kitty   Kitty keyboard protocol, disambiguate flag (CSI > 1 u)
-  --mouse   mouse reporting with SGR encoding (DECSET 1000 + 1006)
+  --mouse   mouse reporting with drag motion, SGR encoding (DECSET 1002 + 1006)
 
 Each read is appended to the log as Python bytes repr. Terminal modes are
 restored on exit (SIGTERM, SIGHUP, --stop-on or --timeout); the log then
@@ -43,7 +43,7 @@ def main():
     if args.kitty:
         enter, leave = enter + "\x1b[>1u", "\x1b[<u" + leave
     if args.mouse:
-        enter, leave = enter + "\x1b[?1000h\x1b[?1006h", "\x1b[?1006l\x1b[?1000l" + leave
+        enter, leave = enter + "\x1b[?1002h\x1b[?1006h", "\x1b[?1006l\x1b[?1002l" + leave
 
     stop = False
 
