@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Shift+drag` selects text and `Shift+Middle click` pastes while an application has mouse reporting enabled, as in xterm and kitty.
 
 ### Changed
-- `Shift+Arrow` and `Shift+Home/End` reach full-screen applications on the alternate screen (Neovim, Emacs, less) instead of starting a bcon selection. Selection keys now require their exact modifiers, so `Ctrl+Shift+Arrow` also reaches the application.
+- `Shift+Arrow` and `Shift+Home/End` reach full-screen applications on the alternate screen (Neovim, Emacs, less) instead of starting a bcon selection. Selection keys now require their exact modifiers, so `Alt+Shift+Arrow` reaches the application instead of extending the selection.
 
 ### Fixed
 - Keybinds and key encoding honor XKB modifier remaps such as `ctrl:swap_lalt_lctl`; key repeats pick up modifier changes made while the key is held ([#30](https://github.com/sanohiro/bcon/pull/30)).
