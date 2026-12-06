@@ -225,6 +225,11 @@ def main():
     args = p.parse_args()
 
     WORK.mkdir(parents=True, exist_ok=True)
+    # Short launcher typed in the guest shell; paths resolve inside the guest.
+    (WORK / "k").write_text(
+        '#!/bin/sh\nd=$(dirname "$0")\nrm -f "$d/log.txt"\n'
+        'exec python3 "$d/../../tests/automation/keylog.py" --log "$d/log.txt"'
+        ' --stop-on qqq "$@"\n')
     r = Runner(VM(args.vm, args.guest_root))
     cases = (swap_cases if args.swap else default_cases)(r, args.copy.upper(),
                                                          args.paste.upper())
