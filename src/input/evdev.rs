@@ -972,8 +972,9 @@ const KEY_F12: u32 = 88;
 /// `ctrl:swap_lalt_lctl` is honored: the usual physical Ctrl+Alt+Fn still has
 /// both modifiers active and continues to switch VTs.
 pub fn check_vt_switch(event: &RawKeyEvent) -> Option<u16> {
-    // Only on key press with Ctrl+Alt held
-    if !event.is_press || !event.mods_ctrl || !event.mods_alt {
+    // Only on a real key press with Ctrl+Alt held: a repeat of a key held
+    // from before Ctrl+Alt went down must not switch VTs.
+    if event.action != KeyAction::Press || !event.mods_ctrl || !event.mods_alt {
         return None;
     }
 
@@ -1399,7 +1400,14 @@ fn encode_kitty_keyboard(
         // code. Use the keysym, which still carries the printable character.
         // Only Latin-1 printable keysyms equal their code point; for others
         // (keypad digits, non-Latin layouts) fall back to UTF-8.
-        let ch = if (0x20..=0x7e).contains(&raw) {
+        //
+        // With Shift, a punctuation/digit keysym is the shifted symbol ('@'
+        // for Shift+2), but CSI u wants the unshifted key, which depends on
+        // the layout and is not known here. Keep the previous behavior for
+        // that case (UTF-8, i.e. legacy fallback for control bytes).
+        let shifted_symbol =
+            shift && !char::from_u32(raw).is_some_and(|c| c.is_ascii_alphabetic());
+        let ch = if (0x20..=0x7e).contains(&raw) && !shifted_symbol {
             char::from_u32(raw)
         } else {
             utf8_input.chars().next()
@@ -1580,6 +1588,18 @@ mod kitty_encoding_tests {
                 b"\x1b[102;6u".to_vec()
             );
         }
+    }
+
+    #[test]
+    fn ctrl_shift_symbol_never_reports_the_shifted_symbol() {
+        let cfg = config();
+        let at = xkb::Keysym::new(0x40); // '@' (Shift+2 on US)
+        // Direct path: XKB gives a control byte, so CSI 64;6u ("Ctrl+Shift+@")
+        // must not be produced; legacy encoding is used as before.
+        assert_ne!(
+            keysym_to_bytes_with_mods(at, "\u{0}", true, false, true, &cfg),
+            b"\x1b[64;6u".to_vec()
+        );
     }
 
     #[test]
