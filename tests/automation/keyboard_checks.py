@@ -56,7 +56,7 @@ def read_log():
         return None
     if not lines or lines[0] != "READY":
         return None
-    return b"".join(ast.literal_eval(line) for line in lines[1:])
+    return b"".join(ast.literal_eval(line) for line in lines[1:] if line != "EXIT")
 
 
 def start_keylog(opts):

@@ -9,7 +9,8 @@ application would use, so a controller can check what bcon forwards:
   --mouse   mouse reporting with SGR encoding (DECSET 1000 + 1006)
 
 Each read is appended to the log as Python bytes repr. Terminal modes are
-restored on exit (SIGTERM, SIGHUP or --timeout).
+restored on exit (SIGTERM, SIGHUP, --stop-on or --timeout); the log then
+ends with an EXIT line.
 """
 
 import argparse
@@ -31,6 +32,7 @@ def main():
     p.add_argument("--mouse", action="store_true")
     p.add_argument("--marker", default="", help="text printed before reading, e.g. XYZ")
     p.add_argument("--timeout", type=float, default=300.0)
+    p.add_argument("--stop-on", default="", help="exit after receiving this text, e.g. qqq")
     args = p.parse_args()
 
     fd = sys.stdin.fileno()
@@ -59,6 +61,7 @@ def main():
             sys.stdout.flush()
             log.write("READY\n")
             deadline = time.monotonic() + args.timeout
+            sentinel, seen = args.stop_on.encode(), b""
             while not stop and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.2)
                 if ready:
@@ -66,10 +69,14 @@ def main():
                     if not data:
                         break
                     log.write(repr(data) + "\n")
+                    seen = (seen + data)[-64:]
+                    if sentinel and sentinel in seen:
+                        break
         finally:
             sys.stdout.write(leave)
             sys.stdout.flush()
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            log.write("EXIT\n")
 
 
 if __name__ == "__main__":
