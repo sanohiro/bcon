@@ -163,9 +163,15 @@ impl ModifierState {
         self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE)
     }
 
-    /// Drop held/latched/locked state after device removal or VT suspension.
+    /// Drop held and latched state after device removal or VT suspension.
+    /// Locks (CapsLock, NumLock, locked layout group) are kept, since the
+    /// user did not release them and the keyboard LEDs still show them.
     fn reset(&mut self) {
+        let locked_mods = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
+        let locked_layout = self.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED);
         self.state = xkb::State::new(&self.keymap);
+        self.state
+            .update_mask(0, 0, locked_mods, 0, 0, locked_layout);
     }
 }
 
@@ -1370,9 +1376,14 @@ fn encode_kitty_keyboard(
     if disambiguate_mods || force_encode {
         // XKB's UTF-8 output is a control character when Ctrl is held (e.g.
         // "\u{1}" for Ctrl+A), so it cannot be used to derive the CSI u key
-        // code. Use the keysym, which still carries the printable character,
-        // and fall back to UTF-8 for keys without a Unicode keysym.
-        let ch = char::from_u32(raw).or_else(|| utf8_input.chars().next());
+        // code. Use the keysym, which still carries the printable character.
+        // Only Latin-1 printable keysyms equal their code point; for others
+        // (keypad digits, non-Latin layouts) fall back to UTF-8.
+        let ch = if (0x20..=0x7e).contains(&raw) {
+            char::from_u32(raw)
+        } else {
+            utf8_input.chars().next()
+        };
         if let Some(ch) = ch {
             if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() || ch == ' ' {
                 // Use lowercase codepoint for letters
@@ -1536,6 +1547,45 @@ mod kitty_encoding_tests {
             b"\x1b[93;5u".to_vec()
         );
     }
+
+    #[test]
+    fn alt_keypad_digit_uses_utf8() {
+        // KP_1 keysym (0xffb1) is not a code point; NumLock-on UTF-8 is "1".
+        let cfg = config();
+        assert_eq!(
+            keysym_to_bytes_with_mods(xkb::Keysym::new(0xffb1), "1", false, true, false, &cfg),
+            b"\x1b[49;3u".to_vec()
+        );
+    }
+
+    #[test]
+    fn shift_navigation_keys_use_legacy_csi() {
+        // Passed through to full-screen apps on the alternate screen.
+        let cases = [
+            (keysyms::KEY_Left, "D"),
+            (keysyms::KEY_Right, "C"),
+            (keysyms::KEY_Up, "A"),
+            (keysyms::KEY_Down, "B"),
+            (keysyms::KEY_Home, "H"),
+            (keysyms::KEY_End, "F"),
+        ];
+        for kitty_flags in [0, 1] {
+            for app_cursor in [false, true] {
+                let cfg = KeyboardConfig {
+                    kitty_flags,
+                    application_cursor_keys: app_cursor,
+                    ..KeyboardConfig::default()
+                };
+                for (sym, suffix) in cases {
+                    assert_eq!(
+                        keysym_to_bytes_with_mods(xkb::Keysym::new(sym), "", false, false, true, &cfg),
+                        format!("\x1b[1;2{suffix}").into_bytes(),
+                        "kitty_flags={kitty_flags} app_cursor={app_cursor}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1595,6 +1645,20 @@ mod modifier_state_tests {
         // Stuck state after device loss is dropped by reset().
         press(&mut mods, KEY_LEFTCTRL);
         mods.reset();
+        assert_eq!(mods.current(), (false, false, false));
+    }
+
+    #[test]
+    fn reset_keeps_locks() {
+        const KEY_CAPSLOCK: u32 = 58;
+        let mut mods = ModifierState::new(test_keymap(false));
+        press(&mut mods, KEY_CAPSLOCK);
+        release(&mut mods, KEY_CAPSLOCK);
+        press(&mut mods, KEY_LEFTCTRL);
+        mods.reset();
+
+        let caps = mods.keymap.mod_get_index("Lock");
+        assert!(mods.state.mod_index_is_active(caps, xkb::STATE_MODS_LOCKED));
         assert_eq!(mods.current(), (false, false, false));
     }
 
