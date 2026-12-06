@@ -1040,8 +1040,18 @@ fn new_term_setup(
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
 }
 
-/// Update text selection range with Shift+Arrow keys
-fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize) {
+/// Direction for a configurable text-selection keybind.
+enum SelectionMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// Update text selection range for a configured selection keybind.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, cols: usize) {
     let cur_row = term.grid.cursor_row;
     let cur_col = term.grid.cursor_col;
     let rows = term.grid.rows();
@@ -1054,11 +1064,8 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
         end_col: cur_col,
     });
 
-    // Use evdev keycodes from the keycodes module
-    use input::keycodes::{KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
-
-    match keycode {
-        KEY_LEFT => {
+    match movement {
+        SelectionMove::Left => {
             if sel.end_col > 0 {
                 sel.end_col -= 1;
             } else if sel.end_row > 0 {
@@ -1066,7 +1073,7 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = cols.saturating_sub(1);
             }
         }
-        KEY_RIGHT => {
+        SelectionMove::Right => {
             if sel.end_col < cols - 1 {
                 sel.end_col += 1;
             } else if sel.end_row < rows - 1 {
@@ -1074,19 +1081,18 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = 0;
             }
         }
-        KEY_UP => {
+        SelectionMove::Up => {
             sel.end_row = sel.end_row.saturating_sub(1);
         }
-        KEY_DOWN => {
+        SelectionMove::Down => {
             sel.end_row = (sel.end_row + 1).min(rows - 1);
         }
-        KEY_HOME => {
+        SelectionMove::Home => {
             sel.end_col = 0;
         }
-        KEY_END => {
+        SelectionMove::End => {
             sel.end_col = cols.saturating_sub(1);
         }
-        _ => {}
     }
 }
 
@@ -1348,6 +1354,12 @@ fn main() -> Result<()> {
     let mut kb_font_reset = config::ParsedKeybinds::parse(&cfg.keybinds.font_reset);
     let mut kb_scroll_up = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_up);
     let mut kb_scroll_down = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_down);
+    let mut kb_select_left = config::ParsedKeybinds::parse(&cfg.keybinds.select_left);
+    let mut kb_select_right = config::ParsedKeybinds::parse(&cfg.keybinds.select_right);
+    let mut kb_select_up = config::ParsedKeybinds::parse(&cfg.keybinds.select_up);
+    let mut kb_select_down = config::ParsedKeybinds::parse(&cfg.keybinds.select_down);
+    let mut kb_select_home = config::ParsedKeybinds::parse(&cfg.keybinds.select_home);
+    let mut kb_select_end = config::ParsedKeybinds::parse(&cfg.keybinds.select_end);
     let mut kb_reset_terminal = config::ParsedKeybinds::parse(&cfg.keybinds.reset_terminal);
     let mut kb_notification_panel = config::ParsedKeybinds::parse(&cfg.keybinds.notification_panel);
     let mut kb_notification_mute = config::ParsedKeybinds::parse(&cfg.keybinds.notification_mute);
@@ -2560,6 +2572,12 @@ Make sure seatd/logind is running and you're on an active VT."
                 kb_font_reset = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_reset);
                 kb_scroll_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_up);
                 kb_scroll_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_down);
+                kb_select_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_left);
+                kb_select_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_right);
+                kb_select_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_up);
+                kb_select_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_down);
+                kb_select_home = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_home);
+                kb_select_end = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_end);
                 kb_reset_terminal = config::ParsedKeybinds::parse(&new_cfg.keybinds.reset_terminal);
                 kb_notification_panel =
                     config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_panel);
@@ -3280,9 +3298,28 @@ Make sure seatd/logind is running and you're on an active VT."
                     continue 'main_loop;
                 }
 
-                // Shift+Arrow: Text selection
-                if shift && matches!(raw.keycode, 105 | 106 | 103 | 108 | 102 | 107) {
-                    handle_selection_key(term, raw.keycode, grid_cols);
+                // Text selection keybinds (configurable, default: Shift+Arrow/Home/End).
+                // Full-screen apps (Neovim, Emacs, less, ...) run on the
+                // alternate screen and use these keys for their own selection,
+                // so pass them through there; copy mode still works.
+                let selection_move = if term.grid.is_alternate_screen() {
+                    None
+                } else {
+                    [
+                        (&kb_select_left, SelectionMove::Left),
+                        (&kb_select_right, SelectionMove::Right),
+                        (&kb_select_up, SelectionMove::Up),
+                        (&kb_select_down, SelectionMove::Down),
+                        (&kb_select_home, SelectionMove::Home),
+                        (&kb_select_end, SelectionMove::End),
+                    ]
+                    .into_iter()
+                    .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
+                    .map(|(_, movement)| movement)
+                };
+
+                if let Some(movement) = selection_move {
+                    handle_selection_key(term, movement, grid_cols);
                     needs_redraw = true;
                     continue;
                 }

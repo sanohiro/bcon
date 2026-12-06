@@ -29,6 +29,26 @@
 | 次のタブ | `Ctrl+Shift+PageDown` | 同左 | 同左 | 次のタブに切替 |
 | 前のタブ | `Ctrl+Shift+PageUp` | 同左 | 同左 | 前のタブに切替 |
 
+## テキスト選択
+
+コピーモード以外では、`Shift+矢印` と `Shift+Home/End` でカーソル位置から
+テキストを選択できます。代替スクリーンを使うフルスクリーンアプリ
+（Neovim、Emacs、less など）の実行中は、これらのキーをアプリに渡します。
+その間の選択にはコピーモードを使ってください。
+
+| 操作 | 設定キー | デフォルト |
+|------|----------|------------|
+| 左 / 右へ選択 | `select_left` / `select_right` | `Shift+Left` / `Shift+Right` |
+| 上 / 下へ選択 | `select_up` / `select_down` | `Shift+Up` / `Shift+Down` |
+| 行頭 / 行末まで選択 | `select_home` / `select_end` | `Shift+Home` / `Shift+End` |
+
+空配列を設定すると、そのキーを常にアプリに渡します。
+
+```toml
+[keybinds]
+select_left = []
+```
+
 ## テンキー
 
 NumLock が OFF のとき、テンキーの矢印・Home・End・PageUp・PageDown・Insert・Delete

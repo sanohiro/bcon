@@ -341,6 +341,27 @@ pub struct KeybindConfig {
     /// Scroll down (default: "shift+pagedown")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub scroll_down: Vec<String>,
+
+    // === Text selection (scrollback) ===
+    /// Extend selection left (default: "shift+left")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_left: Vec<String>,
+    /// Extend selection right (default: "shift+right")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_right: Vec<String>,
+    /// Extend selection up (default: "shift+up")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_up: Vec<String>,
+    /// Extend selection down (default: "shift+down")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_down: Vec<String>,
+    /// Extend selection to start of line (default: "shift+home")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_home: Vec<String>,
+    /// Extend selection to end of line (default: "shift+end")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_end: Vec<String>,
+
     /// IME toggle (default: "ctrl+shift+j") - enable/disable IME at bcon level
     #[serde(deserialize_with = "deserialize_keybind")]
     pub ime_toggle: Vec<String>,
@@ -733,6 +754,12 @@ impl KeybindConfig {
             font_reset: vec!["ctrl+0".to_string()],
             scroll_up: vec!["shift+pageup".to_string()],
             scroll_down: vec!["shift+pagedown".to_string()],
+            select_left: vec!["shift+left".to_string()],
+            select_right: vec!["shift+right".to_string()],
+            select_up: vec!["shift+up".to_string()],
+            select_down: vec!["shift+down".to_string()],
+            select_home: vec!["shift+home".to_string()],
+            select_end: vec!["shift+end".to_string()],
             ime_toggle: vec!["ctrl+shift+j".to_string()],
             reset_terminal: vec!["ctrl+shift+escape".to_string()],
             notification_panel: vec!["ctrl+shift+n".to_string()],
@@ -772,6 +799,12 @@ impl KeybindConfig {
             font_reset: vec!["ctrl+0".to_string()],
             scroll_up: vec!["alt+shift+v".to_string()],
             scroll_down: vec!["alt+shift+n".to_string()],
+            select_left: vec!["shift+left".to_string()],
+            select_right: vec!["shift+right".to_string()],
+            select_up: vec!["shift+up".to_string()],
+            select_down: vec!["shift+down".to_string()],
+            select_home: vec!["shift+home".to_string()],
+            select_end: vec!["shift+end".to_string()],
             ime_toggle: vec!["ctrl+shift+j".to_string()],
             reset_terminal: vec!["ctrl+shift+escape".to_string()],
             notification_panel: vec!["ctrl+shift+n".to_string()],
@@ -809,6 +842,12 @@ impl KeybindConfig {
             font_reset: vec!["ctrl+0".to_string()],
             scroll_up: vec!["ctrl+shift+u".to_string()],
             scroll_down: vec!["ctrl+shift+d".to_string()],
+            select_left: vec!["shift+left".to_string()],
+            select_right: vec!["shift+right".to_string()],
+            select_up: vec!["shift+up".to_string()],
+            select_down: vec!["shift+down".to_string()],
+            select_home: vec!["shift+home".to_string()],
+            select_end: vec!["shift+end".to_string()],
             ime_toggle: vec!["ctrl+shift+j".to_string()],
             reset_terminal: vec!["ctrl+shift+escape".to_string()],
             notification_panel: vec!["ctrl+shift+n".to_string()],
@@ -1580,6 +1619,10 @@ impl ParsedKeybind {
             "7" => keycode == 8,
             "8" => keycode == 9,
             "9" => keycode == 10,
+            // Punctuation (evdev keycode, not keysym: Shift changes the keysym but not the key)
+            "bracketleft" | "[" => keycode == 26,
+            "bracketright" | "]" => keycode == 27,
+            "backslash" | "\\" => keycode == 43,
             // Special keys (evdev keycode)
             "space" => keycode == 57,
             "plus" | "=" => keycode == 13,
@@ -1811,6 +1854,35 @@ mod tests {
     }
 
     #[test]
+    fn test_punctuation_keybind_matching() {
+        let cases = [
+            ("bracketleft", 26),
+            ("[", 26),
+            ("bracketright", 27),
+            ("]", 27),
+            ("backslash", 43),
+            ("\\", 43),
+        ];
+
+        for (name, keycode) in cases {
+            let kb = ParsedKeybind::parse(&format!("ctrl+shift+{name}"));
+            assert!(
+                kb.matches(true, true, false, keycode, 0),
+                "{name} should match its evdev keycode"
+            );
+            assert!(
+                !kb.matches(true, true, false, keycode + 1, 0),
+                "{name} should not match a different keycode"
+            );
+        }
+
+        // Shift changes the keysym of [ and ] to { and }, but matching is by
+        // physical key so ctrl+shift+bracketleft still matches.
+        let kb = ParsedKeybind::parse("ctrl+shift+bracketleft");
+        assert!(kb.matches(true, true, false, 26, 0x7b));
+    }
+
+    #[test]
     fn test_merge_recursive_table() {
         // Tables are merged recursively: overlay's nested fields override base's
         // matching fields, while sibling keys not present in overlay are preserved.
@@ -2018,6 +2090,60 @@ lcd_weights = [10, 20, 30, 40, 50]
             default.terminal.scrollback_lines
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
+    }
+
+    #[test]
+    fn test_selection_keybind_defaults_are_shift_only() {
+        let presets = [
+            KeybindConfig::default_preset(),
+            KeybindConfig::emacs_preset(),
+            KeybindConfig::vim_preset(),
+        ];
+
+        for preset in &presets {
+            assert_eq!(preset.select_left, vec!["shift+left".to_string()]);
+            assert_eq!(preset.select_right, vec!["shift+right".to_string()]);
+            assert_eq!(preset.select_up, vec!["shift+up".to_string()]);
+            assert_eq!(preset.select_down, vec!["shift+down".to_string()]);
+            assert_eq!(preset.select_home, vec!["shift+home".to_string()]);
+            assert_eq!(preset.select_end, vec!["shift+end".to_string()]);
+
+            for (bind, configured) in [
+                ("shift+left", &preset.select_left),
+                ("shift+right", &preset.select_right),
+                ("shift+up", &preset.select_up),
+                ("shift+down", &preset.select_down),
+                ("shift+home", &preset.select_home),
+                ("shift+end", &preset.select_end),
+            ] {
+                let parsed = ParsedKeybinds::parse(configured);
+                assert_eq!(
+                    parsed.bindings.len(),
+                    1,
+                    "default for {bind} must be a single binding"
+                );
+                assert!(!parsed.bindings[0].ctrl, "{bind} must not include ctrl");
+                assert!(parsed.bindings[0].shift, "{bind} must include shift");
+                assert!(!parsed.bindings[0].alt, "{bind} must not include alt");
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_selection_keybind_overrides_default() {
+        let mut merged = toml::Value::try_from(&Config::default()).unwrap();
+        let overlay: toml::Value =
+            toml::from_str("[keybinds]\nselect_left = []\nselect_right = \"alt+shift+right\"\n")
+                .unwrap();
+        merge_value(&mut merged, overlay);
+        let cfg: Config = merged.try_into().unwrap();
+
+        assert!(cfg.keybinds.select_left.is_empty());
+        assert_eq!(
+            cfg.keybinds.select_right,
+            vec!["alt+shift+right".to_string()]
+        );
+        assert_eq!(cfg.keybinds.select_up, vec!["shift+up".to_string()]);
     }
 
     #[test]

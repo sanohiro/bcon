@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Text selection keys (`select_left`, `select_right`, `select_up`, `select_down`, `select_home`, `select_end`) are configurable. An empty array passes the key to the application ([#30](https://github.com/sanohiro/bcon/pull/30)).
+- Keybinds accept `[`, `]` and `\` (`bracketleft`, `bracketright`, `backslash`).
+
+### Changed
+- `Shift+Arrow` and `Shift+Home/End` reach full-screen applications on the alternate screen (Neovim, Emacs, less) instead of starting a bcon selection. Selection keys now require their exact modifiers, so `Ctrl+Shift+Arrow` also reaches the application.
+
+### Fixed
+- Keybinds and key encoding honor XKB modifier remaps such as `ctrl:swap_lalt_lctl`; key repeats pick up modifier changes made while the key is held ([#30](https://github.com/sanohiro/bcon/pull/30)).
+- Kitty keyboard protocol: `Ctrl+letter` and `Ctrl+punctuation` are encoded as CSI u in disambiguate mode instead of legacy control bytes ([#30](https://github.com/sanohiro/bcon/pull/30)).
+
 ## [1.5.1] - 2026-09-28
 
 ### Fixed

@@ -29,6 +29,26 @@ English | **[Japanese](keybinds.ja.md)**
 | Next Tab | `Ctrl+Shift+PageDown` | same | same | Switch to next tab |
 | Prev Tab | `Ctrl+Shift+PageUp` | same | same | Switch to previous tab |
 
+## Text Selection
+
+Outside copy mode, `Shift+Arrow` and `Shift+Home/End` extend a text selection
+from the cursor. While a full-screen application uses the alternate screen
+(Neovim, Emacs, less, and similar), bcon passes these keys to the application;
+use copy mode to select text there.
+
+| Action | Config key | Default |
+|--------|------------|---------|
+| Select left / right | `select_left` / `select_right` | `Shift+Left` / `Shift+Right` |
+| Select up / down | `select_up` / `select_down` | `Shift+Up` / `Shift+Down` |
+| Select to line start / end | `select_home` / `select_end` | `Shift+Home` / `Shift+End` |
+
+Set a binding to an empty array to always pass that key to the application:
+
+```toml
+[keybinds]
+select_left = []
+```
+
 ## Numeric keypad
 
 With NumLock off, keypad arrows, Home, End, PageUp, PageDown, Insert, and Delete
