@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -95,11 +96,29 @@ def case(res, name, opts, keys, want=None, contains=None, excludes=None):
         res.check(name, ok, got, f"contains {contains!r}, none of {excludes!r}")
 
 
+def keybind(action, default):
+    """First binding for an action from bcon's layered config, as a helper chord."""
+    value = default
+    paths = [Path("/etc/bcon/config.toml"), Path.home() / ".config/bcon/config.toml"]
+    if os.environ.get("BCON_CONFIG"):
+        paths = [Path(os.environ["BCON_CONFIG"])]
+    for path in paths:
+        try:
+            keybinds = tomllib.loads(path.read_text()).get("keybinds", {})
+        except FileNotFoundError:
+            continue
+        if action in keybinds:
+            v = keybinds[action]
+            value = v if isinstance(v, str) else v[0]
+    return value.upper()
+
+
 def default_cases(res):
+    copy, paste = keybind("copy", "ctrl+shift+c"), keybind("paste", "ctrl+shift+v")
     # Primary screen: Shift+Left selects in bcon (nothing reaches the app);
     # copy + paste delivers the selected marker text.
-    case(res, "primary: Shift+Left selects, copy/paste", "--marker XYZ",
-         ["SHIFT+LEFT"] * 3 + ["CTRL+SHIFT+C", "CTRL+SHIFT+V"],
+    case(res, f"primary: Shift+Left selects, {copy} / {paste}", "--marker XYZ",
+         ["SHIFT+LEFT"] * 3 + [copy, paste],
          contains=b"XYZ", excludes=[b"\x1b"])
     case(res, "primary: Alt+Shift+Left reaches app", "",
          ["ALT+SHIFT+LEFT"], want=b"\x1b[1;4D")
