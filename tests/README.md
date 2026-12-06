@@ -9,6 +9,21 @@ Run these inside bcon on a text VT, including a session started through
 rendering or local keyboard handling. Stop a test before switching VTs when it
 injects virtual keyboard events.
 
+## Service startup on an inactive VT (#29)
+
+On a Linux test machine with the build under test installed, choose an unused
+VT (tty4 below). From SSH, while another VT is in the foreground:
+
+1. Run `sudo systemctl start bcon@tty4` and record
+   `systemctl show bcon@tty4 -p MainPID -p NRestarts`. After 30 seconds,
+   the PID should be the same and the restart count should still be zero.
+2. Switch to tty4. Verify that the bcon login prompt appears and the PID is
+   still the one recorded in step 1.
+3. Switch back to the original VT. Stop the test service, start it again,
+   and stop it while tty4 is still in the background. Check
+   `systemctl show bcon@tty4 -p ActiveState -p Result -p ExecMainStatus`
+   for `inactive`, `success`, and `0`.
+
 ## Rendering smoke check
 
 ```bash

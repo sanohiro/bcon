@@ -15,7 +15,7 @@ use log::{debug, info, warn};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use std::fs::{File, OpenOptions};
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::time::Duration;
@@ -418,6 +418,22 @@ const VT_RELDISP: libc::c_ulong = 0x5605;
 const VT_ACTIVATE: libc::c_ulong = 0x5606;
 const VT_WAITACTIVE: libc::c_ulong = 0x5607;
 
+fn query_active_vt(tty_fd: RawFd) -> std::io::Result<u16> {
+    // struct vt_stat from linux/vt.h, filled by VT_GETSTATE.
+    #[repr(C)]
+    #[derive(Default)]
+    struct VtStat {
+        v_active: libc::c_ushort,
+        v_signal: libc::c_ushort,
+        v_state: libc::c_ushort,
+    }
+    let mut stat = VtStat::default();
+    if unsafe { libc::ioctl(tty_fd, VT_GETSTATE, &mut stat) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stat.v_active)
+}
+
 // VT_SETMODE constants
 const VT_AUTO: libc::c_char = 0;
 const VT_PROCESS: libc::c_char = 1;
@@ -475,11 +491,9 @@ pub struct VtSwitcher {
 }
 
 impl VtSwitcher {
-    /// Create a VT switcher and set up process-controlled VT mode
-    ///
-    /// This blocks SIGUSR1/SIGUSR2 and sets up signalfd to receive them.
-    /// VT_SETMODE is called to enable process-controlled switching.
-    pub fn new() -> Result<Self> {
+    /// Wait for the target VT, then set up process-controlled switching.
+    /// Returns None if shutdown is requested while waiting.
+    pub fn wait_for_activation() -> Result<Option<Self>> {
         // Get VT number from systemd instance or stdin (TTYPath)
         let target_vt = get_target_vt()
             .ok_or_else(|| anyhow!("Cannot determine VT from stdin - not running on a VT?"))?;
@@ -488,84 +502,49 @@ impl VtSwitcher {
 
         // Open the TTY for ioctls
         let tty_path = format!("/dev/tty{}", target_vt);
-        let tty_path_cstr = std::ffi::CString::new(tty_path.clone()).context("Invalid TTY path")?;
-        let tty_fd = unsafe { libc::open(tty_path_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if tty_fd < 0 {
-            return Err(anyhow!(
-                "Cannot open {}: {}",
-                tty_path,
-                std::io::Error::last_os_error()
-            ));
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tty_path)
+            .with_context(|| format!("Cannot open {}", tty_path))?;
+        let tty_fd = tty.as_raw_fd();
+
+        // A boot service may wait indefinitely for the user to select this VT.
+        // Poll so shutdown stays responsive even with SA_RESTART signal handlers.
+        info!("Waiting for VT{} to become active...", target_vt);
+        loop {
+            if shutdown_requested() {
+                info!("Shutdown requested while waiting for VT{}", target_vt);
+                return Ok(None);
+            }
+            match query_active_vt(tty_fd) {
+                Ok(active) if active == target_vt => break,
+                Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("VT_GETSTATE failed on {}", tty_path));
+                }
+            }
         }
+        info!("VT{} is now active", target_vt);
 
         // Block signals so we can receive them via signalfd
         // SIGUSR1/SIGUSR2: VT switching
-        // Note: SIGTERM/SIGHUP are NOT blocked - they use default termination behavior
-        // which allows systemd to stop the service properly
         let mut mask = SigSet::empty();
         mask.add(Signal::SIGUSR1);
         mask.add(Signal::SIGUSR2);
+
+        let signal_fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
+            .context("Failed to create signalfd")?;
 
         // Save old mask and block signals
         let old_sigmask = mask
             .thread_swap_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK)
             .context("Failed to block signals")?;
 
-        // Create signalfd
-        let signal_fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
-            .context("Failed to create signalfd")?;
-
         // Install a fallback handler to avoid process termination if SIGUSR1/2
         // are delivered outside signalfd (should be rare, but it's safer).
         setup_vt_signal_handlers();
-
-        // Wait for VT to become active.
-        // Use a polling loop instead of VT_WAITACTIVE so signals can stop the service.
-        // VT_WAITACTIVE can be uninterruptible when signals are handled with SA_RESTART.
-        // Timeout after 10 seconds to prevent indefinite blocking.
-        info!("Waiting for VT{} to become active...", target_vt);
-        let vt_wait_start = std::time::Instant::now();
-        const VT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-        let vt_wait_success = loop {
-            if shutdown_requested() {
-                info!(
-                    "Shutdown signal received while waiting for VT{}, exiting",
-                    target_vt
-                );
-                break false;
-            }
-            if vt_wait_start.elapsed() >= VT_WAIT_TIMEOUT {
-                warn!(
-                    "Timed out waiting for VT{} to become active ({}s)",
-                    target_vt,
-                    VT_WAIT_TIMEOUT.as_secs()
-                );
-                break false;
-            }
-            #[repr(C)]
-            struct VtStat {
-                v_active: libc::c_ushort,
-                v_signal: libc::c_ushort,
-                v_state: libc::c_ushort,
-            }
-            let mut stat = VtStat {
-                v_active: 0,
-                v_signal: 0,
-                v_state: 0,
-            };
-            let ret = unsafe { libc::ioctl(tty_fd, VT_GETSTATE, &mut stat) };
-            if ret >= 0 && stat.v_active == target_vt {
-                break true;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-
-        if !vt_wait_success {
-            unsafe { libc::close(tty_fd) };
-            old_sigmask.thread_set_mask().ok();
-            return Err(anyhow!("VT_WAITACTIVE interrupted or failed"));
-        }
-        info!("VT{} is now active", target_vt);
 
         // Set up process-controlled VT switching
         // Same as kmscon: acqsig = SIGUSR1, relsig = SIGUSR2
@@ -579,13 +558,9 @@ impl VtSwitcher {
 
         let ret = unsafe { libc::ioctl(tty_fd, VT_SETMODE, &mode) };
         if ret < 0 {
-            // Cleanup
-            unsafe { libc::close(tty_fd) };
+            let err = std::io::Error::last_os_error();
             old_sigmask.thread_set_mask().ok();
-            return Err(anyhow!(
-                "VT_SETMODE failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(err).context("VT_SETMODE failed");
         }
 
         // Save original keyboard mode and set KD_GRAPHICS
@@ -617,29 +592,10 @@ impl VtSwitcher {
             target_vt
         );
 
-        // Check if we're actually the active VT right now
-        // VT_WAITACTIVE might have returned because VT was briefly active,
-        // but another VT (e.g., tty1 for getty) could have become active since then.
-        let is_active = {
-            #[repr(C)]
-            struct VtStat {
-                v_active: libc::c_ushort,
-                v_signal: libc::c_ushort,
-                v_state: libc::c_ushort,
-            }
-            let mut stat = VtStat {
-                v_active: 0,
-                v_signal: 0,
-                v_state: 0,
-            };
-            let ret = unsafe { libc::ioctl(tty_fd, VT_GETSTATE, &mut stat) };
-            if ret >= 0 {
-                stat.v_active == target_vt
-            } else {
-                // VT_GETSTATE failed, assume active since VT_WAITACTIVE returned
-                true
-            }
-        };
+        // Another VT could have become active since the initial wait.
+        let is_active = query_active_vt(tty_fd)
+            .map(|active| active == target_vt)
+            .unwrap_or(true);
 
         if is_active {
             info!("VT{} is active, keeping KD_GRAPHICS", target_vt);
@@ -652,14 +608,14 @@ impl VtSwitcher {
             unsafe { libc::ioctl(tty_fd, KDSETMODE, KD_TEXT) };
         }
 
-        Ok(Self {
-            tty_fd,
+        Ok(Some(Self {
+            tty_fd: tty.into_raw_fd(),
             target_vt,
             signal_fd,
             active: is_active,
             old_sigmask,
             original_kd_mode,
-        })
+        }))
     }
 
     /// Get VT number from stdin
@@ -818,25 +774,9 @@ impl VtSwitcher {
 
     /// Check if VT is currently active using VT_GETSTATE
     pub fn is_focused(&self) -> bool {
-        #[repr(C)]
-        struct VtStat {
-            v_active: libc::c_ushort,
-            v_signal: libc::c_ushort,
-            v_state: libc::c_ushort,
-        }
-
-        let mut stat = VtStat {
-            v_active: 0,
-            v_signal: 0,
-            v_state: 0,
-        };
-
-        let ret = unsafe { libc::ioctl(self.tty_fd, VT_GETSTATE, &mut stat) };
-        if ret < 0 {
-            return self.active; // Fall back to tracked state
-        }
-
-        stat.v_active == self.target_vt
+        query_active_vt(self.tty_fd)
+            .map(|active| active == self.target_vt)
+            .unwrap_or(self.active)
     }
 }
 
@@ -983,35 +923,8 @@ pub fn get_active_vt() -> Option<u16> {
         }
     }
 
-    // Fallback to ioctl (requires /dev/tty0 access)
-    #[repr(C)]
-    struct VtStat {
-        v_active: libc::c_ushort,
-        v_signal: libc::c_ushort,
-        v_state: libc::c_ushort,
-    }
-
-    // Open /dev/tty0 (console device) for ioctl
-    let tty0 = std::ffi::CString::new("/dev/tty0").ok()?;
-    let fd = unsafe { libc::open(tty0.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
-
-    let mut stat = VtStat {
-        v_active: 0,
-        v_signal: 0,
-        v_state: 0,
-    };
-
-    let ret = unsafe { libc::ioctl(fd, VT_GETSTATE, &mut stat) };
-    unsafe { libc::close(fd) };
-
-    if ret >= 0 {
-        Some(stat.v_active)
-    } else {
-        None
-    }
+    let tty = File::open("/dev/tty0").ok()?;
+    query_active_vt(tty.as_raw_fd()).ok()
 }
 
 /// Check if specified VT is currently active
