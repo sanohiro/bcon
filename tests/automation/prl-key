@@ -45,6 +45,7 @@ scancode() {
 }
 
 send() { prlctl send-key-event "$vm" --scancode "$1" "${@:2}" >/dev/null; }
+tap() { send "$1" --event press; send "$1" --event release; }
 
 [[ $# == 0 || $1 == -h || $1 == --help ]] && { usage; exit 0; }
 command -v prlctl >/dev/null || { echo "prl-key runs on the macOS host (needs prlctl), not inside the VM." >&2; exit 1; }
@@ -56,7 +57,7 @@ for chord in "$@"; do
     last=${codes[${#codes[@]}-1]}
     mods=("${codes[@]:0:${#codes[@]}-1}")
     for c in ${mods[@]+"${mods[@]}"}; do send "$c" --event press; done
-    send "$last" --delay 80
+    tap "$last"
     for ((i = ${#mods[@]} - 1; i >= 0; i--)); do send "${mods[i]}" --event release; done
     sleep 0.05
 done

@@ -65,9 +65,11 @@ class VM:
 
     def key(self, name, event=None):
         code = SC[name.upper()]
-        args = ["prlctl", "send-key-event", self.name, "--scancode", str(code)]
-        args += ["--event", event] if event else ["--delay", "40"]
-        subprocess.run(args, check=True, capture_output=True)
+        # A tap is two separate synchronous calls: with --delay, prlctl sends
+        # the release itself and releases were seen getting lost.
+        for ev in [event] if event else ["press", "release"]:
+            subprocess.run(["prlctl", "send-key-event", self.name, "--scancode",
+                            str(code), "--event", ev], check=True, capture_output=True)
 
     def chord(self, chord):
         *mods, last = chord.split("+")
@@ -171,7 +173,13 @@ NAV = [("SHIFT+LEFT", b"\x1b[1;2D"), ("SHIFT+RIGHT", b"\x1b[1;2C"),
 
 def default_cases(r, copy, paste):
     vm = r.vm
+    burst = "the quick brown fox jumps over the lazy dog " * 6
     return {
+        # Sanity check for the key path itself: a lost release shows up as
+        # repeated characters (bcon keeps repeating a key it thinks is held).
+        "burst": lambda: r.case(
+            "burst: typed text arrives exactly", "",
+            lambda: vm.type(burst), want=burst.encode()),
         "primary-select": lambda: r.case(
             f"primary: Shift+Left selects, {copy} / {paste}", "--marker XYZ",
             ["SHIFT+LEFT"] * 3 + [copy, paste], contains=b"XYZ", excludes=[b"\x1b"]),
