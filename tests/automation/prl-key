@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Send key presses to a Parallels VM from the macOS host (prlctl send-key-event).
+# Works without SSH or the input helper, e.g. when the Mac CapsLock key does
+# not reach the guest and bcon is left with CapsLock on.
+set -euo pipefail
+
+vm=${PRL_VM:-"Ubuntu Linux Server"}
+
+usage() {
+    cat <<'EOF'
+Usage: prl-key KEY [KEY...]        tap keys in order
+       prl-key CTRL+ALT+F2         chord: modifiers held, last key tapped
+       prl-key 58                  raw PC set-1 scan code
+
+Keys: CAPSLOCK NUMLOCK ESC ENTER TAB SPACE BACKSPACE CTRL SHIFT ALT
+      F1-F10 A-Z 0-9, or a decimal scan code.
+VM: $PRL_VM (default "Ubuntu Linux Server").
+EOF
+}
+
+scancode() {
+    local k; k=$(printf %s "$1" | tr a-z A-Z)
+    case $k in
+        [0-9]|[0-9][0-9]|[0-9][0-9][0-9])
+            if [[ ${#k} == 1 ]]; then
+                # Single digit: the number key, not scan code 0-9.
+                local digits=(11 2 3 4 5 6 7 8 9 10); echo "${digits[$k]}"
+            else
+                echo "$k"
+            fi ;;
+        ESC) echo 1 ;; BACKSPACE) echo 14 ;; TAB) echo 15 ;; ENTER) echo 28 ;;
+        CTRL) echo 29 ;; SHIFT) echo 42 ;; ALT) echo 56 ;; SPACE) echo 57 ;;
+        CAPSLOCK) echo 58 ;; NUMLOCK) echo 69 ;;
+        F[1-9]) echo $((58 + ${k#F})) ;; F10) echo 68 ;;
+        [A-Z])
+            local row="QWERTYUIOP ASDFGHJKL ZXCVBNM" codes=(16 30 44) i
+            for i in 0 1 2; do
+                local r=${row%% *}; row=${row#* }
+                if [[ $r == *$k* ]]; then
+                    local pre=${r%%"$k"*}; echo $((codes[i] + ${#pre})); return
+                fi
+            done ;;
+        *) echo "unknown key: $1" >&2; return 1 ;;
+    esac
+}
+
+send() { prlctl send-key-event "$vm" --scancode "$1" "${@:2}" >/dev/null; }
+# Parallels sometimes drops a release (bcon then repeats the key): send it twice.
+release() { send "$1" --event release; send "$1" --event release; }
+tap() { send "$1" --event press; release "$1"; }
+
+[[ $# == 0 || $1 == -h || $1 == --help ]] && { usage; exit 0; }
+command -v prlctl >/dev/null || { echo "prl-key runs on the macOS host (needs prlctl), not inside the VM." >&2; exit 1; }
+
+for chord in "$@"; do
+    IFS=+ read -ra parts <<<"$chord"
+    codes=()
+    for p in "${parts[@]}"; do codes+=("$(scancode "$p")"); done
+    last=${codes[${#codes[@]}-1]}
+    mods=("${codes[@]:0:${#codes[@]}-1}")
+    for c in ${mods[@]+"${mods[@]}"}; do send "$c" --event press; done
+    tap "$last"
+    for ((i = ${#mods[@]} - 1; i >= 0; i--)); do release "${mods[i]}"; done
+    sleep 0.05
+done

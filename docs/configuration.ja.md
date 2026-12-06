@@ -116,6 +116,7 @@ lcd_filter = "light"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]
+select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000

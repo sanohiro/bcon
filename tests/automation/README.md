@@ -241,3 +241,56 @@ Local evidence: ~/.local/state/bcon-test/screenshots/composed-frame-regression.m
 Hardware cursor planes, rotation, sync-update deferral and VT recovery are not
 covered by this check. Text visibility changes on resize remain a separate
 review candidate; this change does not claim to fix reflow.
+
+## Keyboard forwarding checks
+
+`keylog.py` runs inside bcon and logs the raw bytes it receives, optionally
+on the alternate screen (`--alt`), with the Kitty keyboard protocol
+(`--kitty`) or with SGR mouse reporting (`--mouse`). `keyboard_checks.py`
+types the keylog command into the shell through the input helper, sends
+keys, and compares the bytes. Run it over SSH, not inside the tested bcon.
+Start with an idle shell prompt focused on the
+reserved VT and the helper running:
+
+```sh
+python3 tests/automation/keyboard_checks.py            # selection, Shift+nav, Kitty
+python3 tests/automation/keyboard_checks.py --locks    # CapsLock across sudo chvt; restart the helper when asked
+# with [keyboard] xkb_options = "ctrl:swap_lalt_lctl", restart bcon and helper:
+python3 tests/automation/keyboard_checks.py --swap
+```
+
+`--locks` has not been run since it gained the helper-restart pause.
+
+### From the Parallels host
+
+`prl_checks.py` runs the same kind of cases from macOS without SSH or the
+helper. It types through `prlctl send-key-event` (the VM's virtual keyboard,
+so held keys and repeats are real), and keylog writes into this checkout's
+`work/prl/` (gitignored), which the guest sees through the shared folder.
+Screens are saved with `prlctl capture` to `work/prl/shots/`. The guest must
+mount this checkout (default `~/prj/bcon`) and bcon must show an idle shell
+prompt:
+
+```sh
+tests/automation/prl_checks.py --copy CTRL+SHIFT+W --paste CTRL+SHIFT+Y  # keybinds from the guest config
+tests/automation/prl_checks.py --swap        # with xkb_options = "ctrl:swap_lalt_lctl"
+tests/automation/prl_checks.py --list        # case names for --only
+```
+
+Parallels drops injected key presses and releases now and then, more so
+under load. A lost release makes bcon repeat the key. The runner sends every
+release twice, retypes a mistyped launcher, retries a failed case once
+(printed as RETRY) and releases all keys if the screen keeps changing.
+CapsLock is not tested this way: Parallels resyncs it with the Mac and the
+two drift apart; `locks-vt` uses NumLock instead.
+
+`prl-key` sends single keys the same way, e.g. to fix a stuck lock:
+
+```sh
+tests/automation/prl-key CAPSLOCK      # also chords (CTRL+ALT+F2) or scan codes (58)
+```
+
+If bcon's CapsLock still disagrees with the Mac, restart bcon.
+
+Mouse input, held keys and IME toggles are not covered by the helper and
+need a manual check.

@@ -1040,8 +1040,27 @@ fn new_term_setup(
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
 }
 
-/// Update text selection range with Shift+Arrow keys
-fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize) {
+/// Direction for a configurable text-selection keybind.
+enum SelectionMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// Bit for a button in `mouse_forced_local` (0 for buttons never forced).
+fn forced_local_bit(button: u32) -> u8 {
+    match button {
+        input::BTN_LEFT => 1,
+        input::BTN_MIDDLE => 2,
+        _ => 0,
+    }
+}
+
+/// Update text selection range for a configured selection keybind.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, cols: usize) {
     let cur_row = term.grid.cursor_row;
     let cur_col = term.grid.cursor_col;
     let rows = term.grid.rows();
@@ -1054,11 +1073,8 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
         end_col: cur_col,
     });
 
-    // Use evdev keycodes from the keycodes module
-    use input::keycodes::{KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
-
-    match keycode {
-        KEY_LEFT => {
+    match movement {
+        SelectionMove::Left => {
             if sel.end_col > 0 {
                 sel.end_col -= 1;
             } else if sel.end_row > 0 {
@@ -1066,7 +1082,7 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = cols.saturating_sub(1);
             }
         }
-        KEY_RIGHT => {
+        SelectionMove::Right => {
             if sel.end_col < cols - 1 {
                 sel.end_col += 1;
             } else if sel.end_row < rows - 1 {
@@ -1074,19 +1090,18 @@ fn handle_selection_key(term: &mut terminal::Terminal, keycode: u32, cols: usize
                 sel.end_col = 0;
             }
         }
-        KEY_UP => {
+        SelectionMove::Up => {
             sel.end_row = sel.end_row.saturating_sub(1);
         }
-        KEY_DOWN => {
+        SelectionMove::Down => {
             sel.end_row = (sel.end_row + 1).min(rows - 1);
         }
-        KEY_HOME => {
+        SelectionMove::Home => {
             sel.end_col = 0;
         }
-        KEY_END => {
+        SelectionMove::End => {
             sel.end_col = cols.saturating_sub(1);
         }
-        _ => {}
     }
 }
 
@@ -1348,6 +1363,12 @@ fn main() -> Result<()> {
     let mut kb_font_reset = config::ParsedKeybinds::parse(&cfg.keybinds.font_reset);
     let mut kb_scroll_up = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_up);
     let mut kb_scroll_down = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_down);
+    let mut kb_select_left = config::ParsedKeybinds::parse(&cfg.keybinds.select_left);
+    let mut kb_select_right = config::ParsedKeybinds::parse(&cfg.keybinds.select_right);
+    let mut kb_select_up = config::ParsedKeybinds::parse(&cfg.keybinds.select_up);
+    let mut kb_select_down = config::ParsedKeybinds::parse(&cfg.keybinds.select_down);
+    let mut kb_select_home = config::ParsedKeybinds::parse(&cfg.keybinds.select_home);
+    let mut kb_select_end = config::ParsedKeybinds::parse(&cfg.keybinds.select_end);
     let mut kb_reset_terminal = config::ParsedKeybinds::parse(&cfg.keybinds.reset_terminal);
     let mut kb_notification_panel = config::ParsedKeybinds::parse(&cfg.keybinds.notification_panel);
     let mut kb_notification_mute = config::ParsedKeybinds::parse(&cfg.keybinds.notification_mute);
@@ -2114,6 +2135,11 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut mouse_y: f64 = (screen_h / 2) as f64;
     let mut scroll_accum: f64 = 0.0;
     let mut mouse_button_held: Option<u8> = None;
+    // Shift+click while the app has mouse reporting on: bcon handles this
+    // press/drag/release itself instead of reporting it (as xterm/kitty do).
+    // One bit per button (see `forced_local_bit`), so another button's press
+    // cannot cancel a forced drag that is still in progress.
+    let mut mouse_forced_local: u8 = 0;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     let hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
@@ -2140,8 +2166,9 @@ Make sure seatd/logind is running and you're on an active VT."
     // Font size change request (currently log output only)
     let mut font_size_delta: i32 = 0;
 
-    // Ctrl key state tracking (for URL click)
+    // Modifier state tracking (Ctrl: URL click, Shift: forced local selection)
     let mut ctrl_pressed = false;
+    let mut shift_pressed = false;
 
     // Search mode
     let mut search_mode = false;
@@ -2560,6 +2587,12 @@ Make sure seatd/logind is running and you're on an active VT."
                 kb_font_reset = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_reset);
                 kb_scroll_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_up);
                 kb_scroll_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_down);
+                kb_select_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_left);
+                kb_select_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_right);
+                kb_select_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_up);
+                kb_select_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_down);
+                kb_select_home = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_home);
+                kb_select_end = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_end);
                 kb_reset_terminal = config::ParsedKeybinds::parse(&new_cfg.keybinds.reset_terminal);
                 kb_notification_panel =
                     config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_panel);
@@ -2696,6 +2729,11 @@ Make sure seatd/logind is running and you're on an active VT."
                 // Check for VT switch key combination (Ctrl+Alt+Fn)
                 // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
                 if let Some(target) = input::evdev::check_vt_switch(raw) {
+                    // The modifier releases go to the other VT; don't let the
+                    // held Ctrl/Shift copies outlive the switch (a later plain
+                    // click would act as Ctrl+click or a forced selection).
+                    ctrl_pressed = false;
+                    shift_pressed = false;
                     let mut handled = false;
 
                     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -2723,8 +2761,9 @@ Make sure seatd/logind is running and you're on an active VT."
                     }
                 }
 
-                // Update Ctrl state (for URL click detection)
+                // Update modifier state for mouse handling
                 ctrl_pressed = raw.mods_ctrl;
+                shift_pressed = raw.mods_shift;
 
                 if !raw.is_press {
                     // Send release events to IME if connected
@@ -3280,15 +3319,36 @@ Make sure seatd/logind is running and you're on an active VT."
                     continue 'main_loop;
                 }
 
-                // Shift+Arrow: Text selection
-                if shift && matches!(raw.keycode, 105 | 106 | 103 | 108 | 102 | 107) {
-                    handle_selection_key(term, raw.keycode, grid_cols);
+                // Text selection keybinds (configurable, default: Shift+Arrow/Home/End).
+                // Full-screen apps (Neovim, Emacs, less, ...) run on the
+                // alternate screen and use these keys for their own selection,
+                // so pass them through there; copy mode still works.
+                let selection_move = if term.grid.is_alternate_screen() {
+                    None
+                } else {
+                    [
+                        (&kb_select_left, SelectionMove::Left),
+                        (&kb_select_right, SelectionMove::Right),
+                        (&kb_select_up, SelectionMove::Up),
+                        (&kb_select_down, SelectionMove::Down),
+                        (&kb_select_home, SelectionMove::Home),
+                        (&kb_select_end, SelectionMove::End),
+                    ]
+                    .into_iter()
+                    .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
+                    .map(|(_, movement)| movement)
+                };
+
+                if let Some(movement) = selection_move {
+                    handle_selection_key(term, movement, grid_cols);
                     needs_redraw = true;
                     continue;
                 }
 
-                // Clear selection on non-modified key input
-                if term.selection.is_some() && !shift {
+                // Clear selection on non-modified key input. A modifier
+                // pressed alone (e.g. Ctrl before Shift when typing the copy
+                // chord) is not input and must keep the selection.
+                if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
                     term.selection = None;
                     needs_redraw = true;
                 }
@@ -3451,8 +3511,23 @@ Make sure seatd/logind is running and you're on an active VT."
                             continue;
                         }
 
+                        // Shift+Left/Middle overrides the app's mouse reporting
+                        // so text can still be selected and pasted.
+                        let mouse_mode = term.mouse_mode_enabled();
+                        let bit = forced_local_bit(*button);
+                        if mouse_mode && shift_pressed && bit != 0 {
+                            mouse_forced_local |= bit;
+                        } else {
+                            mouse_forced_local &= !bit;
+                        }
+                        let report_to_app = mouse_mode && mouse_forced_local & bit == 0;
+                        if report_to_app && *button == input::BTN_LEFT {
+                            // The app owns this drag; drop any stale local one.
+                            mouse_selecting = false;
+                        }
+
                         // Send to PTY if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        if report_to_app {
                             let btn = match *button {
                                 input::BTN_LEFT => 0,
                                 input::BTN_MIDDLE => 1,
@@ -3509,8 +3584,8 @@ Make sure seatd/logind is running and you're on an active VT."
                             }
                         }
 
-                        if *button == input::BTN_MIDDLE && !term.mouse_mode_enabled() {
-                            // Middle button: Paste (only when mouse mode is disabled)
+                        if *button == input::BTN_MIDDLE && !report_to_app {
+                            // Middle button: Paste (mouse mode off, or Shift held)
                             let _ = term.paste_clipboard();
                         }
                         needs_redraw = true;
@@ -3520,8 +3595,17 @@ Make sure seatd/logind is running and you're on an active VT."
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
-                        // Send move event if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        // A local selection drag (including Shift-forced) takes
+                        // precedence over reporting motion to the app.
+                        if mouse_selecting {
+                            // Dragging: Update selection range
+                            if let Some(ref mut sel) = term.selection {
+                                sel.end_row = row.min(grid_rows.saturating_sub(1));
+                                sel.end_col = col.min(grid_cols.saturating_sub(1));
+                            }
+                            needs_redraw = true;
+                        } else if term.mouse_mode_enabled() && mouse_forced_local == 0 {
+                            // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_move(
                                 col.min(grid_cols.saturating_sub(1)),
@@ -3529,13 +3613,6 @@ Make sure seatd/logind is running and you're on an active VT."
                                 mouse_button_held,
                                 pixel_coords,
                             );
-                        } else if mouse_selecting {
-                            // Dragging: Update selection range
-                            if let Some(ref mut sel) = term.selection {
-                                sel.end_row = row.min(grid_rows.saturating_sub(1));
-                                sel.end_col = col.min(grid_cols.saturating_sub(1));
-                            }
-                            needs_redraw = true;
                         }
                         mouse_x = *x;
                         mouse_y = *y;
@@ -3552,8 +3629,12 @@ Make sure seatd/logind is running and you're on an active VT."
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
-                        // Send to PTY if mouse mode is enabled
-                        if term.mouse_mode_enabled() {
+                        // Send to PTY if mouse mode is enabled, unless the press
+                        // was handled locally (the app never saw it)
+                        let bit = forced_local_bit(*button);
+                        let forced_local = mouse_forced_local & bit != 0;
+                        mouse_forced_local &= !bit;
+                        if term.mouse_mode_enabled() && !forced_local {
                             let btn = match *button {
                                 input::BTN_LEFT => 0,
                                 input::BTN_MIDDLE => 1,
@@ -3579,7 +3660,11 @@ Make sure seatd/logind is running and you're on an active VT."
                                 }
                             }
                         }
-                        // Always reset button state
+                        // Always reset button state; a left release ends any
+                        // local drag even if it was reported to the app.
+                        if *button == input::BTN_LEFT {
+                            mouse_selecting = false;
+                        }
                         mouse_button_held = None;
                     }
                     input::MouseEvent::Scroll { delta, x, y } => {
@@ -3826,8 +3911,15 @@ Make sure seatd/logind is running and you're on an active VT."
 
             // Return to live position on new output
             term.scroll_to_bottom();
-            // Clear selection on new output
-            term.selection = None;
+            // Clear selection on new output, except during a mouse drag on
+            // the alternate screen: full-screen apps that redraw constantly
+            // (htop, tmux status) would otherwise drop a Shift+drag selection
+            // before the button is released. On the primary screen output can
+            // scroll, which would move the text under the viewport-relative
+            // selection, so it is still cleared there.
+            if !(mouse_selecting && term.grid.is_alternate_screen()) {
+                term.selection = None;
+            }
 
             // Start flash if bell notification
             if term.grid.bell_triggered {
