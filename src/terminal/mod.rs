@@ -2178,12 +2178,11 @@ impl Terminal {
         if self.grid.modes.mouse_sgr_pixels {
             // SGR-Pixels mode (1016): use pixel coordinates with SGR format
             let (px, py) = pixel_coords.unwrap_or_else(|| {
-                // Fallback: approximate pixel coords from cell coords
-                // This shouldn't normally happen if the caller provides pixel coords
-                let cell_w = self.grid.cols().max(1);
-                let cell_h = self.grid.rows().max(1);
-                ((col * cell_w) as u32, (row * cell_h) as u32)
+                let x = col.saturating_mul(self.cell_width as usize).min(u32::MAX as usize);
+                let y = row.saturating_mul(self.cell_height as usize).min(u32::MAX as usize);
+                (x as u32, y as u32)
             });
+            let (px, py) = (px.saturating_add(1), py.saturating_add(1));
             let suffix = if press { 'M' } else { 'm' };
             let seq = format!("\x1b[<{};{};{}{}", cb, px, py, suffix);
             trace!(
@@ -2195,8 +2194,8 @@ impl Terminal {
             );
             self.pty.write(seq.as_bytes())?;
         } else if self.grid.modes.mouse_sgr {
-            let cx = (col + 1).min(223);
-            let cy = (row + 1).min(223);
+            let cx = col.saturating_add(1);
+            let cy = row.saturating_add(1);
             let suffix = if press { 'M' } else { 'm' };
             let seq = format!("\x1b[<{};{};{}{}", cb, cx, cy, suffix);
             trace!(
@@ -2208,8 +2207,8 @@ impl Terminal {
             );
             self.pty.write(seq.as_bytes())?;
         } else {
-            let cx = (col + 1).min(223);
-            let cy = (row + 1).min(223);
+            let cx = col.saturating_add(1).min(223);
+            let cy = row.saturating_add(1).min(223);
             let bytes = [0x1b, b'[', b'M', cb + 32, (cx as u8) + 32, (cy as u8) + 32];
             trace!("Mouse event → PTY (X10): cb={} col={} row={}", cb, cx, cy);
             self.pty.write(&bytes)?;
@@ -2881,6 +2880,32 @@ mod animation_tests {
             term.process_pty_output_slow(0..chunk.len());
         }
         assert_eq!(term.clipboard.read().unwrap(), "ABC".repeat(1500));
+    }
+
+    #[test]
+    fn pane_color_changes_invalidate_cached_rows_only_when_needed() {
+        let mut term = Terminal::new(12, 3).unwrap();
+        let fg = (0.8, 0.8, 0.8);
+        let bg = (0.0, 0.0, 1.0);
+        term.grid.default_colors = grid::DefaultColors::new(fg, bg, (1.0, 0.0, 1.0));
+        term.clear_dirty();
+        term.process_output(b"\x1b]11;#ff0000\x07");
+        assert!(term.grid.is_all_dirty());
+        assert_eq!(term.grid.display_colors(), (fg, (1.0, 0.0, 0.0)));
+        term.clear_dirty();
+        term.process_output(b"\x1b]11;#ff0000\x07");
+        assert!(!term.grid.has_dirty_rows());
+        term.process_output(b"\x1b]10;#00ff00\x07");
+        assert!(term.grid.is_all_dirty());
+        term.process_output(b"\x1b[?5h");
+        assert_eq!(
+            term.grid.display_colors(),
+            ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        );
+        term.process_output(b"\x1bc\x1b]11;?\x07");
+        assert_eq!(term.pty_response, b"\x1b]11;rgb:0000/0000/ffff\x1b\\");
+        assert_eq!(term.grid.display_colors(), (fg, bg));
+
     }
 
     #[test]

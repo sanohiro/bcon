@@ -541,6 +541,24 @@ impl KeyboardState {
     }
 }
 
+type Rgb = (u8, u8, u8);
+
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultColors {
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub cursor: Rgb,
+}
+
+impl DefaultColors {
+    pub fn new(fg: (f32, f32, f32), bg: (f32, f32, f32), cursor: (f32, f32, f32)) -> Self {
+        let rgb = |(r, g, b): (f32, f32, f32)| {
+            ((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8)
+        };
+        Self { fg: rgb(fg), bg: rgb(bg), cursor: rgb(cursor) }
+    }
+}
+
 /// Dynamic colors (OSC 10/11/12)
 #[derive(Debug, Clone, Default)]
 pub struct DynamicColors {
@@ -632,6 +650,7 @@ pub struct Grid {
     pub keyboard: KeyboardState,
     /// Dynamic colors
     pub colors: DynamicColors,
+    pub default_colors: DefaultColors,
     /// Per-row wrapped flag (true = line wraps to next row, no explicit newline)
     wrapped_lines: Vec<bool>,
     /// Row buffer pool for scrollback reuse (reduces allocations)
@@ -735,6 +754,7 @@ impl Grid {
             shell: ShellState::default(),
             keyboard: KeyboardState::default(),
             colors: DynamicColors::default(),
+            default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255) },
             wrapped_lines: vec![false; rows],
             row_pool: Vec::new(),
             dirty_rows: vec![true; rows], // All rows dirty initially
@@ -746,8 +766,10 @@ impl Grid {
     /// Set custom ANSI 16 colors palette
     pub fn reset(&mut self) {
         let palette = self.ansi_palette;
+        let default_colors = self.default_colors;
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
         self.ansi_palette = palette;
+        self.default_colors = default_colors;
         self.just_reset = true;
     }
 
@@ -786,6 +808,18 @@ impl Grid {
             }
         }
         found
+    }
+
+    /// Resolve this pane's default cell colors for both clearing and drawing.
+    pub fn display_colors(&self) -> ((f32, f32, f32), (f32, f32, f32)) {
+        let normalize = |(r, g, b): Rgb| (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let fg = normalize(self.colors.fg.unwrap_or(self.default_colors.fg));
+        let bg = normalize(self.colors.bg.unwrap_or(self.default_colors.bg));
+        if self.reverse_video() {
+            (bg, fg)
+        } else {
+            (fg, bg)
+        }
     }
 
     pub fn set_ansi_palette(&mut self, palette: [[f32; 4]; 16]) {

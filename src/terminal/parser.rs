@@ -1171,7 +1171,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current foreground color
-            let (r, g, b) = self.grid.colors.fg.unwrap_or((0xff, 0xff, 0xff));
+            let (r, g, b) = self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg);
             // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
             let response = format!(
                 "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
@@ -1181,7 +1181,10 @@ impl<'a> Performer<'a> {
         } else {
             // Set: parse color value
             if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.fg = Some(rgb);
+                if self.grid.colors.fg != Some(rgb) {
+                    self.grid.colors.fg = Some(rgb);
+                    self.grid.mark_all_dirty();
+                }
                 trace!("OSC 10: foreground color set to {:?}", rgb);
             }
         }
@@ -1200,7 +1203,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current background color
-            let (r, g, b) = self.grid.colors.bg.unwrap_or((0x00, 0x00, 0x00));
+            let (r, g, b) = self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg);
             // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
             let response = format!(
                 "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
@@ -1210,7 +1213,10 @@ impl<'a> Performer<'a> {
         } else {
             // Set: parse color value
             if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.bg = Some(rgb);
+                if self.grid.colors.bg != Some(rgb) {
+                    self.grid.colors.bg = Some(rgb);
+                    self.grid.mark_all_dirty();
+                }
                 trace!("OSC 11: background color set to {:?}", rgb);
             }
         }
@@ -1329,7 +1335,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current cursor color
-            let (r, g, b) = self.grid.colors.cursor.unwrap_or((0xff, 0xff, 0xff));
+            let (r, g, b) = self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor);
             let response = format!(
                 "\x1b]12;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
                 r, r, g, g, b, b

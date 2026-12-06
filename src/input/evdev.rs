@@ -1167,62 +1167,36 @@ pub fn keysym_to_bytes_with_mods(
     let kitty_disambiguate = config.kitty_flags & 1 != 0;
     let kitty_report_events = config.kitty_flags & 2 != 0;
     let kitty_all_keys = config.kitty_flags & 8 != 0;
-    if kitty_disambiguate || kitty_all_keys {
-        if let Some(bytes) = encode_kitty_keyboard(
-            raw,
-            ctrl,
-            alt,
-            shift,
-            kitty_all_keys,
-            kitty_report_events,
-            config.key_action,
-            utf8,
-        ) {
+    let release = config.key_action == KeyAction::Release;
+    if release && !kitty_report_events {
+        return Vec::new();
+    }
+    if let Some((mut code, mut suffix)) = functional_key(raw) {
+        let enhanced = kitty_disambiguate || kitty_report_events || kitty_all_keys;
+        if enhanced && raw == keysyms::KEY_F3 {
+            (code, suffix) = (13, '~'); // CSI R is reserved for cursor position reports.
+        }
+        if kitty_report_events && config.key_action != KeyAction::Press {
+            let event = if release { 3 } else { 2 };
+            return format!("\x1b[{code};{mod_code}:{event}{suffix}").into_bytes();
+        }
+        if has_mods {
+            return format!("\x1b[{code};{mod_code}{suffix}").into_bytes();
+        }
+        if suffix == '~' {
+            return format!("\x1b[{code}~").into_bytes();
+        }
+        let ss3 = !enhanced && (config.application_cursor_keys
+            || (keysyms::KEY_F1..=keysyms::KEY_F4).contains(&raw));
+        return vec![0x1b, if ss3 { b'O' } else { b'[' }, suffix as u8];
+    }
+    if kitty_disambiguate || kitty_all_keys || (kitty_report_events && raw == keysyms::KEY_Escape) {
+        if let Some(bytes) = encode_kitty_keyboard(raw, ctrl, alt, shift, kitty_all_keys,
+            kitty_report_events, config.key_action, utf8) {
             return bytes;
         }
     }
-
-    // Cursor keys
-    if let Some(cursor_char) = match raw {
-        _ if raw == keysyms::KEY_Up => Some(b'A'),
-        _ if raw == keysyms::KEY_Down => Some(b'B'),
-        _ if raw == keysyms::KEY_Right => Some(b'C'),
-        _ if raw == keysyms::KEY_Left => Some(b'D'),
-        _ if raw == keysyms::KEY_Home => Some(b'H'),
-        _ if raw == keysyms::KEY_End => Some(b'F'),
-        _ => None,
-    } {
-        if has_mods {
-            // CSI 1;{mod}X
-            return format!("\x1b[1;{}{}", mod_code, cursor_char as char).into_bytes();
-        } else if config.application_cursor_keys {
-            // SS3 X (application mode)
-            return vec![0x1b, b'O', cursor_char];
-        } else {
-            // CSI X (normal mode)
-            return vec![0x1b, b'[', cursor_char];
-        }
-    }
-
-    // Insert/Delete/PageUp/PageDown
-    if let Some((code, suffix)) = match raw {
-        _ if raw == keysyms::KEY_Insert => Some((2, b'~')),
-        _ if raw == keysyms::KEY_Delete => Some((3, b'~')),
-        _ if raw == keysyms::KEY_Page_Up => Some((5, b'~')),
-        _ if raw == keysyms::KEY_Page_Down => Some((6, b'~')),
-        _ => None,
-    } {
-        if has_mods {
-            return format!("\x1b[{};{}{}", code, mod_code, suffix as char).into_bytes();
-        } else {
-            return format!("\x1b[{}~", code).into_bytes();
-        }
-    }
-
-    // Function keys (F1-F12)
-    if let Some(fkey_seq) = encode_function_key(raw, has_mods, mod_code) {
-        return fkey_seq;
-    }
+    if release { return Vec::new(); }
 
     // Ctrl + alphabet (A-Z, a-z)
     if ctrl && !alt && !shift {
@@ -1268,45 +1242,33 @@ pub fn keysym_to_bytes_with_mods(
     keysym_to_bytes(sym, utf8)
 }
 
-/// Function key escape sequences
-fn encode_function_key(raw: u32, has_mods: bool, mod_code: u8) -> Option<Vec<u8>> {
-    // F1-F4: SS3 format (no modifiers) or CSI 1;{mod}P/Q/R/S (with modifiers)
-    let f1_4 = match raw {
-        _ if raw == keysyms::KEY_F1 => Some(b'P'),
-        _ if raw == keysyms::KEY_F2 => Some(b'Q'),
-        _ if raw == keysyms::KEY_F3 => Some(b'R'),
-        _ if raw == keysyms::KEY_F4 => Some(b'S'),
-        _ => None,
-    };
-    if let Some(ch) = f1_4 {
-        if has_mods {
-            return Some(format!("\x1b[1;{}{}", mod_code, ch as char).into_bytes());
-        } else {
-            return Some(vec![0x1b, b'O', ch]);
-        }
-    }
-
-    // F5-F12: CSI {code}~ format
-    let f5_12 = match raw {
-        _ if raw == keysyms::KEY_F5 => Some(15),
-        _ if raw == keysyms::KEY_F6 => Some(17),
-        _ if raw == keysyms::KEY_F7 => Some(18),
-        _ if raw == keysyms::KEY_F8 => Some(19),
-        _ if raw == keysyms::KEY_F9 => Some(20),
-        _ if raw == keysyms::KEY_F10 => Some(21),
-        _ if raw == keysyms::KEY_F11 => Some(23),
-        _ if raw == keysyms::KEY_F12 => Some(24),
-        _ => None,
-    };
-    if let Some(code) = f5_12 {
-        if has_mods {
-            return Some(format!("\x1b[{};{}~", code, mod_code).into_bytes());
-        } else {
-            return Some(format!("\x1b[{}~", code).into_bytes());
-        }
-    }
-
-    None
+/// Numeric parameter and final byte shared by legacy CSI and Kitty function keys.
+fn functional_key(raw: u32) -> Option<(u8, char)> {
+    Some(match raw {
+        keysyms::KEY_Up => (1, 'A'),
+        keysyms::KEY_Down => (1, 'B'),
+        keysyms::KEY_Right => (1, 'C'),
+        keysyms::KEY_Left => (1, 'D'),
+        keysyms::KEY_Home => (1, 'H'),
+        keysyms::KEY_End => (1, 'F'),
+        keysyms::KEY_Insert => (2, '~'),
+        keysyms::KEY_Delete => (3, '~'),
+        keysyms::KEY_Page_Up => (5, '~'),
+        keysyms::KEY_Page_Down => (6, '~'),
+        keysyms::KEY_F1 => (1, 'P'),
+        keysyms::KEY_F2 => (1, 'Q'),
+        keysyms::KEY_F3 => (1, 'R'),
+        keysyms::KEY_F4 => (1, 'S'),
+        keysyms::KEY_F5 => (15, '~'),
+        keysyms::KEY_F6 => (17, '~'),
+        keysyms::KEY_F7 => (18, '~'),
+        keysyms::KEY_F8 => (19, '~'),
+        keysyms::KEY_F9 => (20, '~'),
+        keysyms::KEY_F10 => (21, '~'),
+        keysyms::KEY_F11 => (23, '~'),
+        keysyms::KEY_F12 => (24, '~'),
+        _ => return None,
+    })
 }
 
 /// Kitty keyboard protocol encoding (CSI u format)
@@ -1357,8 +1319,6 @@ fn encode_kitty_keyboard(
         }
     };
 
-    // For release events with report_events flag, we need to send the key
-    let force_encode = report_events && action == KeyAction::Release;
 
     // === Escape key: always CSI u in disambiguate mode ===
     if raw == keysyms::KEY_Escape {
@@ -1371,7 +1331,6 @@ fn encode_kitty_keyboard(
 
     // === Enter, Tab, Backspace: CSI u only with modifiers ===
     // Without modifiers, return None to use legacy encoding (shell compatibility)
-    // Exception: if report_events is set and it's a release, encode it
     let legacy_key_code = match raw {
         _ if raw == keysyms::KEY_Return || raw == keysyms::KEY_KP_Enter => Some(13),
         _ if raw == keysyms::KEY_Tab => Some(9),
@@ -1380,7 +1339,8 @@ fn encode_kitty_keyboard(
     };
 
     if let Some(code) = legacy_key_code {
-        if has_mods || force_encode {
+        if action == KeyAction::Release && !all_keys { return None; }
+        if has_mods {
             return Some(format!("\x1b[{};{}u", code, format_mods(mod_code)).into_bytes());
         } else if all_keys {
             // all_keys mode: encode everything
@@ -1395,7 +1355,7 @@ fn encode_kitty_keyboard(
 
     // === Ctrl+key, Alt+key combinations in disambiguate mode ===
     // This is the key fix: Ctrl+A should be CSI 97;5u, not 0x01
-    if disambiguate_mods || force_encode {
+    if disambiguate_mods {
         // XKB's UTF-8 output is a control character when Ctrl is held (e.g.
         // "\u{1}" for Ctrl+A), so it cannot be used to derive the CSI u key
         // code. Use the keysym, which still carries the printable character.
@@ -1426,39 +1386,14 @@ fn encode_kitty_keyboard(
         }
     }
 
-    // === Functional keys (only in all_keys mode or for release events) ===
-    // These have unambiguous legacy encodings (CSI A, CSI ~, etc.)
-    if all_keys || force_encode {
+    if all_keys {
         let functional_code = match raw {
-            _ if raw == keysyms::KEY_Up => Some(57352), // KITTY_KEY_UP
-            _ if raw == keysyms::KEY_Down => Some(57353), // KITTY_KEY_DOWN
-            _ if raw == keysyms::KEY_Left => Some(57351), // KITTY_KEY_LEFT
-            _ if raw == keysyms::KEY_Right => Some(57350), // KITTY_KEY_RIGHT
-            _ if raw == keysyms::KEY_Home => Some(57345), // KITTY_KEY_HOME
-            _ if raw == keysyms::KEY_End => Some(57346), // KITTY_KEY_END
-            _ if raw == keysyms::KEY_Insert => Some(57348), // KITTY_KEY_INSERT
-            _ if raw == keysyms::KEY_Delete => Some(57349), // KITTY_KEY_DELETE
-            _ if raw == keysyms::KEY_Page_Up => Some(57354), // KITTY_KEY_PAGE_UP
-            _ if raw == keysyms::KEY_Page_Down => Some(57355), // KITTY_KEY_PAGE_DOWN
-            _ if raw == keysyms::KEY_F1 => Some(57364),
-            _ if raw == keysyms::KEY_F2 => Some(57365),
-            _ if raw == keysyms::KEY_F3 => Some(57366),
-            _ if raw == keysyms::KEY_F4 => Some(57367),
-            _ if raw == keysyms::KEY_F5 => Some(57368),
-            _ if raw == keysyms::KEY_F6 => Some(57369),
-            _ if raw == keysyms::KEY_F7 => Some(57370),
-            _ if raw == keysyms::KEY_F8 => Some(57371),
-            _ if raw == keysyms::KEY_F9 => Some(57372),
-            _ if raw == keysyms::KEY_F10 => Some(57373),
-            _ if raw == keysyms::KEY_F11 => Some(57374),
-            _ if raw == keysyms::KEY_F12 => Some(57375),
-            // Modifier keys (for reporting modifier key presses)
-            _ if raw == keysyms::KEY_Shift_L || raw == keysyms::KEY_Shift_R => Some(57441),
-            _ if raw == keysyms::KEY_Control_L || raw == keysyms::KEY_Control_R => Some(57442),
-            _ if raw == keysyms::KEY_Alt_L || raw == keysyms::KEY_Alt_R => Some(57443),
-            _ if raw == keysyms::KEY_Super_L || raw == keysyms::KEY_Super_R => Some(57444),
-            _ if raw == keysyms::KEY_Caps_Lock => Some(57358),
-            _ if raw == keysyms::KEY_Num_Lock => Some(57360),
+            keysyms::KEY_Shift_L => Some(57441), keysyms::KEY_Shift_R => Some(57447),
+            keysyms::KEY_Control_L => Some(57442), keysyms::KEY_Control_R => Some(57448),
+            keysyms::KEY_Alt_L => Some(57443), keysyms::KEY_Alt_R => Some(57449),
+            keysyms::KEY_Super_L => Some(57444), keysyms::KEY_Super_R => Some(57450),
+            keysyms::KEY_ISO_Level3_Shift => Some(57453),
+            keysyms::KEY_Caps_Lock => Some(57358), keysyms::KEY_Num_Lock => Some(57360),
             _ => None,
         };
 
@@ -1472,7 +1407,7 @@ fn encode_kitty_keyboard(
 
         // Normal printable characters in all_keys mode
         if let Some(ch) = utf8_input.chars().next() {
-            let code = ch as u32;
+            let code = ch.to_ascii_lowercase() as u32;
             if has_mods || (report_events && action != KeyAction::Press) {
                 return Some(format!("\x1b[{};{}u", code, format_mods(mod_code)).into_bytes());
             } else {
@@ -1620,6 +1555,49 @@ mod kitty_encoding_tests {
         assert_eq!(
             keysym_to_bytes_with_mods(xkb::Keysym::new(0xffb1), "1", false, true, false, &cfg),
             b"\x1b[49;3u".to_vec()
+        );
+    }
+
+    #[test]
+    fn release_and_repeat_follow_requested_keyboard_flags() {
+        let encode = |key, text, flags, action| {
+            keysym_to_bytes_with_mods(
+                xkb::Keysym::new(key),
+                text,
+                false,
+                false,
+                false,
+                &KeyboardConfig {
+                    kitty_flags: flags,
+                    key_action: action,
+                    ..KeyboardConfig::default()
+                },
+            )
+        };
+        for flags in [0, 1, 8] {
+            assert!(encode(keysyms::KEY_Left, "", flags, KeyAction::Release).is_empty());
+        }
+        for flags in [2, 3, 10, 11] {
+            assert_eq!(
+                encode(keysyms::KEY_Left, "", flags, KeyAction::Repeat),
+                b"\x1b[1;1:2D"
+            );
+            assert_eq!(
+                encode(keysyms::KEY_F3, "", flags, KeyAction::Release),
+                b"\x1b[13;1:3~"
+            );
+        }
+        for (key, text) in [(keysyms::KEY_a, "a"), (keysyms::KEY_Return, "\r")] {
+            assert!(encode(key, text, 3, KeyAction::Release).is_empty());
+            assert_eq!(encode(key, text, 3, KeyAction::Repeat), text.as_bytes());
+        }
+        assert_eq!(
+            encode(keysyms::KEY_a, "a", 11, KeyAction::Release),
+            b"\x1b[97;1:3u"
+        );
+        assert_eq!(
+            encode(keysyms::KEY_Shift_R, "", 11, KeyAction::Release),
+            b"\x1b[57447;1:3u"
         );
     }
 

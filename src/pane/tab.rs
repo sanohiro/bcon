@@ -164,6 +164,8 @@ pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     next_pane_id: u32,
+    pty_peers: Vec<(usize, PaneId)>,
+    next_pty_peer: usize,
 }
 
 impl TabManager {
@@ -175,6 +177,8 @@ impl TabManager {
             tabs: vec![tab],
             active_tab: 0,
             next_pane_id: 1,
+            pty_peers: Vec::new(),
+            next_pty_peer: 0,
         }
     }
 
@@ -278,40 +282,72 @@ impl TabManager {
         }
     }
 
-    /// Give every pane a read opportunity. Bound extra draining across the turn
-    /// so sustained output cannot postpone the next input dispatch indefinitely.
-    /// Return whether the focused pane and any visible pane received output.
+    /// Read the focused PTY first, then rotate through peers within the frame budget.
     pub fn process_all_pty(&mut self) -> (bool, bool) {
-        const BYTES_PER_PANE: usize = crate::terminal::READ_BUF_SIZE;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
-        let mut focused_output = false;
+        use std::time::{Duration, Instant};
+        const QUANTUM: usize = 4096;
+        let deadline = Instant::now() + Duration::from_millis(2);
+        let active_tab = self.active_tab;
+        let Some(tab) = self.tabs.get(active_tab) else {
+            return (false, false);
+        };
+        let focused = tab.active_pane;
+        let zoomed = tab.zoomed_pane.is_some();
         let mut visible_output = false;
+        self.pty_peers.clear();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (&id, pane) in &mut tab.panes {
                 pane.terminal.flush_input();
-                let mut remaining = BYTES_PER_PANE;
-                loop {
-                    match pane.terminal.process_pty_output(remaining) {
-                        Ok(0) => break,
-                        Ok(n) => remaining -= n,
-                        Err(e) => {
-                            log::warn!("PTY read error for pane {:?}: {}", id, e);
-                            break;
-                        }
-                    }
-                    if pane.terminal.grid.frame_complete || remaining == 0 || std::time::Instant::now() >= deadline {
+                if let Some(transfer) = &mut pane.terminal.kitty_decoder {
+                    transfer.expire(Instant::now());
+                }
+                if pane.terminal.grid.expire_synchronized_update()
+                    && index == active_tab
+                    && (!zoomed || id == focused)
+                {
+                    visible_output = true;
+                }
+                if id != focused {
+                    self.pty_peers.push((index, id));
+                }
+            }
+        }
+        let read = |pane: &mut Pane| {
+            let limit = crate::terminal::READ_BUF_SIZE;
+            let mut total = 0;
+            while total < limit {
+                match pane.terminal.process_pty_output(QUANTUM.min(limit - total)) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) => {
+                        log::warn!("PTY read error for pane {:?}: {}", pane.id, e);
                         break;
                     }
                 }
-                if let Some(transfer) = &mut pane.terminal.kitty_decoder {
-                    transfer.expire(std::time::Instant::now());
+                if pane.terminal.grid.frame_complete || Instant::now() >= deadline {
+                    break;
                 }
-                let expired = pane.terminal.grid.expire_synchronized_update();
-                if (expired || remaining < BYTES_PER_PANE) && index == self.active_tab {
-                    focused_output |= remaining < BYTES_PER_PANE && id == tab.active_pane;
-                    visible_output |= !pane.terminal.is_synchronized_update()
-                        && (tab.zoomed_pane.is_none() || id == tab.active_pane);
-                }
+            }
+            total != 0
+        };
+        let pane = self.tabs[active_tab].active_pane_mut();
+        let focused_output = read(pane);
+        visible_output |= focused_output && !pane.terminal.is_synchronized_update();
+
+        // One peer always gets a turn, even when parsing the focused pane took the entire budget.
+        let count = self.pty_peers.len();
+        for _ in 0..count {
+            self.next_pty_peer %= count;
+            let (index, id) = self.pty_peers[self.next_pty_peer];
+            self.next_pty_peer += 1;
+            let pane = self.tabs[index].panes.get_mut(&id).unwrap();
+            let received = read(pane);
+            visible_output |= received
+                && index == active_tab
+                && !zoomed
+                && !pane.terminal.is_synchronized_update();
+            if Instant::now() >= deadline {
+                break;
             }
         }
         (focused_output, visible_output)

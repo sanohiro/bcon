@@ -92,7 +92,15 @@ fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
         let timeout_ms = remaining.as_micros().div_ceil(1000) as i32;
         // The owners of all descriptors live on this thread throughout the wait.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
-        if ready <= 0 || fds.iter().any(|p| p.revents & (libc::POLLIN | libc::POLLOUT) != 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0) {
+        if ready <= 0
+            || fds.iter().any(|p| {
+                if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0 {
+                    return p.revents & (libc::POLLIN | libc::POLLOUT) != 0;
+                }
+                // A closing PTY can report readable final output together with HUP.
+                p.revents & libc::POLLIN != 0 && terminal::pty::fd_has_unread_bytes(p.fd)
+            })
+        {
             return;
         }
         // A background PTY with no slave can report HUP on every poll. Ignore
@@ -1064,6 +1072,9 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     term.set_cell_size(cell_w as u32, cell_h as u32);
     term.set_clipboard_path(&cfg.paths.clipboard_file);
     term.grid.set_ansi_palette(cfg.colors.to_palette());
+    term.grid.default_colors = terminal::grid::DefaultColors::new(
+        cfg.appearance.foreground_rgb(), cfg.appearance.background_rgb(), cfg.appearance.cursor_rgb(),
+    );
     term.notifications_enabled = cfg.notifications.enabled;
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
@@ -1086,6 +1097,54 @@ fn new_term_setup(
     configure_terminal(&mut new_term, cfg, cell_w, cell_h);
     tab_mgr.split(direction, new_term, available_rect);
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+}
+
+fn write_key(
+    term: &terminal::Terminal,
+    keysym: u32,
+    utf8: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    action: input::KeyAction,
+) {
+    let config = input::KeyboardConfig {
+        application_cursor_keys: term.grid.modes.application_cursor_keys,
+        modify_other_keys: term.grid.keyboard.modify_other_keys,
+        kitty_flags: term.grid.keyboard.kitty_flags,
+        key_action: action,
+    };
+    let bytes = input::keysym_to_bytes_with_mods(
+        xkbcommon::xkb::Keysym::new(keysym),
+        utf8,
+        ctrl,
+        alt,
+        shift,
+        &config,
+    );
+    if !bytes.is_empty() {
+        let _ = term.write_to_pty(&bytes);
+    }
+}
+
+fn dispatch_key(
+    term: &terminal::Terminal,
+    ime: Option<&input::ime::ImeClient>,
+    raw: &input::evdev::RawKeyEvent,
+) -> bool {
+    if let Some(ime) = ime {
+        return ime.send_key(raw);
+    }
+    write_key(
+        term,
+        raw.keysym,
+        &raw.utf8,
+        raw.mods_ctrl,
+        raw.mods_alt,
+        raw.mods_shift,
+        raw.action,
+    );
+    true
 }
 
 /// Deliver delayed IME results to the pane that owns the input context.
@@ -1125,34 +1184,14 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 state.preedit.clear();
                 redraw = true;
             }
-            input::ime::ImeEvent::ForwardKey {
-                keysym,
-                state,
-                is_release,
-            } => {
-                if !is_release {
-                    // Extract modifiers from xkb state
-                    let mods_ctrl = (state & XKB_MOD_CONTROL) != 0;
-                    let mods_alt = (state & XKB_MOD_ALT) != 0;
-                    let mods_shift = (state & XKB_MOD_SHIFT) != 0;
-
-                    let sym = xkbcommon::xkb::Keysym::new(keysym);
-                    // keysym_to_utf8 may contain NUL terminator, filter it out
-                    let utf8_raw = xkbcommon::xkb::keysym_to_utf8(sym);
-                    let utf8: String = utf8_raw.chars().filter(|&c| c != '\0').collect();
-                    let kb_config = input::KeyboardConfig {
-                        application_cursor_keys: term.grid.modes.application_cursor_keys,
-                        modify_other_keys: term.grid.keyboard.modify_other_keys,
-                        kitty_flags: term.grid.keyboard.kitty_flags,
-                        key_action: input::KeyAction::Press, // IME passthrough is always press
-                    };
-                    let bytes = input::keysym_to_bytes_with_mods(
-                        sym, &utf8, mods_ctrl, mods_alt, mods_shift, &kb_config,
-                    );
-                    if !bytes.is_empty() {
-                        let _ = term.write_to_pty(&bytes);
-                    }
-                }
+            input::ime::ImeEvent::UnhandledKey(raw) => {
+                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+            }
+            input::ime::ImeEvent::ForwardKey { keysym, state, is_release } => {
+                let utf8 = xkbcommon::xkb::keysym_to_utf8(xkbcommon::xkb::Keysym::new(keysym));
+                let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
+                write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
+                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action);
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(
@@ -2137,6 +2176,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut prev_fb = initial_fb;
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
+    let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
 
@@ -2223,7 +2263,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
     let config_bg = cfg.appearance.background_rgb();
-    let config_fg = cfg.appearance.foreground_rgb();
     let config_cursor = cfg.appearance.cursor_rgb();
     let config_selection = cfg.appearance.selection_rgb();
     let config_cursor_opacity = cfg.appearance.cursor_opacity;
@@ -2315,6 +2354,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
+                            key_owners.clear();
                             evdev.suspend();
                         }
 
@@ -2445,6 +2485,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Suspend input devices before releasing VT.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
+                            key_owners.clear();
                             evdev.suspend();
                         }
 
@@ -2551,6 +2592,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
                 tab_mgr.new_tab(login, available_rect);
                 pending_input.clear();
+                key_owners.clear();
                 toast_notifications.clear();
                 notification_panel_open = false;
                 mouse_selecting = false;
@@ -2822,6 +2864,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
                 if let input::evdev::InputEvent::Key(ref raw) = event {
+                    if raw.action == input::KeyAction::Press {
+                        key_owners.remove(&raw.keycode);
+                    }
                     // Check for VT switch key combination (Ctrl+Alt+Fn)
                     // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
                     if let Some(target) = input::evdev::check_vt_switch(raw) {
@@ -2862,18 +2907,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     shift_pressed = raw.mods_shift;
 
                     if !raw.is_press {
-                        // Send release events to IME if connected
-                        if let Some(ime) = pane_ime {
-                            if !ime.send_key(input::ime::ImeKeyEvent {
-                                keysym: raw.keysym,
-                                keycode: raw.keycode,
-                                state: raw.xkb_state,
-                                is_release: true,
-                            }) {
-                                pending_input.push_front(event);
-                                break;
-                            }
+                        if key_owners.get(&raw.keycode) == Some(&current_active_pid)
+                            && !dispatch_key(term, pane_ime, raw) {
+                            pending_input.push_front(event);
+                            break;
                         }
+                        key_owners.remove(&raw.keycode);
                         continue;
                     }
 
@@ -3458,38 +3497,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                     }
 
-                    // Process keys: send to fcitx5 if connected, otherwise directly to PTY
-                    if let Some(ime) = pane_ime {
-                        if !ime.send_key(input::ime::ImeKeyEvent {
-                            keysym: raw.keysym,
-                            keycode: raw.keycode,
-                            state: raw.xkb_state,
-                            is_release: false,
-                        }) {
-                            pending_input.push_front(event);
-                            break;
-                        }
-                    } else {
-                        // Send directly to PTY when IME client is unavailable
-                        let sym = xkbcommon::xkb::Keysym::new(raw.keysym);
-                        let kb_config = input::KeyboardConfig {
-                            application_cursor_keys: term.grid.modes.application_cursor_keys,
-                            modify_other_keys: term.grid.keyboard.modify_other_keys,
-                            kitty_flags: term.grid.keyboard.kitty_flags,
-                            key_action: raw.action,
-                        };
-                        let bytes = input::keysym_to_bytes_with_mods(
-                            sym,
-                            &raw.utf8,
-                            raw.mods_ctrl,
-                            raw.mods_alt,
-                            raw.mods_shift,
-                            &kb_config,
-                        );
-                        if !bytes.is_empty() {
-                            let _ = term.write_to_pty(&bytes);
-                        }
+                    if raw.action == input::KeyAction::Repeat
+                        && key_owners.get(&raw.keycode) != Some(&current_active_pid) {
+                        continue;
                     }
+                    if !dispatch_key(term, pane_ime, raw) {
+                        pending_input.push_front(event);
+                        break;
+                    }
+                    key_owners.insert(raw.keycode, current_active_pid);
                     continue;
                 }
 
@@ -4096,24 +4112,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .map(|pane| pane.terminal.dirty_image_ids.contains(&id))
         });
         // Render screen to FBO
-        // Use OSC 11 dynamic background if set, otherwise config background
-        let bg_color = {
-            let active_term = tab_mgr.active_terminal();
-            if let Some((r, g, b)) = active_term.grid.colors.bg {
-                (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
-            } else {
-                config_bg
-            }
-        };
-
-        // Cursor is drawn outside FBO (after blit), so no need to mark cursor rows dirty
-
-        // Bind FBO for rendering
-        fbo.bind(gl);
-
-        // Multi-pane: check if we have multiple panes
         let multi_pane = tab_mgr.active_tab().pane_count() > 1
             && tab_mgr.active_tab().zoomed_pane.is_none();
+        let canvas_bg = if multi_pane { config_bg } else {
+            tab_mgr.active_terminal().grid.display_colors().1
+        };
+        fbo.bind(gl);
 
         for (id, pane) in &mut tab_mgr.active_tab_mut().panes {
             pane.terminal.invalidate_highlights(*id == current_active_pid);
@@ -4164,11 +4168,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         frame_layout.sort_unstable_by_key(|item| item.0.0);
-        let full_clear = frame_layout != previous_layout || previous_background != Some(bg_color);
-        previous_background = Some(bg_color);
+        let full_clear = frame_layout != previous_layout || previous_background != Some(canvas_bg);
+        previous_background = Some(canvas_bg);
         std::mem::swap(&mut previous_layout, &mut frame_layout);
         if full_clear {
-            fbo.clear(gl, bg_color.0, bg_color.1, bg_color.2, 1.0);
+            fbo.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
         }
 
         // Build pane render list: inactive panes first, active pane last
@@ -4212,7 +4216,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if !full_clear && !pane_dirty { continue; }
         // A placement can blend over multiple rows. Redraw that pane together.
         let partial_render = !full_clear && !grid.is_all_dirty() && grid.image_placements.is_empty();
-        if !full_clear {
+        let (fg_color, bg_color) = grid.display_colors();
+        if !full_clear || bg_color != canvas_bg {
             let rect = pane.rect;
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
@@ -4233,19 +4238,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         curly_renderer.begin();
 
         // Effective foreground color: OSC 10 > config > hardcoded white
-        let mut default_fg = if let Some((r, g, b)) = grid.colors.fg {
-            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
-        } else {
-            [config_fg.0, config_fg.1, config_fg.2, 1.0]
-        };
-
-        // Effective background color: OSC 11 > config > hardcoded black
-        let mut default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
-
-        // DECSCNM (Mode 5): Reverse video — swap default fg/bg for entire screen
-        if grid.reverse_video() {
-            std::mem::swap(&mut default_fg, &mut default_bg);
-        }
+        let default_fg = [fg_color.0, fg_color.1, fg_color.2, 1.0];
+        let default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
 
         // Helper to get foreground color, using default_fg for Color::Default
         // Uses grid.color_to_rgba for custom ANSI palette support
@@ -5720,15 +5714,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         };
 
         // Re-define effective color helpers for post-loop overlay rendering
-        let mut default_fg = if let Some((r, g, b)) = grid.colors.fg {
-            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
-        } else {
-            [config_fg.0, config_fg.1, config_fg.2, 1.0]
-        };
-        let mut default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
-        if grid.reverse_video() {
-            std::mem::swap(&mut default_fg, &mut default_bg);
-        }
+        let (fg_color, bg_color) = grid.display_colors();
+        let default_fg = [fg_color.0, fg_color.1, fg_color.2, 1.0];
+        let default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
         let effective_fg = |color: &terminal::grid::Color| -> [f32; 4] {
             if matches!(color, terminal::grid::Color::Default) {
                 default_fg

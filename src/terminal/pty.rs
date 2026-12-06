@@ -15,7 +15,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag};
 use nix::unistd::{Pid, Uid, User};
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -394,8 +394,7 @@ impl Pty {
     }
 
     pub fn unread_output(&self) -> bool {
-        let mut count: libc::c_int = 0;
-        unsafe { libc::ioctl(self.master_fd(), libc::FIONREAD, &mut count) == 0 && count > 0 }
+        fd_has_unread_bytes(self.master_fd())
     }
 
     /// Get the UID of the child process
@@ -491,6 +490,11 @@ impl Pty {
             .into_string()
             .ok()
     }
+}
+
+pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
+    let mut count = 0i32;
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) == 0 && count > 0 }
 }
 
 fn child_running(pid: Pid) -> bool {
