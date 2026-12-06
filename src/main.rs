@@ -1050,6 +1050,15 @@ enum SelectionMove {
     End,
 }
 
+/// Bit for a button in `mouse_forced_local` (0 for buttons never forced).
+fn forced_local_bit(button: u32) -> u8 {
+    match button {
+        input::BTN_LEFT => 1,
+        input::BTN_MIDDLE => 2,
+        _ => 0,
+    }
+}
+
 /// Update text selection range for a configured selection keybind.
 fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, cols: usize) {
     let cur_row = term.grid.cursor_row;
@@ -2127,8 +2136,10 @@ Make sure seatd/logind is running and you're on an active VT."
     let mut scroll_accum: f64 = 0.0;
     let mut mouse_button_held: Option<u8> = None;
     // Shift+click while the app has mouse reporting on: bcon handles this
-    // press/drag/release itself instead of reporting it (as xterm/kitty do)
-    let mut mouse_forced_local = false;
+    // press/drag/release itself instead of reporting it (as xterm/kitty do).
+    // One bit per button (see `forced_local_bit`), so another button's press
+    // cannot cancel a forced drag that is still in progress.
+    let mut mouse_forced_local: u8 = 0;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     let hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
@@ -2718,6 +2729,11 @@ Make sure seatd/logind is running and you're on an active VT."
                 // Check for VT switch key combination (Ctrl+Alt+Fn)
                 // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
                 if let Some(target) = input::evdev::check_vt_switch(raw) {
+                    // The modifier releases go to the other VT; don't let the
+                    // held Ctrl/Shift copies outlive the switch (a later plain
+                    // click would act as Ctrl+click or a forced selection).
+                    ctrl_pressed = false;
+                    shift_pressed = false;
                     let mut handled = false;
 
                     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -3498,10 +3514,17 @@ Make sure seatd/logind is running and you're on an active VT."
                         // Shift+Left/Middle overrides the app's mouse reporting
                         // so text can still be selected and pasted.
                         let mouse_mode = term.mouse_mode_enabled();
-                        mouse_forced_local = mouse_mode
-                            && shift_pressed
-                            && matches!(*button, input::BTN_LEFT | input::BTN_MIDDLE);
-                        let report_to_app = mouse_mode && !mouse_forced_local;
+                        let bit = forced_local_bit(*button);
+                        if mouse_mode && shift_pressed && bit != 0 {
+                            mouse_forced_local |= bit;
+                        } else {
+                            mouse_forced_local &= !bit;
+                        }
+                        let report_to_app = mouse_mode && mouse_forced_local & bit == 0;
+                        if report_to_app && *button == input::BTN_LEFT {
+                            // The app owns this drag; drop any stale local one.
+                            mouse_selecting = false;
+                        }
 
                         // Send to PTY if mouse mode is enabled
                         if report_to_app {
@@ -3581,7 +3604,7 @@ Make sure seatd/logind is running and you're on an active VT."
                                 sel.end_col = col.min(grid_cols.saturating_sub(1));
                             }
                             needs_redraw = true;
-                        } else if term.mouse_mode_enabled() && !mouse_forced_local {
+                        } else if term.mouse_mode_enabled() && mouse_forced_local == 0 {
                             // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_move(
@@ -3608,7 +3631,9 @@ Make sure seatd/logind is running and you're on an active VT."
 
                         // Send to PTY if mouse mode is enabled, unless the press
                         // was handled locally (the app never saw it)
-                        let forced_local = std::mem::take(&mut mouse_forced_local);
+                        let bit = forced_local_bit(*button);
+                        let forced_local = mouse_forced_local & bit != 0;
+                        mouse_forced_local &= !bit;
                         if term.mouse_mode_enabled() && !forced_local {
                             let btn = match *button {
                                 input::BTN_LEFT => 0,
@@ -3635,7 +3660,11 @@ Make sure seatd/logind is running and you're on an active VT."
                                 }
                             }
                         }
-                        // Always reset button state
+                        // Always reset button state; a left release ends any
+                        // local drag even if it was reported to the app.
+                        if *button == input::BTN_LEFT {
+                            mouse_selecting = false;
+                        }
                         mouse_button_held = None;
                     }
                     input::MouseEvent::Scroll { delta, x, y } => {
@@ -3882,10 +3911,13 @@ Make sure seatd/logind is running and you're on an active VT."
 
             // Return to live position on new output
             term.scroll_to_bottom();
-            // Clear selection on new output, except during a mouse drag:
-            // apps that redraw constantly (htop, tmux status) would otherwise
-            // drop a Shift+drag selection before the button is released.
-            if !mouse_selecting {
+            // Clear selection on new output, except during a mouse drag on
+            // the alternate screen: full-screen apps that redraw constantly
+            // (htop, tmux status) would otherwise drop a Shift+drag selection
+            // before the button is released. On the primary screen output can
+            // scroll, which would move the text under the viewport-relative
+            // selection, so it is still cleared there.
+            if !(mouse_selecting && term.grid.is_alternate_screen()) {
                 term.selection = None;
             }
 
