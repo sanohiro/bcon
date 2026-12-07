@@ -26,9 +26,20 @@ layout(location = 4) in float a_lcd_disable; // 1.0 = use grayscale AA
 uniform mat4 u_projection;
 
 out vec2 v_uv;
-out vec4 v_fg_color;
-out vec3 v_bg_color;
+flat out vec4 v_fg_linear;
+flat out vec3 v_bg_linear;
 out float v_lcd_disable;
+
+float srgb_to_linear_channel(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+vec3 srgb_to_linear(vec3 srgb) {
+    return vec3(
+        srgb_to_linear_channel(srgb.r),
+        srgb_to_linear_channel(srgb.g),
+        srgb_to_linear_channel(srgb.b)
+    );
+}
 
 void main() {
     // gl_VertexID: 0=TL, 1=TR, 2=BL, 3=BR (triangle strip order)
@@ -42,8 +53,8 @@ void main() {
 
     gl_Position = u_projection * vec4(pos, 0.0, 1.0);
     v_uv = uv;
-    v_fg_color = a_fg_color;
-    v_bg_color = a_bg_color;
+    v_fg_linear = vec4(srgb_to_linear(a_fg_color.rgb), a_fg_color.a);
+    v_bg_linear = srgb_to_linear(a_bg_color);
     v_lcd_disable = a_lcd_disable;
 }
 "#;
@@ -52,8 +63,8 @@ const LCD_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 
 in vec2 v_uv;
-in vec4 v_fg_color;
-in vec3 v_bg_color;
+flat in vec4 v_fg_linear;
+flat in vec3 v_bg_linear;
 in float v_lcd_disable;
 
 uniform sampler2D u_atlas;
@@ -64,17 +75,6 @@ uniform float u_fringe_reduction;
 uniform int u_subpixel_bgr;
 
 out vec4 frag_color;
-
-float srgb_to_linear_channel(float c) {
-    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
-}
-vec3 srgb_to_linear(vec3 srgb) {
-    return vec3(
-        srgb_to_linear_channel(srgb.r),
-        srgb_to_linear_channel(srgb.g),
-        srgb_to_linear_channel(srgb.b)
-    );
-}
 
 float linear_to_srgb_channel(float c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0/2.4) - 0.055;
@@ -116,17 +116,14 @@ void main() {
     float gray = max(max(coverage.r, coverage.g), coverage.b);
     coverage = mix(coverage, vec3(gray), v_lcd_disable);
 
-    vec3 fg_linear = srgb_to_linear(v_fg_color.rgb);
-    vec3 bg_linear = srgb_to_linear(v_bg_color);
-
-    float bg_luma = dot(bg_linear, vec3(0.2126, 0.7152, 0.0722));
+    float bg_luma = dot(v_bg_linear, vec3(0.2126, 0.7152, 0.0722));
     float dynamic_boost = mix(1.0, 0.95, bg_luma);
     coverage *= dynamic_boost;
 
-    vec3 blended_linear = mix(bg_linear, fg_linear, coverage * v_fg_color.a);
+    vec3 blended_linear = mix(v_bg_linear, v_fg_linear.rgb, coverage * v_fg_linear.a);
     vec3 blended_srgb = linear_to_srgb(blended_linear);
 
-    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_color.a;
+    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
     frag_color = vec4(blended_srgb, alpha);
 }
 "#;
@@ -374,9 +371,6 @@ impl LcdTextRendererInstanced {
         lcd_disable: f32,
         atlas: &LcdGlyphAtlas,
     ) {
-        if self.glyph_count >= MAX_TEXT_QUADS {
-            return;
-        }
 
         let x_frac = x.fract();
         let x_frac = if x_frac < 0.0 { x_frac + 1.0 } else { x_frac };
@@ -521,9 +515,6 @@ impl LcdTextRendererInstanced {
         bg: [f32; 3],
         lcd_disable: f32,
     ) {
-        if self.glyph_count >= MAX_TEXT_QUADS {
-            return;
-        }
         self.push_glyph_info(glyph, x, y, fg, bg, lcd_disable);
     }
 
@@ -612,9 +603,6 @@ impl LcdTextRendererInstanced {
         lcd_disable: f32,
         _atlas: &LcdGlyphAtlas,
     ) {
-        if self.glyph_count >= MAX_TEXT_QUADS {
-            return;
-        }
         if glyph.width == 0 || glyph.height == 0 {
             return;
         }
@@ -665,9 +653,6 @@ impl LcdTextRendererInstanced {
         bg: [f32; 3],
         atlas: &LcdGlyphAtlas,
     ) {
-        if self.glyph_count >= MAX_TEXT_QUADS {
-            return;
-        }
 
         let (u, v) = atlas.solid_uv();
         let [fr, fg_c, fb, fa] = fg;
@@ -711,11 +696,10 @@ impl LcdTextRendererInstanced {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            let instance_bytes: &[u8] = bytemuck_cast_slice(&self.instances);
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, instance_bytes);
-
-            // Draw 4 vertices per instance (triangle strip)
-            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, self.glyph_count as i32);
+            for batch in self.instances.chunks(MAX_TEXT_QUADS * INSTANCE_FLOATS) {
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast_slice(batch));
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (batch.len() / INSTANCE_FLOATS) as i32);
+            }
 
             gl.bind_vertex_array(None);
             gl.enable(glow::BLEND);

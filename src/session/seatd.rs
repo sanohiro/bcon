@@ -4,14 +4,14 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
 use libseat::{Seat, SeatEvent, SeatRef};
-use log::{debug, info, trace, warn};
+use log::{info, warn};
 
 /// Session event from libseat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,22 +19,7 @@ pub enum SessionEvent {
     /// Session enabled (VT acquired)
     Enable,
     /// Session disabled (VT released)
-    Disable,
-}
-
-/// Device opened via libseat
-pub struct SeatDevice {
-    /// libseat device ID
-    #[allow(dead_code)]
-    pub device_id: i32,
-    /// File descriptor (owned)
-    pub fd: OwnedFd,
-}
-
-impl SeatDevice {
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
+    Disable { needs_ack: bool },
 }
 
 /// Shared state for libseat callback
@@ -43,6 +28,7 @@ struct SeatState {
     event_tx: mpsc::Sender<SessionEvent>,
     /// Is session currently active?
     active: bool,
+    defer_disable: bool,
 }
 
 /// libseat session manager
@@ -54,10 +40,8 @@ pub struct SeatSession {
     state: Rc<RefCell<SeatState>>,
     /// Event receiver
     event_rx: mpsc::Receiver<SessionEvent>,
-    /// Opened devices (path -> device_id)
-    devices: HashMap<String, i32>,
-    /// Device ID counter
-    next_device_id: i32,
+    // A consumer owns the duplicate. Keep the original live for libseat's release.
+    devices: HashMap<RawFd, libseat::Device>,
 }
 
 impl SeatSession {
@@ -68,6 +52,7 @@ impl SeatSession {
         let state = Rc::new(RefCell::new(SeatState {
             event_tx,
             active: false,
+            defer_disable: false,
         }));
 
         let state_clone = state.clone();
@@ -83,11 +68,13 @@ impl SeatSession {
                 SeatEvent::Disable => {
                     info!("libseat: session disabled");
                     state.active = false;
-                    // Must call disable() to acknowledge
-                    if let Err(e) = seat_ref.disable() {
-                        warn!("libseat: failed to disable seat: {}", e);
+                    let needs_ack = state.defer_disable;
+                    if !needs_ack {
+                        if let Err(e) = seat_ref.disable() {
+                            warn!("libseat: failed to disable seat: {e}");
+                        }
                     }
-                    let _ = state.event_tx.send(SessionEvent::Disable);
+                    let _ = state.event_tx.send(SessionEvent::Disable { needs_ack });
                 }
             }
         })
@@ -100,8 +87,17 @@ impl SeatSession {
             state,
             event_rx,
             devices: HashMap::new(),
-            next_device_id: 1,
         })
+    }
+
+    pub fn defer_disable_until_suspended(&mut self) {
+        self.state.borrow_mut().defer_disable = true;
+    }
+
+    pub fn ack_disable(&mut self) {
+        if let Err(e) = self.seat.disable() {
+            warn!("libseat: failed to disable seat: {e}");
+        }
     }
 
     /// Get the seat name
@@ -141,51 +137,36 @@ impl SeatSession {
 
     /// Open a device (DRM or evdev)
     ///
-    /// Returns the device with its fd and internal device_id.
-    /// The fd is valid only while the session is active.
-    pub fn open_device<P: AsRef<Path>>(&mut self, path: P) -> Result<SeatDevice> {
-        let path_str = path.as_ref().to_string_lossy().to_string();
-
+    pub fn open_device<P: AsRef<Path>>(&mut self, path: P) -> Result<OwnedFd> {
         let device = self
             .seat
             .open_device(&path)
-            .with_context(|| format!("Failed to open device: {}", path_str))?;
-
-        let device_id = self.next_device_id;
-        self.next_device_id += 1;
-        let raw_fd = device.as_fd().as_raw_fd();
-
-        debug!(
-            "libseat: opened device {} (id={}, fd={})",
-            path_str, device_id, raw_fd
-        );
-
-        // Store device id for later closing
-        self.devices.insert(path_str, device_id);
-
-        // Wrap fd as OwnedFd
-        // Note: libseat manages the fd lifecycle, we dup it for safety
-        let dup_fd = nix::unistd::dup(raw_fd).context("Failed to dup device fd")?;
-        let owned_fd = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-
-        Ok(SeatDevice {
-            device_id,
-            fd: owned_fd,
-        })
+            .with_context(|| format!("Failed to open {}", path.as_ref().display()))?;
+        let fd = match device.as_fd().try_clone_to_owned() {
+            Ok(fd) => fd,
+            Err(err) => {
+                Self::release(&mut self.seat, device);
+                return Err(err.into());
+            }
+        };
+        self.devices.insert(fd.as_raw_fd(), device);
+        Ok(fd)
     }
 
-    /// Close a device
-    #[allow(dead_code)]
-    pub fn close_device(&mut self, device: SeatDevice) -> Result<()> {
-        // Find and remove the device from our map
-        self.devices.retain(|_, &mut id| id != device.device_id);
+    pub fn close_device(&mut self, fd: OwnedFd) {
+        if let Some(device) = self.devices.remove(&fd.as_raw_fd()) {
+            Self::release(&mut self.seat, device);
+        }
+    }
 
-        // Note: We don't call seat.close_device() because libseat handles this
-        // when the device is dropped or session ends.
-        // The OwnedFd in SeatDevice will be closed when dropped.
-
-        trace!("libseat: closed device id={}", device.device_id);
-        Ok(())
+    fn release(seat: &mut Seat, device: libseat::Device) {
+        // logind needs a valid original FD during ReleaseDevice. libseat releases
+        // the registration; closing the returned descriptor is the caller's job.
+        let raw = device.as_fd().as_raw_fd();
+        if let Err(e) = seat.close_device(device) {
+            warn!("libseat: failed to release device: {e}");
+        }
+        let _ = nix::unistd::close(raw);
     }
 
     /// Request VT switch to another session
@@ -201,8 +182,9 @@ impl SeatSession {
 impl Drop for SeatSession {
     fn drop(&mut self) {
         info!("libseat: closing session");
-        // Devices will be closed automatically by libseat
-        self.devices.clear();
+        for (_, device) in self.devices.drain() {
+            Self::release(&mut self.seat, device);
+        }
     }
 }
 

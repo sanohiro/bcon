@@ -224,10 +224,13 @@ impl EglContext {
             egl::NONE,
         ];
 
-        instance
-            .choose_first_config(display, &config_attribs)
-            .context("choose_first_config failed")?
-            .ok_or_else(|| anyhow!("No suitable EGL config found"))
+        let count = instance.matching_config_count(display, &config_attribs)?;
+        let mut configs = Vec::with_capacity(count);
+        instance.choose_config(display, &config_attribs, &mut configs)?;
+        configs.into_iter().find(|config|
+            instance.get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID).ok()
+                == Some(gbm::Format::Argb8888 as egl::Int)
+        ).ok_or_else(|| anyhow!("No EGL window config for GBM ARGB8888"))
     }
 
     /// Load GL function pointers

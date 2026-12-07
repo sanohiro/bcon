@@ -5,404 +5,178 @@
 //! communicating with main thread via mpsc channel.
 //! Works normally even if fcitx5 is not running (fallback).
 
+use super::evdev::{KeyAction, RawKeyEvent};
 use anyhow::{anyhow, Result};
 use log::{debug, info, warn};
 use std::sync::mpsc;
 
-/// Ensure D-Bus session bus and fcitx5 are available.
-///
-/// On headless systems (e.g. Ubuntu Server without GUI), there is no D-Bus
-/// session bus running by default. This function detects the situation and
-/// automatically starts `dbus-daemon` and `fcitx5` so that IME works
-/// out of the box.
-///
-/// Uses a well-known socket path (`/run/user/$UID/bcon-dbus` or `/tmp/bcon-dbus-$UID`)
-/// so that dbus-daemon survives bcon restarts and can be reused.
-///
-/// When running as root (systemd service), this function is a no-op.
-/// D-Bus and fcitx5 are started later by `start_fcitx5_as_user()` after
-/// detecting user login.
-///
-/// Must be called from the main thread before any IME threads are spawned.
-pub fn ensure_ime_environment() {
-    // When running as root (e.g., systemd service), D-Bus and fcitx5 are
-    // started later by start_fcitx5_as_user() after detecting user login.
-    if unsafe { libc::getuid() } == 0 {
-        info!("IME: running as root, deferring D-Bus/fcitx5 to start_fcitx5_as_user()");
-        return;
+/// Discover the desktop session bus without mutating the process environment.
+pub fn ensure_ime_environment() -> Option<String> {
+    if nix::unistd::Uid::effective().is_root() {
+        return None;
     }
-
-    // 1. Ensure D-Bus session bus is available
-    if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok() {
-        // Already set (e.g. desktop session) — use as-is
-        return;
+    if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        return Some(address);
     }
-
-    // Determine a stable socket path for bcon's D-Bus session
-    let uid = unsafe { libc::getuid() };
-    let socket_path = {
-        let xdg_dir = format!("/run/user/{}", uid);
-        if std::path::Path::new(&xdg_dir).is_dir() {
-            format!("{}/bcon-dbus", xdg_dir)
-        } else {
-            format!("/tmp/bcon-dbus-{}", uid)
-        }
-    };
-    let addr = format!("unix:path={}", socket_path);
-
-    // Check if our previously-started dbus-daemon is still alive
-    if std::path::Path::new(&socket_path).exists() {
-        // Verify socket ownership before reuse (prevent hijacking)
-        let mut reuse = false;
-        match std::fs::symlink_metadata(&socket_path) {
-            Ok(meta) => {
-                use std::os::unix::fs::{FileTypeExt, MetadataExt};
-                if meta.uid() != uid {
-                    warn!(
-                        "IME: socket {} owned by uid {}, expected {}, removing",
-                        socket_path,
-                        meta.uid(),
-                        uid
-                    );
-                    let _ = std::fs::remove_file(&socket_path);
-                } else if !meta.file_type().is_socket() {
-                    warn!(
-                        "IME: {} is not a socket (type mismatch), removing",
-                        socket_path
-                    );
-                    let _ = std::fs::remove_file(&socket_path);
-                } else {
-                    reuse = true;
-                }
-            }
-            Err(e) => {
-                warn!("IME: cannot stat socket {}: {}, removing", socket_path, e);
-                let _ = std::fs::remove_file(&socket_path);
-            }
-        }
-        if reuse {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
-            info!("IME: reusing existing D-Bus session: {}", addr);
-        }
+    let runtime_bus = format!("/run/user/{}/bus", nix::unistd::Uid::effective());
+    if std::os::unix::net::UnixStream::connect(&runtime_bus).is_ok() {
+        return Some(format!("unix:path={runtime_bus}"));
     }
-
-    if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
-        info!("IME: DBUS_SESSION_BUS_ADDRESS not set, starting dbus-daemon...");
-        match std::process::Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--fork",
-                "--print-address=1",
-                &format!("--address={}", addr),
-            ])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
-                info!("IME: started D-Bus session daemon: {}", addr);
-            }
-            Ok(output) => {
-                warn!(
-                    "IME: dbus-daemon failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-                return;
-            }
-            Err(e) => {
-                info!("IME: dbus-daemon not available: {}", e);
-                return;
-            }
-        }
-    }
-
-    // 2. Ensure fcitx5 is running on OUR bus
-    // Note: don't use pgrep — it may find fcitx5 on a different D-Bus session.
-    start_fcitx5();
+    None
 }
 
-/// Start fcitx5 daemon on the current DBUS_SESSION_BUS_ADDRESS.
-///
-/// Safe to call multiple times — fcitx5 -d exits if already running on the same bus.
-/// Skips when running as root (uid=0) since fcitx5 crashes under root.
-/// For root case, use `start_fcitx5_as_user()` instead.
-pub fn start_fcitx5() {
-    if unsafe { libc::getuid() } == 0 {
-        // fcitx5 cannot run as root — use start_fcitx5_as_user() from retry loop
-        debug!("IME: skipping fcitx5 start (running as root)");
-        return;
-    }
-    let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
-    info!("IME: starting fcitx5 on bcon D-Bus...");
-    match std::process::Command::new("fcitx5").arg("-d").spawn() {
-        Ok(_) => {
-            info!("IME: started fcitx5 daemon (DBUS={}), waiting for initialization...", dbus_addr);
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        Err(e) => {
-            info!("IME: fcitx5 not available: {}", e);
-        }
+fn start_fcitx5(address: &str) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("fcitx5");
+    cmd.arg("-d")
+        .env("DBUS_SESSION_BUS_ADDRESS", address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
+    if let Err(e) = cmd.status() {
+        warn!("Could not start fcitx5: {e}");
     }
 }
 
-/// Start fcitx5 as the logged-in user (for root/systemd case).
-///
-/// When bcon runs as root, fcitx5 cannot run as root (crashes with "Home is not set").
-/// This function detects the user from the PTY child process UID and starts fcitx5
-/// as that user via fork() + setuid, with proper HOME and DBUS_SESSION_BUS_ADDRESS.
-///
-/// Also starts a user-owned dbus-daemon with EXTERNAL auth and `<allow user="*"/>`
-/// policy so both the user (fcitx5) and root (bcon) can connect.
-///
-/// `child_uid`: UID of the PTY child process (from `Terminal::pty.child_uid()`)
-/// Returns true if fcitx5 was actually launched (or attempted).
-/// Returns false if conditions weren't met (no user logged in, etc.).
-pub fn start_fcitx5_as_user(child_uid: Option<u32>) -> bool {
-    if unsafe { libc::getuid() } != 0 {
-        start_fcitx5();
-        return true;
-    }
-
-    let uid = match child_uid {
-        Some(u) if u != 0 => u,
-        Some(0) => {
-            // Root login — fcitx5 cannot run as root, give up.
-            info!("IME: root login detected, fcitx5 not supported");
-            return false;
-        }
-        _ => {
-            info!("IME: user not yet logged in (uid={:?}), skipping fcitx5 start", child_uid);
-            return false;
-        }
-    };
-
-    let (username, home, gid) = unsafe {
-        let pwd = libc::getpwuid(uid);
-        if pwd.is_null() {
-            warn!("IME: cannot look up user for uid {}", uid);
-            return false;
-        }
-        let name = std::ffi::CStr::from_ptr((*pwd).pw_name)
-            .to_str()
-            .unwrap_or("nobody")
-            .to_string();
-        let dir = std::ffi::CStr::from_ptr((*pwd).pw_dir)
-            .to_str()
-            .unwrap_or("/tmp")
-            .to_string();
-        let g = (*pwd).pw_gid;
-        (name, dir, g)
-    };
-
-    let xdg_runtime = format!("/run/user/{}", uid);
-
-    // Start a NEW dbus-daemon as the user (not root).
-    // Root-owned dbus-daemon rejects fcitx5's RequestName.
-    // User-owned system bus (/run/user/1000/bus) rejects root connections.
-    // Solution: user-owned dbus-daemon with EXTERNAL auth and <allow user="*"/>
-    // policy so both root and the user can connect.
-    let socket_path = format!("/tmp/bcon-user-dbus-{}", uid);
-    let dbus_addr = format!("unix:path={}", socket_path);
-    let config_path = format!("/tmp/bcon-user-dbus-config-{}.xml", uid);
-    let log_path = format!("/tmp/bcon-fcitx5-{}.log", uid);
-
-    // Remove stale socket from previous runs
-    let _ = std::fs::remove_file(&socket_path);
-
-    // Write D-Bus config (as root, before fork — writable by root)
-    let config = format!(
-        r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <listen>unix:path={socket}</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow user="*"/>
-    <allow send_destination="*" eavesdrop="true"/>
-    <allow eavesdrop="true"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>"#,
-        socket = socket_path,
-    );
-    if let Err(e) = std::fs::write(&config_path, &config) {
-        warn!("IME: failed to write D-Bus config: {}", e);
-        return false;
-    }
-
-    // Ensure fcitx5 profile has Mozc (or another Japanese IME) configured.
-    // Without this, fcitx5's Mozc addon is OnDemand and won't load.
-    ensure_fcitx5_profile(&home, uid, gid);
-
-    info!(
-        "IME: starting user dbus-daemon + fcitx5 as {} (uid={}, DBUS={})",
-        username, uid, dbus_addr
-    );
-
-    // Fork+setuid: child starts dbus-daemon (--fork) then fcitx5 (-rd)
-    match unsafe { libc::fork() } {
-        -1 => {
-            warn!("IME: fork failed: {}", std::io::Error::last_os_error());
-            return false;
-        }
-        0 => {
-            // Child: become user, start dbus-daemon + fcitx5
-            unsafe {
-                libc::initgroups(
-                    std::ffi::CString::new(username.as_str()).unwrap().as_ptr(),
-                    gid,
-                );
-                libc::setgid(gid);
-                libc::setuid(uid);
-            }
-            std::env::set_var("HOME", &home);
-            std::env::set_var("XDG_RUNTIME_DIR", &xdg_runtime);
-            std::env::set_var("USER", &username);
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &dbus_addr);
-            // Ensure fcitx5 can find addons (Mozc etc.) and load locale
-            std::env::set_var("LANG", "ja_JP.UTF-8");
-            std::env::set_var("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
-            std::env::set_var("XDG_CONFIG_HOME", format!("{}/.config", home));
-            // Note: set FCITX_LOG_LEVEL=debug here to troubleshoot addon loading
-
-            let _ = std::fs::write(&log_path, ""); // truncate
-
-            // Start dbus-daemon (forks into background), then fcitx5 (also daemonizes).
-            // Shell exits after both have daemonized.
-            let cmd = format!(
-                "dbus-daemon --config-file={} --fork && fcitx5 -rd >>{} 2>&1",
-                config_path, log_path
-            );
-
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new("sh")
-                .args(["-c", &cmd])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .exec();
-            eprintln!("bcon: exec failed: {}", err);
-            std::process::exit(1);
-        }
-        child_pid => {
-            let mut status: libc::c_int = 0;
-            unsafe { libc::waitpid(child_pid, &mut status, 0) };
-            info!("IME: user dbus+fcitx5 exited (status={})", status);
-            std::thread::sleep(std::time::Duration::from_secs(2));
-
-            // Make socket accessible to root (bcon)
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(e) = std::fs::set_permissions(
-                    &socket_path,
-                    std::fs::Permissions::from_mode(0o666),
-                ) {
-                    warn!("IME: failed to chmod socket {}: {}", socket_path, e);
-                }
-            }
-
-            // Read fcitx5 log
-            if let Ok(log) = std::fs::read_to_string(&log_path) {
-                if !log.is_empty() {
-                    info!("IME: fcitx5 output: {}", log.trim());
-                }
-            }
-
-            // Switch bcon to user's D-Bus
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &dbus_addr);
-            info!("IME: switched bcon D-Bus to: {}", dbus_addr);
-        }
-    }
-    true
+/// Closing this pipe tells the unprivileged supervisor to stop its private daemons.
+pub struct UserBus {
+    pub address: String,
+    _lifetime: std::process::ChildStdin,
 }
 
-/// Ensure fcitx5 profile has a Japanese input method (Mozc) configured.
-///
-/// fcitx5-mozc addon is `OnDemand=True`, so it won't load unless the profile
-/// references it as an active input method. If the profile doesn't exist or
-/// doesn't mention "mozc", create/update it with keyboard + mozc.
-fn ensure_fcitx5_profile(home: &str, uid: u32, gid: u32) {
-    let config_dir = format!("{}/.config/fcitx5", home);
-    let profile_path = format!("{}/profile", config_dir);
-
-    // Check if profile already exists
-    if let Ok(content) = std::fs::read_to_string(&profile_path) {
-        if content.contains("mozc") || content.contains("anthy")
-            || content.contains("skk") || content.contains("kkc")
-        {
-            info!("IME: fcitx5 profile already has Japanese IME configured");
-            return;
+fn wait_for_launcher(
+    mut output: impl std::io::Read + std::os::fd::AsRawFd,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    let mut ready = [0; 6];
+    let mut pos = 0;
+    while pos < ready.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
         }
-        // Profile exists but no Japanese IME — don't overwrite user config,
-        // but warn so user knows why IME doesn't work
-        warn!(
-            "IME: fcitx5 profile exists but has no Japanese IME. \
-             Run: fcitx5-configtool or add mozc to {}", profile_path
-        );
-        // Fall through to overwrite — user likely has bare default
-    } else {
-        info!("IME: creating fcitx5 profile with Japanese IME");
+        let mut fd = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut fd, 1, left.as_millis().max(1) as i32) };
+        if n < 0 {
+            let error = Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if n == 0 {
+            continue;
+        }
+        match output.read(&mut ready[pos..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if !b"ready\n".starts_with(&ready[..pos]) {
+            return Err(ErrorKind::InvalidData.into());
+        }
     }
+    Ok(())
+}
 
-    // Detect which Japanese IME addons are available
-    let ime_name = if std::path::Path::new("/usr/share/fcitx5/addon/mozc.conf").exists() {
-        "mozc"
-    } else if std::path::Path::new("/usr/share/fcitx5/addon/anthy.conf").exists() {
-        "anthy"
-    } else if std::path::Path::new("/usr/share/fcitx5/addon/skk.conf").exists() {
-        "skk"
-    } else if std::path::Path::new("/usr/share/fcitx5/addon/kkc.conf").exists() {
-        "kkc"
-    } else {
-        warn!("IME: no Japanese IME addon found (mozc/anthy/skk/kkc)");
-        return;
+/// Start the service-mode bus and IME with the authenticated user's credentials.
+/// Only the unprivileged launcher touches the user's files and socket.
+pub fn start_user_bus(uid: u32) -> Result<UserBus> {
+    use nix::unistd::{getgrouplist, setgid, setgroups, setuid, Uid, User};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    anyhow::ensure!(uid != 0, "IME requires a non-root login");
+    let user = User::from_uid(Uid::from_raw(uid))?.ok_or_else(|| anyhow!("unknown UID {uid}"))?;
+    let name = std::ffi::CString::new(user.name.as_str())?;
+    let groups = getgrouplist(&name, user.gid)?;
+    let runtime = format!("/run/user/{uid}");
+    let private = match std::fs::symlink_metadata(&runtime) {
+        Ok(m) if m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700 => {
+            format!("{runtime}/bcon-ime")
+        }
+        _ => format!("/tmp/bcon-ime-{uid}"),
     };
-
-    let profile = format!(
-        "[Groups/0]\n\
-         Name=Default\n\
-         Default Layout=us\n\
-         DefaultIM=keyboard-us\n\
-         \n\
-         [Groups/0/Items/0]\n\
-         Name=keyboard-us\n\
-         Layout=\n\
-         \n\
-         [Groups/0/Items/1]\n\
-         Name={ime}\n\
-         Layout=\n\
-         \n\
-         [GroupOrder]\n\
-         0=Default\n",
-        ime = ime_name,
-    );
-
-    // Create config directory if needed, owned by user
-    let _ = std::fs::create_dir_all(&config_dir);
-    // chown directories to user
-    let config_base = format!("{}/.config", home);
-    for dir in [&config_base, &config_dir] {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let socket = format!("{private}/bus-{}-{serial}", std::process::id());
+    let address = format!("unix:path={socket}");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", include_str!("start-user-ime.sh"), "bcon-ime"])
+        .arg(&private)
+        .arg(uid.to_string())
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", &user.dir)
+        .env("USER", &user.name)
+        .env("LANG", "ja_JP.UTF-8")
+        .env(
+            "XDG_RUNTIME_DIR",
+            if private.starts_with("/tmp/") {
+                &private
+            } else {
+                &runtime
+            },
+        )
+        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid()?;
+            crate::utils::unblock_vt_signals()
+        });
+    }
+    // Resolve NSS groups in the parent. Command propagates credential and exec failures.
+    if Uid::effective().is_root() {
         unsafe {
-            let path_c = std::ffi::CString::new(dir.as_str()).unwrap();
-            libc::chown(path_c.as_ptr(), uid, gid);
+            cmd.pre_exec(move || {
+                setgroups(&groups)?;
+                setgid(user.gid)?;
+                setuid(user.uid)?;
+                Ok(())
+            });
         }
+    } else {
+        anyhow::ensure!(Uid::effective() == user.uid, "wrong IME account");
     }
-    match std::fs::write(&profile_path, &profile) {
-        Ok(()) => {
-            // chown profile to user
-            unsafe {
-                let path_c = std::ffi::CString::new(profile_path.as_str()).unwrap();
-                libc::chown(path_c.as_ptr(), uid, gid);
-            }
-            info!("IME: wrote fcitx5 profile with {} ({})", ime_name, profile_path);
-        }
-        Err(e) => warn!("IME: failed to write fcitx5 profile: {}", e),
+    let mut child = cmd.spawn()?;
+    let lifetime = child.stdin.take().expect("requested piped stdin");
+    let stdout = child.stdout.take().expect("requested piped stdout");
+    // The child is the session leader and has not been reaped. Keep its process
+    // group available for cleanup if the launcher or its startup helpers stall.
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    if let Err(e) = wait_for_launcher(stdout, std::time::Duration::from_secs(5)) {
+        drop(lifetime);
+        let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = child.wait();
+        return Err(anyhow!("User IME startup: {e}"));
     }
-}
-
-/// Get the current bcon D-Bus address if one was set up.
-///
-/// Returns the address string for passing to child processes via extra_env.
-pub fn dbus_address() -> Option<String> {
-    std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()
+    if let Err(e) = std::thread::Builder::new()
+        .name("bcon-ime-supervisor".into())
+        .spawn(move || { let _ = child.wait(); })
+    {
+        drop(lifetime);
+        let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = nix::sys::wait::waitpid(pid, None);
+        return Err(e.into());
+    }
+    Ok(UserBus {
+        address,
+        _lifetime: lifetime,
+    })
 }
 
 // === Type definitions ===
@@ -418,8 +192,9 @@ pub enum ImeEvent {
     },
     /// Preedit clear
     PreeditClear,
-    /// Key not processed by IME (convert in main thread and send to PTY)
-    #[allow(dead_code)]
+    /// Physical key returned by ProcessKeyEvent, with its original action and XKB text.
+    UnhandledKey(RawKeyEvent),
+    /// Explicit ForwardKey signal generated by the input method.
     ForwardKey {
         keysym: u32,
         state: u32,
@@ -454,19 +229,13 @@ pub struct PreeditSegment {
 }
 
 /// Preedit state held by main thread
+#[derive(Default)]
 pub struct PreeditState {
     pub segments: Vec<PreeditSegment>,
     pub cursor: i32,
 }
 
 impl PreeditState {
-    pub fn new() -> Self {
-        Self {
-            segments: vec![],
-            cursor: 0,
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
@@ -481,14 +250,6 @@ impl PreeditState {
     pub fn text(&self) -> String {
         self.segments.iter().map(|s| s.text.as_str()).collect()
     }
-}
-
-/// Key event from main thread to IME thread
-pub struct ImeKeyEvent {
-    pub keysym: u32,
-    pub keycode: u32,
-    pub state: u32,
-    pub is_release: bool,
 }
 
 // === zbus proxy definitions ===
@@ -555,16 +316,63 @@ trait FcitxInputContext {
 
 // === ImeClient ===
 
+#[derive(Default)]
+pub struct PaneIme {
+    pub client: Option<ImeClient>,
+    pub uid: Option<u32>,
+    pub next_attempt: Option<std::time::Instant>,
+    pub preedit: PreeditState,
+    pub candidates: Option<CandidateState>,
+}
+
+struct EventSender {
+    events: mpsc::Sender<ImeEvent>,
+    wake: std::os::unix::net::UnixStream,
+}
+
+impl EventSender {
+    fn send(&self, event: ImeEvent) -> Result<(), mpsc::SendError<ImeEvent>> {
+        use std::io::Write;
+        self.events.send(event)?;
+        // A full wakeup pipe is already readable.
+        let _ = (&self.wake).write(&[1]);
+        Ok(())
+    }
+}
+
+fn forward_unhandled(
+    keys: &mut std::collections::HashSet<u32>,
+    key: &RawKeyEvent,
+    handled: bool,
+) -> bool {
+    match key.action {
+        KeyAction::Press if handled => {
+            keys.remove(&key.keycode);
+            false
+        }
+        KeyAction::Press => {
+            keys.insert(key.keycode);
+            true
+        }
+        KeyAction::Repeat => !handled && keys.contains(&key.keycode),
+        KeyAction::Release => keys.remove(&key.keycode) && !handled,
+    }
+}
+
 /// fcitx5 IME client
 ///
 /// Held by main thread, sends key events and polls IME events.
 pub struct ImeClient {
     /// IME event receiver channel
     event_rx: mpsc::Receiver<ImeEvent>,
+    wake: std::os::unix::net::UnixStream,
+    focus: tokio::sync::watch::Sender<bool>,
     /// Key event sender channel
-    key_tx: tokio::sync::mpsc::Sender<ImeKeyEvent>,
-    /// IME thread (for join, automatically terminates on drop)
-    _thread: std::thread::JoinHandle<()>,
+    key_tx: tokio::sync::mpsc::Sender<RawKeyEvent>,
+    /// Dropping the sender cancels even a pending D-Bus connection.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+    /// IME event loop thread
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl ImeClient {
@@ -572,15 +380,24 @@ impl ImeClient {
     ///
     /// Returns Err if fcitx5 is not running or D-Bus connection fails.
     /// 3 second timeout.
-    pub fn try_new() -> Result<Self> {
+    pub fn try_new(address: Option<String>) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<ImeEvent>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let (key_tx, key_rx) = tokio::sync::mpsc::channel::<ImeKeyEvent>(64);
+        let (key_tx, key_rx) = tokio::sync::mpsc::channel::<RawKeyEvent>(64);
 
+        let (wake, signal) = std::os::unix::net::UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        signal.set_nonblocking(true)?;
+        let event_tx = EventSender {
+            events: event_tx,
+            wake: signal,
+        };
+        let (focus, focused) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("bcon-ime".into())
             .spawn(move || {
-                ime_thread(event_tx, key_rx, ready_tx);
+                ime_thread(event_tx, key_rx, ready_tx, address, cancelled, focused);
             })
             .map_err(|e| anyhow!("Failed to start IME thread: {}", e))?;
 
@@ -588,25 +405,54 @@ impl ImeClient {
         match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(anyhow!("fcitx5 connection timeout")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(anyhow!("fcitx5 connection timeout"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("fcitx5 setup ended before connecting"))
+            }
         }
 
         Ok(Self {
             event_rx,
             key_tx,
-            _thread: thread,
+            wake,
+            focus,
+            _cancel: cancel,
+            thread,
         })
     }
 
     /// Send key event to IME (non-blocking)
     ///
     /// Returns false if send fails (e.g., IME thread has terminated).
-    pub fn send_key(&self, event: ImeKeyEvent) -> bool {
-        self.key_tx.try_send(event).is_ok()
+    pub fn send_key(&self, event: &RawKeyEvent) -> bool {
+        let Ok(slot) = self.key_tx.try_reserve() else { return false };
+        slot.send(event.clone());
+        true
+    }
+
+    pub fn wake_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.wake)
+    }
+
+    pub fn set_focus(&self, active: bool) {
+        self.focus.send_if_modified(|old| {
+            let changed = *old != active;
+            *old = active;
+            changed
+        });
+    }
+
+    pub fn disconnected(&self) -> bool {
+        self.thread.is_finished()
     }
 
     /// Get all pending IME events
     pub fn poll_events(&self) -> Vec<ImeEvent> {
+        use std::io::Read;
+        let mut bytes = [0; 256];
+        while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
         let mut events = Vec::new();
         while let Ok(event) = self.event_rx.try_recv() {
             events.push(event);
@@ -615,11 +461,53 @@ impl ImeClient {
     }
 }
 
+/// Run the potentially blocking launcher and connection handshake off the draw thread.
+/// Keep a successfully launched bus address across connection retries.
+pub struct ImeAttempt {
+    pub bus: Option<UserBus>,
+    pub client: Result<ImeClient>,
+}
+
+pub fn connect_in_background(
+    uid: Option<u32>,
+    address: Option<String>,
+    restart_user_daemon: bool,
+) -> std::io::Result<std::thread::JoinHandle<ImeAttempt>> {
+    std::thread::Builder::new()
+        .name("bcon-ime-connect".into())
+        .spawn(move || {
+            let mut bus = None;
+            let client = (|| {
+                let address = match address {
+                    Some(address) => {
+                        if uid.is_none() && restart_user_daemon {
+                            start_fcitx5(&address);
+                        }
+                        address
+                    }
+                    None => {
+                        let new_bus = start_user_bus(
+                            uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()),
+                        )?;
+                        let address = new_bus.address.clone();
+                        bus = Some(new_bus);
+                        address
+                    }
+                };
+                ImeClient::try_new(Some(address))
+            })();
+            ImeAttempt { bus, client }
+        })
+}
+
 /// IME thread main function
 fn ime_thread(
-    event_tx: mpsc::Sender<ImeEvent>,
-    key_rx: tokio::sync::mpsc::Receiver<ImeKeyEvent>,
+    event_tx: EventSender,
+    key_rx: tokio::sync::mpsc::Receiver<RawKeyEvent>,
     ready_tx: mpsc::Sender<Result<()>>,
+    address: Option<String>,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
+    focused: tokio::sync::watch::Receiver<bool>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -633,51 +521,40 @@ fn ime_thread(
     };
 
     rt.block_on(async move {
-        match ime_async_main(event_tx, key_rx, ready_tx).await {
-            Ok(()) => info!("IME thread terminated normally"),
-            Err(e) => warn!("IME thread error: {}", e),
+        tokio::select! {
+            _ = cancelled => {}
+            result = ime_async_main(event_tx, key_rx, ready_tx, address, focused) => {
+                if let Err(e) = result {
+                    warn!("IME thread error: {e}");
+                }
+            }
         }
     });
 }
 
 /// IME thread async main
 async fn ime_async_main(
-    event_tx: mpsc::Sender<ImeEvent>,
-    mut key_rx: tokio::sync::mpsc::Receiver<ImeKeyEvent>,
+    event_tx: EventSender,
+    mut key_rx: tokio::sync::mpsc::Receiver<RawKeyEvent>,
     ready_tx: mpsc::Sender<Result<()>>,
+    address: Option<String>,
+    mut focused: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    // Connect to D-Bus session bus
-    let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
-    info!(
-        "IME: connecting to D-Bus session (addr={})",
-        if dbus_addr.is_empty() {
-            "<not set>"
-        } else {
-            &dbus_addr
+    let connection = match &address {
+        Some(address) => {
+            zbus::connection::Builder::address(address.as_str())?
+                .build()
+                .await
         }
-    );
-    // Connect with EXTERNAL auth (default).
-    // The user-owned dbus-daemon has <allow user="*"/> in policy,
-    // so root can connect via EXTERNAL auth (SO_PEERCRED identifies UID 0,
-    // policy allows all users).
-    let connection = match zbus::Connection::session().await {
+        None => zbus::Connection::session().await,
+    };
+    let connection = match connection {
         Ok(c) => {
             info!("IME: D-Bus session connected");
             c
         }
         Err(e) => {
-            let msg = if dbus_addr.is_empty() {
-                format!(
-                    "Failed to connect to D-Bus session bus (DBUS_SESSION_BUS_ADDRESS not set): {}",
-                    e
-                )
-            } else {
-                format!(
-                    "Failed to connect to D-Bus session bus (addr={}): {}",
-                    dbus_addr, e
-                )
-            };
-            let _ = ready_tx.send(Err(anyhow!(msg)));
+            let _ = ready_tx.send(Err(anyhow!("Failed to connect to the IME bus: {e}")));
             return Ok(());
         }
     };
@@ -730,11 +607,6 @@ async fn ime_async_main(
         warn!("SetCapability failed (continuing): {}", e);
     }
 
-    // Focus in
-    if let Err(e) = ic.focus_in().await {
-        warn!("FocusIn failed (continuing): {}", e);
-    }
-
     // Get signal streams
     let mut commit_stream = ic.receive_commit_string().await?;
     let mut preedit_stream = ic.receive_update_formatted_preedit().await?;
@@ -742,18 +614,25 @@ async fn ime_async_main(
     let mut candidate_stream = ic.receive_update_client_side_ui().await?;
 
     // Notify connection success
-    let _ = ready_tx.send(Ok(()));
+    if ready_tx.send(Ok(())).is_err() {
+        return Ok(());
+    }
     info!("fcitx5 IME thread started");
 
-    // Event loop
+    let mut unhandled_keys = std::collections::HashSet::new();
     loop {
         tokio::select! {
+            changed = focused.changed() => {
+                if changed.is_err() { break; }
+                let active = *focused.borrow_and_update();
+                let result = if active { ic.focus_in().await } else { ic.focus_out().await };
+                if let Err(e) = result { warn!("IME focus update failed: {e}"); }
+            }
             // CommitString signal
             Some(signal) = async { commit_stream.next().await } => {
                 match signal.args() {
                     Ok(args) => {
                         let text = args.text().to_string();
-                        debug!("IME CommitString: {:?}", text);
                         let _ = event_tx.send(ImeEvent::Commit(text));
                     }
                     Err(e) => warn!("CommitString parse error: {}", e),
@@ -778,8 +657,6 @@ async fn ime_async_main(
                                     format: *format,
                                 })
                                 .collect();
-                            debug!("IME Preedit: {:?} cursor={}",
-                                segments.iter().map(|s| &s.text).collect::<Vec<_>>(), cursor);
                             let _ = event_tx.send(ImeEvent::Preedit { segments, cursor });
                         }
                     }
@@ -794,8 +671,6 @@ async fn ime_async_main(
                         let keysym = *args.keysym();
                         let state = *args.state();
                         let is_release = *args.is_release();
-                        debug!("IME ForwardKey: keysym={:#x} state={:#x} release={}",
-                            keysym, state, is_release);
                         let _ = event_tx.send(ImeEvent::ForwardKey {
                             keysym,
                             state,
@@ -840,42 +715,32 @@ async fn ime_async_main(
             }
 
             // Key event from main thread
-            Some(key_event) = key_rx.recv() => {
-                if !key_event.is_release {
-                    debug!("IME ProcessKey: keysym={:#x} keycode={} state={:#x}",
-                        key_event.keysym, key_event.keycode, key_event.state);
-                }
+            key = key_rx.recv() => {
+                let Some(key_event) = key else { break };
+
                 match ic.process_key_event(
                     key_event.keysym,
                     key_event.keycode,
-                    key_event.state,
-                    key_event.is_release,
+                    key_event.xkb_state,
+                    !key_event.is_press,
                     0, // time
                 ).await {
                     Ok(handled) => {
-                        if !key_event.is_release {
-                            debug!("IME ProcessKey result: handled={}", handled);
-                        }
-                        if !handled && !key_event.is_release {
-                            // Not processed by IME -> notify as ForwardKey
-                            debug!("IME unprocessed key: keysym={:#x}", key_event.keysym);
-                            let _ = event_tx.send(ImeEvent::ForwardKey {
-                                keysym: key_event.keysym,
-                                state: key_event.state,
-                                is_release: false,
-                            });
+                        if forward_unhandled(&mut unhandled_keys, &key_event, handled) {
+                            let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
                         }
                     }
                     Err(e) => {
-                        // ProcessKeyEvent error -> pass through
-                        warn!("ProcessKeyEvent error: {}", e);
-                        if !key_event.is_release {
-                            let _ = event_tx.send(ImeEvent::ForwardKey {
-                                keysym: key_event.keysym,
-                                state: key_event.state,
-                                is_release: false,
-                            });
+                        warn!("ProcessKeyEvent error: {e}");
+                        key_rx.close();
+                        let mut pending = Some(key_event);
+                        while let Some(key) = pending {
+                            if forward_unhandled(&mut unhandled_keys, &key, false) {
+                                let _ = event_tx.send(ImeEvent::UnhandledKey(key));
+                            }
+                            pending = key_rx.recv().await;
                         }
+                        break;
                     }
                 }
             }
@@ -893,3 +758,27 @@ async fn ime_async_main(
 
 // Required to use next() on zbus SignalStream
 use futures_util::StreamExt;
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn launcher_requires_a_complete_readiness_message_before_deadline() {
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        tx.write_all(b"rea").unwrap();
+        assert_eq!(
+            wait_for_launcher(rx, Duration::from_millis(20))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        tx.write_all(b"ready\n").unwrap();
+        drop(tx);
+        wait_for_launcher(rx, Duration::from_secs(1)).unwrap();
+    }
+}

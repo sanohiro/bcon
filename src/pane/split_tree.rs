@@ -80,14 +80,10 @@ impl SplitTree {
             pane_id: new_pane,
         });
 
-        // Replace the old leaf with a split node
-        // The old leaf stays in place as `first`, new leaf is `second`
-        // NOTE: Must push directly instead of using alloc() here.
-        // alloc() reuses free slots, so after take() it would reuse leaf_id,
-        // creating a self-referencing node (first -> itself) -> infinite recursion.
-        let old_node = self.nodes[leaf_id].take()?;
-        let old_leaf_id = self.nodes.len();
-        self.nodes.push(Some(old_node));
+        // Allocate both children while the target slot is still occupied.
+        let old_leaf_id = self.alloc(Node::Leaf {
+            pane_id: target_pane,
+        });
         self.nodes[leaf_id] = Some(Node::Split {
             direction,
             ratio,
@@ -333,6 +329,17 @@ impl SplitTree {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn repeated_split_and_close_reuse_both_child_slots() {
+        let mut tree = SplitTree::new(PaneId(0));
+        for id in 1..100 {
+            tree.split(PaneId(0), PaneId(id), Direction::Vertical, 0.5)
+                .unwrap();
+            assert_eq!(tree.remove(PaneId(id)), Some(PaneId(0)));
+        }
+        assert_eq!(tree.nodes.len(), 3);
+    }
 
     #[test]
     fn test_single_leaf() {

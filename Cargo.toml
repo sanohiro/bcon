@@ -21,6 +21,7 @@ fontdue = "0.8"
 rustybuzz = "0.12"
 freetype-rs = "0.36"  # LCD subpixel rendering
 fontconfig = "0.6"    # System font discovery
+fontconfig-sys = { package = "yeslogic-fontconfig-sys", version = "4" }
 
 # Input
 xkbcommon = "0.7"
@@ -62,6 +63,7 @@ env_logger = "0.10"
 libc = "0.2"
 nix = { version = "0.27", features = ["term", "ioctl", "fs", "process", "signal", "user"] }
 memmap2 = "0.9"
+tempfile = "3"
 bitflags = "2.4"
 
 # systemd integration (notify ready state)
@@ -79,15 +81,6 @@ udev = "0.8"
 [features]
 default = ["seatd"]
 seatd = ["libseat"]
-
-[dev-dependencies]
-tempfile = "3"
-
-# criterion = "0.5"
-
-# [[bench]]
-# name = "render"
-# harness = false
 
 [profile.release]
 lto = true

@@ -11,7 +11,7 @@ use crate::terminal::Terminal;
 
 /// Unique identifier for a pane
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PaneId(pub u16);
+pub struct PaneId(pub u32);
 
 /// Pixel rectangle for a pane's viewport
 #[derive(Debug, Clone, Copy, PartialEq)]

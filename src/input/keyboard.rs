@@ -11,18 +11,36 @@ use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::sys::termios::{self, Termios};
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+// The panic hook also runs in release builds configured with panic=abort.
+static STDIN_RESTORE: std::sync::Mutex<Option<(libc::termios, i32)>> = std::sync::Mutex::new(None);
+
+pub fn restore_stdin_on_panic() {
+    if let Ok(state) = STDIN_RESTORE.try_lock() {
+        if let Some((settings, flags)) = state.as_ref() {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings);
+                libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, *flags);
+            }
+        }
+    }
+}
+
 /// Keyboard input management
 pub struct Keyboard {
     /// stdin file descriptor
     fd: i32,
     /// Original termios settings (for restoration)
     orig_termios: Termios,
+    orig_flags: OFlag,
 }
 
 impl Keyboard {
     /// Initialize keyboard input by setting TTY to raw mode
     pub fn new() -> Result<Self> {
-        let fd = std::io::stdin().as_raw_fd();
+        Self::from_fd(std::io::stdin().as_raw_fd())
+    }
+
+    fn from_fd(fd: i32) -> Result<Self> {
         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
 
         // Save original settings
@@ -32,18 +50,22 @@ impl Keyboard {
         // Set to raw mode
         let mut raw = orig_termios.clone();
         termios::cfmakeraw(&mut raw);
+        let orig_flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL)?);
+        if fd == libc::STDIN_FILENO {
+            *STDIN_RESTORE.lock().unwrap() = Some((orig_termios.clone().into(), orig_flags.bits()));
+        }
+        // Construct the guard before changing the shared terminal state.
+        let keyboard = Self {
+            fd,
+            orig_termios,
+            orig_flags,
+        };
         termios::tcsetattr(borrowed, termios::SetArg::TCSAFLUSH, &raw)
             .map_err(|e| anyhow!("tcsetattr failed: {}", e))?;
-
-        // Set non-blocking
-        let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|e| anyhow!("F_GETFL failed: {}", e))?;
-        let mut flags = OFlag::from_bits_truncate(flags);
-        flags.insert(OFlag::O_NONBLOCK);
-        fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
+        fcntl(fd, FcntlArg::F_SETFL(orig_flags | OFlag::O_NONBLOCK))?;
 
         info!("Keyboard initialized (raw mode)");
-
-        Ok(Self { fd, orig_termios })
+        Ok(keyboard)
     }
 
     /// Read key input non-blocking
@@ -64,6 +86,27 @@ impl Drop for Keyboard {
         // Restore original termios settings
         let borrowed = unsafe { BorrowedFd::borrow_raw(self.fd) };
         let _ = termios::tcsetattr(borrowed, termios::SetArg::TCSAFLUSH, &self.orig_termios);
+        let _ = fcntl(self.fd, FcntlArg::F_SETFL(self.orig_flags));
+        if self.fd == libc::STDIN_FILENO { STDIN_RESTORE.lock().unwrap().take(); }
         info!("Keyboard settings restored");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn dropping_keyboard_restores_shared_pty_settings() {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let fd = pty.slave.as_raw_fd();
+        let before = termios::tcgetattr(pty.slave.as_fd()).unwrap();
+        let flags = fcntl(fd, FcntlArg::F_GETFL).unwrap();
+        let keyboard = Keyboard::from_fd(fd).unwrap();
+        assert_ne!(fcntl(fd, FcntlArg::F_GETFL).unwrap() & libc::O_NONBLOCK, 0);
+        drop(keyboard);
+        assert_eq!(fcntl(fd, FcntlArg::F_GETFL).unwrap(), flags);
+        assert_eq!(termios::tcgetattr(pty.slave.as_fd()).unwrap(), before);
     }
 }

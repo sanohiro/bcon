@@ -58,79 +58,28 @@ use super::{
 
 use std::collections::{HashMap, VecDeque};
 
-/// Parse OSC color value
-/// Supports formats:
-/// - rgb:RRRR/GGGG/BBBB (X11 format, 16-bit per component)
-/// - rgb:RR/GG/BB (X11 format, 8-bit per component)
-/// - #RRGGBB (hex format)
-/// - #RGB (short hex format)
-fn parse_osc_color(data: &[u8]) -> Option<(u8, u8, u8)> {
-    let s = std::str::from_utf8(data).ok()?;
-
-    if let Some(hex) = s.strip_prefix('#') {
-        // #RRGGBB or #RGB format
-        match hex.len() {
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some((r, g, b))
-            }
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some((r, g, b))
-            }
-            _ => None,
-        }
-    } else if let Some(rgb) = s.strip_prefix("rgb:") {
-        // rgb:RRRR/GGGG/BBBB or rgb:RR/GG/BB format
-        let parts: Vec<&str> = rgb.split('/').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-
-        // Parse each component (use high byte of 16-bit value)
-        let parse_component = |s: &str| -> Option<u8> {
-            let v = u16::from_str_radix(s, 16).ok()?;
-            match s.len() {
-                4 => Some((v >> 8) as u8), // 16-bit: use high byte
-                2 => Some(v as u8),        // 8-bit: use as-is
-                1 => Some((v as u8) * 17), // 4-bit: expand
-                _ => None,
-            }
-        };
-
-        let r = parse_component(parts[0])?;
-        let g = parse_component(parts[1])?;
-        let b = parse_component(parts[2])?;
-        Some((r, g, b))
-    } else {
-        None
-    }
-}
+use crate::utils::color::parse_osc_color;
 
 /// vte::Perform implementation
 /// Holds reference to Grid and directly applies parsed results
 pub struct Performer<'a> {
     pub grid: &'a mut Grid,
-    pub clipboard: &'a mut String,
+    pub clipboard: &'a mut super::Clipboard,
     /// PTY response buffer (borrowed, not owned)
     pub pty_response: &'a mut Vec<u8>,
     pub dcs_handler: &'a mut Option<DcsHandler>,
     pub images: &'a mut ImageRegistry,
     /// Newly produced or updated image IDs that need GPU texture re-upload.
     /// Sixel/Kitty decoders push here when an image is registered.
-    pub dirty_image_ids: &'a mut Vec<u32>,
+    pub dirty_image_ids: &'a mut std::collections::HashSet<u32>,
     /// Cell width (pixels)
     cell_width: u32,
     /// Cell height (pixels)
     cell_height: u32,
     /// Current directory (OSC 7)
     pub current_dir: &'a mut Option<String>,
-    /// Clipboard file path (OSC 52)
-    clipboard_path: &'a str,
+    /// Permit OSC 52 clipboard queries
+    allow_clipboard_read: bool,
     /// Notification history
     pub notifications: &'a mut VecDeque<Notification>,
     /// Monotonically increasing counter for toast detection
@@ -146,14 +95,14 @@ pub struct Performer<'a> {
 impl<'a> Performer<'a> {
     pub fn new(
         grid: &'a mut Grid,
-        clipboard: &'a mut String,
+        clipboard: &'a mut super::Clipboard,
         dcs_handler: &'a mut Option<DcsHandler>,
         images: &'a mut ImageRegistry,
-        dirty_image_ids: &'a mut Vec<u32>,
+        dirty_image_ids: &'a mut std::collections::HashSet<u32>,
         cell_width: u32,
         cell_height: u32,
         current_dir: &'a mut Option<String>,
-        clipboard_path: &'a str,
+        allow_clipboard_read: bool,
         pty_response: &'a mut Vec<u8>,
         notifications: &'a mut VecDeque<Notification>,
         notification_seq: &'a mut u64,
@@ -171,7 +120,7 @@ impl<'a> Performer<'a> {
             cell_width,
             cell_height,
             current_dir,
-            clipboard_path,
+            allow_clipboard_read,
             notifications,
             notification_seq,
             active_progress,
@@ -184,11 +133,13 @@ impl<'a> Performer<'a> {
 impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
+        self.grid.output_changed = true;
         self.grid.put_char(c);
     }
 
     /// Handle C0/C1 control character
     fn execute(&mut self, byte: u8) {
+        self.grid.output_changed |= matches!(byte, 0x07..=0x0d);
         match byte {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
@@ -208,14 +159,11 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        // Convert parameters to flat array (supports sub-parameters)
-        let flat_params: Vec<Vec<u16>> = params.iter().map(|p| p.to_vec()).collect();
-
-        // First parameter (with default value)
-        let param0 = flat_params
-            .first()
-            .and_then(|p| p.first().copied())
-            .unwrap_or(0);
+        // DSR and DA only write a reply. Keep other CSI actions conservative,
+        // including cursor, palette and synchronized-presentation changes.
+        self.grid.output_changed |= !matches!((action, intermediates),
+            ('n', []) | ('c', [] | [b'?'] | [b'>']));
+        let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
 
         match (action, intermediates) {
             // Cursor movement
@@ -249,8 +197,7 @@ impl<'a> Perform for Performer<'a> {
             ('H' | 'f', []) => {
                 // CUP - Cursor Position (row ; col, 1-based, default 1;1)
                 let row = param_or_default(param0, 1);
-                let col = flat_params
-                    .get(1)
+                let col = params.iter().nth(1)
                     .and_then(|p| p.first().copied())
                     .map(|v| param_or_default(v, 1))
                     .unwrap_or(1);
@@ -321,8 +268,9 @@ impl<'a> Perform for Performer<'a> {
                     }
                     6 => {
                         // Cursor position report: ESC [ row ; col R
-                        let row = self.grid.cursor_row + 1;
-                        let col = self.grid.cursor_col + 1;
+                        let top = if self.grid.modes.origin_mode { self.grid.scroll_region().0 } else { 0 };
+                        let row = self.grid.cursor_row.saturating_sub(top) + 1;
+                        let col = (self.grid.cursor_col + 1).min(self.grid.cols());
                         self.pty_response
                             .extend_from_slice(format!("\x1b[{};{}R", row, col).as_bytes());
                     }
@@ -352,7 +300,7 @@ impl<'a> Perform for Performer<'a> {
                 // XTVERSION - Terminal version query
                 // DCS > | Pt ST
                 self.pty_response
-                    .extend_from_slice(b"\x1bP>|bcon 0.1.0\x1b\\");
+                    .extend_from_slice(concat!("\x1bP>|bcon ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes());
             }
             ('b', []) => {
                 // REP - Repeat preceding graphic character Ps times (default 1)
@@ -360,13 +308,12 @@ impl<'a> Perform for Performer<'a> {
             }
             ('m', []) => {
                 // SGR - Select Graphic Rendition
-                self.handle_sgr(&flat_params);
+                self.handle_sgr(params);
             }
             ('m', [b'>']) => {
                 // modifyOtherKeys mode: CSI > 4 ; Pv m
                 if param0 == 4 {
-                    let level = flat_params
-                        .get(1)
+                    let level = params.iter().nth(1)
                         .and_then(|p| p.first().copied())
                         .unwrap_or(0) as u8;
                     self.grid.keyboard.modify_other_keys = level.min(2);
@@ -415,8 +362,7 @@ impl<'a> Perform for Performer<'a> {
                 // Kitty keyboard: Set mode
                 // CSI = flags ; mode u
                 let flags = param0 as u32;
-                let mode = flat_params
-                    .get(1)
+                let mode = params.iter().nth(1)
                     .and_then(|p| p.first().copied())
                     .unwrap_or(1);
                 match mode {
@@ -492,15 +438,14 @@ impl<'a> Perform for Performer<'a> {
             ('r', []) => {
                 // DECSTBM - Set Top and Bottom Margins
                 let top = param0 as usize;
-                let bottom = flat_params
-                    .get(1)
+                let bottom = params.iter().nth(1)
                     .and_then(|p| p.first().copied())
                     .unwrap_or(0) as usize;
                 self.grid.set_scroll_region(top, bottom);
             }
             ('h', [b'?']) => {
                 // DECSET (Set Private Mode) - supports multiple params: CSI ? Pm ; Pm ; ... h
-                for p in &flat_params {
+                for p in params.iter() {
                     if let Some(&mode) = p.first() {
                         self.handle_decset(mode, true);
                     }
@@ -508,7 +453,7 @@ impl<'a> Perform for Performer<'a> {
             }
             ('l', [b'?']) => {
                 // DECRST (Reset Private Mode) - supports multiple params: CSI ? Pm ; Pm ; ... l
-                for p in &flat_params {
+                for p in params.iter() {
                     if let Some(&mode) = p.first() {
                         self.handle_decset(mode, false);
                     }
@@ -570,7 +515,7 @@ impl<'a> Perform for Performer<'a> {
                     "Unhandled CSI: action='{}', intermediates={:?}, params={:?}",
                     action,
                     intermediates,
-                    flat_params
+                    params
                 );
             }
         }
@@ -578,6 +523,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle escape sequence
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.grid.output_changed = true;
         match (byte, intermediates) {
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
@@ -594,10 +540,9 @@ impl<'a> Perform for Performer<'a> {
             }
             (b'c', []) => {
                 // RIS - Full Reset
-                let cols = self.grid.cols();
-                let rows = self.grid.rows();
-                let max_scrollback = self.grid.max_scrollback;
-                *self.grid = Grid::with_scrollback(cols, rows, max_scrollback);
+                self.grid.reset();
+                self.images.clear();
+                self.dcs_handler.take();
             }
             (b'7', []) => {
                 // DECSC - Save Cursor
@@ -698,6 +643,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// DCS sequence end
     fn unhook(&mut self) {
+        self.grid.output_changed = true;
         if let Some(handler) = self.dcs_handler.take() {
             match handler {
                 DcsHandler::XtGetTcap(buffer) => {
@@ -733,11 +679,12 @@ impl<'a> Perform for Performer<'a> {
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the
                         // placement renders as a solid black rectangle.
-                        self.dirty_image_ids.push(img_id);
+                        self.dirty_image_ids.insert(img_id);
                         // Place image on grid
                         if let Some(image) = self.images.get(img_id) {
                             let superseded = self.grid.place_image(
                                 img_id,
+                                0,
                                 image.width,
                                 image.height,
                                 self.cell_width,
@@ -757,7 +704,7 @@ impl<'a> Perform for Performer<'a> {
                             // the texture cache grows unbounded.
                             for old_id in superseded {
                                 self.images.remove(old_id);
-                                self.dirty_image_ids.push(old_id);
+                                self.dirty_image_ids.insert(old_id);
                             }
                         }
                     }
@@ -767,6 +714,7 @@ impl<'a> Perform for Performer<'a> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }
@@ -883,16 +831,13 @@ impl<'a> Performer<'a> {
             // === Mouse Tracking (mutually exclusive) ===
             1000 | 1002 | 1003 => {
                 use super::grid::MouseMode;
-                let new_mode = if enable {
-                    match mode {
+                let requested = match mode {
                         1000 => MouseMode::X10,         // X10 compatibility (button press only)
                         1002 => MouseMode::ButtonEvent, // Report button press/release/motion with button
                         1003 => MouseMode::AnyEvent,    // Report all motion events
                         _ => unreachable!(),
-                    }
-                } else {
-                    MouseMode::None
-                };
+                    };
+                let new_mode = if enable { requested } else if self.grid.modes.mouse_mode == requested { MouseMode::None } else { self.grid.modes.mouse_mode };
                 debug!(
                     "Mouse mode: ?{} {} → {:?}",
                     mode,
@@ -926,7 +871,7 @@ impl<'a> Performer<'a> {
             2026 => {
                 // Synchronized Update Mode (iTerm2/Kitty extension)
                 // Defers rendering until mode is disabled, reducing flicker
-                self.grid.modes.synchronized_update = enable;
+                self.grid.set_synchronized_update(enable);
             }
             _ => {
                 trace!("Unhandled DEC private mode: {} = {}", mode, enable);
@@ -940,7 +885,7 @@ impl<'a> Performer<'a> {
     /// Multiple parameters can be combined: CSI 1;31;40 m = bold + red fg + black bg
     ///
     /// Reference: <https://en.wikipedia.org/wiki/ANSI_escape_code#SGR>
-    fn handle_sgr(&mut self, params: &[Vec<u16>]) {
+    fn handle_sgr(&mut self, params: &Params) {
         // No parameters = SGR 0 (reset all attributes)
         if params.is_empty() {
             self.grid.reset_attrs();
@@ -1020,9 +965,9 @@ impl<'a> Performer<'a> {
 
     /// Parse extended color (semicolon-separated)
     /// Format: 38;5;n or 38;2;r;g;b
-    fn parse_extended_color(
+    fn parse_extended_color<'p>(
         &self,
-        iter: &mut std::iter::Peekable<std::slice::Iter<'_, Vec<u16>>>,
+        iter: &mut impl Iterator<Item = &'p [u16]>,
     ) -> Option<Color> {
         let mode = iter.next()?.first().copied()?;
         match mode {
@@ -1151,14 +1096,14 @@ impl<'a> Performer<'a> {
         trace!("OSC 52: data len={}", data.len());
 
         if data == b"?" {
-            // Query: read from shared clipboard file for cross-pane sharing
-            if let Ok(text) = std::fs::read_to_string(self.clipboard_path) {
-                if !text.is_empty() {
-                    *self.clipboard = text;
-                }
+            if !self.allow_clipboard_read {
+                return;
             }
+            let Ok(text) = self.clipboard.read() else {
+                return;
+            };
             use std::fmt::Write;
-            let encoded = base64_encode(self.clipboard.as_bytes());
+            let encoded = base64_encode(text.as_bytes());
             let mut response = String::new();
             write!(&mut response, "\x1b]52;c;{}\x1b\\", encoded).ok();
             self.pty_response.extend_from_slice(response.as_bytes());
@@ -1166,9 +1111,9 @@ impl<'a> Performer<'a> {
             // Set: decode base64 and store in clipboard
             if let Some(decoded) = base64_decode(data) {
                 if let Ok(text) = String::from_utf8(decoded) {
-                    *self.clipboard = text.clone();
-                    let _ = std::fs::write(self.clipboard_path, &text);
-                    trace!("OSC 52: clipboard set ({} chars)", text.len());
+                    if let Err(e) = self.clipboard.set(text) {
+                        warn!("Clipboard set failed: {e}");
+                    }
                 }
             }
         }
@@ -1212,7 +1157,7 @@ impl<'a> Performer<'a> {
             // Link start
             let id = if params.len() > 1 {
                 String::from_utf8_lossy(params[1])
-                    .split(';')
+                    .split(':')
                     .find_map(|p| p.strip_prefix("id="))
                     .map(|s| s.to_string())
             } else {
@@ -1236,7 +1181,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current foreground color
-            let (r, g, b) = self.grid.colors.fg.unwrap_or((0xff, 0xff, 0xff));
+            let (r, g, b) = self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg);
             // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
             let response = format!(
                 "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
@@ -1246,7 +1191,10 @@ impl<'a> Performer<'a> {
         } else {
             // Set: parse color value
             if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.fg = Some(rgb);
+                if self.grid.colors.fg != Some(rgb) {
+                    self.grid.colors.fg = Some(rgb);
+                    self.grid.mark_all_dirty();
+                }
                 trace!("OSC 10: foreground color set to {:?}", rgb);
             }
         }
@@ -1265,7 +1213,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current background color
-            let (r, g, b) = self.grid.colors.bg.unwrap_or((0x00, 0x00, 0x00));
+            let (r, g, b) = self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg);
             // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
             let response = format!(
                 "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
@@ -1275,7 +1223,10 @@ impl<'a> Performer<'a> {
         } else {
             // Set: parse color value
             if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.bg = Some(rgb);
+                if self.grid.colors.bg != Some(rgb) {
+                    self.grid.colors.bg = Some(rgb);
+                    self.grid.mark_all_dirty();
+                }
                 trace!("OSC 11: background color set to {:?}", rgb);
             }
         }
@@ -1303,11 +1254,9 @@ impl<'a> Performer<'a> {
                 trace!("Shell integration: command execution started");
                 self.grid.shell.command_row = Some(self.grid.cursor_row);
             }
-            _ if marker.starts_with("D") => {
+            "D" => {
                 // Command finished: D or D;exit_code
-                let exit_code = if marker.len() > 1 {
-                    marker[2..].parse::<i32>().ok()
-                } else if params.len() > 2 {
+                let exit_code = if params.len() > 2 {
                     std::str::from_utf8(params[2])
                         .ok()
                         .and_then(|s| s.parse::<i32>().ok())
@@ -1336,7 +1285,7 @@ impl<'a> Performer<'a> {
         }
         let title = String::from_utf8_lossy(params[1]).to_string();
         self.grid.window_title = Some(title.clone());
-        trace!("OSC title: {}", title);
+        trace!("OSC title updated");
     }
 
     /// OSC 4 (color palette) handler
@@ -1396,7 +1345,7 @@ impl<'a> Performer<'a> {
 
         if param == b"?" {
             // Query: return current cursor color
-            let (r, g, b) = self.grid.colors.cursor.unwrap_or((0xff, 0xff, 0xff));
+            let (r, g, b) = self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor);
             let response = format!(
                 "\x1b]12;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
                 r, r, g, g, b, b
@@ -1477,7 +1426,7 @@ impl<'a> Performer<'a> {
             title.push(';');
             title.push_str(&String::from_utf8_lossy(p));
         }
-        info!("OSC 9: notification '{}'", title);
+        debug!("OSC 9 notification received");
         self.push_notification(Notification {
             id: None,
             title,
@@ -1512,7 +1461,9 @@ impl<'a> Performer<'a> {
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
-                    "i" => id = Some(value.to_string()),
+                    "i" if value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
+                        id = Some(value.to_owned());
+                    }
                     "d" => done = value != "0",
                     "p" => payload_type = value.to_string(),
                     "u" => urgency = value.parse().unwrap_or(1).min(2),
@@ -1583,7 +1534,7 @@ impl<'a> Performer<'a> {
                 "body" => entry.body = payload,
                 _ => {}
             }
-            debug!("OSC 99: pending notification updated (id={:?})", id);
+            debug!("OSC 99 pending notification updated");
         } else {
             // Complete notification
             let notif_id = id.clone().unwrap_or_default();
@@ -1624,7 +1575,7 @@ impl<'a> Performer<'a> {
                 notif.body = String::new();
             }
 
-            info!("OSC 99: notification '{}' (id={:?})", notif.title, notif.id);
+            debug!("OSC 99 notification received");
             self.push_notification(notif);
         }
     }

@@ -1,22 +1,110 @@
 //! PTY (pseudo-terminal) management
 //!
-//! Creates PTY pair with forkpty and spawns shell in child process.
+//! Creates a PTY pair and starts the login program or shell on its slave.
 //! Provides master side read/write and terminal size setting.
 
 #![allow(dead_code)]
 
 use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
-use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
-use nix::pty::{forkpty, openpty, ForkptyResult, Winsize};
+use nix::fcntl::OFlag;
+#[cfg(not(target_os = "linux"))]
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use nix::pty::{OpenptyResult, Winsize};
 use nix::sys::wait::{waitpid, WaitPidFlag};
-use nix::unistd::{ForkResult, Pid, Uid, User};
+use nix::unistd::{Pid, Uid, User};
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+
+/// Open both ends close-on-exec at creation, including during concurrent IME startup.
+#[cfg(target_os = "linux")]
+fn open_pty(size: &Winsize) -> Result<OpenptyResult> {
+    use nix::pty::{grantpt, posix_openpt, unlockpt};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
+    let master = posix_openpt(flags | OFlag::O_NONBLOCK)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let peer = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER, flags.bits()) };
+    let slave = if peer >= 0 {
+        unsafe { OwnedFd::from_raw_fd(peer) }
+    } else {
+        // TIOCGPTPEER was introduced in Linux 4.13.
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOTTY | libc::EIO)
+        ) {
+            return Err(err.into());
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(nix::pty::ptsname_r(&master)?)?
+            .into()
+    };
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(OpenptyResult {
+        master: unsafe { OwnedFd::from_raw_fd(master.into_raw_fd()) },
+        slave,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_pty(size: &Winsize) -> Result<OpenptyResult> {
+    let pty = nix::pty::openpty(Some(size), None)?;
+    for fd in [&pty.master, &pty.slave] {
+        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    }
+    let flags = OFlag::from_bits_truncate(fcntl(pty.master.as_raw_fd(), FcntlArg::F_GETFL)?);
+    fcntl(
+        pty.master.as_raw_fd(),
+        FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+    )?;
+    Ok(pty)
+}
+
+// Called in the child after its slave PTY becomes stdin and before exec.
+fn prepare_child_tty() -> io::Result<()> {
+    unsafe {
+        nix::unistd::setsid()?;
+        if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        crate::utils::unblock_vt_signals()?;
+        #[cfg(target_os = "linux")]
+        {
+            let mut settings = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut settings) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            settings.c_iflag |= libc::IUTF8;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn login_command() -> Command {
+    let mut cmd = Command::new("/bin/login");
+    cmd.arg0("login").env_clear().env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    for (key, value) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name == "LANG" || name == "LANGUAGE" || name.starts_with("LC_") { cmd.env(key, value); }
+    }
+    cmd
+}
 
 /// PTY management structure
 pub struct Pty {
@@ -24,9 +112,15 @@ pub struct Pty {
     master: ManuallyDrop<OwnedFd>,
     /// Child process PID
     child_pid: Pid,
+    reaped: std::cell::Cell<bool>,
+    pending_input: std::cell::RefCell<std::collections::VecDeque<u8>>,
 }
 
 impl Pty {
+    pub fn master_fd(&self) -> i32 {
+        self.master.as_raw_fd()
+    }
+
     /// Create PTY and spawn shell
     ///
     /// Specify initial terminal size with `cols`, `rows`.
@@ -45,11 +139,7 @@ impl Pty {
         Self::spawn_with_pixels(cols, rows, 0, 0, term_env, extra_env)
     }
 
-    /// Create PTY and spawn user's shell directly (for split panes / new tabs).
-    ///
-    /// Unlike `spawn()` which runs `/bin/login` when root, this method
-    /// drops privileges to the specified user and runs their shell directly.
-    /// Used when the user is already authenticated (e.g., split pane from existing session).
+    /// Start a split for the authenticated account, using PAM login in service mode.
     pub fn spawn_as_user(
         cols: u16,
         rows: u16,
@@ -72,84 +162,42 @@ impl Pty {
             "Cannot start a shell for UID {uid} as UID {euid}"
         );
 
-        let pty = openpty(Some(&winsize), None)?;
-        // A root-owned service bypasses /bin/login for authenticated panes.
-        // Transfer only the slave, retaining the devpts mount's terminal group.
-        let groups = if euid.is_root() {
-            nix::sys::stat::fchmod(
-                pty.slave.as_raw_fd(),
-                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-            )
-            .context("Failed to set slave PTY permissions")?;
-            nix::unistd::fchown(pty.slave.as_raw_fd(), Some(uid), None)
-                .context("Failed to set slave PTY owner")?;
-            let name = std::ffi::CString::new(user.name.as_str())?;
-            Some(nix::unistd::getgrouplist(&name, user.gid)?)
-        } else {
-            None
-        };
-
-        let master = pty.master;
-        fcntl(master.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-        fcntl(pty.slave.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-        let flags = OFlag::from_bits_truncate(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
-        fcntl(
-            master.as_raw_fd(),
-            FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
-        )?;
-
+        let pty = open_pty(&winsize)?;
+        if euid.is_root() {
+            ensure!(!uid.is_root(), "Privileged panes require interactive login");
+            // This UID was authenticated on the source PTY. Let login open a
+            // fresh PAM session on the new tty (limits, accounting, logind).
+            nix::sys::stat::fchmod(pty.slave.as_raw_fd(), nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)?;
+            nix::unistd::fchown(pty.slave.as_raw_fd(), Some(uid), None)?;
+            let mut cmd = login_command();
+            cmd.args(["-f", "--", &user.name]);
+            unsafe { cmd.pre_exec(prepare_child_tty); }
+            return Self::spawn_command(cmd, pty, term_env, extra_env);
+        }
         let mut cmd = Command::new(&user.shell);
         let shell_name = user
             .shell
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
         cmd.arg0(format!("-{}", shell_name.to_string_lossy()))
-            .stdin(pty.slave.try_clone()?)
-            .stdout(pty.slave.try_clone()?)
-            .stderr(pty.slave)
-            .env("TERM", term_env)
-            .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", "bcon")
             .env("HOME", &user.dir)
             .env("USER", &user.name)
             .env("LOGNAME", &user.name)
-            .env("SHELL", &user.shell)
-            .envs(extra_env.iter().copied());
+            .env("SHELL", &user.shell);
 
         let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
-        let gid = user.gid;
         // stdio is already attached to the slave. Command reports pre_exec and
         // exec errors to the parent; a failed credential change aborts the spawn.
         unsafe {
             cmd.pre_exec(move || {
-                nix::unistd::setsid()?;
-                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if let Some(groups) = &groups {
-                    nix::unistd::setgroups(groups)?;
-                    nix::unistd::setgid(gid)?;
-                    nix::unistd::setuid(uid)?;
-                }
+                prepare_child_tty()?;
                 // As before, allow login shells whose home is unavailable.
                 libc::chdir(home.as_ptr());
                 Ok(())
             });
         }
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to start shell for UID {uid}"))?;
-        let child_pid = Pid::from_raw(child.id() as i32);
-        info!(
-            "PTY spawned: pid={}, master_fd={} (as user uid={})",
-            child_pid,
-            master.as_raw_fd(),
-            uid
-        );
-        Ok(Self {
-            master: ManuallyDrop::new(master),
-            child_pid,
-        })
+        Self::spawn_command(cmd, pty, term_env, extra_env)
+            .with_context(|| format!("Failed to start shell for UID {uid}"))
     }
 
     /// Create PTY and spawn shell (with pixel size)
@@ -173,97 +221,51 @@ impl Pty {
             ws_ypixel: ypixel,
         };
 
-        let ForkptyResult {
-            master,
-            fork_result,
-        } = unsafe { forkpty(Some(&winsize), None)? };
-
-        match fork_result {
-            ForkResult::Child => {
-                // Child process: set environment variables and spawn shell
-                std::env::set_var("TERM", term_env);
-                std::env::set_var("COLORTERM", "truecolor");
-                std::env::set_var("TERM_PROGRAM", "bcon");
-
-                // Set extra environment variables (e.g., DBUS_SESSION_BUS_ADDRESS for IME)
-                for (key, value) in extra_env {
-                    std::env::set_var(key, value);
-                }
-
-                // If running as root (uid=0), use /bin/login for authentication
-                // Otherwise, spawn user's shell directly
-                if unsafe { libc::getuid() } == 0 {
-                    // Running as root (e.g., systemd service) - require login
-                    // Disable login timeout — bcon acts as a getty replacement,
-                    // so the login prompt should persist indefinitely.
-                    std::env::set_var("LOGIN_TIMEOUT", "0");
-                    let login = match std::ffi::CString::new("/bin/login") {
-                        Ok(s) => s,
-                        Err(_) => std::process::exit(1),
-                    };
-                    let argv0 = match std::ffi::CString::new("login") {
-                        Ok(s) => s,
-                        Err(_) => std::process::exit(1),
-                    };
-                    match nix::unistd::execvp(&login, &[&argv0]) {
-                        Ok(infallible) => match infallible {},
-                        Err(e) => {
-                            eprintln!("bcon: failed to exec /bin/login: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                } else {
-                    // Running as normal user - spawn shell directly
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-                    let shell_cstr = match std::ffi::CString::new(shell.as_str()) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            eprintln!("bcon: invalid shell path (contains NUL byte)");
-                            std::process::exit(1);
-                        }
-                    };
-
-                    // Launch as login shell (prefix with '-')
-                    let shell_name = std::path::Path::new(&shell)
-                        .file_name()
-                        .map(|n| format!("-{}", n.to_string_lossy()))
-                        .unwrap_or_else(|| "-sh".to_string());
-                    let argv0 = match std::ffi::CString::new(shell_name) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            eprintln!("bcon: invalid shell name (contains NUL byte)");
-                            std::process::exit(1);
-                        }
-                    };
-
-                    match nix::unistd::execvp(&shell_cstr, &[&argv0]) {
-                        Ok(infallible) => match infallible {},
-                        Err(e) => {
-                            eprintln!("bcon: failed to spawn shell: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                }
-            }
-            ForkResult::Parent { child } => {
-                info!(
-                    "PTY spawned: pid={}, master_fd={}",
-                    child,
-                    master.as_raw_fd()
-                );
-
-                // Set master fd to non-blocking
-                let flags = nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL)?;
-                let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
-                flags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-                nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(flags))?;
-
-                Ok(Self {
-                    master: ManuallyDrop::new(master),
-                    child_pid: child,
-                })
-            }
+        let mut cmd = if Uid::current().is_root() {
+            login_command()
+        } else {
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+            let name = std::path::Path::new(&shell)
+                .file_name()
+                .unwrap_or("sh".as_ref());
+            let mut cmd = Command::new(&shell);
+            cmd.arg0(format!("-{}", name.to_string_lossy()));
+            cmd
+        };
+        unsafe {
+            cmd.pre_exec(prepare_child_tty);
         }
+        Self::spawn_command(cmd, open_pty(&winsize)?, term_env, extra_env)
+    }
+
+    fn spawn_command(
+        mut cmd: Command,
+        pty: OpenptyResult,
+        term_env: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let child = cmd
+            .stdin(pty.slave.try_clone()?)
+            .stdout(pty.slave.try_clone()?)
+            .stderr(pty.slave)
+            .env("TERM", term_env)
+            .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "bcon")
+            .envs(extra_env.iter().copied())
+            .spawn()
+            .context("Failed to start PTY child")?;
+        let child_pid = Pid::from_raw(child.id() as i32);
+        info!(
+            "PTY spawned: pid={}, master_fd={}",
+            child_pid,
+            pty.master.as_raw_fd()
+        );
+        Ok(Self {
+            master: ManuallyDrop::new(pty.master),
+            child_pid,
+            reaped: std::cell::Cell::new(false),
+            pending_input: Default::default(),
+        })
     }
 
     /// Non-blocking read from PTY
@@ -273,58 +275,57 @@ impl Pty {
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
         match nix::unistd::read(self.master.as_raw_fd(), buf) {
             Ok(n) => Ok(n),
-            Err(nix::errno::Errno::EAGAIN) => Ok(0),
+            // Linux reports EIO while the PTY has no open slave.
+            Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EIO) => Ok(0),
             Err(e) => Err(anyhow!("PTY read error: {}", e)),
         }
     }
 
-    /// Write data to PTY (single attempt, may be partial)
+    /// Accept a complete input event, preserving the suffix across short writes.
     pub fn write(&self, data: &[u8]) -> Result<usize> {
-        match nix::unistd::write(self.master.as_raw_fd(), data) {
-            Ok(n) => Ok(n),
-            Err(nix::errno::Errno::EAGAIN) => Ok(0),
-            Err(e) => Err(anyhow!("PTY write error: {}", e)),
+        const MAX_PENDING: usize = 16 * 1024 * 1024;
+        self.flush_input()?;
+        let mut queue = self.pending_input.borrow_mut();
+        ensure!(
+            data.len() <= MAX_PENDING - queue.len(),
+            "PTY input queue full"
+        );
+        if queue.is_empty() {
+            let n = self.try_write(data)?;
+            queue.extend(&data[n..]);
+        } else {
+            queue.extend(data);
+        }
+        Ok(data.len())
+    }
+
+    fn try_write(&self, data: &[u8]) -> Result<usize> {
+        loop {
+            match nix::unistd::write(self.master_fd(), data) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => return Ok(0),
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
-    /// Write all data to PTY (handles partial writes and EAGAIN)
-    ///
-    /// Retries up to 100 times with short delays for EAGAIN/partial writes.
-    /// Use this for important data like paste operations.
+    pub fn flush_input(&self) -> Result<()> {
+        let mut queue = self.pending_input.borrow_mut();
+        if !queue.is_empty() {
+            let bytes = queue.as_slices().0;
+            let n = self.try_write(&bytes[..bytes.len().min(65536)])?;
+            queue.drain(..n);
+        }
+        Ok(())
+    }
+
+    pub fn wants_write(&self) -> bool {
+        !self.pending_input.borrow().is_empty()
+    }
+
     pub fn write_all(&self, data: &[u8]) -> Result<()> {
-        let mut written = 0;
-        let mut retries = 0;
-        const MAX_RETRIES: usize = 100;
-
-        while written < data.len() && retries < MAX_RETRIES {
-            match nix::unistd::write(self.master.as_raw_fd(), &data[written..]) {
-                Ok(0) => {
-                    // No progress, wait and retry
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    retries += 1;
-                }
-                Ok(n) => {
-                    written += n;
-                    retries = 0; // Reset retries on successful write
-                }
-                Err(nix::errno::Errno::EAGAIN) => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    retries += 1;
-                }
-                Err(e) => return Err(anyhow!("PTY write error: {}", e)),
-            }
-        }
-
-        if written < data.len() {
-            Err(anyhow!(
-                "PTY write incomplete: {} of {} bytes after {} retries",
-                written,
-                data.len(),
-                retries
-            ))
-        } else {
-            Ok(())
-        }
+        self.write(data).map(|_| ())
     }
 
     /// Change terminal size (TIOCSWINSZ) - without pixel size
@@ -368,199 +369,32 @@ impl Pty {
             }
         }
 
-        // Send SIGWINCH to child process
-        let _ = nix::sys::signal::kill(self.child_pid, nix::sys::signal::Signal::SIGWINCH);
+        // Linux notifies the foreground process group when TIOCSWINSZ changes the size.
 
         Ok(())
     }
 
     /// Send SIGHUP to child process group (for pre-shutdown)
     pub fn send_sighup(&self) {
+        if !self.is_alive() {
+            return;
+        }
         let pgid = Pid::from_raw(-self.child_pid.as_raw());
         let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGHUP);
     }
 
     /// Check if child process is alive
     pub fn is_alive(&self) -> bool {
-        match waitpid(self.child_pid, Some(WaitPidFlag::WNOHANG)) {
-            Ok(nix::sys::wait::WaitStatus::StillAlive) => true,
-            Ok(_) => false, // Exited
-            Err(_) => false,
+        if self.reaped.get() {
+            return false;
         }
+        let live = child_running(self.child_pid);
+        self.reaped.set(!live);
+        live
     }
 
-    /// Get foreground process name
-    ///
-    /// Gets the PTY's foreground process group
-    /// and returns the leader process name.
-    /// Can also detect processes inside tmux/screen/zellij.
-    /// Returns None if unavailable.
-    pub fn foreground_process_name(&self) -> Option<String> {
-        // Get foreground process group with tcgetpgrp
-        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if pgid <= 0 {
-            return None;
-        }
-
-        // Get process name
-        let proc_name = Self::get_process_name(pgid)?;
-
-        // For terminal multiplexers, find the foreground process inside
-        match proc_name.as_str() {
-            // tmux: get current command via tmux display-message
-            name if name == "tmux: client" || name.starts_with("tmux") => {
-                Self::get_tmux_foreground_command().or_else(|| Self::find_leaf_process(pgid))
-            }
-            // screen: screen -Q title or process tree
-            "screen" | "SCREEN" => {
-                Self::get_screen_foreground_command().or_else(|| Self::find_leaf_process(pgid))
-            }
-            // zellij: traverse process tree
-            "zellij" => {
-                Self::find_zellij_foreground(pgid).or_else(|| Self::find_leaf_process(pgid))
-            }
-            // Normal process
-            _ => Some(proc_name),
-        }
-    }
-
-    /// Get process name from PID
-    fn get_process_name(pid: i32) -> Option<String> {
-        let comm_path = format!("/proc/{}/comm", pid);
-        std::fs::read_to_string(&comm_path)
-            .ok()
-            .map(|s| s.trim().to_string())
-    }
-
-    /// Get currently running command in tmux's current pane
-    fn get_tmux_foreground_command() -> Option<String> {
-        let output = std::process::Command::new("tmux")
-            .args(["display-message", "-p", "#{pane_current_command}"])
-            .output()
-            .ok()?;
-
-        if output.status.success() {
-            let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !cmd.is_empty() {
-                return Some(cmd);
-            }
-        }
-        None
-    }
-
-    /// Get currently running command in screen's current window
-    fn get_screen_foreground_command() -> Option<String> {
-        // Get current window title with screen -Q title
-        // (In many cases, the running command name becomes the title)
-        let output = std::process::Command::new("screen")
-            .args(["-Q", "title"])
-            .output()
-            .ok()?;
-
-        if output.status.success() {
-            let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !title.is_empty() && title != "bash" && title != "zsh" && title != "sh" {
-                return Some(title);
-            }
-        }
-
-        // Fallback: try to get from hardstatus
-        None
-    }
-
-    /// Find currently running process in zellij's current pane
-    fn find_zellij_foreground(_client_pid: i32) -> Option<String> {
-        // zellij server process manages child processes
-        // Find pane process via server from client PID
-
-        // First find zellij-server process
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() {
-                    if let Some(name) = Self::get_process_name(pid) {
-                        if name == "zellij" {
-                            // Find deepest process from zellij server's child processes
-                            if let Some(leaf) = Self::find_leaf_process(pid) {
-                                // Prefer non-shell processes
-                                if !matches!(leaf.as_str(), "bash" | "zsh" | "sh" | "fish") {
-                                    return Some(leaf);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Traverse process tree to find deepest leaf process
-    /// Excludes multiplexers and shells to find actual command
-    fn find_leaf_process(pid: i32) -> Option<String> {
-        let mut current_pid = pid;
-        let mut last_meaningful_name: Option<String> = None;
-        let mut visited = std::collections::HashSet::new();
-
-        loop {
-            if visited.contains(&current_pid) {
-                break;
-            }
-            visited.insert(current_pid);
-
-            // Get child processes
-            let children = Self::get_children(current_pid);
-
-            if children.is_empty() {
-                // Leaf process
-                if let Some(name) = Self::get_process_name(current_pid) {
-                    return Some(name);
-                }
-                break;
-            }
-
-            // Save current process name (excluding multiplexers/shells)
-            if let Some(name) = Self::get_process_name(current_pid) {
-                if !Self::is_wrapper_process(&name) {
-                    last_meaningful_name = Some(name);
-                }
-            }
-
-            // Follow first child process (assumed to be active pane)
-            current_pid = children[0];
-        }
-
-        last_meaningful_name
-    }
-
-    /// Get list of child process IDs
-    fn get_children(pid: i32) -> Vec<i32> {
-        let children_path = format!("/proc/{}/task/{}/children", pid, pid);
-        std::fs::read_to_string(&children_path)
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect()
-    }
-
-    /// Check if process is a wrapper (multiplexer, shell, etc.)
-    fn is_wrapper_process(name: &str) -> bool {
-        matches!(
-            name,
-            "tmux"
-                | "tmux: client"
-                | "tmux: server"
-                | "screen"
-                | "SCREEN"
-                | "zellij"
-                | "bash"
-                | "zsh"
-                | "sh"
-                | "fish"
-                | "dash"
-                | "ksh"
-                | "tcsh"
-                | "csh"
-        ) || name.starts_with("tmux:")
+    pub fn unread_output(&self) -> bool {
+        fd_has_unread_bytes(self.master_fd())
     }
 
     /// Get the UID of the child process
@@ -574,6 +408,9 @@ impl Pty {
     /// and the grandchild becomes the user's shell. This method checks
     /// the child first, then walks to grandchildren to find a non-root UID.
     pub fn logged_in_uid(&self) -> Option<u32> {
+        if self.reaped.get() {
+            return None;
+        }
         // Check direct child first
         let uid = Self::uid_of_pid(self.child_pid.as_raw());
         if let Some(u) = uid {
@@ -591,7 +428,17 @@ impl Pty {
             for pid_str in children.split_whitespace() {
                 if let Ok(pid) = pid_str.parse::<i32>() {
                     if let Some(u) = Self::uid_of_pid(pid) {
-                        if u != 0 {
+                        // A PAM helper can already have a non-root UID at the login prompt.
+                        // Require the kernel audit login identity or the login-owned slave.
+                        let audit_uid = std::fs::read_to_string(format!("/proc/{pid}/loginuid"))
+                            .ok().and_then(|value| value.trim().parse::<u32>().ok());
+                        let mut index: libc::c_uint = 0;
+                        let tty_owned = unsafe { libc::ioctl(self.master_fd(), libc::TIOCGPTN, &mut index) } == 0
+                            && std::fs::metadata(format!("/dev/pts/{index}")).is_ok_and(|m| {
+                                use std::os::unix::fs::MetadataExt;
+                                m.uid() == u
+                            });
+                        if u != 0 && (audit_uid == Some(u) || tty_owned) {
                             return Some(u);
                         }
                     }
@@ -602,15 +449,32 @@ impl Pty {
         None
     }
 
+    /// Line-oriented password prompts suppress echo. Full-screen TUIs also
+    /// disable echo but normally select noncanonical input. A privileged
+    /// foreground job must never receive keys through a user's input method.
+    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+        let mut settings = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::tcgetattr(self.master_fd(), settings.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        let flags = unsafe { settings.assume_init() }.c_lflag;
+        if flags & (libc::ICANON | libc::ECHO) == libc::ICANON {
+            return false;
+        }
+        let group = unsafe { libc::tcgetpgrp(self.master_fd()) };
+        if group <= 0 { return false; }
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{group}/status")) else { return false };
+        let Some(uids) = status.lines().find_map(|line| line.strip_prefix("Uid:")) else { return false };
+        let mut ids = uids.split_whitespace().take(2).filter_map(|id| id.parse::<u32>().ok());
+        ids.next() == Some(owner) && ids.next() == Some(owner)
+    }
+
     /// Read the real UID of a process from /proc/<pid>/status
     fn uid_of_pid(pid: i32) -> Option<u32> {
         let content = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
         for line in content.lines() {
             if line.starts_with("Uid:") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    return parts[1].parse().ok();
-                }
+                return line.split_whitespace().nth(1)?.parse().ok();
             }
         }
         None
@@ -618,67 +482,118 @@ impl Pty {
 
     /// Get the home directory of the child process's owner
     pub fn child_home_dir(&self) -> Option<String> {
-        let uid = self.child_uid()?;
+        let uid = self.logged_in_uid().or_else(|| self.child_uid())?;
+        User::from_uid(Uid::from_raw(uid))
+            .ok()??
+            .dir
+            .into_os_string()
+            .into_string()
+            .ok()
+    }
+}
 
-        // Use getpwuid to get user info
-        unsafe {
-            let pwd = libc::getpwuid(uid);
-            if pwd.is_null() {
-                return None;
-            }
-            let home = std::ffi::CStr::from_ptr((*pwd).pw_dir);
-            home.to_str().ok().map(|s| s.to_string())
+pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
+    let mut count = 0i32;
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) == 0 && count > 0 }
+}
+
+fn child_running(pid: Pid) -> bool {
+    use nix::sys::wait::WaitStatus;
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..))
+            | Err(nix::errno::Errno::ECHILD) => return false,
+            Err(nix::errno::Errno::EINTR) => continue,
+            _ => return true,
+        }
+    }
+}
+
+enum Reap {
+    Child(Pid),
+    Finish(std::sync::mpsc::Sender<()>),
+}
+
+fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
+    static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Reap>>> =
+        std::sync::OnceLock::new();
+    REAPER.get_or_init(|| {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::{Duration, Instant};
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("bcon-reap".into())
+            .spawn(move || {
+                let mut children: Vec<(Pid, Option<Instant>)> = Vec::new();
+                let mut finishing = None;
+                loop {
+                    let msg = if children.is_empty() {
+                        rx.recv().ok()
+                    } else {
+                        match rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(msg) => Some(msg),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    };
+                    match msg {
+                        Some(Reap::Child(pid)) => {
+                            children.push((pid, Some(Instant::now() + Duration::from_millis(500))))
+                        }
+                        Some(Reap::Finish(done)) => finishing = Some(done),
+                        None if children.is_empty() => break,
+                        None => {}
+                    }
+                    children.retain_mut(|(pid, deadline)| {
+                        if !child_running(*pid) {
+                            return false;
+                        }
+                        if deadline.is_some_and(|end| Instant::now() >= end) {
+                            if let Err(e) = nix::sys::signal::kill(
+                                Pid::from_raw(-pid.as_raw()),
+                                nix::sys::signal::Signal::SIGKILL,
+                            ) {
+                                log::warn!("Cannot kill PTY process group {pid}: {e}");
+                                let _ =
+                                    nix::sys::signal::kill(*pid, nix::sys::signal::Signal::SIGKILL);
+                            }
+                            *deadline = None;
+                        }
+                        true
+                    });
+                    if children.is_empty() {
+                        if let Some(done) = finishing.take() {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+        }).ok().map(|_| tx)
+    })
+}
+
+pub fn finish_reaping() {
+    let (done, rx) = std::sync::mpsc::channel();
+    if let Some(tx) = reaper() {
+        if tx.send(Reap::Finish(done)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Close master fd first — this causes EIO on the slave side,
-        // prompting well-behaved children to exit on their own.
-        // This is the sole drop of the master, before we wait for its child.
+        self.send_sighup();
+        // Closing the controlling PTY also hangs up its foreground job.
         unsafe { ManuallyDrop::drop(&mut self.master) };
-
-        // Send SIGHUP to the entire process group (bash + all its children).
-        // forkpty calls setsid(), so child_pid == process group ID.
-        let pgid = Pid::from_raw(-self.child_pid.as_raw());
-        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGHUP);
-
-        // Wait with timeout: try non-blocking waits for up to 500ms, then SIGKILL
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        loop {
-            match waitpid(self.child_pid, Some(WaitPidFlag::WNOHANG)) {
-                Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                    if std::time::Instant::now() >= deadline {
-                        log::warn!(
-                            "Child {} did not exit after SIGHUP, sending SIGKILL to process group",
-                            self.child_pid
-                        );
-                        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
-                        // Non-blocking wait after SIGKILL (max 500ms)
-                        let kill_deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        loop {
-                            match waitpid(self.child_pid, Some(WaitPidFlag::WNOHANG)) {
-                                Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                                    if std::time::Instant::now() >= kill_deadline {
-                                        log::error!(
-                                            "Child {} still alive after SIGKILL, abandoning",
-                                            self.child_pid
-                                        );
-                                        break;
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(10));
-                                }
-                                _ => break,
-                            }
-                        }
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                _ => break, // Exited or error
-            }
+        if self.reaped.get() {
+            return;
+        }
+        if !reaper()
+            .as_ref()
+            .is_some_and(|tx| tx.send(Reap::Child(self.child_pid)).is_ok())
+        {
+            let _ = nix::sys::signal::kill(self.child_pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = waitpid(self.child_pid, None);
         }
     }
 }
@@ -829,7 +744,7 @@ mod tests {
         let user = User::from_name(&name).unwrap().unwrap();
         assert!(!user.uid.is_root());
 
-        let reference = openpty(None, None).unwrap();
+        let reference = nix::pty::openpty(None, None).unwrap();
         let tty_gid = nix::sys::stat::fstat(reference.slave.as_raw_fd())
             .unwrap()
             .st_gid;

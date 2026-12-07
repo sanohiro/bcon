@@ -63,12 +63,12 @@ impl SubpixelPhase {
         }
     }
 
-    /// 16.16 fixed-point offset for FreeType
+    /// 26.6 fixed-point translation for FreeType
     fn fixed_offset(self) -> i64 {
         match self {
             Self::Phase0 => 0,
-            Self::Phase1 => 0x5555, // 1/3 * 65536 ≈ 21845
-            Self::Phase2 => 0xAAAA, // 2/3 * 65536 ≈ 43690
+            Self::Phase1 => 21, // one third of a pixel
+            Self::Phase2 => 43, // two thirds of a pixel
         }
     }
 }
@@ -247,11 +247,75 @@ pub struct FtGlyph {
     pub advance: f32,
 }
 
+/// Convert the actual FreeType bitmap format to the coverage layout expected by the atlas.
+fn unpack_bitmap(bitmap: &freetype::Bitmap, target: LcdMode) -> Option<(u32, u32, Vec<u8>)> {
+    use freetype::bitmap::PixelMode;
+    let w = usize::try_from(bitmap.width()).ok()?;
+    let h = usize::try_from(bitmap.rows()).ok()?;
+    if w == 0 || h == 0 {
+        return Some((0, 0, Vec::new()));
+    }
+    let mode = bitmap.pixel_mode().ok()?;
+    let (width, height, row_bytes) = match mode {
+        PixelMode::Mono => (w, h, w.div_ceil(8)),
+        PixelMode::Gray2 => (w, h, w.div_ceil(4)),
+        PixelMode::Gray4 => (w, h, w.div_ceil(2)),
+        PixelMode::Gray => (w, h, w),
+        PixelMode::Lcd if w % 3 == 0 => (w / 3, h, w),
+        PixelMode::LcdV if h % 3 == 0 => (w, h / 3, w),
+        _ => return None,
+    };
+    let pitch = usize::try_from(bitmap.pitch()).ok()?;
+    if width > 4096 || height > 4096 || pitch < row_bytes || bitmap.raw().buffer.is_null() {
+        return None;
+    }
+    // freetype-rs uses an i32 product to construct its buffer slice.
+    bitmap.pitch().checked_mul(bitmap.rows())?;
+    let buffer = bitmap.buffer();
+    let channels = if target == LcdMode::Grayscale { 1 } else { 3 };
+    let mut pixels = Vec::with_capacity(width * height * channels);
+    for y in 0..height {
+        let row = &buffer[y * pitch..y * pitch + row_bytes];
+        if (mode == PixelMode::Lcd && channels == 3)
+            || (mode == PixelMode::Gray && channels == 1 && bitmap.raw().num_grays == 256)
+        {
+            pixels.extend_from_slice(row);
+            continue;
+        }
+        for x in 0..width {
+            let coverage = match mode {
+                PixelMode::Lcd => [row[3 * x], row[3 * x + 1], row[3 * x + 2]],
+                PixelMode::LcdV => {
+                    let i = 3 * y * pitch + x;
+                    [buffer[i], buffer[i + pitch], buffer[i + 2 * pitch]]
+                }
+                PixelMode::Mono => [((row[x / 8] >> (7 - x % 8)) & 1) * 255; 3],
+                PixelMode::Gray2 => [((row[x / 4] >> (6 - 2 * (x % 4))) & 3) * 85; 3],
+                PixelMode::Gray4 => [((row[x / 2] >> (4 - 4 * (x % 2))) & 15) * 17; 3],
+                PixelMode::Gray => {
+                    let max = (i32::from(bitmap.raw().num_grays) - 1).clamp(1, 255) as u16;
+                    [(u16::from(row[x]).min(max) * 255 / max) as u8; 3]
+                }
+                _ => return None,
+            };
+            if channels == 3 {
+                pixels.extend_from_slice(&coverage);
+            } else {
+                pixels.push(
+                    ((u16::from(coverage[0]) + u16::from(coverage[1]) + u16::from(coverage[2])) / 3)
+                        as u8,
+                );
+            }
+        }
+    }
+    Some((width as u32, height as u32, pixels))
+}
+
 /// FreeType font
 #[allow(dead_code)]
 pub struct FtFont {
     library: Arc<Library>,
-    face: freetype::Face,
+    face: freetype::Face<Rc<[u8]>>,
     /// Current font size (pixels)
     size_px: u32,
     /// LCD rendering mode
@@ -264,7 +328,7 @@ pub struct FtFont {
 impl FtFont {
     /// Load from font data
     pub fn from_bytes(
-        data: &[u8],
+        data: super::fontconfig::FontData,
         size_px: u32,
         lcd_mode: LcdMode,
         lcd_filter: LcdFilterMode,
@@ -294,11 +358,8 @@ impl FtFont {
             }
         }
 
-        // freetype-rs requires Rc<Vec<u8>>
-        let font_data: Rc<Vec<u8>> = Rc::new(data.to_vec());
-
         let face = library
-            .new_memory_face(font_data, 0)
+            .new_memory_face2(data.bytes, data.index as isize)
             .map_err(|e| anyhow!("FreeType font loading failed: {:?}", e))?;
 
         // Set pixel size
@@ -359,97 +420,7 @@ impl FtFont {
             return None;
         }
 
-        let bitmap = glyph.bitmap();
-        let metrics = glyph.metrics();
-
-        // Bitmap width (3x wider in LCD mode)
-        let raw_width = bitmap.width() as u32;
-        let raw_height = bitmap.rows() as u32;
-
-        // Divide width by 3 in LCD mode
-        let width = match self.lcd_mode {
-            LcdMode::Grayscale => raw_width,
-            LcdMode::LcdHorizontal => raw_width / 3,
-            LcdMode::LcdVertical => raw_width,
-        };
-
-        let height = match self.lcd_mode {
-            LcdMode::Grayscale => raw_height,
-            LcdMode::LcdHorizontal => raw_height,
-            LcdMode::LcdVertical => raw_height / 3,
-        };
-
-        if width == 0 || height == 0 {
-            // Empty glyph (e.g., space)
-            return Some(FtGlyph {
-                bitmap: vec![],
-                width: 0,
-                height: 0,
-                bearing_x: (metrics.horiBearingX >> 6) as i32,
-                bearing_y: (metrics.horiBearingY >> 6) as i32,
-                advance: (metrics.horiAdvance >> 6) as f32,
-            });
-        }
-
-        // Sanity check: glyph dimensions should be reasonable (< 4096 pixels)
-        // This prevents integer overflow and OOM from malformed fonts
-        const MAX_GLYPH_DIMENSION: u32 = 4096;
-        if width > MAX_GLYPH_DIMENSION || height > MAX_GLYPH_DIMENSION {
-            log::warn!("FreeType: glyph too large ({}x{}), skipping", width, height);
-            return None;
-        }
-
-        // Copy bitmap data
-        let buffer = bitmap.buffer();
-        let pitch = bitmap.pitch().unsigned_abs() as usize;
-
-        let data = match self.lcd_mode {
-            LcdMode::Grayscale => {
-                // R8 format
-                let mut data = Vec::with_capacity((width as usize) * (height as usize));
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        data.push(buffer[y * pitch + x]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdHorizontal => {
-                // RGB format (1 pixel = 3 bytes)
-                let mut data = Vec::with_capacity((width as usize) * (height as usize) * 3);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let idx = y * pitch + x * 3;
-                        data.push(buffer[idx]); // R
-                        data.push(buffer[idx + 1]); // G
-                        data.push(buffer[idx + 2]); // B
-                    }
-                }
-                data
-            }
-            LcdMode::LcdVertical => {
-                // Vertical subpixel (rarely used)
-                let mut data = Vec::with_capacity((width as usize) * (height as usize) * 3);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let y3 = y * 3;
-                        data.push(buffer[y3 * pitch + x]); // R
-                        data.push(buffer[(y3 + 1) * pitch + x]); // G
-                        data.push(buffer[(y3 + 2) * pitch + x]); // B
-                    }
-                }
-                data
-            }
-        };
-
-        Some(FtGlyph {
-            bitmap: data,
-            width,
-            height,
-            bearing_x: (metrics.horiBearingX >> 6) as i32,
-            bearing_y: (metrics.horiBearingY >> 6) as i32,
-            advance: (metrics.horiAdvance >> 6) as f32,
-        })
+        self.extract_glyph_data(glyph)
     }
 
     /// Rasterize with subpixel phase
@@ -502,25 +473,7 @@ impl FtFont {
             return None;
         }
 
-        let bitmap = glyph.bitmap();
-        let metrics = glyph.metrics();
-
-        let raw_width = bitmap.width() as u32;
-        let raw_height = bitmap.rows() as u32;
-
-        let width = match self.lcd_mode {
-            LcdMode::Grayscale => raw_width,
-            LcdMode::LcdHorizontal => raw_width / 3,
-            LcdMode::LcdVertical => raw_width,
-        };
-
-        let height = match self.lcd_mode {
-            LcdMode::Grayscale => raw_height,
-            LcdMode::LcdHorizontal => raw_height,
-            LcdMode::LcdVertical => raw_height / 3,
-        };
-
-        // Reset transform
+        let result = self.extract_glyph_data(glyph);
         unsafe {
             FT_Set_Transform(
                 self.face.raw_mut() as *mut _,
@@ -528,65 +481,7 @@ impl FtFont {
                 std::ptr::null(),
             );
         }
-
-        if width == 0 || height == 0 {
-            return Some(FtGlyph {
-                bitmap: vec![],
-                width: 0,
-                height: 0,
-                bearing_x: (metrics.horiBearingX >> 6) as i32,
-                bearing_y: (metrics.horiBearingY >> 6) as i32,
-                advance: (metrics.horiAdvance >> 6) as f32,
-            });
-        }
-
-        let buffer = bitmap.buffer();
-        let pitch = bitmap.pitch().unsigned_abs() as usize;
-
-        let data = match self.lcd_mode {
-            LcdMode::Grayscale => {
-                let mut data = Vec::with_capacity((width * height) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        data.push(buffer[y * pitch + x]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdHorizontal => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let idx = y * pitch + x * 3;
-                        data.push(buffer[idx]);
-                        data.push(buffer[idx + 1]);
-                        data.push(buffer[idx + 2]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdVertical => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let y3 = y * 3;
-                        data.push(buffer[y3 * pitch + x]);
-                        data.push(buffer[(y3 + 1) * pitch + x]);
-                        data.push(buffer[(y3 + 2) * pitch + x]);
-                    }
-                }
-                data
-            }
-        };
-
-        Some(FtGlyph {
-            bitmap: data,
-            width,
-            height,
-            bearing_x: (metrics.horiBearingX >> 6) as i32,
-            bearing_y: (metrics.horiBearingY >> 6) as i32,
-            advance: (metrics.horiAdvance >> 6) as f32,
-        })
+        result
     }
 
     /// Rasterize directly from glyph ID
@@ -609,82 +504,7 @@ impl FtFont {
             return None;
         }
 
-        let bitmap = glyph.bitmap();
-        let metrics = glyph.metrics();
-
-        let raw_width = bitmap.width() as u32;
-        let raw_height = bitmap.rows() as u32;
-
-        let width = match self.lcd_mode {
-            LcdMode::Grayscale => raw_width,
-            LcdMode::LcdHorizontal => raw_width / 3,
-            LcdMode::LcdVertical => raw_width,
-        };
-
-        let height = match self.lcd_mode {
-            LcdMode::Grayscale => raw_height,
-            LcdMode::LcdHorizontal => raw_height,
-            LcdMode::LcdVertical => raw_height / 3,
-        };
-
-        if width == 0 || height == 0 {
-            return Some(FtGlyph {
-                bitmap: vec![],
-                width: 0,
-                height: 0,
-                bearing_x: (metrics.horiBearingX >> 6) as i32,
-                bearing_y: (metrics.horiBearingY >> 6) as i32,
-                advance: (metrics.horiAdvance >> 6) as f32,
-            });
-        }
-
-        let buffer = bitmap.buffer();
-        let pitch = bitmap.pitch().unsigned_abs() as usize;
-
-        let data = match self.lcd_mode {
-            LcdMode::Grayscale => {
-                let mut data = Vec::with_capacity((width * height) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        data.push(buffer[y * pitch + x]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdHorizontal => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let idx = y * pitch + x * 3;
-                        data.push(buffer[idx]);
-                        data.push(buffer[idx + 1]);
-                        data.push(buffer[idx + 2]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdVertical => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let y3 = y * 3;
-                        data.push(buffer[y3 * pitch + x]);
-                        data.push(buffer[(y3 + 1) * pitch + x]);
-                        data.push(buffer[(y3 + 2) * pitch + x]);
-                    }
-                }
-                data
-            }
-        };
-
-        Some(FtGlyph {
-            bitmap: data,
-            width,
-            height,
-            bearing_x: (metrics.horiBearingX >> 6) as i32,
-            bearing_y: (metrics.horiBearingY >> 6) as i32,
-            advance: (metrics.horiAdvance >> 6) as f32,
-        })
+        self.extract_glyph_data(glyph)
     }
 
     /// Rasterize with synthetic bold (FT_GlyphSlot_Embolden)
@@ -697,7 +517,7 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, false)
     }
 
-    /// Rasterize with synthetic italic (shear transform, tan(12°) ≈ 0.21)
+    /// Rasterize with synthetic italic
     pub fn rasterize_italic(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, false, true)
     }
@@ -725,162 +545,55 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, true)
     }
 
-    /// Internal: rasterize with optional bold/italic transforms
-    /// Note: uses same &self as rasterize()/load_char() — FreeType's C API mutates face
-    /// state through const-appearing pointers (same pattern as freetype-rs's load_char)
     pub fn rasterize_styled(&self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
-
-        // Get face pointer for FFI calls (const-to-mut cast matches freetype-rs pattern)
-        let face_ptr =
-            self.face.raw() as *const freetype::ffi::FT_FaceRec as *mut freetype::ffi::FT_FaceRec;
-
-        // Apply italic shear matrix if needed (must be set before load_char)
-        if italic {
-            // tan(12°) ≈ 0.2126, use 0x3646 in 16.16 fixed-point
-            let matrix = freetype::ffi::FT_Matrix {
-                xx: 0x10000, // 1.0
-                xy: 0x3646,  // tan(12°) ≈ 0.2126
-                yx: 0,
-                yy: 0x10000, // 1.0
-            };
-            unsafe {
-                FT_Set_Transform(face_ptr, &matrix, std::ptr::null());
-            }
-        }
-
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            if italic {
-                unsafe {
-                    FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-                }
-            }
-            return None;
-        }
-
-        // Apply embolden after loading but before rendering
-        if bold {
-            unsafe {
-                let glyph_slot = (*face_ptr).glyph;
-                FT_GlyphSlot_Embolden(glyph_slot);
-            }
-        }
-
-        let glyph = self.face.glyph();
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
-        };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            if italic {
-                unsafe {
-                    FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-                }
-            }
-            return None;
-        }
-
-        let result = self.extract_glyph_data(&glyph);
-
-        // Reset transform
-        if italic {
-            unsafe {
-                FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-            }
-        }
-
-        result
+        self.rasterize_styled_with_phase(ch, SubpixelPhase::Phase0, bold, italic)
     }
 
-    /// Internal: rasterize with phase + optional bold/italic
     fn rasterize_styled_with_phase(
-        &mut self,
+        &self,
         ch: char,
         phase: SubpixelPhase,
         bold: bool,
         italic: bool,
     ) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
-
-        // Build transform combining phase offset and optional italic shear
-        let delta = freetype::ffi::FT_Vector {
-            x: phase.fixed_offset(),
+        self.face.get_char_index(ch as usize).filter(|&index| index != 0)?;
+        let shear = if italic { 0.16 } else { 0.0 };
+        let mut matrix = freetype::Matrix {
+            xx: 0x10000,
+            xy: (shear * 65536.0) as freetype::ffi::FT_Fixed,
+            yx: 0,
+            yy: 0x10000,
+        };
+        // Center the sheared outline within the cell. Ascender and delta are 26.6 values.
+        let ascent = self.face.size_metrics()?.ascender;
+        let mut delta = freetype::Vector {
+            x: phase.fixed_offset() - (shear * ascent as f64 * 0.5).round() as freetype::ffi::FT_Pos,
             y: 0,
         };
-
-        if italic {
-            let matrix = freetype::ffi::FT_Matrix {
-                xx: 0x10000,
-                xy: 0x3646, // tan(12°)
-                yx: 0,
-                yy: 0x10000,
-            };
-            unsafe {
-                FT_Set_Transform(self.face.raw_mut() as *mut _, &matrix, &delta);
-            }
-        } else {
-            unsafe {
-                FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), &delta);
-            }
-        }
-
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
+        self.face.set_transform(&mut matrix, &mut delta);
+        let flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
+        let loaded = self.face.load_char(ch as usize, flags);
+        let face = self.face.raw() as *const _ as freetype::ffi::FT_Face;
+        // FreeType applies the transform during load. Restore it even on failure.
+        unsafe { FT_Set_Transform(face, std::ptr::null(), std::ptr::null()); }
+        loaded.ok()?;
         if bold {
-            unsafe {
-                FT_GlyphSlot_Embolden((*self.face.raw()).glyph);
-            }
+            unsafe { FT_GlyphSlot_Embolden((*face).glyph); }
         }
-
-        let glyph = self.face.glyph();
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
+        let mode = match (italic, self.lcd_mode) {
+            (true, _) | (_, LcdMode::Grayscale) => RenderMode::Normal,
+            (_, LcdMode::LcdHorizontal) => RenderMode::Lcd,
+            (_, LcdMode::LcdVertical) => RenderMode::LcdV,
         };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
+        let glyph = self.face.glyph();
+        glyph.render_glyph(mode).ok()?;
+        let mut result = self.extract_glyph_data(glyph)?;
+        if italic {
+            // The rendered bitmap includes the transform; the outline metrics do not.
+            result.bearing_x = glyph.bitmap_left();
+            result.bearing_y = glyph.bitmap_top();
         }
-
-        let result = self.extract_glyph_data(&glyph);
-
-        // Reset transform
-        unsafe {
-            FT_Set_Transform(
-                self.face.raw_mut() as *mut _,
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-        }
-
-        result
+        Some(result)
     }
 
     /// Extract bitmap data from a rendered glyph slot
@@ -888,74 +601,7 @@ impl FtFont {
         let bitmap = glyph.bitmap();
         let metrics = glyph.metrics();
 
-        let raw_width = bitmap.width() as u32;
-        let raw_height = bitmap.rows() as u32;
-
-        let width = match self.lcd_mode {
-            LcdMode::Grayscale => raw_width,
-            LcdMode::LcdHorizontal => raw_width / 3,
-            LcdMode::LcdVertical => raw_width,
-        };
-        let height = match self.lcd_mode {
-            LcdMode::Grayscale => raw_height,
-            LcdMode::LcdHorizontal => raw_height,
-            LcdMode::LcdVertical => raw_height / 3,
-        };
-
-        if width == 0 || height == 0 {
-            return Some(FtGlyph {
-                bitmap: vec![],
-                width: 0,
-                height: 0,
-                bearing_x: (metrics.horiBearingX >> 6) as i32,
-                bearing_y: (metrics.horiBearingY >> 6) as i32,
-                advance: (metrics.horiAdvance >> 6) as f32,
-            });
-        }
-
-        const MAX_GLYPH_DIMENSION: u32 = 4096;
-        if width > MAX_GLYPH_DIMENSION || height > MAX_GLYPH_DIMENSION {
-            return None;
-        }
-
-        let buffer = bitmap.buffer();
-        let pitch = bitmap.pitch().unsigned_abs() as usize;
-
-        let data = match self.lcd_mode {
-            LcdMode::Grayscale => {
-                let mut data = Vec::with_capacity((width * height) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        data.push(buffer[y * pitch + x]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdHorizontal => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let idx = y * pitch + x * 3;
-                        data.push(buffer[idx]);
-                        data.push(buffer[idx + 1]);
-                        data.push(buffer[idx + 2]);
-                    }
-                }
-                data
-            }
-            LcdMode::LcdVertical => {
-                let mut data = Vec::with_capacity((width * height * 3) as usize);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let y3 = y * 3;
-                        data.push(buffer[y3 * pitch + x]);
-                        data.push(buffer[(y3 + 1) * pitch + x]);
-                        data.push(buffer[(y3 + 2) * pitch + x]);
-                    }
-                }
-                data
-            }
-        };
+        let (width, height, data) = unpack_bitmap(&bitmap, self.lcd_mode)?;
 
         Some(FtGlyph {
             bitmap: data,
@@ -992,5 +638,27 @@ impl FtFont {
     /// Get LCD mode
     pub fn lcd_mode(&self) -> LcdMode {
         self.lcd_mode
+    }
+}
+
+#[cfg(test)]
+mod bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn packed_mono_glyph_expands_to_lcd_pixels() {
+        let mut data = [0b10101010u8, 0, 0b01010101, 0];
+        let mut raw: freetype::ffi::FT_Bitmap = unsafe { std::mem::zeroed() };
+        raw.rows = 2;
+        raw.width = 8;
+        raw.pitch = 2;
+        raw.buffer = data.as_mut_ptr();
+        raw.pixel_mode = freetype::ffi::FT_PIXEL_MODE_MONO as _;
+        let bitmap = unsafe { freetype::Bitmap::from_raw(&raw) };
+        let (width, height, pixels) = unpack_bitmap(&bitmap, LcdMode::LcdHorizontal).unwrap();
+        assert_eq!((width, height), (8, 2));
+        for (i, rgb) in pixels.chunks_exact(3).enumerate() {
+            assert_eq!(rgb, &[if (i % 8 + i / 8) % 2 == 0 { 255 } else { 0 }; 3]);
+        }
     }
 }

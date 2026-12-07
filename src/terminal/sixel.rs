@@ -71,8 +71,8 @@ pub struct SixelDecoder {
     /// Currently selected color index
     current_color: u8,
     /// Pixel buffer (palette indices)
-    /// Unpainted pixels are 255 (treated as transparent)
-    pixels: Vec<u8>,
+    /// Unpainted pixels are 256 (treated as transparent)
+    pixels: Vec<u16>,
     /// Current image width
     width: u32,
     /// Current image height
@@ -161,7 +161,7 @@ impl SixelDecoder {
             }
             b'-' => {
                 // Graphics newline (Y+=6, X=0)
-                self.y += 1;
+                self.y = (self.y + 1).min(MAX_IMAGE_DIMENSION);
                 self.x = 0;
             }
             b'"' => {
@@ -186,7 +186,9 @@ impl SixelDecoder {
     fn handle_color(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' | b';' => {
-                self.param_buf.push(byte as char);
+                if self.param_buf.len() < 64 {
+                    self.param_buf.push(byte as char);
+                }
             }
             _ => {
                 // Command end, parse and apply
@@ -213,7 +215,9 @@ impl SixelDecoder {
     fn handle_rle(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' => {
-                self.param_buf.push(byte as char);
+                if self.param_buf.len() < 64 {
+                    self.param_buf.push(byte as char);
+                }
             }
             _ => {
                 // Count finalized
@@ -233,7 +237,9 @@ impl SixelDecoder {
     fn handle_raster_attr(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' | b';' => {
-                self.param_buf.push(byte as char);
+                if self.param_buf.len() < 64 {
+                    self.param_buf.push(byte as char);
+                }
             }
             _ => {
                 self.parse_raster_attr();
@@ -271,25 +277,11 @@ impl SixelDecoder {
             let py: u32 = parts[3].parse().unwrap_or(0);
             let pz: u32 = parts[4].parse().unwrap_or(0);
 
-            let (r, g, b) = match pu {
-                1 => {
-                    // HLS color space (0-360, 0-100, 0-100)
-                    hls_to_rgb(px, py, pz)
-                }
-                2 => {
-                    // RGB color space (0-100%)
-                    let r = (px * 255 / 100).min(255) as u8;
-                    let g = (py * 255 / 100).min(255) as u8;
-                    let b = (pz * 255 / 100).min(255) as u8;
-                    (r, g, b)
-                }
-                _ => {
-                    // Default: interpret as RGB
-                    let r = (px * 255 / 100).min(255) as u8;
-                    let g = (py * 255 / 100).min(255) as u8;
-                    let b = (pz * 255 / 100).min(255) as u8;
-                    (r, g, b)
-                }
+            let (r, g, b) = if pu == 1 {
+                hls_to_rgb(px.min(360), py.min(100), pz.min(100))
+            } else {
+                let channel = |v: u32| (v.min(100) * 255 / 100) as u8;
+                (channel(px), channel(py), channel(pz))
             };
 
             self.palette[color_idx as usize] = (r, g, b);
@@ -328,6 +320,10 @@ impl SixelDecoder {
     fn draw_sixel(&mut self, pattern: u8, count: u32) {
         let py_base = self.y * 6;
         let max_py = py_base + 5;
+        if py_base >= MAX_IMAGE_DIMENSION {
+            return;
+        }
+        let count = count.min(MAX_IMAGE_DIMENSION.saturating_sub(self.x));
         let max_x = self.x + count;
         // Single ensure_size for the entire run
         self.ensure_size(max_x, max_py + 1);
@@ -335,14 +331,14 @@ impl SixelDecoder {
         let color = self.current_color;
         let pixels = &mut self.pixels;
         let len = pixels.len();
-        for _ in 0..count {
+        for _ in 0..count.min(w.saturating_sub(self.x)) {
             let px = self.x;
             if pattern != 0 {
                 for bit in 0u32..6 {
                     if (pattern >> bit) & 1 != 0 {
                         let idx = ((py_base + bit) * w + px) as usize;
                         if idx < len {
-                            pixels[idx] = color;
+                            pixels[idx] = u16::from(color);
                         }
                     }
                 }
@@ -364,7 +360,7 @@ impl SixelDecoder {
 
         // Check total buffer size (use checked_mul to prevent overflow)
         match (target_w as usize).checked_mul(target_h as usize) {
-            Some(size) if size <= MAX_PIXEL_BUFFER_SIZE => {}
+            Some(size) if size <= MAX_PIXEL_BUFFER_SIZE / 4 => {}
             _ => {
                 warn!(
                     "Sixel: image size {}x{} exceeds buffer limit, ignoring",
@@ -378,10 +374,10 @@ impl SixelDecoder {
             // Initialize
             self.width = target_w;
             self.height = target_h;
-            self.pixels = vec![255; (target_w * target_h) as usize];
+            self.pixels = vec![256; (target_w * target_h) as usize];
         } else {
             // Resize while preserving existing data
-            let mut new_pixels = vec![255u8; (target_w * target_h) as usize];
+            let mut new_pixels = vec![256u16; (target_w * target_h) as usize];
             for row in 0..self.height {
                 let src_start = (row * self.width) as usize;
                 let src_end = src_start + self.width as usize;
@@ -421,14 +417,9 @@ impl SixelDecoder {
 
         // Convert palette indices to RGBA — pre-build a 256-entry RGBA LUT
         // so the inner loop is a single indexed copy per pixel.
-        let mut lut = [[0u8; 4]; 256];
-        for (i, entry) in lut.iter_mut().enumerate() {
-            if i == 255 {
-                *entry = [0, 0, 0, 0]; // transparent
-            } else {
-                let (r, g, b) = self.palette[i];
-                *entry = [r, g, b, 255];
-            }
+        let mut lut = [[0u8; 4]; 257];
+        for (entry, &(r, g, b)) in lut.iter_mut().zip(&self.palette) {
+            *entry = [r, g, b, 255];
         }
         let mut data = vec![0u8; rgba_size];
         for (i, &idx) in self.pixels.iter().enumerate() {
@@ -513,6 +504,16 @@ mod tests {
         assert_eq!(img.height, 6);
         // First pixel is red
         assert_eq!(&img.data[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn palette_255_and_transparent_pixel_are_distinct() {
+        let mut decoder = SixelDecoder::new();
+        for &byte in b"#255;2;100;0;0@?" {
+            decoder.push(byte);
+        }
+        let image = decoder.finish(1).unwrap();
+        assert_eq!(&image.data[..8], &[255, 0, 0, 255, 0, 0, 0, 0]);
     }
 
     #[test]

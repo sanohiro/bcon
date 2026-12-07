@@ -17,7 +17,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::sync::mpsc;
+use std::os::unix::net::UnixDatagram;
 
 /// Application settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ pub struct FontConfig {
 pub struct PathConfig {
     /// Screenshot save directory
     pub screenshot_dir: String,
-    /// Clipboard file path
+    /// Optional private clipboard file for unprivileged sessions (empty uses memory)
     pub clipboard_file: String,
 }
 
@@ -511,18 +511,10 @@ impl Default for FontConfig {
 
 impl Default for PathConfig {
     fn default() -> Self {
-        // Clipboard path is unique per instance
-        let pid = std::process::id();
-        let clipboard_file = if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            format!("{}/bcon_clipboard_{}", runtime_dir, pid)
-        } else {
-            format!("/tmp/bcon_clipboard_{}", pid)
-        };
-
         Self {
             // Use ~ to be expanded at runtime based on the logged-in user
             screenshot_dir: "~".to_string(),
-            clipboard_file,
+            clipboard_file: String::new(),
         }
     }
 }
@@ -544,7 +536,7 @@ impl AppearanceConfig {
     /// Parse hex color string (RRGGBB) to normalized RGB tuple (0.0-1.0)
     pub fn parse_hex_color(hex: &str) -> (f32, f32, f32) {
         let hex = hex.trim_start_matches('#');
-        if hex.len() >= 6 {
+        if hex.get(..6).is_some_and(str::is_ascii) {
             if let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -610,7 +602,7 @@ impl ColorsConfig {
     /// Parse hex color string to [f32; 4] RGBA
     fn parse_color(hex: &str) -> [f32; 4] {
         let hex = hex.trim_start_matches('#');
-        if hex.len() >= 6 {
+        if hex.get(..6).is_some_and(str::is_ascii) {
             if let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -677,20 +669,17 @@ impl Default for NotificationConfig {
 #[serde(default)]
 pub struct SecurityConfig {
     /// Allow Kitty graphics protocol remote file/shm transfers (t=f, t=t, t=s).
-    /// Default: true (matches kitty's default behavior).
-    /// When enabled, temp file paths are restricted to /tmp/ and /dev/shm/.
-    /// Set to false to restrict to direct base64 transfer (t=d) only.
-    ///
-    /// NOTE: bcon runs as root for DRM access, so t=f can read any file.
-    /// This is the same trust model as kitty/foot/other terminal emulators.
-    /// If you want to harden against malicious escape sequences, set to false.
+    /// Opt-in for unprivileged sessions. Root accepts direct transfers only.
     pub allow_kitty_remote: bool,
+    /// Allow applications to query the current clipboard using OSC 52.
+    pub allow_clipboard_read: bool,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            allow_kitty_remote: true,
+            allow_kitty_remote: false,
+            allow_clipboard_read: false,
         }
     }
 }
@@ -1088,50 +1077,21 @@ impl Config {
         let mut merged: toml::Value = toml::Value::try_from(&default_cfg)
             .expect("Config::default must serialize cleanly");
 
-        if system.exists() {
-            match parse_layer(system) {
-                Ok(v) => {
-                    info!("Loaded system layer: {}", system.display());
-                    merge_value(&mut merged, v);
-                }
-                Err(e) => warn!(
-                    "Skipping malformed system layer {}: {}",
-                    system.display(),
-                    e
-                ),
-            }
-        } else {
-            warn!(
-                "System config not found at {}. Running with builtin defaults only. \
-                 If you installed bcon via a package manager, please reinstall. \
-                 Otherwise create it with: sudo bcon --init-config=system",
-                system.display()
-            );
-        }
-
-        if let Some(user) = user {
-            if user.exists() {
-                match parse_layer(user) {
-                    Ok(v) => {
-                        info!("Loaded user layer: {}", user.display());
-                        merge_value(&mut merged, v);
-                    }
-                    Err(e) => warn!(
-                        "Skipping malformed user layer {}: {}",
-                        user.display(),
-                        e
-                    ),
-                }
+        let mut result = default_cfg;
+        for path in Some(system).into_iter().chain(user) {
+            if !path.exists() { continue; }
+            let layer = parse_layer(path).and_then(|value| {
+                let mut candidate = merged.clone();
+                merge_value(&mut candidate, value);
+                let config = candidate.clone().try_into::<Config>()?;
+                Ok((candidate, config))
+            });
+            match layer {
+                Ok((value, config)) => { merged = value; result = config; }
+                Err(e) => warn!("Skipping invalid configuration {}: {e}", path.display()),
             }
         }
-
-        merged.try_into::<Config>().unwrap_or_else(|e| {
-            warn!(
-                "Merged config failed to coerce ({}); falling back to builtin.",
-                e
-            );
-            default_cfg
-        })
+        result
     }
 
     /// Serialize `Config::default()` to a TOML string suitable for installation
@@ -1168,6 +1128,7 @@ impl Config {
     pub fn write_config_with_preset(
         target: &WriteTarget,
         presets: &[&str],
+        overwrite: bool,
     ) -> Result<PathBuf> {
         let config_path = match target {
             WriteTarget::System => {
@@ -1233,7 +1194,7 @@ impl Config {
 
             // Main monospace font
             match finder.as_ref().and_then(|f| f.find_monospace()) {
-                Some(m) => lines.push(format!("main = \"{}\"", m.family)),
+                Some(m) => lines.push(format!("main = {}", toml::Value::String(m.family))),
                 None => lines.push("# main = \"\"                    # Monospace font name or path (e.g. \"FiraCode\")".to_string()),
             }
 
@@ -1244,19 +1205,19 @@ impl Config {
                 .map(|m| m.family)
                 .or_else(detect_nerd_font_path);
             match nerd_font {
-                Some(name) => lines.push(format!("symbols = \"{}\"", name)),
+                Some(name) => lines.push(format!("symbols = {}", toml::Value::String(name))),
                 None => lines.push("# symbols = \"\"                 # Nerd Font for icons (e.g. \"Hack Nerd Font Mono\")".to_string()),
             }
 
             // CJK font
             match finder.as_ref().and_then(|f| f.find_cjk()) {
-                Some(m) => lines.push(format!("cjk = \"{}\"", m.family)),
+                Some(m) => lines.push(format!("cjk = {}", toml::Value::String(m.family))),
                 None => lines.push("# cjk = \"\"                     # CJK font for Japanese/Chinese/Korean (e.g. \"Noto Sans CJK JP\")".to_string()),
             }
 
             // Emoji font
             match finder.as_ref().and_then(|f| f.find_emoji()) {
-                Some(m) => lines.push(format!("emoji = \"{}\"", m.family)),
+                Some(m) => lines.push(format!("emoji = {}", toml::Value::String(m.family))),
                 None => lines.push("# emoji = \"\"                   # Color emoji font (e.g. \"Noto Color Emoji\")".to_string()),
             }
 
@@ -1275,6 +1236,8 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
             String::new()
         };
 
+        let config_path_display = config_path_display.replace(['\n', '\r'], " ");
+        let preset_name = preset_name.replace(['\n', '\r'], " ");
         let template = format!(
             r#"# bcon configuration file
 # Config path: {config_path_display}
@@ -1450,14 +1413,29 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 "#
         );
 
-        std::fs::write(&config_path, template)?;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let parent = config_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let existing = match std::fs::symlink_metadata(&config_path) {
+            Ok(meta) => {
+                anyhow::ensure!(overwrite && meta.is_file(), "Target exists or is not a regular file");
+                Some(meta.permissions().mode() & 0o777)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(template.as_bytes())?;
+        let mode = existing.unwrap_or(if matches!(target, WriteTarget::System) { 0o644 } else { 0o600 });
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
+        if overwrite { file.persist(&config_path)?; } else { file.persist_noclobber(&config_path)?; }
         Ok(config_path)
     }
 
     /// Write default config to file
     #[allow(dead_code)]
     pub fn write_default_config() -> Result<PathBuf> {
-        Self::write_config_with_preset(&WriteTarget::User, &[])
+        Self::write_config_with_preset(&WriteTarget::User, &[], false)
     }
 
     /// Get the config file path for a given write target (without writing).
@@ -1511,7 +1489,7 @@ fn fix_float_precision(content: &str) -> String {
 #[allow(dead_code)]
 pub fn parse_color(hex: &str) -> [f32; 4] {
     let hex = hex.trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return [1.0, 1.0, 1.0, 1.0]; // Default: white
     }
 
@@ -1557,15 +1535,16 @@ pub struct ParsedKeybind {
 impl ParsedKeybind {
     pub fn parse(s: &str) -> Self {
         let lowercase = s.to_lowercase();
-        let parts: Vec<&str> = lowercase.split('+').collect();
+        let parts = lowercase.split('+').map(str::trim);
         let mut result = Self::default();
 
-        for part in &parts {
-            match *part {
+        for part in parts {
+            match part {
                 "ctrl" | "control" => result.ctrl = true,
                 "shift" => result.shift = true,
                 "alt" => result.alt = true,
-                other => result.key = other.to_string(),
+                other if !other.is_empty() && result.key.is_empty() => result.key = other.to_owned(),
+                _ => { warn!("Invalid key binding: {s}"); return Self::default(); }
             }
         }
 
@@ -1667,14 +1646,23 @@ impl ParsedKeybind {
 #[cfg(target_os = "linux")]
 pub struct ConfigWatcher {
     _watcher: RecommendedWatcher,
-    rx: mpsc::Receiver<()>,
+    rx: UnixDatagram,
 }
 
 #[cfg(target_os = "linux")]
 impl ConfigWatcher {
+    pub fn loaded_layers() -> Vec<Self> {
+        let mut paths = vec![PathBuf::from(Config::SYSTEM_CONFIG_PATH)];
+        paths.extend(default_config_path());
+        if let Some(path) = std::env::var_os("BCON_CONFIG") { paths.push(path.into()); }
+        paths.into_iter().filter_map(|path| Self::new(&path).ok()).collect()
+    }
+
     /// Start watching config file
     pub fn new(config_path: &Path) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = UnixDatagram::pair()?;
+        tx.set_nonblocking(true)?;
+        rx.set_nonblocking(true)?;
         // notify emits absolute paths, including when BCON_CONFIG was relative.
         // Preserve symlink names so atomic replacement still matches this path.
         let config_path = if config_path.is_absolute() {
@@ -1689,15 +1677,15 @@ impl ConfigWatcher {
                 // The parent directory is watched to catch atomic renames, but
                 // changes to sibling files must not reload the config. In
                 // particular, a log in that directory would feed back forever.
-                if !event.paths.iter().any(|path| path == &watched_config) {
+                if !event.paths.iter().any(|path| watched_config.starts_with(path)) {
                     return;
                 }
                 // Detect Modify, Create, and Rename events
                 // (editors often save by writing to temp file then rename)
                 use notify::EventKind;
                 match event.kind {
-                    EventKind::Modify(_) | EventKind::Create(_) => {
-                        let _ = tx.send(());
+                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
+                        let _ = tx.send(&[1]);
                     }
                     _ => {}
                 }
@@ -1706,7 +1694,9 @@ impl ConfigWatcher {
 
         // Watch the parent directory to catch rename operations
         let watch_path = config_path.parent().unwrap_or(&config_path);
-        watcher.watch(watch_path, RecursiveMode::NonRecursive)?;
+        let existing = watch_path.ancestors().find(|p| p.is_dir())
+            .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
+        watcher.watch(existing, RecursiveMode::NonRecursive)?;
 
         Ok(Self {
             _watcher: watcher,
@@ -1714,10 +1704,14 @@ impl ConfigWatcher {
         })
     }
 
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.rx)
+    }
+
     /// Check if config file was modified (non-blocking)
     pub fn check_reload(&self) -> bool {
         let mut changed = false;
-        while self.rx.try_recv().is_ok() {
+        while self.rx.recv(&mut [0]).is_ok() {
             changed = true;
         }
         changed
@@ -2004,6 +1998,31 @@ lcd_weights = [10, 20, 30, 40, 50]
             cfg.terminal.scrollback_lines, default_terminal.scrollback_lines,
             "terminal.scrollback_lines must fall back to builtin default"
         );
+    }
+
+    #[test]
+    fn a_valid_toml_layer_with_wrong_types_preserves_system_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&system, "[font]\nsize = 20").unwrap();
+        std::fs::write(&user, "[font]\nsize = false").unwrap();
+        assert_eq!(Config::load_layered_from_paths(&system, Some(&user)).font.size, 20.0);
+    }
+
+    #[test]
+    fn config_generation_respects_existing_contents_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let target = WriteTarget::Path(path.clone());
+        std::fs::write(&path, "existing").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(Config::write_config_with_preset(&target, &[], false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+        Config::write_config_with_preset(&target, &[], true).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(std::fs::read_to_string(path).unwrap().parse::<toml::Table>().is_ok());
     }
 
     #[test]

@@ -12,13 +12,8 @@ exec > >(systemd-cat -t bcon-session) 2>&1
 echo "Starting bcon session for user $USER"
 
 # Ensure we have a valid XDG_RUNTIME_DIR
-if [ -z "$XDG_RUNTIME_DIR" ]; then
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-fi
-
-# Start fcitx5 for Japanese input (if available)
-if command -v fcitx5 &> /dev/null; then
-    fcitx5 -d &
 fi
 
 # Execute bcon

@@ -277,7 +277,7 @@ pub struct KittyParams {
     // Animation parameters
     /// Frame number (r) - 1-based frame index
     pub frame_number: u32,
-    /// Other frame number (x) - for compose: destination frame
+    /// Other frame number (c) - for compose: destination frame
     pub other_frame_number: u32,
     /// Frame gap (z) - milliseconds between frames
     pub gap: i32,
@@ -325,6 +325,8 @@ pub struct KittyDecoder {
     params: KittyParams,
     /// Whether this is the first chunk
     first_chunk: bool,
+    last_chunk: std::time::Instant,
+    discard: bool,
 }
 
 impl KittyDecoder {
@@ -333,18 +335,33 @@ impl KittyDecoder {
             payload_buffer: Vec::new(),
             params: KittyParams::default(),
             first_chunk: true,
+            last_chunk: std::time::Instant::now(),
+            discard: false,
+        }
+    }
+
+    /// Release an abandoned transfer. Keep its state until the final chunk so
+    /// a delayed suffix cannot be published as a complete image.
+    pub fn expire(&mut self, now: std::time::Instant) {
+        if !self.discard
+            && now.duration_since(self.last_chunk) >= std::time::Duration::from_secs(60)
+        {
+            self.discard = true;
+            self.payload_buffer = Vec::new();
         }
     }
 
     /// Process APC sequence
     /// Returns: (completion flag, response)
     pub fn process(&mut self, data: &[u8]) -> (bool, Option<Vec<u8>>) {
+        self.last_chunk = std::time::Instant::now();
         // Parse data after 'G'
         // Format: key=value,key=value,...;base64data
 
         let data_str = match std::str::from_utf8(data) {
             Ok(s) => s,
             Err(_) => {
+                self.discard = true;
                 warn!("Kitty: invalid UTF-8 in APC");
                 return (true, None);
             }
@@ -380,7 +397,7 @@ impl KittyDecoder {
         // NOT concatenate raw base64 across chunks (that would drop the
         // leftover bits of each chunk's final group into the next chunk's
         // bitstream and shift the decoded output).
-        if !payload.is_empty() {
+        if !self.discard && !payload.is_empty() {
             let decoded = match base64_decode(payload.as_bytes()) {
                 Some(d) => d,
                 None => Vec::new(), // base64_decode is lenient, shouldn't reach here
@@ -388,8 +405,10 @@ impl KittyDecoder {
             if self.payload_buffer.len() + decoded.len() <= MAX_IMAGE_DATA_SIZE {
                 self.payload_buffer.extend_from_slice(&decoded);
             } else {
+                self.payload_buffer = Vec::new();
+                self.discard = true;
                 warn!(
-                    "Kitty: image data exceeds {}MB limit, truncating",
+                    "Kitty: image data exceeds {}MB limit, discarding transfer",
                     MAX_IMAGE_DATA_SIZE / 1024 / 1024
                 );
             }
@@ -479,7 +498,10 @@ impl KittyDecoder {
                         self.params.y = value.parse().unwrap_or(0);
                     }
                     "c" => {
-                        self.params.cols = value.parse().unwrap_or(0);
+                        let v = value.parse().unwrap_or(0);
+                        self.params.cols = v;
+                        self.params.base_frame = v;
+                        self.params.other_frame_number = v;
                     }
                     "r" => {
                         // r = rows for placement, frame_number for animation
@@ -531,21 +553,7 @@ impl KittyDecoder {
                     "V" => {
                         self.params.rel_v = value.parse().unwrap_or(0);
                     }
-                    _ => {
-                        // For animation, 'c' also means other_frame_number
-                        if key == "c" {
-                            let v = value.parse().unwrap_or(0);
-                            self.params.cols = v;
-                            self.params.base_frame = v;
-                            self.params.other_frame_number = v;
-                        } else if key == "v" {
-                            let v = value.parse().unwrap_or(0);
-                            self.params.height = v;
-                            self.params.loop_count = v;
-                        } else {
-                            trace!("Kitty: unknown param {}={}", key, value);
-                        }
-                    }
+                    _ => trace!("Kitty: unknown param {}={}", key, value),
                 }
             }
         }
@@ -554,6 +562,9 @@ impl KittyDecoder {
     /// Decode complete, generate result based on action
     /// allow_remote: if false, reject File/TempFile/SharedMemory transfers
     pub fn finish(self, next_id: u32, allow_remote: bool) -> Result<KittyDecodeResult, String> {
+        if self.discard {
+            return Err("image transfer expired or exceeds memory limit".into());
+        }
         let params = self.params;
         let id = if params.id != 0 { params.id } else { next_id };
 
@@ -577,8 +588,8 @@ impl KittyDecoder {
                     src_y: params.frame_y,
                     dst_x: params.x,
                     dst_y: params.y,
-                    width: params.width,
-                    height: params.height,
+                    width: params.src_w,
+                    height: params.src_h,
                     compose_mode: params.compose_mode,
                 }));
             }
@@ -612,8 +623,8 @@ impl KittyDecoder {
                 frame_number: params.frame_number,
                 width,
                 height,
-                x: params.frame_x,
-                y: params.frame_y,
+                x: params.x,
+                y: params.y,
                 gap: if params.gap > 0 {
                     params.gap as u32
                 } else {
@@ -621,7 +632,7 @@ impl KittyDecoder {
                 }, // default 40ms
                 data: rgba,
                 base_frame: params.base_frame,
-                compose_mode: params.compose_mode,
+                compose_mode: u8::from(params.frame_x == 1),
                 bgcolor: params.bgcolor,
             }));
         }
@@ -655,6 +666,96 @@ impl KittyDecoder {
     }
 }
 
+fn read_image_file(path: &str) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    read_regular_image(&file)
+}
+
+fn read_regular_image(file: &std::fs::File) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_DATA_SIZE as u64 {
+        return Err("expected a regular image file within the size limit".into());
+    }
+    let mut data = Vec::new();
+    file.take(MAX_IMAGE_DATA_SIZE as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > MAX_IMAGE_DATA_SIZE {
+        return Err("image file exceeds size limit".into());
+    }
+    Ok(data)
+}
+
+// Anchor every directory lookup and the eventual unlink to the approved tree.
+fn read_temp_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Component;
+
+    let (base, relative) = ["/tmp", "/dev/shm"]
+        .into_iter()
+        .find_map(|base| path.strip_prefix(base).ok().map(|tail| (base, tail)))
+        .ok_or("temporary image is outside a temporary directory")?;
+    let mut dir: OwnedFd = std::fs::File::open(base).map_err(|e| e.to_string())?.into();
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+    let mut parts = relative.components().peekable();
+    while let Some(Component::Normal(name)) = parts.next() {
+        if parts.peek().is_some() {
+            let raw = openat(
+                dir.as_raw_fd(),
+                name,
+                flags | OFlag::O_DIRECTORY,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?;
+            dir = unsafe { OwnedFd::from_raw_fd(raw) };
+        } else {
+            let raw = openat(
+                dir.as_raw_fd(),
+                name,
+                flags | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?;
+            let file = unsafe { std::fs::File::from_raw_fd(raw) };
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata().map_err(|e| e.to_string())?;
+            let data = read_regular_image(&file)?;
+            let uid = nix::unistd::Uid::effective().as_raw();
+            let parent = nix::sys::stat::fstat(dir.as_raw_fd()).map_err(|e| e.to_string())?;
+            let protected_parent = (parent.st_uid == uid || parent.st_uid == 0)
+                && (parent.st_mode & 0o022 == 0 || parent.st_mode & libc::S_ISVTX != 0);
+            if !path.to_string_lossy().contains("tty-graphics-protocol")
+                || opened.uid() != uid
+                || !protected_parent
+            {
+                return Ok(data);
+            }
+            let current = nix::sys::stat::fstatat(
+                dir.as_raw_fd(),
+                name,
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .map_err(|e| e.to_string())?;
+            if current.st_dev == opened.dev() && current.st_ino == opened.ino() {
+                unlinkat(Some(dir.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(data);
+        }
+    }
+    Err("invalid temporary image path".into())
+}
+
 /// Load data from transmission medium
 /// allow_remote: if false, reject File/TempFile/SharedMemory (only Direct allowed)
 fn load_data_from_transmission(
@@ -662,6 +763,9 @@ fn load_data_from_transmission(
     raw_data: Vec<u8>,
     allow_remote: bool,
 ) -> Result<Vec<u8>, String> {
+    if transmission != KittyTransmission::Direct && nix::unistd::Uid::effective().is_root() {
+        return Err("file and shared memory transfers require an unprivileged bcon".into());
+    }
     match transmission {
         KittyTransmission::Direct => Ok(raw_data),
         KittyTransmission::File => {
@@ -673,16 +777,7 @@ fn load_data_from_transmission(
             let path = String::from_utf8(raw_data).map_err(|_| "invalid file path encoding")?;
             let path = path.trim();
             info!("Kitty: reading image from file: {}", path);
-            let data = std::fs::read(path)
-                .map_err(|e| format!("failed to read file '{}': {}", path, e))?;
-            if data.len() > MAX_IMAGE_DATA_SIZE {
-                return Err(format!(
-                    "file too large: {} bytes (max {})",
-                    data.len(),
-                    MAX_IMAGE_DATA_SIZE
-                ));
-            }
-            Ok(data)
+            read_image_file(path)
         }
         KittyTransmission::TempFile => {
             if !allow_remote {
@@ -693,40 +788,7 @@ fn load_data_from_transmission(
             let path =
                 String::from_utf8(raw_data).map_err(|_| "invalid temp file path encoding")?;
             let path = path.trim();
-            // Validate canonical path is under /tmp/ or /dev/shm/ (prevent symlink traversal)
-            match std::fs::canonicalize(path) {
-                Ok(canonical) => {
-                    let canonical_str = canonical.to_string_lossy();
-                    if !canonical_str.starts_with("/tmp/")
-                        && !canonical_str.starts_with("/dev/shm/")
-                    {
-                        return Err(format!(
-                            "temp file path '{}' (resolved: {}) not under /tmp/ or /dev/shm/",
-                            path, canonical_str
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "failed to resolve temp file path '{}': {}",
-                        path, e
-                    ));
-                }
-            }
-            info!("Kitty: reading image from temp file: {}", path);
-            let data = std::fs::read(path)
-                .map_err(|e| format!("failed to read temp file '{}': {}", path, e))?;
-            if let Err(e) = std::fs::remove_file(path) {
-                warn!("Kitty: failed to remove temp file '{}': {}", path, e);
-            }
-            if data.len() > MAX_IMAGE_DATA_SIZE {
-                return Err(format!(
-                    "temp file too large: {} bytes (max {})",
-                    data.len(),
-                    MAX_IMAGE_DATA_SIZE
-                ));
-            }
-            Ok(data)
+            read_temp_image(std::path::Path::new(path))
         }
         KittyTransmission::SharedMemory => {
             if !allow_remote {
@@ -743,6 +805,14 @@ fn load_data_from_transmission(
 }
 
 /// Decode image data according to format
+fn rgba_size(width: u32, height: u32) -> Result<usize, String> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > (MAX_IMAGE_DATA_SIZE / 4) as u64 {
+        return Err("image dimensions exceed RGBA limit".into());
+    }
+    Ok(pixels as usize * 4)
+}
+
 fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
     match params.format {
         KittyFormat::Png => decode_png(&data),
@@ -761,10 +831,7 @@ fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, V
             if w == 0 || h == 0 {
                 return Err("missing width/height for RGBA".to_string());
             }
-            let expected_size = (w as usize)
-                .checked_mul(h as usize)
-                .and_then(|wh| wh.checked_mul(4))
-                .ok_or_else(|| "RGBA dimensions too large".to_string())?;
+            let expected_size = rgba_size(w, h)?;
             let mut data = data;
             if data.len() != expected_size {
                 trace!(
@@ -872,6 +939,14 @@ fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .with_guessed_format()
         .map_err(|e| format!("PNG format error: {}", e))?;
 
+    let format = reader.format().ok_or("unknown image format")?;
+    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    rgba_size(w, h)?;
+    let mut reader = ImageReader::with_format(Cursor::new(&data), format);
+    let mut limits = image::io::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_DATA_SIZE as u64);
+    reader.limits(limits);
+
     let img = reader
         .decode()
         .map_err(|e| format!("PNG decode error: {}", e))?;
@@ -897,10 +972,8 @@ fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Convert RGB to RGBA
 fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|wh| wh.checked_mul(3))
-        .ok_or_else(|| "RGB dimensions too large".to_string())?;
+    let output_size = rgba_size(width, height)?;
+    let expected = output_size / 4 * 3;
     // Tolerate minor size differences — base64 chunk boundaries or
     // mpv version quirks can cause a few hundred bytes of drift.
     // Use whichever is smaller to avoid out-of-bounds reads.
@@ -923,7 +996,7 @@ fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> 
         rgba.push(255);
     }
     // Pad to expected RGBA size if data was short
-    rgba.resize(width as usize * height as usize * 4, 0);
+    rgba.resize(output_size, 0);
     Ok(rgba)
 }
 
@@ -1106,6 +1179,17 @@ mod tests {
             KittyDecodeResult::Image(image) => assert_eq!(image.data, rgba),
             _ => panic!("expected Image result"),
         }
+    }
+
+    #[test]
+    fn idle_chunked_transfer_releases_payload() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=T,f=32,s=1,v=1,m=1;AQI=");
+        assert_eq!(decoder.payload_buffer.len(), 2);
+        decoder.expire(decoder.last_chunk + std::time::Duration::from_secs(61));
+        assert_eq!(decoder.payload_buffer.capacity(), 0);
+        assert!(decoder.process(b"m=0;AwQ=").0);
+        assert!(decoder.finish(1, false).is_err());
     }
 
     /// Reproduces the mpv v0.40.0 bug from issue #7: RGB data is slightly

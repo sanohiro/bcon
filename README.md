@@ -67,7 +67,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Mouse Support**: Selection, wheel scroll, button events (X10/SGR/URXVT/SGR-Pixels protocols); Shift+drag selects even when an app captures the mouse
 - **Touchpad Support**: Tap-to-click, natural scroll, disable-while-typing (via libinput)
 - **Touchpad Gestures**: Pinch-to-zoom font size, 3-finger swipe for tab switching
-- **OSC 52 Clipboard**: Apps can read/write clipboard via escape sequences
+- **OSC 52 Clipboard**: Apps can copy text. Clipboard queries require `security.allow_clipboard_read = true`.
 - **Bracketed Paste**: Secure paste mode support
 - **Colored Underlines**: SGR 58/59 colored underline with 5 styles (single, double, curly, dotted, dashed)
 - **Synchronized Output**: Mode 2026 flicker-free rendering for fast-updating applications

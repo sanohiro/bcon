@@ -50,6 +50,15 @@ const VERTEX_FLOATS: usize = 4;
 const MAX_IMAGES: usize = 64;
 /// Maximum cached textures (LRU eviction when exceeded)
 const MAX_CACHED_TEXTURES: usize = 128;
+const MAX_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
+
+struct CachedTexture {
+    size: (u32, u32),
+    dirty: bool,
+    texture: glow::Texture,
+    generation: u64,
+    bytes: usize,
+}
 
 /// Image shader
 struct ImageShader {
@@ -104,6 +113,7 @@ impl ImageShader {
 }
 
 /// Image draw info (for batching)
+#[derive(Clone, Copy)]
 struct DrawCall {
     /// Texture key (pane-scoped: upper 32 bits = pane ID, lower 32 = image ID)
     key: u64,
@@ -132,7 +142,7 @@ pub struct ImageRenderer {
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     /// Texture cache (key -> (texture, last_access_generation))
-    textures: HashMap<u64, (glow::Texture, u64)>,
+    textures: HashMap<u64, CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
     /// Draw queue
@@ -142,7 +152,7 @@ pub struct ImageRenderer {
 
 /// Generate a unique texture key from pane ID and image ID.
 /// Upper 32 bits = pane ID, lower 32 bits = image ID.
-pub fn image_key(pane_id: u16, image_id: u32) -> u64 {
+pub fn image_key(pane_id: u32, image_id: u32) -> u64 {
     ((pane_id as u64) << 32) | (image_id as u64)
 }
 
@@ -220,26 +230,25 @@ impl ImageRenderer {
 
     /// Upload image texture with explicit key.
     /// Use `image_key(pane_id, image_id)` to generate the key.
-    pub fn upload_image(&mut self, gl: &glow::Context, key: u64, image: &TerminalImage) {
-        self.generation += 1;
-        if let Some(entry) = self.textures.get_mut(&key) {
-            // Already cached - update LRU generation
-            entry.1 = self.generation;
+    fn upload_image(&mut self, gl: &glow::Context, key: u64, image: &TerminalImage) {
+        let bytes = image.current_frame_data().len();
+        if bytes > MAX_TEXTURE_BYTES {
             return;
         }
-
-        // Evict oldest textures if cache is full
-        while self.textures.len() >= MAX_CACHED_TEXTURES {
-            // Find the entry with the smallest generation (least recently used)
-            let oldest_key = match self.textures.iter().min_by_key(|(_, (_, gen))| *gen) {
-                Some((&k, _)) => k,
-                None => break,
+        let mut used: usize = self.textures.values().map(|entry| entry.bytes).sum();
+        while self.textures.len() >= MAX_CACHED_TEXTURES || used + bytes > MAX_TEXTURE_BYTES {
+            let Some((&oldest, _)) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, entry)| entry.generation)
+            else {
+                break;
             };
-            if let Some((texture, _)) = self.textures.remove(&oldest_key) {
+            if let Some(entry) = self.textures.remove(&oldest) {
+                used -= entry.bytes;
                 unsafe {
-                    gl.delete_texture(texture);
+                    gl.delete_texture(entry.texture);
                 }
-                log::debug!("Evicted texture key=0x{:x} (LRU)", oldest_key);
             }
         }
 
@@ -291,7 +300,16 @@ impl ImageRenderer {
 
             gl.bind_texture(glow::TEXTURE_2D, None);
 
-            self.textures.insert(key, (texture, self.generation));
+            self.textures.insert(
+                key,
+                CachedTexture {
+                    size: (image.width, image.height),
+                    dirty: false,
+                    texture,
+                    generation: self.generation,
+                    bytes,
+                },
+            );
             info!(
                 "Image texture uploaded: key=0x{:x} {}x{} (cache: {}/{})",
                 key,
@@ -301,11 +319,6 @@ impl ImageRenderer {
                 MAX_CACHED_TEXTURES
             );
         }
-    }
-
-    /// Check if texture exists
-    pub fn has_texture(&self, key: u64) -> bool {
-        self.textures.contains_key(&key)
     }
 
     /// Clear draw queue
@@ -320,14 +333,17 @@ impl ImageRenderer {
 
     /// Add image to draw queue with UV coordinates (texture sub-region)
     pub fn draw_uv(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
-        if self.draw_queue.len() >= MAX_IMAGES {
-            return;
-        }
         self.draw_queue.push(DrawCall { key, x, y, w, h, u0, v0, u1, v1 });
     }
 
     /// Flush draw queue
-    pub fn flush(&mut self, gl: &glow::Context, screen_width: u32, screen_height: u32) {
+    pub fn flush(
+        &mut self,
+        gl: &glow::Context,
+        screen_width: u32,
+        screen_height: u32,
+        images: &crate::terminal::ImageRegistry,
+    ) {
         if self.draw_queue.is_empty() {
             return;
         }
@@ -353,38 +369,38 @@ impl ImageRenderer {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            // Draw per image (cannot batch due to different textures)
-            for call in &self.draw_queue {
-                let texture = match self.textures.get(&call.key) {
-                    Some(&(t, _)) => t,
-                    None => continue,
-                };
-
-                // Generate vertex data
-                let x = call.x;
-                let y = call.y;
-                let w = call.w;
-                let h = call.h;
-
-                // 4 vertices: top-left, top-right, bottom-right, bottom-left
-                let (u0, v0, u1, v1) = (call.u0, call.v0, call.u1, call.v1);
-                #[rustfmt::skip]
-                let vertices: [f32; 16] = [
-                    x,     y,     u0, v0,  // top-left
-                    x + w, y,     u1, v0,  // top-right
-                    x + w, y + h, u1, v1,  // bottom-right
-                    x,     y + h, u0, v1,  // bottom-left
-                ];
-
-                let vertex_bytes = bytemuck_cast_slice(&vertices);
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vertex_bytes);
-
-                // Bind texture
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-
-                // Draw
-                gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_SHORT, 0);
+            // Batch adjacent placements of one texture without changing blend order.
+            gl.active_texture(glow::TEXTURE0);
+            let mut vertices = [0.0_f32; MAX_IMAGES * 16];
+            let mut index = 0;
+            while index < self.draw_queue.len() {
+                let key = self.draw_queue[index].key;
+                let count = self.draw_queue[index..].iter().take(MAX_IMAGES)
+                    .take_while(|call| call.key == key).count();
+                let batch = index..index + count;
+                index += count;
+                let Some(image) = images.get(key as u32) else { continue };
+                if self.textures.get(&key).is_some_and(|entry| entry.size != (image.width, image.height)) {
+                    let entry = self.textures.remove(&key).unwrap();
+                    gl.delete_texture(entry.texture);
+                }
+                if !self.textures.contains_key(&key) { self.upload_image(gl, key, image); }
+                let Some(entry) = self.textures.get_mut(&key) else { continue };
+                self.generation = self.generation.wrapping_add(1);
+                entry.generation = self.generation;
+                gl.bind_texture(glow::TEXTURE_2D, Some(entry.texture));
+                if entry.dirty {
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, image.width as i32, image.height as i32,
+                        glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(image.current_frame_data()));
+                    entry.dirty = false;
+                }
+                for (call, quad) in self.draw_queue[batch].iter().zip(vertices.chunks_exact_mut(16)) {
+                    let DrawCall { x, y, w, h, u0, v0, u1, v1, .. } = *call;
+                    quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,
+                                           x+w, y+h, u1, v1, x, y+h, u0, v1]);
+                }
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast_slice(&vertices[..count*16]));
+                gl.draw_elements(glow::TRIANGLES, (count*6) as i32, glow::UNSIGNED_SHORT, 0);
             }
 
             gl.bind_vertex_array(None);
@@ -392,21 +408,25 @@ impl ImageRenderer {
         }
     }
 
-    /// Delete texture
-    pub fn remove_texture(&mut self, gl: &glow::Context, key: u64) {
-        if let Some((texture, _)) = self.textures.remove(&key) {
-            unsafe {
-                gl.delete_texture(texture);
+    /// Keep dirtiness until the image is next visible, even across hidden tabs.
+    pub fn sync_textures(&mut self, gl: &glow::Context, state: impl Fn(u32, u32) -> Option<bool>) {
+        self.textures.retain(|&key, entry| {
+            if let Some(changed) = state((key >> 32) as u32, key as u32) {
+                entry.dirty |= changed;
+                true
+            } else {
+                unsafe { gl.delete_texture(entry.texture); }
+                false
             }
-        }
+        });
     }
 
     /// Clear all cached textures (call after GPU state loss, e.g., suspend/resume)
     /// Images will be re-uploaded from terminal's image cache on next render
     pub fn invalidate_all(&mut self, gl: &glow::Context) {
         unsafe {
-            for &(texture, _) in self.textures.values() {
-                gl.delete_texture(texture);
+            for entry in self.textures.values() {
+                gl.delete_texture(entry.texture);
             }
         }
         self.textures.clear();
@@ -416,8 +436,8 @@ impl ImageRenderer {
     /// Release resources
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            for &(texture, _) in self.textures.values() {
-                gl.delete_texture(texture);
+            for entry in self.textures.values() {
+                gl.delete_texture(entry.texture);
             }
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vbo);

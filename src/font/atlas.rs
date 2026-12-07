@@ -644,13 +644,13 @@ impl GlyphAtlas {
 /// Search order:
 /// 1. BCON_FONT environment variable (file path)
 /// 2. fontconfig (automatic best-match selection)
-pub fn load_system_font() -> Result<Vec<u8>> {
+pub fn load_system_font() -> Result<super::fontconfig::FontData> {
     // Custom font can be specified via BCON_FONT environment variable
     if let Ok(path) = std::env::var("BCON_FONT") {
         let data = std::fs::read(&path)
             .map_err(|e| anyhow!("Failed to load BCON_FONT: {} ({})", path, e))?;
         info!("Font loaded: {} (BCON_FONT)", path);
-        return Ok(data);
+        return Ok(super::fontconfig::FontData { bytes: data.into(), index: 0 });
     }
 
     // Use fontconfig to find the best monospace font
@@ -664,7 +664,7 @@ pub fn load_system_font() -> Result<Vec<u8>> {
 }
 
 /// Search and load CJK font via fontconfig
-pub fn load_cjk_font() -> Option<Vec<u8>> {
+pub fn load_cjk_font() -> Option<super::fontconfig::FontData> {
     if let Some(data) = super::fontconfig::load_cjk_font_fc() {
         return Some(data);
     }

@@ -15,7 +15,7 @@ use log::{debug, info, warn};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use std::fs::{File, OpenOptions};
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::time::Duration;
@@ -26,6 +26,7 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Global TTY fd for panic hook recovery.
 /// When set (>= 0), the panic hook will restore KD_TEXT and VT_AUTO
 /// to prevent the console from being stuck in KD_GRAPHICS mode.
+static ORIGINAL_KEYBOARD_MODE: AtomicI32 = AtomicI32::new(-1);
 static PANIC_RECOVERY_TTY_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// Fallback flags for VT switch signals (SIGUSR1/SIGUSR2)
@@ -56,6 +57,7 @@ pub fn setup_signal_handlers() {
             libc::SIGINT,
             shutdown_signal_handler as *const () as libc::sighandler_t,
         );
+        libc::signal(libc::SIGQUIT, shutdown_signal_handler as *const () as libc::sighandler_t);
         libc::signal(
             libc::SIGHUP,
             shutdown_signal_handler as *const () as libc::sighandler_t,
@@ -74,8 +76,13 @@ extern "C" fn shutdown_signal_handler(_signo: libc::c_int) {
 pub fn setup_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::input::keyboard::restore_stdin_on_panic();
         let fd = PANIC_RECOVERY_TTY_FD.load(Ordering::Relaxed);
         if fd >= 0 {
+            let keyboard = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+            if keyboard >= 0 {
+                unsafe { libc::ioctl(fd, KDSKBMODE, keyboard as libc::c_ulong) };
+            }
             // Restore KD_TEXT
             unsafe { libc::ioctl(fd, KDSETMODE, KD_TEXT) };
             // Restore VT_AUTO
@@ -206,7 +213,9 @@ impl Device {
         info!("Creating DRM device from fd {}", fd);
 
         // Duplicate the fd so we own it
-        let dup_fd = nix::unistd::dup(fd).context("Failed to dup DRM fd")?;
+        let dup_fd = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(3))
+            .context("Failed to dup DRM fd")?;
+        use std::os::fd::FromRawFd;
         let file = unsafe { File::from_raw_fd(dup_fd) };
 
         // Create temporary device wrapper to get resources
@@ -271,21 +280,13 @@ impl Device {
 
     /// Duplicate fd and return as File (for GBM device)
     pub fn dup_fd(&self) -> Result<std::fs::File> {
-        use std::os::unix::io::FromRawFd;
-        let fd = unsafe { libc::dup(self.file.as_raw_fd()) };
-        if fd < 0 {
-            return Err(anyhow!(
-                "fd dup failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        self.file.try_clone().context("Failed to dup DRM fd")
     }
 
     /// Find connected connector
     pub fn find_connected_connector(&self) -> Result<(connector::Handle, connector::Info)> {
-        for &handle in self.resources.connectors() {
-            let info = self.get_connector(handle)?;
+        for &handle in self.resource_handles()?.connectors() {
+            let Ok(info) = self.get_connector(handle) else { continue };
             if info.state() == connector::State::Connected {
                 debug!("Found connected connector: {:?}", handle);
                 return Ok((handle, info));
@@ -306,9 +307,9 @@ impl Device {
     ) -> Result<(connector::Handle, connector::Info)> {
         let mut connectors: Vec<(connector::Handle, connector::Info, i32)> = Vec::new();
 
-        for &handle in self.resources.connectors() {
-            let info = self.get_connector(handle)?;
-            if info.state() == connector::State::Connected {
+        for &handle in self.resource_handles()?.connectors() {
+            let Ok(info) = self.get_connector(handle) else { continue };
+            if info.state() == connector::State::Connected && !info.modes().is_empty() {
                 let priority = connector_priority(info.interface(), prefer_external);
                 connectors.push((handle, info, priority));
             }
@@ -332,7 +333,8 @@ impl Device {
     /// Get all connected connectors with their info
     pub fn get_connected_connectors(&self) -> Vec<(connector::Handle, connector::Info)> {
         let mut result = Vec::new();
-        for &handle in self.resources.connectors() {
+        let Ok(resources) = self.resource_handles() else { return result };
+        for &handle in resources.connectors() {
             if let Ok(info) = self.get_connector(handle) {
                 if info.state() == connector::State::Connected {
                     result.push((handle, info));
@@ -356,15 +358,22 @@ impl Device {
             }
         }
 
-        // Find available encoder and CRTC
+        // Avoid routing a second monitor onto a CRTC already serving another connector.
+        let resources = self.resource_handles()?;
+        let occupied: std::collections::HashSet<_> = resources.connectors().iter().copied()
+            .filter(|&handle| handle != connector.handle())
+            .filter_map(|handle| self.get_connector(handle).ok())
+            .filter(|info| info.state() == connector::State::Connected)
+            .filter_map(|info| info.current_encoder())
+            .filter_map(|handle| self.get_encoder(handle).ok()?.crtc()).collect();
         for &encoder_handle in connector.encoders() {
             let encoder = self.get_encoder(encoder_handle)?;
 
             // Check CRTCs supported by encoder
             let possible = encoder.possible_crtcs();
-            let filtered = self.resources.filter_crtcs(possible);
+            let filtered = resources.filter_crtcs(possible);
 
-            for crtc_handle in filtered {
+            for crtc_handle in filtered.into_iter().filter(|handle| !occupied.contains(handle)) {
                 let crtc = self.get_crtc(crtc_handle)?;
                 return Ok((crtc_handle, crtc));
             }
@@ -441,6 +450,9 @@ const VT_ACKACQ: libc::c_int = 2;
 
 // KDSETMODE constants (from linux/kd.h)
 const KDSETMODE: libc::c_ulong = 0x4B3A;
+const KDGKBMODE: libc::c_ulong = 0x4B44;
+const KDSKBMODE: libc::c_ulong = 0x4B45;
+const K_OFF: libc::c_int = 4;
 const KD_TEXT: libc::c_long = 0x00;
 const KD_GRAPHICS: libc::c_long = 0x01;
 
@@ -486,7 +498,7 @@ pub struct VtSwitcher {
     active: bool,
     /// Original signal mask to restore on drop
     old_sigmask: SigSet,
-    /// Original keyboard mode (KD_TEXT/KD_GRAPHICS)
+    /// Original display mode (KD_TEXT/KD_GRAPHICS)
     original_kd_mode: libc::c_long,
 }
 
@@ -618,6 +630,36 @@ impl VtSwitcher {
         }))
     }
 
+    /// Disable the kernel keyboard only when libinput supplies input on our VT.
+    pub fn use_evdev_keyboard(&self) -> Result<()> {
+        let mut previous: libc::c_int = 0;
+        if unsafe { libc::ioctl(self.tty_fd, KDGKBMODE, &mut previous) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("KDGKBMODE failed");
+        }
+        ORIGINAL_KEYBOARD_MODE.store(previous, Ordering::Relaxed);
+        PANIC_RECOVERY_TTY_FD.store(self.tty_fd, Ordering::Relaxed);
+        if self.active {
+            self.set_keyboard_mode(K_OFF)?;
+        }
+        Ok(())
+    }
+
+    fn set_keyboard_mode(&self, mode: libc::c_int) -> Result<()> {
+        if unsafe { libc::ioctl(self.tty_fd, KDSKBMODE, mode as libc::c_ulong) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("KDSKBMODE failed");
+        }
+        Ok(())
+    }
+
+    fn restore_keyboard(&self) {
+        let previous = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+        if previous >= 0 {
+            if let Err(e) = self.set_keyboard_mode(previous) {
+                warn!("Cannot restore VT keyboard mode: {e}");
+            }
+        }
+    }
+
     /// Get VT number from stdin
     fn get_vt_from_stdin() -> Option<u16> {
         // Try ttyname first
@@ -706,12 +748,19 @@ impl VtSwitcher {
         }
     }
 
+    pub fn refuse_release(&self) {
+        if unsafe { libc::ioctl(self.tty_fd, VT_RELDISP, 0 as libc::c_int) } < 0 {
+            warn!("Cannot refuse VT release: {}", std::io::Error::last_os_error());
+        }
+    }
+
     /// Acknowledge VT release - call this after dropping DRM master
     ///
     /// This tells the kernel we're done cleaning up and the VT switch can proceed.
     pub fn ack_release(&mut self) -> Result<()> {
         info!("Acknowledging VT release");
 
+        self.restore_keyboard();
         // Flush input buffer before releasing
         unsafe { libc::tcflush(self.tty_fd, libc::TCIFLUSH) };
 
@@ -736,6 +785,11 @@ impl VtSwitcher {
     pub fn ack_acquire(&mut self) -> Result<()> {
         info!("Acknowledging VT acquire");
 
+        if ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed) >= 0 {
+            if let Err(e) = self.set_keyboard_mode(K_OFF) {
+                warn!("Cannot disable VT keyboard: {e}");
+            }
+        }
         // Restore graphics mode
         unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) };
 
@@ -782,6 +836,8 @@ impl VtSwitcher {
 
 impl Drop for VtSwitcher {
     fn drop(&mut self) {
+        self.restore_keyboard();
+        ORIGINAL_KEYBOARD_MODE.store(-1, Ordering::Relaxed);
         // Clear panic recovery fd (we're cleaning up properly)
         PANIC_RECOVERY_TTY_FD.store(-1, Ordering::Relaxed);
 
