@@ -47,7 +47,7 @@ jobs:
           cp bcon@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
-          cp README.md dist/
+          cp README.md LICENSE dist/
           cd dist
           tar -czvf ../bcon-linux-x86_64.tar.gz *
 
@@ -88,7 +88,7 @@ jobs:
           cp bcon@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
-          cp README.md dist/
+          cp README.md LICENSE dist/
           cd dist
           tar -czvf ../bcon-linux-aarch64.tar.gz *
 
@@ -137,7 +137,7 @@ jobs:
           cp bcon@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
-          cp README.md dist/
+          cp README.md LICENSE dist/
           cd dist
           tar -czvf ../bcon-linux-x86_64-legacy.tar.gz *
 
@@ -182,7 +182,7 @@ jobs:
           cp bcon@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
-          cp README.md dist/
+          cp README.md LICENSE dist/
           cd dist
           tar -czvf ../bcon-linux-aarch64-legacy.tar.gz *
 
@@ -242,6 +242,7 @@ jobs:
             cp "${src}/bcon@.service" "${root}/lib/systemd/system/"
             cp "${src}/bcon.desktop" "${root}/usr/share/xsessions/"
             cp "${src}/README.md" "${root}/usr/share/doc/bcon/"
+            install -m 644 "${src}/LICENSE" "${root}/usr/share/doc/bcon/copyright"
             chmod 755 "${root}/usr/local/bin/bcon" "${root}/usr/local/bin/bcon-session"
             {
               echo "Package: bcon"
@@ -273,6 +274,17 @@ jobs:
           sha256sum *.tar.gz *.deb > checksums.txt
           cat checksums.txt
 
+      - name: Read the release changelog and contributor credits
+        id: changelog
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          {
+            echo 'notes<<BCON_CHANGELOG_END'
+            awk -v heading="[${RELEASE_TAG#v}]" '/^## / { active = ($2 == heading); next } active' CHANGELOG.md
+            echo 'BCON_CHANGELOG_END'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
@@ -281,6 +293,8 @@ jobs:
           generate_release_notes: true
           draft: false
           body: |
+            ${{ steps.changelog.outputs.notes }}
+
             ### Installing
 
             ```sh
