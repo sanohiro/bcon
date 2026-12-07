@@ -517,7 +517,7 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, false)
     }
 
-    /// Rasterize with synthetic italic (shear transform, tan(12°) ≈ 0.21)
+    /// Rasterize with synthetic italic
     pub fn rasterize_italic(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, false, true)
     }
@@ -545,162 +545,55 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, true)
     }
 
-    /// Internal: rasterize with optional bold/italic transforms
-    /// Note: uses same &self as rasterize()/load_char() — FreeType's C API mutates face
-    /// state through const-appearing pointers (same pattern as freetype-rs's load_char)
     pub fn rasterize_styled(&self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
-
-        // Get face pointer for FFI calls (const-to-mut cast matches freetype-rs pattern)
-        let face_ptr =
-            self.face.raw() as *const freetype::ffi::FT_FaceRec as *mut freetype::ffi::FT_FaceRec;
-
-        // Apply italic shear matrix if needed (must be set before load_char)
-        if italic {
-            // tan(12°) ≈ 0.2126, use 0x3646 in 16.16 fixed-point
-            let matrix = freetype::ffi::FT_Matrix {
-                xx: 0x10000, // 1.0
-                xy: 0x3646,  // tan(12°) ≈ 0.2126
-                yx: 0,
-                yy: 0x10000, // 1.0
-            };
-            unsafe {
-                FT_Set_Transform(face_ptr, &matrix, std::ptr::null());
-            }
-        }
-
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            if italic {
-                unsafe {
-                    FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-                }
-            }
-            return None;
-        }
-
-        // Apply embolden after loading but before rendering
-        if bold {
-            unsafe {
-                let glyph_slot = (*face_ptr).glyph;
-                FT_GlyphSlot_Embolden(glyph_slot);
-            }
-        }
-
-        let glyph = self.face.glyph();
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
-        };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            if italic {
-                unsafe {
-                    FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-                }
-            }
-            return None;
-        }
-
-        let result = self.extract_glyph_data(&glyph);
-
-        // Reset transform
-        if italic {
-            unsafe {
-                FT_Set_Transform(face_ptr, std::ptr::null(), std::ptr::null());
-            }
-        }
-
-        result
+        self.rasterize_styled_with_phase(ch, SubpixelPhase::Phase0, bold, italic)
     }
 
-    /// Internal: rasterize with phase + optional bold/italic
     fn rasterize_styled_with_phase(
-        &mut self,
+        &self,
         ch: char,
         phase: SubpixelPhase,
         bold: bool,
         italic: bool,
     ) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
-
-        // Build transform combining phase offset and optional italic shear
-        let delta = freetype::ffi::FT_Vector {
-            x: phase.fixed_offset(),
+        self.face.get_char_index(ch as usize).filter(|&index| index != 0)?;
+        let shear = if italic { 0.16 } else { 0.0 };
+        let mut matrix = freetype::Matrix {
+            xx: 0x10000,
+            xy: (shear * 65536.0) as freetype::ffi::FT_Fixed,
+            yx: 0,
+            yy: 0x10000,
+        };
+        // Center the sheared outline within the cell. Ascender and delta are 26.6 values.
+        let ascent = self.face.size_metrics()?.ascender;
+        let mut delta = freetype::Vector {
+            x: phase.fixed_offset() - (shear * ascent as f64 * 0.5).round() as freetype::ffi::FT_Pos,
             y: 0,
         };
-
-        if italic {
-            let matrix = freetype::ffi::FT_Matrix {
-                xx: 0x10000,
-                xy: 0x3646, // tan(12°)
-                yx: 0,
-                yy: 0x10000,
-            };
-            unsafe {
-                FT_Set_Transform(self.face.raw_mut() as *mut _, &matrix, &delta);
-            }
-        } else {
-            unsafe {
-                FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), &delta);
-            }
-        }
-
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
+        self.face.set_transform(&mut matrix, &mut delta);
+        let flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
+        let loaded = self.face.load_char(ch as usize, flags);
+        let face = self.face.raw() as *const _ as freetype::ffi::FT_Face;
+        // FreeType applies the transform during load. Restore it even on failure.
+        unsafe { FT_Set_Transform(face, std::ptr::null(), std::ptr::null()); }
+        loaded.ok()?;
         if bold {
-            unsafe {
-                FT_GlyphSlot_Embolden((*self.face.raw()).glyph);
-            }
+            unsafe { FT_GlyphSlot_Embolden((*face).glyph); }
         }
-
-        let glyph = self.face.glyph();
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
+        let mode = match (italic, self.lcd_mode) {
+            (true, _) | (_, LcdMode::Grayscale) => RenderMode::Normal,
+            (_, LcdMode::LcdHorizontal) => RenderMode::Lcd,
+            (_, LcdMode::LcdVertical) => RenderMode::LcdV,
         };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
+        let glyph = self.face.glyph();
+        glyph.render_glyph(mode).ok()?;
+        let mut result = self.extract_glyph_data(glyph)?;
+        if italic {
+            // The rendered bitmap includes the transform; the outline metrics do not.
+            result.bearing_x = glyph.bitmap_left();
+            result.bearing_y = glyph.bitmap_top();
         }
-
-        let result = self.extract_glyph_data(&glyph);
-
-        // Reset transform
-        unsafe {
-            FT_Set_Transform(
-                self.face.raw_mut() as *mut _,
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-        }
-
-        result
+        Some(result)
     }
 
     /// Extract bitmap data from a rendered glyph slot
