@@ -75,11 +75,16 @@ fn read_pollfd(fd: i32) -> libc::pollfd {
     }
 }
 
-fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager) {
-    for pane in tabs.tabs.iter().flat_map(|tab| tab.panes.values()) {
-        let mut fd = read_pollfd(pane.terminal.pty_fd());
-        if pane.terminal.wants_write() { fd.events |= libc::POLLOUT; }
-        fds.push(fd);
+fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, preserve_frames: bool) {
+    for (index, tab) in tabs.tabs.iter().enumerate() {
+        for pane in tab.panes.values() {
+            let mut fd = read_pollfd(pane.terminal.pty_fd());
+            if preserve_frames && tabs.awaiting_present(index, pane) {
+                fd.events = 0;
+            }
+            if pane.terminal.wants_write() { fd.events |= libc::POLLOUT; }
+            if fd.events != 0 { fds.push(fd); }
+        }
     }
 }
 
@@ -1758,18 +1763,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut saved_crtcs: Vec<_> = drm::SavedCrtc::save(&drm_device, &display_config).into_iter().collect();
 
     // Render first frame and set mode (only if we have DRM master).
-    let mut needs_initial_mode_set = !initial_drm_master;
+    let mut scanout = drm::scanout::Scanout::new();
 
     // With libseat, DRM master is managed by the seat daemon - skip set_master()/drop_master().
     let seatd_manages_drm = use_seatd;
 
-    let (initial_bo, initial_fb) = if initial_drm_master {
+    if initial_drm_master {
         // Ensure we actually hold DRM master before the first modeset.
         if !seatd_manages_drm {
             if let Err(e) = drm_device.set_master() {
                 warn!("Failed to acquire DRM master for initial modeset: {}", e);
                 initial_drm_master = false;
-                needs_initial_mode_set = true;
             }
         }
         if initial_drm_master {
@@ -1779,19 +1783,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             egl_context.swap_buffers()?;
 
             let bo = gbm_surface.lock_front_buffer()?;
-            let fb = drm::DrmFramebuffer::from_bo(&drm_device, &bo)?;
-            drm::set_crtc(&drm_device, &display_config, &fb)?;
+            let frame = drm::scanout::Frame::new(&drm_device, bo)?;
+            scanout.present(&drm_device, &display_config, frame)?;
             info!("Phase 1 initialization complete");
             info!("Phase 1 complete (display active)");
-            (Some(bo), Some(fb))
-        } else {
-            (None, None)
         }
     } else {
         info!("Phase 1 initialization complete (VT not active, mode set deferred)");
         info!("Phase 1 complete (mode set deferred)");
-        (None, None)
-    };
+    }
 
     // Phase 2: Text rendering initialization (FreeType + LCD subpixel)
     info!("Phase 2: fonts & shaders...");
@@ -2177,9 +2177,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Notify systemd that we're ready
     let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Ready]);
 
-    // Keep previous frame's BO/FB
-    let mut prev_bo = initial_bo;
-    let mut prev_fb = initial_fb;
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
     let mut key_owners = std::collections::HashMap::new();
@@ -2429,29 +2426,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         cursor_restore_pending = true;
                         needs_redraw = true;
 
-                        // If mode setting was deferred (session wasn't active at startup),
-                        // do it now.
-                        if needs_initial_mode_set && drm_master_held {
-                            info!("Performing deferred mode setting");
-                            let init_bg = cfg.appearance.background_rgb();
-                            renderer.clear(init_bg.0, init_bg.1, init_bg.2, 1.0);
-                            if let Err(e) = egl_context.swap_buffers() {
-                                log::warn!("Failed to swap buffers: {}", e);
-                            }
-                            if let Ok(bo) = gbm_surface.lock_front_buffer() {
-                                if let Ok(fb) = drm::DrmFramebuffer::from_bo(&drm_device, &bo) {
-                                    if let Err(e) = drm::set_crtc(&drm_device, &display_config, &fb)
-                                    {
-                                        log::warn!("Failed to set CRTC: {}", e);
-                                    } else {
-                                        prev_fb = Some(fb);
-                                        prev_bo = Some(bo);
-                                        needs_initial_mode_set = false;
-                                        info!("Deferred mode setting complete");
-                                    }
-                                }
-                            }
-                        }
+                        scanout.require_modeset();
 
                         // Invalidate GPU textures (may have been lost during suspend).
                         glyph_atlas.invalidate();
@@ -2539,29 +2514,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             log::warn!("Failed to acknowledge VT acquire: {}", e);
                         }
 
-                        // If mode setting was deferred (VT wasn't active at startup),
-                        // do it now that we have DRM master.
-                        if needs_initial_mode_set && drm_master_held {
-                            info!("Performing deferred mode setting");
-                            let init_bg = cfg.appearance.background_rgb();
-                            renderer.clear(init_bg.0, init_bg.1, init_bg.2, 1.0);
-                            if let Err(e) = egl_context.swap_buffers() {
-                                log::warn!("Failed to swap buffers: {}", e);
-                            }
-                            if let Ok(bo) = gbm_surface.lock_front_buffer() {
-                                if let Ok(fb) = drm::DrmFramebuffer::from_bo(&drm_device, &bo) {
-                                    if let Err(e) = drm::set_crtc(&drm_device, &display_config, &fb)
-                                    {
-                                        log::warn!("Failed to set CRTC: {}", e);
-                                    } else {
-                                        prev_fb = Some(fb);
-                                        prev_bo = Some(bo);
-                                        needs_initial_mode_set = false;
-                                        info!("Deferred mode setting complete");
-                                    }
-                                }
-                            }
-                        }
+                        scanout.require_modeset();
 
                         // Invalidate GPU textures (may have been lost during suspend).
                         glyph_atlas.invalidate();
@@ -2618,6 +2571,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if vt_switcher.as_ref().is_some_and(|vt| vt.is_focused()) {
                     if drm_device.set_master().is_ok() {
                         drm_master_held = true;
+                        scanout.require_modeset();
                         cursor_restore_pending = true;
                         if let Some(evdev) = &mut evdev_keyboard { evdev.resume(); }
                         glyph_atlas.invalidate();
@@ -2629,14 +2583,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
-            tab_mgr.process_all_pty();
+            tab_mgr.process_all_pty(false);
             idle_fds.clear();
             if let Some(vt) = &vt_switcher { idle_fds.push(read_pollfd(vt.as_raw_fd())); }
             #[cfg(all(target_os = "linux", feature = "seatd"))]
             if let Some(seat) = &seat_session {
                 if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
             }
-            poll_terminals(&mut idle_fds, &tab_mgr);
+            poll_terminals(&mut idle_fds, &tab_mgr, false);
             if !tab_mgr.tabs.iter().flat_map(|t| t.panes.values()).any(|p| p.terminal.has_buffered_output()) {
                 wait_for_activity(&mut idle_fds, next_master_retry);
             }
@@ -2807,6 +2761,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                                 }
                                             }
                                             display_config = new_config;
+                                            scanout.require_modeset();
                                             info!("Display switch scheduled (will apply on next frame)");
                                         } else {
                                             // Resolution changed - need restart
@@ -3942,7 +3897,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let candidate_state = &overlay.candidates;
 
         // Process PTY output for all panes in all tabs (prevents buffer overflow)
-        let (focused_output, visible_output) = tab_mgr.process_all_pty();
+        let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none());
         // Update tab title from active pane's window title (OSC 0/2)
         let new_title = tab_mgr.active_tab().active_pane().terminal.grid.window_title.clone();
         if let Some(title) = new_title {
@@ -3950,9 +3905,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         let term = tab_mgr.active_terminal_mut();
 
-        needs_redraw |= visible_output;
+        needs_redraw |= visible_changed;
 
-        if focused_output {
+        if focused_changed {
             // Clear selection on new output, except during a mouse drag on
             // the alternate screen: full-screen apps that redraw constantly
             // (htop, tmux status) would otherwise drop a Shift+drag selection
@@ -4058,12 +4013,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             present_retry = None;
             needs_redraw = true;
         }
-        if !needs_redraw || present_retry.is_some() {
+        if scanout.deadline().is_some() {
+            scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+        }
+        if !needs_redraw || present_retry.is_some() || scanout.deadline().is_some() {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
                 break;
             }
             idle_fds.clear();
+            if scanout.deadline().is_some() {
+                idle_fds.push(read_pollfd(drm_device.as_raw_fd()));
+            }
             #[cfg(target_os = "linux")]
             {
                 idle_fds.extend(config_watchers.iter().map(|watcher| read_pollfd(watcher.fd())));
@@ -4084,16 +4045,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(vt) = &vt_switcher {
                 idle_fds.push(read_pollfd(vt.as_raw_fd()));
             }
-            poll_terminals(&mut idle_fds, &tab_mgr);
+            poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none());
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [present_retry, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+            for when in [scanout.deadline(), present_retry, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }
             for (index, tab) in tab_mgr.tabs.iter().enumerate() {
                 for pane in tab.panes.values() {
-                    if pane.terminal.has_buffered_output() { deadline = now; }
+                    if pane.terminal.has_buffered_output() && (present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
                     if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
                     if index == tab_mgr.active_tab {
                         if let Some(at) = pane.terminal.images.animation_deadline() { deadline = deadline.min(at); }
@@ -7053,14 +7014,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let frame = (|| -> Result<_> {
                 egl_context.swap_buffers()?;
                 let bo = gbm_surface.lock_front_buffer()?;
-                let fb = drm::DrmFramebuffer::from_bo(&drm_device, &bo)?;
-                drm::set_crtc(&drm_device, &display_config, &fb)?;
-                Ok((fb, bo))
+                let frame = drm::scanout::Frame::new(&drm_device, bo)?;
+                scanout.present(&drm_device, &display_config, frame)
             })();
             match frame {
-                Ok((fb, bo)) => {
-                    prev_fb = Some(fb);
-                    prev_bo = Some(bo);
+                Ok(()) => {
+                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                        pane.terminal.grid.frame_complete = false;
+                    }
                     last_present_warning = None;
                 }
                 Err(e) => {
@@ -7110,14 +7071,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Restore previous mode
     drop(hw_cursor);
     if drm_master_held {
+        if let Some(deadline) = scanout.deadline() {
+            wait_for_activity(&mut [read_pollfd(drm_device.as_raw_fd())], deadline);
+            scanout.dispatch(&drm_device, &display_config, || false);
+        }
         for crtc in saved_crtcs.iter().rev() {
             if let Err(e) = crtc.restore(&drm_device) { warn!("{e}"); }
         }
     }
 
 
-    drop(prev_fb);
-    drop(prev_bo);
+    drop(scanout);
     info!("bcon terminated");
     Ok(())
 }

@@ -642,6 +642,8 @@ pub struct Grid {
     pub(super) just_reset: bool,
     pub(crate) frame_complete: bool,
     pub(crate) sync_deadline: Option<std::time::Instant>,
+    /// PTY commands since the start of this read batch could change visible content or UI.
+    pub(crate) output_changed: bool,
     /// Cursor appearance
     pub cursor: CursorAppearance,
     /// Shell integration
@@ -749,6 +751,7 @@ impl Grid {
             modes: TerminalModes::new(),
             just_reset: false,
             frame_complete: false,
+            output_changed: true,
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),

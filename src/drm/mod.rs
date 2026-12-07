@@ -7,6 +7,7 @@ pub mod hdr;
 #[cfg(target_os = "linux")]
 pub mod hotplug;
 pub mod ioctl_helpers;
+pub mod scanout;
 
 #[allow(unused_imports)]
 pub use device::{

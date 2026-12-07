@@ -133,11 +133,13 @@ impl<'a> Performer<'a> {
 impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
+        self.grid.output_changed = true;
         self.grid.put_char(c);
     }
 
     /// Handle C0/C1 control character
     fn execute(&mut self, byte: u8) {
+        self.grid.output_changed |= matches!(byte, 0x07..=0x0d);
         match byte {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
@@ -157,6 +159,10 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        // DSR and DA only write a reply. Keep other CSI actions conservative,
+        // including cursor, palette and synchronized-presentation changes.
+        self.grid.output_changed |= !matches!((action, intermediates),
+            ('n', []) | ('c', [] | [b'?'] | [b'>']));
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
 
         match (action, intermediates) {
@@ -517,6 +523,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle escape sequence
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.grid.output_changed = true;
         match (byte, intermediates) {
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
@@ -636,6 +643,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// DCS sequence end
     fn unhook(&mut self) {
+        self.grid.output_changed = true;
         if let Some(handler) = self.dcs_handler.take() {
             match handler {
                 DcsHandler::XtGetTcap(buffer) => {
@@ -706,6 +714,7 @@ impl<'a> Perform for Performer<'a> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }

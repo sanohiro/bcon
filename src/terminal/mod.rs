@@ -1251,6 +1251,7 @@ impl Terminal {
     /// Finish a DCS sixel sequence that was handled directly (bypassing vte).
     /// Mirrors the unhook logic in parser.rs but operates on Terminal fields.
     fn finish_dcs_sixel(&mut self) {
+        self.grid.output_changed = true;
         // SixelDecoder is already imported at module level (use sixel::SixelDecoder)
         if let Some(DcsHandler::Sixel(decoder)) = self.dcs_handler.take() {
             let id = self.images.next_id;
@@ -1299,6 +1300,7 @@ impl Terminal {
 
     /// Process APC sequence
     fn process_apc(&mut self) {
+        self.grid.output_changed = true;
         self.finish_reset();
         // Kitty graphics: ESC _ G ... ST
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
@@ -2885,6 +2887,41 @@ mod animation_tests {
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
         }
+    }
+
+    #[test]
+    fn read_only_pty_output_does_not_request_a_frame() {
+        let mut term = Terminal::new(8, 4).unwrap();
+        term.grid.output_changed = false;
+        // Split the query throughout the escape introducer and parameters.
+        for byte in b"\0\x1b[5n\x1b[6n\x1b[c" {
+            feed_output(&mut term, std::slice::from_ref(byte));
+            assert!(!term.grid.output_changed);
+        }
+        for bytes in [b"A".as_slice(), b"\x1b[2;2H", b"\x1b]2;title\x07", b"\x07", b"\x1b[?25l"] {
+            term.grid.output_changed = false;
+            feed_output(&mut term, bytes);
+            assert!(term.grid.output_changed, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn queued_presentation_keeps_a_synchronized_frame_intact() {
+        use crate::pane::{tab::TabManager, PaneRect};
+        let mut term = Terminal::new(8, 4).unwrap();
+        let frames = b"\x1b[?2026hA\x1b[?2026l\x1b[?2026hB\x1b[?2026l";
+        term.read_buf[..frames.len()].copy_from_slice(frames);
+        term.pending_output = 0..frames.len();
+        let mut tabs = TabManager::new(term, PaneRect::new(0., 0., 80., 80.));
+        for _ in 0..2 {
+            assert!(tabs.process_all_pty(true).1);
+            assert_eq!(tabs.active_terminal().grid.cursor_col, 1);
+            assert!(tabs.active_terminal().has_buffered_output());
+        }
+        tabs.active_terminal_mut().grid.frame_complete = false;
+        assert!(tabs.process_all_pty(true).1);
+        assert_eq!(tabs.active_terminal().grid.cursor_col, 2);
+        assert!(!tabs.active_terminal().has_buffered_output());
     }
 
     #[test]

@@ -282,8 +282,16 @@ impl TabManager {
         }
     }
 
+    /// A completed synchronized frame must survive until it is submitted, even
+    /// when the previous DRM flip is still pending.
+    pub fn awaiting_present(&self, index: usize, pane: &Pane) -> bool {
+        let tab = &self.tabs[index];
+        index == self.active_tab && (tab.zoomed_pane.is_none() || pane.id == tab.active_pane)
+            && pane.terminal.grid.frame_complete
+    }
+
     /// Read the focused PTY first, then rotate through peers within the frame budget.
-    pub fn process_all_pty(&mut self) -> (bool, bool) {
+    pub fn process_all_pty(&mut self, preserve_frames: bool) -> (bool, bool) {
         use std::time::{Duration, Instant};
         const QUANTUM: usize = 4096;
         let deadline = Instant::now() + Duration::from_millis(2);
@@ -312,7 +320,11 @@ impl TabManager {
                 }
             }
         }
-        let read = |pane: &mut Pane| {
+        let read = |pane: &mut Pane, visible: bool| {
+            if visible && preserve_frames && pane.terminal.grid.frame_complete {
+                return true;
+            }
+            pane.terminal.grid.output_changed = false;
             let limit = crate::terminal::READ_BUF_SIZE;
             let mut total = 0;
             while total < limit {
@@ -328,11 +340,11 @@ impl TabManager {
                     break;
                 }
             }
-            total != 0
+            pane.terminal.grid.output_changed
         };
         let pane = self.tabs[active_tab].active_pane_mut();
-        let focused_output = read(pane);
-        visible_output |= focused_output && !pane.terminal.is_synchronized_update();
+        let focused_changed = read(pane, true);
+        visible_output |= focused_changed && !pane.terminal.is_synchronized_update();
 
         // One peer always gets a turn, even when parsing the focused pane took the entire budget.
         let count = self.pty_peers.len();
@@ -341,16 +353,16 @@ impl TabManager {
             let (index, id) = self.pty_peers[self.next_pty_peer];
             self.next_pty_peer += 1;
             let pane = self.tabs[index].panes.get_mut(&id).unwrap();
-            let received = read(pane);
-            visible_output |= received
-                && index == active_tab
-                && !zoomed
+            let visible = index == active_tab && !zoomed;
+            let changed = read(pane, visible);
+            visible_output |= changed
+                && visible
                 && !pane.terminal.is_synchronized_update();
             if Instant::now() >= deadline {
                 break;
             }
         }
-        (focused_output, visible_output)
+        (focused_changed, visible_output)
     }
 
     /// Reap every child while preserving the current tab and pane when possible.
