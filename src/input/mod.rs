@@ -10,8 +10,9 @@ pub mod ime;
 pub mod keyboard;
 pub mod keycodes;
 
+pub use ::input::event::pointer::Axis as ScrollAxis;
 pub use evdev::{
     is_modifier_keysym, keysym_to_bytes_with_mods, EvdevKeyboard, GestureAction, KeyAction, KeyboardConfig,
-    MouseEvent, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
+    MouseButton, MouseEvent,
 };
 pub use keyboard::Keyboard;

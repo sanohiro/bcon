@@ -1238,10 +1238,10 @@ enum SelectionMove {
 }
 
 /// Bit for a button in `mouse_forced_local` (0 for buttons never forced).
-fn forced_local_bit(button: u32) -> u8 {
+fn forced_local_bit(button: input::MouseButton) -> u8 {
     match button {
-        input::BTN_LEFT => 1,
-        input::BTN_MIDDLE => 2,
+        input::MouseButton::Left => 1,
+        input::MouseButton::Middle => 2,
         _ => 0,
     }
 }
@@ -2188,7 +2188,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mouse_x: f64 = (screen_w / 2) as f64;
     let mut mouse_y: f64 = (screen_h / 2) as f64;
 
-    let mut mouse_button_held: Option<u8> = None;
+    let mut held_mouse_buttons = Vec::with_capacity(5);
     // Shift+click while the app has mouse reporting on: bcon handles this
     // press/drag/release itself instead of reporting it (as xterm/kitty do).
     // One bit per button (see `forced_local_bit`), so another button's press
@@ -2351,9 +2351,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        mouse_button_held = None;
+                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
-                        term.wheel_remainder = (false, 0.0);
+                        term.wheel_remainder = Default::default();
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
@@ -2460,9 +2460,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        mouse_button_held = None;
+                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
-                        term.wheel_remainder = (false, 0.0);
+                        term.wheel_remainder = Default::default();
                         // Suspend input devices before releasing VT.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
@@ -2556,7 +2556,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 notification_panel_open = false;
                 mouse_selecting = false;
                 mouse_forced_local = 0;
-                mouse_button_held = None;
+                held_mouse_buttons.clear();
                 screenshot_request = None;
             }
             tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
@@ -3485,7 +3485,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let panel_x = screen_w as f32 - panel_w;
                     match mouse {
                         input::MouseEvent::ButtonPress { button, x, .. } => {
-                            if *button == input::BTN_LEFT {
+                            if *button == input::MouseButton::Left {
                                 if (*x as f32) < panel_x {
                                     // Click outside panel: close it
                                     notification_panel_open = false;
@@ -3495,11 +3495,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             continue;
                         }
-                        input::MouseEvent::Scroll { delta, x, .. } => {
+                        input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, lines, x, .. } => {
                             if (*x as f32) >= panel_x {
                                 // Scroll inside panel: navigate notifications
                                 let max_scroll = term.notifications.len().saturating_sub(1);
-                                if *delta < 0.0 {
+                                if *lines < 0.0 {
                                     // Scroll up (toward older)
                                     notification_panel_scroll =
                                         notification_panel_scroll.saturating_sub(1);
@@ -3528,7 +3528,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             continue;
                         }
-                        // Release events are consumed while panel is open
+                        // Other events, including horizontal scrolling, are consumed by the panel.
                         _ => {
                             continue;
                         }
@@ -3537,7 +3537,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Tab bar click: switch tab
                 if let input::MouseEvent::ButtonPress { button, x, y, .. } = mouse {
-                    if *button == input::BTN_LEFT && !tab_hit_rects.is_empty() {
+                    if *button == input::MouseButton::Left && !tab_hit_rects.is_empty() {
                         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
                         if *y as f32 >= tab_bar_y {
                             if let Some(idx) = tab_hit_rects.iter()
@@ -3591,7 +3591,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
                         // Ctrl+Left click: Copy URL to clipboard
-                        if ctrl_pressed && *button == input::BTN_LEFT {
+                        if ctrl_pressed && *button == input::MouseButton::Left {
                             let clamped_row = row.min(last_row);
                             let clamped_col = col.min(last_col);
                             if let Some(url) = term.detect_url_at(clamped_row, clamped_col) {
@@ -3616,28 +3616,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             mouse_forced_local &= !bit;
                         }
                         let report_to_app = mouse_mode && mouse_forced_local & bit == 0;
-                        if report_to_app && *button == input::BTN_LEFT {
+                        if report_to_app && *button == input::MouseButton::Left {
                             // The app owns this drag; drop any stale local one.
                             mouse_selecting = false;
                         }
 
                         // Send to PTY if mouse mode is enabled
                         if report_to_app {
-                            let btn = match *button {
-                                input::BTN_LEFT => 0,
-                                input::BTN_MIDDLE => 1,
-                                input::BTN_RIGHT => 2,
-                                _ => 0,
-                            };
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_press(
-                                btn,
+                                *button as u8,
                                 col.min(last_col),
                                 row.min(last_row),
                                 pixel_coords,
                             );
-                            mouse_button_held = Some(btn);
-                        } else if *button == input::BTN_LEFT {
+                            held_mouse_buttons.retain(|held| held != button);
+                            held_mouse_buttons.push(*button);
+                        } else if *button == input::MouseButton::Left {
                             let now = std::time::Instant::now();
                             let elapsed = now.duration_since(last_click_time).as_millis();
                             let same_pos = col == last_click_col && row == last_click_row;
@@ -3679,7 +3674,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         }
 
-                        if *button == input::BTN_MIDDLE && !report_to_app {
+                        if *button == input::MouseButton::Middle && !report_to_app {
                             // Middle button: Paste (mouse mode off, or Shift held)
                             let _ = term.paste_clipboard();
                         }
@@ -3705,7 +3700,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let _ = term.send_mouse_move(
                                 col.min(last_col),
                                 row.min(last_row),
-                                mouse_button_held,
+                                held_mouse_buttons.last().map(|b| *b as u8),
                                 pixel_coords,
                             );
                         }
@@ -3730,20 +3725,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let forced_local = mouse_forced_local & bit != 0;
                         mouse_forced_local &= !bit;
                         if term.mouse_mode_enabled() && !forced_local {
-                            let btn = match *button {
-                                input::BTN_LEFT => 0,
-                                input::BTN_MIDDLE => 1,
-                                input::BTN_RIGHT => 2,
-                                _ => 0,
-                            };
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_release(
-                                btn,
+                                *button as u8,
                                 col.min(last_col),
                                 row.min(last_row),
                                 pixel_coords,
                             );
-                        } else if *button == input::BTN_LEFT {
+                        } else if *button == input::MouseButton::Left {
                             // Left button release: Confirm selection + auto copy
                             mouse_selecting = false;
                             if let Some(sel) = &term.selection {
@@ -3755,14 +3744,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 }
                             }
                         }
-                        // Always reset button state; a left release ends any
-                        // local drag even if it was reported to the app.
-                        if *button == input::BTN_LEFT {
+                        // A left release also ends a local selection drag.
+                        if *button == input::MouseButton::Left {
                             mouse_selecting = false;
                         }
-                        mouse_button_held = None;
+                        held_mouse_buttons.retain(|held| held != button);
                     }
-                    input::MouseEvent::Scroll { delta, notches, x, y } => {
+                    input::MouseEvent::Scroll { axis, lines, notches, x, y } => {
                         // Account for terminal margin when converting to cell coordinates
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
@@ -3771,20 +3759,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // (xterm sends wheel events even in X10 mode)
                         let use_mouse_wheel = term.mouse_mode_enabled();
 
-                        if term.wheel_remainder.0 != use_mouse_wheel {
-                            term.wheel_remainder = (use_mouse_wheel, 0.0);
-                        }
-                        let amount = if use_mouse_wheel { *notches } else { *delta };
-                        if !amount.is_finite() { continue; }
-                        term.wheel_remainder.1 += amount;
-                        let steps = term.wheel_remainder.1.trunc().clamp(-1024.0, 1024.0) as i32;
-                        term.wheel_remainder.1 = term.wheel_remainder.1.fract();
+                        let amount = if use_mouse_wheel { *notches } else { *lines };
+                        let steps = term.wheel_remainder.steps(*axis, amount, use_mouse_wheel);
+                        if steps == 0 { continue; }
                         if use_mouse_wheel {
                             let pixel = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
+                            let button = match (axis, steps > 0) {
+                                (input::ScrollAxis::Vertical, false) => 64,
+                                (input::ScrollAxis::Vertical, true) => 65,
+                                (input::ScrollAxis::Horizontal, false) => 66,
+                                (input::ScrollAxis::Horizontal, true) => 67,
+                            };
                             for _ in 0..steps.unsigned_abs() {
-                                let _ = term.send_mouse_wheel(steps.signum() as i8, col.min(last_col), row.min(last_row), pixel);
+                                let _ = term.send_mouse_press(button, col.min(last_col), row.min(last_row), pixel);
                             }
-                        } else if steps != 0 {
+                        } else {
                             if steps > 0 { term.scroll_forward(steps as usize); }
                             else { term.scroll_back(steps.unsigned_abs() as usize); }
                             needs_redraw = true;

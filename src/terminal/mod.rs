@@ -607,9 +607,34 @@ enum ApcState {
     DcsEscape,
 }
 
+/// Fractional wheel motion belongs to the target pane and reporting mode.
+#[derive(Default)]
+pub struct WheelRemainder {
+    tracking: bool,
+    vertical: f64,
+    horizontal: f64,
+}
+
+impl WheelRemainder {
+    pub fn steps(&mut self, axis: crate::input::ScrollAxis, amount: f64, tracking: bool) -> i32 {
+        use crate::input::ScrollAxis;
+        if self.tracking != tracking {
+            *self = Self { tracking, ..Self::default() };
+        }
+        let remainder = match axis {
+            ScrollAxis::Vertical => &mut self.vertical,
+            ScrollAxis::Horizontal if tracking => &mut self.horizontal,
+            ScrollAxis::Horizontal => return 0, // Local scrollback has only rows.
+        };
+        let total = *remainder + amount;
+        *remainder = total.fract();
+        total.trunc().clamp(-1024.0, 1024.0) as i32
+    }
+}
+
 /// Terminal emulator
 pub struct Terminal {
-    pub wheel_remainder: (bool, f64),
+    pub wheel_remainder: WheelRemainder,
     /// Character grid
     pub grid: Grid,
     /// VT parser
@@ -710,7 +735,7 @@ impl Terminal {
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
-            wheel_remainder: (false, 0.0),
+            wheel_remainder: WheelRemainder::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
             cell_width: 0,
@@ -759,7 +784,7 @@ impl Terminal {
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
-            wheel_remainder: (false, 0.0),
+            wheel_remainder: WheelRemainder::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
             cell_width: 0,
@@ -2245,7 +2270,7 @@ impl Terminal {
     }
 
     /// Send mouse button press event to PTY
-    /// button: 0=left, 1=middle, 2=right
+    /// button: xterm button code, including wheel pulses and side buttons
     /// col, row: 0-indexed cell coordinates
     /// pixel_coords: optional (px, py) for SGR-Pixels mode (1016)
     pub fn send_mouse_press(
@@ -2305,25 +2330,6 @@ impl Terminal {
             None => 35,        // motion only
         };
 
-        self.send_mouse_event(cb, col, row, pixel_coords, true)
-    }
-
-    /// Send mouse wheel event to PTY
-    /// delta: positive=down, negative=up
-    /// pixel_coords: optional (px, py) for SGR-Pixels mode (1016)
-    pub fn send_mouse_wheel(
-        &self,
-        delta: i8,
-        col: usize,
-        row: usize,
-        pixel_coords: Option<(u32, u32)>,
-    ) -> Result<()> {
-        if self.grid.modes.mouse_mode == grid::MouseMode::None {
-            return Ok(());
-        }
-
-        // button code: 64=up, 65=down
-        let cb = if delta < 0 { 64 } else { 65 };
         self.send_mouse_event(cb, col, row, pixel_coords, true)
     }
 
@@ -2874,6 +2880,33 @@ impl Terminal {
         for &byte in data {
             self.vt_parser.advance(&mut performer, byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::WheelRemainder;
+    use crate::input::ScrollAxis::{Horizontal, Vertical};
+
+    #[test]
+    fn fractional_motion_is_independent_on_each_axis() {
+        let mut wheel = WheelRemainder::default();
+        assert_eq!(wheel.steps(Horizontal, -0.75, true), 0);
+        assert_eq!(wheel.steps(Vertical, 0.5, true), 0);
+        assert_eq!(wheel.steps(Horizontal, -0.5, true), -1);
+        assert_eq!(wheel.steps(Vertical, 1.5, true), 2);
+        assert_eq!(wheel.steps(Horizontal, 1.25, true), 1);
+    }
+
+    #[test]
+    fn local_history_accepts_only_vertical_motion_and_resets_app_fractions() {
+        let mut wheel = WheelRemainder::default();
+        assert_eq!(wheel.steps(Horizontal, 0.75, true), 0);
+        assert_eq!(wheel.steps(Vertical, -0.75, true), 0);
+        assert_eq!(wheel.steps(Horizontal, 3.0, false), 0);
+        assert_eq!(wheel.steps(Vertical, 3.0, false), 3);
+        assert_eq!(wheel.steps(Horizontal, 0.5, true), 0);
+        assert_eq!(wheel.steps(Vertical, -0.5, true), 0);
     }
 }
 
