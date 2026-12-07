@@ -209,11 +209,11 @@ pub enum MouseEvent {
     /// Mouse move (absolute coordinates after accumulation)
     Move { x: f64, y: f64 },
     /// Button press
-    ButtonPress { button: u32, x: f64, y: f64 },
+    ButtonPress { button: MouseButton, x: f64, y: f64 },
     /// Button release
-    ButtonRelease { button: u32, x: f64, y: f64 },
-    /// Scroll (negative=up, positive=down)
-    Scroll { delta: f64, notches: f64, x: f64, y: f64 },
+    ButtonRelease { button: MouseButton, x: f64, y: f64 },
+    /// Negative values scroll up or left. Local history uses lines.
+    Scroll { axis: Axis, lines: f64, notches: f64, x: f64, y: f64 },
     /// Gesture action (resolved from swipe/pinch)
     Gesture(GestureAction),
 }
@@ -229,10 +229,29 @@ pub enum GestureAction {
     SwipePrevTab,
 }
 
-/// libinput mouse button numbers
-pub const BTN_LEFT: u32 = 0x110;
-pub const BTN_RIGHT: u32 = 0x111;
-pub const BTN_MIDDLE: u32 = 0x112;
+/// Xterm button codes for the Linux pointer buttons we handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButton {
+    Left = 0,
+    Middle = 1,
+    Right = 2,
+    Side = 128,
+    Extra = 129,
+}
+
+impl MouseButton {
+    fn from_evdev(code: u32) -> Option<Self> {
+        match code {
+            0x110 => Some(Self::Left),
+            0x111 => Some(Self::Right),
+            0x112 => Some(Self::Middle),
+            0x113 => Some(Self::Side),
+            0x114 => Some(Self::Extra),
+            _ => None,
+        }
+    }
+}
 
 // evdev modifier keycodes
 const KEY_LEFTCTRL: u32 = 29;
@@ -727,7 +746,7 @@ impl EvdevKeyboard {
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::Button(b) => {
-                            let button = b.button();
+                            let Some(button) = MouseButton::from_evdev(b.button()) else { continue };
                             let (x, y) = self.logical_mouse();
                             match b.button_state() {
                                 ButtonState::Pressed => {
@@ -746,43 +765,25 @@ impl EvdevKeyboard {
                                 }
                             }
                         }
-                        PointerEvent::ScrollWheel(s) => {
-                            // Wheel: 1 notch = 3 lines scroll
-                            if s.has_axis(Axis::Vertical) {
-                                let raw = s.scroll_value_v120(Axis::Vertical);
-                                let lines = (raw / 120.0) * 3.0;
-                                let (x, y) = self.logical_mouse();
-                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                    delta: lines,
-                                    notches: raw / 120.0,
-                                    x,
-                                    y,
-                                }));
-                            }
-                        }
-                        PointerEvent::ScrollFinger(s) => {
-                            // Touchpad: convert pixel value to lines, increase sensitivity
-                            if s.has_axis(Axis::Vertical) {
-                                let raw = s.scroll_value(Axis::Vertical);
-                                let (x, y) = self.logical_mouse();
-                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                    delta: raw / 15.0,
-                                    notches: raw / 15.0,
-                                    x,
-                                    y,
-                                }));
-                            }
-                        }
-                        PointerEvent::ScrollContinuous(s) => {
-                            if s.has_axis(Axis::Vertical) {
-                                let raw = s.scroll_value(Axis::Vertical);
-                                let (x, y) = self.logical_mouse();
-                                events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                    delta: raw / 15.0,
-                                    notches: raw / 15.0,
-                                    x,
-                                    y,
-                                }));
+                        scroll @ (PointerEvent::ScrollWheel(_) | PointerEvent::ScrollFinger(_)
+                            | PointerEvent::ScrollContinuous(_)) => {
+                            let (x, y) = self.logical_mouse();
+                            for axis in [Axis::Vertical, Axis::Horizontal] {
+                                let (notches, lines_per_notch) = match &scroll {
+                                    PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
+                                        (s.scroll_value_v120(axis) / 120.0, 3.0),
+                                    PointerEvent::ScrollFinger(s) if s.has_axis(axis) =>
+                                        (s.scroll_value(axis) / 15.0, 1.0),
+                                    PointerEvent::ScrollContinuous(s) if s.has_axis(axis) =>
+                                        (s.scroll_value(axis) / 15.0, 1.0),
+                                    _ => continue,
+                                };
+                                // Finger/continuous scrolls end with a zero-valued stop event.
+                                if notches != 0.0 && notches.is_finite() {
+                                    events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                        axis, lines: notches * lines_per_notch, notches, x, y,
+                                    }));
+                                }
                             }
                         }
                         other => {
@@ -1418,6 +1419,21 @@ fn encode_kitty_keyboard(
 
     // Not handled by Kitty protocol - fall back to legacy encoding
     None
+}
+
+#[cfg(test)]
+mod mouse_button_tests {
+    use super::MouseButton;
+
+    #[test]
+    fn linux_button_codes_map_to_distinct_xterm_buttons() {
+        for (code, expected) in [
+            (0x110, Some(0)), (0x111, Some(2)), (0x112, Some(1)),
+            (0x113, Some(128)), (0x114, Some(129)), (0x115, None),
+        ] {
+            assert_eq!(MouseButton::from_evdev(code).map(|b| b as u8), expected);
+        }
+    }
 }
 
 #[cfg(test)]

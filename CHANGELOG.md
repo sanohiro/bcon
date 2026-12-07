@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Terminal apps with mouse tracking can now receive side-button clicks and horizontal scrolling from wheels and touchpads. [#34](https://github.com/sanohiro/bcon/issues/34)
 - Reading scrollback or selecting text in history now keeps the same lines on screen as output arrives. Typing or pasting returns to live output. Adapted from [Yuan Xin's scrollback fix in ncon](https://github.com/nefinita/ncon/commit/0ce251a8588b6a59ff1464f093df9698da97f78e).
 - Kitty clients can transmit an image and define a Unicode placeholder placement in one command (`a=T,U=1`). Screen clears, text writes and scrolling preserve virtual placement definitions. Thanks to QinThirteen for the [report](https://github.com/nefinita/ncon/issues/2) and the [placement lifetime fix in ncon](https://github.com/nefinita/ncon/commit/b2c00e1d09f250b37a8fd2118da6fe661ddfdc5c).
 - Synthetic italic and bold italic text use grayscale antialiasing and a centered slant to reduce colored fringes and ink spilling into adjacent cells. Adapted from [Yuan Xin's font rendering work in ncon](https://github.com/nefinita/ncon/commit/c04671ef55644c1face85cfb529c1262a2879dac).
