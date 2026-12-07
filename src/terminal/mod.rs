@@ -1346,26 +1346,21 @@ impl Terminal {
                     let target = params.delete_target.unwrap_or('a');
                     let free_data = target.is_uppercase();
                     let mut placed_ids: HashSet<u32> = HashSet::new();
-                    if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
+                    if target == 'A' {
+                        placed_ids.extend(self.images.images.keys().copied());
+                    } else if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
                         placed_ids.extend(self.grid.image_placements.iter().map(|p| p.id));
                     }
                     match target {
                         'a' | 'A' => {
-                            self.grid.image_placements.clear();
-                            if free_data {
-                                self.images.clear();
-                            }
+                            self.grid.image_placements.retain(|p| p.is_virtual);
                         }
-                        'i' | 'I' => {
-                            self.grid.image_placements.retain(|p| p.id != id);
-                            if free_data {
-                                self.images.remove(id);
-                            }
-                        }
-                        'n' | 'N' => {
-                            // Delete by image number — bcon uses id as number
-                            self.grid.image_placements.retain(|p| p.id != id);
-                            if free_data {
+                        'i' | 'I' | 'n' | 'N' => {
+                            // Image numbers currently resolve to IDs in bcon.
+                            self.grid.image_placements.retain(|p| {
+                                p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
+                            });
+                            if free_data && !self.grid.image_placements.iter().any(|p| p.id == id) {
                                 self.images.remove(id);
                             }
                         }
@@ -1374,7 +1369,7 @@ impl Terminal {
                             let abs_row = self.grid.cursor_row as u64 + self.grid.scrollback_total();
                             let col = self.grid.cursor_col;
                             self.grid.image_placements.retain(|p| {
-                                !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                                   && col >= p.col && col < p.col + p.width_cells)
                             });
                         }
@@ -1383,7 +1378,7 @@ impl Terminal {
                             let col = params.x.saturating_sub(1) as usize;
                             let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
                             self.grid.image_placements.retain(|p| {
-                                !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                                   && col >= p.col && col < p.col + p.width_cells)
                             });
                         }
@@ -1391,20 +1386,20 @@ impl Terminal {
                             // Delete at column (no row conversion needed)
                             let col = params.x.saturating_sub(1) as usize;
                             self.grid.image_placements.retain(|p| {
-                                !(col >= p.col && col < p.col + p.width_cells)
+                                p.is_virtual || !(col >= p.col && col < p.col + p.width_cells)
                             });
                         }
                         'y' | 'Y' => {
                             // Delete at row (1-based, convert to absolute)
                             let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
                             self.grid.image_placements.retain(|p| {
-                                !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
+                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                             });
                         }
                         'z' | 'Z' => {
                             // Delete by z-index
                             let z = params.z_index;
-                            self.grid.image_placements.retain(|p| p.z != z);
+                            self.grid.image_placements.retain(|p| p.is_virtual || p.z != z);
                         }
                         'q' | 'Q' => {
                             // Delete at specific cell + z-index
@@ -1412,7 +1407,7 @@ impl Terminal {
                             let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
                             let z = params.z_index;
                             self.grid.image_placements.retain(|p| {
-                                !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                                   && col >= p.col && col < p.col + p.width_cells
                                   && p.z == z)
                             });
@@ -1462,34 +1457,7 @@ impl Terminal {
                 }
                 KittyAction::Display => {
                     if params.unicode_placement {
-                        // U=1: Create virtual placement (not rendered directly,
-                        // rendered via U+10EEEE characters in the text grid)
-                        if let Some(image) = self.images.get(id) {
-                            let placement = grid::ImagePlacement {
-                                id,
-                                row: 0,
-                                col: 0,
-                                width_cells: display_cols.max(1) as usize,
-                                height_cells: display_rows.max(1) as usize,
-                                pixel_width: image.width,
-                                pixel_height: image.height,
-                                overlay: false,
-                                z: params.z_index,
-                                offset_x: 0,
-                                offset_y: 0,
-                                src_x: 0,
-                                src_y: 0,
-                                src_w: 0,
-                                src_h: 0,
-                                is_virtual: true,
-                                placement_id: params.placement_id,
-                                parent_id: 0,
-                                parent_placement_id: 0,
-                                rel_h: 0,
-                                rel_v: 0,
-                            };
-                            self.grid.image_placements.push(placement);
-                        }
+                        self.place_virtual_image(id, params.placement_id, display_cols, display_rows, params.z_index);
                     } else if params.parent_id > 0 {
                         // Relative placement: position relative to parent
                         if let Some(image) = self.images.get(id) {
@@ -1607,6 +1575,40 @@ impl Terminal {
         }
     }
 
+    /// Virtual placements describe how placeholder cells sample an image.
+    /// They have no screen position and never advance the cursor.
+    fn place_virtual_image(&mut self, id: u32, placement_id: u32, cols: u32, rows: u32, z: i32) {
+        let Some(image) = self.images.get(id) else { return };
+        self.grid.image_placements.retain(|p| {
+            !p.is_virtual || (self.images.contains(p.id) && (p.id != id || p.placement_id != placement_id))
+        });
+        let placement = grid::ImagePlacement {
+            id,
+            row: 0,
+            col: 0,
+            width_cells: cols.max(1) as usize,
+            height_cells: rows.max(1) as usize,
+            pixel_width: image.width,
+            pixel_height: image.height,
+            overlay: false,
+            z,
+            offset_x: 0,
+            offset_y: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            is_virtual: true,
+            placement_id,
+            parent_id: 0,
+            parent_placement_id: 0,
+            rel_h: 0,
+            rel_v: 0,
+        };
+        self.grid.image_placements.push(placement);
+        self.grid.mark_all_dirty();
+    }
+
     /// Handle Kitty decode result.
     ///
     /// `client_requested_response` reflects whether the client identified the
@@ -1664,7 +1666,9 @@ impl Terminal {
                 }
                 self.images.insert(term_img);
 
-                if action == KittyAction::TransmitAndDisplay {
+                if action == KittyAction::TransmitAndDisplay && kitty_img.unicode_placement {
+                    self.place_virtual_image(img_id, kitty_img.placement_id, display_cols, display_rows, kitty_img.z_index);
+                } else if action == KittyAction::TransmitAndDisplay {
                     let superseded = self.grid.place_image(
                         img_id,
                         width,
@@ -2852,6 +2856,42 @@ impl Terminal {
 #[cfg(test)]
 mod animation_tests {
     use super::*;
+
+    fn feed_output(term: &mut Terminal, bytes: &[u8]) {
+        term.read_buf[..bytes.len()].copy_from_slice(bytes);
+        term.pending_output = 0..bytes.len();
+        while term.has_buffered_output() {
+            term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    #[test]
+    fn virtual_placements_survive_screen_updates_until_deleted_by_id() {
+        for commands in [
+            "\x1b_Ga=T,U=1,i=42,p=7,c=4,r=2,f=24,s=1,v=1,q=2;/wAA\x1b\\",
+            "\x1b_Ga=t,i=42,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,U=1,i=42,p=7,c=4,r=2,q=2;\x1b\\",
+        ] {
+            let mut term = Terminal::new(8, 4).unwrap();
+            term.cell_width = 8;
+            term.cell_height = 16;
+            term.clear_dirty();
+            feed_output(&mut term, commands.as_bytes());
+            assert_eq!((term.grid.cursor_col, term.grid.cursor_row), (0, 0));
+            assert!(term.grid.is_all_dirty());
+            let placement = &term.grid.image_placements[0];
+            assert!(placement.is_virtual);
+            assert_eq!((placement.placement_id, placement.width_cells, placement.height_cells), (7, 4, 2));
+
+            feed_output(&mut term, "X\x1b[2J\x1b[2S\x1b[1T".as_bytes());
+            feed_output(&mut term, b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+            assert_eq!(term.grid.image_placements.len(), 1);
+            assert!(term.images.contains(42));
+
+            feed_output(&mut term, b"\x1b_Ga=d,d=I,i=42,p=7,q=2;\x1b\\");
+            assert!(term.grid.image_placements.is_empty());
+            assert!(!term.images.contains(42));
+        }
+    }
 
     #[test]
     fn consecutive_synchronized_frames_can_be_presented_separately() {

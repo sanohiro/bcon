@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Kitty clients can transmit an image and define a Unicode placeholder placement in one command (`a=T,U=1`). Screen clears, text writes and scrolling preserve virtual placement definitions. Thanks to QinThirteen for the [report](https://github.com/nefinita/ncon/issues/2) and the [placement lifetime fix in ncon](https://github.com/nefinita/ncon/commit/b2c00e1d09f250b37a8fd2118da6fe661ddfdc5c).
+
 ## [1.6.1] - 2026-12-06
 
 ### Fixed
