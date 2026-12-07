@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Apps can still copy via OSC 52, and bcon’s paste shortcut still works. Apps that read the clipboard via OSC 52 now need `security.allow_clipboard_read = true`.
+- Kitty image transfers now default to direct mode. If a preview stops displaying images, select `direct` in the preview tool. Root services accept only direct transfers. [Clipboard and image permissions](docs/configuration.md#clipboard-and-image-permissions)
+
 ### Fixed
 
 - Terminal apps with mouse tracking can now receive side-button clicks and horizontal scrolling from wheels and touchpads. [#34](https://github.com/sanohiro/bcon/issues/34)

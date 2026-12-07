@@ -68,6 +68,19 @@ bcon --init-config=~/foo.toml,vim       # generate the file
 BCON_CONFIG=~/foo.toml bcon              # load it exclusively
 ```
 
+## Clipboard and image permissions
+
+For the packaged service, use `/etc/bcon/config.toml`. For a personal session, use `~/.config/bcon/config.toml`. Both settings default to `false`.
+
+```toml
+[security]
+allow_clipboard_read = false
+allow_kitty_remote = false
+```
+
+- **OSC 52 clipboard.** Copying from an app over SSH, pasting with bcon’s shortcut, and copying within Vim or Emacs all work by default. Enable `allow_clipboard_read` if an app needs to read bcon’s clipboard. This also allows apps running over SSH to read it.
+- **Kitty image previews.** If a preview stops working, select `direct` transfer in the preview tool. A bcon process running as root accepts only direct transfers. When running as a regular user, enable `allow_kitty_remote` to also allow transfers via local files, temporary files, and shared memory.
+
 ## Display rotation
 
 For tablets or portrait monitors, add this to your configuration:
@@ -150,10 +163,6 @@ enabled = true               # Enable OSC 9/99 notifications (default: true)
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # Use memory for the clipboard (default)
-
-[security]
-allow_clipboard_read = false # Permit apps to read the clipboard via OSC 52 when true
-allow_kitty_remote = false   # Permit file and shared-memory image transfers in unprivileged sessions
 ```
 
 Splits and tabs opened from a logged-in pane share its clipboard. A fresh login starts with an empty clipboard. Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.

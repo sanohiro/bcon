@@ -67,6 +67,19 @@ bcon --init-config=~/foo.toml,vim       # ファイル生成
 BCON_CONFIG=~/foo.toml bcon              # そのファイルだけを読み込み起動
 ```
 
+## クリップボードと画像転送の権限
+
+付属のサービスでは `/etc/bcon/config.toml`、個人で起動する場合は `~/.config/bcon/config.toml` で設定します。どちらの項目も既定値は `false` です。
+
+```toml
+[security]
+allow_clipboard_read = false
+allow_kitty_remote = false
+```
+
+- **OSC 52 クリップボード**　SSH 先からのコピー、bcon のキー操作での貼り付け、Vim・Emacs 内のコピペはそのまま使えます。アプリから bcon のクリップボードを読み取る場合は `allow_clipboard_read` を有効にします。SSH 先のアプリにも読み取りを許可する設定です。
+- **Kitty の画像プレビュー**　画像が表示されなくなった場合は、プレビュー側の転送方式を `direct`（直接転送）にしてください。bcon 本体が root で動く場合は直接転送のみ使えます。一般ユーザーで起動した場合は `allow_kitty_remote` を有効にすると、ローカルファイル・一時ファイル・共有メモリ経由でも転送できます。
+
 ## 画面の回転
 
 タブレットや縦置きモニターでは、設定に次を追加します。
@@ -148,10 +161,6 @@ enabled = true               # OSC 9/99 通知を有効化 (デフォルト: tru
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # 既定はメモリに保存
-
-[security]
-allow_clipboard_read = false # true でアプリによる OSC 52 の読み取りを許可
-allow_kitty_remote = false   # true で一般ユーザー実行時のファイル・共有メモリ画像転送を許可
 ```
 
 ログイン済みのペインから開いた分割ペインやタブはクリップボードを共有します。新しいログインは空のクリップボードで始まります。一般ユーザーで実行する場合は `paths.clipboard_file` に本人だけが読み書きできるファイルを指定できます。

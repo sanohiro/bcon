@@ -59,7 +59,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
-- **Kitty Graphics Protocol**: Fast image transfer (direct, file, shared memory)
+- **Kitty Graphics Protocol** supports direct image transfer, including over SSH. [Image transfer permissions](docs/configuration.md#clipboard-and-image-permissions)
 - **Video Playback**: `mpv --vo=kitty` for near-realtime terminal video playback
 
 ### Terminal
