@@ -36,9 +36,6 @@ from the cursor. While a full-screen application uses the alternate screen
 (Neovim, Emacs, less, and similar), bcon passes these keys to the application;
 use copy mode to select text there.
 
-When an application has mouse reporting enabled, hold `Shift` while
-dragging to select with the mouse anyway; `Shift+Middle click` pastes.
-
 | Action | Config key | Default |
 |--------|------------|---------|
 | Select left / right | `select_left` / `select_right` | `Shift+Left` / `Shift+Right` |
@@ -51,6 +48,14 @@ Set a binding to an empty array to always pass that key to the application:
 [keybinds]
 select_left = []
 ```
+
+## Mouse controls
+
+Applications that enable mouse tracking receive both side buttons and decide what each click does. For example, a browser can use them for Back and Forward. Tilt the wheel or slide two fingers sideways on a touchpad to scroll horizontally. A three-finger horizontal swipe switches bcon tabs.
+
+Hold `Shift` and drag with the left button to select text while an application is tracking the mouse. `Shift+Middle click` pastes.
+
+In SGR mouse reports, the side buttons use codes `128` and `129`, with `M` for a press and `m` for a release. Horizontal scroll steps use `66` (left) and `67` (right), each with a single `M`. These codes apply to both cell coordinates (mode `1006`) and pixel coordinates (mode `1016`).
 
 ## Numeric keypad
 
