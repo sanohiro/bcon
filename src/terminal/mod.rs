@@ -909,6 +909,7 @@ impl Terminal {
         let range = start..end;
         let needs_slow = !matches!(self.apc_state, ApcState::Normal)
             || self.read_buf[range.clone()].windows(2).any(|p| p[0] == 0x1b && matches!(p[1], b'_' | b'P' | b']'));
+        let previous_total = self.grid.scrollback_total();
         let consumed = if needs_slow {
             self.process_pty_output_slow(range)
         } else {
@@ -916,6 +917,23 @@ impl Terminal {
         };
         self.pending_output.start = consumed;
         self.finish_reset();
+        if self.scroll_offset > 0 {
+            let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
+            let anchored = self.scroll_offset.saturating_add(added);
+            if self.grid.is_alternate_screen() {
+                self.scroll_to_bottom();
+            } else {
+                self.scroll_offset = anchored.min(self.grid.scrollback_len());
+                if self.scroll_offset < anchored {
+                    // The oldest row on screen was evicted.
+                    self.selection = None;
+                    self.grid.mark_all_dirty();
+                } else if self.scroll_offset < self.grid.rows() && self.grid.has_dirty_rows() {
+                    // Live rows at the bottom of a history view have different display indices.
+                    self.grid.mark_all_dirty();
+                }
+            }
+        }
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
         Ok(consumed - start)
     }
@@ -2143,6 +2161,7 @@ impl Terminal {
     pub fn paste_clipboard(&mut self) -> Result<()> {
         let text = self.clipboard.read()?;
         if !text.is_empty() {
+            self.scroll_to_bottom();
             if self.grid.modes.bracketed_paste {
                 // Strip ESC and C1 CSI so pasted text cannot end the bracket early.
                 let mut paste = String::from("\x1b[200~");
@@ -2891,6 +2910,25 @@ mod animation_tests {
             assert!(term.grid.image_placements.is_empty());
             assert!(!term.images.contains(42));
         }
+    }
+
+    #[test]
+    fn history_view_follows_its_text_when_full_and_releases_evicted_selections() {
+        let mut term = Terminal::with_scrollback(8, 3, 4, "xterm").unwrap();
+        feed_output(&mut term, b"A\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG");
+        term.scroll_back(2);
+        let anchor = term.display_cell(0, 0).ch();
+        term.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 0 });
+        for _ in 0..2 {
+            feed_output(&mut term, b"\r\nZ");
+            assert_eq!(term.display_cell(0, 0).ch(), anchor);
+            assert!(term.selection.is_some());
+        }
+        feed_output(&mut term, b"\r\nY");
+        assert_ne!(term.display_cell(0, 0).ch(), anchor);
+        assert!(term.selection.is_none());
+        feed_output(&mut term, b"\x1b[?1049h");
+        assert_eq!(term.scroll_offset, 0);
     }
 
     #[test]

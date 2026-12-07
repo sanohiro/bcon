@@ -1100,7 +1100,7 @@ fn new_term_setup(
 }
 
 fn write_key(
-    term: &terminal::Terminal,
+    term: &mut terminal::Terminal,
     keysym: u32,
     utf8: &str,
     ctrl: bool,
@@ -1123,12 +1123,15 @@ fn write_key(
         &config,
     );
     if !bytes.is_empty() {
+        if action != input::KeyAction::Release && !input::is_modifier_keysym(keysym) {
+            term.scroll_to_bottom();
+        }
         let _ = term.write_to_pty(&bytes);
     }
 }
 
 fn dispatch_key(
-    term: &terminal::Terminal,
+    term: &mut terminal::Terminal,
     ime: Option<&input::ime::ImeClient>,
     raw: &input::evdev::RawKeyEvent,
 ) -> bool {
@@ -1161,18 +1164,21 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
         return true;
     }
     let mut redraw = false;
+    let previous_offset = term.scroll_offset;
     for event in events {
         match event {
             input::ime::ImeEvent::Commit(text) => {
                 trace!("IME commit received");
                 // Mark cursor row dirty before clearing preedit (for FBO cache)
                 term.grid.mark_dirty(term.grid.cursor_row);
+                if !text.is_empty() { term.scroll_to_bottom(); }
                 let _ = term.write_to_pty(text.as_bytes());
                 state.preedit.clear();
                 state.candidates = None;
                 redraw = true;
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
+                if !segments.is_empty() { term.scroll_to_bottom(); }
                 state.preedit.segments = segments;
                 state.preedit.cursor = cursor;
                 redraw = true;
@@ -1213,7 +1219,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
         *state = input::ime::PaneIme::default();
         redraw = true;
     }
-    redraw
+    redraw || previous_offset != term.scroll_offset
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -2832,7 +2838,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 match kb.read(&mut key_buf) {
                     Ok(0) => {}
                     Ok(n) => {
+                        term.scroll_to_bottom();
                         let _ = term.write_to_pty(&key_buf[..n]);
+                        needs_redraw = true;
                     }
                     Err(e) => {
                         log::warn!("Keyboard read error: {}", e);
@@ -3501,10 +3509,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         && key_owners.get(&raw.keycode) != Some(&current_active_pid) {
                         continue;
                     }
+                    let previous_offset = term.scroll_offset;
                     if !dispatch_key(term, pane_ime, raw) {
                         pending_input.push_front(event);
                         break;
                     }
+                    needs_redraw |= previous_offset != term.scroll_offset;
                     key_owners.insert(raw.keycode, current_active_pid);
                     continue;
                 }
@@ -3943,15 +3953,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         needs_redraw |= visible_output;
 
         if focused_output {
-            // Return to live position on new output
-            term.scroll_to_bottom();
             // Clear selection on new output, except during a mouse drag on
             // the alternate screen: full-screen apps that redraw constantly
             // (htop, tmux status) would otherwise drop a Shift+drag selection
             // before the button is released. On the primary screen output can
             // scroll, which would move the text under the viewport-relative
             // selection, so it is still cleared there.
-            if !(mouse_selecting && term.grid.is_alternate_screen()) {
+            if term.scroll_offset == 0 && !(mouse_selecting && term.grid.is_alternate_screen()) {
                 term.selection = None;
             }
 
