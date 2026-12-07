@@ -7,17 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-08
+
+### Changed
+
+- bcon now processes keyboard, mouse and terminal input while waiting for the display to present a frame. Under continuous text output on the 60 Hz Ubuntu test VM, median time from a mouse request to delivery at the PTY fell from 16.72 ms to 5.09 ms. [Benchmark details](https://github.com/sanohiro/bcon/pull/35)
+
 ### Security
 
+- IME and clipboard access are scoped to the login session. A fresh login starts with an empty clipboard.
 - Apps can still copy via OSC 52, and bcon’s paste shortcut still works. Apps that read the clipboard via OSC 52 now need `security.allow_clipboard_read = true`.
-- Kitty image transfers now default to direct mode. If a preview stops displaying images, select `direct` in the preview tool. Root services accept only direct transfers. [Clipboard and image permissions](docs/configuration.md#clipboard-and-image-permissions)
+- Kitty image transfers now default to direct mode. If a preview stops displaying images, select `direct` in the preview tool. Root services accept only direct transfers. [Clipboard and image permissions](https://github.com/sanohiro/bcon/blob/v1.7.0/docs/configuration.md#clipboard-and-image-permissions)
 
 ### Fixed
 
 - Terminal apps with mouse tracking can now receive side-button clicks and horizontal scrolling from wheels and touchpads. [#34](https://github.com/sanohiro/bcon/issues/34)
-- Reading scrollback or selecting text in history now keeps the same lines on screen as output arrives. Typing or pasting returns to live output. Adapted from [Yuan Xin's scrollback fix in ncon](https://github.com/nefinita/ncon/commit/0ce251a8588b6a59ff1464f093df9698da97f78e).
-- Kitty clients can transmit an image and define a Unicode placeholder placement in one command (`a=T,U=1`). Screen clears, text writes and scrolling preserve virtual placement definitions. Thanks to QinThirteen for the [report](https://github.com/nefinita/ncon/issues/2) and the [placement lifetime fix in ncon](https://github.com/nefinita/ncon/commit/b2c00e1d09f250b37a8fd2118da6fe661ddfdc5c).
-- Synthetic italic and bold italic text use grayscale antialiasing and a centered slant to reduce colored fringes and ink spilling into adjacent cells. Adapted from [Yuan Xin's font rendering work in ncon](https://github.com/nefinita/ncon/commit/c04671ef55644c1face85cfb529c1262a2879dac).
+- Reading scrollback or selecting text in history now keeps the same lines on screen as output arrives. Typing or pasting returns to live output.
+- Kitty clients can transmit an image and define a Unicode placeholder placement in one command (`a=T,U=1`). Screen clears, text writes and scrolling preserve virtual placement definitions.
+- Synthetic italic and bold italic text use grayscale antialiasing and a centered slant to reduce colored fringes and ink spilling into adjacent cells.
+
+### Acknowledgments
+
+Thank you to Yuan Xin (@QinThirteen) for three changes we adapted from the ncon fork. The original commits cover [scrollback anchoring](https://github.com/nefinita/ncon/commit/0ce251a8588b6a59ff1464f093df9698da97f78e), [Kitty virtual placement lifetime](https://github.com/nefinita/ncon/commit/b2c00e1d09f250b37a8fd2118da6fe661ddfdc5c), and [synthetic italic rendering](https://github.com/nefinita/ncon/commit/c04671ef55644c1face85cfb529c1262a2879dac). Yuan also [reported the combined Kitty transmit-and-place issue](https://github.com/nefinita/ncon/issues/2).
 
 ## [1.6.1] - 2026-12-06
 
