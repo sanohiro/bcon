@@ -1277,6 +1277,7 @@ impl Terminal {
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_image(
                         img_id,
+                        0,
                         image.width,
                         image.height,
                         self.cell_width,
@@ -1534,6 +1535,7 @@ impl Terminal {
                         // reclamation.
                         let _ = self.grid.place_image(
                             id,
+                            params.placement_id,
                             image.width,
                             image.height,
                             self.cell_width,
@@ -1689,6 +1691,7 @@ impl Terminal {
                 } else if action == KittyAction::TransmitAndDisplay {
                     let superseded = self.grid.place_image(
                         img_id,
+                        kitty_img.placement_id,
                         width,
                         height,
                         self.cell_width,
@@ -2900,6 +2903,12 @@ mod animation_tests {
             let placement = &term.grid.image_placements[0];
             assert!(placement.is_virtual);
             assert_eq!((placement.placement_id, placement.width_cells, placement.height_cells), (7, 4, 2));
+
+            feed_output(&mut term, b"\x1b_Ga=p,i=42,p=9,C=1,q=2;\x1b\\");
+            assert!(term.grid.image_placements.iter().any(|p| !p.is_virtual && p.placement_id == 9));
+            feed_output(&mut term, b"\x1b_Ga=d,d=I,i=42,p=9,q=2;\x1b\\");
+            assert_eq!(term.grid.image_placements.len(), 1);
+            assert!(term.grid.image_placements[0].is_virtual && term.images.contains(42));
 
             feed_output(&mut term, "X\x1b[2J\x1b[2S\x1b[1T".as_bytes());
             feed_output(&mut term, b"\x1b_Ga=d,d=A,q=2;\x1b\\");

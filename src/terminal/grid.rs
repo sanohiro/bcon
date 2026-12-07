@@ -2513,6 +2513,7 @@ impl Grid {
     pub fn place_image(
         &mut self,
         id: u32,
+        placement_id: u32,
         pixel_width: u32,
         pixel_height: u32,
         cell_width: u32,
@@ -2606,7 +2607,7 @@ impl Grid {
                 src_w,
                 src_h,
                 is_virtual: false,
-                placement_id: 0,
+                placement_id,
                 parent_id: 0,
                 parent_placement_id: 0,
                 rel_h: 0,
@@ -2697,7 +2698,7 @@ impl Grid {
                 src_w,
                 src_h,
                 is_virtual: false,
-                placement_id: 0,
+                placement_id,
                 parent_id: 0,
                 parent_placement_id: 0,
                 rel_h: 0,
@@ -3117,7 +3118,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 480/20 = 24 rows. cursor should land at row 24, not inside image.
         assert_eq!(g.cursor_row, 24);
         assert_eq!(g.cursor_col, 0);
@@ -3131,7 +3132,7 @@ mod tests {
         g.cursor_row = 30; // near bottom (40 rows)
         g.cursor_col = 0;
         // Image 24 rows tall, only 10 rows below cursor → must scroll
-        g.place_image(1, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // cursor should be at rows-1 = 39, below image
         assert_eq!(g.cursor_row, 39);
         // image placement should exist
@@ -3143,7 +3144,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 16;
         // Image exactly fills remaining rows: 24 rows, rows_below=24
-        g.place_image(1, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 16 + 24 = 40 = rows → needs scroll
         assert_eq!(g.cursor_row, 39);
     }
@@ -3156,7 +3157,7 @@ mod tests {
         g.cursor_row = 0;
         g.cursor_col = 2;
         // Frame 1: z=-1, placed at (0,2)
-        let sup = g.place_image(1, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+        let sup = g.place_image(1, 0, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
         assert!(sup.is_empty());
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].col, 2);
@@ -3165,7 +3166,7 @@ mod tests {
         // but same row → overlaps → dedup fires
         g.cursor_row = 0;
         g.cursor_col = 56;
-        let sup = g.place_image(2, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+        let sup = g.place_image(2, 0, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
         assert_eq!(sup.len(), 1); // superseded frame 1
         assert_eq!(sup[0], 1);
         assert_eq!(g.image_placements.len(), 1);
@@ -3179,14 +3180,14 @@ mod tests {
         // First chafa -f sixel at row 0
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 200/20 = 10 rows. cursor now at row 10.
         assert_eq!(g.cursor_row, 10);
         assert_eq!(g.image_placements.len(), 1);
 
         // Second chafa -f sixel at row 10 (below first)
         g.cursor_col = 2;
-        g.place_image(2, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Both images should coexist (different rows, no overlap)
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
@@ -3198,7 +3199,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 960, 720, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 960, 720, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 0;
         g.cursor_col = 2;
         g.put_char('X');
@@ -3214,13 +3215,13 @@ mod tests {
         // Image A at (0, 5)
         g.cursor_row = 0;
         g.cursor_col = 5;
-        g.place_image(1, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements[0].col, 5);
 
         // Image B at (10, 20) — different position, z=0
         g.cursor_row = 10;
         g.cursor_col = 20;
-        g.place_image(2, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Should NOT reuse image A's position
         assert_eq!(g.image_placements.last().unwrap().col, 20);
     }
@@ -3230,7 +3231,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 5;
         g.cursor_col = 0;
-        g.place_image(1, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements.len(), 1);
         // Write text over the image area (z>=0 should be removed)
         g.cursor_row = 5;
@@ -3246,7 +3247,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Overlay should survive text writes
         g.cursor_row = 0;
         g.cursor_col = 0;
@@ -3259,8 +3260,8 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        g.place_image(2, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Second overlay at same position should supersede first
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);

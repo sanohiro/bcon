@@ -676,6 +676,7 @@ impl<'a> Perform for Performer<'a> {
                         if let Some(image) = self.images.get(img_id) {
                             let superseded = self.grid.place_image(
                                 img_id,
+                                0,
                                 image.width,
                                 image.height,
                                 self.cell_width,
