@@ -1140,18 +1140,17 @@ fn dispatch_key(
     ime: Option<&input::ime::ImeClient>,
     raw: &input::evdev::RawKeyEvent,
 ) -> bool {
+    // Only physical input dispatched to this pane can authorize an OSC 52 reply.
+    // Forward Ctrl+V normally so programs with their own binding still receive it.
+    let paste_key = raw.action != input::KeyAction::Release && raw.mods_ctrl
+        && !raw.mods_alt && !raw.mods_shift
+        && matches!(raw.keysym, xkbcommon::xkb::keysyms::KEY_v | xkbcommon::xkb::keysyms::KEY_V);
     if let Some(ime) = ime {
-        return ime.send_key(raw);
+        if !ime.send_key(raw) { return false; }
+    } else {
+        write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
     }
-    write_key(
-        term,
-        raw.keysym,
-        &raw.utf8,
-        raw.mods_ctrl,
-        raw.mods_alt,
-        raw.mods_shift,
-        raw.action,
-    );
+    if paste_key { term.note_paste_key(); }
     true
 }
 
@@ -1316,6 +1315,9 @@ fn main() -> Result<()> {
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
 
+    if args.get(1).is_some_and(|arg| arg == "--open-session-images") {
+        return terminal::session_image::run();
+    }
     if args.get(1).is_some_and(|arg| arg == "--write-screenshot") {
         return screenshot::write_png(&args[2..]);
     }
@@ -2794,7 +2796,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Ok(0) => {}
                     Ok(n) => {
                         term.scroll_to_bottom();
-                        let _ = term.write_to_pty(&key_buf[..n]);
+                        if term.write_to_pty(&key_buf[..n]).is_ok() && key_buf[..n].contains(&0x16) {
+                            term.note_paste_key();
+                        }
                         needs_redraw = true;
                     }
                     Err(e) => {
@@ -4005,7 +4009,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if scanout.deadline().is_some() {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
         }
-        if !needs_redraw || present_retry.is_some() || scanout.deadline().is_some() {
+        let focused = tab_mgr.active_terminal_mut();
+        let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
+            focused.clipboard.reply_poll_deadline()
+        } else {
+            None
+        };
+        if !needs_redraw || present_retry.is_some() || scanout.deadline().is_some() || paste_poll.is_some() {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
                 break;
@@ -4037,7 +4047,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none());
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [scanout.deadline(), present_retry, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }

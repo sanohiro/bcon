@@ -78,8 +78,8 @@ allow_clipboard_read = false
 allow_kitty_remote = false
 ```
 
-- **OSC 52 clipboard.** Copying from an app over SSH, pasting with bcon’s shortcut, and copying within Vim or Emacs all work by default. Enable `allow_clipboard_read` if an app needs to read bcon’s clipboard. This also allows apps running over SSH to read it.
-- **Kitty image previews.** If a preview stops working, select `direct` transfer in the preview tool. A bcon process running as root accepts only direct transfers. When running as a regular user, enable `allow_kitty_remote` to also allow transfers via local files, temporary files, and shared memory.
+- **Clipboard.** Apps can copy with OSC 52. Press Ctrl+V in an app such as casty to let it read the clipboard for that paste. Ctrl+Shift+V pastes through bcon. Enable `allow_clipboard_read` to allow queries at any time, including from applications over SSH.
+- **Image transfer.** Direct transfers and Kitty file transfers (`t=f`) from a private directory owned by the logged-in user work by default, including in the systemd login console. The directory must be under `/tmp`, `/dev/shm`, or `/run/user/<uid>`. Use inline transfer when the terminal cannot access the client’s files, such as over SSH. Unprivileged bcon sessions can enable `allow_kitty_remote` for other file paths, temporary-file deletion, and shared memory.
 
 ## Display rotation
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-08
+
+### Fixed
+
+- Apps such as casty can use Kitty file transfer with the default settings, including in the systemd login console. A persistent helper opens private staged files as the logged-in user. Kitty image queries now report whether the terminal can actually load the supplied image.
+- Ctrl+V works in apps that request a paste through OSC 52. Other applications keep their own Ctrl+V key bindings. Clipboard queries without a paste key still require explicit permission.
+
 ## [1.7.0] - 2026-12-08
 
 ### Changed

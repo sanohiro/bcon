@@ -668,10 +668,10 @@ impl Default for NotificationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// Allow Kitty graphics protocol remote file/shm transfers (t=f, t=t, t=s).
-    /// Opt-in for unprivileged sessions. Root accepts direct transfers only.
+    /// Allow unrestricted file, temporary-file, and shm transfers in unprivileged sessions.
+    /// Direct transfers and private user-staged files work without this option.
     pub allow_kitty_remote: bool,
-    /// Allow applications to query the current clipboard using OSC 52.
+    /// Allow OSC 52 reads without a Ctrl+V keypress in the requesting pane.
     pub allow_clipboard_read: bool,
 }
 

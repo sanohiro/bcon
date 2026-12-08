@@ -12,6 +12,7 @@ pub mod kitty;
 pub mod parser;
 pub mod pty;
 pub mod sixel;
+pub mod session_image;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -691,6 +692,7 @@ pub struct Terminal {
     pub pending_notifications: HashMap<String, Notification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
+    image_opener: Option<session_image::SessionImageOpener>,
 }
 
 impl Terminal {
@@ -753,6 +755,7 @@ impl Terminal {
             active_progress: None,
             pending_notifications: HashMap::new(),
             allow_kitty_remote: false,
+            image_opener: None,
         })
     }
 
@@ -802,6 +805,7 @@ impl Terminal {
             active_progress: None,
             pending_notifications: HashMap::new(),
             allow_kitty_remote: false,
+            image_opener: None,
         })
     }
 
@@ -818,6 +822,10 @@ impl Terminal {
         if let Err(e) = self.pty.resize_with_pixels(cols, rows, xpixel, ypixel) {
             log::warn!("Failed to set PTY pixel size: {}", e);
         }
+    }
+
+    pub fn note_paste_key(&mut self) {
+        self.clipboard.note_paste_key(self.pty.foreground_group());
     }
 
     /// Set clipboard file path
@@ -1000,6 +1008,7 @@ impl Terminal {
         let mut performer = Performer::new(
             &mut self.grid,
             &mut self.clipboard,
+            &self.pty,
             &mut self.dcs_handler,
             &mut self.images,
             &mut self.dirty_image_ids,
@@ -1224,6 +1233,7 @@ impl Terminal {
         let mut performer = Performer::new(
             &mut self.grid,
             &mut self.clipboard,
+            &self.pty,
             &mut self.dcs_handler,
             &mut self.images,
             &mut self.dirty_image_ids,
@@ -1252,6 +1262,7 @@ impl Terminal {
         let mut performer = Performer::new(
             &mut self.grid,
             &mut self.clipboard,
+            &self.pty,
             &mut self.dcs_handler,
             &mut self.images,
             &mut self.dirty_image_ids,
@@ -1580,24 +1591,26 @@ impl Terminal {
                         );
                     }
                 }
-                KittyAction::Query => {
-                    // a=q is for protocol support detection. Query responses
-                    // are still gated on the client identifying the command.
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        id,
-                        true,
-                        "",
-                    );
-                }
-                // Actions that produce decode results
-                KittyAction::Transmit
+                KittyAction::Query
+                | KittyAction::Transmit
                 | KittyAction::TransmitAndDisplay
                 | KittyAction::Frame
                 | KittyAction::Compose
                 | KittyAction::Animation => {
-                    match decoder.finish(self.images.next_id, self.allow_kitty_remote) {
+                    let pty = &self.pty;
+                    let slot = &mut self.image_opener;
+                    match decoder.finish(self.images.next_id, self.allow_kitty_remote, |path| {
+                        let uid = if nix::unistd::Uid::effective().is_root() {
+                            pty.logged_in_uid()
+                        } else {
+                            None
+                        };
+                        session_image::SessionImageOpener::open(slot, uid, path)
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(_) if action == KittyAction::Query => {
+                            self.maybe_send_kitty_response(client_requested_response, quiet, id, true, "");
+                        }
                         Ok(result) => {
                             self.handle_kitty_result(
                                 result,
@@ -1994,7 +2007,7 @@ impl Terminal {
         ok: bool,
         message: &str,
     ) {
-        if !client_requested_response || quiet >= 2 {
+        if !client_requested_response || quiet >= 2 || (quiet == 1 && ok) {
             return;
         }
         let resp = kitty::make_response(id, ok, message);
@@ -2862,6 +2875,7 @@ impl Terminal {
         let mut performer = Performer::new(
             &mut self.grid,
             &mut self.clipboard,
+            &self.pty,
             &mut self.dcs_handler,
             &mut self.images,
             &mut self.dirty_image_ids,

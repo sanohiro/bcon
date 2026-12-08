@@ -65,6 +65,7 @@ use crate::utils::color::parse_osc_color;
 pub struct Performer<'a> {
     pub grid: &'a mut Grid,
     pub clipboard: &'a mut super::Clipboard,
+    pty: &'a super::Pty,
     /// PTY response buffer (borrowed, not owned)
     pub pty_response: &'a mut Vec<u8>,
     pub dcs_handler: &'a mut Option<DcsHandler>,
@@ -96,6 +97,7 @@ impl<'a> Performer<'a> {
     pub fn new(
         grid: &'a mut Grid,
         clipboard: &'a mut super::Clipboard,
+        pty: &'a super::Pty,
         dcs_handler: &'a mut Option<DcsHandler>,
         images: &'a mut ImageRegistry,
         dirty_image_ids: &'a mut std::collections::HashSet<u32>,
@@ -113,6 +115,7 @@ impl<'a> Performer<'a> {
         Self {
             grid,
             clipboard,
+            pty,
             pty_response,
             dcs_handler,
             images,
@@ -1096,7 +1099,7 @@ impl<'a> Performer<'a> {
         trace!("OSC 52: data len={}", data.len());
 
         if data == b"?" {
-            if !self.allow_clipboard_read {
+            if !self.clipboard.can_reply_to_read(self.allow_clipboard_read, self.pty.foreground_group()) {
                 return;
             }
             let Ok(text) = self.clipboard.read() else {

@@ -13,7 +13,7 @@ Last updated: 2026-03-31 (v1.3.0)
 | Temporary file | `t=t` | Yes | Yes | Yes | Yes |
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
 
-Direct transfers are enabled by default. Unprivileged sessions can enable file and shared-memory transfers with `[security] allow_kitty_remote = true`. Root services accept direct transfers only.
+Direct transfers and private user-staged files work by default in the login console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
 
 ## Actions
 

@@ -98,7 +98,9 @@ fn prepare_child_tty() -> io::Result<()> {
 
 fn login_command() -> Command {
     let mut cmd = Command::new("/bin/login");
-    cmd.arg0("login").env_clear().env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    // Preserve the terminal identity added by spawn_command across PAM login.
+    // Build the environment from scratch before asking login to preserve it.
+    cmd.arg0("login").arg("-p").env_clear();
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if name == "LANG" || name == "LANGUAGE" || name.starts_with("LC_") { cmd.env(key, value); }
@@ -449,6 +451,11 @@ impl Pty {
         None
     }
 
+    pub fn foreground_group(&self) -> Option<libc::pid_t> {
+        let group = unsafe { libc::tcgetpgrp(self.master_fd()) };
+        (group > 0).then_some(group)
+    }
+
     /// Line-oriented password prompts suppress echo. Full-screen TUIs also
     /// disable echo but normally select noncanonical input. A privileged
     /// foreground job must never receive keys through a user's input method.
@@ -461,8 +468,7 @@ impl Pty {
         if flags & (libc::ICANON | libc::ECHO) == libc::ICANON {
             return false;
         }
-        let group = unsafe { libc::tcgetpgrp(self.master_fd()) };
-        if group <= 0 { return false; }
+        let Some(group) = self.foreground_group() else { return false };
         let Ok(status) = std::fs::read_to_string(format!("/proc/{group}/status")) else { return false };
         let Some(uids) = status.lines().find_map(|line| line.strip_prefix("Uid:")) else { return false };
         let mut ids = uids.split_whitespace().take(2).filter_map(|id| id.parse::<u32>().ok());

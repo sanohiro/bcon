@@ -560,8 +560,13 @@ impl KittyDecoder {
     }
 
     /// Decode complete, generate result based on action
-    /// allow_remote: if false, reject File/TempFile/SharedMemory transfers
-    pub fn finish(self, next_id: u32, allow_remote: bool) -> Result<KittyDecodeResult, String> {
+    /// Unrestricted transfers require explicit opt-in in an unprivileged terminal.
+    pub fn finish(
+        self,
+        next_id: u32,
+        allow_remote: bool,
+        open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
+    ) -> Result<KittyDecodeResult, String> {
         if self.discard {
             return Err("image transfer expired or exceeds memory limit".into());
         }
@@ -608,7 +613,7 @@ impl KittyDecoder {
         }
 
         // Actions that need data (Transmit, TransmitAndDisplay, Display, Frame, Query)
-        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote)?;
+        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)?;
 
         // zlib decompression
         if params.compression == Some('z') {
@@ -683,7 +688,7 @@ fn read_regular_image(file: &std::fs::File) -> Result<Vec<u8>, String> {
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_DATA_SIZE as u64 {
         return Err("expected a regular image file within the size limit".into());
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_IMAGE_DATA_SIZE as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
@@ -757,25 +762,25 @@ fn read_temp_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
 }
 
 /// Load data from transmission medium
-/// allow_remote: if false, reject File/TempFile/SharedMemory (only Direct allowed)
+/// Staged files can also be opened by the pane's unprivileged session opener.
 fn load_data_from_transmission(
     transmission: KittyTransmission,
     raw_data: Vec<u8>,
     allow_remote: bool,
+    open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
 ) -> Result<Vec<u8>, String> {
-    if transmission != KittyTransmission::Direct && nix::unistd::Uid::effective().is_root() {
+    let privileged = nix::unistd::Uid::effective().is_root();
+    if matches!(transmission, KittyTransmission::TempFile | KittyTransmission::SharedMemory) && privileged {
         return Err("file and shared memory transfers require an unprivileged bcon".into());
     }
     match transmission {
         KittyTransmission::Direct => Ok(raw_data),
         KittyTransmission::File => {
-            if !allow_remote {
-                return Err("remote file transfer (t=f) disabled. \
-                     Set [security] allow_kitty_remote = true in config to enable."
-                    .to_string());
-            }
             let path = String::from_utf8(raw_data).map_err(|_| "invalid file path encoding")?;
             let path = path.trim();
+            if privileged || !allow_remote {
+                return read_regular_image(&open_staged(path)?);
+            }
             info!("Kitty: reading image from file: {}", path);
             read_image_file(path)
         }
@@ -951,7 +956,7 @@ fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .decode()
         .map_err(|e| format!("PNG decode error: {}", e))?;
 
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let width = rgba.width();
     let height = rgba.height();
     let raw = rgba.into_raw();
@@ -1154,7 +1159,7 @@ mod tests {
             decoder.process(body.as_bytes());
         }
 
-        let result = decoder.finish(1, false).expect("decode");
+        let result = decoder.finish(1, false, |_| Err("no session file".into())).expect("decode");
         match result {
             KittyDecodeResult::Image(img) => {
                 assert_eq!(img.width, w);
@@ -1175,7 +1180,7 @@ mod tests {
         let last = format!("a=T;{}", b64_encode(&rgba[2..]));
         assert!(decoder.process(last.as_bytes()).0);
 
-        match decoder.finish(1, false).expect("decode") {
+        match decoder.finish(1, false, |_| Err("no session file".into())).expect("decode") {
             KittyDecodeResult::Image(image) => assert_eq!(image.data, rgba),
             _ => panic!("expected Image result"),
         }
@@ -1189,7 +1194,7 @@ mod tests {
         decoder.expire(decoder.last_chunk + std::time::Duration::from_secs(61));
         assert_eq!(decoder.payload_buffer.capacity(), 0);
         assert!(decoder.process(b"m=0;AwQ=").0);
-        assert!(decoder.finish(1, false).is_err());
+        assert!(decoder.finish(1, false, |_| Err("no session file".into())).is_err());
     }
 
     /// Reproduces the mpv v0.40.0 bug from issue #7: RGB data is slightly
@@ -1210,7 +1215,7 @@ mod tests {
         let first = format!("a=T,f=24,s={},v={},m=0;{}", w, h, b64);
         decoder.process(first.as_bytes());
 
-        let result = decoder.finish(1, false);
+        let result = decoder.finish(1, false, |_| Err("no session file".into()));
         assert!(result.is_ok(), "should not reject short RGB data");
         match result.unwrap() {
             KittyDecodeResult::Image(img) => {
