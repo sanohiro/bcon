@@ -3205,6 +3205,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 info!("Last tab closed, exiting");
                                 break 'main_loop;
                             }
+                            // The remaining panes grew into the closed one's space.
+                            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         }
                         // Mark all panes dirty so FBO is fully re-rendered with new active tab
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {

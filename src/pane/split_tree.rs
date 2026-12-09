@@ -226,9 +226,19 @@ impl SplitTree {
         let current_rect = rects.get(&current_pane)?;
         let cx = current_rect.x + current_rect.width / 2.0;
         let cy = current_rect.y + current_rect.height / 2.0;
+        // Panes beside the current one (sharing rows for left/right, columns
+        // for up/down) win over diagonal ones, whose centers may be closer.
+        let overlaps = |r: &PaneRect| match direction {
+            NavDirection::Left | NavDirection::Right => {
+                r.y < current_rect.y + current_rect.height && current_rect.y < r.y + r.height
+            }
+            NavDirection::Up | NavDirection::Down => {
+                r.x < current_rect.x + current_rect.width && current_rect.x < r.x + r.width
+            }
+        };
 
         let leaves = self.leaves();
-        let mut best: Option<(PaneId, f32)> = None;
+        let mut best: Option<(PaneId, (bool, f32))> = None;
 
         for &pid in &leaves {
             if pid == current_pane {
@@ -251,9 +261,9 @@ impl SplitTree {
                 continue;
             }
 
-            let dist = (px - cx).abs() + (py - cy).abs();
-            if best.is_none() || dist < best.unwrap().1 {
-                best = Some((pid, dist));
+            let score = (!overlaps(rect), (px - cx).abs() + (py - cy).abs());
+            if best.is_none_or(|(_, best)| score < best) {
+                best = Some((pid, score));
             }
         }
 
@@ -339,6 +349,27 @@ mod tests {
             assert_eq!(tree.remove(PaneId(id)), Some(PaneId(0)));
         }
         assert_eq!(tree.nodes.len(), 3);
+    }
+
+    #[test]
+    fn navigate_prefers_the_pane_beside_over_a_closer_center_above() {
+        let tree = {
+            let mut tree = SplitTree::new(PaneId(0));
+            tree.split(PaneId(0), PaneId(1), Direction::Vertical, 0.5);
+            tree.split(PaneId(1), PaneId(2), Direction::Horizontal, 0.3);
+            tree
+        };
+        // Top pane spans the width; the bottom row is split 30/70.
+        let rects = HashMap::from([
+            (PaneId(0), PaneRect::new(0.0, 0.0, 1920.0, 535.0)),
+            (PaneId(1), PaneRect::new(0.0, 545.0, 573.0, 535.0)),
+            (PaneId(2), PaneRect::new(583.0, 545.0, 1337.0, 535.0)),
+        ]);
+        assert_eq!(tree.navigate(PaneId(2), NavDirection::Left, &rects), Some(PaneId(1)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Right, &rects), Some(PaneId(2)));
+        assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, &rects), Some(PaneId(0)));
+        assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, &rects), Some(PaneId(2)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, &rects), None);
     }
 
     #[test]
