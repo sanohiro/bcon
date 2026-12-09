@@ -105,10 +105,12 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## Quick Start
 
+On **Arch Linux**, run `yay -S bcon` for step 1 to install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon).
+
 For Japanese environment (CJK fonts + fcitx5 IME), see [Japanese Environment Setup](docs/installation.md#japanese-environment-setup) instead.
 
 ```bash
-# 1. Install
+# 1. Install on Debian/Ubuntu
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
 

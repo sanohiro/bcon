@@ -102,10 +102,12 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## クイックスタート
 
+**Arch Linux** では、手順 1 で `yay -S bcon` を実行すると、[kay-ws さんがメンテナンスしている AUR パッケージ](https://aur.archlinux.org/packages/bcon)をインストールできます。
+
 日本語環境（CJK フォント + fcitx5 IME）が必要な場合は [日本語環境セットアップ](docs/installation.md#japanese-environment-setup) を参照してください。
 
 ```bash
-# 1. インストール
+# 1. Debian/Ubuntu でインストール
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
 
