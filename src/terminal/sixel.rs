@@ -454,6 +454,8 @@ impl Default for SixelDecoder {
 }
 
 /// Convert HLS (0-360, 0-100, 0-100) to RGB (0-255)
+/// DEC's hue wheel starts at blue (0 = blue, 120 = red, 240 = green), so it is
+/// rotated onto the usual red-based wheel first, as xterm does.
 fn hls_to_rgb(h: u32, l: u32, s: u32) -> (u8, u8, u8) {
     if s == 0 {
         // Achromatic
@@ -461,7 +463,7 @@ fn hls_to_rgb(h: u32, l: u32, s: u32) -> (u8, u8, u8) {
         return (v, v, v);
     }
 
-    let h = h as f32;
+    let h = ((h + 240) % 360) as f32;
     let l = l as f32 / 100.0;
     let s = s as f32 / 100.0;
 
@@ -488,6 +490,15 @@ fn hls_to_rgb(h: u32, l: u32, s: u32) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_hue_follows_the_dec_color_wheel() {
+        // DEC HLS: 0 = blue, 120 = red, 240 = green.
+        assert_eq!(hls_to_rgb(0, 50, 100), (0, 0, 255));
+        assert_eq!(hls_to_rgb(120, 50, 100), (255, 0, 0));
+        assert_eq!(hls_to_rgb(240, 50, 100), (0, 255, 0));
+        assert_eq!(hls_to_rgb(360, 50, 100), (0, 0, 255));
+    }
 
     #[test]
     fn test_simple_sixel() {

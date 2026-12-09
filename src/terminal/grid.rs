@@ -941,6 +941,10 @@ impl Grid {
     pub fn cursor_visible(&self) -> bool {
         self.modes.cursor_visible
     }
+    #[cfg(test)]
+    pub fn is_line_wrapped(&self, row: usize) -> bool {
+        self.wrapped_lines[row]
+    }
     #[inline]
     pub fn auto_wrap(&self) -> bool {
         self.modes.auto_wrap
@@ -1106,6 +1110,13 @@ impl Grid {
                 *self.cell_mut(row, col - 1) = Cell::default();
             }
         }
+    }
+
+    /// After printing in the last column the cursor waits at `cols` for the
+    /// next character to wrap. Any other cursor or editing operation cancels
+    /// that pending wrap and acts on the last column, as in xterm.
+    fn cancel_pending_wrap(&mut self) {
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
     }
 
     fn soft_wrap(&mut self) {
@@ -1506,13 +1517,24 @@ impl Grid {
     }
 
     /// Move cursor up (CSI A)
+    /// Stops at the top margin when starting inside the scroll region.
     pub fn move_cursor_up(&mut self, n: usize) {
-        self.cursor_row = self.cursor_row.saturating_sub(n);
+        self.cancel_pending_wrap();
+        let top = if self.cursor_row >= self.scroll_top { self.scroll_top } else { 0 };
+        self.cursor_row = self.cursor_row.saturating_sub(n).max(top);
     }
 
     /// Move cursor down (CSI B)
+    /// Stops at the bottom margin when starting inside the scroll region.
     pub fn move_cursor_down(&mut self, n: usize) {
-        self.cursor_row = (self.cursor_row + n).min(self.rows - 1);
+        self.cancel_pending_wrap();
+        let bottom = if self.cursor_row <= self.scroll_bottom { self.scroll_bottom } else { self.rows - 1 };
+        self.cursor_row = self.cursor_row.saturating_add(n).min(bottom);
+    }
+
+    /// Move cursor to a column (CHA / HPA, 1-based); the row is unchanged.
+    pub fn move_cursor_to_col(&mut self, col: usize) {
+        self.cursor_col = col.saturating_sub(1).min(self.cols - 1);
     }
 
     /// Move cursor right (CSI C)
@@ -1522,6 +1544,7 @@ impl Grid {
 
     /// Move cursor left (CSI D)
     pub fn move_cursor_backward(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         self.cursor_col = self.cursor_col.saturating_sub(n);
     }
 
@@ -1553,7 +1576,8 @@ impl Grid {
                 }
                 self.erase_in_line(1);
             }
-            2 | 3 => {
+            3 => self.clear_scrollback(),
+            2 => {
                 // Erase entire screen
                 let blank = self.blank_cell();
                 for cell in &mut self.cells {
@@ -1570,10 +1594,26 @@ impl Grid {
         }
     }
 
+    /// Erase saved lines (ED 3); the screen is left alone.
+    fn clear_scrollback(&mut self) {
+        while let Some(row) = self.scrollback.pop_front() {
+            if self.row_pool.len() < 32 {
+                self.row_pool.push(row);
+            }
+        }
+        self.scrollback_wrapped.clear();
+        // Placements are anchored to absolute rows; drop the ones now gone.
+        let first_screen_row = self.scrollback_total;
+        self.image_placements.retain(|p| {
+            p.overlay || p.is_virtual || p.row + p.height_cells as u64 > first_screen_row
+        });
+    }
+
     /// Erase line (CSI K)
     /// mode: 0=from cursor, 1=to cursor, 2=entire line
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_line(&mut self, mode: u16) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let blank = self.blank_cell();
         match mode {
@@ -1771,6 +1811,7 @@ impl Grid {
 
     /// Line feed (LF)
     pub fn linefeed(&mut self) {
+        self.cancel_pending_wrap();
         // Explicit newline -> mark current row as not wrapped
         self.wrapped_lines[self.cursor_row] = false;
         if self.cursor_row == self.scroll_bottom {
@@ -1783,6 +1824,7 @@ impl Grid {
 
     /// Reverse index (RI / ESC M)
     pub fn reverse_index(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
             // Scroll down if at top of scroll region
             self.scroll_down(1);
@@ -1858,6 +1900,7 @@ impl Grid {
     /// Shells like bash/zsh send multiple BS bytes for wide chars,
     /// so each BS should move exactly 1 column.
     pub fn backspace(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
         }
@@ -1951,6 +1994,7 @@ impl Grid {
     /// Delete characters (CSI P / DCH)
     /// Delete n characters from cursor position and shift right characters left
     pub fn delete_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
@@ -1962,9 +2006,10 @@ impl Grid {
         }
 
         // Handle wide character at deletion boundary (col + n)
-        // If the cell being shifted in is a continuation cell, clear its orphaned head
-        if col + n < self.cols && self.cell(row, col + n).width == 0 && col + n > 0 {
-            *self.cell_mut(row, col + n - 1) = Cell::default();
+        // Its head lies inside the deleted range, so the continuation that
+        // would shift in to `col` must be blanked.
+        if col + n < self.cols && self.cell(row, col + n).width == 0 {
+            *self.cell_mut(row, col + n) = Cell::default();
         }
 
         // Handle wide character that will be partially deleted
@@ -1996,6 +2041,7 @@ impl Grid {
     /// Insert n spaces at cursor position and shift right characters right
     /// Uses current SGR background color for inserted spaces
     pub fn insert_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
@@ -2004,12 +2050,6 @@ impl Grid {
         // If cursor is on continuation cell (width=0), clear the head cell
         if self.cell(row, col).width == 0 && col > 0 {
             *self.cell_mut(row, col - 1) = Cell::default();
-        }
-
-        // Handle wide character at insertion boundary
-        // If cursor is on head cell of wide char, its continuation will be orphaned after shift
-        if self.cell(row, col).width == 2 && col + 1 < self.cols {
-            *self.cell_mut(row, col + 1) = Cell::default();
         }
 
         // Handle wide character that will be pushed off the right edge
@@ -2045,6 +2085,7 @@ impl Grid {
     /// Overwrite n characters from cursor position with spaces (no shift)
     /// Uses current SGR background color per ECMA-48
     pub fn erase_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);

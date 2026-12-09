@@ -383,6 +383,9 @@ pub struct ImageRegistry {
     pub next_id: u32,
     /// Total tracked image memory in bytes
     total_bytes: usize,
+    /// Images no client can name again (Sixel, Kitty without i=/I=).
+    /// They are freed once their last placement is gone.
+    unnamed: std::collections::HashSet<u32>,
 }
 
 /// Calculate memory usage of a TerminalImage
@@ -397,6 +400,7 @@ impl ImageRegistry {
             images: HashMap::new(),
             next_id: 1,
             total_bytes: 0,
+            unnamed: Default::default(),
         }
     }
 
@@ -405,6 +409,7 @@ impl ImageRegistry {
     pub fn insert(&mut self, image: TerminalImage) -> u32 {
         let id = image.id;
         let new_size = image_byte_size(&image);
+        self.unnamed.remove(&id);
 
         // If replacing existing image, subtract old size first
         if let Some(old) = self.images.remove(&id) {
@@ -441,6 +446,24 @@ impl ImageRegistry {
             }
         }
         id
+    }
+
+    /// Register an image the client cannot refer to by ID.
+    pub fn insert_unnamed(&mut self, image: TerminalImage) -> u32 {
+        let id = self.insert(image);
+        self.unnamed.insert(id);
+        id
+    }
+
+    /// Free unnamed images that no longer have a placement.
+    pub fn free_unplaced(&mut self, is_placed: impl Fn(u32) -> bool) {
+        if self.unnamed.is_empty() {
+            return;
+        }
+        let unplaced: Vec<u32> = self.unnamed.iter().copied().filter(|&id| !is_placed(id)).collect();
+        for id in unplaced {
+            self.remove(id);
+        }
     }
 
     /// Get image by ID
@@ -551,6 +574,7 @@ impl ImageRegistry {
 
     /// Remove image by ID
     pub fn remove(&mut self, id: u32) -> Option<TerminalImage> {
+        self.unnamed.remove(&id);
         let removed = self.images.remove(&id);
         if let Some(ref img) = removed {
             self.total_bytes = self.total_bytes.saturating_sub(image_byte_size(img));
@@ -561,6 +585,7 @@ impl ImageRegistry {
     /// Remove all images
     pub fn clear(&mut self) {
         self.images.clear();
+        self.unnamed.clear();
         self.total_bytes = 0;
     }
 
@@ -967,6 +992,8 @@ impl Terminal {
                 }
             }
         }
+        let placements = &self.grid.image_placements;
+        self.images.free_unplaced(|id| placements.iter().any(|p| p.id == id));
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
         Ok(consumed - start)
     }
@@ -1309,7 +1336,7 @@ impl Terminal {
                     root_gap: 0,
                     last_frame_time: std::time::Instant::now(),
                 };
-                let img_id = self.images.insert(term_img);
+                let img_id = self.images.insert_unnamed(term_img);
                 self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_image(
@@ -1724,7 +1751,11 @@ impl Terminal {
                     // Remove old placements for this ID (will be replaced)
                     self.grid.image_placements.retain(|p| p.id != img_id);
                 }
-                self.images.insert(term_img);
+                if client_requested_response {
+                    self.images.insert(term_img);
+                } else {
+                    self.images.insert_unnamed(term_img);
+                }
 
                 if action == KittyAction::TransmitAndDisplay && kitty_img.unicode_placement {
                     self.place_virtual_image(img_id, kitty_img.placement_id, display_cols, display_rows, kitty_img.z_index);
@@ -3132,5 +3163,170 @@ mod animation_tests {
         compose_frames(image, 2, 1, 1, 0, 0, 1, 1, 1, 1).unwrap();
         assert_eq!(&image.data[8..12], &color);
         assert_eq!(images.total_bytes, 32);
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+
+    fn feed(term: &mut Terminal, bytes: &[u8]) {
+        term.read_buf[..bytes.len()].copy_from_slice(bytes);
+        term.pending_output = 0..bytes.len();
+        while term.has_buffered_output() {
+            term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    fn term(cols: usize, rows: usize, bytes: &[u8]) -> Terminal {
+        let mut term = Terminal::new(cols, rows).unwrap();
+        term.cell_width = 8;
+        term.cell_height = 16;
+        feed(&mut term, bytes);
+        term
+    }
+
+    fn row_text(term: &Terminal, row: usize) -> String {
+        (0..term.grid.cols()).map(|col| term.grid.cell(row, col).ch()).collect()
+    }
+
+    /// Every wide head must be followed by its continuation and vice versa.
+    fn assert_wide_pairs(term: &Terminal, row: usize) {
+        let cols = term.grid.cols();
+        for col in 0..cols {
+            match term.grid.cell(row, col).width {
+                2 => assert!(col + 1 < cols && term.grid.cell(row, col + 1).width == 0,
+                    "orphan head at {col}"),
+                0 => assert!(col > 0 && term.grid.cell(row, col - 1).width == 2,
+                    "orphan continuation at {col}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn pending_wrap_does_not_leak_into_cursor_motion_or_erase() {
+        // Vertical motion and LF keep the column instead of wrapping on the next print.
+        for motion in [&b"\x1b[B"[..], b"\n"] {
+            let t = term(8, 4, &[b"ABCDEFGH", motion, b"X"].concat());
+            assert_eq!(row_text(&t, 1), "       X", "{motion:?}");
+            assert_eq!(row_text(&t, 2), "        ", "{motion:?}");
+            assert!(!t.grid.is_line_wrapped(1));
+        }
+        let t = term(8, 4, b"ABCDEFGH\x1b[2B\x1b[AX");
+        assert_eq!(row_text(&t, 1), "       X");
+        // BS and CUB count from the last column, as in xterm.
+        assert_eq!(row_text(&term(8, 4, b"ABCDEFGH\x08X"), 0), "ABCDEFXH");
+        assert_eq!(row_text(&term(8, 4, b"ABCDEFGH\x1b[DX"), 0), "ABCDEFXH");
+        // EL, ECH and DCH act on the last column.
+        for erase in [&b"\x1b[K"[..], b"\x1b[X", b"\x1b[P"] {
+            assert_eq!(row_text(&term(8, 4, &[b"ABCDEFGH", erase].concat()), 0), "ABCDEFG ",
+                "{erase:?}");
+        }
+        // A plain print still wraps.
+        let t = term(8, 4, b"ABCDEFGHX");
+        assert_eq!(row_text(&t, 1), "X       ");
+        assert!(t.grid.is_line_wrapped(0));
+    }
+
+    #[test]
+    fn insert_and_delete_chars_keep_wide_pairs_intact() {
+        let t = term(8, 2, "あい\x1b[1G\x1b[@".as_bytes());
+        assert_wide_pairs(&t, 0);
+        assert_eq!(t.grid.cell(0, 1).ch(), 'あ');
+        assert_eq!(t.grid.cell(0, 3).ch(), 'い');
+
+        // IRM inserts before a wide character the same way.
+        let t = term(8, 2, "あい\x1b[1G\x1b[4hZ".as_bytes());
+        assert_wide_pairs(&t, 0);
+        assert_eq!(row_text(&t, 0).chars().next(), Some('Z'));
+
+        let t = term(8, 2, "zあb\x1b[2G\x1b[P".as_bytes());
+        assert_wide_pairs(&t, 0);
+        assert_eq!(t.grid.cell(0, 0).ch(), 'z');
+        assert_eq!(t.grid.cell(0, 2).ch(), 'b');
+        let t = term(8, 2, "zあb\x1b[2G\x1b[PQ".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).ch(), 'z');
+        assert_eq!(t.grid.cell(0, 1).ch(), 'Q');
+    }
+
+    #[test]
+    fn ed3_clears_scrollback_but_not_the_screen() {
+        let mut t = term(8, 3, b"1\r\n2\r\n3\r\n4\r\n5");
+        assert_eq!(t.grid.scrollback_len(), 2);
+        t.scroll_offset = 2;
+        feed(&mut t, b"\x1b[3J");
+        assert_eq!(t.grid.scrollback_len(), 0);
+        assert_eq!(t.scroll_offset, 0);
+        assert_eq!(t.grid.cell(0, 0).ch(), '3');
+        assert_eq!(t.grid.cell(2, 0).ch(), '5');
+    }
+
+    #[test]
+    fn cha_keeps_the_row_in_origin_mode() {
+        let t = term(10, 8, b"\x1b[3;6r\x1b[?6h\x1b[2;1H\x1b[5G");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 4));
+    }
+
+    #[test]
+    fn cuu_and_cud_stop_at_the_scroll_margins() {
+        let t = term(10, 8, b"\x1b[3;6r\x1b[5;1H\x1b[9A");
+        assert_eq!(t.grid.cursor_row, 2);
+        let t = term(10, 8, b"\x1b[3;6r\x1b[4;1H\x1b[9B");
+        assert_eq!(t.grid.cursor_row, 5);
+        // Outside the margins the screen edges still apply.
+        let t = term(10, 8, b"\x1b[3;6r\x1b[2;1H\x1b[9A");
+        assert_eq!(t.grid.cursor_row, 0);
+        let t = term(10, 8, b"\x1b[3;6r\x1b[7;1H\x1b[9B");
+        assert_eq!(t.grid.cursor_row, 7);
+    }
+
+    const SIXEL: &[u8] = b"\x1bPq#0;2;100;0;0~~\x1b\\";
+    const KITTY_AUTO_ID: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+    const KITTY_ID_5: &[u8] = b"\x1b_Ga=T,i=5,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+
+    #[test]
+    fn unreferenceable_images_are_freed_with_their_last_placement() {
+        for image in [SIXEL, KITTY_AUTO_ID] {
+            for clear in [&b"\x1b[H\x1b[2J"[..], b"\x1b[HXX", b"\x1b[?1049h\x1b[?1049l"] {
+                let mut t = term(8, 4, image);
+                let id = t.grid.image_placements[0].id;
+                assert!(t.images.contains(id));
+                feed(&mut t, clear);
+                assert!(t.grid.image_placements.is_empty());
+                assert!(!t.images.contains(id), "{image:?} {clear:?}");
+            }
+        }
+        // Scrolled out of the scrollback limit.
+        let mut t = term(8, 2, SIXEL);
+        t.grid.max_scrollback = 1;
+        let id = t.grid.image_placements[0].id;
+        feed(&mut t, b"\r\n\r\n\r\n\r\n");
+        assert!(!t.images.contains(id));
+    }
+
+    #[test]
+    fn images_the_client_can_reference_are_kept() {
+        let mut t = term(8, 4, KITTY_ID_5);
+        feed(&mut t, b"\x1b[H\x1b[2J");
+        assert!(t.images.contains(5));
+        // Transmit-only with an id, displayed later.
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=6,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert!(t.images.contains(6));
+        feed(&mut t, b"\x1b_Ga=p,i=6,q=2;\x1b\\");
+        assert!(t.grid.image_placements.iter().any(|p| p.id == 6));
+        // A still-placed sixel stays.
+        let t = term(8, 4, SIXEL);
+        assert!(t.images.contains(t.grid.image_placements[0].id));
+    }
+
+    #[test]
+    fn explicit_id_reusing_a_sixel_id_is_not_freed() {
+        let mut t = term(8, 4, SIXEL);
+        let id = t.grid.image_placements[0].id;
+        let cmd = format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, cmd.as_bytes());
+        feed(&mut t, b"\x1b[H\x1b[2J");
+        assert!(t.images.contains(id));
     }
 }

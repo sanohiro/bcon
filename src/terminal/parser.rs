@@ -208,8 +208,7 @@ impl<'a> Perform for Performer<'a> {
             }
             ('G', []) => {
                 // CHA - Cursor Horizontal Absolute (column, 1-based)
-                self.grid
-                    .move_cursor_to(self.grid.cursor_row + 1, param_or_default(param0, 1));
+                self.grid.move_cursor_to_col(param_or_default(param0, 1));
             }
             ('d', []) => {
                 // VPA - Vertical Position Absolute (row, 1-based)
@@ -678,7 +677,7 @@ impl<'a> Perform for Performer<'a> {
                             root_gap: 0,
                             last_frame_time: std::time::Instant::now(),
                         };
-                        let img_id = self.images.insert(term_img);
+                        let img_id = self.images.insert_unnamed(term_img);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the
                         // placement renders as a solid black rectangle.
