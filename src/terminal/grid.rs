@@ -2047,9 +2047,13 @@ impl Grid {
         let n = n.min(self.cols - col);
 
         // Handle wide character at cursor position
-        // If cursor is on continuation cell (width=0), clear the head cell
-        if self.cell(row, col).width == 0 && col > 0 {
-            *self.cell_mut(row, col - 1) = Cell::default();
+        // If cursor is on continuation cell (width=0), the insertion splits the
+        // character: clear both halves so neither is left orphaned.
+        if self.cell(row, col).width == 0 {
+            if col > 0 {
+                *self.cell_mut(row, col - 1) = Cell::default();
+            }
+            *self.cell_mut(row, col) = Cell::default();
         }
 
         // Handle wide character that will be pushed off the right edge

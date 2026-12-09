@@ -3236,6 +3236,14 @@ mod review_regression_tests {
         assert_eq!(t.grid.cell(0, 1).ch(), 'あ');
         assert_eq!(t.grid.cell(0, 3).ch(), 'い');
 
+        // Inserting inside a wide character drops it without orphans.
+        let t = term(8, 2, "あい\x1b[2G\x1b[@".as_bytes());
+        assert_wide_pairs(&t, 0);
+        assert_eq!(t.grid.cell(0, 3).ch(), 'い');
+        let t = term(8, 2, "あい\x1b[2G\x1b[4hXY".as_bytes());
+        assert_wide_pairs(&t, 0);
+        assert_eq!(&row_text(&t, 0)[..3], " XY");
+
         // IRM inserts before a wide character the same way.
         let t = term(8, 2, "あい\x1b[1G\x1b[4hZ".as_bytes());
         assert_wide_pairs(&t, 0);
