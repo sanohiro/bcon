@@ -45,6 +45,8 @@ https://github.com/user-attachments/assets/8576c907-1f7b-4582-8eb8-de04a853b604
 
 https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
+[実用例のダイジェストをGIFで見る（約15秒）](https://raw.githubusercontent.com/sanohiro/bcon/main/demo/terminal-trove.gif)
+
 ## 機能
 
 ### レンダリング
