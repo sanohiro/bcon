@@ -3694,12 +3694,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // A local selection drag (including Shift-forced) takes
                         // precedence over reporting motion to the app.
                         if mouse_selecting {
-                            // Dragging: Update selection range
+                            // Dragging: Update selection range (a redraw only
+                            // when the end moves to another cell)
                             if let Some(ref mut sel) = term.selection {
-                                sel.end_row = row.min(last_row);
-                                sel.end_col = col.min(last_col);
+                                let end = (row.min(last_row), col.min(last_col));
+                                if (sel.end_row, sel.end_col) != end {
+                                    (sel.end_row, sel.end_col) = end;
+                                    needs_redraw = true;
+                                }
                             }
-                            needs_redraw = true;
                         } else if term.mouse_mode_enabled() && mouse_forced_local == 0 {
                             // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);

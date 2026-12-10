@@ -2512,10 +2512,20 @@ impl Terminal {
 
     pub fn invalidate_highlights(&mut self, active: bool) {
         if self.selection != self.rendered_selection {
-            for selection in [self.rendered_selection, self.selection].into_iter().flatten() {
-                let (first, _, last, _) = selection.normalized();
+            // Only rows whose highlighted columns changed need redrawing; a
+            // drag usually moves just the end row.
+            let cols = self.grid.cols();
+            let span = |s: &Option<Selection>, row| s.as_ref().and_then(|s| s.cols_for_row(row, cols));
+            let rows = [self.rendered_selection, self.selection].into_iter().flatten()
+                .map(|s| s.normalized())
+                .fold(None, |acc: Option<(usize, usize)>, (first, _, last, _)| {
+                    Some(acc.map_or((first, last), |(a, b)| (a.min(first), b.max(last))))
+                });
+            if let Some((first, last)) = rows {
                 for row in first..=last.min(self.grid.rows().saturating_sub(1)) {
-                    self.grid.mark_dirty(row);
+                    if span(&self.rendered_selection, row) != span(&self.selection, row) {
+                        self.grid.mark_dirty(row);
+                    }
                 }
             }
             self.rendered_selection = self.selection;
@@ -3301,6 +3311,28 @@ mod review_regression_tests {
         // SGR-Pixels reports every sample.
         feed(&mut t, b"\x1b[?1016h");
         assert!(t.motion_report_changed((2, 1, 32)));
+    }
+
+    #[test]
+    fn selection_change_dirties_only_rows_whose_highlight_changed() {
+        let mut t = term(10, 8, b"");
+        let dirty_rows = |t: &Terminal| t.grid.dirty_row_indices().collect::<Vec<_>>();
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 3 });
+        t.invalidate_highlights(true);
+        t.clear_dirty();
+        // Extending the end within its row redraws that row only.
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 6 });
+        t.invalidate_highlights(true);
+        assert_eq!(dirty_rows(&t), [5]);
+        t.clear_dirty();
+        // Moving the end up a row redraws both end rows.
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 4, end_col: 6 });
+        t.invalidate_highlights(true);
+        assert_eq!(dirty_rows(&t), [4, 5]);
+        t.clear_dirty();
+        t.selection = None;
+        t.invalidate_highlights(true);
+        assert_eq!(dirty_rows(&t), [1, 2, 3, 4]);
     }
 
     #[test]
