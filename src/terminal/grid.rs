@@ -1705,13 +1705,29 @@ impl Grid {
     /// Overlay images (C=1) are not removed by text/row operations
     fn remove_images_at_row(&mut self, row: usize) {
         let abs_row = row as u64 + self.scrollback_total;
+        let mut removed = Vec::new();
         self.image_placements.retain(|p| {
             if p.overlay || p.is_virtual {
                 return true;
             }
             let img_end = p.row + p.height_cells.saturating_sub(1) as u64;
-            abs_row < p.row || abs_row > img_end
+            let keep = abs_row < p.row || abs_row > img_end;
+            if !keep { removed.push((p.row, p.height_cells)); }
+            keep
         });
+        self.mark_image_rows_dirty(&removed);
+    }
+
+    /// Redraw the screen rows a removed (absolute-row) placement covered,
+    /// since the renderer only repaints dirty rows.
+    fn mark_image_rows_dirty(&mut self, removed: &[(u64, usize)]) {
+        for &(row, height) in removed {
+            let top = row.saturating_sub(self.scrollback_total) as usize;
+            let bottom = (row + height as u64).saturating_sub(self.scrollback_total) as usize;
+            for screen_row in top..bottom.min(self.rows) {
+                self.mark_dirty(screen_row);
+            }
+        }
     }
 
     /// Delete images overlapping specified cell range (screen-relative row)
@@ -1722,14 +1738,18 @@ impl Grid {
         }
         let abs_row = row as u64 + self.scrollback_total;
         let col_end = col.saturating_add(width);
+        let mut removed = Vec::new();
         self.image_placements.retain(|p| {
             if p.overlay || p.is_virtual || p.z < 0 {
                 return true;
             }
             let img_row_end = p.row + p.height_cells as u64;
             let img_col_end = p.col + p.width_cells;
-            abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col
+            let keep = abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col;
+            if !keep { removed.push((p.row, p.height_cells)); }
+            keep
         });
+        self.mark_image_rows_dirty(&removed);
     }
 
     // ========== Scroll ==========
@@ -3280,6 +3300,19 @@ mod tests {
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
         assert_eq!(g.image_placements[1].id, 2);
+    }
+
+    #[test]
+    fn removing_an_image_by_text_redraws_the_rows_it_covered() {
+        let mut g = make_grid();
+        g.cursor_row = 3;
+        g.cursor_col = 0;
+        g.place_image(1, 0, 100, 60, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.clear_dirty();
+        g.cursor_row = 3;
+        g.put_char('X');
+        assert!(g.image_placements.is_empty());
+        assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 4, 5]);
     }
 
     #[test]

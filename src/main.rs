@@ -4187,8 +4187,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if term.is_synchronized_update() { continue; }
         let pane_dirty = grid.has_dirty_rows();
         if !full_clear && !pane_dirty { continue; }
-        // A placement can blend over multiple rows. Redraw that pane together.
-        let partial_render = !full_clear && !grid.is_all_dirty() && grid.image_placements.is_empty();
+        // A placement can blend over multiple rows. Redraw that pane together
+        // while one is in view; placements scrolled out of view do not count.
+        let images_in_view = grid.image_placements.iter().any(|p| {
+            if p.is_virtual { return true; }
+            let top = if p.overlay { p.row as i64 } else {
+                p.row as i64 - grid.scrollback_total() as i64 + term.scroll_offset as i64
+            };
+            top + p.height_cells as i64 > 0 && top < grid.rows() as i64
+        });
+        let partial_render = !full_clear && !grid.is_all_dirty() && !images_in_view;
         let (fg_color, bg_color) = grid.display_colors();
         if !full_clear || bg_color != canvas_bg {
             let rect = pane.rect;
