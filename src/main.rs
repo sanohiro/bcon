@@ -1190,6 +1190,10 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
                 if !segments.is_empty() { term.scroll_to_bottom(); }
+                // The preedit is the echo of a composing key: the time to
+                // here is the fcitx5 round trip.
+                latency::sent();
+                latency::output();
                 state.preedit.segments = segments;
                 state.preedit.cursor = cursor;
                 redraw = true;
