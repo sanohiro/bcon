@@ -1,6 +1,48 @@
 # Agent Handoff
 
-Status: No active task. Input helper and focused screenshot fix verified locally.
+Status: no active task. PR #30 work finished: merged as #31 (d1185a4),
+released as v1.6.0 (2026-12-06), reply posted on #30 and #30 closed.
+
+## Branch fix/source-review-bugs (Claude Code, 2026-12-11; not pushed)
+
+20 commits on main (d99e5a4..e91744f): VT/pane/wide-char bug fixes,
+render/input/drm/pty perf work, image redraw fixes (63015c6: a new
+placement now marks its rows dirty, which fixed yazi Sixel previews), and
+opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
+
+- Tests before review fixes: Docker `cargo test --locked` 123 passed.
+- Parallels (virgl) live checks: perf changes, IME, split panes, Kitty
+  animation off-screen, yazi previews, no flip timeouts.
+- Measured key-to-screen latency: shell 1.3 ms, vim 2.3 ms, IME preedit
+  2.7 ms median (fcitx5 round trip ~1.4 ms). perf: bcon ~1% CPU under
+  heavy output, mostly Grid::scroll_up row clone/clear; not worth changing.
+- VM still runs with a runtime drop-in
+  /run/systemd/system/bcon@tty2.service.d/latency.conf (gone on reboot).
+- Helper scripts live in work/t/ (gitignored).
+- Code review (high, main...HEAD) fixed in f820f37 and e91744f: EBUSY on a
+  retried flip now falls back to a modeset, a completed flip resets the
+  timeout count, image pixel offsets count toward visibility, SAFETY
+  comments added. Not fixed: a flip completing between `discard_events`
+  and the next `page_flip` could still be taken for the new flip (drm-rs
+  fixes user_data to the CRTC id); documented in scanout.rs.
+- Tests after fixes: Docker 124 passed. The scanout changes are not yet
+  live-tested (flip timeouts did not occur on the VM).
+
+## Follow-ups from PR #30 (not started)
+
+- Kitty CSI u: use the unshifted key for Ctrl+Shift+punctuation (now legacy)
+  and the Latin key for Ctrl+letter on non-Latin layouts. The IME
+  ForwardKey path has no keycode, so the base keysym must be remembered.
+- Key repeat filter: decide modifiers by keysym (`ctrl:nocaps` Control
+  repeats today).
+- fcitx5: Shift-tap drops the pending preedit (also in released bcon); a
+  Shift held during a mouse drag toggles the IME like a Shift tap.
+- AltGr no longer counts as Alt (VT switch, alt keybinds); intended, revisit
+  if users complain.
+- Testing on Parallels: tests/automation/prl_checks.py drives the VM from
+  the Mac; see tests/automation/README.md for its caveats (dropped keys,
+  CapsLock desync). CapsLock across a VT switch and Shift+Middle paste were
+  never tested on a TTY.
 
 ## User direction
 
