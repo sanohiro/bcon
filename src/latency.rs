@@ -87,10 +87,12 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// CLOCK_MONOTONIC in microseconds, the clock libinput timestamps use.
-fn monotonic_usec() -> u64 {
+/// The clock libinput stamps events with.
+fn monotonic_usec() -> Option<u64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0;
+    ok.then(|| ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000)
 }
 
 /// A key press is about to be dispatched to the focused pane.
@@ -102,7 +104,9 @@ pub fn key(time_usec: u64) {
             return; // keep following the first key of a burst
         }
         let queue = (time_usec > 0)
-            .then(|| Duration::from_micros(monotonic_usec().saturating_sub(time_usec)));
+            .then(monotonic_usec)
+            .flatten()
+            .map(|now| Duration::from_micros(now.saturating_sub(time_usec)));
         t.key = Key { queue, handled: Some(now), ..Key::default() };
         t.frame_has_echo = false;
     });

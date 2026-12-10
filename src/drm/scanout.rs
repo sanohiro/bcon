@@ -97,6 +97,12 @@ impl Scanout {
                     warn!("DRM page flips unavailable ({e}), using synchronous modesets");
                     self.legacy = true;
                 }
+                // The flip given up on is still queued in the kernel: keep
+                // showing frames with modesets and try flips again later.
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                    warn!("DRM page flip still busy after a timeout, keeping modesets");
+                    self.flip_timed_out();
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -122,12 +128,15 @@ impl Scanout {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid pollfd for the duration of the call, nfds is 1.
         if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
             if let Ok(mut events) = device.receive_events() {
                 if events
                     .any(|event| matches!(event, Event::PageFlip(ev) if ev.crtc == pending.crtc))
                 {
                     self.current = self.pending.take().map(|p| p.frame);
+                    // Only consecutive timeouts give flips up for good.
+                    self.flip_timeouts = 0;
                     return;
                 }
             }
@@ -143,26 +152,40 @@ impl Scanout {
             }
             // A late event cannot acknowledge a different buffer while we stop
             // queueing flips. Keep both buffers alive if recovery itself fails.
-            self.flip_timeouts += 1;
-            if self.flip_timeouts >= MAX_FLIP_TIMEOUTS {
-                if !self.legacy {
-                    warn!("DRM page flips keep timing out, using synchronous modesets");
-                }
-                self.legacy = true;
-            } else {
-                self.flips_resume_at = Some(Instant::now() + FLIP_RETRY_DELAY);
-            }
+            self.flip_timed_out();
+            let Some(pending) = &self.pending else { return };
             if set_crtc(device, config, &pending.frame.fb).is_ok() {
                 self.current = self.pending.take().map(|p| p.frame);
                 self.modeset = false;
             }
         }
     }
+
+    /// Stop queueing flips for a while, or for good after repeated timeouts.
+    fn flip_timed_out(&mut self) {
+        self.flip_timeouts += 1;
+        if self.flip_timeouts >= MAX_FLIP_TIMEOUTS {
+            if !self.legacy {
+                warn!("DRM page flips keep timing out, using synchronous modesets");
+            }
+            self.legacy = true;
+        } else {
+            self.flips_resume_at = Some(Instant::now() + FLIP_RETRY_DELAY);
+        }
+    }
 }
 
 /// Drop queued DRM events (a late completion of a flip given up on).
+///
+/// The kernel sends a flip's event before it accepts the next flip on the
+/// CRTC (until then `page_flip` fails with EBUSY), so a flip that completed
+/// during the retry delay has its event queued by now. Only a completion
+/// landing between this drain and the next `page_flip` could still be taken
+/// for the new flip; drm-rs fixes `user_data` to the CRTC id, so events
+/// cannot be told apart more precisely.
 fn discard_events(device: &Device) {
     let mut pfd = libc::pollfd { fd: device.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid pollfd for the duration of the call, nfds is 1.
     while unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
         match device.receive_events() {
             Ok(events) => events.for_each(drop),
