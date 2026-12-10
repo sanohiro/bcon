@@ -4005,14 +4005,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let tab = tab_mgr.active_tab_mut();
             for pane in tab.panes.values_mut() {
                 let term = &mut pane.terminal;
-                let mut any_advanced = false;
+                let mut advanced = Vec::new();
                 for image in term.images.values_mut() {
                     if image.advance_animation(now) {
                         term.dirty_image_ids.insert(image.id);
-                        any_advanced = true;
+                        advanced.push(image.id);
                     }
                 }
-                if any_advanced {
+                // Frames of images out of view are uploaded when they show again.
+                if term.grid.image_placements.iter()
+                    .any(|p| advanced.contains(&p.id) && term.placement_in_view(p)) {
                     term.grid.mark_all_dirty();
                     needs_redraw = true;
                 }
@@ -4207,13 +4209,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if !full_clear && !pane_dirty { continue; }
         // A placement can blend over multiple rows. Redraw that pane together
         // while one is in view; placements scrolled out of view do not count.
-        let images_in_view = grid.image_placements.iter().any(|p| {
-            if p.is_virtual { return true; }
-            let top = if p.overlay { p.row as i64 } else {
-                p.row as i64 - grid.scrollback_total() as i64 + term.scroll_offset as i64
-            };
-            top + p.height_cells as i64 > 0 && top < grid.rows() as i64
-        });
+        let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
         let partial_render = !full_clear && !grid.is_all_dirty() && !images_in_view;
         let (fg_color, bg_color) = grid.display_colors();
         if !full_clear || bg_color != canvas_bg {

@@ -2542,6 +2542,20 @@ impl Terminal {
         }
     }
 
+    /// Whether a placement shows in the current view. Virtual placements are
+    /// drawn through placeholder cells, so they count as visible.
+    pub fn placement_in_view(&self, p: &grid::ImagePlacement) -> bool {
+        if p.is_virtual {
+            return true;
+        }
+        let top = if p.overlay {
+            p.row as i64
+        } else {
+            p.row as i64 - self.grid.scrollback_total() as i64 + self.scroll_offset as i64
+        };
+        top + p.height_cells as i64 > 0 && top < self.grid.rows() as i64
+    }
+
     pub fn mark_visible_blinking_rows(&mut self) -> bool {
         if self.scroll_offset == 0 {
             return self.grid.mark_blinking_rows();
@@ -3338,6 +3352,17 @@ mod review_regression_tests {
         t.selection = None;
         t.invalidate_highlights(true);
         assert_eq!(dirty_rows(&t), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn placements_in_view_follow_scrolling_and_scrollback_view() {
+        let mut t = term(8, 4, SIXEL);
+        let in_view = |t: &Terminal| t.placement_in_view(&t.grid.image_placements[0]);
+        assert!(in_view(&t));
+        feed(&mut t, b"\r\n\r\n\r\n\r\n\r\n");
+        assert!(!in_view(&t));
+        t.scroll_offset = t.grid.scrollback_len();
+        assert!(in_view(&t));
     }
 
     #[test]
