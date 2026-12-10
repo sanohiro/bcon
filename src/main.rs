@@ -4431,6 +4431,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Pass 2: Text rendering (FreeType LCD mode) ===
         let max_cols = grid.cols();
+        // Shaped glyph per column, reused across rows.
+        let mut shaped_cols: Vec<Option<font::shaper::ShapedGlyph>> = Vec::with_capacity(max_cols);
 
         for row in 0..grid.rows() {
             // Skip non-dirty rows when partial rendering is enabled
@@ -4459,11 +4461,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             } else {
                 None
             };
-            // Build HashMap for O(1) lookup by column
-            let shaped_map: Option<std::collections::HashMap<usize, &font::shaper::ShapedGlyph>> =
-                shaped_glyphs.as_ref().map(|glyphs| {
-                    glyphs.iter().map(|(col, sg)| (*col, sg)).collect()
-                });
+            // Index by column for O(1) lookup (a later glyph for the same column wins)
+            shaped_cols.clear();
+            if let Some(glyphs) = shaped_glyphs {
+                shaped_cols.resize(max_cols, None);
+                for &(col, sg) in glyphs {
+                    if let Some(slot) = shaped_cols.get_mut(col) {
+                        *slot = Some(sg);
+                    }
+                }
+            }
+            let shaped_map = shaped_glyphs.is_some().then_some(&shaped_cols[..]);
 
             // Underline rendering: batch consecutive cells with same style into runs
             let mut col = 0;
@@ -5449,7 +5457,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let mut ligature_drawn = false;
                         if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
                             if let Some(ref smap) = shaped_map {
-                                if let Some(sg) = smap.get(&col) {
+                                if let Some(sg) = smap.get(col).and_then(Option::as_ref) {
                                     if sg.key.glyph_id > 0 && sg.cell_span > 1 {
                                         // Ligature glyph: spans multiple cells
                                         let lcd_key = font::lcd_atlas::GlyphKey {
