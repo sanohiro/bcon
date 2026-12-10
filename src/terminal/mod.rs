@@ -2553,7 +2553,7 @@ impl Terminal {
         } else {
             p.row as i64 - self.grid.scrollback_total() as i64 + self.scroll_offset as i64
         };
-        top + p.height_cells as i64 > 0 && top < self.grid.rows() as i64
+        top + p.covered_rows() as i64 > 0 && top < self.grid.rows() as i64
     }
 
     pub fn mark_visible_blinking_rows(&mut self) -> bool {
@@ -3372,6 +3372,17 @@ mod review_regression_tests {
         assert!(!in_view(&t));
         t.scroll_offset = t.grid.scrollback_len();
         assert!(in_view(&t));
+    }
+
+    #[test]
+    fn a_pixel_offset_keeps_the_row_below_the_image_in_view() {
+        let mut t = term(8, 4, SIXEL);
+        let in_view = |t: &Terminal| t.placement_in_view(&t.grid.image_placements[0]);
+        while in_view(&t) {
+            feed(&mut t, b"\r\n");
+        }
+        t.grid.image_placements[0].offset_y = 1;
+        assert!(in_view(&t), "the offset pushes the image into screen row 0");
     }
 
     #[test]

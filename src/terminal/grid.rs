@@ -126,7 +126,7 @@ pub struct ImagePlacement {
 impl ImagePlacement {
     /// Screen rows the drawn image touches: a pixel offset pushes it into the
     /// row below its cell height.
-    fn covered_rows(&self) -> usize {
+    pub fn covered_rows(&self) -> usize {
         self.height_cells + usize::from(self.offset_y > 0)
     }
 }
@@ -1643,7 +1643,7 @@ impl Grid {
         // Placements are anchored to absolute rows; drop the ones now gone.
         let first_screen_row = self.scrollback_total;
         self.image_placements.retain(|p| {
-            p.overlay || p.is_virtual || p.row + p.height_cells as u64 > first_screen_row
+            p.overlay || p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
         });
     }
 
