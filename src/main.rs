@@ -123,7 +123,7 @@ fn has_user_session() -> bool {
 // Import constants from the dedicated module
 use constants::{
     rgb, AA_WIDTH_OUTLINE, AA_WIDTH_SOLID, ALPHA_THRESHOLD, ALPHA_THRESHOLD_OUTLINE,
-    BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, DOUBLE_CLICK_THRESHOLD_MS,
+    BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, DOUBLE_CLICK_THRESHOLD_MS, ECHO_GRACE_MS,
     LINE_THICKNESS_SCALE, MAX_DISPLAY_SCALE, MAX_FONT_SIZE, MIN_DISPLAY_SCALE, MIN_FONT_SIZE,
     OUTLINE_STROKE_HALF, PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
     UI_CANDIDATE_BG, UI_CANDIDATE_SEL, UI_COPY_MODE_BG, UI_CORNER_RADIUS, UI_DIVIDER_COLOR,
@@ -1155,8 +1155,10 @@ fn dispatch_key(
 }
 
 /// Deliver delayed IME results to the pane that owns the input context.
-fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> bool {
-    let Some(client) = &state.client else { return false };
+/// Returns whether to redraw, and whether committed text was sent to the
+/// program (its echo is then worth waiting for).
+fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> (bool, bool) {
+    let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
     let events = client.poll_events();
@@ -1165,9 +1167,10 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
         || !term.ime_foreground_allowed(owner)) {
         *state = input::ime::PaneIme::default();
-        return true;
+        return (true, false);
     }
     let mut redraw = false;
+    let mut wrote = false;
     let previous_offset = term.scroll_offset;
     for event in events {
         match event {
@@ -1176,7 +1179,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 // Mark cursor row dirty before clearing preedit (for FBO cache)
                 term.grid.mark_dirty(term.grid.cursor_row);
                 if !text.is_empty() { term.scroll_to_bottom(); }
-                let _ = term.write_to_pty(text.as_bytes());
+                wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
                 state.preedit.clear();
                 state.candidates = None;
                 redraw = true;
@@ -1221,9 +1224,9 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     }
     if disconnected {
         *state = input::ime::PaneIme::default();
-        redraw = true;
+        return (true, false);
     }
-    redraw || previous_offset != term.scroll_offset
+    (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -2181,6 +2184,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
+    // Set when input will likely be echoed: render once the echo is in, or
+    // at this deadline, rather than present a frame without it first.
+    let mut echo_wait_until: Option<Instant> = None;
     let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
@@ -2883,7 +2889,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
-                    if !cursor_blink_visible && term.grid.cursor.blink { needs_redraw = true; }
+                    if !cursor_blink_visible && term.grid.cursor.blink {
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                    }
                     last_blink_toggle = Instant::now();
                     cursor_blink_visible = true;
                     let shift = raw.mods_shift;
@@ -3463,7 +3471,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // chord) is not input and must keep the selection.
                     if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
                         term.selection = None;
-                        needs_redraw = true;
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
 
                     if raw.action == input::KeyAction::Repeat
@@ -3475,7 +3483,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         pending_input.push_front(event);
                         break;
                     }
-                    needs_redraw |= previous_offset != term.scroll_offset;
+                    if previous_offset != term.scroll_offset {
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                    }
                     key_owners.insert(raw.keycode, current_active_pid);
                     continue;
                 }
@@ -3877,8 +3887,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
             if !cfg.terminal.ime { return false; }
             let focused = *id == current_active_pid;
-            if apply_ime_events(&mut pane.terminal, state, focused, is_root) && focused {
-                needs_redraw = true;
+            match apply_ime_events(&mut pane.terminal, state, focused, is_root) {
+                (true, true) if focused => {
+                    echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                }
+                (true, false) if focused => needs_redraw = true,
+                _ => {}
             }
             true
         });
@@ -4014,6 +4028,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if scanout.deadline().is_some() {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
         }
+        // Another reason to draw, or the echo itself, ends the wait for it.
+        if echo_wait_until.is_some_and(|at| needs_redraw || Instant::now() >= at) {
+            echo_wait_until = None;
+            needs_redraw = true;
+        }
         let focused = tab_mgr.active_terminal_mut();
         let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
             focused.clipboard.reply_poll_deadline()
@@ -4052,7 +4071,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none());
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }

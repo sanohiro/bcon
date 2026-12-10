@@ -18,6 +18,10 @@ pub const BELL_FLASH_DURATION_MS: u64 = 100;
 /// Cursor blink interval in milliseconds (~530ms is standard)
 pub const CURSOR_BLINK_INTERVAL_MS: u64 = 530;
 
+/// How long a frame caused by input waits for the program's echo, so the
+/// echo is not held back a whole refresh behind an echo-less frame.
+pub const ECHO_GRACE_MS: u64 = 4;
+
 // ============================================================================
 // XKB Modifier Bits
 // ============================================================================
