@@ -3355,6 +3355,15 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn placing_an_image_redraws_the_rows_it_covers() {
+        let mut t = term(8, 4, b"\x1b[2;3H");
+        t.clear_dirty();
+        feed(&mut t, SIXEL);
+        assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
+        assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
     fn placements_in_view_follow_scrolling_and_scrollback_view() {
         let mut t = term(8, 4, SIXEL);
         let in_view = |t: &Terminal| t.placement_in_view(&t.grid.image_placements[0]);

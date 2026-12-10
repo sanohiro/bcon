@@ -2807,6 +2807,14 @@ impl Grid {
             self.cursor_col = 0;
         }
 
+        // The new image changes the pixels of the rows it covers. Without
+        // this a pane that prints nothing after the image (yazi's preview,
+        // `img2sixel; sleep`) is never redrawn and the image stays unseen.
+        if let Some(p) = self.image_placements.last() {
+            let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
+            self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+        }
+
         // A covered placement can share its pixel data with another placement.
         superseded.retain(|id| !self.image_placements.iter().any(|p| p.id == *id));
         superseded
