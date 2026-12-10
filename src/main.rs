@@ -21,6 +21,7 @@ mod drm;
 mod font;
 mod gpu;
 mod input;
+mod latency;
 mod pane;
 mod session;
 mod terminal;
@@ -1131,7 +1132,9 @@ fn write_key(
         if action != input::KeyAction::Release && !input::is_modifier_keysym(keysym) {
             term.scroll_to_bottom();
         }
-        let _ = term.write_to_pty(&bytes);
+        if term.write_to_pty(&bytes).is_ok() && action != input::KeyAction::Release {
+            latency::sent();
+        }
     }
 }
 
@@ -1180,6 +1183,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 term.grid.mark_dirty(term.grid.cursor_row);
                 if !text.is_empty() { term.scroll_to_bottom(); }
                 wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
+                if wrote { latency::sent(); }
                 state.preedit.clear();
                 state.candidates = None;
                 redraw = true;
@@ -3481,6 +3485,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     let previous_offset = term.scroll_offset;
+                    if raw.action == input::KeyAction::Press && !input::is_modifier_keysym(keysym) {
+                        latency::key(raw.time_usec);
+                    }
                     if !dispatch_key(term, pane_ime, raw) {
                         pending_input.push_front(event);
                         break;
@@ -3919,6 +3926,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         needs_redraw |= visible_changed;
 
         if focused_changed {
+            latency::output();
             // Clear selection on new output, except during a mouse drag on
             // the alternate screen: full-screen apps that redraw constantly
             // (htop, tmux status) would otherwise drop a Shift+drag selection
@@ -4028,6 +4036,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         if scanout.deadline().is_some() {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+            if scanout.deadline().is_none() { latency::flip_done(); }
         }
         // Another reason to draw, or the echo itself, ends the wait for it.
         if echo_wait_until.is_some_and(|at| needs_redraw || Instant::now() >= at) {
@@ -4092,6 +4101,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             continue;
         }
         needs_redraw = false;
+        latency::frame_start();
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
             for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
@@ -7045,6 +7055,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            latency::rendered();
             let frame = (|| -> Result<_> {
                 egl_context.swap_buffers()?;
                 let bo = gbm_surface.lock_front_buffer()?;
@@ -7053,6 +7064,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             })();
             match frame {
                 Ok(()) => {
+                    latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
                     }

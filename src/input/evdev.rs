@@ -109,6 +109,8 @@ pub struct RawKeyEvent {
     pub action: KeyAction,
     /// Shift active in the XKB effective state (honors xkb_options swaps)
     pub mods_shift: bool,
+    /// libinput event time (CLOCK_MONOTONIC, µs); 0 for generated repeats
+    pub time_usec: u64,
     /// Control active in the XKB effective state (honors xkb_options swaps)
     pub mods_ctrl: bool,
     /// Mod1/Alt active in the XKB effective state (honors xkb_options swaps)
@@ -685,6 +687,7 @@ impl EvdevKeyboard {
                             KeyState::Released => KeyAction::Release,
                         };
                         let mut raw_event = RawKeyEvent {
+                            time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
                             xkb_state: ime_state,
@@ -892,6 +895,7 @@ impl EvdevKeyboard {
                 let mut repeat_event = event.clone();
                 repeat_event.is_press = true; // Keep as true for backward compatibility
                 repeat_event.action = KeyAction::Repeat; // Set proper action
+                repeat_event.time_usec = 0;
                 refresh_repeat(&mut repeat_event, &self.mods);
                 events.push_back(InputEvent::Key(repeat_event));
                 // Update next repeat time
@@ -1676,6 +1680,7 @@ mod modifier_state_tests {
         press(&mut mods, KEY_LEFTCTRL);
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
+            time_usec: 0,
             keysym: 0,
             keycode: 30, // KEY_A
             xkb_state: 0,
@@ -1766,6 +1771,7 @@ mod modifier_state_tests {
     fn applying_mods_refreshes_alt_on_repeats() {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
+            time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,
             xkb_state: 0,
