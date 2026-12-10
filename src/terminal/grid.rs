@@ -123,6 +123,14 @@ pub struct ImagePlacement {
     pub rel_v: i32,
 }
 
+impl ImagePlacement {
+    /// Screen rows the drawn image touches: a pixel offset pushes it into the
+    /// row below its cell height.
+    fn covered_rows(&self) -> usize {
+        self.height_cells + usize::from(self.offset_y > 0)
+    }
+}
+
 /// Kitty Graphics Unicode placeholder character
 pub const IMAGE_PLACEHOLDER_CHAR: char = '\u{10EEEE}';
 
@@ -1712,13 +1720,14 @@ impl Grid {
             }
             let img_end = p.row + p.height_cells.saturating_sub(1) as u64;
             let keep = abs_row < p.row || abs_row > img_end;
-            if !keep { removed.push((p.row, p.height_cells)); }
+            if !keep { removed.push((p.row, p.covered_rows())); }
             keep
         });
         self.mark_image_rows_dirty(&removed);
     }
 
-    /// Redraw the screen rows a removed (absolute-row) placement covered,
+    /// Redraw the screen rows a removed (absolute-row) placement covered
+    /// (see `ImagePlacement::covered_rows`),
     /// since the renderer only repaints dirty rows.
     fn mark_image_rows_dirty(&mut self, removed: &[(u64, usize)]) {
         for &(row, height) in removed {
@@ -1746,7 +1755,7 @@ impl Grid {
             let img_row_end = p.row + p.height_cells as u64;
             let img_col_end = p.col + p.width_cells;
             let keep = abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col;
-            if !keep { removed.push((p.row, p.height_cells)); }
+            if !keep { removed.push((p.row, p.covered_rows())); }
             keep
         });
         self.mark_image_rows_dirty(&removed);
@@ -1816,18 +1825,22 @@ impl Grid {
             // Partial scroll region: adjust images within region using absolute coords
             let abs_top = top as u64 + self.scrollback_total;
             let abs_bottom = bottom as u64 + self.scrollback_total;
+            let mut removed = Vec::new();
             self.image_placements.retain_mut(|p| {
                 if p.overlay || p.is_virtual {
                     return true;
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
                     if p.row < abs_top + n as u64 {
+                        removed.push((p.row, p.covered_rows()));
                         return false; // scrolled out of region
                     }
                     p.row -= n as u64;
                 }
                 true
             });
+            // A placement can extend past the region, below the rows redrawn here.
+            self.mark_image_rows_dirty(&removed);
         }
 
         // Mark scroll region as dirty
@@ -2180,6 +2193,7 @@ impl Grid {
         // Adjust image placements for scroll down (uses absolute coords)
         let abs_top = top as u64 + self.scrollback_total;
         let abs_bottom = bottom as u64 + self.scrollback_total;
+        let mut removed = Vec::new();
         self.image_placements.retain_mut(|p| {
             if p.overlay || p.is_virtual {
                 return true;
@@ -2187,12 +2201,14 @@ impl Grid {
             if p.row >= abs_top && p.row <= abs_bottom {
                 let new_row = p.row + n as u64;
                 if new_row + p.height_cells as u64 > abs_bottom + 1 {
+                    removed.push((p.row, p.covered_rows()));
                     return false;
                 }
                 p.row = new_row;
             }
             true
         });
+        self.mark_image_rows_dirty(&removed);
 
         // Mark scroll region as dirty
         for row in top..=bottom {
@@ -3313,6 +3329,21 @@ mod tests {
         g.put_char('X');
         assert!(g.image_placements.is_empty());
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn region_scroll_dropping_an_image_redraws_rows_below_the_region() {
+        let mut g = make_grid();
+        g.cursor_row = 2;
+        g.cursor_col = 0;
+        // 4 rows tall, starting inside a 2..=3 region and extending below it.
+        g.place_image(1, 0, 100, 80, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.scroll_top = 2;
+        g.scroll_bottom = 3;
+        g.clear_dirty();
+        g.scroll_up(1);
+        assert!(g.image_placements.is_empty());
+        assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [2, 3, 4, 5]);
     }
 
     #[test]

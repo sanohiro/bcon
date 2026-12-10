@@ -1754,7 +1754,12 @@ impl Terminal {
                 self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
+                    let count = self.grid.image_placements.len();
                     self.grid.image_placements.retain(|p| p.id != img_id);
+                    if self.grid.image_placements.len() != count {
+                        // Transmit-only places nothing in their stead.
+                        self.grid.mark_all_dirty();
+                    }
                 }
                 if client_requested_response {
                     self.images.insert(term_img);
