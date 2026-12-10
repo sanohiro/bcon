@@ -202,7 +202,8 @@ impl UiRenderer {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
             let vertex_bytes: &[u8] = bytemuck_cast_slice(&self.vertices);
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vertex_bytes);
+            // Fresh storage each upload: the previous draw may still read the old one.
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
 
             // Draw
             gl.draw_elements(

@@ -697,7 +697,8 @@ impl LcdTextRendererInstanced {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
             for batch in self.instances.chunks(MAX_TEXT_QUADS * INSTANCE_FLOATS) {
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast_slice(batch));
+                // Fresh storage each upload: the previous draw may still read the old one.
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
                 gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (batch.len() / INSTANCE_FLOATS) as i32);
             }
 
