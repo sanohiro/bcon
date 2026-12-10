@@ -1229,6 +1229,17 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
+/// In the cached frame only search highlights (tracked per pane) and the
+/// stacking of panes, which matters when an image overflows into a
+/// neighbor, depend on the focused pane. Re-render every pane only then.
+fn redraw_for_focus_change(tab: &mut pane::tab::Tab) {
+    if tab.panes.values().any(|pane| !pane.terminal.grid.image_placements.is_empty()) {
+        for pane in tab.panes.values_mut() {
+            pane.terminal.mark_all_dirty();
+        }
+    }
+}
+
 /// Direction for a configurable text-selection keybind.
 enum SelectionMove {
     Left,
@@ -3087,10 +3098,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        // Mark all panes dirty so FBO is fully re-rendered (images, dividers)
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3098,9 +3106,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3108,9 +3114,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3118,9 +3122,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3587,10 +3589,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if pid != current_active_pid {
                                 let _ = term;
                                 tab_mgr.active_tab_mut().active_pane = pid;
-                                // Mark all panes dirty so FBO is fully re-rendered
-                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                    pane.terminal.mark_all_dirty();
-                                }
+                                redraw_for_focus_change(tab_mgr.active_tab_mut());
                                 needs_redraw = true;
                                 continue 'main_loop;
                             }
