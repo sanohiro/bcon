@@ -29,11 +29,21 @@ struct Pending {
     deadline: Instant,
 }
 
+/// Synchronous modesets after a flip timeout, before flips are tried again.
+const FLIP_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Flip timeouts after which flips are given up for good.
+const MAX_FLIP_TIMEOUTS: u32 = 3;
+
 pub struct Scanout {
     current: Option<Frame>,
     pending: Option<Pending>,
     modeset: bool,
     legacy: bool,
+    /// After a flip timeout, page flips resume at this time. Until then
+    /// frames use modesets, and a late completion event can arrive and be
+    /// discarded instead of acknowledging a newer flip.
+    flips_resume_at: Option<Instant>,
+    flip_timeouts: u32,
 }
 
 impl Scanout {
@@ -43,6 +53,8 @@ impl Scanout {
             pending: None,
             modeset: true,
             legacy: false,
+            flips_resume_at: None,
+            flip_timeouts: 0,
         }
     }
 
@@ -57,7 +69,11 @@ impl Scanout {
     /// Called only when there is room to submit another frame.
     pub fn present(&mut self, device: &Device, config: &DisplayConfig, frame: Frame) -> Result<()> {
         debug_assert!(self.pending.is_none());
-        if !self.modeset && !self.legacy {
+        if self.flips_resume_at.is_some_and(|at| Instant::now() >= at) {
+            self.flips_resume_at = None;
+            discard_events(device);
+        }
+        if !self.modeset && !self.legacy && self.flips_resume_at.is_none() {
             match device.page_flip(
                 config.crtc_handle,
                 frame.fb.handle(),
@@ -122,16 +138,35 @@ impl Scanout {
             if !focused() {
                 return;
             }
-            if !self.legacy {
+            if !self.legacy && self.flips_resume_at.is_none() {
                 warn!("DRM page flip completion timed out, recovering with a modeset");
             }
-            // A late event cannot acknowledge a different buffer once we stop
+            // A late event cannot acknowledge a different buffer while we stop
             // queueing flips. Keep both buffers alive if recovery itself fails.
-            self.legacy = true;
+            self.flip_timeouts += 1;
+            if self.flip_timeouts >= MAX_FLIP_TIMEOUTS {
+                if !self.legacy {
+                    warn!("DRM page flips keep timing out, using synchronous modesets");
+                }
+                self.legacy = true;
+            } else {
+                self.flips_resume_at = Some(Instant::now() + FLIP_RETRY_DELAY);
+            }
             if set_crtc(device, config, &pending.frame.fb).is_ok() {
                 self.current = self.pending.take().map(|p| p.frame);
                 self.modeset = false;
             }
+        }
+    }
+}
+
+/// Drop queued DRM events (a late completion of a flip given up on).
+fn discard_events(device: &Device) {
+    let mut pfd = libc::pollfd { fd: device.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    while unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
+        match device.receive_events() {
+            Ok(events) => events.for_each(drop),
+            Err(_) => break,
         }
     }
 }
