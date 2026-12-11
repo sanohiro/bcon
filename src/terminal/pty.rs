@@ -115,6 +115,10 @@ pub struct Pty {
     /// Child process PID
     child_pid: Pid,
     reaped: std::cell::Cell<bool>,
+    /// Process and UID the login user was last found in. While that process
+    /// keeps that UID one status read confirms it, instead of the /proc walk
+    /// for every input batch.
+    login_uid: std::cell::Cell<Option<(i32, u32)>>,
     pending_input: std::cell::RefCell<std::collections::VecDeque<u8>>,
 }
 
@@ -266,6 +270,7 @@ impl Pty {
             master: ManuallyDrop::new(pty.master),
             child_pid,
             reaped: std::cell::Cell::new(false),
+            login_uid: std::cell::Cell::new(None),
             pending_input: Default::default(),
         })
     }
@@ -413,11 +418,22 @@ impl Pty {
         if self.reaped.get() {
             return None;
         }
+        if let Some((pid, uid)) = self.login_uid.get() {
+            if Self::uid_of_pid(pid) == Some(uid) {
+                return Some(uid);
+            }
+        }
+        let found = self.find_logged_in_uid();
+        self.login_uid.set(found);
+        found.map(|(_, uid)| uid)
+    }
+
+    fn find_logged_in_uid(&self) -> Option<(i32, u32)> {
         // Check direct child first
         let uid = Self::uid_of_pid(self.child_pid.as_raw());
         if let Some(u) = uid {
             if u != 0 {
-                return Some(u);
+                return Some((self.child_pid.as_raw(), u));
             }
         }
 
@@ -441,7 +457,7 @@ impl Pty {
                                 m.uid() == u
                             });
                         if u != 0 && (audit_uid == Some(u) || tty_owned) {
-                            return Some(u);
+                            return Some((pid, u));
                         }
                     }
                 }

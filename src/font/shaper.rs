@@ -31,6 +31,9 @@ pub struct TextShaper<'a> {
     buffer: Option<rustybuzz::UnicodeBuffer>,
     row_key: Vec<(char, u8)>,
     rows: std::collections::HashMap<Vec<(char, u8)>, Vec<(usize, ShapedGlyph)>>,
+    /// Previous generation of `rows`: a full cache keeps recent rows here
+    /// instead of reshaping the whole screen at once.
+    old_rows: std::collections::HashMap<Vec<(char, u8)>, Vec<(usize, ShapedGlyph)>>,
     features: Vec<rustybuzz::Feature>,
     /// Reusable buffer: result list
     result_buf: Vec<(usize, ShapedGlyph)>,
@@ -59,6 +62,7 @@ impl<'a> TextShaper<'a> {
             buffer: None,
             row_key: Vec::new(),
             rows: Default::default(),
+            old_rows: Default::default(),
             features,
             result_buf: Vec::with_capacity(256),
             segment_chars_buf: Vec::with_capacity(128),
@@ -88,6 +92,12 @@ impl<'a> TextShaper<'a> {
             if let Some(shaped) = self.rows.get(&self.row_key) {
                 self.result_buf.clear();
                 self.result_buf.extend_from_slice(shaped);
+                return &self.result_buf;
+            }
+            if let Some(shaped) = self.old_rows.remove(&self.row_key) {
+                self.result_buf.clear();
+                self.result_buf.extend_from_slice(&shaped);
+                self.cache_row(shaped);
                 return &self.result_buf;
             }
         }
@@ -165,10 +175,16 @@ impl<'a> TextShaper<'a> {
         self.flush_segment_internal();
 
         if cacheable {
-            if self.rows.len() >= 256 { self.rows.clear(); }
-            self.rows.insert(self.row_key.clone(), self.result_buf.clone());
+            self.cache_row(self.result_buf.clone());
         }
         &self.result_buf
+    }
+
+    fn cache_row(&mut self, shaped: Vec<(usize, ShapedGlyph)>) {
+        if self.rows.len() >= 256 {
+            self.old_rows = std::mem::take(&mut self.rows);
+        }
+        self.rows.insert(self.row_key.clone(), shaped);
     }
 
     /// Shape collected consecutive segment using internal buffers

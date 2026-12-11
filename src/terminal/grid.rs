@@ -123,6 +123,14 @@ pub struct ImagePlacement {
     pub rel_v: i32,
 }
 
+impl ImagePlacement {
+    /// Screen rows the drawn image touches: a pixel offset pushes it into the
+    /// row below its cell height.
+    pub fn covered_rows(&self) -> usize {
+        self.height_cells + usize::from(self.offset_y > 0)
+    }
+}
+
 /// Kitty Graphics Unicode placeholder character
 pub const IMAGE_PLACEHOLDER_CHAR: char = '\u{10EEEE}';
 
@@ -655,6 +663,9 @@ pub struct Grid {
     pub default_colors: DefaultColors,
     /// Per-row wrapped flag (true = line wraps to next row, no explicit newline)
     wrapped_lines: Vec<bool>,
+    /// Physical row in `cells` for each screen row. Scrolling and line
+    /// insertion/deletion rotate this map instead of moving cell data.
+    row_map: Vec<usize>,
     /// Row buffer pool for scrollback reuse (reduces allocations)
     row_pool: Vec<Vec<Cell>>,
     /// Dirty row flags (true = row needs redraw)
@@ -759,6 +770,7 @@ impl Grid {
             colors: DynamicColors::default(),
             default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255) },
             wrapped_lines: vec![false; rows],
+            row_map: (0..rows).collect(),
             row_pool: Vec::new(),
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
@@ -802,7 +814,7 @@ impl Grid {
     pub fn mark_blinking_rows(&mut self) -> bool {
         let mut found = false;
         for row in 0..self.rows {
-            if self.cells[row * self.cols..(row + 1) * self.cols]
+            if self.screen_row(row)
                 .iter()
                 .any(|cell| cell.attrs.contains(CellAttrs::BLINK))
             {
@@ -941,6 +953,10 @@ impl Grid {
     pub fn cursor_visible(&self) -> bool {
         self.modes.cursor_visible
     }
+    #[cfg(test)]
+    pub fn is_line_wrapped(&self, row: usize) -> bool {
+        self.wrapped_lines[row]
+    }
     #[inline]
     pub fn auto_wrap(&self) -> bool {
         self.modes.auto_wrap
@@ -1058,25 +1074,52 @@ impl Grid {
 
     /// Get reference to cell (bounds-checked to prevent panic)
     pub fn cell(&self, row: usize, col: usize) -> &Cell {
-        let idx = row * self.cols + col;
-        if idx < self.cells.len() {
-            &self.cells[idx]
-        } else {
-            // Return last cell as fallback rather than panicking.
-            // This can happen during resize race or out-of-bounds escape sequences.
-            &self.cells[self.cells.len() - 1]
-        }
+        // Fall back to the last cell rather than panicking.
+        // This can happen during resize race or out-of-bounds escape sequences.
+        &self.cells[self.cell_index(row, col).unwrap_or_else(|| self.last_cell_index())]
     }
 
     /// Get mutable reference to cell (bounds-checked to prevent panic)
     fn cell_mut(&mut self, row: usize, col: usize) -> &mut Cell {
-        let idx = row * self.cols + col;
-        let len = self.cells.len();
-        if idx < len {
-            &mut self.cells[idx]
+        let idx = self.cell_index(row, col).unwrap_or_else(|| self.last_cell_index());
+        &mut self.cells[idx]
+    }
+
+    /// Index in `cells` of a screen position. A column past the end continues
+    /// on the following screen rows, as with a flat row-major buffer.
+    #[inline]
+    fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
+        let (row, col) = if col < self.cols {
+            (row, col)
         } else {
-            &mut self.cells[len - 1]
+            (row.checked_add(col / self.cols)?, col % self.cols)
+        };
+        self.row_map.get(row).map(|&physical| physical * self.cols + col)
+    }
+
+    #[inline]
+    fn last_cell_index(&self) -> usize {
+        self.row_start(self.rows - 1) + self.cols - 1
+    }
+
+    /// Index in `cells` of the first cell of a screen row.
+    #[inline]
+    fn row_start(&self, row: usize) -> usize {
+        self.row_map[row] * self.cols
+    }
+
+    /// Lay `cells` out in screen order again, before operations that treat
+    /// the whole buffer as one block (save/restore, resize, reflow).
+    fn normalize_rows(&mut self) {
+        if self.row_map.iter().enumerate().all(|(i, &p)| i == p) {
+            return;
         }
+        let mut cells = Vec::with_capacity(self.cells.len());
+        for row in 0..self.rows {
+            cells.extend_from_slice(self.screen_row(row));
+        }
+        self.cells = cells;
+        self.row_map = (0..self.rows).collect();
     }
 
     // ========== Wide character helpers ==========
@@ -1106,6 +1149,13 @@ impl Grid {
                 *self.cell_mut(row, col - 1) = Cell::default();
             }
         }
+    }
+
+    /// After printing in the last column the cursor waits at `cols` for the
+    /// next character to wrap. Any other cursor or editing operation cancels
+    /// that pending wrap and acts on the last column, as in xterm.
+    fn cancel_pending_wrap(&mut self) {
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
     }
 
     fn soft_wrap(&mut self) {
@@ -1444,10 +1494,9 @@ impl Grid {
         self.clear_wide_char_at(self.cursor_row, self.cursor_col);
 
         // Write primary cell
-        let idx = self.cursor_row * self.cols + self.cursor_col;
-        if idx >= self.cells.len() {
+        let Some(idx) = self.cell_index(self.cursor_row, self.cursor_col) else {
             return;
-        }
+        };
         self.cells[idx] = Cell {
             grapheme: char_to_smolstr(ch),
             fg,
@@ -1506,13 +1555,24 @@ impl Grid {
     }
 
     /// Move cursor up (CSI A)
+    /// Stops at the top margin when starting inside the scroll region.
     pub fn move_cursor_up(&mut self, n: usize) {
-        self.cursor_row = self.cursor_row.saturating_sub(n);
+        self.cancel_pending_wrap();
+        let top = if self.cursor_row >= self.scroll_top { self.scroll_top } else { 0 };
+        self.cursor_row = self.cursor_row.saturating_sub(n).max(top);
     }
 
     /// Move cursor down (CSI B)
+    /// Stops at the bottom margin when starting inside the scroll region.
     pub fn move_cursor_down(&mut self, n: usize) {
-        self.cursor_row = (self.cursor_row + n).min(self.rows - 1);
+        self.cancel_pending_wrap();
+        let bottom = if self.cursor_row <= self.scroll_bottom { self.scroll_bottom } else { self.rows - 1 };
+        self.cursor_row = self.cursor_row.saturating_add(n).min(bottom);
+    }
+
+    /// Move cursor to a column (CHA / HPA, 1-based); the row is unchanged.
+    pub fn move_cursor_to_col(&mut self, col: usize) {
+        self.cursor_col = col.saturating_sub(1).min(self.cols - 1);
     }
 
     /// Move cursor right (CSI C)
@@ -1522,6 +1582,7 @@ impl Grid {
 
     /// Move cursor left (CSI D)
     pub fn move_cursor_backward(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         self.cursor_col = self.cursor_col.saturating_sub(n);
     }
 
@@ -1553,7 +1614,8 @@ impl Grid {
                 }
                 self.erase_in_line(1);
             }
-            2 | 3 => {
+            3 => self.clear_scrollback(),
+            2 => {
                 // Erase entire screen
                 let blank = self.blank_cell();
                 for cell in &mut self.cells {
@@ -1570,10 +1632,26 @@ impl Grid {
         }
     }
 
+    /// Erase saved lines (ED 3); the screen is left alone.
+    fn clear_scrollback(&mut self) {
+        while let Some(row) = self.scrollback.pop_front() {
+            if self.row_pool.len() < 32 {
+                self.row_pool.push(row);
+            }
+        }
+        self.scrollback_wrapped.clear();
+        // Placements are anchored to absolute rows; drop the ones now gone.
+        let first_screen_row = self.scrollback_total;
+        self.image_placements.retain(|p| {
+            p.overlay || p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
+        });
+    }
+
     /// Erase line (CSI K)
     /// mode: 0=from cursor, 1=to cursor, 2=entire line
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_line(&mut self, mode: u16) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let blank = self.blank_cell();
         match mode {
@@ -1616,20 +1694,18 @@ impl Grid {
 
     /// Clear row with current background color
     fn clear_row_with_bg(&mut self, row: usize) {
-        let blank = self.blank_cell();
-        let start = row * self.cols;
-        let end = start + self.cols;
-        if end <= self.cells.len() {
-            self.cells[start..end].fill(blank);
+        if row < self.rows {
+            let blank = self.blank_cell();
+            let start = self.row_start(row);
+            self.cells[start..start + self.cols].fill(blank);
         }
     }
 
     /// Clear row with default colors (for internal use)
     fn clear_row(&mut self, row: usize) {
-        let start = row * self.cols;
-        let end = start + self.cols;
-        if end <= self.cells.len() {
-            self.cells[start..end].fill(Cell::default());
+        if row < self.rows {
+            let start = self.row_start(row);
+            self.cells[start..start + self.cols].fill(Cell::default());
         }
     }
 
@@ -1637,13 +1713,30 @@ impl Grid {
     /// Overlay images (C=1) are not removed by text/row operations
     fn remove_images_at_row(&mut self, row: usize) {
         let abs_row = row as u64 + self.scrollback_total;
+        let mut removed = Vec::new();
         self.image_placements.retain(|p| {
             if p.overlay || p.is_virtual {
                 return true;
             }
             let img_end = p.row + p.height_cells.saturating_sub(1) as u64;
-            abs_row < p.row || abs_row > img_end
+            let keep = abs_row < p.row || abs_row > img_end;
+            if !keep { removed.push((p.row, p.covered_rows())); }
+            keep
         });
+        self.mark_image_rows_dirty(&removed);
+    }
+
+    /// Redraw the screen rows a removed (absolute-row) placement covered
+    /// (see `ImagePlacement::covered_rows`),
+    /// since the renderer only repaints dirty rows.
+    fn mark_image_rows_dirty(&mut self, removed: &[(u64, usize)]) {
+        for &(row, height) in removed {
+            let top = row.saturating_sub(self.scrollback_total) as usize;
+            let bottom = (row + height as u64).saturating_sub(self.scrollback_total) as usize;
+            for screen_row in top..bottom.min(self.rows) {
+                self.mark_dirty(screen_row);
+            }
+        }
     }
 
     /// Delete images overlapping specified cell range (screen-relative row)
@@ -1654,14 +1747,18 @@ impl Grid {
         }
         let abs_row = row as u64 + self.scrollback_total;
         let col_end = col.saturating_add(width);
+        let mut removed = Vec::new();
         self.image_placements.retain(|p| {
             if p.overlay || p.is_virtual || p.z < 0 {
                 return true;
             }
             let img_row_end = p.row + p.height_cells as u64;
             let img_col_end = p.col + p.width_cells;
-            abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col
+            let keep = abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col;
+            if !keep { removed.push((p.row, p.covered_rows())); }
+            keep
         });
+        self.mark_image_rows_dirty(&removed);
     }
 
     // ========== Scroll ==========
@@ -1675,19 +1772,16 @@ impl Grid {
         let n = n.min(region_height);
 
         // Save to scrollback only for full-screen scroll
-        if top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none() {
+        let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
+        if to_scrollback {
             for i in 0..n {
-                let start = i * self.cols;
-                if start + self.cols > self.cells.len() {
-                    break;
-                }
                 // Reuse row buffer from pool if available
                 let mut row_cells = self
                     .row_pool
                     .pop()
                     .unwrap_or_else(|| Vec::with_capacity(self.cols));
                 row_cells.clear();
-                row_cells.extend_from_slice(&self.cells[start..start + self.cols]);
+                row_cells.extend_from_slice(self.screen_row(i));
                 self.scrollback.push_back(row_cells);
                 // Save wrapped flag for this row
                 self.scrollback_wrapped
@@ -1705,7 +1799,7 @@ impl Grid {
             }
         }
 
-        self.cells[top * self.cols..(bottom + 1) * self.cols].rotate_left(n * self.cols);
+        self.row_map[top..=bottom].rotate_left(n);
         self.wrapped_lines[top..=bottom].rotate_left(n);
 
         // Clear bottom (using current background)
@@ -1715,7 +1809,7 @@ impl Grid {
         }
 
         // Adjust image placements for scroll
-        if top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none() {
+        if to_scrollback {
             // Full-screen scroll: increment absolute counter
             // Non-overlay images use absolute coords, so no adjustment needed
             self.scrollback_total += n as u64;
@@ -1731,18 +1825,22 @@ impl Grid {
             // Partial scroll region: adjust images within region using absolute coords
             let abs_top = top as u64 + self.scrollback_total;
             let abs_bottom = bottom as u64 + self.scrollback_total;
+            let mut removed = Vec::new();
             self.image_placements.retain_mut(|p| {
                 if p.overlay || p.is_virtual {
                     return true;
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
                     if p.row < abs_top + n as u64 {
+                        removed.push((p.row, p.covered_rows()));
                         return false; // scrolled out of region
                     }
                     p.row -= n as u64;
                 }
                 true
             });
+            // A placement can extend past the region, below the rows redrawn here.
+            self.mark_image_rows_dirty(&removed);
         }
 
         // Mark scroll region as dirty
@@ -1759,7 +1857,8 @@ impl Grid {
     }
 
     pub fn screen_row(&self, row: usize) -> &[Cell] {
-        &self.cells[row * self.cols..(row + 1) * self.cols]
+        let start = self.row_start(row);
+        &self.cells[start..start + self.cols]
     }
 
     /// Get scrollback line (0 = oldest line)
@@ -1771,6 +1870,7 @@ impl Grid {
 
     /// Line feed (LF)
     pub fn linefeed(&mut self) {
+        self.cancel_pending_wrap();
         // Explicit newline -> mark current row as not wrapped
         self.wrapped_lines[self.cursor_row] = false;
         if self.cursor_row == self.scroll_bottom {
@@ -1783,6 +1883,7 @@ impl Grid {
 
     /// Reverse index (RI / ESC M)
     pub fn reverse_index(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
             // Scroll down if at top of scroll region
             self.scroll_down(1);
@@ -1858,6 +1959,7 @@ impl Grid {
     /// Shells like bash/zsh send multiple BS bytes for wide chars,
     /// so each BS should move exactly 1 column.
     pub fn backspace(&mut self) {
+        self.cancel_pending_wrap();
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
         }
@@ -1923,18 +2025,8 @@ impl Grid {
         let start = self.cursor_row;
 
         // Move rows from start+n to bottom to start
-        for row in start..(bottom + 1 - n) {
-            let src_start = (row + n) * self.cols;
-            let dst_start = row * self.cols;
-            if src_start + self.cols > self.cells.len() || dst_start + self.cols > src_start {
-                break;
-            }
-            let (left, right) = self.cells.split_at_mut(src_start);
-            left[dst_start..dst_start + self.cols].clone_from_slice(&right[..self.cols]);
-            if row + n < self.wrapped_lines.len() {
-                self.wrapped_lines[row] = self.wrapped_lines[row + n];
-            }
-        }
+        self.row_map[start..=bottom].rotate_left(n);
+        self.wrapped_lines[start..=bottom].rotate_left(n);
 
         // Clear bottom (using current background)
         for row in (bottom + 1 - n)..=bottom {
@@ -1951,6 +2043,7 @@ impl Grid {
     /// Delete characters (CSI P / DCH)
     /// Delete n characters from cursor position and shift right characters left
     pub fn delete_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
@@ -1962,9 +2055,10 @@ impl Grid {
         }
 
         // Handle wide character at deletion boundary (col + n)
-        // If the cell being shifted in is a continuation cell, clear its orphaned head
-        if col + n < self.cols && self.cell(row, col + n).width == 0 && col + n > 0 {
-            *self.cell_mut(row, col + n - 1) = Cell::default();
+        // Its head lies inside the deleted range, so the continuation that
+        // would shift in to `col` must be blanked.
+        if col + n < self.cols && self.cell(row, col + n).width == 0 {
+            *self.cell_mut(row, col + n) = Cell::default();
         }
 
         // Handle wide character that will be partially deleted
@@ -1977,7 +2071,7 @@ impl Grid {
         }
 
         // Left-shift via rotate (avoids per-cell String clone/alloc)
-        let row_start = row * self.cols;
+        let row_start = self.row_start(row);
         let row_end = row_start + self.cols;
         if row_start + col < row_end && row_end <= self.cells.len() {
             self.cells[row_start + col..row_end].rotate_left(n);
@@ -1996,20 +2090,19 @@ impl Grid {
     /// Insert n spaces at cursor position and shift right characters right
     /// Uses current SGR background color for inserted spaces
     pub fn insert_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
 
         // Handle wide character at cursor position
-        // If cursor is on continuation cell (width=0), clear the head cell
-        if self.cell(row, col).width == 0 && col > 0 {
-            *self.cell_mut(row, col - 1) = Cell::default();
-        }
-
-        // Handle wide character at insertion boundary
-        // If cursor is on head cell of wide char, its continuation will be orphaned after shift
-        if self.cell(row, col).width == 2 && col + 1 < self.cols {
-            *self.cell_mut(row, col + 1) = Cell::default();
+        // If cursor is on continuation cell (width=0), the insertion splits the
+        // character: clear both halves so neither is left orphaned.
+        if self.cell(row, col).width == 0 {
+            if col > 0 {
+                *self.cell_mut(row, col - 1) = Cell::default();
+            }
+            *self.cell_mut(row, col) = Cell::default();
         }
 
         // Handle wide character that will be pushed off the right edge
@@ -2026,7 +2119,7 @@ impl Grid {
         }
 
         // Right-shift via rotate (avoids per-cell String clone/alloc)
-        let row_start = row * self.cols;
+        let row_start = self.row_start(row);
         let row_end = row_start + self.cols;
         if row_start + col < row_end && row_end <= self.cells.len() {
             self.cells[row_start + col..row_end].rotate_right(n);
@@ -2045,6 +2138,7 @@ impl Grid {
     /// Overwrite n characters from cursor position with spaces (no shift)
     /// Uses current SGR background color per ECMA-48
     pub fn erase_chars(&mut self, n: usize) {
+        self.cancel_pending_wrap();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
@@ -2086,22 +2180,9 @@ impl Grid {
         let region_height = bottom - top + 1;
         let n = n.min(region_height);
 
-        // Shift rows down within scroll region (copy bottom to top)
-        // Iterate in reverse to avoid overwriting source data
-        for row in ((top + n)..=bottom).rev() {
-            let src_start = (row - n) * self.cols;
-            let dst_start = row * self.cols;
-            if dst_start + self.cols > self.cells.len() || src_start + self.cols > dst_start {
-                continue;
-            }
-            // split_at_mut: left contains source, right contains destination
-            let (left, right) = self.cells.split_at_mut(dst_start);
-            right[..self.cols].clone_from_slice(&left[src_start..src_start + self.cols]);
-            // Shift wrapped_lines flag
-            if row < self.wrapped_lines.len() && row - n < self.wrapped_lines.len() {
-                self.wrapped_lines[row] = self.wrapped_lines[row - n];
-            }
-        }
+        // Shift rows down within scroll region
+        self.row_map[top..=bottom].rotate_right(n);
+        self.wrapped_lines[top..=bottom].rotate_right(n);
 
         // Fill top with spaces (using current background)
         for row in top..(top + n) {
@@ -2112,6 +2193,7 @@ impl Grid {
         // Adjust image placements for scroll down (uses absolute coords)
         let abs_top = top as u64 + self.scrollback_total;
         let abs_bottom = bottom as u64 + self.scrollback_total;
+        let mut removed = Vec::new();
         self.image_placements.retain_mut(|p| {
             if p.overlay || p.is_virtual {
                 return true;
@@ -2119,12 +2201,14 @@ impl Grid {
             if p.row >= abs_top && p.row <= abs_bottom {
                 let new_row = p.row + n as u64;
                 if new_row + p.height_cells as u64 > abs_bottom + 1 {
+                    removed.push((p.row, p.covered_rows()));
                     return false;
                 }
                 p.row = new_row;
             }
             true
         });
+        self.mark_image_rows_dirty(&removed);
 
         // Mark scroll region as dirty
         for row in top..=bottom {
@@ -2330,6 +2414,7 @@ impl Grid {
         }
         // Save DECSC cursor before switching (per xterm ?1049 spec)
         self.save_dec_cursor();
+        self.normalize_rows();
         // Save current state (including pen and scroll region per xterm spec)
         let saved = AlternateScreen {
             saved_dec_cursor: self.saved_dec_cursor.take(),
@@ -2374,6 +2459,7 @@ impl Grid {
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
+            self.row_map = (0..self.rows).collect();
             self.wrapped_lines = saved.wrapped_lines;
             self.cursor_row = saved.cursor_row;
             self.cursor_col = saved.cursor_col;
@@ -2401,6 +2487,7 @@ impl Grid {
         if self.alternate_screen.is_some() {
             return;
         }
+        self.normalize_rows();
         let saved = AlternateScreen {
             saved_dec_cursor: self.saved_dec_cursor.take(),
             cols: self.cols,
@@ -2442,6 +2529,7 @@ impl Grid {
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
+            self.row_map = (0..self.rows).collect();
             self.wrapped_lines = saved.wrapped_lines;
             self.cursor_row = saved.cursor_row;
             self.cursor_col = saved.cursor_col;
@@ -2473,19 +2561,9 @@ impl Grid {
         }
         let n = n.min(bottom - self.cursor_row + 1);
 
-        // Shift down (copy bottom to top, iterate in reverse)
-        for row in ((self.cursor_row + n)..=bottom).rev() {
-            let src_start = (row - n) * self.cols;
-            let dst_start = row * self.cols;
-            if dst_start + self.cols > self.cells.len() || src_start + self.cols > dst_start {
-                continue;
-            }
-            let (left, right) = self.cells.split_at_mut(dst_start);
-            right[..self.cols].clone_from_slice(&left[src_start..src_start + self.cols]);
-            if row < self.wrapped_lines.len() && row - n < self.wrapped_lines.len() {
-                self.wrapped_lines[row] = self.wrapped_lines[row - n];
-            }
-        }
+        // Shift down
+        self.row_map[self.cursor_row..=bottom].rotate_right(n);
+        self.wrapped_lines[self.cursor_row..=bottom].rotate_right(n);
 
         // Clear inserted rows (using current background)
         for row in self.cursor_row..(self.cursor_row + n) {
@@ -2729,6 +2807,14 @@ impl Grid {
             self.cursor_col = 0;
         }
 
+        // The new image changes the pixels of the rows it covers. Without
+        // this a pane that prints nothing after the image (yazi's preview,
+        // `img2sixel; sleep`) is never redrawn and the image stays unseen.
+        if let Some(p) = self.image_placements.last() {
+            let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
+            self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+        }
+
         // A covered placement can share its pixel data with another placement.
         superseded.retain(|id| !self.image_placements.iter().any(|p| p.id == *id));
         superseded
@@ -2756,6 +2842,7 @@ impl Grid {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        self.normalize_rows();
 
         let old_cols = self.cols;
 
@@ -2783,6 +2870,7 @@ impl Grid {
             self.cells = new_cells;
             self.cols = new_cols;
             self.rows = new_rows;
+            self.row_map = (0..new_rows).collect();
 
             // Resize wrapped_lines
             self.wrapped_lines.resize(new_rows, false);
@@ -2900,6 +2988,7 @@ impl Grid {
 
         self.cols = new_cols;
         self.rows = new_rows;
+        self.row_map = (0..new_rows).collect();
 
         // Adjust cursor to screen-relative position
         if new_cursor_row >= screen_start {
@@ -2940,11 +3029,7 @@ impl Grid {
         // Process screen rows
         for screen_row in 0..self.rows {
             let abs_row = scrollback_len + screen_row;
-            let src_start = screen_row * self.cols;
-            if src_start + self.cols > self.cells.len() {
-                break;
-            }
-            current_cells.extend_from_slice(&self.cells[src_start..src_start + self.cols]);
+            current_cells.extend_from_slice(self.screen_row(screen_row));
             row_count += 1;
             let wrapped = self.wrapped_lines.get(screen_row).copied().unwrap_or(false);
             if !wrapped {
@@ -3076,6 +3161,50 @@ mod tests {
         Grid::with_scrollback(100, 40, 1000)
     }
 
+    fn rows_text(grid: &Grid) -> Vec<String> {
+        (0..grid.rows()).map(|r| grid.screen_row(r).iter().map(|c| c.ch()).collect()).collect()
+    }
+
+    #[test]
+    fn rotated_rows_survive_whole_buffer_operations() {
+        let fill = |grid: &mut Grid, from: u8, n: u8| {
+            for c in from..from + n {
+                grid.carriage_return();
+                grid.put_char(char::from(c));
+                grid.linefeed();
+            }
+        };
+        // Scrolling leaves the row map rotated; each whole-buffer operation
+        // must still see the rows in screen order.
+        let mut grid = Grid::with_scrollback(3, 4, 10);
+        fill(&mut grid, b'a', 6);
+        assert_eq!(rows_text(&grid), ["d  ", "e  ", "f  ", "   "]);
+        assert_eq!(grid.scrollback_row(2).unwrap()[0].ch(), 'c');
+        grid.enter_alternate_screen();
+        fill(&mut grid, b'v', 5);
+        grid.leave_alternate_screen();
+        assert_eq!(rows_text(&grid), ["d  ", "e  ", "f  ", "   "]);
+        grid.enter_alternate_screen_1047();
+        grid.leave_alternate_screen_1047();
+        assert_eq!(rows_text(&grid), ["d  ", "e  ", "f  ", "   "]);
+        fill(&mut grid, b'g', 1);
+        // Same width: rows below the new height are cut.
+        grid.resize(3, 3);
+        assert_eq!(rows_text(&grid), ["e  ", "f  ", "g  "]);
+        fill(&mut grid, b'h', 2);
+        grid.resize(5, 3);
+        assert_eq!(rows_text(&grid), ["h    ", "i    ", "     "]);
+        // IL/DL and SD/SU inside a region rotate only that region.
+        grid.cursor_row = 0;
+        grid.insert_lines(1);
+        assert_eq!(rows_text(&grid), ["     ", "h    ", "i    "]);
+        grid.delete_lines(2);
+        assert_eq!(rows_text(&grid), ["i    ", "     ", "     "]);
+        grid.scroll_down(1);
+        assert_eq!(rows_text(&grid), ["     ", "i    ", "     "]);
+        assert_eq!(grid.cell(9, 0).ch(), ' ');
+    }
+
     #[test]
     fn scrolling_alternate_screen_preserves_main_history() {
         let mut grid = Grid::with_scrollback(6, 3, 20);
@@ -3195,6 +3324,34 @@ mod tests {
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
         assert_eq!(g.image_placements[1].id, 2);
+    }
+
+    #[test]
+    fn removing_an_image_by_text_redraws_the_rows_it_covered() {
+        let mut g = make_grid();
+        g.cursor_row = 3;
+        g.cursor_col = 0;
+        g.place_image(1, 0, 100, 60, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.clear_dirty();
+        g.cursor_row = 3;
+        g.put_char('X');
+        assert!(g.image_placements.is_empty());
+        assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn region_scroll_dropping_an_image_redraws_rows_below_the_region() {
+        let mut g = make_grid();
+        g.cursor_row = 2;
+        g.cursor_col = 0;
+        // 4 rows tall, starting inside a 2..=3 region and extending below it.
+        g.place_image(1, 0, 100, 80, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.scroll_top = 2;
+        g.scroll_bottom = 3;
+        g.clear_dirty();
+        g.scroll_up(1);
+        assert!(g.image_placements.is_empty());
+        assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [2, 3, 4, 5]);
     }
 
     #[test]

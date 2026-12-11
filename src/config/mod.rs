@@ -1534,7 +1534,11 @@ pub struct ParsedKeybind {
 
 impl ParsedKeybind {
     pub fn parse(s: &str) -> Self {
-        let lowercase = s.to_lowercase();
+        let mut lowercase = s.to_lowercase();
+        // A literal "+" key ("ctrl++") would split into empty parts.
+        if lowercase.trim() == "+" || lowercase.trim_end().ends_with("++") {
+            lowercase = format!("{}plus", lowercase.trim_end().strip_suffix('+').unwrap());
+        }
         let parts = lowercase.split('+').map(str::trim);
         let mut result = Self::default();
 
@@ -1785,6 +1789,18 @@ pub fn detect_nerd_font_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keybind_plus_key_can_be_written_literally() {
+        for spec in ["ctrl++", "ctrl+shift++", "+"] {
+            let bind = ParsedKeybind::parse(spec);
+            assert_eq!(bind.key, "plus", "{spec}");
+            assert_eq!(bind.ctrl, spec.starts_with("ctrl"));
+            assert_eq!(bind.shift, spec.contains("shift"));
+        }
+        assert!(ParsedKeybind::parse("ctrl++").matches(true, false, false, 13, 0));
+        assert!(ParsedKeybind::parse("ctrl+").key.is_empty());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

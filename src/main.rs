@@ -21,6 +21,7 @@ mod drm;
 mod font;
 mod gpu;
 mod input;
+mod latency;
 mod pane;
 mod session;
 mod terminal;
@@ -123,7 +124,7 @@ fn has_user_session() -> bool {
 // Import constants from the dedicated module
 use constants::{
     rgb, AA_WIDTH_OUTLINE, AA_WIDTH_SOLID, ALPHA_THRESHOLD, ALPHA_THRESHOLD_OUTLINE,
-    BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, DOUBLE_CLICK_THRESHOLD_MS,
+    BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, DOUBLE_CLICK_THRESHOLD_MS, ECHO_GRACE_MS,
     LINE_THICKNESS_SCALE, MAX_DISPLAY_SCALE, MAX_FONT_SIZE, MIN_DISPLAY_SCALE, MIN_FONT_SIZE,
     OUTLINE_STROKE_HALF, PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
     UI_CANDIDATE_BG, UI_CANDIDATE_SEL, UI_COPY_MODE_BG, UI_CORNER_RADIUS, UI_DIVIDER_COLOR,
@@ -1131,7 +1132,9 @@ fn write_key(
         if action != input::KeyAction::Release && !input::is_modifier_keysym(keysym) {
             term.scroll_to_bottom();
         }
-        let _ = term.write_to_pty(&bytes);
+        if term.write_to_pty(&bytes).is_ok() && action != input::KeyAction::Release {
+            latency::sent();
+        }
     }
 }
 
@@ -1155,8 +1158,10 @@ fn dispatch_key(
 }
 
 /// Deliver delayed IME results to the pane that owns the input context.
-fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> bool {
-    let Some(client) = &state.client else { return false };
+/// Returns whether to redraw, and whether committed text was sent to the
+/// program (its echo is then worth waiting for).
+fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> (bool, bool) {
+    let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
     let events = client.poll_events();
@@ -1165,9 +1170,10 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
         || !term.ime_foreground_allowed(owner)) {
         *state = input::ime::PaneIme::default();
-        return true;
+        return (true, false);
     }
     let mut redraw = false;
+    let mut wrote = false;
     let previous_offset = term.scroll_offset;
     for event in events {
         match event {
@@ -1176,13 +1182,18 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 // Mark cursor row dirty before clearing preedit (for FBO cache)
                 term.grid.mark_dirty(term.grid.cursor_row);
                 if !text.is_empty() { term.scroll_to_bottom(); }
-                let _ = term.write_to_pty(text.as_bytes());
+                wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
+                if wrote { latency::sent(); }
                 state.preedit.clear();
                 state.candidates = None;
                 redraw = true;
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
                 if !segments.is_empty() { term.scroll_to_bottom(); }
+                // The preedit is the echo of a composing key: the time to
+                // here is the fcitx5 round trip.
+                latency::sent();
+                latency::output();
                 state.preedit.segments = segments;
                 state.preedit.cursor = cursor;
                 redraw = true;
@@ -1221,9 +1232,20 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     }
     if disconnected {
         *state = input::ime::PaneIme::default();
-        redraw = true;
+        return (true, false);
     }
-    redraw || previous_offset != term.scroll_offset
+    (redraw || previous_offset != term.scroll_offset, wrote)
+}
+
+/// In the cached frame only search highlights (tracked per pane) and the
+/// stacking of panes, which matters when an image overflows into a
+/// neighbor, depend on the focused pane. Re-render every pane only then.
+fn redraw_for_focus_change(tab: &mut pane::tab::Tab) {
+    if tab.panes.values().any(|pane| !pane.terminal.grid.image_placements.is_empty()) {
+        for pane in tab.panes.values_mut() {
+            pane.terminal.mark_all_dirty();
+        }
+    }
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -2181,6 +2203,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
+    // Set when input will likely be echoed: render once the echo is in, or
+    // at this deadline, rather than present a frame without it first.
+    let mut echo_wait_until: Option<Instant> = None;
     let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
@@ -2883,7 +2908,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
-                    if !cursor_blink_visible && term.grid.cursor.blink { needs_redraw = true; }
+                    if !cursor_blink_visible && term.grid.cursor.blink {
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                    }
                     last_blink_toggle = Instant::now();
                     cursor_blink_visible = true;
                     let shift = raw.mods_shift;
@@ -3079,10 +3106,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        // Mark all panes dirty so FBO is fully re-rendered (images, dividers)
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3090,9 +3114,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3100,9 +3122,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3110,9 +3130,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        redraw_for_focus_change(tab_mgr.active_tab_mut());
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -3205,6 +3223,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 info!("Last tab closed, exiting");
                                 break 'main_loop;
                             }
+                            // The remaining panes grew into the closed one's space.
+                            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         }
                         // Mark all panes dirty so FBO is fully re-rendered with new active tab
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
@@ -3461,7 +3481,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // chord) is not input and must keep the selection.
                     if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
                         term.selection = None;
-                        needs_redraw = true;
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
 
                     if raw.action == input::KeyAction::Repeat
@@ -3469,11 +3489,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     let previous_offset = term.scroll_offset;
+                    if raw.action == input::KeyAction::Press && !input::is_modifier_keysym(keysym) {
+                        latency::key(raw.time_usec);
+                    }
                     if !dispatch_key(term, pane_ime, raw) {
                         pending_input.push_front(event);
                         break;
                     }
-                    needs_redraw |= previous_offset != term.scroll_offset;
+                    if previous_offset != term.scroll_offset {
+                        echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                    }
                     key_owners.insert(raw.keycode, current_active_pid);
                     continue;
                 }
@@ -3575,10 +3600,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if pid != current_active_pid {
                                 let _ = term;
                                 tab_mgr.active_tab_mut().active_pane = pid;
-                                // Mark all panes dirty so FBO is fully re-rendered
-                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                    pane.terminal.mark_all_dirty();
-                                }
+                                redraw_for_focus_change(tab_mgr.active_tab_mut());
                                 needs_redraw = true;
                                 continue 'main_loop;
                             }
@@ -3692,12 +3714,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // A local selection drag (including Shift-forced) takes
                         // precedence over reporting motion to the app.
                         if mouse_selecting {
-                            // Dragging: Update selection range
+                            // Dragging: Update selection range (a redraw only
+                            // when the end moves to another cell)
                             if let Some(ref mut sel) = term.selection {
-                                sel.end_row = row.min(last_row);
-                                sel.end_col = col.min(last_col);
+                                let end = (row.min(last_row), col.min(last_col));
+                                if (sel.end_row, sel.end_col) != end {
+                                    (sel.end_row, sel.end_col) = end;
+                                    needs_redraw = true;
+                                }
                             }
-                            needs_redraw = true;
                         } else if term.mouse_mode_enabled() && mouse_forced_local == 0 {
                             // Send move event if mouse mode is enabled
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
@@ -3872,8 +3897,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
             if !cfg.terminal.ime { return false; }
             let focused = *id == current_active_pid;
-            if apply_ime_events(&mut pane.terminal, state, focused, is_root) && focused {
-                needs_redraw = true;
+            match apply_ime_events(&mut pane.terminal, state, focused, is_root) {
+                (true, true) if focused => {
+                    echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
+                }
+                (true, false) if focused => needs_redraw = true,
+                _ => {}
             }
             true
         });
@@ -3901,6 +3930,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         needs_redraw |= visible_changed;
 
         if focused_changed {
+            latency::output();
             // Clear selection on new output, except during a mouse drag on
             // the alternate screen: full-screen apps that redraw constantly
             // (htop, tmux status) would otherwise drop a Shift+drag selection
@@ -3987,14 +4017,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let tab = tab_mgr.active_tab_mut();
             for pane in tab.panes.values_mut() {
                 let term = &mut pane.terminal;
-                let mut any_advanced = false;
+                let mut advanced = Vec::new();
                 for image in term.images.values_mut() {
                     if image.advance_animation(now) {
                         term.dirty_image_ids.insert(image.id);
-                        any_advanced = true;
+                        advanced.push(image.id);
                     }
                 }
-                if any_advanced {
+                // Frames of images out of view are uploaded when they show again.
+                if term.grid.image_placements.iter()
+                    .any(|p| advanced.contains(&p.id) && term.placement_in_view(p)) {
                     term.grid.mark_all_dirty();
                     needs_redraw = true;
                 }
@@ -4008,6 +4040,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         if scanout.deadline().is_some() {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+            if scanout.deadline().is_none() { latency::flip_done(); }
+        }
+        // Another reason to draw, or the echo itself, ends the wait for it.
+        if echo_wait_until.is_some_and(|at| needs_redraw || Instant::now() >= at) {
+            echo_wait_until = None;
+            needs_redraw = true;
         }
         let focused = tab_mgr.active_terminal_mut();
         let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
@@ -4047,7 +4085,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none());
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }
@@ -4067,6 +4105,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             continue;
         }
         needs_redraw = false;
+        latency::frame_start();
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
             for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
@@ -4182,8 +4221,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if term.is_synchronized_update() { continue; }
         let pane_dirty = grid.has_dirty_rows();
         if !full_clear && !pane_dirty { continue; }
-        // A placement can blend over multiple rows. Redraw that pane together.
-        let partial_render = !full_clear && !grid.is_all_dirty() && grid.image_placements.is_empty();
+        // A placement can blend over multiple rows. Redraw that pane together
+        // while one is in view; placements scrolled out of view do not count.
+        let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
+        let partial_render = !full_clear && !grid.is_all_dirty() && !images_in_view;
         let (fg_color, bg_color) = grid.display_colors();
         if !full_clear || bg_color != canvas_bg {
             let rect = pane.rect;
@@ -4426,6 +4467,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Pass 2: Text rendering (FreeType LCD mode) ===
         let max_cols = grid.cols();
+        // Shaped glyph per column, reused across rows.
+        let mut shaped_cols: Vec<Option<font::shaper::ShapedGlyph>> = Vec::with_capacity(max_cols);
 
         for row in 0..grid.rows() {
             // Skip non-dirty rows when partial rendering is enabled
@@ -4454,11 +4497,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             } else {
                 None
             };
-            // Build HashMap for O(1) lookup by column
-            let shaped_map: Option<std::collections::HashMap<usize, &font::shaper::ShapedGlyph>> =
-                shaped_glyphs.as_ref().map(|glyphs| {
-                    glyphs.iter().map(|(col, sg)| (*col, sg)).collect()
-                });
+            // Index by column for O(1) lookup (a later glyph for the same column wins)
+            shaped_cols.clear();
+            if let Some(glyphs) = shaped_glyphs {
+                shaped_cols.resize(max_cols, None);
+                for &(col, sg) in glyphs {
+                    if let Some(slot) = shaped_cols.get_mut(col) {
+                        *slot = Some(sg);
+                    }
+                }
+            }
+            let shaped_map = shaped_glyphs.is_some().then_some(&shaped_cols[..]);
 
             // Underline rendering: batch consecutive cells with same style into runs
             let mut col = 0;
@@ -5444,7 +5493,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let mut ligature_drawn = false;
                         if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
                             if let Some(ref smap) = shaped_map {
-                                if let Some(sg) = smap.get(&col) {
+                                if let Some(sg) = smap.get(col).and_then(Option::as_ref) {
                                     if sg.key.glyph_id > 0 && sg.cell_span > 1 {
                                         // Ligature glyph: spans multiple cells
                                         let lcd_key = font::lcd_atlas::GlyphKey {
@@ -7010,6 +7059,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            latency::rendered();
             let frame = (|| -> Result<_> {
                 egl_context.swap_buffers()?;
                 let bo = gbm_surface.lock_front_buffer()?;
@@ -7018,6 +7068,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             })();
             match frame {
                 Ok(()) => {
+                    latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
                     }

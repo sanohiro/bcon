@@ -399,7 +399,8 @@ impl ImageRenderer {
                     quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,
                                            x+w, y+h, u1, v1, x, y+h, u0, v1]);
                 }
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast_slice(&vertices[..count*16]));
+                // Fresh storage each upload: the previous draw may still read the old one.
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(&vertices[..count*16]), glow::STREAM_DRAW);
                 gl.draw_elements(glow::TRIANGLES, (count*6) as i32, glow::UNSIGNED_SHORT, 0);
             }
 
