@@ -350,6 +350,8 @@ impl TerminalImage {
 
         if next >= total {
             // Reached end of frames
+            // Kitty spec: v=0 is ignored, v=1 loops forever, v=n (n>1) plays
+            // n-1 times; kitty itself uses max_loops = v - 1.
             if self.loop_count == 0 || self.loop_count == 1 {
                 // Infinite loop
                 self.current_frame = 0;

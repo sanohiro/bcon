@@ -285,7 +285,7 @@ pub struct KittyParams {
     pub compose_mode: u8,
     /// Animation state (s) - 1=stop, 2=loading, 3=running
     pub animation_state: u8,
-    /// Loop count (v) - 0=infinite, n=loop n times
+    /// Loop count (v) - 0=ignored, 1=infinite, n>1=play n-1 times
     pub loop_count: u32,
     /// Base frame (c) - frame to copy from for new frames
     pub base_frame: u32,
