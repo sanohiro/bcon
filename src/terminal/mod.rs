@@ -1425,7 +1425,7 @@ impl Terminal {
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
-        let params: Vec<_> = self.apc_buffer.splitn(16, |b| *b == b';').collect();
+        let params: Vec<_> = self.apc_buffer.split(|b| *b == b';').collect();
         performer.osc_dispatch(&params, bell);
         if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
         self.apc_buffer.clear();
@@ -3459,7 +3459,7 @@ mod animation_tests {
             ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         );
         term.process_output(b"\x1bc\x1b]11;?\x07");
-        assert_eq!(term.pty_response, b"\x1b]11;rgb:0000/0000/ffff\x1b\\");
+        assert_eq!(term.pty_response, b"\x1b]11;rgb:0000/0000/ffff\x07");
         assert_eq!(term.grid.display_colors(), (fg, bg));
 
     }
@@ -4084,6 +4084,76 @@ mod review_regression_tests {
         // Image 1 is the oldest but placed, so image 2 goes.
         assert!(reg.contains(1));
         assert!(!reg.contains(2));
+    }
+
+
+    #[test]
+    fn osc_replies_use_the_request_terminator() {
+        let t = term(10, 3, b"\x1b]10;?\x07");
+        assert!(t.pty_response.ends_with(b"\x07"));
+        // The OSC ends at the ESC of ST; the trailing `\` would clear the
+        // captured reply, so leave it out.
+        let t = term(10, 3, b"\x1b]4;1;?\x1b");
+        assert!(t.pty_response.starts_with(b"\x1b]4;1;rgb:"));
+        assert!(t.pty_response.ends_with(b"\x1b\\"));
+    }
+
+    #[test]
+    fn osc_values_may_contain_semicolons() {
+        let t = term(10, 3, b"\x1b]2;vim; main.rs\x07");
+        assert_eq!(t.grid.window_title.as_deref(), Some("vim; main.rs"));
+        let t = term(10, 3, b"\x1b]2;a\x07\x1b]1;icon\x07");
+        assert_eq!(t.grid.window_title.as_deref(), Some("a"));
+        let t = term(10, 3, b"\x1b]8;id=x;http://h/?a=1;b=2\x1b\\");
+        let link = t.grid.current_hyperlink.as_ref().unwrap();
+        assert_eq!((link.url.as_str(), link.id.as_deref()), ("http://h/?a=1;b=2", Some("x")));
+        let t = term(10, 3, b"\x1b]8;id=x;http://h\x1b\\\x1b]8;;\x1b\\");
+        assert!(t.grid.current_hyperlink.is_none());
+        let t = term(10, 3, b"\x1b]7;file://host/my%20dir;x\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/my dir;x"));
+    }
+
+    #[test]
+    fn dynamic_colors_chain_and_reset() {
+        let mut t = term(10, 3, b"\x1b]10;#ff0000;#00ff00;#0000ff\x07");
+        assert_eq!((t.grid.colors.fg, t.grid.colors.bg, t.grid.colors.cursor),
+            (Some((255, 0, 0)), Some((0, 255, 0)), Some((0, 0, 255))));
+        feed(&mut t, b"\x1b]11;?;?\x07");
+        assert_eq!(t.pty_response, b"\x1b]11;rgb:0000/ffff/0000\x07\x1b]12;rgb:0000/0000/ffff\x07");
+        feed(&mut t, b"\x1b]111\x07\x1b]112\x07");
+        assert_eq!((t.grid.colors.bg, t.grid.colors.cursor), (None, None));
+        // OSC 4 with many pairs, and OSC 104 with a list.
+        let many: String = (0..10).map(|i| format!(";{i};?")).collect();
+        feed(&mut t, format!("\x1b]4{many}\x07").as_bytes());
+        assert_eq!(t.pty_response.iter().filter(|&&b| b == 0x07).count(), 10);
+        feed(&mut t, b"\x1b]4;1;#010101;2;#020202;3;#030303\x07\x1b]104;1;2\x07");
+        assert_ne!(t.grid.get_palette_color(1), (1, 1, 1));
+        assert_ne!(t.grid.get_palette_color(2), (2, 2, 2));
+        assert_eq!(t.grid.get_palette_color(3), (3, 3, 3));
+    }
+
+    #[test]
+    fn osc_99_follows_the_kitty_notification_spec() {
+        // Chunks concatenate; base64 payloads decode.
+        let t = term(10, 3, b"\x1b]99;i=1:d=0;Hello \x1b\\\x1b]99;i=1:d=0;world\x1b\\\x1b]99;i=1:p=body:e=1;Ym9keTsgMQ==\x1b\\");
+        let n = t.notifications.back().unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str()), ("Hello world", "body; 1"));
+        // p=close drops a pending notification instead of showing it.
+        let t = term(10, 3, b"\x1b]99;i=2:d=0;x\x1b\\\x1b]99;i=2:p=close;\x1b\\");
+        assert!(t.notifications.is_empty() && t.pending_notifications.is_empty());
+        // Payload with ';'
+        let t = term(10, 3, b"\x1b]99;;Build done; 3 warnings\x1b\\");
+        assert_eq!(t.notifications.back().unwrap().title, "Build done; 3 warnings");
+    }
+
+    #[test]
+    fn osc_9_4_percent_is_optional() {
+        let mut t = term(10, 3, b"\x1b]9;4;1;40\x07");
+        assert_eq!(t.active_progress.as_ref().map(|p| (p.state, p.percent)), Some((1, 40)));
+        feed(&mut t, b"\x1b]9;4;3\x07");
+        assert_eq!(t.active_progress.as_ref().map(|p| p.state), Some(3));
+        feed(&mut t, b"\x1b]9;4;0\x07");
+        assert!(t.active_progress.is_none());
     }
 
 }

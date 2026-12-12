@@ -91,6 +91,8 @@ pub struct Performer<'a> {
     pub pending_notifications: &'a mut HashMap<String, Notification>,
     /// Whether notifications are enabled
     pub notifications_enabled: &'a bool,
+    /// Terminator of the OSC being handled; replies use the same one
+    osc_st: &'static str,
 }
 
 impl<'a> Performer<'a> {
@@ -129,6 +131,7 @@ impl<'a> Performer<'a> {
             active_progress,
             pending_notifications,
             notifications_enabled,
+            osc_st: "\x1b\\",
         }
     }
 }
@@ -715,11 +718,13 @@ impl<'a> Perform for Performer<'a> {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }
+        // xterm answers with the terminator the request used.
+        self.osc_st = if bell_terminated { "\x07" } else { "\x1b\\" };
 
         let cmd = std::str::from_utf8(params[0]).unwrap_or("");
         trace!("OSC dispatch: cmd={}, params.len()={}", cmd, params.len());
@@ -728,25 +733,10 @@ impl<'a> Perform for Performer<'a> {
             "4" => self.handle_osc_4(params),
             "7" => self.handle_osc_7(params),
             "8" => self.handle_osc_8(params),
-            "10" => self.handle_osc_10(params),
-            "11" => self.handle_osc_11(params),
-            "12" => self.handle_osc_12(params),
+            "10" | "11" | "12" => self.handle_dynamic_colors(params),
             "52" => self.handle_osc_52(params),
             "104" => self.handle_osc_104(params),
-            "110" => {
-                // Reset foreground color to default
-                self.grid.colors.fg = None;
-                self.grid.mark_all_dirty();
-            }
-            "111" => {
-                // Reset background color to default
-                self.grid.colors.bg = None;
-                self.grid.mark_all_dirty();
-            }
-            "112" => {
-                // Reset cursor color to default
-                self.grid.colors.cursor = None;
-            }
+            "110" | "111" | "112" => self.set_dynamic_color(cmd.as_bytes()[2] - b'0' + 10, None),
             "9" => self.handle_osc_9(params),
             "99" => self.handle_osc_99(params),
             "133" => self.handle_osc_133(params),
@@ -1080,29 +1070,20 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 52 (clipboard operation) handler
-    /// Format: ESC ] 52 ; <selection> ; <base64-data> ST
+    /// OSC 52 (clipboard): `52 ; Pc ; data`. `?` queries, base64 sets, and
+    /// anything else clears the selection (xterm).
     fn handle_osc_52(&mut self, params: &[&[u8]]) {
         // Max payload size (10MB base64 = ~7.5MB decoded)
         const MAX_OSC52_PAYLOAD: usize = 10 * 1024 * 1024;
 
-        // params[0] = "52", params[1] = selection type (e.g. "c"), params[2] = data
         if params.len() < 3 {
-            trace!(
-                "OSC 52: params not enough (len={}), returning",
-                params.len()
-            );
             return;
         }
-
         let data = params[2];
-
-        // Security: reject oversized payloads before any processing/logging
         if data.len() > MAX_OSC52_PAYLOAD {
             warn!("OSC 52: payload too large ({} bytes), ignoring", data.len());
             return;
         }
-
         trace!("OSC 52: data len={}", data.len());
 
         if data == b"?" {
@@ -1112,133 +1093,80 @@ impl<'a> Performer<'a> {
             let Ok(text) = self.clipboard.read() else {
                 return;
             };
-            use std::fmt::Write;
-            let encoded = base64_encode(text.as_bytes());
-            let mut response = String::new();
-            write!(&mut response, "\x1b]52;c;{}\x1b\\", encoded).ok();
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: decode base64 and store in clipboard
-            if let Some(decoded) = base64_decode(data) {
-                if let Ok(text) = String::from_utf8(decoded) {
-                    if let Err(e) = self.clipboard.set(text) {
-                        warn!("Clipboard set failed: {e}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// OSC 7 (current directory) handler
-    /// Format: ESC ] 7 ; file://hostname/path ST
-    fn handle_osc_7(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
-            return;
-        }
-
-        let uri = String::from_utf8_lossy(params[1]);
-        if let Some(path) = uri.strip_prefix("file://") {
-            // Extract path part from hostname/path
-            if let Some(pos) = path.find('/') {
-                let dir_path = &path[pos..];
-                *self.current_dir = Some(dir_path.to_string());
-                trace!("OSC 7: current directory = {}", dir_path);
-            }
-        }
-    }
-
-    /// OSC 8 (hyperlink) handler
-    /// Format: ESC ] 8 ; params ; URI ST
-    fn handle_osc_8(&mut self, params: &[&[u8]]) {
-        // params[0] = "8", params[1] = link params (e.g. "id=xxx"), params[2] = URI
-        let uri = if params.len() > 2 {
-            String::from_utf8_lossy(params[2]).to_string()
-        } else if params.len() > 1 {
-            // If params is in "8;URI" format
-            String::from_utf8_lossy(params[1]).to_string()
-        } else {
-            String::new()
-        };
-
-        if uri.is_empty() {
-            // Link end
-            self.grid.current_hyperlink = None;
-        } else {
-            // Link start
-            let id = if params.len() > 1 {
-                String::from_utf8_lossy(params[1])
-                    .split(':')
-                    .find_map(|p| p.strip_prefix("id="))
-                    .map(|s| s.to_string())
-            } else {
-                None
+            // Echo the selection the client asked about (xterm default: s 0).
+            let selection = match params[1] {
+                [] => "s0".into(),
+                pc => String::from_utf8_lossy(pc),
             };
-
-            self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
-        }
-    }
-
-    /// OSC 10 (foreground color query/set) handler
-    /// Format: ESC ] 10 ; ? ST (query)
-    /// Format: ESC ] 10 ; rgb:RRRR/GGGG/BBBB ST (set)
-    /// Format: ESC ] 10 ; #RRGGBB ST (set)
-    fn handle_osc_10(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
-            return;
-        };
-
-        if param == b"?" {
-            // Query: return current foreground color
-            let (r, g, b) = self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg);
-            // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
-            let response = format!(
-                "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
+            let response = format!("\x1b]52;{};{}{}", selection, base64_encode(text.as_bytes()), self.osc_st);
             self.pty_response.extend_from_slice(response.as_bytes());
         } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                if self.grid.colors.fg != Some(rgb) {
-                    self.grid.colors.fg = Some(rgb);
-                    self.grid.mark_all_dirty();
-                }
-                trace!("OSC 10: foreground color set to {:?}", rgb);
+            let text = base64_decode(data).and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
+            if let Err(e) = self.clipboard.set(text) {
+                warn!("Clipboard set failed: {e}");
             }
         }
     }
 
-    /// OSC 11 (background color query/set) handler
-    /// Format: ESC ] 11 ; ? ST (query)
-    /// Format: ESC ] 11 ; rgb:RRRR/GGGG/BBBB ST (set)
-    /// Format: ESC ] 11 ; #RRGGBB ST (set)
-    fn handle_osc_11(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
+    /// OSC 7 (current directory): `7 ; file://hostname/path`, the path
+    /// percent-encoded.
+    fn handle_osc_7(&mut self, params: &[&[u8]]) {
+        let uri = osc_rest(params, 1);
+        let Some(rest) = uri.strip_prefix(b"file://") else {
             return;
         };
+        if let Some(pos) = rest.iter().position(|&b| b == b'/') {
+            let dir_path = String::from_utf8_lossy(&percent_decode(&rest[pos..])).into_owned();
+            trace!("OSC 7: current directory = {}", dir_path);
+            *self.current_dir = Some(dir_path);
+        }
+    }
 
-        if param == b"?" {
-            // Query: return current background color
-            let (r, g, b) = self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg);
-            // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
-            let response = format!(
-                "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                if self.grid.colors.bg != Some(rgb) {
-                    self.grid.colors.bg = Some(rgb);
-                    self.grid.mark_all_dirty();
-                }
-                trace!("OSC 11: background color set to {:?}", rgb);
+    /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
+    /// an empty URI ends the link.
+    fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        let uri = String::from_utf8_lossy(&osc_rest(params, 2)).into_owned();
+        if uri.is_empty() {
+            self.grid.current_hyperlink = None;
+            return;
+        }
+        let id = params.get(1).and_then(|p| {
+            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id=")).map(str::to_owned)
+        });
+        self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
+    }
+
+    /// OSC 10/11/12 (foreground, background, cursor color). As in xterm,
+    /// each further parameter applies to the next color: `10;?;?` queries
+    /// the foreground and the background.
+    fn handle_dynamic_colors(&mut self, params: &[&[u8]]) {
+        let first: u8 = std::str::from_utf8(params[0]).ok().and_then(|c| c.parse().ok()).unwrap_or(10);
+        for (slot, &spec) in (first..=12).zip(&params[1..]) {
+            if spec == b"?" {
+                let (r, g, b) = match slot {
+                    10 => self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg),
+                    11 => self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg),
+                    _ => self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor),
+                };
+                let response = format!("\x1b]{slot};{}{}", x11_rgb(r, g, b), self.osc_st);
+                self.pty_response.extend_from_slice(response.as_bytes());
+            } else if let Some(rgb) = parse_osc_color(spec) {
+                self.set_dynamic_color(slot, Some(rgb));
             }
+        }
+    }
+
+    /// Set (or with None reset) dynamic color 10, 11 or 12
+    fn set_dynamic_color(&mut self, slot: u8, rgb: Option<(u8, u8, u8)>) {
+        let color = match slot {
+            10 => &mut self.grid.colors.fg,
+            11 => &mut self.grid.colors.bg,
+            12 => &mut self.grid.colors.cursor,
+            _ => return,
+        };
+        if *color != rgb {
+            *color = rgb;
+            self.grid.mark_all_dirty();
         }
     }
 
@@ -1286,15 +1214,14 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 0/1/2 (window title) handler
-    /// Format: ESC ] 0 ; title ST (icon + title)
-    /// Format: ESC ] 2 ; title ST (title only)
+    /// OSC 0/1/2 (icon name and window title). The title is everything
+    /// after the first `;`. OSC 1 sets only the icon name, which bcon has
+    /// no use for.
     fn handle_osc_title(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
+        if params.len() < 2 || params[0] == b"1" {
             return;
         }
-        let title = String::from_utf8_lossy(params[1]).to_string();
-        self.grid.window_title = Some(title.clone());
+        self.grid.window_title = Some(String::from_utf8_lossy(&osc_rest(params, 1)).into_owned());
         trace!("OSC title updated");
     }
 
@@ -1323,10 +1250,7 @@ impl<'a> Performer<'a> {
             if data == b"?" {
                 // Query: respond with current color
                 let (r, g, b) = self.grid.get_palette_color(index);
-                let response = format!(
-                    "\x1b]4;{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                    index, r, r, g, g, b, b
-                );
+                let response = format!("\x1b]4;{index};{}{}", x11_rgb(r, g, b), self.osc_st);
                 self.pty_response.extend_from_slice(response.as_bytes());
             } else {
                 // Set: parse color value
@@ -1345,47 +1269,17 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 12 (cursor color query/set) handler
-    fn handle_osc_12(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
-            return;
-        };
-
-        if param == b"?" {
-            // Query: return current cursor color
-            let (r, g, b) = self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor);
-            let response = format!(
-                "\x1b]12;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.cursor = Some(rgb);
-                trace!("OSC 12: cursor color set to {:?}", rgb);
-            }
-        }
-    }
-
-    /// OSC 104 (reset palette color) handler
-    /// Format: ESC ] 104 ST (reset all)
-    /// Format: ESC ] 104 ; index ST (reset one)
+    /// OSC 104 (reset palette colors): `104` resets all, `104;i;j;...`
+    /// resets the listed ones.
     fn handle_osc_104(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
-            // Reset all palette colors
+        let indices = &params[1..];
+        if indices.iter().all(|p| p.is_empty()) {
             self.grid.reset_palette_color(None);
-        } else {
-            let index_str = std::str::from_utf8(params[1]).unwrap_or("");
-            if let Ok(idx) = index_str.parse::<u16>() {
-                if idx < 256 {
-                    self.grid.reset_palette_color(Some(idx as u8));
-                }
-            } else {
-                // No valid index = reset all
-                self.grid.reset_palette_color(None);
+            return;
+        }
+        for index in indices {
+            if let Some(idx) = std::str::from_utf8(index).ok().and_then(|i| i.parse::<u8>().ok()) {
+                self.grid.reset_palette_color(Some(idx));
             }
         }
     }
@@ -1404,28 +1298,19 @@ impl<'a> Performer<'a> {
 
         // Progress: params[1] == "4"
         if first == "4" {
-            if params.len() >= 4 {
-                // OSC 9;4;state;percent → params = ["9","4","state","percent"]
-                let state = std::str::from_utf8(params[2])
-                    .ok()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0);
-                let percent = std::str::from_utf8(params[3])
-                    .ok()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(100);
-                if state == 0 {
-                    *self.active_progress = None;
-                    debug!("OSC 9: progress stopped (state=0)");
-                } else {
-                    *self.active_progress = Some(NotificationProgress { state, percent });
-                    debug!("OSC 9: progress state={} percent={}%", state, percent);
-                }
-            } else {
-                // OSC 9;4 → stop progress
+            // OSC 9;4;state[;percent]. The percent is optional (state 3,
+            // indeterminate, has none); state 0 or none removes the bar.
+            let num = |i: usize| {
+                params.get(i).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u8>().ok())
+            };
+            let state = num(2).unwrap_or(0);
+            if state == 0 || state > 4 {
                 *self.active_progress = None;
                 debug!("OSC 9: progress stopped");
+            } else {
+                let percent = num(3).unwrap_or(0).min(100);
+                *self.active_progress = Some(NotificationProgress { state, percent });
+                debug!("OSC 9: progress state={} percent={}%", state, percent);
             }
             return;
         }
@@ -1446,28 +1331,22 @@ impl<'a> Performer<'a> {
         });
     }
 
-    /// OSC 99 (Kitty notification protocol) handler
-    /// Format: OSC 99 ; metadata ; payload ST
-    /// Metadata: colon-separated key=value pairs (e.g., "i=id:d=1:p=title")
+    /// OSC 99 (Kitty desktop notifications): `99 ; metadata ; payload`.
+    /// Metadata is colon-separated key=value pairs. Chunks sent with d=0
+    /// are concatenated per payload type until a chunk with d=1 (the
+    /// default); e=1 means the payload is base64; p=close closes.
     fn handle_osc_99(&mut self, params: &[&[u8]]) {
         if params.len() < 2 {
             return;
         }
-
-        // Parse metadata from params[1]
         let meta_str = String::from_utf8_lossy(params[1]);
-        let payload = if params.len() > 2 {
-            String::from_utf8_lossy(params[2]).to_string()
-        } else {
-            String::new()
-        };
+        let raw_payload = osc_rest(params, 2);
 
-        // Parse key=value pairs from metadata
         let mut id: Option<String> = None;
-        let mut done = true; // d=1 is default (complete)
-        let mut payload_type = String::from("title"); // p=title is default
-        let mut urgency: u8 = 1;
-
+        let mut done = true;
+        let mut payload_type = String::from("title");
+        let mut urgency: Option<u8> = None;
+        let mut base64 = false;
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
@@ -1476,118 +1355,82 @@ impl<'a> Performer<'a> {
                     }
                     "d" => done = value != "0",
                     "p" => payload_type = value.to_string(),
-                    "u" => urgency = value.parse().unwrap_or(1).min(2),
-                    "e" => {
-                        // e=1 means close notification with this id
-                        if value == "1" {
-                            if let Some(ref close_id) = id {
-                                self.pending_notifications.remove(close_id);
-                            }
-                            return;
-                        }
-                    }
+                    "u" => urgency = value.parse().ok().map(|u: u8| u.min(2)),
+                    "e" => base64 = value == "1",
                     _ => {}
                 }
             }
         }
 
-        // Handle query (p=?)
-        if payload_type == "?" {
-            // Report capabilities per Kitty notification spec:
-            //   metadata: i=<id>:p=?  (echo back query marker)
-            //   payload:  p=title,body:a=focus:o=always:u=0,1,2
-            let resp_id = id.as_deref().unwrap_or("");
-            let response = format!(
-                "\x1b]99;i={}:p=?;p=title,body:a=focus:o=always:u=0,1,2\x1b\\",
-                resp_id
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-            debug!("OSC 99: query response sent");
+        match payload_type.as_str() {
+            "?" => {
+                // Report capabilities: i=<id>:p=? ; supported keys
+                let response = format!(
+                    "\x1b]99;i={}:p=?;p=title,body,close:a=focus:o=always:u=0,1,2{}",
+                    id.as_deref().unwrap_or(""),
+                    self.osc_st
+                );
+                self.pty_response.extend_from_slice(response.as_bytes());
+                return;
+            }
+            "close" => {
+                if let Some(close_id) = id {
+                    self.pending_notifications.remove(&close_id);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let payload = if base64 {
+            match base64_decode(&raw_payload) {
+                Some(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
+                None => return,
+            }
+        } else {
+            String::from_utf8_lossy(&raw_payload).into_owned()
+        };
+
+        // Chunks without an id cannot be continued, so each stands alone.
+        let key = id.clone().unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
+        const MAX_PENDING: usize = 32;
+        if !self.pending_notifications.contains_key(&key) && self.pending_notifications.len() >= MAX_PENDING {
+            if let Some(oldest) = self.pending_notifications.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone()) {
+                self.pending_notifications.remove(&oldest);
+            }
+        }
+        let entry = self.pending_notifications.entry(key.clone()).or_insert_with(|| Notification {
+            id: id.clone(),
+            title: String::new(),
+            body: String::new(),
+            urgency: 1,
+            timestamp: std::time::Instant::now(),
+        });
+        const MAX_TEXT: usize = 64 * 1024;
+        match payload_type.as_str() {
+            "title" if entry.title.len() < MAX_TEXT => entry.title.push_str(&payload),
+            "body" if entry.body.len() < MAX_TEXT => entry.body.push_str(&payload),
+            _ => {}
+        }
+        if let Some(u) = urgency {
+            entry.urgency = u;
+        }
+        if !done {
+            debug!("OSC 99 pending notification updated");
             return;
         }
 
-        if !done {
-            // Incomplete notification: store/update in pending
-            // Use a unique auto-generated key when id is not provided to avoid collisions
-            let notif_id = id
-                .clone()
-                .unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
-
-            // Cap pending notifications to prevent unbounded accumulation
-            const MAX_PENDING: usize = 32;
-            if !self.pending_notifications.contains_key(&notif_id)
-                && self.pending_notifications.len() >= MAX_PENDING
-            {
-                // Evict oldest pending notification by timestamp
-                if let Some(oldest_key) = self
-                    .pending_notifications
-                    .iter()
-                    .min_by_key(|(_, v)| v.timestamp)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.pending_notifications.remove(&oldest_key);
-                }
+        let Some(mut notif) = self.pending_notifications.remove(&key) else {
+            return;
+        };
+        if notif.title.is_empty() {
+            if notif.body.is_empty() {
+                return;
             }
-
-            let entry = self
-                .pending_notifications
-                .entry(notif_id)
-                .or_insert_with(|| Notification {
-                    id: id.clone(),
-                    title: String::new(),
-                    body: String::new(),
-                    urgency,
-                    timestamp: std::time::Instant::now(),
-                });
-            match payload_type.as_str() {
-                "title" => entry.title = payload,
-                "body" => entry.body = payload,
-                _ => {}
-            }
-            debug!("OSC 99 pending notification updated");
-        } else {
-            // Complete notification
-            let notif_id = id.clone().unwrap_or_default();
-            // Note: for complete (d=1, default) notifications without id,
-            // we use empty string since there's nothing to look up in pending
-
-            // Check if there's a pending notification to complete
-            let mut notif = if let Some(mut pending) = self.pending_notifications.remove(&notif_id)
-            {
-                // Update with final payload
-                match payload_type.as_str() {
-                    "title" => pending.title = payload,
-                    "body" => pending.body = payload,
-                    _ => {}
-                }
-                pending.urgency = urgency;
-                pending
-            } else {
-                // New complete notification
-                let mut n = Notification {
-                    id: id.clone(),
-                    title: String::new(),
-                    body: String::new(),
-                    urgency,
-                    timestamp: std::time::Instant::now(),
-                };
-                match payload_type.as_str() {
-                    "title" => n.title = payload,
-                    "body" => n.body = payload,
-                    _ => {}
-                }
-                n
-            };
-
-            // Default title if empty
-            if notif.title.is_empty() && !notif.body.is_empty() {
-                notif.title = notif.body.clone();
-                notif.body = String::new();
-            }
-
-            debug!("OSC 99 notification received");
-            self.push_notification(notif);
+            notif.title = std::mem::take(&mut notif.body);
         }
+        debug!("OSC 99 notification received");
+        self.push_notification(notif);
     }
 
     /// Push a notification to the history list (capped at MAX_NOTIFICATIONS)
@@ -1765,6 +1608,40 @@ fn hex_decode(input: &[u8]) -> Vec<u8> {
 // ========== Base64 encode/decode ==========
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The OSC parameters from `from` on, joined again with `;`: titles, URIs
+/// and payloads may themselves contain `;`.
+fn osc_rest(params: &[&[u8]], from: usize) -> Vec<u8> {
+    params.get(from..).unwrap_or_default().join(&b';')
+}
+
+/// An 8-bit color as an X11 16-bit `rgb:` spec, as xterm replies
+fn x11_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
+}
+
+/// Decode `%XX` escapes in a URI component
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let hex = input
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (input[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
 
 fn base64_encode(input: &[u8]) -> String {
     let mut output = String::with_capacity((input.len() + 2) / 3 * 4);

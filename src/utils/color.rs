@@ -48,46 +48,71 @@ pub fn parse_hex_color_to_rgba(hex: &str) -> [f32; 4] {
     }
 }
 
-/// Parse OSC color specification formats.
+/// Parse an X11 color specification, as OSC 4/10/11/12 take it:
+/// - `rgb:R/G/B` with 1-4 hex digits per component, scaled to 8 bits
+/// - `#RGB`, `#RRGGBB`, `#RRRGGGBBB`, `#RRRRGGGGBBBB` (left-justified bits,
+///   so `#f00` is `f0/00/00` as in X11)
+/// - `rgbi:R/G/B` with floating point intensities in 0.0-1.0
 ///
-/// Supported formats:
-/// - rgb:RR/GG/BB (X11 format, 8-bit per component)
-/// - rgb:RRRR/GGGG/BBBB (X11 format, 16-bit per component)
-/// - #RRGGBB (hex format)
-/// - #RGB (short hex format)
+/// X11 color names are not supported.
 pub fn parse_osc_color(data: &[u8]) -> Option<(u8, u8, u8)> {
     let s = std::str::from_utf8(data).ok()?;
-
-    if let Some(hex) = s.strip_prefix('#') {
-        // #RRGGBB or #RGB format
-        if hex.starts_with('#') {
-            return None;
-        }
-        parse_hex_color(hex)
-    } else if let Some(rgb) = s.strip_prefix("rgb:") {
-        // rgb:RRRR/GGGG/BBBB or rgb:RR/GG/BB format
-        let parts: Vec<&str> = rgb.split('/').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-
-        // Parse each component (use high byte of 16-bit value)
-        let parse_component = |s: &str| -> Option<u8> {
-            let v = u16::from_str_radix(s, 16).ok()?;
-            match s.len() {
-                4 => Some((v >> 8) as u8), // 16-bit: use high byte
-                2 => Some(v as u8),        // 8-bit: use as-is
-                1 => Some((v as u8) * 17), // 4-bit: expand
-                _ => None,
+    let triple = |s: &str, f: &dyn Fn(&str) -> Option<u8>| -> Option<(u8, u8, u8)> {
+        let mut parts = s.split('/');
+        let rgb = (f(parts.next()?)?, f(parts.next()?)?, f(parts.next()?)?);
+        parts.next().is_none().then_some(rgb)
+    };
+    let hex = |s: &str| -> Option<u32> {
+        (s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u32::from_str_radix(s, 16).ok()).flatten()
+    };
+    if let Some(spec) = s.strip_prefix("rgb:") {
+        triple(spec, &|c| {
+            if !(1..=4).contains(&c.len()) {
+                return None;
             }
-        };
-
-        let r = parse_component(parts[0])?;
-        let g = parse_component(parts[1])?;
-        let b = parse_component(parts[2])?;
-        Some((r, g, b))
+            let max = (1u32 << (4 * c.len())) - 1;
+            Some(((hex(c)? * 255 + max / 2) / max) as u8)
+        })
+    } else if let Some(spec) = s.strip_prefix("rgbi:") {
+        triple(spec, &|c| {
+            let v: f32 = c.parse().ok()?;
+            (0.0..=1.0).contains(&v).then(|| (v * 255.0).round() as u8)
+        })
+    } else if let Some(digits) = s.strip_prefix('#') {
+        let n = digits.len() / 3;
+        if digits.len() % 3 != 0 || !(1..=4).contains(&n) {
+            return None;
+        }
+        let c = |k: usize| hex(&digits[k * n..(k + 1) * n]).map(|v| ((v << (16 - 4 * n)) >> 8) as u8);
+        Some((c(0)?, c(1)?, c(2)?))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod osc_color_tests {
+    use super::parse_osc_color;
+
+    #[test]
+    fn x11_color_specs() {
+        let p = |s: &str| parse_osc_color(s.as_bytes());
+        assert_eq!(p("rgb:ff/00/80"), Some((255, 0, 128)));
+        assert_eq!(p("rgb:f/0/8"), Some((255, 0, 136)));
+        assert_eq!(p("rgb:fff/000/800"), Some((255, 0, 128)));
+        assert_eq!(p("rgb:ffff/0000/8080"), Some((255, 0, 128)));
+        assert_eq!(p("#f08"), Some((240, 0, 128)));
+        assert_eq!(p("#ff0080"), Some((255, 0, 128)));
+        assert_eq!(p("#fff000800"), Some((255, 0, 128)));
+        assert_eq!(p("#ffff00008000"), Some((255, 0, 128)));
+        assert_eq!(p("rgbi:1/0/0.5"), Some((255, 0, 128)));
+        assert_eq!(p("rgb:ff/00"), None);
+        assert_eq!(p("rgb:ff/00/00/00"), None);
+        assert_eq!(p("rgb:fffff/0/0"), None);
+        assert_eq!(p("#ff00"), None);
+        assert_eq!(p("rgbi:2/0/0"), None);
+        assert_eq!(p("rgb:+f/0/0"), None);
+        assert_eq!(p("red"), None);
     }
 }
 
