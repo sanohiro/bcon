@@ -19,8 +19,9 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 - Measured key-to-screen latency: shell 1.3 ms, vim 2.3 ms, IME preedit
   2.7 ms median (fcitx5 round trip ~1.4 ms). perf: bcon ~1% CPU under
   heavy output, mostly Grid::scroll_up row clone/clear; not worth changing.
-- The VM runs the f48ea3d build at /usr/local/bin/bcon without the
-  latency drop-in.
+- The VM runs the main 81cd8e0 build (both merges) at /usr/local/bin/bcon,
+  without the latency drop-in. Live-checked 2026-12-12: output, colors,
+  Sixel/yazi, split panes, Kitty animation, IME, scrollback; no warnings.
 - Helper scripts live in work/t/ (gitignored).
 - Code review (high, main...HEAD) fixed in f820f37 and e91744f: EBUSY on a
   retried flip now falls back to a modeset, a completed flip resets the
