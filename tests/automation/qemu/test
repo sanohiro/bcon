@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+# A long-running agent can predate the user's addition to the kvm group.
+if [[ -z ${BCON_KVM_TRIED:-} && -e /dev/kvm && ! -w /dev/kvm ]] &&
+    id -nG "$(id -un)" | tr ' ' '\n' | grep -qx kvm; then
+    export BCON_KVM_TRIED=1
+    exec sg kvm -c "$(python3 -c 'import shlex,sys; print("exec " + shlex.join(sys.argv[1:]))' tests/automation/qemu/test "$@")"
+fi
+if [[ -f work/qemu/env ]]; then
+    source work/qemu/env
+fi
+if [[ ${1:-} != --help && ${1:-} != -h ]]; then
+    font=work/qemu/mono.ttf
+    mkdir -p work/qemu
+    if [[ ! -f $font ]]; then
+        curl -fsSL --retry 3 https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/DejaVuSansMono/Regular/DejaVuSansMNerdFontMono-Regular.ttf -o "$font.tmp"
+        mv "$font.tmp" "$font"
+    fi
+    echo "f0ad5d5e932a02c7c0169b67bb4a7a1d8ecde33ab42c7d584b4c91cebef98300  $font" | sha256sum -c -
+    if [[ ! -f work/qemu/base.qcow2 ]]; then
+        bash tests/automation/qemu/prepare.sh
+    fi
+    if [[ ! -f work/qemu/apps.qcow2 ]]; then
+        python3 tests/automation/qemu/extend.py
+    fi
+fi
+if [[ ${BCON_COMPARE:-} == 1 ]]; then
+    exec python3 tests/automation/qemu/compare.py "$@"
+fi
+exec python3 tests/automation/qemu/run.py "$@"

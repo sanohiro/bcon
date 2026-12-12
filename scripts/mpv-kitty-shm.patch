@@ -1,0 +1,64 @@
+--- a/video/out/vo_kitty.c
++++ b/video/out/vo_kitty.c
+@@ -27,3 +27,5 @@
+ #if HAVE_POSIX
++#include <errno.h>
+ #include <fcntl.h>
++#include "osdep/timer.h"
+ #include <sys/mman.h>
+@@ -99,2 +101,3 @@
+     int     shm_fd;
++    bool    published;
+     bstr    cmd;
+@@ -141,4 +144,16 @@
+ #if HAVE_POSIX_SHM
+-        if (p->shm_path)
++        if (p->published) {
++            // The final write may still be queued on the PTY. Give the
++            // receiver a bounded chance to claim it before cleanup.
++            int64_t deadline = mp_time_ns_add(mp_time_ns(), 0.05);
++            while (mp_time_ns() < deadline) {
++                int fd = shm_open(p->shm_path, O_RDONLY, 0);
++                if (fd < 0)
++                    break;
++                close(fd);
++                mp_sleep_ns(250000);
++            }
+             shm_unlink(p->shm_path);
++            p->published = false;
++        }
+ #endif
+@@ -227,3 +242,13 @@
+     struct priv *p = vo->priv;
+-    p->shm_fd = shm_open(p->shm_path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
++    // Kitty unlinks the object after opening it. Never modify a frame
++    // the receiver has yet to claim. Its open descriptor pins the old
++    // object even after this name has been reused for the next frame.
++    int64_t deadline = mp_time_ns_add(mp_time_ns(), 0.05);
++    for (;;) {
++        p->shm_fd = shm_open(p->shm_path, O_CREAT | O_EXCL | O_RDWR, 0600);
++        if (p->shm_fd >= 0 || errno != EEXIST || !p->published ||
++            mp_time_ns() >= deadline)
++            break;
++        mp_sleep_ns(250000);
++    }
+     if (p->shm_fd == -1) {
+@@ -233,2 +258,3 @@
+
++    p->published = false;
+     if (ftruncate(p->shm_fd, p->buffer_size) == -1) {
+@@ -237,2 +263,3 @@
+         close(p->shm_fd);
++        p->shm_fd = -1;
+         return 0;
+@@ -244,2 +271,3 @@
+     if (p->buffer == MAP_FAILED) {
++        p->buffer = NULL;
+         MP_ERR(vo, "Failed to mmap shared memory object");
+@@ -247,4 +275,6 @@
+         close(p->shm_fd);
++        p->shm_fd = -1;
+         return 0;
+     }
++    p->published = true;
+     return 1;
