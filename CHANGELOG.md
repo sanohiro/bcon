@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kitty graphics: indexed-color images (`f=8`, `f=16`). They are drawn with the terminal palette and follow palette changes (OSC 4/10/11/12).
 - Kitty graphics: feature queries (`a=q,e=<action>`) report the keys bcon supports.
 - Kitty graphics: partial reads of files and shared memory with the `S` (size) and `O` (offset) keys.
+- Sixel: the background mode (`P2`), the pixel aspect ratio and size from raster attributes, 1024 color registers, DECSDM (`?80`), cursor-right placement (`?8452`) and XTSMGRAPHICS queries.
+- New control sequences: CHT, CBT, HPA, HPR, VPR, DECALN, LNM, DECSED/DECSEL, DECXCPR (`CSI ? 6 n`), XTWINOPS 19 and the 22/23 title stack, `?12` cursor blink, `?47`, and the URXVT mouse encoding (`?1015`). DECRQSS reports the current SGR.
+- OSC colors accept `rgb:` with 1-4 hex digits per component, `#RRRGGGBBB`, `#RRRRGGGGBBBB` and `rgbi:`. OSC 10/11/12 take chained values (`OSC 10;fg;bg;cursor`).
 
 ### Fixed
 
@@ -24,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kitty graphics: a delete sent during a chunked transfer aborts the transfer. Put and animation commands no longer corrupt a transfer in progress.
 - Kitty graphics: `a=T` honors the `X`/`Y` cell offsets and relative placement. Relative placements use the `w`/`h` source rectangle.
 - Kitty graphics: an unknown `f` format is rejected instead of being read as RGBA.
+- Kitty graphics: Unicode placeholders use kitty's full diacritic table (the old one diverged after index 33), inherit omitted row/column/id parts from the cell to the left, and keep the image's aspect ratio.
+- Kitty graphics: relative placements follow their parent when it moves and are removed with it; cycles and chains deeper than 16 are rejected.
+- Kitty graphics: file and shared-memory errors all reply `EBADF` without revealing whether a path exists. Over quota, images without placements are evicted first.
+- Sixel: images are as large as their painted pixels and declared raster size; trailing empty rows and columns no longer cost an extra cell row. Color registers above 255 no longer fall back to register 0.
+- OSC replies end with the same terminator (BEL or ST) as the request. Titles, OSC 8 links, OSC 7 paths and OSC 99 payloads may contain `;`. OSC 1 no longer replaces the window title. OSC 104 resets every listed color.
+- OSC 99 notifications: `e=1` payloads are decoded as base64 instead of closing the notification, `p=close` closes, and chunks are concatenated.
+- OSC 9;4 progress without a percent (indeterminate) no longer clears the bar.
+- Emoji: text-default pictographs such as 🖥 (U+1F5A5) take one cell, as wcwidth expects. ZWJ sequences with text-default parts (👨‍⚕️, 🏳️‍⚧️) stay one cluster. A lone skin tone modifier is shown instead of dropped. VS16 widens emoji only.
+- Emoji fit into one cell when they could not be widened, and screens with more than 1024 emoji draw them all. The block cursor covers both cells of a wide character.
+- Kitty keyboard protocol: the main and alternate screens keep separate flag stacks.
+- DECSTBM with an invalid region no longer moves the cursor. Unsupported character set designators select ASCII. Out-of-range SGR colors are ignored. Tab stops survive a resize. IL and DL move the cursor to the left margin.
+- DA1 no longer claims 132-column mode or the DEC locator.
 
 ## [1.7.1] - 2026-12-08
 

@@ -30,14 +30,16 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 
 ## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; not pushed)
 
-Kitty graphics spec audit fixes (see CHANGELOG Unreleased): put replies,
-I=/p= in replies, image numbers, placement-id replacement, alt screen keeps
-main-screen images, native-size drawing and c/r aspect ratio, z<INT32_MIN/2
-layer, animation (loading mode, gapless, loop reset, gap rules), delete
-aborts chunked transfer, f=8/16, e= feature query, S/O, relative placement
-source rect. Docker `cargo test --locked`: 141 passed. Not yet checked on
-a real TTY: native-size drawing (Sixel previews in yazi/chafa), z<0 cell
-backgrounds, indexed images.
+Spec audits and fixes, one commit per area (see CHANGELOG Unreleased):
+Kitty graphics (50b1004, 745f258, 9f0d358), Sixel (f94d584), OSC
+(b0b1c8b), emoji/grapheme handling (3040e6d), CSI/ESC/DCS (8f1920c).
+Docker `cargo test --locked`: 164 passed, no compiler warnings (clippy is
+not installed in the bcon-test image).
+
+Not yet checked on a real TTY: native-size image drawing (yazi/chafa
+Sixel and Kitty previews), z<0 cell backgrounds, alt-screen image restore,
+indexed images, Sixel P2 background and aspect ratio, the wide block
+cursor over emoji, emoji fitted into one cell, URXVT mouse.
 
 ## Kitty graphics: possibly intentional spec deviations (investigate later)
 
@@ -66,6 +68,49 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 - Shared color registers (?1070 reset) are not supported; every image
   starts from the default palette (xterm's default, private registers).
 - With ?8452, an image reaching the bottom still scrolls one extra line.
+
+## OSC: possibly intentional deviations (investigate later)
+
+- X11 color names (`OSC 11;black`) are not accepted; only rgb:, rgbi: and
+  # specs.
+- OSC 52 data that is not base64 clears the clipboard (xterm); bcon
+  used to ignore it.
+- OSC 7 directory and OSC 133 prompt marks are parsed and stored but
+  nothing reads them yet.
+- Raw C1 bytes (0x9D OSC, 0x9C ST) are not recognized in the VT path
+  (UTF-8 stream), but the Sixel/APC fast path accepts 0x9C as ST.
+- OSC 99 answers only p=title,body,close; icons, buttons and p=alive
+  are not supported.
+
+## CSI/ESC: possibly intentional deviations (investigate later)
+
+- SGR 21 turns bold off (Linux console behavior); xterm, kitty and
+  ECMA-48 make it double underline.
+- XTWINOPS 20/21 (report icon label / title) are not answered; xterm
+  disables them by default because they can inject text.
+- DECSTR also resets Kitty keyboard flags, modifyOtherKeys, DECSCNM and
+  the cursor shape; entering the alternate screen resets SGR, leaving it
+  restores DECOM/IRM/DECSCNM/DECAWM. xterm keeps modes across screens.
+- The initial cursor is a steady block, but `CSI 0 SP q` gives a blinking
+  block.
+- DECKPAM/DECKPNM (application keypad), ?9 X10 mouse (press only),
+  DECCOLM and the DEC locator are not implemented.
+- DECSC does not save the pending-wrap state; SCOSC saves only the
+  position (xterm saves the same state as DECSC).
+
+## Emoji and Nerd Font: left as is (investigate later)
+
+- VS15 (U+FE0E) does not narrow an emoji to text presentation; it stays
+  two cells and in color.
+- Combining marks on narrow cells can disappear when ligature shaping
+  draws the cell (the shaper sees only the base character).
+- Emoji bitmaps are resized to a square; non-square CBDT strikes are
+  slightly distorted.
+- Nerd Font icons are drawn at their natural size and may spill into the
+  next cell with non-Mono Nerd Fonts; Powerline U+E0B8-E0D4 are drawn
+  from the font, not generated to fit the cell.
+- A selection starting on the right half of a wide character skips it.
+- A full emoji atlas falls back to monochrome for the rest of the frame.
 
 ## Follow-ups from PR #30 (not started)
 
