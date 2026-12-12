@@ -177,25 +177,36 @@ fn bench_gpu_text() -> anyhow::Result<()> {
         // A new image ID at the same size can reuse the previous allocation.
         // Read the framebuffer to catch stale pixels, including after a resize
         // and after losing the GPU cache.
-        use crate::terminal::{ImageRegistry, TerminalImage};
-        let mut images = ImageRegistry::new();
+        use crate::terminal::{Terminal, TerminalImage};
+        let mut term = Terminal::new(80, 40)?;
         let mut renderer = crate::gpu::ImageRenderer::new(&gl)?;
         for (id, size, rgba) in [
             (1, 64, [255, 0, 0, 255]),
             (2, 64, [0, 0, 255, 255]),
             (3, 32, [0, 255, 0, 255]),
             (4, 32, [255, 0, 255, 255]),
+            (5, 512, [255, 255, 0, 255]),
+            (6, 512, [0, 255, 255, 255]),
         ] {
             if id == 4 {
                 renderer.invalidate_all(&gl);
             }
-            images.remove(id - 1);
+            term.images.remove(id - 1);
             let data = rgba.repeat((size * size) as usize);
-            images.insert(TerminalImage::new(id, size, size, data));
-            renderer.sync_textures(&gl, |_, image| images.contains(image).then_some(false));
+            term.images.insert(TerminalImage::new(id, size, size, data));
+            if id == 6 {
+                // As after a PTY read, only the live ID remains dirty.
+                term.grid.place_image(id, 0, size, size, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                term.dirty_image_ids.insert(id);
+                renderer.stage_replacement(&gl, 2, &mut term);
+                assert!(term.dirty_image_ids.contains(&id), "cross-pane reuse");
+                renderer.stage_replacement(&gl, 1, &mut term);
+                assert!(!term.dirty_image_ids.contains(&id), "replacement was not staged");
+            }
+            renderer.sync_textures(&gl, |_, image| term.images.contains(image).then_some(false));
             renderer.begin();
             renderer.draw_uv(crate::gpu::image_key(1, id), 0., 0., W as f32, H as f32, 0., 0., 1., 1.);
-            renderer.flush(&gl, W, H, &images);
+            renderer.flush(&gl, W, H, &term.images);
             renderer.discard_retired(&gl);
             let mut pixel = [0; 4];
             gl.read_pixels(

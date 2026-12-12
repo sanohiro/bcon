@@ -56,8 +56,8 @@ struct Key {
 #[derive(Default)]
 struct Tracker {
     key: Key,
-    video: [Duration; 4],
-    submitted_video: [Duration; 4],
+    video: [Duration; 5],
+    submitted_video: [Duration; 5],
     frame_start: Option<Instant>,
     rendered: Option<Instant>,
     presented: Option<Instant>,
@@ -87,7 +87,7 @@ fn with(f: impl FnOnce(&mut Tracker, Instant)) {
 }
 
 #[derive(Clone, Copy)]
-pub enum VideoStage { Read, Decode, Convert, Upload }
+pub enum VideoStage { Read, Decode, Convert, Upload, Preupload }
 
 /// Measure CPU-side call durations only. GL submission may defer GPU work.
 #[inline]
@@ -186,11 +186,12 @@ pub fn flip_done() {
         t.render.add(rendered - start);
         t.swap.add(presented - rendered);
         t.flip.add(now - presented);
-        let [read, decode, convert, upload] = t.submitted_video;
+        let [read, decode, convert, upload, preupload] = t.submitted_video;
         if !upload.is_zero() {
             log::info!(
-                "video timing us: read={} decode={} convert={} upload={} render={} swap={} flip={}",
+                "video timing us: read={} decode={} convert={} upload={} preupload={} render={} swap={} flip={}",
                 read.as_micros(), decode.as_micros(), convert.as_micros(), upload.as_micros(),
+                preupload.as_micros(),
                 (rendered - start).as_micros(), (presented - rendered).as_micros(),
                 (now - presented).as_micros(),
             );

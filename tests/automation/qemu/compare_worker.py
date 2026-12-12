@@ -220,6 +220,8 @@ def workload(name):
                 stats["shm_open_errors"] += int(b"shm_open failed:" in line)
                 if b"video timing us:" in line:
                     for key, value in re.findall(rb"(\w+)=(\d+)", line):
+                        if key == b"preupload" and int(value) == 0:
+                            continue
                         stages.setdefault(key.decode(), []).append(int(value))
             if stages:
                 stats["stages_us"] = {

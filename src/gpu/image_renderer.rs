@@ -363,15 +363,17 @@ impl ImageRenderer {
         let Some(image) = term.images.get(id) else { return };
         let bytes = image.current_frame_data().len();
         if bytes < 1024 * 1024 { return; }
-        let Some(previous) = term.dirty_image_ids.iter()
-            .filter(|&&old| !term.images.contains(old))
-            .map(|&old| image_key(pane, old))
-            .find(|old| self.textures.get(old).is_some_and(|t|
-                t.bytes == bytes && t.size == (image.width, image.height)))
-        else { return };
+        // PTY processing prunes removed IDs from dirty_image_ids. The GPU
+        // cache still owns the old texture until the next sync_textures.
+        let Some((&previous, _)) = self.textures.iter().find(|&(&old, t)| {
+            (old >> 32) as u32 == pane
+                && t.bytes == bytes
+                && t.size == (image.width, image.height)
+                && !term.images.contains(old as u32)
+        }) else { return };
         let mut entry = self.textures.remove(&previous).unwrap();
         entry.dirty = true;
-        entry.bind(gl, image);
+        crate::latency::video(crate::latency::VideoStage::Preupload, || entry.bind(gl, image));
         unsafe { gl.bind_texture(glow::TEXTURE_2D, None); }
         self.textures.insert(key, entry);
         term.dirty_image_ids.remove(&id);
