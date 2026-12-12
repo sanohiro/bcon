@@ -1332,8 +1332,9 @@ impl Terminal {
                     if (0x40..=0x7E).contains(&byte) {
                         if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
+                            let params = SixelDecoder::params_from_text(&self.apc_buffer);
                             self.dcs_handler = Some(DcsHandler::Sixel(
-                                SixelDecoder::new(),
+                                SixelDecoder::with_params(&params),
                             ));
                             self.apc_state = ApcState::DcsData;
                         } else {
@@ -1448,18 +1449,12 @@ impl Terminal {
                 let img_id = self.images.insert_unnamed(term_img);
                 self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
-                    let superseded = self.grid.place_image(
+                    let superseded = self.grid.place_sixel(
                         img_id,
-                        0,
                         image.width,
                         image.height,
                         self.cell_width,
                         self.cell_height,
-                        false,
-                        0, 0,
-                        0, // z=0: removed by text writes (yazi preview clear)
-                        0, 0,
-                        0, 0, 0, 0,
                     );
                     for old_id in superseded {
                         self.images.remove(old_id);
@@ -4045,6 +4040,36 @@ mod review_regression_tests {
         assert_eq!((x, y, w, h), (0.0, 0.0, 10.0, 10.0));
         assert_eq!((u0, v0, u1, v1), (0.0, 0.0, 0.25, 0.5));
         assert_eq!(tile(3, 3), None);
+    }
+
+
+    #[test]
+    fn sixel_display_mode_and_cursor_right() {
+        // DECSDM: top-left, cursor unchanged.
+        let mut t = term(10, 6, b"\x1b[?80h\x1b[3;4H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;8;16#1~~~~~~~~-~~~~~~~~-~~~~\x1b\\");
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col, p.overlay), (0, 0, true));
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
+        // ?8452: cursor right of the image on its last row.
+        let mut t = term(10, 6, b"\x1b[?8452h\x1b[2;3H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 4));
+        // Default: below the image.
+        let mut t = term(10, 6, b"\x1b[2;3H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 0));
+        assert_eq!(t.grid.is_mode_set(80), Some(false));
+    }
+
+    #[test]
+    fn xtsmgraphics_reports_registers_and_geometry() {
+        let t = term(10, 6, b"\x1b[?1;1S");
+        assert_eq!(t.pty_response, b"\x1b[?1;0;1024S");
+        let t = term(10, 6, b"\x1b[?2;1S");
+        assert_eq!(t.pty_response, b"\x1b[?2;0;80;96S");
+        let t = term(10, 6, b"\x1b[?3;1S");
+        assert_eq!(t.pty_response, b"\x1b[?3;1;0S");
     }
 
 }

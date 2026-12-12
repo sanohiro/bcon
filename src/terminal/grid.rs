@@ -641,6 +641,11 @@ pub struct TerminalModes {
     pub insert_mode: bool,
     /// Reverse video mode (DECSCNM, ?5) - swap fg/bg for entire screen
     pub reverse_video: bool,
+    /// Sixel display mode (DECSDM, ?80): sixel images go to the top-left
+    /// corner, without scrolling or moving the cursor
+    pub sixel_display_mode: bool,
+    /// Sixel cursor to the right of the image (?8452)
+    pub sixel_cursor_right: bool,
 }
 
 impl TerminalModes {
@@ -2532,6 +2537,8 @@ impl Grid {
             1049 => Some(self.alternate_screen.is_some()),
             2004 => Some(self.modes.bracketed_paste),
             2026 => Some(self.modes.synchronized_update),
+            80 => Some(self.modes.sixel_display_mode),
+            8452 => Some(self.modes.sixel_cursor_right),
             _ => None, // Unknown mode
         }
     }
@@ -3069,6 +3076,37 @@ impl Grid {
                 self.image_placements.remove(i);
             }
         }
+    }
+
+    /// Place a decoded sixel image. With DECSDM (?80) it goes to the
+    /// top-left corner and neither scrolls nor moves the cursor. Otherwise
+    /// it goes at the cursor, which then moves below it, or with ?8452 to
+    /// its right on its last row, as xterm does.
+    pub fn place_sixel(&mut self, id: u32, width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u32> {
+        let place = |grid: &mut Self, overlay| {
+            grid.place_image(id, 0, width, height, cell_w, cell_h, overlay, 0, 0,
+                0, // z=0: removed by text writes (yazi preview clear)
+                0, 0, 0, 0, 0, 0)
+        };
+        if self.modes.sixel_display_mode {
+            let cursor = (self.cursor_row, self.cursor_col);
+            (self.cursor_row, self.cursor_col) = (0, 0);
+            let superseded = place(self, true);
+            (self.cursor_row, self.cursor_col) = cursor;
+            return superseded;
+        }
+        let start_col = self.cursor_col;
+        let superseded = place(self, false);
+        if self.modes.sixel_cursor_right {
+            if let Some(p) = self.image_placements.last().filter(|p| p.id == id) {
+                let right = start_col + p.width_cells;
+                if right < self.cols {
+                    self.cursor_row = self.cursor_row.saturating_sub(1);
+                    self.cursor_col = right;
+                }
+            }
+        }
+        superseded
     }
 
     /// Remove the placement `placement_id` of image `id` (none for id 0).

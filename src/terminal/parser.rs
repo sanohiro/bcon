@@ -249,6 +249,24 @@ impl<'a> Perform for Performer<'a> {
                 // SU - Scroll Up Ps lines (default 1)
                 self.grid.scroll_up(param_or_default(param0, 1));
             }
+            ('S', [b'?']) => {
+                // XTSMGRAPHICS - query graphics attributes:
+                // Pi 1 = color registers, 2 = sixel geometry, 3 = ReGIS (none).
+                // Pa 1 = read, 2 = reset, 3 = set, 4 = read maximum. Sizes are
+                // fixed, so set and reset answer with the current value.
+                let pa = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                let reply = match (param0, pa) {
+                    (1, 1..=4) => format!("\x1b[?1;0;{}S", super::sixel::COLOR_REGISTERS),
+                    (2, 1..=4) => {
+                        let w = (self.grid.cols() as u32 * self.cell_width).min(16384);
+                        let h = (self.grid.rows() as u32 * self.cell_height).min(16384);
+                        format!("\x1b[?2;0;{w};{h}S")
+                    }
+                    (1 | 2, _) => format!("\x1b[?{param0};2;0S"),
+                    _ => format!("\x1b[?{param0};1;0S"),
+                };
+                self.pty_response.extend_from_slice(reply.as_bytes());
+            }
             ('T', []) => {
                 // SD - Scroll Down Ps lines (default 1)
                 self.grid.scroll_down(param_or_default(param0, 1));
@@ -607,7 +625,8 @@ impl<'a> Perform for Performer<'a> {
             // Sixel: DCS q or DCS P q
             ('q', []) | ('q', [b'0'..=b'9']) => {
                 trace!("Sixel DCS started");
-                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::new()));
+                let params: Vec<u16> = params.iter().map(|p| p.first().copied().unwrap_or(0)).collect();
+                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_params(&params)));
             }
             // XTGETTCAP: DCS + q Pt ST
             ('q', [b'+']) => {
@@ -672,19 +691,12 @@ impl<'a> Perform for Performer<'a> {
                         self.dirty_image_ids.insert(img_id);
                         // Place image on grid
                         if let Some(image) = self.images.get(img_id) {
-                            let superseded = self.grid.place_image(
+                            let superseded = self.grid.place_sixel(
                                 img_id,
-                                0,
                                 image.width,
                                 image.height,
                                 self.cell_width,
                                 self.cell_height,
-                                false, // Sixel always moves cursor
-                                0,     // No explicit display cols
-                                0,     // No explicit display rows
-                                0,     // z=0: removed by text writes (yazi preview clear)
-                                0, 0,  // No cell offset
-                                0, 0, 0, 0, // No source rect
                             );
                             // `mpv --vo=sixel` replays the same absolute
                             // cell every frame because it resets the cursor
@@ -789,6 +801,14 @@ impl<'a> Performer<'a> {
                 // DECTCEM: Text Cursor Enable Mode
                 // When set, cursor is visible
                 self.grid.modes.cursor_visible = enable;
+            }
+            80 => {
+                // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
+                self.grid.modes.sixel_display_mode = enable;
+            }
+            8452 => {
+                // Sixel graphics leave the cursor to the right of the image
+                self.grid.modes.sixel_cursor_right = enable;
             }
 
             // === Xterm Extensions ===
