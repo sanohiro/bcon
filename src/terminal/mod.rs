@@ -4163,6 +4163,31 @@ mod review_regression_tests {
 
 
     #[test]
+    fn kana_mark_widths() {
+        // Halfwidth marks take a cell each. Combining marks share the kana's cells.
+        for text in ["ｶﾞ", "ﾊﾟ", "か\u{3099}", "は\u{309A}"] {
+            let t = term(10, 3, format!("{text}x").as_bytes());
+            assert_eq!(t.grid.cell(0, 2).ch(), 'x', "{text}");
+            assert_eq!(t.grid.cursor_col, 3);
+        }
+    }
+
+    #[test]
+    fn unicode_18_cell_widths() {
+        // Trigram, CJK stroke, Jurchen, Jurchen radical and lighthouse.
+        for ch in ['\u{2630}', '\u{31E5}', '\u{18E00}', '\u{191A0}', '\u{1F6D9}'] {
+            let t = term(10, 3, format!("{ch}x").as_bytes());
+            assert_eq!(t.grid.cell(0, 0).width, 2, "{ch:?}");
+            assert_eq!(t.grid.cell(0, 1).width, 0);
+            assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+            assert_eq!(t.grid.cursor_col, 3);
+        }
+        let t = term(10, 3, "\u{1FAF9}\u{1F3FD}x".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1FAF9}\u{1F3FD}");
+        assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+    }
+
+    #[test]
     fn emoji_widths_and_sequences() {
         let w = |t: &Terminal, col| t.grid.cell(0, col).width;
         // Text-default pictographs keep width 1 (UAX #11).

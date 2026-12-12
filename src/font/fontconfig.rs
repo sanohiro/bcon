@@ -20,7 +20,7 @@ pub struct FontMatch {
 /// A font collection can contain several faces in a single file.
 #[derive(Clone)]
 pub struct FontData {
-    pub bytes: std::rc::Rc<[u8]>,
+    pub bytes: std::rc::Rc<Vec<u8>>,
     pub index: u32,
 }
 
@@ -164,10 +164,14 @@ pub fn load_font_file(path: &std::path::Path) -> Result<Vec<u8>> {
 /// Resolve a font specifier: if it's a valid file path, read it directly.
 /// Otherwise, treat it as a font family name and search via fontconfig.
 pub fn resolve_font(specifier: &str) -> Result<FontData> {
+    resolve_face(specifier)?.load()
+}
+
+pub fn resolve_face(specifier: &str) -> Result<FontMatch> {
     let path = std::path::Path::new(specifier);
     if path.is_absolute() && path.exists() {
         info!("Font loaded from path: {}", specifier);
-        return Ok(FontData { bytes: load_font_file(path)?.into(), index: 0 });
+        return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
 
     // Try as font family name via fontconfig
@@ -179,13 +183,13 @@ pub fn resolve_font(specifier: &str) -> Result<FontData> {
             font_match.family,
             font_match.path.display()
         );
-        return font_match.load();
+        return Ok(font_match);
     }
 
     // Last resort: try as relative path
     if path.exists() {
         info!("Font loaded from relative path: {}", specifier);
-        return Ok(FontData { bytes: load_font_file(path)?.into(), index: 0 });
+        return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
 
     Err(anyhow!(
@@ -211,7 +215,7 @@ pub fn load_system_font_fc() -> Result<FontData> {
 }
 
 /// Search and load CJK font using fontconfig
-pub fn load_cjk_font_fc() -> Option<FontData> {
+pub fn find_cjk_font_fc() -> Option<FontMatch> {
     let finder = match FontFinder::new() {
         Ok(f) => f,
         Err(e) => {
@@ -226,7 +230,7 @@ pub fn load_cjk_font_fc() -> Option<FontData> {
             font_match.family,
             font_match.path.display()
         );
-        return font_match.load().ok();
+        return Some(font_match);
     }
 
     None
@@ -299,8 +303,8 @@ unsafe fn match_pattern(pattern: *mut fontconfig_sys::FcPattern, requested: Opti
     result
 }
 
-/// Search and load Nerd Font (symbol/icon font) using fontconfig
-pub fn load_nerd_font_fc() -> Option<FontData> {
+/// Locate Nerd Font (symbol/icon font) using fontconfig
+pub fn find_nerd_font_fc() -> Option<FontMatch> {
     let finder = match FontFinder::new() {
         Ok(f) => f,
         Err(e) => {
@@ -315,7 +319,7 @@ pub fn load_nerd_font_fc() -> Option<FontData> {
             font_match.family,
             font_match.path.display()
         );
-        return font_match.load().ok();
+        return Some(font_match);
     }
 
     None

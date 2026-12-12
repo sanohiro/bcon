@@ -56,6 +56,7 @@ pub struct LcdGlyphAtlas {
     texture: glow::Texture,
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
+    ascii: [Option<GlyphInfo>; 128],
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     glyph_id_map: HashMap<GlyphKey, GlyphInfo>,
@@ -70,6 +71,7 @@ pub struct LcdGlyphAtlas {
     bold_italic_phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     pub atlas_width: u32,
     pub atlas_height: u32,
+    texture_rows: u32,
     pub cell_width: f32,
     pub cell_height: f32,
     pub ascent: f32,
@@ -103,32 +105,31 @@ pub struct LcdGlyphAtlas {
 
 #[allow(dead_code)]
 impl LcdGlyphAtlas {
-    /// Create LCD atlas
-    /// subpixel_positioning: Enable 1/3 pixel phase rendering
+    /// Compute the same cell geometry before EGL setup and when rendering.
+    pub fn metrics(font: &FtFont, size: f32) -> (f32, f32, f32) {
+        let (ascent, descender, line_height) = font.line_metrics();
+        // Leave one pixel below the descent to prevent clipping.
+        let height = line_height.max(ascent - descender).ceil() + 1.0;
+        let width = font.rasterize('M').map(|g| g.advance.round())
+            .unwrap_or((size * 0.6).round());
+        (width, height, ascent)
+    }
+
     pub fn new(
         gl: &glow::Context,
-        font_data: super::fontconfig::FontData,
+        font_main: FtFont,
         font_size: u32,
-        symbols_font_data: Option<super::fontconfig::FontData>,
-        cjk_font_data: Option<super::fontconfig::FontData>,
+        symbols_font_data: Option<super::fontconfig::FontMatch>,
+        cjk_font_data: Option<super::fontconfig::FontMatch>,
         lcd_mode: LcdMode,
         lcd_filter: LcdFilterMode,
         lcd_weights: Option<[u8; 5]>,
         subpixel_positioning: bool,
         hinting_mode: HintingMode,
     ) -> Result<Self> {
-        let font_main = FtFont::from_bytes(
-            font_data,
-            font_size,
-            lcd_mode,
-            lcd_filter,
-            lcd_weights,
-            hinting_mode,
-        )?;
-
         let font_symbols = if let Some(symbols_data) = symbols_font_data {
-            match FtFont::from_bytes(
-                symbols_data,
+            match FtFont::load(
+                super::freetype::FaceSource::File(symbols_data),
                 font_size,
                 lcd_mode,
                 lcd_filter,
@@ -149,8 +150,8 @@ impl LcdGlyphAtlas {
         };
 
         let font_cjk = if let Some(cjk_data) = cjk_font_data {
-            match FtFont::from_bytes(
-                cjk_data,
+            match FtFont::load(
+                super::freetype::FaceSource::File(cjk_data),
                 font_size,
                 lcd_mode,
                 lcd_filter,
@@ -170,19 +171,7 @@ impl LcdGlyphAtlas {
             None
         };
 
-        // Line metrics
-        // descender is negative, so ascent - descender is actual height
-        let (ascent, descender, line_height) = font_main.line_metrics();
-        let min_height = ascent - descender; // Minimum height to fit characters
-                                             // +1.0 safety margin to prevent bottom clipping
-        let cell_height = line_height.max(min_height).ceil() + 1.0;
-
-        // Determine cell width from 'M' (round to integer to prevent pixel misalignment)
-        let cell_width = font_main
-            .rasterize('M')
-            .map(|g| g.advance.round())
-            .unwrap_or((font_size as f32 * 0.6).round());
-
+        let (cell_width, cell_height, ascent) = Self::metrics(&font_main, font_size as f32);
         info!(
             "LCD font metrics: ascent={:.1}, cell={}x{:.0}",
             ascent, cell_width, cell_height
@@ -193,7 +182,7 @@ impl LcdGlyphAtlas {
         let atlas_height = 2048u32;
 
         // RGB8 format (3 bytes per pixel)
-        let mut atlas_data = vec![0u8; (atlas_width * atlas_height * 3) as usize];
+        let mut atlas_data = vec![0u8; (atlas_width * 2 * 3) as usize];
 
         // White pixel for rectangle drawing (2x2)
         let aw = atlas_width as usize;
@@ -240,6 +229,10 @@ impl LcdGlyphAtlas {
                 let x0 = cursor_x;
                 let y0 = cursor_y;
 
+                let required = ((y0 + bh) * atlas_width * 3) as usize;
+                if required > atlas_data.len() {
+                    atlas_data.resize(required, 0);
+                }
                 // Copy RGB bitmap
                 for y in 0..bh {
                     for x in 0..bw {
@@ -276,6 +269,9 @@ impl LcdGlyphAtlas {
             }
         }
 
+        let rows = (cursor_y + row_height).max(2);
+        let texture_rows = super::texture_rows(rows, atlas_height);
+
         // Create OpenGL texture (RGB8)
         let texture = unsafe {
             let tex = gl
@@ -289,11 +285,17 @@ impl LcdGlyphAtlas {
                 0,
                 glow::RGB8 as i32,
                 atlas_width as i32,
-                atlas_height as i32,
+                texture_rows as i32,
                 0,
                 glow::RGB,
                 glow::UNSIGNED_BYTE,
-                Some(&atlas_data),
+                None,
+            );
+            // Only packed shelves and the solid-color texel are sampled (NEAREST).
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
+                glow::RGB, glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&atlas_data[..(rows * atlas_width * 3) as usize]),
             );
 
             // LCD subpixel uses NEAREST for accurate sampling
@@ -333,6 +335,7 @@ impl LcdGlyphAtlas {
 
         Ok(Self {
             texture,
+            ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
             full: false,
             phased_glyphs: HashMap::new(),
@@ -364,6 +367,7 @@ impl LcdGlyphAtlas {
             atlas_data,
             subpixel_positioning,
             dirty_rows: None,
+            texture_rows,
         })
     }
 
@@ -401,10 +405,10 @@ impl LcdGlyphAtlas {
     /// Load a new fallback font via fontconfig for a specific character
     fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
         let matched = super::fontconfig::find_font_for_char(ch)?;
-        let key = (matched.path, matched.index);
+        let key = (matched.path.clone(), matched.index);
         if self.font_fallbacks.iter().any(|(existing, _)| *existing == key) { return None; }
-        let font = FtFont::from_bytes(
-            super::fontconfig::FontData { bytes: std::fs::read(&key.0).ok()?.into(), index: key.1 },
+        let font = FtFont::load(
+            super::freetype::FaceSource::File(matched),
             self.font_size,
             self.lcd_mode,
             self.lcd_filter,
@@ -438,7 +442,7 @@ impl LcdGlyphAtlas {
         }
 
         // Normal glyph (Phase0 or without phase)
-        if !self.glyphs.contains_key(&ch) {
+        if self.get_glyph(ch).is_none() {
             let ft_glyph = if let Some(g) = self.rasterize_from_static_fonts(ch) {
                 g
             } else if let Some(g) = self.rasterize_from_fallbacks(ch) {
@@ -450,14 +454,14 @@ impl LcdGlyphAtlas {
                 if ch != TOFU {
                     self.ensure_glyph(TOFU);
                     if let Some(tofu_info) = self.glyphs.get(&TOFU).cloned() {
-                        self.glyphs.insert(ch, tofu_info);
+                        self.cache_glyph(ch, tofu_info);
                     }
                 }
                 return;
             };
 
             if let Some(info) = self.pack_glyph(&ft_glyph, &format!("U+{:04X}", ch as u32)) {
-                self.glyphs.insert(ch, info);
+                self.cache_glyph(ch, info);
             }
         }
 
@@ -487,6 +491,10 @@ impl LcdGlyphAtlas {
 
         let x0 = self.cursor_x;
         let y0 = self.cursor_y;
+        let required = ((y0 + bh) * self.atlas_width * 3) as usize;
+        if required > self.atlas_data.len() {
+            self.atlas_data.resize(required, 0);
+        }
 
         for y in 0..bh {
             for x in 0..bw {
@@ -524,14 +532,22 @@ impl LcdGlyphAtlas {
 
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
-        let Some(rows) = self.dirty_rows.take() else {
+        let Some(mut rows) = self.dirty_rows.take() else {
             return;
         };
         let stride = self.atlas_width as usize * 3;
-        let data = &self.atlas_data[rows.start as usize * stride..rows.end as usize * stride];
-
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            if rows.end > self.texture_rows {
+                self.texture_rows = super::texture_rows(rows.end, self.atlas_height);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D, 0, glow::RGB8 as i32, self.atlas_width as i32,
+                    self.texture_rows as i32, 0, glow::RGB, glow::UNSIGNED_BYTE, None,
+                );
+                // Redefining the texture discards every previous shelf.
+                rows.start = 0;
+            }
+            let data = &self.atlas_data[rows.start as usize * stride..rows.end as usize * stride];
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -554,7 +570,19 @@ impl LcdGlyphAtlas {
     }
 
     pub fn get_glyph(&self, ch: char) -> Option<&GlyphInfo> {
-        self.glyphs.get(&ch)
+        if ch.is_ascii() {
+            self.ascii[ch as usize].as_ref()
+        } else {
+            self.glyphs.get(&ch)
+        }
+    }
+
+    fn cache_glyph(&mut self, ch: char, info: GlyphInfo) {
+        if ch.is_ascii() {
+            self.ascii[ch as usize] = Some(info);
+        } else {
+            self.glyphs.insert(ch, info);
+        }
     }
 
     /// Get glyph with subpixel phase
@@ -562,15 +590,15 @@ impl LcdGlyphAtlas {
     /// Returns normal glyph if phase rendering is disabled
     pub fn get_glyph_phased(&self, ch: char, x_frac: f32) -> Option<&GlyphInfo> {
         if !self.subpixel_positioning {
-            return self.glyphs.get(&ch);
+            return self.get_glyph(ch);
         }
 
         let phase = SubpixelPhase::from_frac(x_frac);
-        if phase == SubpixelPhase::Phase0 { return self.glyphs.get(&ch); }
+        if phase == SubpixelPhase::Phase0 { return self.get_glyph(ch); }
         let key = PhasedGlyphKey { ch, phase: phase as u8 };
         self.phased_glyphs
             .get(&key)
-            .or_else(|| self.glyphs.get(&ch))
+            .or_else(|| self.get_glyph(ch))
     }
 
     /// Ensure glyph with subpixel phase
@@ -668,7 +696,7 @@ impl LcdGlyphAtlas {
             } else {
                 // Fallback: ensure regular glyph and copy
                 self.ensure_glyph(ch);
-                if let Some(info) = self.glyphs.get(&ch).cloned() {
+                if let Some(info) = self.get_glyph(ch).cloned() {
                     self.styled_maps_mut(style).0.insert(ch, info);
                 }
             }
@@ -871,7 +899,7 @@ impl LcdGlyphAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.dirty_rows = Some(0..self.atlas_height);
+        self.dirty_rows = Some(0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32);
     }
 
     pub fn is_full(&self) -> bool { self.full }
@@ -883,8 +911,10 @@ impl LcdGlyphAtlas {
     }
 
     fn clear_glyphs(&mut self) {
+        self.texture_rows = 0;
         self.full = false;
         // Clear atlas
+        self.ascii.fill(None);
         self.glyphs.clear();
         self.phased_glyphs.clear();
         self.glyph_id_map.clear();
@@ -894,7 +924,7 @@ impl LcdGlyphAtlas {
         self.italic_phased_glyphs.clear();
         self.bold_italic_glyphs.clear();
         self.bold_italic_phased_glyphs.clear();
-        self.atlas_data.fill(0);
+        self.atlas_data = vec![0; self.atlas_width as usize * 2 * 3];
 
         // Replace white pixel
         let aw = self.atlas_width as usize;
@@ -917,7 +947,7 @@ impl LcdGlyphAtlas {
             self.ensure_glyph(ch);
         }
 
-        self.dirty_rows = Some(0..self.atlas_height);
+        self.dirty_rows = Some(0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32);
 
     }
 
@@ -943,20 +973,7 @@ impl LcdGlyphAtlas {
         self.font_fallbacks
             .retain_mut(|(_, font)| font.set_size(new_size_u32).is_ok());
 
-        // Recalculate line metrics
-        let (ascent, descender, line_height) = self.font_main.line_metrics();
-        let min_height = ascent - descender;
-        // +1.0 safety margin to prevent bottom clipping
-        self.cell_height = line_height.max(min_height).ceil() + 1.0;
-        self.ascent = ascent;
-
-        // Redetermine cell width from 'M' (round to integer)
-        self.cell_width = self
-            .font_main
-            .rasterize('M')
-            .map(|g| g.advance.round())
-            .unwrap_or((new_size * 0.6).round());
-
+        (self.cell_width, self.cell_height, self.ascent) = Self::metrics(&self.font_main, new_size);
         self.font_size = new_size_u32;
 
         self.clear_glyphs();

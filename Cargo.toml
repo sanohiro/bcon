@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["rt", "sync", "macros"] }
 futures-util = "0.3"
 
 # Terminal
-unicode-width = "0.1"
+unicode-width = "0.2.3"
 unicode-segmentation = "1.10"
 unicode-normalization = "0.1"
 vte = "0.13"  # VT parser reference/fallback
@@ -46,6 +46,8 @@ chrono = "0.4"
 
 # Compression (for Kitty graphics)
 flate2 = "1.0"
+base64-simd = "0.8"
+memchr = "2"
 
 # EGL dynamic loading
 libloading = "0.8"
@@ -87,3 +89,17 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Keep the terminal and decoders at full speed. These parsers run during
+# logger setup and config loads, outside the frame and input loops.
+[profile.release.package.regex-automata]
+opt-level = "s"
+
+[profile.release.package.regex-syntax]
+opt-level = "s"
+
+[profile.release.package.toml_edit]
+opt-level = "s"
+
+[profile.release.package.winnow]
+opt-level = "s"

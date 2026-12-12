@@ -315,7 +315,7 @@ fn unpack_bitmap(bitmap: &freetype::Bitmap, target: LcdMode) -> Option<(u32, u32
 #[allow(dead_code)]
 pub struct FtFont {
     library: Arc<Library>,
-    face: freetype::Face<Rc<[u8]>>,
+    face: freetype::Face<Rc<Vec<u8>>>,
     /// Current font size (pixels)
     size_px: u32,
     /// LCD rendering mode
@@ -324,11 +324,16 @@ pub struct FtFont {
     hinting_mode: HintingMode,
 }
 
+pub enum FaceSource {
+    Memory(super::fontconfig::FontData),
+    File(super::fontconfig::FontMatch),
+}
+
 #[allow(dead_code)]
 impl FtFont {
     /// Load from font data
-    pub fn from_bytes(
-        data: super::fontconfig::FontData,
+    pub fn load(
+        source: FaceSource,
         size_px: u32,
         lcd_mode: LcdMode,
         lcd_filter: LcdFilterMode,
@@ -358,8 +363,12 @@ impl FtFont {
             }
         }
 
-        let face = library
-            .new_memory_face2(data.bytes, data.index as isize)
+        // Keep shaping data shared in memory. Let FreeType page in large
+        // fallback collections on demand, preserving the selected TTC face.
+        let face = match source {
+            FaceSource::Memory(data) => library.new_memory_face(data.bytes, data.index as isize),
+            FaceSource::File(data) => library.new_face(data.path, data.index as isize),
+        }
             .map_err(|e| anyhow!("FreeType font loading failed: {:?}", e))?;
 
         // Set pixel size

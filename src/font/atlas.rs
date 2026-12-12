@@ -664,8 +664,8 @@ pub fn load_system_font() -> Result<super::fontconfig::FontData> {
 }
 
 /// Search and load CJK font via fontconfig
-pub fn load_cjk_font() -> Option<super::fontconfig::FontData> {
-    if let Some(data) = super::fontconfig::load_cjk_font_fc() {
+pub fn find_cjk_font() -> Option<super::fontconfig::FontMatch> {
+    if let Some(data) = super::fontconfig::find_cjk_font_fc() {
         return Some(data);
     }
 

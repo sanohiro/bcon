@@ -1332,7 +1332,7 @@ fn truncate_to_width(s: &str, max_cols: usize) -> String {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).format_timestamp_millis().init();
 
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
@@ -1756,10 +1756,274 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut last_connector_snapshot =
         drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
 
-    // Create GBM device (shares fd with DRM)
-    info!("Creating GBM device...");
+    // Load font (supports both file paths and font family names via fontconfig)
+    // Falls back to system monospace if the configured font cannot be resolved
+    let mut font_data: font::fontconfig::FontData = if cfg.font.main.is_empty() {
+        font::atlas::load_system_font()?
+    } else {
+        font::fontconfig::resolve_font(&cfg.font.main).or_else(|e| {
+            warn!("Cannot load configured font {}: {e}", cfg.font.main);
+            font::atlas::load_system_font()
+        })?
+    };
+
+    // Apply display scale factor to font size
+    let scale_factor = cfg
+        .appearance
+        .scale
+        .clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
+    let requested_size = cfg.font.size * scale_factor;
+    let font_size = if requested_size.is_finite() {
+        requested_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as u32
+    } else {
+        config::Config::default().font.size as u32
+    };
+    if (scale_factor - 1.0).abs() > 0.01 {
+        info!(
+            "Display scale: {}x (font size: {}pt → {}px)",
+            scale_factor, cfg.font.size, font_size
+        );
+    }
+
+    // LCD filter settings (from config)
+    let lcd_filter = font::freetype::LcdFilterMode::from_str(&cfg.font.lcd_filter);
+    let lcd_subpixel = font::freetype::LcdSubpixel::from_str(&cfg.font.lcd_subpixel);
+    let lcd_mode = if cfg.font.render_mode.eq_ignore_ascii_case("grayscale") {
+        font::freetype::LcdMode::Grayscale
+    } else {
+        lcd_subpixel.to_lcd_mode()
+    };
+    let subpixel_bgr = lcd_subpixel.is_bgr();
+    let hinting_mode = font::freetype::HintingMode::from_str(&cfg.font.lcd_hinting);
+
+    let load_main = |data| font::freetype::FtFont::load(
+        font::freetype::FaceSource::Memory(data), font_size, lcd_mode,
+        lcd_filter, cfg.font.lcd_weights, hinting_mode,
+    );
+    let font_main = load_main(font_data.clone()).or_else(|error| {
+        if cfg.font.main.is_empty() { return Err(error); }
+        warn!("Cannot rasterize configured font: {error}");
+        font_data = font::atlas::load_system_font()?;
+        load_main(font_data.clone())
+    })?;
+
+    // Logical screen dimensions used by the renderer/grid/layout/input layers.
+    // When `display.rotation` is 90/270, these are the physical dims swapped.
+    // The framebuffer, DRM mode, and GL viewport keep the *physical* values.
+    let screen_w = display_config.logical_width();
+    let screen_h = display_config.logical_height();
+    // Cell dimensions from font metrics (always positive, but guard against edge cases)
+    let (width, height, _) = font::lcd_atlas::LcdGlyphAtlas::metrics(&font_main, font_size as f32);
+    let mut cell_w = width.max(1.0);
+    let mut cell_h = height.max(1.0);
+
+    // Terminal margin (padding from screen edges)
+    let margin_x = 8.0_f32;
+    let margin_y = 8.0_f32;
+
+    // Calculate grid size (accounting for margins)
+    // Ensure at least 1x1 grid to prevent underflow in Grid::with_scrollback
+    let mut grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
+    let mut grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
+    info!(
+        "Grid size: {}x{} (cell: {:.0}x{:.0}px)",
+        grid_cols, grid_rows, cell_w, cell_h
+    );
+
+    // Base font size (for reset)
+    let base_font_size = font_size;
+
+    // Prepare the desktop session bus before starting a non-root shell.
+    let dbus_addr = input::ime::ensure_ime_environment();
+    let extra_env: Vec<(&str, &str)> = if let Some(ref addr) = dbus_addr {
+        vec![("DBUS_SESSION_BUS_ADDRESS", addr.as_str())]
+    } else {
+        vec![]
+    };
+
+    // Shell startup can overlap driver setup once the final grid is known.
+    // Keep privileged login behind display and input initialization.
+    let start_terminal = || {
+        info!("Starting PTY...");
+        terminal::Terminal::with_scrollback_env(
+            grid_cols,
+            grid_rows,
+            cfg.terminal.scrollback_lines,
+            &cfg.terminal.term_env,
+            &extra_env,
+        )
+        .context("Failed to initialize terminal")
+    };
+    let early_terminal = if !is_root && initial_drm_master {
+        Some(start_terminal()?)
+    } else {
+        None
+    };
+
+    let setup_input = || -> Result<_> {
+        info!("Initializing keyboard and evdev...");
+        // TTY keyboard (may fail when running from GDM without a TTY)
+        let keyboard: Option<input::Keyboard> = if use_seatd {
+            match input::Keyboard::new() {
+                Ok(kb) => {
+                    info!("TTY keyboard initialized");
+                    Some(kb)
+                }
+                Err(e) => {
+                    // In seatd mode, TTY keyboard can be unavailable (non-TTY session).
+                    info!("TTY keyboard unavailable (seatd mode): {}", e);
+                    None
+                }
+            }
+        } else {
+            Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
+        };
+
+        // Auto-scale mouse speed for high-resolution displays
+        // libinput's relative deltas are calibrated for ~1080p; scale up for higher resolutions
+        // Mouse speed: if explicitly set in config, use that value directly.
+        // If default (1.0), auto-scale for high-resolution displays.
+        let mouse_config = {
+            let mut mc = cfg.mouse.clone();
+            if (mc.speed - 1.0).abs() > f64::EPSILON {
+                // Explicitly configured — use as-is
+                info!("Mouse speed: {:.1} (configured)", mc.speed);
+            } else {
+                // Default — auto-scale by resolution
+                let scale = (screen_h as f64 / 1080.0).max(1.0);
+                mc.speed = scale;
+                if scale > 1.0 {
+                    info!("Mouse speed: {:.1} (auto-scaled for {}p)", scale, screen_h);
+                }
+            }
+            mc
+        };
+
+        // evdev input (keyboard + mouse, continue with SSH stdin if unavailable)
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        let evdev_keyboard = if let Some(ref seat_session) = seat_session {
+            match input::EvdevKeyboard::new_with_seat(
+                display_config.width,
+                display_config.height,
+                seat_session.clone(),
+                &cfg.keyboard,
+                &mouse_config,
+            ) {
+                Ok(kb) => {
+                    info!("evdev input initialized via libseat (keyboard + mouse)");
+                    Some(kb)
+                }
+                Err(e) => {
+                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
+                    None
+                }
+            }
+        } else {
+            match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
+            {
+                Ok(kb) => {
+                    info!("evdev input initialized (keyboard + mouse)");
+                    Some(kb)
+                }
+                Err(e) => {
+                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
+                    None
+                }
+            }
+        };
+
+        #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+        let evdev_keyboard =
+            match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
+            {
+                Ok(kb) => {
+                    info!("evdev input initialized (keyboard + mouse)");
+                    Some(kb)
+                }
+                Err(e) => {
+                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
+                    None
+                }
+            };
+
+        // Require at least one input method
+        if keyboard.is_none() && evdev_keyboard.is_none() {
+            anyhow::bail!("No input method available (both TTY keyboard and evdev failed)");
+        }
+        Ok((keyboard, evdev_keyboard))
+    };
+
+    // Only send paths and face indices between threads. GL, FreeType
+    // and the session remain on the main thread.
+    let resolve_faces = || {
+        // Load CJK font (supports file paths and font names, continue on failure)
+        let cjk_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.cjk.is_empty() {
+            match font::fontconfig::resolve_face(&cfg.font.cjk) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    warn!("CJK font \"{}\" not found ({}), disabled", cfg.font.cjk, e);
+                    None
+                }
+            }
+        } else {
+            font::atlas::find_cjk_font()
+        };
+
+        // Create emoji atlas (resolve font name to path if needed)
+        let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
+            let p = std::path::Path::new(&cfg.font.emoji);
+            if p.exists() {
+                Some((cfg.font.emoji.clone(), 0))
+            } else {
+                // Try resolving as font family name via fontconfig
+                let finder = font::fontconfig::FontFinder::new().ok();
+                finder
+                    .and_then(|f| f.find_font(&cfg.font.emoji))
+                    .map(|m| (m.path.to_string_lossy().to_string(), m.index))
+                    .or_else(|| {
+                        warn!("Emoji font not found: {}", cfg.font.emoji);
+                        None
+                    })
+            }
+        } else {
+            None
+        };
+        // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
+        let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
+            match font::fontconfig::resolve_face(&cfg.font.symbols) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    warn!(
+                        "Symbols font \"{}\" not found ({}), disabled",
+                        cfg.font.symbols, e
+                    );
+                    None
+                }
+            }
+        } else {
+            // Auto-detect Nerd Font via fontconfig
+            font::fontconfig::find_nerd_font_fc()
+        };
+
+        (cjk_font_data, emoji_resolved_path, symbols_font_data)
+    };
+
+    // Join both workers even on input setup errors.
     let gbm_file = drm_device.dup_fd()?;
-    let gbm_device = gpu::GbmDevice::new(gbm_file)?;
+    let (gbm_device, (keyboard, mut evdev_keyboard), (cjk_font_data, emoji_resolved_path, symbols_font_data)) = std::thread::scope(|scope| -> Result<_> {
+        info!("Creating GBM device...");
+        let worker = std::thread::Builder::new().name("gbm-init".into())
+            .spawn_scoped(scope, move || gpu::GbmDevice::new(gbm_file))?;
+        let faces = std::thread::Builder::new().name("font-lookup".into())
+            .spawn_scoped(scope, resolve_faces);
+        let input = setup_input();
+        let device = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))??;
+        let resolved = match faces {
+            Ok(worker) => worker.join().map_err(|_| anyhow::anyhow!("font lookup panicked"))?,
+            Err(_) => resolve_faces(),
+        };
+        Ok((device, input?, resolved))
+    })?;
 
     // Create GBM surface
     let gbm_surface = gpu::GbmSurface::new(
@@ -1821,96 +2085,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Phase 2: fonts & shaders...");
     let gl = renderer.gl();
 
-    // Load font (supports both file paths and font family names via fontconfig)
-    // Falls back to system monospace if the configured font cannot be resolved
-    let mut font_data: font::fontconfig::FontData = if cfg.font.main.is_empty() {
-        font::atlas::load_system_font()?
-    } else {
-        font::fontconfig::resolve_font(&cfg.font.main).or_else(|e| {
-            warn!("Cannot load configured font {}: {e}", cfg.font.main);
-            font::atlas::load_system_font()
-        })?
-    };
-
-    // Apply display scale factor to font size
-    let scale_factor = cfg
-        .appearance
-        .scale
-        .clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
-    let requested_size = cfg.font.size * scale_factor;
-    let font_size = if requested_size.is_finite() {
-        requested_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as u32
-    } else {
-        config::Config::default().font.size as u32
-    };
-    if (scale_factor - 1.0).abs() > 0.01 {
-        info!(
-            "Display scale: {}x (font size: {}pt → {}px)",
-            scale_factor, cfg.font.size, font_size
-        );
-    }
-
-    // Load CJK font (supports file paths and font names, continue on failure)
-    let cjk_font_data: Option<font::fontconfig::FontData> = if !cfg.font.cjk.is_empty() {
-        match font::fontconfig::resolve_font(&cfg.font.cjk) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                warn!("CJK font \"{}\" not found ({}), disabled", cfg.font.cjk, e);
-                None
-            }
-        }
-    } else {
-        font::atlas::load_cjk_font()
-    };
-
-    // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
-    let symbols_font_data: Option<font::fontconfig::FontData> = if !cfg.font.symbols.is_empty() {
-        match font::fontconfig::resolve_font(&cfg.font.symbols) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                warn!(
-                    "Symbols font \"{}\" not found ({}), disabled",
-                    cfg.font.symbols, e
-                );
-                None
-            }
-        }
-    } else {
-        // Auto-detect Nerd Font via fontconfig
-        font::fontconfig::load_nerd_font_fc()
-    };
-
-    // LCD filter settings (from config)
-    let lcd_filter = font::freetype::LcdFilterMode::from_str(&cfg.font.lcd_filter);
-    let lcd_subpixel = font::freetype::LcdSubpixel::from_str(&cfg.font.lcd_subpixel);
-    let lcd_mode = if cfg.font.render_mode.eq_ignore_ascii_case("grayscale") {
-        font::freetype::LcdMode::Grayscale
-    } else {
-        lcd_subpixel.to_lcd_mode()
-    };
-    let subpixel_bgr = lcd_subpixel.is_bgr();
-    let hinting_mode = font::freetype::HintingMode::from_str(&cfg.font.lcd_hinting);
-
     // Create FreeType + LCD subpixel rendering atlas
     info!("Creating FreeType LCD atlas...");
-    let build_atlas = |data| font::lcd_atlas::LcdGlyphAtlas::new(
-        gl,
-        data,
-        font_size,
-        symbols_font_data.clone(),
-        cjk_font_data.clone(),
-        lcd_mode,
-        lcd_filter,
-        cfg.font.lcd_weights,
-        cfg.font.lcd_subpixel_positioning,
-        hinting_mode,
-    );
-    let mut glyph_atlas = build_atlas(font_data.clone()).or_else(|error| {
-        if cfg.font.main.is_empty() { return Err(error); }
-        warn!("Cannot rasterize configured font: {error}");
-        font_data = font::atlas::load_system_font()?;
-        build_atlas(font_data.clone())
-    }).context("Failed to create LCD glyph atlas")?;
+    let mut glyph_atlas = font::lcd_atlas::LcdGlyphAtlas::new(
+        gl, font_main, font_size, symbols_font_data, cjk_font_data,
+        lcd_mode, lcd_filter, cfg.font.lcd_weights, cfg.font.lcd_subpixel_positioning, hinting_mode,
+    ).context("Failed to create LCD glyph atlas")?;
 
     info!(
         "FreeType LCD atlas initialized: cell={}x{:.0}, subpixel_pos={}, hinting={:?}",
@@ -1926,30 +2106,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         info!("Text shaper initialized (ligatures enabled)");
     }
 
-    // Create emoji atlas (resolve font name to path if needed)
-    let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
-        let p = std::path::Path::new(&cfg.font.emoji);
-        if p.exists() {
-            Some((cfg.font.emoji.clone(), 0))
-        } else {
-            // Try resolving as font family name via fontconfig
-            let finder = font::fontconfig::FontFinder::new().ok();
-            finder
-                .and_then(|f| f.find_font(&cfg.font.emoji))
-                .map(|m| (m.path.to_string_lossy().to_string(), m.index))
-                .or_else(|| {
-                    warn!("Emoji font not found: {}", cfg.font.emoji);
-                    None
-                })
-        }
-    } else {
-        None
-    };
     let emoji_font_path = emoji_resolved_path.as_ref().map(|(path, index)| (path.as_str(), *index));
     let mut emoji_atlas =
-        font::emoji::EmojiAtlas::new(emoji_font_path, glyph_atlas.cell_height as u32);
+        font::emoji::EmojiAtlas::new(emoji_font_path);
     if emoji_atlas.is_available() {
-        info!("Emoji font loaded: {:?}", emoji_font_path);
+        info!("Emoji font candidate: {:?}", emoji_font_path);
     } else {
         info!("No emoji font (monochrome fallback)");
     }
@@ -2006,50 +2167,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Phase 2 initialization complete");
     info!("Phase 2 complete");
 
-    // Phase 3: Terminal initialization
-    info!("Phase 3: terminal/PTY...");
-    // Logical screen dimensions used by the renderer/grid/layout/input layers.
-    // When `display.rotation` is 90/270, these are the physical dims swapped.
-    // The framebuffer, DRM mode, and GL viewport keep the *physical* values.
-    let screen_w = display_config.logical_width();
-    let screen_h = display_config.logical_height();
-    // Cell dimensions from font metrics (always positive, but guard against edge cases)
-    let mut cell_w = glyph_atlas.cell_width.max(1.0);
-    let mut cell_h = glyph_atlas.cell_height.max(1.0);
+    #[cfg(target_os = "linux")]
+    if evdev_keyboard.is_some() {
+        if let Some(vt) = &vt_switcher {
+            if let Err(e) = vt.use_evdev_keyboard() { warn!("Cannot disable VT keyboard: {e}"); }
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    if let Some(seat) = &seat_session {
+        seat.borrow_mut().defer_disable_until_suspended();
+    }
 
-    // Terminal margin (padding from screen edges)
-    let margin_x = 8.0_f32;
-    let margin_y = 8.0_f32;
+    // Propagate display rotation to evdev so mouse coords land in logical space.
+    if let Some(ref mut kb) = evdev_keyboard {
+        kb.set_rotation(display_config.rotation);
+        if !initial_drm_master { kb.suspend(); }
+    }
 
-    // Calculate grid size (accounting for margins)
-    // Ensure at least 1x1 grid to prevent underflow in Grid::with_scrollback
-    let mut grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
-    let mut grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
-    info!(
-        "Grid size: {}x{} (cell: {:.0}x{:.0}px)",
-        grid_cols, grid_rows, cell_w, cell_h
-    );
+    info!("Input initialization complete");
 
-    // Base font size (for reset)
-    let base_font_size = font_size;
-
-    // Prepare the desktop session bus before starting a non-root shell.
-    let dbus_addr = input::ime::ensure_ime_environment();
-    let extra_env: Vec<(&str, &str)> = if let Some(ref addr) = dbus_addr {
-        vec![("DBUS_SESSION_BUS_ADDRESS", addr.as_str())]
-    } else {
-        vec![]
+    let init_term = match early_terminal {
+        Some(term) => term,
+        None => start_terminal()?,
     };
-
-    info!("Starting PTY...");
-    let init_term = terminal::Terminal::with_scrollback_env(
-        grid_cols,
-        grid_rows,
-        cfg.terminal.scrollback_lines,
-        &cfg.terminal.term_env,
-        &extra_env,
-    )
-    .context("Failed to initialize terminal")?;
 
     // Wrap terminal in TabManager (pane/tab abstraction)
     let mut available_rect = pane::PaneRect::new(
@@ -2081,117 +2221,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
     }
-
-    // Phase 4: Keyboard input initialization
-    info!("Phase 4: keyboard/evdev...");
-    // TTY keyboard (may fail when running from GDM without a TTY)
-    let keyboard: Option<input::Keyboard> = if use_seatd {
-        match input::Keyboard::new() {
-            Ok(kb) => {
-                info!("TTY keyboard initialized");
-                Some(kb)
-            }
-            Err(e) => {
-                // In seatd mode, TTY keyboard can be unavailable (non-TTY session).
-                info!("TTY keyboard unavailable (seatd mode): {}", e);
-                None
-            }
-        }
-    } else {
-        Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
-    };
-
-    // Auto-scale mouse speed for high-resolution displays
-    // libinput's relative deltas are calibrated for ~1080p; scale up for higher resolutions
-    // Mouse speed: if explicitly set in config, use that value directly.
-    // If default (1.0), auto-scale for high-resolution displays.
-    let mouse_config = {
-        let mut mc = cfg.mouse.clone();
-        if (mc.speed - 1.0).abs() > f64::EPSILON {
-            // Explicitly configured — use as-is
-            info!("Mouse speed: {:.1} (configured)", mc.speed);
-        } else {
-            // Default — auto-scale by resolution
-            let scale = (screen_h as f64 / 1080.0).max(1.0);
-            mc.speed = scale;
-            if scale > 1.0 {
-                info!("Mouse speed: {:.1} (auto-scaled for {}p)", scale, screen_h);
-            }
-        }
-        mc
-    };
-
-    // evdev input (keyboard + mouse, continue with SSH stdin if unavailable)
-    #[cfg(all(target_os = "linux", feature = "seatd"))]
-    let mut evdev_keyboard = if let Some(ref seat_session) = seat_session {
-        match input::EvdevKeyboard::new_with_seat(
-            display_config.width,
-            display_config.height,
-            seat_session.clone(),
-            &cfg.keyboard,
-            &mouse_config,
-        ) {
-            Ok(kb) => {
-                info!("evdev input initialized via libseat (keyboard + mouse)");
-                Some(kb)
-            }
-            Err(e) => {
-                info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                None
-            }
-        }
-    } else {
-        match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
-        {
-            Ok(kb) => {
-                info!("evdev input initialized (keyboard + mouse)");
-                Some(kb)
-            }
-            Err(e) => {
-                info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                None
-            }
-        }
-    };
-
-    #[cfg(not(all(target_os = "linux", feature = "seatd")))]
-    let mut evdev_keyboard =
-        match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
-        {
-            Ok(kb) => {
-                info!("evdev input initialized (keyboard + mouse)");
-                Some(kb)
-            }
-            Err(e) => {
-                info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                None
-            }
-        };
-
-    // Require at least one input method
-    if keyboard.is_none() && evdev_keyboard.is_none() {
-        anyhow::bail!("No input method available (both TTY keyboard and evdev failed)");
-    }
-
-    #[cfg(target_os = "linux")]
-    if evdev_keyboard.is_some() {
-        if let Some(vt) = &vt_switcher {
-            if let Err(e) = vt.use_evdev_keyboard() { warn!("Cannot disable VT keyboard: {e}"); }
-        }
-    }
-    #[cfg(all(target_os = "linux", feature = "seatd"))]
-    if let Some(seat) = &seat_session {
-        seat.borrow_mut().defer_disable_until_suspended();
-    }
-
-    // Propagate display rotation to evdev so mouse coords land in logical space.
-    if let Some(ref mut kb) = evdev_keyboard {
-        kb.set_rotation(display_config.rotation);
-        if !initial_drm_master { kb.suspend(); }
-    }
-
-    info!("Phase 4 initialization complete");
-    info!("Phase 4 complete");
 
     // Phase 5d: fcitx5 IME initialization (optional, requires terminal.ime = true)
     info!("Phase 5: IME (fcitx5)...");
