@@ -62,8 +62,18 @@ pub fn is_emoji_presentation(cp: u32) -> bool {
         0x1F240..=0x1F248 |      // 🉀..🉈 Tortoise shell bracket CJK
         0x1F250..=0x1F251 |      // 🉐🉑 Circled Ideographs
         0x1F260..=0x1F265 |      // 🉠..🉥 Rounded symbols
+        0x1F600..=0x1F64F        // Emoticons (😀😁...)
+    ) || (is_pictograph_block(cp)
+        // These blocks mix emoji with text-default symbols (🖥 U+1F5A5,
+        // 🌡 U+1F321, chess symbols). UAX #11 gives Emoji_Presentation
+        // characters width 2 and the rest width 1.
+        && char::from_u32(cp).and_then(unicode_width::UnicodeWidthChar::width) == Some(2))
+}
+
+/// Blocks of pictographs, emoji and text-default symbols alike
+fn is_pictograph_block(cp: u32) -> bool {
+    matches!(cp,
         0x1F300..=0x1F5FF |      // Miscellaneous Symbols and Pictographs
-        0x1F600..=0x1F64F |      // Emoticons (😀😁...)
         0x1F680..=0x1F6FF |      // Transport and Map Symbols
         0x1F7E0..=0x1F7FF |      // Geometric Shapes Extended (🟠🟡🟢🟣🟤)
         0x1F900..=0x1F9FF |      // Supplemental Symbols and Pictographs
@@ -76,7 +86,7 @@ pub fn is_emoji_presentation(cp: u32) -> bool {
 /// that may appear as emoji via VS16 (U+FE0F) or in emoji sequences.
 pub fn is_emoji(c: char) -> bool {
     let cp = c as u32;
-    if is_emoji_presentation(cp) {
+    if is_emoji_presentation(cp) || is_pictograph_block(cp) {
         return true;
     }
     matches!(cp,

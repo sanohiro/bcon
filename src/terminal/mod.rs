@@ -4156,4 +4156,35 @@ mod review_regression_tests {
         assert!(t.active_progress.is_none());
     }
 
+
+    #[test]
+    fn emoji_widths_and_sequences() {
+        let w = |t: &Terminal, col| t.grid.cell(0, col).width;
+        // Text-default pictographs keep width 1 (UAX #11).
+        let t = term(10, 3, "\u{1F5A5}x".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));
+        let t = term(10, 3, "\u{1F600}x".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'));
+        // ZWJ sequences with text-default parts stay one cluster.
+        let t = term(10, 3, "\u{1F468}\u{200D}\u{2695}\u{FE0F}x".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1F468}\u{200D}\u{2695}\u{FE0F}");
+        assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+        // A lone skin tone is shown, not dropped or glued to a letter.
+        let t = term(10, 3, " \u{1F3FD}a\u{1F3FD}".as_bytes());
+        assert_eq!(t.grid.cell(0, 1).ch(), '\u{1F3FD}');
+        assert_eq!(t.grid.cell(0, 3).grapheme.as_str(), "a");
+        assert_eq!(t.grid.cell(0, 4).ch(), '\u{1F3FD}');
+        // A stray ZWJ does not join across a cursor move.
+        let t = term(10, 3, "\u{1F468}\u{200D}\r\n\u{1F600}".as_bytes());
+        assert_eq!(t.grid.cell(1, 0).ch(), '\u{1F600}');
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1F468}\u{200D}");
+        // Nothing joins to the end of a row that did not wrap.
+        let t = term(10, 3, "ab\r\n\u{0301}".as_bytes());
+        assert_eq!(t.grid.cell(0, 1).grapheme.as_str(), "b");
+        // VS16 widens emoji bases only.
+        let t = term(10, 3, "a\u{FE0F}x\u{2764}\u{FE0F}y".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));
+        assert_eq!((w(&t, 2), t.grid.cell(0, 4).ch()), (2, 'y'));
+    }
+
 }

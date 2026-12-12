@@ -5426,13 +5426,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let mut emoji_drawn = false;
                     if is_emoji_grapheme && emoji_atlas.is_available() {
                         // Search by entire grapheme (supports flags and ZWJ sequences)
+                        // Fit the square bitmap into the cells the emoji
+                        // occupies (one when it could not be widened).
+                        let cell_span_w = cell_w * f32::from(cell.width.max(1));
+                        let emoji_size = cell_h.min(cell_span_w);
+                        let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
+                        let emoji_y = y + (cell_h - emoji_size) / 2.0;
                         if let Some(info) = emoji_atlas.ensure_grapheme(gl, grapheme, cell_h as u32)
                         {
-                            let emoji_size = cell_h;
-                            let cell_span_w = cell_w * 2.0;
-                            let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                             emoji_renderer.push_emoji(
-                                emoji_x, y, emoji_size, emoji_size, info.uv_x, info.uv_y,
+                                emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                 info.uv_w, info.uv_h,
                             );
                             emoji_drawn = true;
@@ -5442,11 +5445,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Retry with first emoji if entire ZWJ sequence not found
                             if let Some(info) = emoji_atlas.ensure_glyph(first_emoji, cell_h as u32)
                             {
-                                let emoji_size = cell_h;
-                                let cell_span_w = cell_w * 2.0;
-                                let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                                 emoji_renderer.push_emoji(
-                                    emoji_x, y, emoji_size, emoji_size, info.uv_x, info.uv_y,
+                                    emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                     info.uv_w, info.uv_h,
                                 );
                                 emoji_drawn = true;
@@ -6801,6 +6801,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         config_cursor_opacity,
                     ];
 
+                    // A block cursor covers both cells of a wide character.
+                    let cursor_cell = grid.cell(cursor_row, cursor_col);
+                    let block_w = if preedit_total_cols == 0 && cursor_cell.width == 2 {
+                        cell_w * 2.0
+                    } else {
+                        cell_w
+                    };
                     match grid.cursor.style {
                         terminal::grid::CursorStyle::Block => {
                             // First, draw cursor rectangle
@@ -6815,7 +6822,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             text_renderer.push_rect(
                                 cursor_x,
                                 cursor_y,
-                                cell_w,
+                                block_w,
                                 cell_h,
                                 [cursor_bg[0], cursor_bg[1], cursor_bg[2], 1.0],
                                 &glyph_atlas,
@@ -6826,8 +6833,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                             // Draw character under cursor in inverted color
                             // (only when not in preedit mode)
-                            if preedit_total_cols == 0 {
-                                let cell = grid.cell(cursor_row, cursor_col);
+                            let cell = cursor_cell;
+                            let emoji_info = (preedit_total_cols == 0
+                                && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                                && emoji_atlas.is_available())
+                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
+                            .flatten();
+                            if let Some(info) = emoji_info {
+                                // Color emoji keep their colors on top of the block.
+                                let emoji_size = cell_h.min(block_w);
+                                emoji_renderer.begin();
+                                emoji_renderer.push_emoji(
+                                    cursor_x + (block_w - emoji_size) / 2.0,
+                                    cursor_y + (cell_h - emoji_size) / 2.0,
+                                    emoji_size, emoji_size,
+                                    info.uv_x, info.uv_y, info.uv_w, info.uv_h,
+                                );
+                                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+                            } else if preedit_total_cols == 0 {
                                 let ch = cell.grapheme.chars().next().unwrap_or(' ');
                                 if ch != ' ' {
                                     // Choose text color based on cursor luminance (black for light cursor, white for dark)
@@ -6867,7 +6890,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                         gl.enable(glow::SCISSOR_TEST);
                                         let sx = cursor_x.floor() as i32;
                                         let sy = cursor_y.floor() as i32;
-                                        let sw = cell_w.ceil() as i32;
+                                        let sw = block_w.ceil() as i32;
                                         let sh = cell_h.ceil() as i32;
                                         match display_config.rotation {
                                             90 => gl.scissor(

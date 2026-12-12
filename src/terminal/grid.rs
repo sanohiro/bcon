@@ -42,7 +42,7 @@ use smol_str::SmolStr;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
-use crate::font::emoji::is_emoji_presentation;
+use crate::font::emoji::{is_emoji, is_emoji_presentation};
 
 /// Convert char to SmolStr efficiently
 /// For ASCII (1 byte), uses inline storage directly
@@ -781,8 +781,9 @@ pub struct Grid {
     scroll_top: usize,
     /// Bottom of scroll region (0-indexed, inclusive)
     scroll_bottom: usize,
-    /// In ZWJ sequence flag
-    in_zwj_sequence: bool,
+    /// Cursor position right after a ZWJ was joined to the previous cell;
+    /// the next character continues the sequence only from there
+    zwj_cursor: Option<(usize, usize)>,
     /// Alternate screen buffer (?1049)
     alternate_screen: Option<AlternateScreen>,
     /// Bell notification flag (reset after drawing)
@@ -922,7 +923,7 @@ impl Grid {
             last_char: ' ',
             scroll_top: 0,
             scroll_bottom: rows - 1,
-            in_zwj_sequence: false,
+            zwj_cursor: None,
             alternate_screen: None,
             bell_triggered: false,
             current_hyperlink: None,
@@ -1334,6 +1335,26 @@ impl Grid {
         self.cursor_col = self.cursor_col.min(self.cols - 1);
     }
 
+    /// The cell before the cursor: on the cursor row, or the last cell of
+    /// the row above when that row soft-wrapped into this one.
+    fn previous_cell(&self) -> Option<(usize, usize)> {
+        if self.cursor_col > 0 {
+            Some((self.cursor_row, self.cursor_col - 1))
+        } else if self.cursor_row > 0 && self.wrapped_lines[self.cursor_row - 1] {
+            Some((self.cursor_row - 1, self.cols - 1))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the character cell before the cursor holds an emoji
+    fn previous_is_emoji(&self) -> bool {
+        self.previous_cell().is_some_and(|(row, col)| {
+            let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
+            self.cell(row, col).attrs.contains(CellAttrs::IS_EMOJI)
+        })
+    }
+
     fn soft_wrap(&mut self) {
         self.wrapped_lines[self.cursor_row] = true;
         self.cursor_col = 0;
@@ -1350,11 +1371,7 @@ impl Grid {
     /// "da" may be sent as "ta" + U+3099 (combining dakuten)
     fn combine_with_previous(&mut self, combining: char) {
         // Find previous cell
-        let (row, col) = if self.cursor_col > 0 {
-            (self.cursor_row, self.cursor_col - 1)
-        } else if self.cursor_row > 0 {
-            (self.cursor_row - 1, self.cols - 1)
-        } else {
+        let Some((row, col)) = self.previous_cell() else {
             return;
         };
 
@@ -1383,13 +1400,9 @@ impl Grid {
     }
 
     /// Add ZWJ or Variation Selector to previous cell's grapheme
-    fn combine_grapheme(&mut self, ch: char) {
-        let (row, col) = if self.cursor_col > 0 {
-            (self.cursor_row, self.cursor_col - 1)
-        } else if self.cursor_row > 0 {
-            (self.cursor_row - 1, self.cols - 1)
-        } else {
-            return;
+    fn combine_grapheme(&mut self, ch: char) -> bool {
+        let Some((row, col)) = self.previous_cell() else {
+            return false;
         };
 
         // Go back to head cell if continuation cell
@@ -1404,7 +1417,7 @@ impl Grid {
             || base_grapheme == " "
             || base_grapheme.len() + ch.len_utf8() > MAX_GRAPHEME_BYTES
         {
-            return;
+            return false;
         }
 
         // Add to grapheme
@@ -1419,8 +1432,10 @@ impl Grid {
             cell.attrs.insert(CellAttrs::IS_EMOJI);
         }
 
-        // VS16 (U+FE0F) forces emoji presentation: set IS_EMOJI and widen to 2 cells
-        if ch == '\u{FE0F}' {
+        // VS16 (U+FE0F) selects emoji presentation of an emoji base: set
+        // IS_EMOJI and widen to 2 cells. On other bases it does nothing.
+        let emoji_base = cell.grapheme.chars().next().is_some_and(is_emoji);
+        if ch == '\u{FE0F}' && emoji_base {
             cell.attrs.insert(CellAttrs::IS_EMOJI);
             if cell.width == 1 && col + 1 < cols {
                 cell.width = 2;
@@ -1449,6 +1464,7 @@ impl Grid {
                 self.mark_dirty(row);
             }
         }
+        true
     }
 
     /// Try to merge Regional Indicator with previous RI to form a flag emoji.
@@ -1462,11 +1478,7 @@ impl Grid {
     /// Returns `true` if merge succeeded (cursor should not advance).
     fn try_merge_regional_indicator(&mut self, ch: char) -> bool {
         // Find previous cell (skip continuation cells with width=0)
-        let (row, col) = if self.cursor_col > 0 {
-            (self.cursor_row, self.cursor_col - 1)
-        } else if self.cursor_row > 0 {
-            (self.cursor_row - 1, self.cols - 1)
-        } else {
+        let Some((row, col)) = self.previous_cell() else {
             return false;
         };
 
@@ -1514,8 +1526,7 @@ impl Grid {
     pub fn put_char(&mut self, ch: char) {
         // ZWJ (Zero Width Joiner) combines with previous cell
         if ch == '\u{200D}' {
-            self.combine_grapheme(ch);
-            self.in_zwj_sequence = true;
+            self.zwj_cursor = self.combine_grapheme(ch).then_some((self.cursor_row, self.cursor_col));
             return;
         }
 
@@ -1529,13 +1540,9 @@ impl Grid {
         // Keycap sequence: digit/# + VS16 + U+20E3
         if ch == '\u{20E3}' {
             self.combine_grapheme(ch);
-            self.in_zwj_sequence = false;
+            self.zwj_cursor = None;
             // Force IS_EMOJI on the combined cell and widen to 2 cells
-            let (row, col) = if self.cursor_col > 0 {
-                (self.cursor_row, self.cursor_col - 1)
-            } else if self.cursor_row > 0 {
-                (self.cursor_row - 1, self.cols - 1)
-            } else {
+            let Some((row, col)) = self.previous_cell() else {
                 return;
             };
             let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
@@ -1567,25 +1574,24 @@ impl Grid {
         // U+E0020..U+E007E (tag characters) and U+E007F (cancel tag)
         if ('\u{E0020}'..='\u{E007F}').contains(&ch) {
             self.combine_grapheme(ch);
-            self.in_zwj_sequence = false;
+            self.zwj_cursor = None;
             return;
         }
 
         // During ZWJ sequence, next character combines with previous cell
         // (includes emoji, skin tone modifiers, etc.)
-        if self.in_zwj_sequence {
-            self.in_zwj_sequence = false;
-            let cp = ch as u32;
-            if is_emoji_presentation(cp) || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch) {
-                self.combine_grapheme(ch);
-                return;
-            }
+        // (UTS #51 ED-16: any emoji element, including text-default ones
+        // such as U+2642 or U+2764). The sequence ends if the cursor moved.
+        if self.zwj_cursor.take() == Some((self.cursor_row, self.cursor_col))
+            && (is_emoji(ch) || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch))
+            && self.combine_grapheme(ch)
+        {
+            return;
         }
 
-        // Fitzpatrick skin tone modifiers combine with previous emoji cell
-        // Must be after ZWJ check so ZWJ+emoji+skin_tone sequences work correctly
-        if ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch) {
-            self.combine_grapheme(ch);
+        // Fitzpatrick skin tone modifiers combine with a previous emoji;
+        // on their own they are shown as a color swatch.
+        if ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch) && self.previous_is_emoji() && self.combine_grapheme(ch) {
             return;
         }
 
