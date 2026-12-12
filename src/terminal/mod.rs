@@ -1109,6 +1109,10 @@ impl Terminal {
             }
         }
         self.refresh_indexed_images();
+        // Spec: a relative placement lives as long as its parent.
+        if self.grid.remove_orphaned_placements() {
+            self.grid.mark_all_dirty();
+        }
         let grid = &self.grid;
         self.images.free_unplaced(|id| grid.references_image(id));
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
@@ -1745,13 +1749,10 @@ impl Terminal {
                     }
                     Err(e) => {
                         log::warn!("Kitty decode error: {}", e);
-                        // Protocol errors carry their code; anything else
-                        // (notably file and shared memory reads) gets one
-                        // identical reply so it reveals nothing about files.
-                        let is_protocol_error = e.split_once(':').is_some_and(|(code, _)| {
-                            code.len() > 1 && code.starts_with('E') && code.bytes().all(|b| b.is_ascii_uppercase())
-                        });
-                        let message = if is_protocol_error { e.as_str() } else { "EINVAL:image transfer failed" };
+                        // Decode errors with a code are passed on; file and
+                        // shared memory reads already carry one fixed reply.
+                        let has_code = e.starts_with("EINVAL:") || e == kitty::FILE_READ_ERROR;
+                        let message = if has_code { e.as_str() } else { "EINVAL:image transfer failed" };
                         let reply = if action == KittyAction::Query {
                             ReplyKeys { number: 0, ..reply }
                         } else {
@@ -1773,11 +1774,16 @@ impl Terminal {
         };
         let (width, height) = (image.width, image.height);
         if spec.unicode_placement {
+            // Spec: a virtual placement cannot also be relative.
+            if spec.parent_id != 0 {
+                return Err("EINVAL:a virtual placement cannot be relative");
+            }
             self.place_virtual_image(id, spec.placement_id, spec.cols, spec.rows, spec.z);
             return Ok(Vec::new());
         }
         if spec.parent_id == 0 {
-            return Ok(self.grid.place_image(
+            let old = self.grid.placement_origin(id, spec.placement_id);
+            let superseded = self.grid.place_image(
                 id,
                 spec.placement_id,
                 width,
@@ -1794,24 +1800,25 @@ impl Terminal {
                 spec.src_y,
                 spec.src_w,
                 spec.src_h,
-            ));
+            );
+            // Relative placements follow their parent when it moves.
+            if let (Some(old), Some(new)) = (old, self.grid.placement_origin(id, spec.placement_id)) {
+                self.grid.move_relative_children(id, spec.placement_id, old, new);
+            }
+            return Ok(superseded);
         }
 
         // Relative placement: position relative to the parent placement
-        let (parent_row, parent_col) = self
+        let parent = self
             .grid
-            .image_placements
-            .iter()
-            .find(|p| {
-                p.id == spec.parent_id
-                    && !p.is_virtual
-                    && (spec.parent_placement_id == 0 || p.placement_id == spec.parent_placement_id)
-            })
-            .map(|p| (p.row, p.col))
+            .find_parent(spec.parent_id, spec.parent_placement_id)
             .ok_or("ENOPARENT:parent placement not found")?;
+        let (parent_row, parent_col, parent_overlay) = (parent.row, parent.col, parent.overlay);
+        self.grid.check_relative_chain(id, spec.placement_id, parent)?;
         if self.cell_width == 0 || self.cell_height == 0 {
             return Ok(Vec::new());
         }
+        let old = self.grid.placement_origin(id, spec.placement_id);
         let mut placement = grid::ImagePlacement {
             id,
             row: (parent_row as i64 + spec.rel_v as i64).max(0) as u64,
@@ -1820,7 +1827,9 @@ impl Terminal {
             height_cells: 0,
             pixel_width: width,
             pixel_height: height,
-            overlay: spec.no_cursor_move,
+            // Rows count the same way as the parent's (screen or absolute);
+            // the cursor never moves for a relative placement.
+            overlay: parent_overlay,
             z: spec.z,
             offset_x: spec.cell_x,
             offset_y: spec.cell_y,
@@ -1839,8 +1848,12 @@ impl Terminal {
         };
         (placement.width_cells, placement.height_cells) =
             placement.cells(self.cell_width, self.cell_height);
+        let new = (placement.row, placement.col);
         self.grid.remove_placement(id, spec.placement_id);
         self.grid.image_placements.push(placement);
+        if let Some(old) = old {
+            self.grid.move_relative_children(id, spec.placement_id, old, new);
+        }
         self.grid.mark_all_dirty();
         Ok(Vec::new())
     }
@@ -3955,6 +3968,83 @@ mod review_regression_tests {
         (p.req_cols, p.req_rows, p.src_x, p.src_w) = (0, 0, 60, 0);
         assert_eq!(p.draw_size(10.0, 20.0), (40.0, 50.0));
         assert_eq!(p.uv(), (0.6, 0.0, 1.0, 1.0));
+    }
+
+
+    #[test]
+    fn relative_placements_follow_and_die_with_their_parent() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b[2;3H\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=1,Q=1,H=2,V=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=3,P=1,Q=2,H=1,q=2\x1b\\");
+        let at = |t: &Terminal, pid| {
+            let p = t.grid.image_placements.iter().find(|p| p.placement_id == pid).unwrap();
+            (p.row, p.col)
+        };
+        assert_eq!((at(&t, 1), at(&t, 2), at(&t, 3)), ((1, 2), (2, 4), (2, 5)));
+        // Moving the parent moves the chain.
+        feed(&mut t, b"\x1b[5;6H\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        assert_eq!((at(&t, 1), at(&t, 2), at(&t, 3)), ((4, 5), (5, 7), (5, 8)));
+        // A cycle is refused.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,P=1,Q=3\x1b\\");
+        assert!(replies(&t)[0].starts_with("\x1b_Gi=1,p=1;ECYCLE:"));
+        // A virtual placement cannot be relative.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=9,U=1,P=1,Q=1\x1b\\");
+        assert!(replies(&t)[0].starts_with("\x1b_Gi=1,p=9;EINVAL:"));
+        // Deleting the parent deletes the chain.
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
+    fn relative_chains_have_a_depth_limit() {
+        let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        // 16 links are allowed, the 17th is refused.
+        for pid in 2..=18 {
+            let cmd = format!("\x1b_Ga=p,i=1,p={pid},P=1,Q={},H=1\x1b\\", pid - 1);
+            feed(&mut t, cmd.as_bytes());
+        }
+        let r = replies(&t);
+        assert!(r[..16].iter().all(|r| r.ends_with(";OK\x1b\\")), "{r:?}");
+        assert!(r[16].contains(";ETOODEEP:"), "{r:?}");
+    }
+
+    #[test]
+    fn placeholders_inherit_omitted_diacritics() {
+        use grid::PlaceholderCell;
+        let cell = |text: &str, fg: grid::Color| {
+            let mut c = Cell::default();
+            c.grapheme = text.into();
+            c.fg = fg;
+            c
+        };
+        let id42 = grid::Color::Indexed(42);
+        // Row only on the first column, nothing after (spec example).
+        let a = PlaceholderCell::decode(&cell("\u{10EEEE}\u{030D}", id42), None);
+        let b = PlaceholderCell::decode(&cell("\u{10EEEE}", id42), Some(a));
+        let c = PlaceholderCell::decode(&cell("\u{10EEEE}", id42), Some(b));
+        assert_eq!([(a.row, a.col), (b.row, b.col), (c.row, c.col)], [(1, 0), (1, 1), (1, 2)]);
+        // The third diacritic is the id's top byte, inherited along the row.
+        let d = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0305}\u{0305}\u{030E}", id42), None);
+        let e = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0305}\u{030D}", id42), Some(d));
+        assert_eq!((d.image_id(), e.image_id()), (42 + (2 << 24), 42 + (2 << 24)));
+        // A different color breaks inheritance.
+        let f = PlaceholderCell::decode(&cell("\u{10EEEE}", grid::Color::Indexed(7)), Some(a));
+        assert_eq!((f.row, f.col, f.image_id()), (0, 0, 7));
+        // Diacritics past bcon's old 34-entry prefix (kitty's full table)
+        let g = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0487}\u{0592}", id42), None);
+        assert_eq!((g.row, g.col), (34, 35));
+    }
+
+    #[test]
+    fn placeholder_tiles_keep_the_aspect_ratio() {
+        // A 200x100 image in a 4x4 box of 10x10 cells: 40x20, centered.
+        let tile = |row, col| grid::placeholder_tile((200, 100), (4, 4), (row, col), (10.0, 10.0));
+        assert_eq!(tile(0, 0), None);
+        let ([x, y, w, h], [u0, v0, u1, v1]) = tile(1, 0).unwrap();
+        assert_eq!((x, y, w, h), (0.0, 0.0, 10.0, 10.0));
+        assert_eq!((u0, v0, u1, v1), (0.0, 0.0, 0.25, 0.5));
+        assert_eq!(tile(3, 3), None);
     }
 
 }

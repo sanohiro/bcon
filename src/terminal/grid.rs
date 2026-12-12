@@ -195,24 +195,140 @@ const PLACEHOLDER_DIACRITICS: &[char] = &[
     '\u{033F}', '\u{0346}', '\u{034A}', '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}',
     '\u{0352}', '\u{0357}', '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}',
     '\u{0367}', '\u{0368}', '\u{0369}', '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}',
-    '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0592}',
-    '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}', '\u{0598}', '\u{0599}', '\u{059C}',
-    '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}', '\u{05A8}', '\u{05A9}',
-    '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}', '\u{0612}',
-    '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}',
-    '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}', '\u{06D7}',
-    '\u{06D8}', '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}',
-    '\u{06E1}', '\u{06E2}', '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}',
-    '\u{0730}', '\u{0731}', '\u{0732}', '\u{0733}', '\u{0734}', '\u{0735}', '\u{0736}',
-    '\u{0737}', '\u{0738}', '\u{0739}', '\u{073A}', '\u{073B}', '\u{073C}', '\u{073D}',
-    '\u{073E}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}', '\u{0744}', '\u{0745}',
-    '\u{0746}', '\u{0747}', '\u{0748}', '\u{0749}', '\u{074A}',
+    '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0487}',
+    '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}', '\u{0598}', '\u{0599}',
+    '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}', '\u{05A8}',
+    '\u{05A9}', '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}',
+    '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}',
+    '\u{0658}', '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}',
+    '\u{06D7}', '\u{06D8}', '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}',
+    '\u{06E0}', '\u{06E1}', '\u{06E2}', '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}',
+    '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}', '\u{0735}', '\u{0736}', '\u{073A}',
+    '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}', '\u{0745}', '\u{0747}',
+    '\u{0749}', '\u{074A}', '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}', '\u{07EF}',
+    '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}',
+    '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}',
+    '\u{0822}', '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}',
+    '\u{082B}', '\u{082C}', '\u{082D}', '\u{0951}', '\u{0953}', '\u{0954}', '\u{0F82}',
+    '\u{0F83}', '\u{0F86}', '\u{0F87}', '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}',
+    '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}', '\u{1A77}', '\u{1A78}', '\u{1A79}',
+    '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}', '\u{1B6E}', '\u{1B6F}',
+    '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}', '\u{1CD2}',
+    '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}',
+    '\u{1DD1}', '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}', '\u{1DD6}', '\u{1DD7}',
+    '\u{1DD8}', '\u{1DD9}', '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}',
+    '\u{1DDF}', '\u{1DE0}', '\u{1DE1}', '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}',
+    '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}', '\u{20D4}', '\u{20D5}', '\u{20D6}',
+    '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}', '\u{20E9}', '\u{20F0}',
+    '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}', '\u{2DE3}',
+    '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}',
+    '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}', '\u{2DF1}',
+    '\u{2DF2}', '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}',
+    '\u{2DF9}', '\u{2DFA}', '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}',
+    '\u{A66F}', '\u{A67C}', '\u{A67D}', '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}',
+    '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}', '\u{A8E6}', '\u{A8E7}', '\u{A8E8}',
+    '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}', '\u{A8EE}', '\u{A8EF}',
+    '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}', '\u{AAB8}',
+    '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}',
+    '\u{1D187}', '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}',
+    '\u{1D242}', '\u{1D243}', '\u{1D244}',
 ];
 
 /// Decode a diacritical mark to its index in the placeholder table.
 /// Returns None if the character is not a recognized placeholder diacritical.
 pub fn diacritical_to_index(ch: char) -> Option<usize> {
     PLACEHOLDER_DIACRITICS.iter().position(|&c| c == ch)
+}
+
+/// A Unicode placeholder cell (U+10EEEE) decoded with kitty's rules
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaceholderCell {
+    fg: Color,
+    underline: Option<Color>,
+    /// Image row and column this cell shows
+    pub row: u32,
+    pub col: u32,
+    /// Most significant byte of the image id (third diacritic)
+    msb: u32,
+}
+
+impl PlaceholderCell {
+    /// Decode `cell`. Kitty spec: omitted diacritics are inherited from
+    /// `left`, the placeholder cell directly to the left, when it has the
+    /// same foreground and underline colors: no diacritics continue its row
+    /// at the next column; a row alone continues the column when the rows
+    /// match; row and column take the id byte when they follow on directly.
+    pub fn decode(cell: &Cell, left: Option<PlaceholderCell>) -> Self {
+        let marks: Vec<u32> = cell
+            .grapheme
+            .chars()
+            .skip(1)
+            .filter_map(diacritical_to_index)
+            .map(|i| i as u32)
+            .take(3)
+            .collect();
+        let left = left.filter(|l| l.fg == cell.fg && l.underline == cell.underline_color);
+        let (row, col, msb) = match (marks.as_slice(), left) {
+            ([], Some(l)) => (l.row, l.col + 1, l.msb),
+            ([], None) => (0, 0, 0),
+            (&[row], Some(l)) if l.row == row => (row, l.col + 1, l.msb),
+            (&[row], _) => (row, 0, 0),
+            (&[row, col], Some(l)) if l.row == row && l.col + 1 == col => (row, col, l.msb),
+            (&[row, col], _) => (row, col, 0),
+            (&[row, col, msb, ..], _) => (row, col, msb),
+        };
+        Self { fg: cell.fg, underline: cell.underline_color, row, col, msb }
+    }
+
+    /// Image id: the foreground color (24-bit or 8-bit) plus the id byte
+    pub fn image_id(&self) -> u32 {
+        let low = match self.fg {
+            Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+            Color::Indexed(i) => i as u32,
+            Color::Default => 0,
+        };
+        low | self.msb << 24
+    }
+
+    /// Placement id from the underline color (0 = any placement)
+    pub fn placement_id(&self) -> u32 {
+        match self.underline {
+            Some(Color::Rgb(r, g, b)) => u32::from_be_bytes([0, r, g, b]),
+            Some(Color::Indexed(i)) => i as u32,
+            _ => 0,
+        }
+    }
+}
+
+/// Where tile (`row`, `col`) of a placeholder box shows its image. Kitty
+/// fits the image into the `cols` x `rows` cell box keeping its aspect
+/// ratio, centered. Returns the pixel rect within the cell (x, y, w, h) and
+/// the texture rect (u0, v0, u1, v1), or None if the image misses the cell.
+pub fn placeholder_tile(
+    (img_w, img_h): (u32, u32),
+    (cols, rows): (u32, u32),
+    (row, col): (u32, u32),
+    (cell_w, cell_h): (f32, f32),
+) -> Option<([f32; 4], [f32; 4])> {
+    let (iw, ih) = (img_w.max(1) as f32, img_h.max(1) as f32);
+    let (box_w, box_h) = (cols.max(1) as f32 * cell_w, rows.max(1) as f32 * cell_h);
+    let scale = (box_w / iw).min(box_h / ih);
+    let (dw, dh) = (iw * scale, ih * scale);
+    let (ox, oy) = ((box_w - dw) / 2.0, (box_h - dh) / 2.0);
+    let (tx, ty) = (col as f32 * cell_w, row as f32 * cell_h);
+    let x0 = tx.max(ox);
+    let y0 = ty.max(oy);
+    let x1 = (tx + cell_w).min(ox + dw);
+    let y1 = (ty + cell_h).min(oy + dh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((
+        [x0 - tx, y0 - ty, x1 - x0, y1 - y0],
+        [(x0 - ox) / dw, (y0 - oy) / dh, (x1 - ox) / dw, (y1 - oy) / dh],
+    ))
 }
 
 /// Text color
@@ -2868,6 +2984,91 @@ impl Grid {
         // A covered placement can share its pixel data with another placement.
         superseded.retain(|id| !self.references_image(*id));
         superseded
+    }
+
+    /// The parent a relative placement names: placement `placement_id` of
+    /// image `id`, or any placement of it for 0. Virtual placements are not
+    /// supported as parents.
+    pub fn find_parent(&self, id: u32, placement_id: u32) -> Option<&ImagePlacement> {
+        self.image_placements.iter().find(|p| {
+            p.id == id && !p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
+        })
+    }
+
+    /// Spec: reject a relative placement (`id`, `placement_id`) under
+    /// `parent` that would close a cycle (ECYCLE) or exceed the chain depth
+    /// (ETOODEEP; at least 8 must be allowed).
+    pub fn check_relative_chain(
+        &self,
+        id: u32,
+        placement_id: u32,
+        parent: &ImagePlacement,
+    ) -> Result<(), &'static str> {
+        const MAX_DEPTH: usize = 16;
+        let mut current = parent;
+        for _ in 0..MAX_DEPTH {
+            if placement_id != 0 && current.id == id && current.placement_id == placement_id {
+                return Err("ECYCLE:relative placement would form a cycle");
+            }
+            if current.parent_id == 0 {
+                return Ok(());
+            }
+            match self.find_parent(current.parent_id, current.parent_placement_id) {
+                Some(next) => current = next,
+                None => return Ok(()),
+            }
+        }
+        Err("ETOODEEP:relative placement chain is too deep")
+    }
+
+    /// Origin (row, col) of placement `placement_id` of image `id`
+    pub fn placement_origin(&self, id: u32, placement_id: u32) -> Option<(u64, usize)> {
+        (placement_id != 0)
+            .then(|| self.find_parent(id, placement_id).map(|p| (p.row, p.col)))
+            .flatten()
+    }
+
+    /// Move the relative placements under placement (`id`, `placement_id`),
+    /// and theirs, by the distance it moved from `old` to `new`.
+    pub fn move_relative_children(&mut self, id: u32, placement_id: u32, old: (u64, usize), new: (u64, usize)) {
+        let (drow, dcol) = (new.0 as i64 - old.0 as i64, new.1 as i64 - old.1 as i64);
+        if (drow, dcol) == (0, 0) {
+            return;
+        }
+        let mut parents = vec![(id, placement_id)];
+        let mut moved = std::collections::HashSet::new();
+        while let Some((pid, ppid)) = parents.pop() {
+            for (i, p) in self.image_placements.iter_mut().enumerate() {
+                let child = p.parent_id == pid && (p.parent_placement_id == 0 || p.parent_placement_id == ppid);
+                if child && !p.is_virtual && moved.insert(i) {
+                    p.row = (p.row as i64 + drow).max(0) as u64;
+                    p.col = (p.col as i64 + dcol).max(0) as usize;
+                    parents.push((p.id, p.placement_id));
+                }
+            }
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Remove relative placements whose parent is gone, and theirs.
+    /// Returns whether any were removed.
+    pub fn remove_orphaned_placements(&mut self) -> bool {
+        let mut removed_any = false;
+        loop {
+            let orphans: Vec<usize> = (0..self.image_placements.len())
+                .filter(|&i| {
+                    let p = &self.image_placements[i];
+                    p.parent_id != 0 && self.find_parent(p.parent_id, p.parent_placement_id).is_none()
+                })
+                .collect();
+            if orphans.is_empty() {
+                return removed_any;
+            }
+            removed_any = true;
+            for i in orphans.into_iter().rev() {
+                self.image_placements.remove(i);
+            }
+        }
     }
 
     /// Remove the placement `placement_id` of image `id` (none for id 0).

@@ -40,6 +40,10 @@
 
 use log::{info, trace, warn};
 
+/// The one reply for any failure to read image data from a file or shared
+/// memory object (the wording kitty uses)
+pub const FILE_READ_ERROR: &str = "EBADF:Failed to read image file";
+
 /// Maximum accumulated image data size (256MB)
 /// Allows 8K RGBA images (7680x4320x4 = 132MB raw)
 const MAX_IMAGE_DATA_SIZE: usize = 256 * 1024 * 1024;
@@ -647,10 +651,16 @@ impl KittyDecoder {
         }
 
         // Actions that need data (Transmit, TransmitAndDisplay, Display, Frame, Query)
-        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)?;
-        if params.transmission != KittyTransmission::Direct {
-            data = select_range(data, params.data_offset, params.data_size)?;
-        }
+        // Every failure to read a file or shared memory object gets the same
+        // reply, so a client learns nothing about files it cannot read
+        // (spec); the reason goes to the log only.
+        let direct = params.transmission == KittyTransmission::Direct;
+        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)
+            .and_then(|data| if direct { Ok(data) } else { select_range(data, params.data_offset, params.data_size) })
+            .map_err(|e| {
+                warn!("Kitty: failed to read image data: {}", e);
+                FILE_READ_ERROR.to_string()
+            })?;
 
         // zlib decompression
         if params.compression == Some('z') {
@@ -1457,6 +1467,34 @@ mod tests {
         }
         assert!(decode("a=t,f=8,s=2,v=1;AQ==").is_err());
         assert!(decode("a=t,f=7,s=1,v=1;/wAA").unwrap_err().starts_with("EINVAL"));
+    }
+
+
+    #[test]
+    fn file_read_failures_share_one_reply() {
+        let dir = std::env::temp_dir().join(format!("bcon-kitty-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("image.rgb");
+        std::fs::write(&file, [255u8, 0, 0]).unwrap();
+        let decode = |medium: &str, path: &std::path::Path, extra: &str| {
+            let mut decoder = KittyDecoder::new();
+            let cmd = format!("a=t,t={medium},f=24,s=1,v=1{extra};{}", b64_encode(path.to_str().unwrap().as_bytes()));
+            decoder.process(cmd.as_bytes());
+            decoder.finish(1, true, |p| std::fs::File::open(p).map_err(|e| e.to_string()))
+        };
+        assert!(decode("f", &file, "").is_ok());
+        let failures = [
+            decode("f", &dir.join("missing"), ""),
+            decode("f", &dir, ""),
+            decode("f", &file, ",S=4"),
+            decode("f", &file, ",O=4"),
+            decode("t", &dir.join("missing-tty-graphics-protocol"), ""),
+            decode("s", std::path::Path::new("/bcon-missing-shm"), ""),
+        ];
+        for failure in failures {
+            assert_eq!(failure.unwrap_err(), FILE_READ_ERROR);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
 }

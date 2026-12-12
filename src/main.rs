@@ -4727,6 +4727,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Combined into single loop to reduce grid traversals
             // Track ligature continuation columns to skip glyph drawing
             let mut ligature_skip_until: usize = 0;
+            // The placeholder cell directly to the left, for inheritance
+            let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
             for col in 0..grid.cols() {
                 let cell = term.display_cell(row, col);
                 if cell.width == 0 {
@@ -4800,43 +4802,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
                 if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
-                    // Decode image ID from foreground color (24-bit RGB)
-                    let image_id = match cell.fg {
-                        terminal::grid::Color::Rgb(r, g, b) => {
-                            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                        }
-                        terminal::grid::Color::Indexed(idx) => idx as u32,
-                        _ => 0,
-                    };
-                    // Decode placement ID from underline color
-                    let placement_id = match cell.underline_color {
-                        Some(terminal::grid::Color::Rgb(r, g, b)) => {
-                            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                        }
-                        _ => 0,
-                    };
-                    // Decode row/col from diacritical marks
-                    let mut chars = grapheme.chars();
-                    chars.next(); // skip U+10EEEE
-                    let img_row = chars.next()
-                        .and_then(terminal::grid::diacritical_to_index)
-                        .unwrap_or(0);
-                    let img_col = chars.next()
-                        .and_then(terminal::grid::diacritical_to_index)
-                        .unwrap_or(0);
+                    let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
+                    let placeholder = terminal::grid::PlaceholderCell::decode(cell, left);
+                    left_placeholder = Some((col, placeholder));
+                    let image_id = placeholder.image_id();
+                    let placement_id = placeholder.placement_id();
 
                     // Find the image and draw the appropriate tile
-                    if image_id > 0 && term.images.contains(image_id) {
+                    if let Some(image) = term.images.get(image_id).filter(|_| image_id > 0) {
                         let key = gpu::image_key(render_pane_id.0, image_id);
                         let virtual_placement = grid.image_placements.iter().find(|p| {
                             p.id == image_id && p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
                         });
                         if let Some(p) = virtual_placement {
-                            let cols = p.width_cells.max(1) as f32;
-                            let rows = p.height_cells.max(1) as f32;
-                            let u0 = img_col as f32 / cols;
-                            let v0 = img_row as f32 / rows;
-                            placeholder_tiles.push((key, x, y, u0, v0, u0 + 1.0 / cols, v0 + 1.0 / rows));
+                            if let Some(([dx, dy, w, h], [u0, v0, u1, v1])) = terminal::grid::placeholder_tile(
+                                (image.width, image.height),
+                                (p.width_cells as u32, p.height_cells as u32),
+                                (placeholder.row, placeholder.col),
+                                (cell_w, cell_h),
+                            ) {
+                                placeholder_tiles.push((key, x + dx, y + dy, w, h, u0, v0, u1, v1));
+                            }
                         }
                     }
                     continue;
@@ -5667,8 +5653,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Z-order pass 2: Images with z >= 0 (above text) ===
         image_renderer.begin();
-        for (key,x,y,u0,v0,u1,v1) in placeholder_tiles {
-            image_renderer.draw_uv(key,x,y,cell_w,cell_h,u0,v0,u1,v1);
+        for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
+            image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
         for placement in &grid.image_placements {
             if placement.is_virtual || placement.z < 0 {
