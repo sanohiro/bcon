@@ -15,9 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel: the background mode (`P2`), the pixel aspect ratio and size from raster attributes, 1024 color registers, DECSDM (`?80`), cursor-right placement (`?8452`) and XTSMGRAPHICS queries.
 - New control sequences: CHT, CBT, HPA, HPR, VPR, DECALN, LNM, DECSED/DECSEL, DECXCPR (`CSI ? 6 n`), XTWINOPS 19 and the 22/23 title stack, `?12` cursor blink, `?47`, and the URXVT mouse encoding (`?1015`). DECRQSS reports the current SGR.
 - OSC colors accept `rgb:` with 1-4 hex digits per component, `#RRRGGGBBB`, `#RRRRGGGGBBBB` and `rgbi:`. OSC 10/11/12 take chained values (`OSC 10;fg;bg;cursor`).
+- `BCON_LATENCY=1` logs key-to-screen latency per stage (input queue, PTY write, echo, render, swap, page flip), including the IME preedit round trip, and a frame timing summary every 5 seconds.
+
+### Changed
+
+- Faster rendering and input: scrolling rotates rows instead of moving the cell buffer; mouse motion is reported only when the cell changes; selection drags, focus changes and off-screen image animations redraw only what changed; shaped rows are kept across cache resets.
+- Typed characters are drawn in the same frame as their echo instead of one frame later (bcon waits up to 4 ms for the echo).
+- After a page-flip timeout, bcon uses synchronous modesets for 5 seconds and then resumes page flips, instead of staying on the slower modesets for the rest of the session. Only three consecutive timeouts disable page flips.
 
 ### Fixed
 
+- Images: a new Sixel or Kitty image is drawn right away even when nothing is printed after it (yazi's Sixel preview stayed invisible).
+- Images: rows uncovered when an image is dropped by a region scroll, a re-transmit or `ED 3` are redrawn. Images sent without `i=`/`I=` are freed once their last placement is gone.
+- The pending wrap at the last column is cancelled before cursor movement, LF, RI, BS, EL, ECH, DCH and ICH. ICH and DCH no longer split wide characters. ED 3 clears only the scrollback. CHA keeps the row in origin mode; CUU/CUD stop at the scroll margins. Sixel HLS colors use DEC's hue wheel.
+- Panes: navigation prefers side neighbors over diagonal ones, the remaining panes are resized when the last tab closes its pane, and the `ctrl++` keybind parses.
 - Kitty graphics: images on the main screen come back after an alternate-screen app such as vim or less exits.
 - Kitty graphics: `a=p` replies `OK` or `ENOENT`, and replies include the `I` and `p` keys. Image numbers (`I=`) now refer to the newest image with that number for put, delete, frame and animation commands. Sending both `i` and `I` is rejected with `EINVAL`.
 - Kitty graphics: a placement with the same image id and placement id replaces the previous one.

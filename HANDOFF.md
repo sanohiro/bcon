@@ -1,7 +1,9 @@
 # Agent Handoff
 
-Status: no active task. Source-review work merged as PR #38 (683e387,
-2026-12-11); no release or tag yet. PR #30 work finished earlier: merged
+Status: no active task. main (pushed) has the source-review work (PR #38,
+683e387) and fix/kitty-spec-gaps (9f910b8); no release or tag yet. Both
+are in CHANGELOG Unreleased. Docker `cargo test --locked` on main: 165
+passed. PR #30 work finished earlier: merged
 as #31 (d1185a4), released as v1.6.0 (2026-12-06), #30 closed.
 
 ## PR #38: fix/source-review-bugs (Claude Code, merged 2026-12-11)
@@ -34,7 +36,7 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
   runs returns a partly drawn frame about 6 in 90 times, on both main and
   this branch. Likely a capture artifact; on-screen flicker not confirmed.
 
-## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; merged into main locally, not pushed)
+## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; merged into main as 9f910b8 and pushed)
 
 Spec audits and fixes, one commit per area (see CHANGELOG Unreleased):
 Kitty graphics (50b1004, 745f258, 9f0d358), Sixel (f94d584), OSC
