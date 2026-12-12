@@ -2,7 +2,7 @@
 
 Tracking bcon's implementation of the [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) compared to other terminals.
 
-Last updated: 2026-03-31 (v1.3.0)
+Last updated: 2026-12-12
 
 ## Transfer Modes
 
@@ -12,6 +12,7 @@ Last updated: 2026-03-31 (v1.3.0)
 | File path | `t=f` | Yes | Yes | Yes | Yes |
 | Temporary file | `t=t` | Yes | Yes | Yes | Yes |
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
+| Partial read (size/offset) | `S`, `O` | Yes | Yes | ? | ? |
 
 Direct transfers and private user-staged files work by default in the login console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
 
@@ -40,6 +41,7 @@ Direct transfers and private user-staged files work by default in the login cons
 | By column | `d=x/X` | Yes | Yes | Yes | No |
 | By row | `d=y/Y` | Yes | Yes | Yes | No |
 | By z-index | `d=z/Z` | Yes | Yes | Yes | No |
+| At cell with z-index | `d=q/Q` | Yes | Yes | ? | No |
 | By ID range | `d=r/R` | Yes | Yes | Yes | No |
 | Animation frames | `d=f/F` | Yes | Yes | Yes (no-op) | No |
 
@@ -49,7 +51,8 @@ Direct transfers and private user-staged files work by default in the login cons
 |---------|------|-------|---------|---------|
 | Storage model | Texture cache (HashMap) | Out-of-band (verstable hashmap) | Out-of-band (Pin tracking) | Cell-attached |
 | Scroll tracking | Yes (absolute row) | Yes (row offset) | Yes (Pin) | Yes (implicit via cells) |
-| Z-order | Yes (2-pass) | Yes (3-pass) | Yes (3-layer) | Yes (z-index sort) |
+| Z-order | Yes (3 layers: below backgrounds, below text, above text) | Yes (3-pass) | Yes (3-layer) | Yes (z-index sort) |
+| Main-screen images kept across the alternate screen | Yes | Yes | Yes | ? |
 | Unicode placeholder | Yes (U+10EEEE) | Yes | Yes | No |
 | Storage limit | 128 textures | 320MB | 320MB | 320MB |
 | Screen clear (`ESC[2J`) clears images | Yes | Yes | Yes | Yes |
@@ -61,6 +64,7 @@ Direct transfers and private user-staged files work by default in the login cons
 | RGBA (32bpp) | `f=32` | Yes | Yes | Yes | Yes |
 | RGB (24bpp) | `f=24` | Yes | Yes | Yes | Yes |
 | PNG | `f=100` | Yes | Yes | Yes | Yes |
+| Indexed color (palette) | `f=8`, `f=16` | Yes | Yes (0.50.0+) | ? | ? |
 
 ## Other Features
 
@@ -73,10 +77,16 @@ Direct transfers and private user-staged files work by default in the login cons
 | Cell offset (`X`, `Y`) | Yes | Yes | Yes | ? |
 | Display size (`c`, `r`) | Yes | Yes | Yes | ? |
 | Relative placement (`P`, `Q`) | Yes | Yes | Yes | No |
+| Placement ids (`p`, replace on reuse) | Yes | Yes | Yes | ? |
+| Image numbers (`I`) | Yes | Yes | Yes | ? |
+| Feature query (`a=q,e=`) | Yes | Yes (0.50.0+) | ? | ? |
+| Usage hints (`N`) | Ignored (allowed by spec) | Yes | ? | ? |
 
 ## Known Limitations
 
 - Z<0 images: text background appears black over image area (LCD subpixel rendering constraint, same behavior as kitty)
+- With both `c` and `r` an image is stretched over the cells, as kitty does. The spec text describes letterboxing instead.
+- Text written over a Kitty placement removes it (Sixel semantics), and images in a partial scroll region move or vanish whole rather than being clipped. Both differ from the spec; see HANDOFF.md.
 
 ## Test Suite
 

@@ -53,7 +53,7 @@ const fn cursor_style_from_decscusr(param: u16) -> Option<(CursorStyle, bool)> {
 use super::grid::{CellAttrs, Color, CursorStyle, Grid, Hyperlink, UnderlineStyle};
 use super::sixel::SixelDecoder;
 use super::{
-    AnimationState, DcsHandler, ImageRegistry, Notification, NotificationProgress, TerminalImage,
+    DcsHandler, ImageRegistry, Notification, NotificationProgress, TerminalImage,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -664,19 +664,7 @@ impl<'a> Perform for Performer<'a> {
                             sixel_img.width, sixel_img.height, sixel_img.id
                         );
                         // Convert SixelImage to TerminalImage
-                        let term_img = TerminalImage {
-                            id: sixel_img.id,
-                            width: sixel_img.width,
-                            height: sixel_img.height,
-                            data: sixel_img.data,
-                            frames: Vec::new(),
-                            animation_state: AnimationState::Stopped,
-                            current_frame: 0,
-                            loop_count: 0,
-                            current_loop: 0,
-                            root_gap: 0,
-                            last_frame_time: std::time::Instant::now(),
-                        };
+                        let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                         let img_id = self.images.insert_unnamed(term_img);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the

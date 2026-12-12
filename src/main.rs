@@ -4292,7 +4292,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Pre-compute z<0 image coverage for background skip
         // Background rects are not drawn over z<0 images (they'd cover them)
         let has_z_neg_images = grid.image_placements.iter().any(|p| p.z < 0 && !p.is_virtual);
-        let z_neg_placements: Vec<(usize, usize, usize, usize)> = if has_z_neg_images {
+        // Kitty spec: images with z < INT32_MIN/2 go under cells with a
+        // non-default background; other negative z-index images go above
+        // all backgrounds (but below text). The flag marks the former.
+        let z_neg_placements: Vec<(usize, usize, usize, usize, bool)> = if has_z_neg_images {
             let scrollback_total = grid.scrollback_total();
             let scroll_offset = term.scroll_offset as u64;
             grid.image_placements.iter().filter(|p| p.z < 0 && !p.is_virtual).filter_map(|p| {
@@ -4309,6 +4312,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     p.col,
                     display_row as usize + p.height_cells,
                     p.col + p.width_cells,
+                    p.z < i32::MIN / 2,
                 ))
             }).collect()
         } else {
@@ -4385,18 +4389,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                // For cells covered by z<0 images: skip default background
-                // so the image shows through. Non-default backgrounds (explicit
-                // color, selection) are kept but drawn semi-transparent.
+                // Cells covered by z<0 images: the default background never
+                // hides the image. A non-default background hides images
+                // below INT32_MIN/2 and is covered by the others; a selection
+                // stays visible as a translucent tint over them.
                 if has_z_neg_images {
-                    let cell_covered = z_neg_placements.iter().any(|&(r0, c0, r1, c1)| {
+                    let covering = z_neg_placements.iter().filter(|&&(r0, c0, r1, c1, _)| {
                         row >= r0 && row < r1 && col >= c0 && col < c1
                     });
-                    if cell_covered {
-                        if matches!(cell.bg, terminal::grid::Color::Default) && !cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                    let mut covered = false;
+                    let mut above_bg = false;
+                    for &(.., below_bg) in covering {
+                        covered = true;
+                        above_bg |= !below_bg;
+                    }
+                    if covered {
+                        let default_bg = matches!(cell.bg, terminal::grid::Color::Default)
+                            && !cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
+                        let selected = row_selection.is_some_and(|(s, e)| col >= s && col < e);
+                        if selected {
+                            bg[3] = 0.5;
+                        } else if default_bg || above_bg {
                             bg[3] = 0.0;
-                        } else {
-                            bg[3] = 0.5; // Semi-transparent so image shows through
                         }
                     }
                 }
@@ -5637,18 +5651,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            // Source rect → UV coords
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
+            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
+            let (u0, v0, u1, v1) = placement.uv();
+            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
 
@@ -5686,17 +5691,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
+            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
+            let (u0, v0, u1, v1) = placement.uv();
+            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
 

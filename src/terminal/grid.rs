@@ -109,6 +109,9 @@ pub struct ImagePlacement {
     pub src_y: u32,
     pub src_w: u32,
     pub src_h: u32,
+    /// Display size the client asked for in cells (c, r; 0 = automatic)
+    pub req_cols: u32,
+    pub req_rows: u32,
     /// Virtual placement for Unicode placeholder (U+10EEEE)
     pub is_virtual: bool,
     /// Placement ID (for Unicode placeholder matching)
@@ -128,6 +131,56 @@ impl ImagePlacement {
     /// row below its cell height.
     pub fn covered_rows(&self) -> usize {
         self.height_cells + usize::from(self.offset_y > 0)
+    }
+
+    /// The displayed part of the image: the source rectangle (x, y, w, h)
+    /// clipped to the image, with w/h of 0 meaning "to the image edge".
+    pub fn source_rect(&self) -> (u32, u32, u32, u32) {
+        let x = self.src_x.min(self.pixel_width);
+        let y = self.src_y.min(self.pixel_height);
+        let clip = |req: u32, room: u32| if req == 0 { room } else { req.min(room) };
+        (x, y, clip(self.src_w, self.pixel_width - x).max(1), clip(self.src_h, self.pixel_height - y).max(1))
+    }
+
+    /// Source rectangle as texture coordinates (u0, v0, u1, v1)
+    pub fn uv(&self) -> (f32, f32, f32, f32) {
+        let (x, y, w, h) = self.source_rect();
+        let (pw, ph) = (self.pixel_width.max(1) as f32, self.pixel_height.max(1) as f32);
+        (x as f32 / pw, y as f32 / ph, (x + w) as f32 / pw, (y + h) as f32 / ph)
+    }
+
+    /// Drawn size in pixels, as kitty draws it: c and r together stretch
+    /// the image over that many cells, one of them alone scales it keeping
+    /// the source aspect ratio, and neither shows it at its pixel size.
+    pub fn draw_size(&self, cell_w: f32, cell_h: f32) -> (f32, f32) {
+        let (_, _, w, h) = self.source_rect();
+        let (w, h) = (w as f32, h as f32);
+        match (self.req_cols, self.req_rows) {
+            (0, 0) => (w, h),
+            (c, 0) => (c as f32 * cell_w, c as f32 * cell_w * h / w),
+            (0, r) => (r as f32 * cell_h * w / h, r as f32 * cell_h),
+            (c, r) => (c as f32 * cell_w, r as f32 * cell_h),
+        }
+    }
+
+    /// Cells (cols, rows) the placement occupies, following kitty's
+    /// `update_dest_rect`: the drawn size plus the cell offset, rounded up.
+    pub fn cells(&self, cell_w: u32, cell_h: u32) -> (usize, usize) {
+        let (cw, ch) = (cell_w.max(1) as f64, cell_h.max(1) as f64);
+        let (_, _, w, h) = self.source_rect();
+        let (w, h) = (w as f64, h as f64);
+        let (ox, oy) = (self.offset_x as f64, self.offset_y as f64);
+        let cols = match (self.req_cols, self.req_rows) {
+            (0, 0) => ((w + ox) / cw).ceil(),
+            (0, r) => ((ch * r as f64 + oy) * w / h / cw).ceil(),
+            (c, _) => c as f64,
+        };
+        let rows = match (self.req_cols, self.req_rows) {
+            (0, 0) => ((h + oy) / ch).ceil(),
+            (c, 0) => ((cw * c as f64 + ox) * h / w / ch).ceil(),
+            (_, r) => r as f64,
+        };
+        (cols.clamp(1.0, 1e6) as usize, rows.clamp(1.0, 1e6) as usize)
     }
 }
 
@@ -707,6 +760,8 @@ struct AlternateScreen {
     charset_g1: Charset,
     active_charset: u8,
     modes_snapshot: ModeSnapshot,
+    /// Main screen image placements (virtual ones stay active on both)
+    image_placements: Vec<ImagePlacement>,
 }
 
 /// Snapshot of mode flags for alternate screen save/restore
@@ -2407,6 +2462,24 @@ impl Grid {
         (self.scroll_top, self.scroll_bottom)
     }
 
+    /// Move the screen's image placements out, leaving the virtual ones
+    /// (Unicode placeholder definitions belong to no screen). Kitty spec:
+    /// the alternate screen starts without images, and the main screen's
+    /// return with its text.
+    fn take_screen_placements(&mut self) -> Vec<ImagePlacement> {
+        let (virtual_, screen) = std::mem::take(&mut self.image_placements)
+            .into_iter()
+            .partition(|p| p.is_virtual);
+        self.image_placements = virtual_;
+        screen
+    }
+
+    /// Drop the alternate screen's placements and bring back the main ones.
+    fn restore_screen_placements(&mut self, main: Vec<ImagePlacement>) {
+        self.image_placements.retain(|p| p.is_virtual);
+        self.image_placements.extend(main);
+    }
+
     /// Switch to alternate screen buffer (?1049 set)
     pub fn enter_alternate_screen(&mut self) {
         if self.alternate_screen.is_some() {
@@ -2436,6 +2509,7 @@ impl Grid {
                 reverse_video: self.modes.reverse_video,
                 auto_wrap: self.modes.auto_wrap,
             },
+            image_placements: self.take_screen_placements(),
         };
         self.alternate_screen = Some(saved);
         // Clear screen and reset state for alternate buffer
@@ -2446,7 +2520,6 @@ impl Grid {
         self.pen = Pen::default();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
-        self.image_placements.clear();
         // Mark all rows dirty for FBO cache invalidation
         self.mark_all_dirty();
     }
@@ -2473,7 +2546,7 @@ impl Grid {
             self.modes.insert_mode = saved.modes_snapshot.insert_mode;
             self.modes.reverse_video = saved.modes_snapshot.reverse_video;
             self.modes.auto_wrap = saved.modes_snapshot.auto_wrap;
-            self.image_placements.clear();
+            self.restore_screen_placements(saved.image_placements);
             // Restore DECSC cursor (per xterm ?1049 spec)
             self.restore_dec_cursor();
             // Mark all rows dirty for FBO cache invalidation
@@ -2508,6 +2581,7 @@ impl Grid {
                 reverse_video: self.modes.reverse_video,
                 auto_wrap: self.modes.auto_wrap,
             },
+            image_placements: self.take_screen_placements(),
         };
         self.alternate_screen = Some(saved);
         self.cells = vec![Cell::default(); self.cols * self.rows];
@@ -2516,7 +2590,6 @@ impl Grid {
         self.cursor_col = 0;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
-        self.image_placements.clear();
         self.mark_all_dirty();
     }
 
@@ -2539,7 +2612,7 @@ impl Grid {
             self.charset_g0 = saved.charset_g0;
             self.charset_g1 = saved.charset_g1;
             self.active_charset = saved.active_charset;
-            self.image_placements.clear();
+            self.restore_screen_placements(saved.image_placements);
             self.resize(cols, rows);
             self.mark_all_dirty();
         }
@@ -2615,17 +2688,33 @@ impl Grid {
             return Vec::new();
         }
 
-        // Use explicit c=/r= if provided, otherwise calculate from pixel size (round up)
-        let width_cells = if display_cols > 0 {
-            display_cols as usize
-        } else {
-            pixel_width.div_ceil(cell_width) as usize
+        let mut placement = ImagePlacement {
+            id,
+            row: 0,
+            col: 0,
+            width_cells: 0,
+            height_cells: 0,
+            pixel_width,
+            pixel_height,
+            overlay: do_not_move_cursor,
+            z: z_index,
+            offset_x,
+            offset_y,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            req_cols: display_cols,
+            req_rows: display_rows,
+            is_virtual: false,
+            placement_id,
+            parent_id: 0,
+            parent_placement_id: 0,
+            rel_h: 0,
+            rel_v: 0,
         };
-        let height_cells = if display_rows > 0 {
-            display_rows as usize
-        } else {
-            pixel_height.div_ceil(cell_height) as usize
-        };
+        let (width_cells, height_cells) = placement.cells(cell_width, cell_height);
+        (placement.width_cells, placement.height_cells) = (width_cells, height_cells);
 
         // Decoded images already obey this limit on each pixel axis. Apply
         // the same bound to explicit display sizes before moving the cursor.
@@ -2644,6 +2733,9 @@ impl Grid {
         );
 
         let mut superseded: Vec<u32> = Vec::new();
+        // Spec: a placement with the same image and placement id replaces
+        // the earlier one (moving or resizing it without flicker).
+        self.remove_placement(id, placement_id);
 
         if do_not_move_cursor {
             // C=1: place image at cursor position, do not move cursor
@@ -2671,29 +2763,8 @@ impl Grid {
                 }
             });
 
-            let placement = ImagePlacement {
-                id,
-                row: new_row,
-                col: new_col,
-                width_cells,
-                height_cells,
-                pixel_width,
-                pixel_height,
-                overlay: true,
-                z: z_index,
-                offset_x,
-                offset_y,
-                src_x,
-                src_y,
-                src_w,
-                src_h,
-                is_virtual: false,
-                placement_id,
-                parent_id: 0,
-                parent_placement_id: 0,
-                rel_h: 0,
-                rel_v: 0,
-            };
+            placement.row = new_row;
+            placement.col = new_col;
             self.image_placements.push(placement);
         } else {
             // Place the image at the current cursor position (absolute row =
@@ -2762,29 +2833,8 @@ impl Grid {
                 });
             }
 
-            let placement = ImagePlacement {
-                id,
-                row: new_row,
-                col: new_col,
-                width_cells,
-                height_cells,
-                pixel_width,
-                pixel_height,
-                overlay: false,
-                z: z_index,
-                offset_x,
-                offset_y,
-                src_x,
-                src_y,
-                src_w,
-                src_h,
-                is_virtual: false,
-                placement_id,
-                parent_id: 0,
-                parent_placement_id: 0,
-                rel_h: 0,
-                rel_v: 0,
-            };
+            placement.row = new_row;
+            placement.col = new_col;
             self.image_placements.push(placement);
 
             let target_cursor_row = self.cursor_row + height_cells;
@@ -2816,8 +2866,35 @@ impl Grid {
         }
 
         // A covered placement can share its pixel data with another placement.
-        superseded.retain(|id| !self.image_placements.iter().any(|p| p.id == *id));
+        superseded.retain(|id| !self.references_image(*id));
         superseded
+    }
+
+    /// Remove the placement `placement_id` of image `id` (none for id 0).
+    pub fn remove_placement(&mut self, id: u32, placement_id: u32) {
+        if placement_id == 0 {
+            return;
+        }
+        let mut removed = Vec::new();
+        self.image_placements.retain(|p| {
+            let keep = p.is_virtual || p.id != id || p.placement_id != placement_id;
+            if !keep {
+                let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
+                removed.push((top, p.covered_rows()));
+            }
+            keep
+        });
+        self.mark_image_rows_dirty(&removed);
+    }
+
+    /// Whether any placement, including those of the main screen kept while
+    /// the alternate screen is shown, still shows image `id`.
+    pub fn references_image(&self, id: u32) -> bool {
+        self.image_placements.iter().any(|p| p.id == id)
+            || self
+                .alternate_screen
+                .as_ref()
+                .is_some_and(|alt| alt.image_placements.iter().any(|p| p.id == id))
     }
 
     /// Delete image placements that scrolled out of screen

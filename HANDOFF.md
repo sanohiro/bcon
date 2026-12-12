@@ -28,6 +28,31 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 - Tests after fixes: Docker 124 passed. The scanout changes are not yet
   live-tested (flip timeouts did not occur on the VM).
 
+## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; not pushed)
+
+Kitty graphics spec audit fixes (see CHANGELOG Unreleased): put replies,
+I=/p= in replies, image numbers, placement-id replacement, alt screen keeps
+main-screen images, native-size drawing and c/r aspect ratio, z<INT32_MIN/2
+layer, animation (loading mode, gapless, loop reset, gap rules), delete
+aborts chunked transfer, f=8/16, e= feature query, S/O, relative placement
+source rect. Docker `cargo test --locked`: 141 passed. Not yet checked on
+a real TTY: native-size drawing (Sixel previews in yazi/chafa), z<0 cell
+backgrounds, indexed images.
+
+## Kitty graphics: possibly intentional spec deviations (investigate later)
+
+Found while auditing against the kitty graphics spec (2026-12-12). Decide
+whether each is intentional before changing anything.
+
+- Printing text over a Kitty placement removes it (`remove_images_at_cell`,
+  added in af45f12; also `remove_images_at_row`). The spec says only
+  `ESC[2J` and the delete commands may remove images; text erase/overwrite
+  must not. Likely there for Sixel semantics, but it applies to Kitty
+  placements too (except C=1 overlays, virtual and z<0).
+- Partial scroll regions: the spec scrolls only images entirely inside the
+  margins and clips them at the region edge. bcon moves any placement whose
+  top row is inside the region and drops ones scrolled out of it whole.
+
 ## Follow-ups from PR #30 (not started)
 
 - Kitty CSI u: use the unshifted key for Ctrl+Shift+punctuation (now legacy)
