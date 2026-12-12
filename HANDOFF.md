@@ -1,6 +1,13 @@
 # Agent Handoff
 
-Status: no active task. main (pushed) has the source-review work (PR #38,
+Status: no active task. The console performance and QEMU work includes
+regression tests for split graphemes, early texture uploads and stereo A/V
+timing. See [remaining validation](docs/performance.md#ongoing-checks-and-deferred-work)
+for long sessions, stock mpv playback and physical hardware checks.
+
+## Previous main baseline
+
+main (pushed) has the source-review work (PR #38,
 683e387) and fix/kitty-spec-gaps (9f910b8); no release or tag yet. Both
 are in CHANGELOG Unreleased. Docker `cargo test --locked` on main: 165
 passed. PR #30 work finished earlier: merged
