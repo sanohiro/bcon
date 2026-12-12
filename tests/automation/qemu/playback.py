@@ -69,9 +69,37 @@ def sample_ppm(path):
         return decode(frame), frame.getpixel((45, 15)) == (53, 184, 104)
 
 
+# Allow up to three 60 Hz frames for guest audio and host WAV buffering.
+MAX_AV_OFFSET_MS = 50
+
+
+def detect_pulses(channels, chunk, count, elapsed):
+    """Record rising pulses independently for each channel of stereo PCM."""
+    samples = array("h", chunk)
+    for i in range(0, len(samples), 2):
+        for channel, pulses in enumerate(channels):
+            if abs(samples[i + channel]) >= 4096 and (not pulses or count - pulses[-1][0] > 2400):
+                ms = elapsed * 1000 - (len(samples) - i) / 96
+                pulses.append((count, round(ms, 2)))
+        count += 1
+    return count
+
+
+def valid_audio(result):
+    left = result["audio_pulses"]
+    right = result["audio_pulses_right"]
+    offsets = result["audio_minus_video_ms"]
+    # Both channels carry identical PCM, so their leading samples must coincide.
+    return (len(left) == len(right) == len(offsets) == SECONDS
+            and all(a[0] == b[0] for a, b in zip(left, right))
+            and all(abs(b[0] - a[0] - 48000) <= 480 for a, b in zip(left, left[1:]))
+            and all(ms is not None and abs(ms) <= MAX_AV_OFFSET_MS for ms in offsets))
+
+
 def audio_pulses(path, start, screenshot):
     """Observe QEMU's 48 kHz stereo WAV writes on the host monotonic clock."""
-    pulses = []
+    channels = ([], [])
+    pending = b""
     count = 0
     saved = False
     with path.open("rb") as stream:
@@ -80,17 +108,14 @@ def audio_pulses(path, start, screenshot):
             if elapsed >= 3 and not saved:
                 screenshot()
                 saved = True
-            chunk = stream.read()
-            if chunk:
-                samples = array("h", chunk)
-                for i in range(0, len(samples), 2):
-                    if abs(samples[i]) >= 4096 and (not pulses or count - pulses[-1][0] > 2400):
-                        # The detected sample can precede the end of this write.
-                        ms = elapsed * 1000 - (len(samples) - i) / 96
-                        pulses.append((count, round(ms, 2)))
-                    count += 1
+            chunk = pending + stream.read()
+            # The recorder can still be writing the last stereo sample.
+            end = len(chunk) // 4 * 4
+            pending = chunk[end:]
+            if end:
+                count = detect_pulses(channels, chunk[:end], count, time.monotonic() - start / 1e9)
             time.sleep(0.002)
-    return pulses
+    return channels
 
 
 def capture_swaps(g, name):
@@ -107,7 +132,7 @@ def capture_swaps(g, name):
     try:
         # Save an actual full frame from the middle of playback.
         if name == "hda60":
-            pulses = audio_pulses(g.artifacts / "audio.wav", start, lambda: g.frame(name))
+            pulses, right = audio_pulses(g.artifacts / "audio.wav", start, lambda: g.frame(name))
         else:
             time.sleep(3)
             g.frame(name)
@@ -133,6 +158,7 @@ def capture_swaps(g, name):
     if name == "hda60":
         frames = dict(events)
         result["audio_pulses"] = pulses
+        result["audio_pulses_right"] = right
         result["audio_minus_video_ms"] = [
             round(ms - frames[i * 60], 2) if i * 60 in frames else None
             for i, (_, ms) in enumerate(pulses)
@@ -176,6 +202,8 @@ def capture(g, name):
 
 def complete_playback(name, result):
     """Require ordered presentation at the source cadence with no lost frames."""
+    if name == "hda60" and not valid_audio(result):
+        return False
     rate = RATES[name]
     events = result["frames"]
     if [n for n, _ in events] != list(range(rate * SECONDS)):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from playback import HD, clip, complete_playback, decode, metrics, sample_ppm
+from playback import HD, clip, complete_playback, decode, detect_pulses, metrics, sample_ppm, valid_audio
 
 
 class PlaybackTest(unittest.TestCase):
@@ -76,6 +76,30 @@ class PlaybackTest(unittest.TestCase):
         self.assertFalse(complete([(i, t * 1.2) for i, t in frames]))
         self.assertFalse(complete(frames, errors=1))
         self.assertFalse(complete(frames, drops=1))
+
+    def test_stereo_pulses_and_av_offset(self):
+        for left, right in [(1, 1), (1, 0), (0, 1), (0, 0)]:
+            channels = ([], [])
+            sample = b"\x00\x40"
+            silence = b"\x00\x00"
+            pcm = (sample if left else silence) + (sample if right else silence)
+            chunk = pcm * 480 + bytes(4 * (48000 - 480))
+            count = 0
+            for second in range(4):
+                count = detect_pulses(channels, chunk, count, second + 1)
+            result = dict(audio_pulses=channels[0], audio_pulses_right=channels[1],
+                          audio_minus_video_ms=[50, -50, 0, 15])
+            self.assertEqual(valid_audio(result), bool(left and right))
+            if left and right:
+                for offset in [None, 50.01, -50.01]:
+                    result["audio_minus_video_ms"][0] = offset
+                    self.assertFalse(valid_audio(result))
+                    self.assertFalse(complete_playback("hda60", result))
+                result["audio_minus_video_ms"][0] = 0
+                channels[1][0] = (1, 0)
+                self.assertFalse(valid_audio(result))
+                channels[0][0] = channels[1][0] = (481, 0)
+                self.assertFalse(valid_audio(result))
 
     def test_empty_display(self):
         for color in ("black", "white"):

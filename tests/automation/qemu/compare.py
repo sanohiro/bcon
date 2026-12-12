@@ -14,7 +14,7 @@ from html import escape
 from pathlib import Path
 
 from gui import GUI, prepare
-from playback import capture, complete_playback, HD, RATES, SECONDS, SHARED
+from playback import capture, complete_playback, HD, RATES, SECONDS, SHARED, valid_audio
 from PIL import Image, ImageChops
 from run import CACHE, EDITORS, HERE, ROOT, has_color, machine, wait_for
 from scenarios import DOCUMENT, OUTPUT, TUI
@@ -578,13 +578,8 @@ def exercise(g, name, layout, result):
             return "difference"
         if name in ("play30", "shm30") and value.get("kitty_errors"):
             return "difference"
-        if name == "hda60":
-            pulses = result[name]["audio_pulses"]
-            if len(pulses) != SECONDS or any(abs(b[0] - a[0] - 48000) > 480
-                                            for a, b in zip(pulses, pulses[1:])):
-                return "difference"
-            if None in result[name]["audio_minus_video_ms"]:
-                return "difference"
+        if name == "hda60" and not valid_audio(result[name]):
+            return "difference"
         if name in ("av60", "hda60") and not value.get("mpv", {}).get("av_samples"):
             return "difference"
         return "measured" if result[name]["seen"] and not value["status"] else "difference"
