@@ -20,6 +20,8 @@ mod drawing;
 mod drm;
 mod font;
 mod gpu;
+#[cfg(test)]
+mod gpu_bench;
 mod input;
 mod latency;
 mod pane;
