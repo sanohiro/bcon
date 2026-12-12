@@ -4186,6 +4186,17 @@ mod review_regression_tests {
         // Nothing joins to the end of a row that did not wrap.
         let t = term(10, 3, "ab\r\n\u{0301}".as_bytes());
         assert_eq!(t.grid.cell(0, 1).grapheme.as_str(), "b");
+        // Skin tones join text-default bases and widen them.
+        let t = term(10, 3, "\u{270C}\u{1F3FD}x\u{1F590}\u{1F3FD}y".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{270C}\u{1F3FD}");
+        assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'));
+        assert_eq!(t.grid.cell(0, 3).grapheme.as_str(), "\u{1F590}\u{1F3FD}");
+        assert_eq!((w(&t, 3), t.grid.cell(0, 5).ch()), (2, 'y'));
+        // VS16 after bases from emoji-variation-sequences.txt
+        for base in ['\u{00A9}', '\u{23EF}', '\u{1F170}', '1'] {
+            let t = term(10, 3, format!("{base}\u{FE0F}x").as_bytes());
+            assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'), "{base:?}");
+        }
         // VS16 widens emoji bases only.
         let t = term(10, 3, "a\u{FE0F}x\u{2764}\u{FE0F}y".as_bytes());
         assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));

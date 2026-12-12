@@ -1127,15 +1127,24 @@ impl<'a> Performer<'a> {
             let Ok(text) = self.clipboard.read() else {
                 return;
             };
-            // Echo the selection the client asked about (xterm default: s 0).
-            let selection = match params[1] {
+            // Echo the selections the client asked about (xterm default:
+            // s 0), keeping only valid selection names.
+            let selection: String = match params[1] {
                 [] => "s0".into(),
-                pc => String::from_utf8_lossy(pc),
+                pc => pc.iter().filter(|b| b"cpqs01234567".contains(b)).map(|&b| b as char).collect(),
             };
             let response = format!("\x1b]52;{};{}{}", selection, base64_encode(text.as_bytes()), self.osc_st);
             self.pty_response.extend_from_slice(response.as_bytes());
         } else {
-            let text = base64_decode(data).and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
+            // Data that is not base64 clears the selection (xterm). Valid
+            // base64 that is not UTF-8 is ignored: the clipboard holds text.
+            let text = match base64_decode(data) {
+                Some(decoded) => match String::from_utf8(decoded) {
+                    Ok(text) => text,
+                    Err(_) => return,
+                },
+                None => String::new(),
+            };
             if let Err(e) = self.clipboard.set(text) {
                 warn!("Clipboard set failed: {e}");
             }

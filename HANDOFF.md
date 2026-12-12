@@ -36,6 +36,11 @@ Kitty graphics (50b1004, 745f258, 9f0d358), Sixel (f94d584), OSC
 Docker `cargo test --locked`: 164 passed, no compiler warnings (clippy is
 not installed in the bcon-test image).
 
+Emoji tables are generated from Unicode 16.0 emoji-data.txt and
+emoji-variation-sequences.txt (src/font/emoji.rs). Text-default
+pictographs above U+1F000 (U+1F5A5 ...) are one cell and drawn from the
+emoji font when the cell has no IS_EMOJI flag.
+
 Not yet checked on a real TTY: native-size image drawing (yazi/chafa
 Sixel and Kitty previews), z<0 cell backgrounds, alt-screen image restore,
 indexed images, Sixel P2 background and aspect ratio, the wide block
@@ -74,7 +79,7 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 - X11 color names (`OSC 11;black`) are not accepted; only rgb:, rgbi: and
   # specs.
 - OSC 52 data that is not base64 clears the clipboard (xterm); bcon
-  used to ignore it.
+  used to ignore it. Valid base64 that is not UTF-8 is still ignored.
 - OSC 7 directory and OSC 133 prompt marks are parsed and stored but
   nothing reads them yet.
 - Raw C1 bytes (0x9D OSC, 0x9C ST) are not recognized in the VT path

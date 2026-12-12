@@ -42,7 +42,7 @@ use smol_str::SmolStr;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
-use crate::font::emoji::{is_emoji, is_emoji_presentation};
+use crate::font::emoji::{has_emoji_variation, is_emoji, is_emoji_presentation};
 
 /// Convert char to SmolStr efficiently
 /// For ASCII (1 byte), uses inline storage directly
@@ -1360,11 +1360,12 @@ impl Grid {
         }
     }
 
-    /// Whether the character cell before the cursor holds an emoji
+    /// Whether the character cell before the cursor starts with an emoji
+    /// (text-default ones such as U+270C included)
     fn previous_is_emoji(&self) -> bool {
         self.previous_cell().is_some_and(|(row, col)| {
             let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
-            self.cell(row, col).attrs.contains(CellAttrs::IS_EMOJI)
+            self.cell(row, col).grapheme.chars().next().is_some_and(is_emoji)
         })
     }
 
@@ -1445,10 +1446,17 @@ impl Grid {
             cell.attrs.insert(CellAttrs::IS_EMOJI);
         }
 
-        // VS16 (U+FE0F) selects emoji presentation of an emoji base: set
-        // IS_EMOJI and widen to 2 cells. On other bases it does nothing.
-        let emoji_base = cell.grapheme.chars().next().is_some_and(is_emoji);
-        if ch == '\u{FE0F}' && emoji_base {
+        // VS16 (U+FE0F) after a base with an emoji presentation sequence,
+        // or a skin tone modifier after an emoji, selects emoji
+        // presentation: set IS_EMOJI and widen to 2 cells. VS16 on other
+        // bases does nothing.
+        let base = cell.grapheme.chars().next().unwrap_or(' ');
+        let presentation = match ch {
+            '\u{FE0F}' => has_emoji_variation(base),
+            '\u{1F3FB}'..='\u{1F3FF}' => is_emoji(base),
+            _ => false,
+        };
+        if presentation {
             cell.attrs.insert(CellAttrs::IS_EMOJI);
             if cell.width == 1 && col + 1 < cols {
                 cell.width = 2;
@@ -2488,12 +2496,13 @@ impl Grid {
             self.modes.auto_wrap = saved.auto_wrap;
         } else {
             // Nothing saved: home, default rendition, origin mode off and
-            // ASCII in GL (DEC STD 070)
+            // character sets reset (xterm's CursorRestoreFlags)
             self.cursor_row = 0;
             self.cursor_col = 0;
             self.pen = Pen::default();
             self.modes.origin_mode = false;
             self.charset_g0 = Charset::Ascii;
+            self.charset_g1 = Charset::Ascii;
             self.active_charset = 0;
         }
     }

@@ -5421,8 +5421,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Emoji check (use cached IS_EMOJI flag from Cell)
+                    // Text-default pictographs outside the BMP (U+1F5A5, ...)
+                    // are one cell wide and rarely in text fonts, so they
+                    // also try the emoji font, fitted into their cell.
                     let is_emoji_grapheme =
-                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI);
+                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                            || grapheme.chars().next().is_some_and(|c| {
+                                c as u32 >= 0x1F000 && font::emoji::is_emoji(c)
+                            });
                     let mut emoji_drawn = false;
                     if is_emoji_grapheme && emoji_atlas.is_available() {
                         // Search by entire grapheme (supports flags and ZWJ sequences)
