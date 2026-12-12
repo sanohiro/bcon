@@ -41,10 +41,13 @@ emoji-variation-sequences.txt (src/font/emoji.rs). Text-default
 pictographs above U+1F000 (U+1F5A5 ...) are one cell and drawn from the
 emoji font when the cell has no IS_EMOJI flag.
 
-Not yet checked on a real TTY: native-size image drawing (yazi/chafa
-Sixel and Kitty previews), z<0 cell backgrounds, alt-screen image restore,
-indexed images, Sixel P2 background and aspect ratio, the wide block
-cursor over emoji, emoji fitted into one cell, URXVT mouse.
+Live-checked on the Parallels VM (virgl, 2026-12-12, build 0a49165):
+img2sixel and Kitty a=T at native pixel size; main-screen images restored
+after vim; emoji widths and clusters (😀 🖥 👨‍⚕️ ✌🏽 🖐🏽 ©️ 1️⃣ 🇯🇵 ❤️ a🏽);
+block cursor over 漢 and 😀; z=-1 above and z<INT32_MIN/2 below a
+non-default background (opaque); mpv --vo=kitty playback; yazi Sixel
+preview switching. Seen once and not reproduced: one mpv frame showed only
+its top 24 px. Not checked: indexed images, Sixel P2/aspect, URXVT mouse.
 
 ## Kitty graphics: possibly intentional spec deviations (investigate later)
 
@@ -59,6 +62,14 @@ whether each is intentional before changing anything.
 - Partial scroll regions: the spec scrolls only images entirely inside the
   margins and clips them at the region edge. bcon moves any placement whose
   top row is inside the region and drops ones scrolled out of it whole.
+
+- After a Kitty image the cursor goes to column 0 of the row below it
+  (place_image, same reason as the Sixel note below). kitty leaves it on
+  the image's last row, right of the image, so `icat; echo` leaves one
+  more blank line in bcon than in kitty.
+- `ESC[2J` (`clear`) keeps C=1 placements (`overlay`), which bcon treats
+  as persistent overlays since d8cfbc6. The spec says the clear-screen
+  code should remove all images.
 
 ## Sixel: possibly intentional deviations (investigate later)
 
