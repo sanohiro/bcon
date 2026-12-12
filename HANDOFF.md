@@ -75,7 +75,11 @@ whether each is intentional before changing anything.
   grman_clear); scrollback images and virtual placements stay. mpv sends
   `ESC[2J` only on reconfig, so playback is unaffected. C=1 placements
   are still screen-relative and do not scroll with the text, unlike
-  kitty (investigate later).
+  kitty (investigate later). Live-checked on the VM with build
+  60cfef2: z.sh C=1 images vanish on `clear`; mpv --vo=kitty plays. The
+  first mpv run after reinstalling stayed black for its whole 8 s (the
+  recorded byte stream replays fine and later runs played), so it looks
+  like a cold start, not the ED 2 change.
 
 ## Sixel: possibly intentional deviations (investigate later)
 
