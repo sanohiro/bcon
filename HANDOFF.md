@@ -28,12 +28,12 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 - Tests after fixes: Docker 124 passed. The scanout changes are not yet
   live-tested (flip timeouts did not occur on the VM).
 
-## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; not pushed)
+## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; merged into main locally, not pushed)
 
 Spec audits and fixes, one commit per area (see CHANGELOG Unreleased):
 Kitty graphics (50b1004, 745f258, 9f0d358), Sixel (f94d584), OSC
 (b0b1c8b), emoji/grapheme handling (3040e6d), CSI/ESC/DCS (8f1920c).
-Docker `cargo test --locked`: 164 passed, no compiler warnings (clippy is
+Docker `cargo test --locked`: 165 passed after 60cfef2, no compiler warnings (clippy is
 not installed in the bcon-test image).
 
 Emoji tables are generated from Unicode 16.0 emoji-data.txt and
