@@ -56,6 +56,8 @@ struct Key {
 #[derive(Default)]
 struct Tracker {
     key: Key,
+    video: [Duration; 4],
+    submitted_video: [Duration; 4],
     frame_start: Option<Instant>,
     rendered: Option<Instant>,
     presented: Option<Instant>,
@@ -69,9 +71,11 @@ struct Tracker {
 }
 
 thread_local! {
+    static VIDEO: bool = std::env::var_os("BCON_VIDEO_TIMING").is_some_and(|v| v != "0");
     static TRACKER: Option<RefCell<Tracker>> = std::env::var_os("BCON_LATENCY")
         .is_some_and(|v| v != "0")
-        .then(RefCell::default);
+        .then(RefCell::default)
+        .or_else(|| VIDEO.with(|v| v.then(RefCell::default)));
 }
 
 fn with(f: impl FnOnce(&mut Tracker, Instant)) {
@@ -80,6 +84,21 @@ fn with(f: impl FnOnce(&mut Tracker, Instant)) {
             f(&mut t.borrow_mut(), Instant::now());
         }
     });
+}
+
+#[derive(Clone, Copy)]
+pub enum VideoStage { Read, Decode, Convert, Upload }
+
+/// Measure CPU-side call durations only. GL submission may defer GPU work.
+#[inline]
+pub fn video<T>(stage: VideoStage, f: impl FnOnce() -> T) -> T {
+    if !VIDEO.with(|v| *v) {
+        return f();
+    }
+    let start = Instant::now();
+    let result = f();
+    with(|t, now| t.video[stage as usize] += now - start);
+    result
 }
 
 fn ms(d: Duration) -> f64 {
@@ -147,7 +166,11 @@ pub fn rendered() {
 /// The frame was submitted. `completed` when no flip event will follow
 /// (synchronous modeset).
 pub fn presented(completed: bool) {
-    with(|t, now| t.presented = Some(now));
+    with(|t, now| {
+        t.presented = Some(now);
+        // PTY reads while the page flip is pending belong to the next frame.
+        t.submitted_video = std::mem::take(&mut t.video);
+    });
     if completed {
         flip_done();
     }
@@ -163,6 +186,15 @@ pub fn flip_done() {
         t.render.add(rendered - start);
         t.swap.add(presented - rendered);
         t.flip.add(now - presented);
+        let [read, decode, convert, upload] = t.submitted_video;
+        if !upload.is_zero() {
+            log::info!(
+                "video timing us: read={} decode={} convert={} upload={} render={} swap={} flip={}",
+                read.as_micros(), decode.as_micros(), convert.as_micros(), upload.as_micros(),
+                (rendered - start).as_micros(), (presented - rendered).as_micros(),
+                (now - presented).as_micros(),
+            );
+        }
 
         if t.frame_has_echo {
             let key = std::mem::take(&mut t.key);

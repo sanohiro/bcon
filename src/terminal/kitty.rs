@@ -338,12 +338,39 @@ pub struct KittyParams {
     pub rel_v: i32,
 }
 
+/// Expand direct RGB transfers while the latest chunk is still hot. Keep
+/// at most two incomplete pixel bytes for the next independently padded chunk.
+struct StreamingRgb {
+    rgba: Vec<u8>,
+    limit: usize,
+    consumed: usize,
+}
+
+impl StreamingRgb {
+    fn absorb(&mut self, bytes: &mut Vec<u8>) {
+        let complete = bytes.len() / 3 * 3;
+        let start = self.rgba.len();
+        let end = (start + complete / 3 * 4).min(self.limit);
+        // Wait for actual data before trusting dimensions. Reserve at most
+        // 4 MiB ahead so a tiny first chunk cannot pin a huge allocation.
+        if start >= 64 * 1024 && end > self.rgba.capacity() && self.limit <= 4 * 1024 * 1024 {
+            self.rgba.reserve_exact(self.limit - start);
+        }
+        self.rgba.resize(end, 0);
+        expand_rgb(&mut self.rgba[start..], bytes);
+        self.consumed += complete;
+        bytes.copy_within(complete.., 0);
+        bytes.truncate(bytes.len() - complete);
+    }
+}
+
 /// Kitty decoder
 pub struct KittyDecoder {
     /// Accumulated decoded payload bytes.
     /// Each chunk's base64 payload is a self-contained unit (may end with `=`
     /// padding), so we decode per-chunk and append the resulting bytes here.
     payload_buffer: Vec<u8>,
+    rgb: Option<StreamingRgb>,
     /// Current parameters
     params: KittyParams,
     /// Whether this is the first chunk
@@ -356,6 +383,7 @@ impl KittyDecoder {
     pub fn new() -> Self {
         Self {
             payload_buffer: Vec::new(),
+            rgb: None,
             params: KittyParams::default(),
             first_chunk: true,
             last_chunk: std::time::Instant::now(),
@@ -371,6 +399,7 @@ impl KittyDecoder {
         {
             self.discard = true;
             self.payload_buffer = Vec::new();
+            self.rgb = None;
         }
     }
 
@@ -381,8 +410,13 @@ impl KittyDecoder {
         // Parse data after 'G'
         // Format: key=value,key=value,...;base64data
 
-        let data_str = match std::str::from_utf8(data) {
-            Ok(s) => s,
+        // Validate the entire initial command before applying any parameters.
+        // For continuations a strict Base64 decode proves the payload is ASCII.
+        let end = memchr::memchr(b';', data).unwrap_or(data.len());
+        let payload = data.get(end + 1..).unwrap_or_default();
+        let checked = if self.first_chunk { data } else { &data[..end] };
+        let params_str = match std::str::from_utf8(checked) {
+            Ok(s) => &s[..end],
             Err(_) => {
                 self.discard = true;
                 warn!("Kitty: invalid UTF-8 in APC");
@@ -390,16 +424,21 @@ impl KittyDecoder {
             }
         };
 
-        // Separate parameters and payload by ';'
-        let (params_str, payload) = match data_str.find(';') {
-            Some(pos) => (&data_str[..pos], &data_str[pos + 1..]),
-            None => (data_str, ""),
-        };
-
         // Parse parameters if first chunk
         if self.first_chunk {
             self.parse_params(params_str);
+            let p = &self.params;
+            if p.more && p.transmission == KittyTransmission::Direct
+                && p.format == KittyFormat::Rgb && p.compression.is_none()
+                && matches!(p.action, KittyAction::Transmit | KittyAction::TransmitAndDisplay)
+            {
+                if let Ok(limit) = rgba_size(p.width, p.height) {
+                    self.rgb = Some(StreamingRgb { rgba: Vec::new(), limit, consumed: 0 });
+                }
+            }
             self.first_chunk = false;
+        } else if matches!(params_str, "m=1" | "m=0") {
+            self.params.more = params_str == "m=1";
         } else {
             // The continuation flag belongs to this chunk. An omitted m on
             // the final chunk means m=0, even when preceding chunks had m=1.
@@ -421,24 +460,39 @@ impl KittyDecoder {
         // leftover bits of each chunk's final group into the next chunk's
         // bitstream and shift the decoded output).
         if !self.discard && !payload.is_empty() {
-            let decoded = match base64_decode(payload.as_bytes()) {
-                Some(d) => d,
-                None => Vec::new(), // base64_decode is lenient, shouldn't reach here
+            let bytes = payload;
+            let consumed = self.rgb.as_ref().map_or(0, |rgb| rgb.consumed);
+            let room = MAX_IMAGE_DATA_SIZE - consumed - self.payload_buffer.len();
+            let upper = bytes.len() / 4 * 3;
+            // Decode straight into the transfer buffer. Reserve geometrically
+            // before decode_append, which would otherwise grow per chunk.
+            let fast = bytes.len() % 4 == 0 && upper <= room && {
+                self.payload_buffer.reserve(upper);
+                crate::latency::video(crate::latency::VideoStage::Decode, || {
+                    base64_simd::STANDARD.decode_append(bytes, &mut self.payload_buffer).is_ok()
+                })
             };
-            if self.payload_buffer.len() + decoded.len() <= MAX_IMAGE_DATA_SIZE {
-                self.payload_buffer.extend_from_slice(&decoded);
-            } else {
+            if !fast && std::str::from_utf8(bytes).is_err() {
+                self.discard = true;
+                warn!("Kitty: invalid UTF-8 in APC");
+                return (true, None);
+            }
+            if !fast && !append_lenient(bytes, &mut self.payload_buffer, room) {
                 self.payload_buffer = Vec::new();
+                self.rgb = None;
                 self.discard = true;
                 warn!(
                     "Kitty: image data exceeds {}MB limit, discarding transfer",
                     MAX_IMAGE_DATA_SIZE / 1024 / 1024
                 );
+            } else if let Some(rgb) = &mut self.rgb {
+                crate::latency::video(crate::latency::VideoStage::Convert, || rgb.absorb(&mut self.payload_buffer));
             }
         }
 
-        // Not complete if chunk continues
-        if self.params.more {
+        // mpv sends m=1 with each complete shared memory name. Waiting
+        // for a continuation would concatenate names across video frames.
+        if self.params.more && self.params.transmission != KittyTransmission::SharedMemory {
             return (false, None);
         }
 
@@ -604,16 +658,24 @@ impl KittyDecoder {
         self,
         id: u32,
         allow_remote: bool,
+        spare: Vec<u8>,
         open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
     ) -> Result<KittyDecodeResult, String> {
         if self.discard {
             return Err("image transfer expired or exceeds memory limit".into());
         }
-        let params = self.params;
+        let mut params = self.params;
 
         // payload_buffer already contains decoded bytes (chunks are decoded
         // on arrival in process()).
-        let raw_data = self.payload_buffer;
+        let raw_data = if let Some(rgb) = self.rgb {
+            // The RGBA decoder also pads truncated images with transparent
+            // pixels, matching the non-streaming RGB conversion.
+            params.format = KittyFormat::Rgba;
+            rgb.rgba
+        } else {
+            self.payload_buffer
+        };
         trace!("Kitty: total decoded payload = {} bytes", raw_data.len());
 
         // Handle non-data actions first
@@ -655,7 +717,7 @@ impl KittyDecoder {
         // reply, so a client learns nothing about files it cannot read
         // (spec); the reason goes to the log only.
         let direct = params.transmission == KittyTransmission::Direct;
-        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)
+        let mut data = load_data_from_transmission(&mut params, raw_data, allow_remote, spare, open_staged)
             .and_then(|data| if direct { Ok(data) } else { select_range(data, params.data_offset, params.data_size) })
             .map_err(|e| {
                 warn!("Kitty: failed to read image data: {}", e);
@@ -815,11 +877,13 @@ fn read_temp_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
 /// Load data from transmission medium
 /// Staged files can also be opened by the pane's unprivileged session opener.
 fn load_data_from_transmission(
-    transmission: KittyTransmission,
+    params: &mut KittyParams,
     raw_data: Vec<u8>,
     allow_remote: bool,
+    spare: Vec<u8>,
     open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
 ) -> Result<Vec<u8>, String> {
+    let transmission = params.transmission;
     let privileged = nix::unistd::Uid::effective().is_root();
     if matches!(transmission, KittyTransmission::TempFile | KittyTransmission::SharedMemory) && privileged {
         return Err("file and shared memory transfers require an unprivileged bcon".into());
@@ -855,7 +919,7 @@ fn load_data_from_transmission(
             let name = String::from_utf8(raw_data).map_err(|_| "invalid shm name encoding")?;
             let name = name.trim();
             info!("Kitty: reading image from shared memory: {}", name);
-            read_shared_memory(name)
+            read_shared_memory(name, params, spare)
         }
     }
 }
@@ -936,8 +1000,8 @@ fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, V
 /// Base64 decode — lenient: skips invalid bytes instead of aborting.
 /// Some mpv versions emit chunks with stray bytes; aborting the
 /// entire frame on a single bad byte makes video unplayable.
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+fn append_lenient(input: &[u8], output: &mut Vec<u8>, room: usize) -> bool {
+    let limit = output.len() + room;
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
 
@@ -955,11 +1019,12 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
+            if output.len() == limit { return false; }
             output.push((buf >> bits) as u8);
             buf &= (1 << bits) - 1;
         }
     }
-    Some(output)
+    true
 }
 
 /// Recalculate PNG chunk CRCs for compatibility with non-conforming PNGs.
@@ -1057,6 +1122,43 @@ fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, raw))
 }
 
+/// Only expand complete pixels, leaving any truncated image tail transparent.
+fn expand_rgb(dst: &mut [u8], src: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 64 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: the runtime check above establishes SSSE3 support.
+        let blocks = unsafe { expand_rgb_ssse3(dst, src) };
+        return expand_rgb_scalar(&mut dst[blocks * 16..], &src[blocks * 12..]);
+    }
+    expand_rgb_scalar(dst, src);
+}
+
+fn expand_rgb_scalar(dst: &mut [u8], src: &[u8]) {
+    for (pixel, rgb) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+        pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn expand_rgb_ssse3(dst: &mut [u8], src: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let order = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+    // Each unaligned load reads four bytes beyond its 12-byte RGB group.
+    let blocks = (dst.len() / 16).min(src.len().saturating_sub(4) / 12);
+    for i in 0..blocks {
+        // SAFETY: the block count bounds both 16-byte accesses. The input
+        // and output slices are disjoint and need no special alignment.
+        unsafe {
+            let rgb = _mm_loadu_si128(src.as_ptr().add(i * 12).cast());
+            let rgba = _mm_or_si128(_mm_shuffle_epi8(rgb, order), alpha);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i * 16).cast(), rgba);
+        }
+    }
+    blocks
+}
+
 /// Convert RGB to RGBA
 fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let output_size = rgba_size(width, height)?;
@@ -1074,16 +1176,9 @@ fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> 
     }
 
     let pixel_count = usable / 3;
-    let rgba_size = pixel_count * 4;
-    let mut rgba = Vec::with_capacity(rgba_size);
-    for chunk in data[..pixel_count * 3].chunks_exact(3) {
-        rgba.push(chunk[0]);
-        rgba.push(chunk[1]);
-        rgba.push(chunk[2]);
-        rgba.push(255);
-    }
-    // Pad to expected RGBA size if data was short
-    rgba.resize(output_size, 0);
+    let mut rgba = vec![0; output_size];
+    expand_rgb(&mut rgba, &data[..pixel_count * 3]);
+
     Ok(rgba)
 }
 
@@ -1114,13 +1209,14 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Read data from shared memory (POSIX shm)
-fn read_shared_memory(name: &str) -> Result<Vec<u8>, String> {
+fn read_shared_memory(name: &str, params: &mut KittyParams, spare: Vec<u8>) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::os::unix::io::FromRawFd;
 
     // Get file descriptor with shm_open
     let c_name = std::ffi::CString::new(name).map_err(|_| "invalid shm name")?;
 
+    // SAFETY: c_name remains valid for the call and O_RDONLY never creates an object.
     let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
 
     if fd < 0 {
@@ -1130,40 +1226,53 @@ fn read_shared_memory(name: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    // Get file size
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let stat_result = unsafe { libc::fstat(fd, &mut stat) };
-    if stat_result < 0 {
-        unsafe { libc::close(fd) };
-        return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
-    }
+    // The descriptor pins this object. Release the name before reading
+    // pixels so a producer reusing it can publish its next frame.
+    // SAFETY: c_name is a live, NUL-terminated POSIX shared-memory name.
+    unsafe { libc::shm_unlink(c_name.as_ptr()); }
 
-    let size = stat.st_size as usize;
-
-    // Check size limit
-    if size > MAX_IMAGE_DATA_SIZE {
-        unsafe {
-            libc::close(fd);
-            libc::shm_unlink(c_name.as_ptr()); // Clean up shared memory
-        }
-        return Err(format!(
-            "shared memory too large: {} bytes (max {})",
-            size, MAX_IMAGE_DATA_SIZE
-        ));
-    }
-
-    // Convert to File and read
+    // SAFETY: shm_open returned a new descriptor and ownership moves to File once.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut data = vec![0u8; size];
+    let size = file.metadata().map_err(|e| format!("fstat failed: {e}"))?.len();
+    if size > MAX_IMAGE_DATA_SIZE as u64 {
+        return Err(format!("shared memory too large: {size} bytes (max {MAX_IMAGE_DATA_SIZE})"));
+    }
+
+    // Do not mmap a producer-owned object. It can be truncated at any
+    // moment. Read packed RGB into a small, reusable block and expand
+    // directly into the final texture buffer, avoiding a second full frame.
+    if params.format == KittyFormat::Rgb && params.compression.is_none()
+        && params.data_offset == 0 && params.data_size == 0
+    {
+        if let Ok(bytes) = rgba_size(params.width, params.height) {
+            if size == (bytes / 4 * 3) as u64 {
+                let rgba = crate::latency::video(crate::latency::VideoStage::Convert,
+                    || read_packed_rgb(file, bytes, spare))?;
+                params.format = KittyFormat::Rgba;
+                return Ok(rgba);
+            }
+        }
+    }
+    let mut data = vec![0u8; size as usize];
     file.read_exact(&mut data)
         .map_err(|e| format!("shm read failed: {}", e))?;
 
-    // Delete shared memory
-    unsafe {
-        libc::shm_unlink(c_name.as_ptr());
-    }
-
     Ok(data)
+}
+
+fn read_packed_rgb(mut source: impl std::io::Read, rgba_bytes: usize, mut pixels: Vec<u8>) -> Result<Vec<u8>, String> {
+    // Every output byte is overwritten, including alpha. Discard mismatched
+    // buffers rather than growing a previous frame past the requested size.
+    if pixels.len() != rgba_bytes {
+        pixels = vec![0u8; rgba_bytes];
+    }
+    let mut block = [0u8; 48 * 1024];
+    for dst in pixels.chunks_mut(64 * 1024) {
+        let src = &mut block[..dst.len() / 4 * 3];
+        source.read_exact(src).map_err(|e| format!("shm read failed: {e}"))?;
+        expand_rgb(dst, src);
+    }
+    Ok(pixels)
 }
 
 /// Keys a reply echoes back to identify the command it answers.
@@ -1206,8 +1315,13 @@ pub fn make_response(keys: ReplyKeys, extra: &str, message: &str) -> Vec<u8> {
 /// and `q` (plus `a=f` for frames), so an explicit delete, put, animation,
 /// compose or feature query action marks a new command. Returns the action.
 pub fn standalone_action(data: &[u8]) -> Option<char> {
-    let text = std::str::from_utf8(data).ok()?;
-    let control = text.split(';').next()?;
+    // The common video continuation cannot contain a standalone action.
+    if data.starts_with(b"m=1;") || data.starts_with(b"m=0;") {
+        return None;
+    }
+    // The payload is validated by process(). Only the header selects the action.
+    let end = memchr::memchr(b';', data).unwrap_or(data.len());
+    let control = std::str::from_utf8(&data[..end]).ok()?;
     let mut action = None;
     let mut feature = false;
     for part in control.split(',') {
@@ -1338,7 +1452,7 @@ mod tests {
             decoder.process(body.as_bytes());
         }
 
-        let result = decoder.finish(1, false, |_| Err("no session file".into())).expect("decode");
+        let result = decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).expect("decode");
         match result {
             KittyDecodeResult::Image(img) => {
                 assert_eq!(img.width, w);
@@ -1351,6 +1465,93 @@ mod tests {
     }
 
     #[test]
+    fn packed_rgb_crosses_block_boundaries_and_rejects_short_reads() {
+        for count in [1usize, 16383, 16384, 16385, 49153] {
+            let rgb: Vec<_> = (0..3 * count).map(|n| n as u8).collect();
+            let rgba = read_packed_rgb(rgb.as_slice(), count * 4, vec![71; count * 4]).unwrap();
+            assert_eq!(rgba, rgb_to_rgba(&rgb, count as u32, 1).unwrap());
+            assert!(read_packed_rgb(&rgb[1..], count * 4, Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn rgb_expansion_matches_scalar_for_unaligned_and_truncated_chunks() {
+        let src: Vec<_> = (0..4096).map(|i| (i * 17) as u8).collect();
+        for len in (0..128).chain(3056..3088) {
+            for size in [0, 17, len / 3 * 4, len * 2] {
+                let mut expected = vec![23; size + 3];
+                let mut actual = expected.clone();
+                expand_rgb_scalar(&mut expected[1..1 + size], &src[3..3 + len]);
+                expand_rgb(&mut actual[1..1 + size], &src[3..3 + len]);
+                assert_eq!(actual, expected, "len={len} size={size}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected_before_lenient_base64() {
+        let mut command = KittyDecoder::new();
+        assert!(command.process(b"a=d;bad\xff").0);
+        assert_ne!(command.params.action, KittyAction::Delete);
+        let mut chunks = KittyDecoder::new();
+        assert!(!chunks.process(b"m=1;QUJD").0);
+        assert!(chunks.process(b"m=1;QQ==\xff").0);
+        assert!(chunks.discard);
+
+        for bytes in [b"m=1;QU\xffD".as_slice(), b"m=1;QQ==\xff", b"m=\xff;QUJD"] {
+            let mut d = KittyDecoder::new();
+            assert!(d.process(bytes).0);
+            assert!(d.discard);
+        }
+    }
+
+    #[test]
+    fn streamed_video_reserves_only_after_receiving_data() {
+        let mut d = KittyDecoder::new();
+        assert!(!d.process(b"a=T,f=24,s=640,v=360,m=1;").0);
+        assert_eq!(d.rgb.as_ref().unwrap().rgba.capacity(), 0);
+        let input: Vec<_> = (0..640 * 360 * 3).map(|i| (i * 13) as u8).collect();
+        for chunk in input.chunks(3071) {
+            assert!(!d.process(format!("m=1;{}", b64_encode(chunk)).as_bytes()).0);
+        }
+        assert!(d.process(b"m=0;").0);
+        let KittyDecodeResult::Image(img) = d.finish(1, false, Vec::new(), |_| unreachable!()).unwrap()
+            else { panic!("expected image") };
+        let mut expected = vec![0; 640 * 360 * 4];
+        expand_rgb_scalar(&mut expected, &input);
+        assert_eq!(img.data, expected);
+    }
+
+    #[test]
+    fn streamed_rgb_respects_independent_padding_and_partial_pixels() {
+        for len in 1..=13 {
+            let bytes: Vec<u8> = (0..len).collect();
+            for size in 1..=5 {
+                let mut d = KittyDecoder::new();
+                d.process(b"a=T,f=24,s=3,v=1,m=1;");
+                for chunk in bytes.chunks(size) {
+                    d.process(format!("m=1;{}", b64_encode(chunk)).as_bytes());
+                    assert!(d.payload_buffer.len() < 3);
+                }
+                assert!(d.process(b"m=0;").0);
+                let KittyDecodeResult::Image(img) = d.finish(1, false, Vec::new(), |_| unreachable!()).unwrap()
+                    else { panic!("expected image") };
+                assert_eq!(img.data, rgb_to_rgba(&bytes, 3, 1).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn mpv_shared_memory_name_is_complete_even_with_more_flag() {
+        let mut decoder = KittyDecoder::new();
+        let name = b"mpv-kitty-0x1234";
+        let body = format!("a=T,t=s,f=24,s=640,v=360,C=1,q=2,m=1;{}", b64_encode(name));
+        assert!(decoder.process(body.as_bytes()).0);
+        assert_eq!(decoder.payload_buffer, name);
+        assert!(decoder.finish(1, false, Vec::new(), |_| panic!("unexpected file access")).is_err());
+    }
+
+    #[test]
     fn final_chunk_without_m_completes_kitten_transmission() {
         let rgba = [0x10, 0x20, 0x30, 0xff];
         let mut decoder = KittyDecoder::new();
@@ -1359,7 +1560,7 @@ mod tests {
         let last = format!("a=T;{}", b64_encode(&rgba[2..]));
         assert!(decoder.process(last.as_bytes()).0);
 
-        match decoder.finish(1, false, |_| Err("no session file".into())).expect("decode") {
+        match decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).expect("decode") {
             KittyDecodeResult::Image(image) => assert_eq!(image.data, rgba),
             _ => panic!("expected Image result"),
         }
@@ -1373,7 +1574,7 @@ mod tests {
         decoder.expire(decoder.last_chunk + std::time::Duration::from_secs(61));
         assert_eq!(decoder.payload_buffer.capacity(), 0);
         assert!(decoder.process(b"m=0;AwQ=").0);
-        assert!(decoder.finish(1, false, |_| Err("no session file".into())).is_err());
+        assert!(decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).is_err());
     }
 
     /// Reproduces the mpv v0.40.0 bug from issue #7: RGB data is slightly
@@ -1394,7 +1595,7 @@ mod tests {
         let first = format!("a=T,f=24,s={},v={},m=0;{}", w, h, b64);
         decoder.process(first.as_bytes());
 
-        let result = decoder.finish(1, false, |_| Err("no session file".into()));
+        let result = decoder.finish(1, false, Vec::new(), |_| Err("no session file".into()));
         assert!(result.is_ok(), "should not reject short RGB data");
         match result.unwrap() {
             KittyDecodeResult::Image(img) => {
@@ -1416,9 +1617,13 @@ mod tests {
         b64.insert(4, '\t');
         b64.insert(8, '\0' as char);
 
-        let decoded = super::base64_decode(b64.as_bytes());
-        assert!(decoded.is_some(), "should not abort on stray bytes");
-        assert_eq!(decoded.unwrap(), data);
+        let mut decoder = KittyDecoder::new();
+        assert!(decoder.process(format!("f=24,s=4,v=1;{b64}").as_bytes()).0);
+        assert_eq!(decoder.payload_buffer, data);
+
+        let mut limited = Vec::new();
+        assert!(!super::append_lenient(b64.as_bytes(), &mut limited, 11));
+        assert_eq!(limited.len(), 11);
     }
 
     #[test]
@@ -1456,7 +1661,7 @@ mod tests {
         let decode = |cmd: &str| {
             let mut decoder = KittyDecoder::new();
             decoder.process(cmd.as_bytes());
-            decoder.finish(1, false, |_| Err("no session file".into()))
+            decoder.finish(1, false, Vec::new(), |_| Err("no session file".into()))
         };
         match decode("a=t,f=16,s=1,v=1;AYA=").expect("decode") {
             KittyDecodeResult::Image(image) => {
@@ -1480,7 +1685,7 @@ mod tests {
             let mut decoder = KittyDecoder::new();
             let cmd = format!("a=t,t={medium},f=24,s=1,v=1{extra};{}", b64_encode(path.to_str().unwrap().as_bytes()));
             decoder.process(cmd.as_bytes());
-            decoder.finish(1, true, |p| std::fs::File::open(p).map_err(|e| e.to_string()))
+            decoder.finish(1, true, Vec::new(), |p| std::fs::File::open(p).map_err(|e| e.to_string()))
         };
         assert!(decode("f", &file, "").is_ok());
         let failures = [

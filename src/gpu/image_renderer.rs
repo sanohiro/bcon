@@ -52,12 +52,29 @@ const MAX_IMAGES: usize = 64;
 const MAX_CACHED_TEXTURES: usize = 128;
 const MAX_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
 struct CachedTexture {
     size: (u32, u32),
     dirty: bool,
     texture: glow::Texture,
     generation: u64,
     bytes: usize,
+}
+
+impl CachedTexture {
+    fn bind(&mut self, gl: &glow::Context, image: &TerminalImage) {
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            if self.dirty {
+                crate::latency::video(crate::latency::VideoStage::Upload, || {
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, image.width as i32,
+                        image.height as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(image.current_frame_data()));
+                });
+                self.dirty = false;
+            }
+        }
+    }
 }
 
 /// Image shader
@@ -143,6 +160,8 @@ pub struct ImageRenderer {
     ebo: glow::Buffer,
     /// Texture cache (key -> (texture, last_access_generation))
     textures: HashMap<u64, CachedTexture>,
+    /// At most one retired allocation, available only during this render.
+    retired: Option<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
     /// Draw queue
@@ -217,6 +236,7 @@ impl ImageRenderer {
                 vbo,
                 ebo,
                 textures: HashMap::new(),
+                retired: None,
                 generation: 0,
                 draw_queue: Vec::new(),
                 rotation: 0,
@@ -252,6 +272,16 @@ impl ImageRenderer {
             }
         }
 
+        if let Some(mut entry) = self.retired.take() {
+            if entry.size == (image.width, image.height) && entry.bytes == bytes {
+                // flush uploads all pixels before the first draw of this key.
+                // No old image ID or placement survives the transfer.
+                entry.dirty = true;
+                self.textures.insert(key, entry);
+                return;
+            }
+            unsafe { gl.delete_texture(entry.texture); }
+        }
         unsafe {
             let texture = match gl.create_texture() {
                 Ok(t) => t,
@@ -264,7 +294,7 @@ impl ImageRenderer {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
 
             // Upload as RGBA texture
-            gl.tex_image_2d(
+            crate::latency::video(crate::latency::VideoStage::Upload, || gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA as i32,
@@ -274,7 +304,7 @@ impl ImageRenderer {
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
                 Some(image.current_frame_data()),
-            );
+            ));
 
             // Texture parameters
             gl.tex_parameter_i32(
@@ -319,6 +349,32 @@ impl ImageRenderer {
                 MAX_CACHED_TEXTURES
             );
         }
+    }
+
+    /// Stage a replacement while the previous page flip is pending. Only
+    /// recycle a removed image in this pane with identical texture storage.
+    pub fn stage_replacement(&mut self, gl: &glow::Context, pane: u32, term: &mut crate::terminal::Terminal) {
+        let [placement] = term.grid.image_placements.as_slice() else { return };
+        let id = placement.id;
+        let key = image_key(pane, id);
+        if placement.is_virtual || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
+            return;
+        }
+        let Some(image) = term.images.get(id) else { return };
+        let bytes = image.current_frame_data().len();
+        if bytes < 1024 * 1024 { return; }
+        let Some(previous) = term.dirty_image_ids.iter()
+            .filter(|&&old| !term.images.contains(old))
+            .map(|&old| image_key(pane, old))
+            .find(|old| self.textures.get(old).is_some_and(|t|
+                t.bytes == bytes && t.size == (image.width, image.height)))
+        else { return };
+        let mut entry = self.textures.remove(&previous).unwrap();
+        entry.dirty = true;
+        entry.bind(gl, image);
+        unsafe { gl.bind_texture(glow::TEXTURE_2D, None); }
+        self.textures.insert(key, entry);
+        term.dirty_image_ids.remove(&id);
     }
 
     /// Clear draw queue
@@ -383,12 +439,7 @@ impl ImageRenderer {
                 let Some(entry) = self.textures.get_mut(&key) else { continue };
                 self.generation = self.generation.wrapping_add(1);
                 entry.generation = self.generation;
-                gl.bind_texture(glow::TEXTURE_2D, Some(entry.texture));
-                if entry.dirty {
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, image.width as i32, image.height as i32,
-                        glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(image.current_frame_data()));
-                    entry.dirty = false;
-                }
+                entry.bind(gl, image);
                 for (call, quad) in self.draw_queue[batch].iter().zip(vertices.chunks_exact_mut(16)) {
                     let DrawCall { x, y, w, h, u0, v0, u1, v1, .. } = *call;
                     quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,
@@ -406,20 +457,32 @@ impl ImageRenderer {
 
     /// Keep dirtiness until the image is next visible, even across hidden tabs.
     pub fn sync_textures(&mut self, gl: &glow::Context, state: impl Fn(u32, u32) -> Option<bool>) {
+        self.discard_retired(gl);
         self.textures.retain(|&key, entry| {
             if let Some(changed) = state((key >> 32) as u32, key as u32) {
                 entry.dirty |= changed;
                 true
             } else {
-                unsafe { gl.delete_texture(entry.texture); }
+                if self.retired.is_none() {
+                    self.retired = Some(*entry);
+                } else {
+                    unsafe { gl.delete_texture(entry.texture); }
+                }
                 false
             }
         });
     }
 
+    pub fn discard_retired(&mut self, gl: &glow::Context) {
+        if let Some(entry) = self.retired.take() {
+            unsafe { gl.delete_texture(entry.texture); }
+        }
+    }
+
     /// Clear all cached textures (call after GPU state loss, e.g., suspend/resume)
     /// Images will be re-uploaded from terminal's image cache on next render
     pub fn invalidate_all(&mut self, gl: &glow::Context) {
+        self.discard_retired(gl);
         unsafe {
             for entry in self.textures.values() {
                 gl.delete_texture(entry.texture);
@@ -430,7 +493,8 @@ impl ImageRenderer {
     }
 
     /// Release resources
-    pub fn destroy(&self, gl: &glow::Context) {
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        self.discard_retired(gl);
         unsafe {
             for entry in self.textures.values() {
                 gl.delete_texture(entry.texture);

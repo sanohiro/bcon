@@ -1,0 +1,17 @@
+#!/bin/sh
+# Keep pipes and files free of terminal escapes.
+if ! [ -t 1 ] || [ -z "$TERM" ] || [ "$TERM" = dumb ]; then
+    exec ls "$@"
+fi
+
+# bcon also expires the synchronized update after 500 ms on slow walks.
+trap 'printf "\033[?2026l"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+printf '\033[?2026h'
+if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -o64K ls "$@"
+else
+    ls "$@"
+fi

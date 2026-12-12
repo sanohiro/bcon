@@ -294,7 +294,9 @@ impl TabManager {
     pub fn process_all_pty(&mut self, preserve_frames: bool) -> (bool, bool) {
         use std::time::{Duration, Instant};
         const QUANTUM: usize = 4096;
-        let deadline = Instant::now() + Duration::from_millis(2);
+        // Return to the input loop between long PTY bursts, even with
+        // continuous image traffic. A single decoder call can exceed this.
+        let deadline = Instant::now() + Duration::from_millis(1);
         let active_tab = self.active_tab;
         let Some(tab) = self.tabs.get(active_tab) else {
             return (false, false);
@@ -325,12 +327,37 @@ impl TabManager {
                 return true;
             }
             pane.terminal.grid.output_changed = false;
-            let limit = crate::terminal::READ_BUF_SIZE;
+            // Large images arrive as hundreds of short chunks. Keep draining
+            // until the deadline, checking for synchronized updates after
+            // every quantum. A queued peer still gets its turn below.
+            let limit = if pane.terminal.kitty_decoder.is_some() {
+                8 * crate::terminal::READ_BUF_SIZE
+            } else {
+                crate::terminal::READ_BUF_SIZE
+            };
             let mut total = 0;
+            let mut retried = false;
             while total < limit {
-                match pane.terminal.process_pty_output(QUANTUM.min(limit - total)) {
+                // A video frame can contain hundreds of APCs. Drain queued
+                // chunks in a single read while still stopping at sync boundaries.
+                let bytes = if pane.terminal.kitty_decoder.is_some() {
+                    crate::terminal::READ_BUF_SIZE
+                } else {
+                    QUANTUM
+                };
+                match pane.terminal.process_pty_output(bytes.min(limit - total)) {
+                    Ok(0) if !retried && total > 0 && pane.terminal.kitty_decoder.is_some()
+                        && Instant::now() < deadline => {
+                        // A producer can briefly drain its queue between APCs.
+                        // Yield once per gap before polling the entire seat.
+                        std::thread::yield_now();
+                        retried = true;
+                    }
                     Ok(0) => break,
-                    Ok(n) => total += n,
+                    Ok(n) => {
+                        retried = false;
+                        total += n;
+                    }
                     Err(e) => {
                         log::warn!("PTY read error for pane {:?}: {}", pane.id, e);
                         break;

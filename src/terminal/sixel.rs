@@ -382,7 +382,15 @@ impl SixelDecoder {
             return;
         }
 
-        let target_w = new_w.max(self.width).min(MAX_IMAGE_DIMENSION);
+        // With no raster header a single band can grow one pixel at a time.
+        // Pad the stride only while it fits even at maximum height. Padding
+        // must never make a later, otherwise valid band exceed the byte cap.
+        let safe_stride = (MAX_PIXEL_BUFFER_SIZE / 4 / MAX_IMAGE_DIMENSION as usize) as u32;
+        let target_w = if new_w > self.width && self.width > 0 {
+            new_w.max((self.width * 2).min(safe_stride)).min(MAX_IMAGE_DIMENSION)
+        } else {
+            new_w.max(self.width).min(MAX_IMAGE_DIMENSION)
+        };
         let target_h = new_h.max(self.height).min(MAX_IMAGE_DIMENSION);
 
         // Check total buffer size (use checked_mul to prevent overflow)
@@ -397,7 +405,10 @@ impl SixelDecoder {
             }
         }
 
-        if self.width == 0 {
+        if self.width == target_w {
+            self.pixels.resize((target_w * target_h) as usize, HOLE);
+            self.height = target_h;
+        } else if self.width == 0 {
             // Initialize
             self.width = target_w;
             self.height = target_h;
@@ -458,12 +469,23 @@ impl SixelDecoder {
         let mut data = Vec::with_capacity(rgba_size);
         for row in 0..src_h {
             let start = (row * self.width) as usize;
-            let line: Vec<u8> = self.pixels[start..start + src_w as usize]
-                .iter()
-                .flat_map(|&idx| std::iter::repeat_n(rgba(idx), pix_h as usize).flatten())
-                .collect();
-            for _ in 0..pix_v {
-                data.extend_from_slice(&line);
+            let line_start = data.len();
+            let indices = &self.pixels[start..start + src_w as usize];
+            if pix_h == 1 {
+                for &idx in indices {
+                    data.extend_from_slice(&rgba(idx));
+                }
+            } else {
+                for &idx in indices {
+                    let pixel = rgba(idx);
+                    for _ in 0..pix_h {
+                        data.extend_from_slice(&pixel);
+                    }
+                }
+            }
+            let line_end = data.len();
+            for _ in 1..pix_v {
+                data.extend_from_within(line_start..line_end);
             }
         }
 
@@ -601,6 +623,50 @@ mod tests {
         let mut decoder = SixelDecoder::with_params(params);
         data.iter().for_each(|&b| decoder.push(b));
         decoder.finish(1).unwrap()
+    }
+
+    #[test]
+    #[ignore = "Sixel decode timing"]
+    fn bench_sixel_decode() {
+        for (width, height) in [(640, 360), (1000, 564), (1920, 1080)] {
+            let mut body = Vec::new();
+            for _ in 0..height / 6 {
+                for color in 1..=4 {
+                    body.extend_from_slice(format!("#{color}").as_bytes());
+                    body.extend((0..width).map(|x| (63 + (x * 13 + color * 17) % 64) as u8));
+                    body.push(b'$');
+                }
+                body.extend_from_slice(b"#5~-");
+            }
+            let reference = decode(&[0, 1], &body);
+            assert_eq!((reference.width, reference.height), (width, height));
+            for declared in [false, true] {
+                let mut bytes = if declared {
+                    format!("\"1;1;{width};{height}").into_bytes()
+                } else {
+                    Vec::new()
+                };
+                bytes.extend_from_slice(&body);
+                let mut times = Vec::new();
+                for _ in 0..9 {
+                    let start = std::time::Instant::now();
+                    let image = decode(&[0, 1], &bytes);
+                    times.push(start.elapsed());
+                    assert_eq!(image.data, reference.data);
+                }
+                times.sort_unstable();
+                eprintln!("{width}x{height} declared={declared} median {:?}", times[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_stride_and_band_growth_match_preallocated_raster() {
+        let body = b"#1~~~~~-$#2!3~??~-$#3!11~";
+        let grown = decode(&[0, 1], body);
+        let declared = decode(&[0, 1], &[&b"\"1;1;11;18"[..], body].concat());
+        assert_eq!((grown.width, grown.height), (11, 18));
+        assert_eq!(grown.data, declared.data);
     }
 
     #[test]

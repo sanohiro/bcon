@@ -2235,6 +2235,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Set when input will likely be echoed: render once the echo is in, or
     // at this deadline, rather than present a frame without it first.
     let mut echo_wait_until: Option<Instant> = None;
+    let mut scroll_batch_until: Option<Instant> = None;
     let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
@@ -2842,6 +2843,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let mut had_input = false;
         // Read TTY stdin keyboard input and forward to PTY
         // Skip if evdev keyboard is available (prevent double input)
         if evdev_keyboard.is_none() {
@@ -2849,6 +2851,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 match kb.read(&mut key_buf) {
                     Ok(0) => {}
                     Ok(n) => {
+                        had_input = true;
                         term.scroll_to_bottom();
                         if term.write_to_pty(&key_buf[..n]).is_ok() && key_buf[..n].contains(&0x16) {
                             term.note_paste_key();
@@ -2868,6 +2871,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 evdev_kb.process_raw_events(&mut pending_input);
             }
             if !pending_input.is_empty() {
+                had_input = true;
                 if let Some(state) = ime_states.get_mut(&current_active_pid) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
                     if state.client.is_some() && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
@@ -3948,11 +3952,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let candidate_state = &overlay.candidates;
 
         // Process PTY output for all panes in all tabs (prevents buffer overflow)
+        let previous_scroll = tab_mgr.active_terminal().grid.scrollback_total();
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none());
         // Update tab title from active pane's window title (OSC 0/2)
-        let new_title = tab_mgr.active_tab().active_pane().terminal.grid.window_title.clone();
-        if let Some(title) = new_title {
-            tab_mgr.active_tab_mut().title = title;
+        let tab = tab_mgr.active_tab_mut();
+        if let Some(title) = tab.active_pane().terminal.grid.window_title.as_ref() {
+            if tab.title != *title {
+                tab.title = title.clone();
+            }
         }
         let term = tab_mgr.active_terminal_mut();
 
@@ -4071,6 +4078,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
             if scanout.deadline().is_none() { latency::flip_done(); }
         }
+        let awaiting_echo = echo_wait_until.is_some();
         // Another reason to draw, or the echo itself, ends the wait for it.
         if echo_wait_until.is_some_and(|at| needs_redraw || Instant::now() >= at) {
             echo_wait_until = None;
@@ -4082,7 +4090,45 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             None
         };
-        if !needs_redraw || present_retry.is_some() || scanout.deadline().is_some() || paste_poll.is_some() {
+        // A producer can briefly drain the PTY between writes. After at
+        // least a screenful of scrolling, give it one poll tick to resume.
+        // Poll input and display events too, and never defer a user action.
+        let scrolled = focused.grid.scrollback_total().saturating_sub(previous_scroll);
+        let mut scroll_poll = None;
+        if visible_changed && !had_input && !awaiting_echo && scrolled > 0
+            && !focused.grid.frame_complete && !focused.is_synchronized_update()
+            && focused.grid.image_placements.is_empty()
+        {
+            let full_screen = scrolled >= focused.grid.rows() as u64;
+            let queued = focused.has_buffered_output()
+                || terminal::pty::fd_has_unread_bytes(focused.pty_fd());
+            if (queued || full_screen) && tab_mgr.active_tab().panes.len() == 1 {
+                let now = Instant::now();
+                let until = *scroll_batch_until.get_or_insert_with(|| {
+                    let hz = display_config.mode.vrefresh().max(1) as u64;
+                    now + Duration::from_micros((1_000_000 / hz).min(12_000))
+                });
+                if now < until {
+                    scroll_poll = Some(if queued { now } else {
+                        until.min(now + Duration::from_millis(1))
+                    });
+                }
+            }
+        }
+        // Overlap a large image upload with the previous flip. Only a
+        // complete, single-image frame is stable until the next draw.
+        if scanout.deadline().is_some() && drm_master_held && visible_changed
+            && !had_input && present_retry.is_none() && tab_mgr.active_tab().pane_count() == 1
+        {
+            let pane = tab_mgr.active_tab_mut().active_pane_mut();
+            let term = &mut pane.terminal;
+            if term.grid.frame_complete && !term.is_synchronized_update() {
+                image_renderer.stage_replacement(gl, pane.id.0, term);
+            }
+        }
+        if !needs_redraw || present_retry.is_some() || scanout.deadline().is_some()
+            || paste_poll.is_some() || scroll_poll.is_some()
+        {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
                 break;
@@ -4114,7 +4160,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none());
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [scanout.deadline(), present_retry, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+            for when in [scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }
@@ -4133,6 +4179,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             wait_for_activity(&mut idle_fds, deadline);
             continue;
         }
+        scroll_batch_until = None;
         needs_redraw = false;
         latency::frame_start();
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
@@ -7082,6 +7129,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
+        image_renderer.discard_retired(gl);
         // Retry once on a fresh atlas even if the cursor is steady.
         if !recycled_atlas && (glyph_atlas.is_full() || emoji_atlas.is_full()) { needs_redraw = true; }
 
