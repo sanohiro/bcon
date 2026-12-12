@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export BCON_COMPARE=1
+exec "$(dirname "$0")/test" "$@"

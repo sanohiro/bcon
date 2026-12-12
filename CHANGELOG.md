@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Headless QEMU tests drive applications, compare screenshots, measure visible latency and check video counters and stereo HDA output. GPU capture via virgl and a separate mpv test patch are optional.
+- `scripts/bdir` buffers directory listings and requests synchronized display updates on a terminal.
 - Kitty graphics: indexed-color images (`f=8`, `f=16`). They are drawn with the terminal palette and follow palette changes (OSC 4/10/11/12).
 - Kitty graphics: feature queries (`a=q,e=<action>`) report the keys bcon supports.
 - Kitty graphics: partial reads of files and shared memory with the `S` (size) and `O` (offset) keys.
@@ -19,12 +21,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Update character widths and emoji data to Unicode 18.0. Symbols such as ☰ now occupy two columns.
+- Move compact text rows into scrollback, parse common ASCII and Japanese text in runs and batch scrolling while polling for input.
+- Overlap GBM, font and input setup. On an active display, regular user shells can start once the grid size is known. Privileged login still waits for display and input initialization.
+- Load color emoji on demand and grow LCD and emoji textures as glyphs fill the atlas.
+- Decode chunked Kitty RGB as it arrives, reuse storage for shared memory frames and stage large replacements during pending display flips. Use SIMD for Base64 and supported RGB conversions.
+- Reuse storage while growing Sixel images and expand palette indices directly into the output buffer.
 - Faster rendering and input: scrolling rotates rows instead of moving the cell buffer; mouse motion is reported only when the cell changes; selection drags, focus changes and off-screen image animations redraw only what changed; shaped rows are kept across cache resets.
 - Typed characters are drawn in the same frame as their echo instead of one frame later (bcon waits up to 4 ms for the echo).
 - After a page-flip timeout, bcon uses synchronous modesets for 5 seconds and then resumes page flips, instead of staying on the slower modesets for the rest of the session. Only three consecutive timeouts disable page flips.
 
 ### Fixed
 
+- Redraw the affected row when a combining mark or emoji sequence arrives across frame boundaries.
+- Erase LCD glyph fringes in the left and right margins when redrawing rows in a single pane.
+- Handle mpv Kitty shared memory frames with `m=1` when remote transfers are enabled.
 - Images: a new Sixel or Kitty image is drawn right away even when nothing is printed after it (yazi's Sixel preview stayed invisible).
 - Images: rows uncovered when an image is dropped by a region scroll, a re-transmit or `ED 3` are redrawn. Images sent without `i=`/`I=` are freed once their last placement is gone.
 - The pending wrap at the last column is cancelled before cursor movement, LF, RI, BS, EL, ECH, DCH and ICH. ICH and DCH no longer split wide characters. ED 3 clears only the scrollback. CHA keeps the row in origin mode; CUU/CUD stop at the scroll margins. Sixel HLS colors use DEC's hue wheel.

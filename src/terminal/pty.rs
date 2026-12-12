@@ -759,6 +759,52 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
+    /// Include terminal setup and exec, but time the first output separately.
+    #[test]
+    #[ignore = "launches a short-lived shell in a real PTY 110 times"]
+    fn bench_pty_spawn() -> Result<()> {
+        use std::time::Instant;
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        for round in 0..110 {
+            let start = Instant::now();
+            let pair = open_pty(&Winsize {
+                ws_row: 37, ws_col: 100, ws_xpixel: 1000, ws_ypixel: 740,
+            })?;
+            let opened = start.elapsed();
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", "test -t 0 && test -t 1 && test -t 2 && printf ready"]);
+            unsafe { shell.pre_exec(prepare_child_tty); }
+            let pty = Pty::spawn_command(shell, pair, "xterm-256color", &[])?;
+            let spawned = start.elapsed();
+            let mut marker = [0; 5];
+            let mut n = 0;
+            while n < marker.len() {
+                let mut poll = libc::pollfd {
+                    fd: pty.master_fd(), events: libc::POLLIN, revents: 0,
+                };
+                ensure!(unsafe { libc::poll(&mut poll, 1, 2000) } > 0, "PTY timeout");
+                let got = pty.read(&mut marker[n..])?;
+                ensure!(got > 0, "shell exited before marker");
+                n += got;
+            }
+            let visible = start.elapsed();
+            assert_eq!(marker, *b"ready");
+            let status = waitpid(pty.child_pid, None)?;
+            pty.reaped.set(true);
+            assert_eq!(status, nix::sys::wait::WaitStatus::Exited(pty.child_pid, 0));
+            if round >= 10 {
+                for (times, value) in samples.iter_mut().zip([opened, spawned, visible]) {
+                    times.push(value);
+                }
+            }
+        }
+        for (name, mut times) in ["open", "exec", "first output"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!("{name} from start p50 {:?} p95 {:?}", times[49], times[94]);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires BCON_TEST_USER to name a non-root test account with a login shell"]
     fn authenticated_pane_pty_is_writable_by_its_shell_user() {
@@ -782,6 +828,15 @@ mod tests {
         assert_eq!(meta.gid(), tty_gid);
         if Uid::effective().is_root() {
             assert_eq!(meta.mode() & 0o777, 0o600);
+
+            // login can temporarily reclaim the slave while setting up PAM.
+            // Check writes only once the authenticated user is running.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while pty.logged_in_uid() != Some(user.uid.as_raw()) {
+                assert!(std::time::Instant::now() < deadline, "login did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(std::fs::metadata(&path).unwrap().uid(), user.uid.as_raw());
         }
 
         let mut writer = Command::new("/bin/sh");

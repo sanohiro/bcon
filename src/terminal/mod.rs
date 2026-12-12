@@ -461,6 +461,8 @@ pub struct ImageRegistry {
     /// Images no client can name again (Sixel, Kitty without i=/I=).
     /// They are freed once their last placement is gone.
     unnamed: std::collections::HashSet<u32>,
+    /// One superseded anonymous shared-memory frame, bounded to 8 MiB.
+    video_spare: Vec<u8>,
     /// Insertion counter, to find the newest image with a given number
     seq: u64,
     /// Images that had a placement at the end of the last output batch.
@@ -483,6 +485,7 @@ impl ImageRegistry {
             next_id: 1,
             total_bytes: 0,
             unnamed: Default::default(),
+            video_spare: Vec::new(),
             seq: 0,
             placed: Default::default(),
         }
@@ -689,6 +692,7 @@ impl ImageRegistry {
     /// Remove all images
     pub fn clear(&mut self) {
         self.images.clear();
+        self.video_spare = Vec::new();
         self.unnamed.clear();
         self.total_bytes = 0;
     }
@@ -1074,15 +1078,18 @@ impl Terminal {
         self.grid.frame_complete = false;
         if self.pending_output.is_empty() {
             let limit = budget.min(self.read_buf.len());
-            let count = self.pty.read(&mut self.read_buf[..limit])?;
+            let count = crate::latency::video(crate::latency::VideoStage::Read, || {
+                self.pty.read(&mut self.read_buf[..limit])
+            })?;
             self.pending_output = 0..count;
         }
         let start = self.pending_output.start;
         let end = self.pending_output.end.min(start.saturating_add(budget));
         if start == end { return Ok(0); }
         let range = start..end;
+        let bytes = &self.read_buf[range.clone()];
         let needs_slow = !matches!(self.apc_state, ApcState::Normal)
-            || self.read_buf[range.clone()].windows(2).any(|p| p[0] == 0x1b && matches!(p[1], b'_' | b'P' | b']'));
+            || memchr::memchr_iter(0x1b, bytes).any(|i| matches!(bytes.get(i + 1), Some(b'_' | b'P' | b']')));
         let previous_total = self.grid.scrollback_total();
         let consumed = if needs_slow {
             self.process_pty_output_slow(range)
@@ -1172,10 +1179,36 @@ impl Terminal {
         );
 
         let mut next = range.start;
-        for &byte in &self.read_buf[range] {
+        while next < range.end {
+            let byte = self.read_buf[next];
+            performer.printed = false;
             self.vt_parser.advance(&mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
+            // VTE returns to ground after print, including a complete UTF-8
+            // scalar. A CRLF in ground stays in ground. Keep all other
+            // controls and split pairs on the parser path.
+            if performer.printed {
+                while next < range.end {
+                    let bytes = &self.read_buf[next..range.end];
+                    let len = match bytes[0] {
+                        b'\r' if bytes.get(1) == Some(&b'\n') => {
+                            performer.grid.carriage_return();
+                            performer.grid.linefeed();
+                            if performer.grid.modes.linefeed_newline {
+                                performer.grid.carriage_return();
+                            }
+                            2
+                        }
+                        b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
+                        0xe3..=0xe9 => performer.grid.put_wide_prefix(bytes),
+                        0xe2 | 0xf0 => performer.grid.put_emoji_prefix(bytes),
+                        _ => break,
+                    };
+                    if len == 0 { break; }
+                    next += len;
+                }
+            }
         }
 
         drop(performer);
@@ -1209,9 +1242,21 @@ impl Terminal {
         let mut i = range.start;
         while i < n && !self.grid.frame_complete {
             if matches!(self.apc_state, ApcState::Normal) && self.read_buf[i] != 0x1b {
-                let end = self.read_buf[i..n].iter().position(|&b| b == 0x1b).map_or(n, |offset| i+offset);
+                let end = memchr::memchr(0x1b, &self.read_buf[i..n]).map_or(n, |offset| i+offset);
                 i = self.process_vte_range(i..end);
                 continue;
+            }
+            // Copy the printable portion of an APC in one pass. Leave
+            // ESC, CAN, SUB and C1 ST to the state machine below, including
+            // when a terminator straddles two PTY reads.
+            if matches!(self.apc_state, ApcState::InApc) {
+                let data = &self.read_buf[i..n];
+                let end = memchr::memchr3(0x1b, 0x18, 0x1a, data).unwrap_or(data.len());
+                let end = memchr::memchr(0x9c, &data[..end]).unwrap_or(end);
+                let room = MAX_APC_BUFFER_SIZE.saturating_sub(self.apc_buffer.len());
+                self.apc_buffer.extend_from_slice(&data[..end.min(room)]);
+                i += end;
+                if i == n { break; }
             }
             // Fast inner loop for sixel data: skip the outer match entirely
             // and scan for ESC (DCS terminator) in bulk.
@@ -1466,7 +1511,6 @@ impl Terminal {
 
     /// Process APC sequence
     fn process_apc(&mut self) {
-        self.grid.output_changed = true;
         self.finish_reset();
         // Kitty graphics: ESC _ G ... ST
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
@@ -1480,7 +1524,7 @@ impl Terminal {
         // during a chunked transfer is a command of its own, not the next
         // chunk. A delete aborts the transfer (spec); the others run on
         // their own and the transfer resumes afterwards.
-        let suspended = match self.kitty_decoder.as_ref().and(kitty::standalone_action(payload)) {
+        let suspended = match self.kitty_decoder.as_ref().and_then(|_| kitty::standalone_action(payload)) {
             Some('d') => {
                 self.kitty_decoder = None;
                 None
@@ -1495,6 +1539,9 @@ impl Terminal {
             self.write_response(&resp);
         }
         if done {
+            // Partially transferred images have no visible state. Preserve
+            // any redraw already requested by text or other commands.
+            self.grid.output_changed = true;
             self.finish_kitty_decode();
         }
         if suspended.is_some() {
@@ -1591,6 +1638,7 @@ impl Terminal {
 
         match action {
             KittyAction::Delete => {
+                self.images.video_spare = Vec::new();
                 // Default delete target is 'a' (all) per Kitty Graphics spec
                 let target = params.delete_target.unwrap_or('a');
                 let free_data = target.is_uppercase();
@@ -1716,7 +1764,10 @@ impl Terminal {
             | KittyAction::Animation => {
                 let pty = &self.pty;
                 let slot = &mut self.image_opener;
-                match decoder.finish(id, self.allow_kitty_remote, |path| {
+                let recycle = params.transmission == kitty::KittyTransmission::SharedMemory
+                    && params.format == kitty::KittyFormat::Rgb && !client_requested_response;
+                let spare = std::mem::take(&mut self.images.video_spare);
+                match decoder.finish(id, self.allow_kitty_remote, spare, |path| {
                     let uid = if nix::unistd::Uid::effective().is_root() {
                         pty.logged_in_uid()
                     } else {
@@ -1738,6 +1789,7 @@ impl Terminal {
                             client_requested_response,
                             reply,
                             number,
+                            recycle,
                             &spec,
                         );
                     }
@@ -1952,6 +2004,7 @@ impl Terminal {
         client_requested_response: bool,
         reply: kitty::ReplyKeys,
         number: u32,
+        recycle: bool,
         spec: &KittyPlacement,
     ) {
         use kitty::{KittyAction, KittyDecodeResult};
@@ -2001,7 +2054,17 @@ impl Terminal {
                         // frame (critical under `mpv --vo=kitty`-style streaming).
                         Ok(superseded) => {
                             for old_id in superseded {
-                                self.images.remove(old_id);
+                                if let Some(old) = self.images.remove(old_id) {
+                                    if recycle && old.data.capacity() <= 8 * 1024 * 1024 {
+                                        self.images.video_spare = old.data;
+                                        // Preserve one complete shared-memory video frame
+                                        // while waiting for the preceding page flip. A
+                                        // synchronized update owns its own boundary.
+                                        if !self.grid.synchronized_update() {
+                                            self.grid.frame_complete = true;
+                                        }
+                                    }
+                                }
                                 self.dirty_image_ids.insert(old_id);
                             }
                         }
@@ -2670,12 +2733,7 @@ impl Terminal {
         if display_row < scrollback_rows_shown {
             // Fetch from scrollback
             let sb_idx = total_scrollback - self.scroll_offset + display_row;
-            if let Some(row) = self.grid.scrollback_row(sb_idx) {
-                if col < row.len() {
-                    return &row[col];
-                }
-            }
-            return Cell::empty_ref();
+            return self.grid.history_cell(sb_idx, col).unwrap_or_else(|| Cell::empty_ref());
         }
 
         // Fetch from grid row
@@ -3327,6 +3385,69 @@ mod animation_tests {
     }
 
     #[test]
+    fn printable_runs_match_bytewise_vte() {
+        let data = concat!(
+            "\x1b[20hzero\r\n\r\none\r\n\x1b[20ltwo\r\nthree\r\nplain row\r\n",
+            "日本語の表示。カナ漢字\x1b[2b\r\n全角か\u{3099}字\r\n",
+            "漢字🇯🇵👩‍💻❤️\r\n\x1b[32m色付き文字\x1b[m\r\n",
+            "あいうえお\r\x1b[2G追記\r\n漢字\u{fe0f}文字\r\n",
+            "a ✅ b 👩‍💻 c 🇯🇵 d ❤️ \x1b[2b\r\n",
+            "a 🇯🇵🇩🇪🇨 🇺 🏽 👍🏽 🧑‍🧑‍🧒 👨‍⚕️\r\n",
+            "abc日本語\rABCDEFGHIJK\x1b[2b\r\n",
+            "\x1b[1;31;4:3;58;5;9mstyled text\x1b[m\r\n",
+            "\x1b]8;;https://example.org\x1b\\link text\x1b]8;;\x07",
+            "\x1b(0lqqqqk\x1b(B\r\n\x1b[4hinsert\x1b[4l",
+            "👩‍💻1234e\u{301}plain\x1b[?7lmore-than-one-row\x1b[?7h",
+            "\x1b]2;not printed\x07\x1bP$qm\x1b\\end",
+        );
+        let mut reference = Terminal::new(10, 4).unwrap();
+        for byte in data.as_bytes() {
+            // Force the reference row into full cells before each write.
+            let _ = reference.grid.screen_row(reference.grid.cursor_row);
+            feed_output(&mut reference, std::slice::from_ref(byte));
+        }
+        for size in [2, 3, 7, 10, 33, data.len()] {
+            let mut actual = Terminal::new(10, 4).unwrap();
+            for chunk in data.as_bytes().chunks(size) {
+                feed_output(&mut actual, chunk);
+            }
+            let snapshot = |grid: &Grid| {
+                let mut rows = Vec::new();
+                for row in 0..grid.scrollback_len() {
+                    rows.push(format!("{:?}", grid.scrollback_row(row).unwrap()));
+                }
+                for row in 0..grid.rows() {
+                    rows.push(format!("{:?}", grid.screen_row(row)));
+                }
+                (grid.cursor_row, grid.cursor_col, rows)
+            };
+            assert_eq!(snapshot(&actual.grid), snapshot(&reference.grid), "chunk {size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "local throughput measurement, run with --release --ignored --nocapture"]
+    fn bench_terminal_scroll() {
+        for (kind, line) in [
+            ("blank", String::new()),
+            ("ascii", "x".repeat(70)),
+            ("cjk", "日本語の表示と入力を確認する。コンソールで開発中です。 Rust".into()),
+            ("emoji", "build ✅  開発 👩‍💻  🇯🇵  ❤️  ".to_owned() + &"output ".repeat(4)),
+        ] {
+            let mut term = Terminal::new(100, 37).unwrap();
+            let data = format!("{}\r\n", line).repeat(10000);
+            for iteration in 1..=3 {
+                let start = std::time::Instant::now();
+                for chunk in data.as_bytes().chunks(4096) {
+                    feed_output(&mut term, chunk);
+                }
+                eprintln!("{kind}, batch {iteration}: {:?}", start.elapsed());
+            }
+            assert_eq!(term.grid.scrollback_total(), 30000 - 36);
+        }
+    }
+
+    #[test]
     fn read_only_pty_output_does_not_request_a_frame() {
         let mut term = Terminal::new(8, 4).unwrap();
         term.grid.output_changed = false;
@@ -3359,6 +3480,37 @@ mod animation_tests {
         assert!(tabs.process_all_pty(true).1);
         assert_eq!(tabs.active_terminal().grid.cursor_col, 2);
         assert!(!tabs.active_terminal().has_buffered_output());
+    }
+
+    #[test]
+    fn redraw_only_after_final_kitty_chunk() {
+        let mut term = Terminal::new(10, 4).unwrap();
+        term.set_cell_size(10, 20);
+        feed_output(&mut term, b"\x1b[?25l\x1b[3;1H");
+        term.grid.output_changed = false;
+        // mpv repeats an absolute cursor position before each frame.
+        feed_output(&mut term, b"\x1b[3;0f");
+        feed_output(&mut term, b"\x1b_Ga=T,i=42,s=2,v=1,f=24,m=1,q=2;/wAA\x1b");
+        feed_output(&mut term, b"\\");
+        assert!(!term.grid.output_changed);
+        assert!(term.grid.image_placements.is_empty());
+        feed_output(&mut term, b"\x1b_Gm=0;AAD/\x9c");
+        assert!(term.grid.output_changed);
+        assert_eq!(term.grid.image_placements.len(), 1);
+        feed_output(&mut term, b"text\x1b_Gm=1;AAAA\x1b\\");
+        assert!(term.grid.output_changed);
+    }
+
+    #[test]
+    fn apc_bulk_copy_stops_at_cancel_and_substitute() {
+        for cancel in [0x18, 0x1a] {
+            let mut term = Terminal::new(10, 4).unwrap();
+            let mut data = b"\x1b_Ga=T,f=24,s=1,v=1;/wAA".to_vec();
+            data.extend([cancel, b'Z']);
+            feed_output(&mut term, &data);
+            assert!(term.grid.image_placements.is_empty());
+            assert_eq!(term.grid.cell(0, 0).ch(), 'Z');
+        }
     }
 
     #[test]
@@ -4161,6 +4313,31 @@ mod review_regression_tests {
         assert!(t.active_progress.is_none());
     }
 
+
+    #[test]
+    fn kana_mark_widths() {
+        // Halfwidth marks take a cell each. Combining marks share the kana's cells.
+        for text in ["ｶﾞ", "ﾊﾟ", "か\u{3099}", "は\u{309A}"] {
+            let t = term(10, 3, format!("{text}x").as_bytes());
+            assert_eq!(t.grid.cell(0, 2).ch(), 'x', "{text}");
+            assert_eq!(t.grid.cursor_col, 3);
+        }
+    }
+
+    #[test]
+    fn unicode_18_cell_widths() {
+        // Trigram, CJK stroke, Jurchen, Jurchen radical and lighthouse.
+        for ch in ['\u{2630}', '\u{31E5}', '\u{18E00}', '\u{191A0}', '\u{1F6D9}'] {
+            let t = term(10, 3, format!("{ch}x").as_bytes());
+            assert_eq!(t.grid.cell(0, 0).width, 2, "{ch:?}");
+            assert_eq!(t.grid.cell(0, 1).width, 0);
+            assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+            assert_eq!(t.grid.cursor_col, 3);
+        }
+        let t = term(10, 3, "\u{1FAF9}\u{1F3FD}x".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1FAF9}\u{1F3FD}");
+        assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+    }
 
     #[test]
     fn emoji_widths_and_sequences() {

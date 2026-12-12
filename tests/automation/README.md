@@ -1,14 +1,409 @@
 # Real-VT application testing
 
-Status: environment probe and temporary keyboard bridge implemented. The full
-application runner and screenshot collection are not implemented yet.
-This infrastructure lives outside bcon's renderer. The goal is repeatable
-application checks using real input and rendered frames on Linux, either in a
-Parallels VM or on physical hardware.
+## Headless QEMU regression tests
 
-## Operating model
+On an x86-64 Linux host (including WSL2), install the
+[build dependencies](../../docs/installation.md) for bcon and the following tools. The host binary must run on Debian 13 amd64.
+The guest uses its own VT, virtual GPU and input devices. KVM is optional.
+Run these commands from the repository root.
 
-The user connects to the Linux test machine over SSH and starts Codex there.
+```sh
+sudo apt install qemu-system-x86 qemu-utils genisoimage openssh-client curl binutils python3-pil npm
+tests/automation/qemu/test
+tests/automation/qemu/test --only geometry unicode ime events mouse wheel touchpad history
+tests/automation/qemu/test --only yazi lazygit zellij video lazyvim
+tests/automation/qemu/test --guest-unit
+```
+
+Use `tests/automation/qemu/check` to run the short suites in sequence.
+It runs Rust and fixture tests, the PTY launch benchmark, GPU checks,
+seat ownership, app operations, four-terminal comparisons, startup,
+video, mixed workloads and stage profiling. It selects D3D12 when the WSL
+GPU and driver are available. For a subset, list groups in execution order,
+for example `tests/automation/qemu/check unit apps functional`. Use
+`--help` for group names. Set `BCON_PIXEL_BASELINE` to a reviewed
+comparison directory to include RGB comparison after the functional group.
+Each invocation writes logs and `status.tsv` under `work/qemu/check-*`.
+It continues after a failed group, then exits nonzero if any command
+failed. A successful timing command means the measurement completed.
+Check the frame counts, gaps, errors and timing distributions separately.
+
+The optional `--guest-unit` run builds the Rust test binary and exercises
+PTY ownership both as the tester and through login as guest root. It also
+opens a libseat session on the guest VT. No host root login is involved.
+
+The launcher automatically prepares missing images on the first run. If the
+agent predates the user's addition to the kvm group, it uses `sg kvm` for this
+invocation. Otherwise QEMU can fall back to TCG. Check the `kvm` field in the
+result to identify the accelerator. Preparation downloads and checks the Debian generic cloud image, creates a local
+SSH key and installs guest packages once. The application layer adds Noto CJK
+and color emoji, Fcitx5 with Mozc, Chromium Headless Shell, casty, the editors
+and CLI tools. First preparation needs network access. Application and plugin
+versions can change across fresh preparations. The launcher also caches and verifies the checksum of DejaVuSansM Nerd Font Mono 3.4.0. The cached guest runs offline. Keep the ignored `work/qemu/` directory
+private and in place. The base disk references the downloaded image by absolute
+path. The disposable tester account has passwordless guest sudo. Run only one
+preparation at a time. If using a local toolchain, the launcher can source
+`work/qemu/env` to set its paths. Use the same environment for preparation.
+
+The launcher builds the current checkout with `cargo build --locked`, strips a
+copy for transfer and boots a new overlay. QEMU forwards a random loopback port
+to SSH and restricts outbound networking during tests. A guest-only getty signs
+in on tty2, starts rootless bcon through logind and runs `worker.py` in its PTY.
+QMP injects real virtual device events and captures the virtual display.
+The runner waits for visible changes, checks the foreground VT and bcon PID,
+and stops on the first failure. Each run prints its own directory containing
+PNG frames, serial and QEMU logs, bcon logs when available and `result.json`.
+A nonzero exit means the run failed. The overlay is discarded on exit.
+
+Open `index.html` in the run directory for an ordered gallery of the actual
+frames. Click any image for the full resolution. `screen.py` checks the pinned
+1024×768 display, 8 px margins and 10×20 cells. It reads selected words by
+comparing cell pixels against the normal and bold alphabet and Japanese glyphs
+drawn at startup. It checks line and image geometry independently. If a font
+or layout changes intentionally, review the frames before adjusting a check.
+
+| Cases | Actions and assertions |
+| --- | --- |
+| `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data. |
+| `geometry`, `unicode` | Check full strokes, intersections and blank interiors of a box grid, block quadrants, Japanese text and color emoji. |
+| `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. |
+| `mouse`, `wheel`, `touchpad` | Select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
+| `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
+| `ime`, `bash`, `zsh` | Type nihongo, verify にほんご and 日本語 at the insertion cell, check cancellation and commit, echo Japanese in both shells and check OSC 133 hooks on command failure. |
+| `nvim`, `lazyvim`, `emacs`, `doom` | Split a 62-line document, search for an off-screen target, close the split, edit, undo, compose Japanese at the insertion point, save and compare the entire file. |
+| `tmux`, `nvim52` | Set the clipboard with OSC 52 through the application and check a real paste. |
+| `link`, `rg`, `delta` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
+| `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check red/blue image regions and order from img2sixel, raw Kitty, Chafa and timg. |
+| `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview and return to the first image. |
+| `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, split the terminal, run a command in the right pane and close it. |
+| `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions and their seam. |
+| `casty` | Click an input on a local page, submit a form, verify the HTTP request, go back and forward and check the displayed page colors. |
+| `ucs` | Save the ucs-detect wide-character sample to `width.json`. Any difference from the guest's wcwidth tables fails the case. |
+
+The guest creates a temporary Linux uinput touchpad for libinput. No host
+input device or host root access is needed. LazyVim uses its starter with
+the Lua fuzzy matcher and online tool installation disabled. Doom uses the
+Doom UI, Evil and default bindings with exit confirmation disabled.
+The gallery is useful for spotting problems outside the assertions, including
+decorations, transient artifacts and glyphs outside the fixtures.
+
+To add a regression, register a name in `CASES`, add the foreground fixture to
+`worker.py` and its input and assertions to `Guest.case` in `run.py`. Signal
+readiness once the fixture can consume input. Assert an observable result before
+returning to the green ready marker. Keep application downloads in preparation.
+Software rendering is suitable for these functional checks. Measure GPU performance,
+flicker and physical monitor behavior separately on hardware.
+
+## GPU rendering in a headless guest
+
+The optional virgl path needs a C compiler, SDL2 and OpenGL development
+headers, QEMU SDL and OpenGL modules matching the QEMU executable, Mesa
+and virglrenderer. On Debian the additional packages include
+`libsdl2-dev libgl-dev qemu-system-gui libvirglrenderer1` and, on versions
+that package the modules separately, `qemu-system-modules-opengl`.
+When using a local Debian amd64 QEMU with `QEMU_MODULE_DIR`, matching
+packages can also be extracted with `dpkg-deb -x` into `work/qemu/gl`.
+WSL2 needs `/dev/dxg`, Mesa D3D12 and the WSL libraries in `/usr/lib/wsl/lib`.
+
+```sh
+tests/automation/qemu/compare --term bcon --virgl --functional
+tests/automation/qemu/compare --term bcon --virgl --only listing buffered bdir typing click play30
+tests/automation/qemu/compare --term bcon --virgl --only shm30
+```
+
+Run all three with `tests/automation/qemu/check virgl`. This group is
+opt-in because the host needs a supported GPU and matching modules.
+
+The guest runs bcon on virtio-vga-gl. Only the QEMU process uses the
+offscreen SDL driver and the capture library compiled in its temporary
+directory. QMP sends input. With no QMP software surface, the library
+reads the fixed-size GL scanout on each swap. Functional cases publish
+complete PPM frames. Numbered video cases record an RGBA scanline with
+a host monotonic timestamp per swap and retain periodic full frames.
+The scanline crosses the embedded counter and its bitwise complement.
+A missing counter cannot be inferred from the player's drop statistics.
+For virgl video, sample intervals in the report are swap intervals.
+Check the host renderer in `qemu.log` and the guest renderer
+in `result.json`. The runner rejects missing virgl and known software
+fallbacks. GPU readback, file writes and polling add latency. Keep these
+measurements separate from the default software comparison and native DRM.
+
+### Checking 60 fps and audio
+
+```sh
+tests/automation/qemu/check motion
+tests/automation/qemu/compare --term bcon --virgl --only hda60 --require-playback
+tests/automation/qemu/compare --term bcon --virgl --only shm60 --mpv-shm-fix --require-playback
+tests/automation/qemu/compare --term bcon --virgl --only shmhd60 shmfullhd60 --mpv-shm-fix
+```
+
+The optional `motion` group includes the direct and shared 60 fps cases.
+It deliberately fails when the target is missed. `--require-playback`
+requires every counter in order, no mpv decoder or output drops, no
+Kitty decode errors, no gap over two frame periods and a measured
+first-to-last duration within two periods of the source. Without this
+flag, inspect `complete`, `seen`, `max_gap_ms`, player counters and
+`kitty_errors` in the report. Use `--repeat` for independent strict runs.
+Avoid concurrent VMs and compilation when measuring timing.
+
+`hda60` uses stock mpv with 640×360 Kitty output and ALSA. Four 10 ms
+pulses start on frames 0, 60, 120 and 180. The guest mixer is unmuted
+only on its virtual HDA card. QEMU writes 48 kHz stereo to `audio.wav`
+without sending sound to host speakers. Each channel must contain four
+pulses spaced 1 s ± 10 ms apart. Their first samples must coincide across
+channels. Every pulse needs a matching video frame within ±50 ms. This
+test budget allows three frame periods for the virtual audio path.
+`audio_minus_video_ms` compares observed WAV writes with display swaps.
+Positive values mean later audio. QEMU file buffering, polling and
+readback affect these estimates. They do not measure speaker latency.
+
+`--mpv-shm-fix` tests a separate producer change. It fetches a pinned
+mpv 0.40.0 source archive, applies [the Kitty patch](../../scripts/mpv-kitty-shm.patch)
+and builds inside a disposable Debian guest with network access.
+The resulting test player is cached under `work/qemu/mpv-kitty-*`.
+The report records its SHA-256. The stock guest player, host packages
+and default bcon security settings remain unchanged. Use the flag only
+with shared-memory cases. Omit it to reproduce stock behavior. The
+patched executable is for these isolated tests and is not installed.
+
+## Comparing terminals in the background
+
+See [performance measurements](../../docs/performance.md) for example results,
+tradeoffs and the checks used to assess changes.
+
+The comparison uses a separate GUI layer over the same application disk.
+The launcher builds bcon in release mode. On first use it installs Debian's
+Weston and Kitty, the WezTerm 20240203 stable AppImage and the community
+Ghostty 1.4.0 Debian package from mkasberg/ghostty-ubuntu. Both GitHub
+artifacts have pinned SHA-256 digests in `qemu/gui.py`. Prepare one image
+at a time. Normal runs use offline overlays with no host display or input.
+
+```sh
+# All comparisons, one VM at a time
+tests/automation/qemu/compare
+
+# Parallel functional run, up to four 4 GiB guests
+tests/automation/qemu/compare --functional --jobs 4
+
+# Timing only. For repeated measurements add --repeat 3.
+tests/automation/qemu/compare --bench
+
+# Time input during a 30 Hz Sixel preview and check for both colors
+tests/automation/qemu/compare --term bcon --only preview
+
+# Reuse one terminal and guest for a short memory and playback check
+tests/automation/qemu/compare --term bcon --only mixed small60 --cycles 3
+tests/automation/qemu/compare --term bcon --only idle --cycles 12
+tests/automation/qemu/compare --term bcon kitty --only mixed cjkburst emojiburst --cycles 4
+
+# Inspect mpv frame delivery and pacing on the virtual display
+tests/automation/qemu/compare --playback
+BCON_VIDEO_TIMING=1 tests/automation/qemu/compare --term bcon --only play60 small60
+tests/automation/qemu/compare --term bcon --only hd60 fullhd60
+tests/automation/qemu/compare --term bcon --only shmhd60 shmfullhd60
+tests/automation/qemu/compare --term bcon --only av60
+tests/automation/qemu/compare --term bcon kitty --only small60 --repeat 3
+tests/automation/qemu/compare --term bcon --only kittyload play60 small60
+
+# Isolate shared memory playback in a separate disposable guest
+tests/automation/qemu/compare --term bcon --only shm60
+
+# Start bcon twice in one guest and time the second launch
+tests/automation/qemu/compare --term bcon --warm --only flood
+
+# Narrow a discrepancy to particular terminals and workloads
+tests/automation/qemu/compare --term bcon ghostty --only geometry keys ime
+```
+
+Every terminal gets a fresh VM and the same virtio display (1024×768
+by default, 2048×1152 for HD playback), QMP
+keyboard and mouse, font file and application fixtures. bcon owns the DRM
+seat directly. The other three run on Weston with its DRM backend and
+software GL. WezTerm uses the desktop shell and Alt+Enter after its first
+frame. Kitty and Ghostty use the kiosk shell. The desktop is outside the
+terminal launch measurement. The terminal decides its cell metrics, glyph
+fallbacks and scrollback policy. The test measures the grid from a colored
+strip and calibrates character shapes for each terminal separately.
+
+Open the printed directory's `index.html` to compare PNGs side by side.
+Click a terminal name for its raw data. A difference is specific to this
+configuration. A nonzero status indicates an interrupted run or a bcon
+difference. Use `--strict` to fail on any reference difference as well.
+Review entries require visual inspection. `--repeat` starts a new overlay
+per round, so it tests repeatability and does not measure long-term leaks.
+
+Compare two reviewed `--functional` runs using
+`python3 tests/automation/qemu/pixels.py BASELINE CANDIDATE`. Supply the
+two printed comparison directories. The tool compares bcon's standard
+100×37 grid, skips the ready screens ending in `-after` and fails on a
+missing capture, changed resolution or unexpected RGB differences.
+It reports masks for the LazyVim clock, lazygit commit hash and Zellij
+session title separately. Review both btop captures manually since CPU
+and process data change throughout the screen. Check the application
+assertions even when the images match. Run the counter and comparison
+tests with `python3 -m unittest discover -s tests/automation/qemu`.
+
+- `probe` measures cursor replies after cursor motion, save/restore, margins
+  and alternate screen use. Unicode sequence widths are reported separately.
+  `ucs` compares the guest's wcwidth sample. A width match does not prove a
+  font contains the glyph.
+- `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
+  emoji, Powerline and Braille. `geometry` checks continuous box strokes.
+  `chafa`, `timg` and `sixel` explicitly request Sixel. `video` and `mpv`
+  explicitly request Kitty graphics. A blank frame is specific to that path.
+- `keys` compares key sequences and SGR mouse coordinates against one wheel
+  report per notch. Terminals may scale wheel events. `ime` checks the
+  preedit, conversion and committed text from the same Ctrl+Space sequence.
+  Compositor IME integration and terminal bindings both affect this result.
+- `clipboard`, `tmux` and `nvim52` exercise OSC 52 and compare the actual paste.
+- The editors split a document, search and save. Other apps reuse the guest
+  commands from the bcon suite. The bcon-only suite adds detailed checks for
+  OSC, IME inside editors, character-level layout and simulated touchpads.
+- `--playback` runs mpv with `--vo=kitty`, no audio and no user configuration.
+  A 640×360 YUV clip contains four seconds of numbered frames with a moving
+  bar. Half a second at each end is excluded. `play30` and `play60` let mpv
+  size the output to the terminal at 30 and 60 fps. `small60` requests 640×360
+  at 60 fps for a common output size. Check the measured width in the report.
+  The host decodes a counter and its complement from QMP screenshots. Green
+  marks show unique frames observed. Counts are lower bounds. Gaps measure
+  time between observed changes and include polling jitter. The JSON contains
+  the timestamped counters and polling rate. A successful run requires visible
+  frames and a clean mpv exit. Inspect the counts and gaps for regressions.
+  This measures virtual display delivery, without codec or audio sync load.
+  The mpv Lua probe records the maximum reported video output drops,
+  decoder drops and delayed frames. These counters and the bcon log's
+  Kitty decode count cover the entire five-second clip, including the
+  unnumbered leader and trailer. At 60 fps compare them with 300 frames,
+  while the display counter covers 240. A missing counter is unknown.
+- `BCON_VIDEO_TIMING=1` adds CPU timings to the bcon guest. The gallery
+  shows medians and p95 in microseconds for frames with an image upload.
+  The JSON includes sample counts. Main-thread PTY reads, strict Base64
+  decoding and streaming RGB expansion accumulate between submissions.
+  Upload measures GL calls including transfers before rendering. The
+  `preupload` count tracks timed replacements during pending display flips.
+  This time overlaps upload. Swap includes the buffer lock and
+  submission. Flip ends at the DRM event. Driver work can move between calls
+  and PTY reads can overlap a pending flip. Avoid summing the columns.
+  Rerun without profiling for comparisons.
+- `hd60` and `fullhd60` generate 1280×720 and 1920×1080 YUV input on a
+  2048×1152 virtual display. A width mismatch fails the case. Run the
+  shared-memory variants `shmhd60` and `shmfullhd60` in a separate guest.
+  Compare the QMP sampling interval with the 16.67 ms frame period before
+  interpreting missing counters. Check mpv output drops as well.
+- `av60` supplies five seconds of 48 kHz PCM to mpv's null audio output.
+  The Lua probe samples the audio/video clock offset every 50 ms and
+  records the largest absolute offset in milliseconds. Missing samples
+  fail the check. Speaker and physical display delays remain unmeasured.
+- `--only play60 opostoff60` compares the normal PTY with a trial that
+  disables output post-processing on the guest PTY just for mpv. The
+  worker restores the mode on exit. The normal tests and bcon itself
+  leave the setting alone.
+- `--only shm30` and `--only shm60` add `--vo-kitty-use-shm=yes` to terminal-sized
+  playback at the corresponding frame rate. It enables `security.allow_kitty_remote` only inside the disposable
+  bcon guest and must run separately. Regular tests retain the default policy.
+  Compare `kitty_decodes` with the padded frame count. Inspect `kitty_errors`
+  and its subset `shm_open_errors` for disappearing shared-memory names.
+  mpv can report zero drops even when bcon cannot open every frame.
+- `--cycles N` repeats selected timing cases in the same live terminal.
+  The gallery and `result.json` show the last cycle. The gallery also
+  compares first and last memory samples for each workload. Each completed cycle
+  appends all measurements, cumulative elapsed time and terminal RSS to
+  `cycles.jsonl`. Each record also includes `memory_kib` for each completed
+  workload. The guest reads the terminal process's `smaps_rollup` and
+  its main `[heap]` mapping from `smaps`. `Heap_Size` is the mapped size,
+  `Heap_Rss` counts resident pages and `Heap_AnonHugePages` tracks anonymous
+  huge pages within that mapping. These overlap and exclude separate
+  allocator mappings. Repeat `idle` to check whether huge page promotion
+  raises RSS with a constant heap size even without application traffic. Compare
+  anonymous, file-backed and shared memory PSS separately. These figures
+  exclude other processes such as Weston and mpv.
+  The run stops on a difference. Start with a short run,
+  then increase the count to cover the desired duration. Compare the same
+  point in each cycle after caches and scrollback fill. For cold launches
+  use `--repeat` instead.
+- `--only kittyload` measures 100 key-to-marker times while writing
+  pre-encoded 640×360 red and blue RGB images at up to 60 Hz using direct
+  Kitty transfers. It verifies both colors on the virtual display and
+  records how many images the guest sends per second. The guest checks
+  input between full images, so a key can wait for a pending write.
+  Use `small60` and `play60` to measure distinct frames with mpv.
+- `--only preview` alternates opaque red and blue 640×360 Sixel frames at
+  up to 30 Hz. It samples a separate marker after each of 100 keys and
+  requires both image colors to appear. The rate counts frames sent. It
+  does not measure how many frames became visible.
+- `mixed` records five 10,000-line bursts per workload using ANSI colors,
+  Japanese, then emoji including flags and ZWJ sequences. Each burst ends
+  with a cursor position reply. Compare like workloads across binaries.
+  The final RSS includes scrollback, driver pages and font caches.
+- `cargo test --locked --release --bin bcon bench_pty_spawn -- --ignored --nocapture`
+  runs 10 warmups and 100 measured launches. The three cumulative times
+  cover opening a PTY, starting `/bin/sh -c` with a controlling terminal
+  and reading its first marker. No prompt, GPU or user profile is involved.
+  The comparison report records the release executable size as `binary_bytes`.
+- `--only listing buffered bdir` compares GNU ls, the same command with
+  64 KiB stdout buffering and the repository's synchronized wrapper. All
+  use `-1 --color=never` on 10,000 real files in the C locale. Fixture
+  creation is outside the timed region. Each of 11 QMP keys starts one
+  process. The host compares the visible filename numbers to the final screen,
+  checks every displayed row number including the prompt marker, then
+  verifies earlier numbers with the mouse wheel on the last run.
+  `*_ms` is the median time to the first observed final row pattern.
+  `*_partial` counts runs with an observed intermediate row pattern.
+  Unsampled frames may exist. `*_process_ms` records guest process times.
+  `typing` and `click` separately measure input during continuous output.
+- `--bench` runs sequentially. `startup_ms` uses the guest clock from just
+  before launching the terminal to the Python PTY worker starting.
+  `visible_ms` uses the host clock from signaling the guest over SSH to
+  detecting the first green worker marker anywhere on the QMP display.
+  It includes signaling, the guest timestamp helper and frame polling.
+  The PTY can start while the graphics driver is loading. Use the marker
+  time for first visible output and compare under the same host load.
+  WezTerm goes fullscreen after this measurement. `--warm` first starts
+  bcon with the same worker, waits for it to exit and reuses that guest.
+  Default runs start with a fresh guest, with host caches uncontrolled.
+  RSS and three seconds of idle CPU cover the terminal process only.
+  CPU is relative to one core. `latency` times 100 QMP keystrokes through
+  detection of a changed color strip, including virtual input, application
+  echo, composition and screenshot polling. p95 and p99 use nearest ranks.
+  Each sample starts 70 ms after the previous observation. Refresh phase
+  and polling cadence can affect these numbers. Compare runs under the
+  same settings and use the raw samples in `result.json` to inspect outliers.
+- `typing` and `click` repeat the color test while a scrolling region
+  below the marker receives bursts of 32 lines at up to 120 Hz. Inspect
+  the achieved rows per second alongside each timing. The mouse test
+  measures left button press to visible response. It requires a matching
+  SGR release before the next press. Both tests record 100 samples.
+- `scroll` counts distinct frame markers captured during 120 updates paced
+  at 60 Hz, four new lines per update. This is a lower bound on observed
+  updates. `flood` reports the median of three 10,000-line bursts of 70 ASCII
+  columns. Each burst ends at a cursor-position reply. This includes PTY
+  writes, parsing, scrollback and any intervening draws, but does not wait
+  for final scanout. Compare `rss_kib` with `rss_after_flood_kib` to observe
+  the process memory after the three bursts. History limits vary by terminal.
+  To isolate parsing and history on the host, run
+  `cargo test --release --bin bcon bench_terminal_scroll -- --ignored --nocapture`.
+  To measure Sixel decoding with and without raster dimensions, run
+  `cargo test --locked --release --bin bcon bench_sixel_decode -- --ignored --nocapture`.
+  The test compares every decoded pixel against the reference image.
+
+- `burst` sends a key that triggers the same 10,000 lines followed by a
+  colored marker. The median of 11 key-to-marker times includes the final
+  virtual display update and QMP polling. There is no cursor query.
+- `cjkburst` and `emojiburst` use the Japanese and emoji lines from `mixed`
+  with the same 11 key-to-marker samples. After timing, the last capture
+  is checked across all interior rows. Japanese rows must show the calibrated
+  日本語 glyphs and the expected Rust column. Emoji rows must have color in
+  each of four icon positions and the expected following text position.
+  This detects missing rows, color loss and width drift. Inspect the PNGs
+  to verify individual glyph shapes.
+
+These tests compare entire virtual display paths. Use physical hardware to
+measure input-to-photon latency, GPU efficiency, high refresh rates and tearing.
+
+## Reserved Linux sessions
+
+For a reserved physical or Parallels session, connect over SSH and start Codex there.
 Codex runs the controller locally through that SSH session. The tested apps
 run inside bcon on a real foreground VT on the same machine. Screenshots and
 results are local files that Codex can inspect. No macOS automation or Parallels
@@ -16,7 +411,7 @@ API is required for the initial workflow.
 
 The intended loop is: inspect state, launch a fixture scenario in bcon, send
 keys, capture the rendered frame, inspect it, and record a verdict with evidence.
-This loop is not implemented yet. SSH PTY output alone is not visual evidence
+This workflow still requires manual coordination. SSH PTY output alone is not visual evidence
 about bcon. Headless machines without a usable DRM display need separate setup.
 
 Initial setup may require the user to prepare a reserved bcon session and grant
@@ -294,3 +689,27 @@ If bcon's CapsLock still disagrees with the Mac, restart bcon.
 
 Mouse input, held keys and IME toggles are not covered by the helper and
 need a manual check.
+
+
+## Offscreen GPU timing
+
+Run from the repository root on Linux with Mesa and a monospace font.
+
+```sh
+tests/automation/gpu-bench llvmpipe
+# WSL with D3D12 and an NVIDIA adapter
+BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
+```
+
+For another driver, use `tests/automation/gpu-bench auto` and check the
+printed GL renderer. Set `BCON_EXPECT_RENDERER` to require a substring.
+The WSL launcher preloads the D3D12 libraries for driver cleanup at exit.
+The test creates a 1024×768 EGL pbuffer and uses bcon's production FreeType
+atlas, shaders and instanced renderer. It times a clear, submission of 100
+or 3,600 ASCII glyphs and a blocking `glFinish`. After 20 warmup frames
+it measures 200 frames per workload and checks GL errors and ink coverage
+with a pixel readback outside the timer. It compares the full framebuffer
+before and after LCD atlas growth and samples emoji colors on both sides
+of a texture expansion. It then checks image replacement
+using fresh IDs, a size change and texture cache invalidation. This isolates rendering. PTY input,
+frame scheduling, KMS and physical display latency are outside its scope.

@@ -63,6 +63,7 @@ use crate::utils::color::parse_osc_color;
 /// vte::Perform implementation
 /// Holds reference to Grid and directly applies parsed results
 pub struct Performer<'a> {
+    pub printed: bool,
     pub grid: &'a mut Grid,
     pub clipboard: &'a mut super::Clipboard,
     pty: &'a super::Pty,
@@ -131,6 +132,7 @@ impl<'a> Performer<'a> {
             active_progress,
             pending_notifications,
             notifications_enabled,
+            printed: false,
             osc_st: "\x1b\\",
         }
     }
@@ -140,6 +142,7 @@ impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
         self.grid.output_changed = true;
+        self.printed = true;
         self.grid.put_char(c);
     }
 
@@ -168,10 +171,10 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        // DSR and DA only write a reply. Keep other CSI actions conservative,
-        // including cursor, palette and synchronized-presentation changes.
+        // DSR and DA only write a reply. CUP and HVP check the resolved
+        // cursor position below. Keep other CSI actions conservative.
         self.grid.output_changed |= !matches!((action, intermediates),
-            ('n', [] | [b'?']) | ('c', [] | [b'>']));
+            ('n', [] | [b'?']) | ('c', [] | [b'>']) | ('H' | 'f', []));
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
 
         match (action, intermediates) {
@@ -210,7 +213,11 @@ impl<'a> Perform for Performer<'a> {
                     .and_then(|p| p.first().copied())
                     .map(|v| param_or_default(v, 1))
                     .unwrap_or(1);
+                // Repositioning at the same spot before a chunked frame
+                // must not trigger presentation of the previous image.
+                let before = (self.grid.cursor_row, self.grid.cursor_col);
                 self.grid.move_cursor_to(row, col);
+                self.grid.output_changed |= before != (self.grid.cursor_row, self.grid.cursor_col);
             }
             ('G' | '`', []) => {
                 // CHA / HPA - Cursor Horizontal Absolute (column, 1-based)

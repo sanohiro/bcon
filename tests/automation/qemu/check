@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Run the non-soak suite without interactive input. Keep timing VMs sequential.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+if [[ -f work/qemu/env ]]; then source work/qemu/env; fi
+dir=tests/automation/qemu
+groups=(unit gpu seat apps functional bench startup media playback hd shared repeat profile)
+if [[ ${1:-} == --help ]]; then
+    echo "Usage: $dir/check [${groups[*]} virgl motion] (default: all except virgl and motion)"
+    exit 0
+fi
+if (( $# == 0 )); then set -- "${groups[@]}"; fi
+for group; do
+    if [[ " ${groups[*]} virgl motion " != *" $group "* || ! $group =~ ^[a-z]+$ ]]; then
+        echo "Unknown check group: $group" >&2
+        exit 2
+    fi
+done
+mkdir -p work/qemu
+out=$(mktemp -d "$PWD/work/qemu/check-XXXXXXXX")
+echo "Logs: $out"
+failed=0
+run_check() {
+    local label=$1 status=ok
+    shift
+    echo "Running $label"
+    if ! "$@" 2>&1 | tee "$out/$label.log"; then
+        status=failed
+        failed=1
+    fi
+    printf '%s\t%s\n' "$label" "$status" >>"$out/status.tsv"
+}
+compare="$dir/compare"
+for group; do
+    case "$group" in
+        unit)
+            run_check rust cargo test --locked
+            run_check fixtures python3 -m unittest discover -s "$dir"
+            for benchmark in bench_pty_spawn bench_sixel_decode bench_terminal_scroll; do
+                run_check "$benchmark" cargo test --release --locked --bin bcon "$benchmark" -- --ignored --nocapture
+            done
+            ;;
+        gpu)
+            run_check software tests/automation/gpu-bench llvmpipe
+            if [[ -e /dev/dxg && -f /usr/lib/wsl/lib/libd3d12.so ]]; then
+                run_check d3d12 tests/automation/gpu-bench d3d12
+            fi
+            ;;
+        virgl)
+            run_check virgl-apps "$compare" --term bcon --virgl --functional
+            run_check virgl-output "$compare" --term bcon --virgl --only listing buffered bdir typing click play30
+            run_check virgl-shared "$compare" --term bcon --virgl --only shm30
+            ;;
+        motion)
+            video=("$compare" --term bcon --virgl --require-playback)
+            run_check hda "${video[@]}" --only hda60
+            run_check direct "${video[@]}" --only play60 small60
+            run_check shared "${video[@]}" --mpv-shm-fix --only shm60
+            run_check high-resolution "${video[@]}" --mpv-shm-fix --only shmhd60 shmfullhd60
+            ;;
+        seat) run_check seat "$dir/test" --guest-unit ;;
+        apps) run_check apps "$dir/test" ;;
+        functional)
+            run_check functional "$compare" --functional --jobs 4
+            if [[ -n ${BCON_PIXEL_BASELINE:-} ]]; then
+                candidate=$(awk '/^\/.*\/compare-[^/]+$/ {print; exit}' "$out/functional.log")
+                run_check pixels python3 "$dir/pixels.py" "$BCON_PIXEL_BASELINE" "$candidate"
+            fi
+            ;;
+        bench) run_check bench "$compare" --bench ;;
+        startup)
+            run_check cold "$compare" --term bcon --only probe --repeat 3
+            run_check warm "$compare" --term bcon --only probe --warm --repeat 3
+            ;;
+        media) run_check media "$compare" --term bcon --only play30 play60 small60 av60 kittyload preview ;;
+        playback) run_check playback "$compare" --term bcon kitty --only play60 small60 ;;
+        hd) run_check hd "$compare" --term bcon --only hd60 fullhd60 ;;
+        shared)
+            run_check shm "$compare" --term bcon --only shm60
+            run_check shmhd "$compare" --term bcon --only shmhd60 shmfullhd60
+            ;;
+        repeat) run_check repeat "$compare" --term bcon --only mixed preview play60 --cycles 3 ;;
+        profile) run_check profile env BCON_VIDEO_TIMING=1 "$compare" --term bcon --only play30 play60 small60
+            run_check profile-shm env BCON_VIDEO_TIMING=1 "$compare" --term bcon --only shm60
+            ;;
+    esac
+done
+cat "$out/status.tsv"
+echo "Logs: $out"
+exit "$failed"

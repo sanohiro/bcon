@@ -25,6 +25,7 @@ layout(location = 2) in vec4 a_fg_color;
 layout(location = 3) in vec3 a_bg_color;
 
 uniform mat4 u_projection;
+uniform sampler2D u_atlas;
 
 out vec2 v_uv;
 out vec4 v_fg_color;
@@ -32,7 +33,9 @@ out vec3 v_bg_color;
 
 void main() {
     gl_Position = u_projection * vec4(a_pos, 0.0, 1.0);
-    v_uv = a_uv;
+    // Cached UVs use the square packing limit even when the texture grows.
+    vec2 atlas = vec2(textureSize(u_atlas, 0));
+    v_uv = a_uv * vec2(1.0, atlas.x / atlas.y);
     v_fg_color = a_fg_color;
     v_bg_color = a_bg_color;
 }

@@ -11,7 +11,7 @@
 //! ├─────────────────────────────────────────┤
 //! │  ┌───────────────────────────────────┐  │
 //! │  │          Primary Screen           │  │  ← Main visible area
-//! │  │   (cells: Vec<Cell>, row-major)   │  │
+//! │  │   (cells: Vec<Row>)               │  │
 //! │  │                                   │  │
 //! │  │  cursor: (row, col)               │  │
 //! │  │  scroll_region: (top, bottom)     │  │
@@ -42,7 +42,7 @@ use smol_str::SmolStr;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
-use crate::font::emoji::{has_emoji_variation, is_emoji, is_emoji_presentation};
+use crate::font::emoji::{has_emoji_variation, is_emoji, is_emoji_presentation, is_regional_indicator};
 
 /// Convert char to SmolStr efficiently
 /// For ASCII (1 byte), uses inline storage directly
@@ -50,7 +50,13 @@ use crate::font::emoji::{has_emoji_variation, is_emoji, is_emoji_presentation};
 fn char_to_smolstr(ch: char) -> SmolStr {
     let mut buf = [0u8; 4];
     let s = ch.encode_utf8(&mut buf);
-    SmolStr::new(s)
+    SmolStr::new_inline(s)
+}
+
+// Collect two slices directly into SmolStr's inline storage when possible.
+fn append_scalar(text: &mut SmolStr, ch: char) {
+    let mut buf = [0; 4];
+    *text = [text.as_str(), ch.encode_utf8(&mut buf)].into_iter().collect();
 }
 
 /// Cursor style (DECSCUSR)
@@ -527,8 +533,212 @@ impl Default for Cell {
     }
 }
 
+/// Most lines in a fast text stream reach history before they are displayed.
+/// Store ASCII bytes with spans for styled runs and Unicode symbols.
+/// A slice reader or an overlapping write can request a dense cell array.
+/// After materialization only `cells` is authoritative, until the next reset.
+#[derive(Default, Clone)]
+struct Row {
+    ascii: Vec<u8>,
+    // Ordered non-overlapping exceptions on a compact line. Destructive
+    // edits materialize the line first, including both halves of wide cells.
+    spans: Vec<Span>,
+    cells: std::cell::OnceCell<Vec<Cell>>,
+}
+
+#[derive(Clone)]
+enum Span {
+    // A default-style double-width BMP scalar fits exactly in its two
+    // column bytes. Only span-free columns may be read directly as ASCII.
+    Wide { start: usize, end: usize },
+    Styled { start: usize, end: usize, pen: Pen },
+    Symbol { start: usize, text: SmolStr, width: u8, emoji: bool, tail_emoji: bool },
+}
+
+impl Span {
+    fn end(&self) -> usize {
+        match self {
+            Self::Styled { end, .. } | Self::Wide { end, .. } => *end,
+            Self::Symbol { start, width, .. } => start + *width as usize,
+        }
+    }
+}
+
+// Scan eight bytes per word. With the high bit set, each subtraction
+// stays in its own byte. The first non-printable lane stops the run.
+#[inline]
+fn printable_prefix(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut pos = 0;
+    for word in bytes.chunks_exact(8) {
+        let bits = u64::from_le_bytes(word.try_into().unwrap());
+        let low = (bits | HIGH) - 0x2020_2020_2020_2020;
+        let del = (bits | HIGH) - 0x7f7f_7f7f_7f7f_7f7f;
+        let stop = (bits | !low | del) & HIGH;
+        if stop != 0 {
+            return pos + stop.trailing_zeros() as usize / 8;
+        }
+        pos += 8;
+    }
+    bytes[pos..].iter().position(|&b| !matches!(b, b' '..=b'~'))
+        .map_or(bytes.len(), |i| pos + i)
+}
+
+fn ordinary_wide(cp: u16) -> bool {
+    matches!(cp, 0x3000..=0x3002 | 0x3041..=0x3096 | 0x30a1..=0x30ff
+        | 0x3400..=0x4dbf | 0x4e00..=0x9fff)
+}
+
+#[test]
+fn wide_run_classification_matches_single_char() {
+    for cp in (0..=u16::MAX).filter(|&cp| ordinary_wide(cp)) {
+        assert_eq!(char::from_u32(cp.into()).unwrap().width(), Some(2));
+        assert!(!is_emoji_presentation(cp.into()));
+    }
+}
+
+impl Row {
+    // Reading a default character must not expand an entire history row.
+    #[inline]
+    fn read_cell(&self, col: usize) -> Option<&Cell> {
+        if let Some(cells) = self.cells.get() {
+            return cells.get(col);
+        }
+        if self.spans.last().is_some_and(|span| col < span.end()) {
+            return self.as_slice().get(col);
+        }
+        static ASCII: OnceLock<[Cell; 128]> = OnceLock::new();
+        let byte = *self.ascii.get(col)?;
+        Some(&ASCII.get_or_init(|| std::array::from_fn(|b| Cell {
+            grapheme: char_to_smolstr(b as u8 as char),
+            ..Cell::empty()
+        }))[byte as usize])
+    }
+
+    fn dense(cells: Vec<Cell>) -> Self {
+        Self { ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
+    }
+
+    fn reset(&mut self, cols: usize, bg: Color) {
+        // Keep a small number of style changes across reuse, but release
+        // larger allocations when output switches back to plain text.
+        if self.spans.capacity() > 8 {
+            self.spans = Vec::new();
+        } else {
+            self.spans.clear();
+        }
+        if bg == Color::Default {
+            self.cells.take();
+            self.ascii.clear();
+            self.ascii.resize(cols, b' ');
+        } else {
+            self.cells.get_or_init(Vec::new);
+            let cells = self.cells.get_mut().unwrap();
+            cells.clear();
+            cells.resize_with(cols, || Cell { bg, ..Cell::empty() });
+        }
+    }
+
+    #[inline]
+    fn can_append(&self, col: usize) -> bool {
+        self.cells.get().is_none() && self.spans.last().is_none_or(|span| span.end() <= col)
+    }
+
+    fn trailing_symbol(&mut self, col: usize) -> Option<&mut Span> {
+        if self.cells.get().is_some() { return None; }
+        self.spans.last_mut().filter(|span| span.end() == col + 1)
+    }
+
+    fn write_ascii(&mut self, start: usize, bytes: &[u8], pen: &Pen) {
+        let end = start + bytes.len();
+        self.ascii[start..end].copy_from_slice(bytes);
+        if *pen == Pen::default() || bytes.is_empty() {
+            return;
+        }
+        if let Some(Span::Styled { end: last, pen: prev, .. }) = self.spans.last_mut() {
+            if *last == start && prev == pen {
+                *last = end;
+                return;
+            }
+        }
+        self.spans.push(Span::Styled { start, end, pen: pen.clone() });
+    }
+
+    fn mark_wide(&mut self, start: usize, end: usize) {
+        if let Some(Span::Wide { end: prev, .. }) = self.spans.last_mut() {
+            if *prev == start {
+                *prev = end;
+                return;
+            }
+        }
+        self.spans.push(Span::Wide { start, end });
+    }
+
+    fn expand(&self) -> Vec<Cell> {
+        let mut cells: Vec<Cell> = self.ascii.iter().map(|&byte| {
+            let mut cell = Cell::empty();
+            if byte.is_ascii() && byte != b' ' {
+                cell.grapheme = char_to_smolstr(byte as char);
+            }
+            cell
+        }).collect();
+        for span in &self.spans {
+            match span {
+                Span::Wide { start, end } => {
+                    for col in (*start..*end).step_by(2) {
+                        let cp = u16::from_le_bytes([self.ascii[col], self.ascii[col + 1]]);
+                        cells[col].grapheme = char_to_smolstr(char::from_u32(cp.into()).unwrap());
+                        cells[col].width = 2;
+                        cells[col + 1].grapheme = SmolStr::new_inline("");
+                        cells[col + 1].width = 0;
+                    }
+                }
+                Span::Styled { start, end, pen } => {
+                    for cell in &mut cells[*start..*end] {
+                        cell.fg = pen.fg;
+                        cell.bg = pen.bg;
+                        cell.attrs = pen.attrs;
+                        cell.underline_style = pen.underline_style;
+                        cell.underline_color = pen.underline_color;
+                    }
+                }
+                Span::Symbol { start, text, width, emoji, tail_emoji } => {
+                    let head = &mut cells[*start];
+                    head.grapheme = text.clone();
+                    head.width = *width;
+                    head.attrs.set(CellAttrs::IS_EMOJI, *emoji);
+                    if *width == 2 {
+                        let tail = &mut cells[start + 1];
+                        tail.grapheme = SmolStr::new_inline("");
+                        tail.width = 0;
+                        tail.attrs.set(CellAttrs::IS_EMOJI, *tail_emoji);
+                    }
+                }
+            }
+        }
+        cells
+    }
+}
+
+impl std::ops::Deref for Row {
+    type Target = Vec<Cell>;
+
+    fn deref(&self) -> &Self::Target {
+        self.cells.get_or_init(|| self.expand())
+    }
+}
+
+impl std::ops::DerefMut for Row {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.cells.get().is_none() {
+            self.cells = self.expand().into();
+        }
+        self.cells.get_mut().unwrap()
+    }
+}
+
 /// Pen state (current drawing attributes)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Pen {
     fg: Color,
     bg: Color,
@@ -763,7 +973,7 @@ pub struct DynamicColors {
 pub struct Grid {
     // ===== Core display state =====
     /// Cell array (row-major)
-    cells: Vec<Cell>,
+    cells: Vec<Row>,
     /// Number of columns
     cols: usize,
     /// Number of rows
@@ -775,7 +985,7 @@ pub struct Grid {
     /// Current pen state
     pen: Pen,
     /// Scrollback history (oldest at front, newest at back)
-    scrollback: VecDeque<Vec<Cell>>,
+    scrollback: VecDeque<Row>,
     /// Scrollback wrapped flags (true = line continues to the next)
     scrollback_wrapped: VecDeque<bool>,
     /// Maximum scrollback lines
@@ -847,11 +1057,8 @@ pub struct Grid {
     pub default_colors: DefaultColors,
     /// Per-row wrapped flag (true = line wraps to next row, no explicit newline)
     wrapped_lines: Vec<bool>,
-    /// Physical row in `cells` for each screen row. Scrolling and line
-    /// insertion/deletion rotate this map instead of moving cell data.
-    row_map: Vec<usize>,
     /// Row buffer pool for scrollback reuse (reduces allocations)
-    row_pool: Vec<Vec<Cell>>,
+    row_pool: Vec<Row>,
     /// Dirty row flags (true = row needs redraw)
     dirty_rows: Vec<bool>,
     /// All rows dirty flag (optimization for full screen updates)
@@ -879,7 +1086,7 @@ struct AlternateScreen {
     saved_dec_cursor: Option<SavedCursor>,
     cols: usize,
     rows: usize,
-    cells: Vec<Cell>,
+    cells: Vec<Row>,
     wrapped_lines: Vec<bool>,
     cursor_row: usize,
     cursor_col: usize,
@@ -921,7 +1128,7 @@ impl Grid {
         }
 
         Self {
-            cells: vec![Cell::default(); cols * rows],
+            cells: vec![Row::dense(vec![Cell::default(); cols]); rows],
             cols,
             rows,
             cursor_row: 0,
@@ -959,7 +1166,6 @@ impl Grid {
             colors: DynamicColors::default(),
             default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255) },
             wrapped_lines: vec![false; rows],
-            row_map: (0..rows).collect(),
             row_pool: Vec::new(),
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
@@ -1003,9 +1209,13 @@ impl Grid {
     pub fn mark_blinking_rows(&mut self) -> bool {
         let mut found = false;
         for row in 0..self.rows {
-            if self.screen_row(row)
-                .iter()
-                .any(|cell| cell.attrs.contains(CellAttrs::BLINK))
+            let line = &self.cells[row];
+            let blinking = match line.cells.get() {
+                Some(cells) => cells.iter().any(|cell| cell.attrs.contains(CellAttrs::BLINK)),
+                None => line.spans.iter().any(|span| matches!(span,
+                    Span::Styled { pen, .. } if pen.attrs.contains(CellAttrs::BLINK))),
+            };
+            if blinking
             {
                 self.mark_dirty(row);
                 found = true;
@@ -1266,50 +1476,26 @@ impl Grid {
     pub fn cell(&self, row: usize, col: usize) -> &Cell {
         // Fall back to the last cell rather than panicking.
         // This can happen during resize race or out-of-bounds escape sequences.
-        &self.cells[self.cell_index(row, col).unwrap_or_else(|| self.last_cell_index())]
+        let (r, c) = self.cell_index(row, col).unwrap_or((self.rows - 1, self.cols - 1));
+        self.cells[r].read_cell(c).unwrap()
     }
 
     /// Get mutable reference to cell (bounds-checked to prevent panic)
     fn cell_mut(&mut self, row: usize, col: usize) -> &mut Cell {
-        let idx = self.cell_index(row, col).unwrap_or_else(|| self.last_cell_index());
-        &mut self.cells[idx]
+        let (r, c) = self.cell_index(row, col).unwrap_or((self.rows - 1, self.cols - 1));
+        &mut self.cells[r][c]
     }
 
     /// Index in `cells` of a screen position. A column past the end continues
     /// on the following screen rows, as with a flat row-major buffer.
     #[inline]
-    fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
+    fn cell_index(&self, row: usize, col: usize) -> Option<(usize, usize)> {
         let (row, col) = if col < self.cols {
             (row, col)
         } else {
             (row.checked_add(col / self.cols)?, col % self.cols)
         };
-        self.row_map.get(row).map(|&physical| physical * self.cols + col)
-    }
-
-    #[inline]
-    fn last_cell_index(&self) -> usize {
-        self.row_start(self.rows - 1) + self.cols - 1
-    }
-
-    /// Index in `cells` of the first cell of a screen row.
-    #[inline]
-    fn row_start(&self, row: usize) -> usize {
-        self.row_map[row] * self.cols
-    }
-
-    /// Lay `cells` out in screen order again, before operations that treat
-    /// the whole buffer as one block (save/restore, resize, reflow).
-    fn normalize_rows(&mut self) {
-        if self.row_map.iter().enumerate().all(|(i, &p)| i == p) {
-            return;
-        }
-        let mut cells = Vec::with_capacity(self.cells.len());
-        for row in 0..self.rows {
-            cells.extend_from_slice(self.screen_row(row));
-        }
-        self.cells = cells;
-        self.row_map = (0..self.rows).collect();
+        (row < self.rows).then_some((row, col))
     }
 
     // ========== Wide character helpers ==========
@@ -1411,6 +1597,7 @@ impl Grid {
         // NFC normalization
         let normalized: String = combined.nfc().collect();
         self.cell_mut(row, col).grapheme = SmolStr::new(&normalized);
+        self.mark_dirty(row);
     }
 
     /// Add ZWJ or Variation Selector to previous cell's grapheme
@@ -1419,45 +1606,41 @@ impl Grid {
             return false;
         };
 
-        // Go back to head cell if continuation cell
-        let col = if self.cell(row, col).width == 0 && col > 0 {
-            col - 1
-        } else {
-            col
-        };
-
-        let base_grapheme = &self.cell(row, col).grapheme;
-        if base_grapheme.is_empty()
-            || base_grapheme == " "
-            || base_grapheme.len() + ch.len_utf8() > MAX_GRAPHEME_BYTES
-        {
-            return false;
+        fn extend(text: &mut SmolStr, ch: char) -> Option<(bool, bool)> {
+            if text.is_empty() || text == " " || text.len() + ch.len_utf8() > MAX_GRAPHEME_BYTES {
+                return None;
+            }
+            let base = text.chars().next()?;
+            let widen = match ch {
+                '\u{FE0F}' => has_emoji_variation(base),
+                '\u{1F3FB}'..='\u{1F3FF}' => is_emoji(base),
+                _ => false,
+            };
+            append_scalar(text, ch);
+            Some((widen || is_emoji_presentation(ch as u32), widen))
         }
 
-        // Add to grapheme
-        let mut combined = base_grapheme.to_string();
-        combined.push(ch);
+        // Only the last span can grow without disturbing another rich cell.
+        if let Some(Span::Symbol { start, text, width, emoji, tail_emoji }) =
+            self.cells[row].trailing_symbol(col)
+        {
+            let Some((mark, widen)) = extend(text, ch) else { return false };
+            *emoji |= mark;
+            if widen && *width == 1 && *start + 1 < self.cols {
+                *width = 2;
+                *tail_emoji = *emoji;
+                self.cursor_col = *start + 2;
+            }
+            self.mark_dirty(row);
+            return true;
+        }
+
+        let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
         let cols = self.cols;
         let cell = self.cell_mut(row, col);
-        cell.grapheme = SmolStr::new(&combined);
-
-        // Set IS_EMOJI flag if combining emoji character
-        if is_emoji_presentation(ch as u32) {
-            cell.attrs.insert(CellAttrs::IS_EMOJI);
-        }
-
-        // VS16 (U+FE0F) after a base with an emoji presentation sequence,
-        // or a skin tone modifier after an emoji, selects emoji
-        // presentation: set IS_EMOJI and widen to 2 cells. VS16 on other
-        // bases does nothing.
-        let base = cell.grapheme.chars().next().unwrap_or(' ');
-        let presentation = match ch {
-            '\u{FE0F}' => has_emoji_variation(base),
-            '\u{1F3FB}'..='\u{1F3FF}' => is_emoji(base),
-            _ => false,
-        };
+        let Some((mark, presentation)) = extend(&mut cell.grapheme, ch) else { return false };
+        if mark { cell.attrs.insert(CellAttrs::IS_EMOJI); }
         if presentation {
-            cell.attrs.insert(CellAttrs::IS_EMOJI);
             if cell.width == 1 && col + 1 < cols {
                 cell.width = 2;
                 // Create continuation cell
@@ -1482,9 +1665,9 @@ impl Grid {
                 // Advance cursor past the widened cell so next char doesn't
                 // overwrite the continuation cell (which would clear the head)
                 self.cursor_col = (col + 2).min(self.cols);
-                self.mark_dirty(row);
             }
         }
+        self.mark_dirty(row);
         true
     }
 
@@ -1503,37 +1686,142 @@ impl Grid {
             return false;
         };
 
-        // Skip continuation cells (width=0) to find actual character cell
-        let col = self.find_wide_char_head(row, col);
-        let prev_grapheme = &self.cell(row, col).grapheme;
-
-        // Check if previous cell is a single RI
-        if prev_grapheme.chars().count() != 1 {
-            return false;
+        fn merge(text: &mut SmolStr, ch: char) -> bool {
+            let mut chars = text.chars();
+            if !chars.next().is_some_and(crate::font::emoji::is_regional_indicator)
+                || chars.next().is_some()
+            {
+                return false;
+            }
+            append_scalar(text, ch);
+            true
         }
-
-        // Safe: we just verified chars().count() == 1 above
-        let Some(prev_char) = prev_grapheme.chars().next() else {
-            return false;
+        let merged = if let Some(Span::Symbol { text, .. }) = self.cells[row].trailing_symbol(col) {
+            merge(text, ch)
+        } else {
+            let col = self.find_wide_char_head(row, col);
+            is_regional_indicator(self.cell(row, col).ch())
+                && merge(&mut self.cell_mut(row, col).grapheme, ch)
         };
-        let prev_cp = prev_char as u32;
-
-        if !(0x1F1E6..=0x1F1FF).contains(&prev_cp) {
-            return false;
+        if merged {
+            self.mark_dirty(row);
         }
-
-        // Combine two RIs into flag grapheme
-        let mut flag = prev_grapheme.to_string();
-        flag.push(ch);
-
-        // Update previous cell (width remains 2)
-        self.cell_mut(row, col).grapheme = SmolStr::new(&flag);
-
-        // Don't advance cursor (merged with previous cell)
-        true
+        merged
     }
 
     // ========== Character writing ==========
+
+    fn can_append_wide(&self) -> bool {
+        self.cursor_col + 1 < self.cols && !self.modes.insert_mode && self.zwj_cursor.is_none()
+            && self.current_hyperlink.is_none() && self.image_placements.is_empty()
+            && self.pen == Pen::default()
+            && self.cells.get(self.cursor_row).is_some_and(|line| line.can_append(self.cursor_col))
+    }
+
+    /// Combine short emoji sequences directly from their UTF-8 bytes. Leave
+    /// partial sequences, modifiers and ambiguous boundaries to put_char.
+    pub(super) fn put_emoji_prefix(&mut self, bytes: &[u8]) -> usize {
+        if !self.can_append_wide() { return 0; }
+        let start = self.cursor_col;
+        let line = &mut self.cells[self.cursor_row];
+        // Bound lookahead even for a continuous stream of non-ASCII text.
+        let bytes = &bytes[..bytes.len().min(14)];
+        let len = bytes.iter().position(u8::is_ascii).unwrap_or(bytes.len());
+        let Ok(text) = std::str::from_utf8(&bytes[..len]) else { return 0 };
+        let mut chars = text.chars();
+        let Some(base) = chars.next() else { return 0 };
+        let presentation = is_emoji_presentation(base as u32);
+        match (chars.next(), chars.next()) {
+            // A preceding RI could instead form a pair with this base.
+            (Some(other), None) if is_regional_indicator(base) && is_regional_indicator(other)
+                && start > 0 && line.spans.last().is_none_or(|span| span.end() < start) => {}
+            _ if is_regional_indicator(base) || matches!(base, '\u{1f3fb}'..='\u{1f3ff}') => return 0,
+            (None, None) if presentation => {}
+            (Some('\u{fe0f}'), None) if presentation
+                || (base.width() == Some(1) && has_emoji_variation(base)) => {}
+            (Some('\u{200d}'), Some(other)) if presentation && is_emoji_presentation(other as u32)
+                && chars.next().is_none() => {}
+            _ => return 0,
+        }
+        line.spans.push(Span::Symbol {
+            start, text: SmolStr::new_inline(text), width: 2, emoji: true, tail_emoji: true,
+        });
+        self.cursor_col += 2;
+        self.last_char = base;
+        self.mark_dirty(self.cursor_row);
+        len
+    }
+
+    /// Append complete UTF-8 triples of ordinary double-width characters.
+    /// Other scalars (including combining marks) go through put_char.
+    pub(super) fn put_wide_prefix(&mut self, bytes: &[u8]) -> usize {
+        if !self.can_append_wide() { return 0; }
+        let start = self.cursor_col;
+        let line = &mut self.cells[self.cursor_row];
+        let mut end = start;
+        let mut last = 0;
+        for triple in bytes.chunks_exact(3).take((self.cols - start) / 2) {
+            let [a, b, c] = [triple[0], triple[1], triple[2]];
+            // E3..E9 cannot encode surrogates or overlong sequences.
+            if !(0xe3..=0xe9).contains(&a) || b & 0xc0 != 0x80 || c & 0xc0 != 0x80 {
+                break;
+            }
+            let cp = (u16::from(a & 15) << 12) | (u16::from(b & 63) << 6) | u16::from(c & 63);
+            if !ordinary_wide(cp) { break; }
+            line.ascii[end..end + 2].copy_from_slice(&cp.to_le_bytes());
+            end += 2;
+            last = cp;
+        }
+        if end > start {
+            line.mark_wide(start, end);
+            self.last_char = char::from_u32(last.into()).unwrap();
+            self.cursor_col = end;
+            self.mark_dirty(self.cursor_row);
+        }
+        (end - start) / 2 * 3
+    }
+
+    /// Extend a printable run on the current row. Leave wrap, wide-cell
+    /// repair, charset mapping and other side effects to put_char.
+    pub(super) fn put_ascii_prefix(&mut self, bytes: &[u8]) -> usize {
+        let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
+        if self.cursor_col >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
+            || self.current_hyperlink.is_some() || !self.image_placements.is_empty()
+            || !matches!(charset, Charset::Ascii)
+        {
+            return 0;
+        }
+        let Some((row, start)) = self.cell_index(self.cursor_row, self.cursor_col) else { return 0 };
+        let end = start + (self.cols - self.cursor_col).min(bytes.len());
+        let target = &mut self.cells[row];
+        let mut written = 0;
+        if target.can_append(start) {
+            let run = &bytes[..end - start];
+            written = printable_prefix(run);
+            target.write_ascii(start, &run[..written], &self.pen);
+        } else {
+            for (cell, &byte) in target[start..end].iter_mut().zip(bytes) {
+                if !matches!(byte, b' '..=b'~') || cell.width != 1 { break; }
+                *cell = Cell {
+                    grapheme: char_to_smolstr(byte as char),
+                    fg: self.pen.fg,
+                    bg: self.pen.bg,
+                    attrs: self.pen.attrs,
+                    width: 1,
+                    hyperlink: None,
+                    underline_style: self.pen.underline_style,
+                    underline_color: self.pen.underline_color,
+                };
+                written += 1;
+            }
+        }
+        if written != 0 {
+            self.last_char = bytes[written - 1] as char;
+            self.cursor_col += written;
+            self.mark_dirty(self.cursor_row);
+        }
+        written
+    }
 
     /// Write character at cursor position and advance cursor.
     ///
@@ -1586,8 +1874,8 @@ impl Grid {
                 };
                 // Advance cursor past the widened cell
                 self.cursor_col = (col + 2).min(self.cols);
-                self.mark_dirty(row);
             }
+            self.mark_dirty(row);
             return;
         }
 
@@ -1626,9 +1914,10 @@ impl Grid {
 
         // Determine character width
         // Emoji may return 1 from unicode-width but terminals need 2 cells
+        let emoji = !ch.is_ascii() && is_emoji_presentation(cp);
         let char_width = if ch.is_ascii_graphic() || ch == ' ' {
             1
-        } else if is_emoji_presentation(cp) {
+        } else if emoji {
             2 // Force emoji to width=2
         } else {
             match ch.width() {
@@ -1674,8 +1963,7 @@ impl Grid {
         } else {
             ch
         };
-        // Recalculate codepoint after mapping
-        let cp = ch as u32;
+
 
         let fg = self.pen.fg;
         let bg = self.pen.bg;
@@ -1684,7 +1972,7 @@ impl Grid {
         let underline_color = self.pen.underline_color;
 
         // Set IS_EMOJI flag for emoji characters (cached for rendering)
-        if !ch.is_ascii() && is_emoji_presentation(cp) {
+        if emoji {
             attrs.insert(CellAttrs::IS_EMOJI);
         }
 
@@ -1693,26 +1981,38 @@ impl Grid {
             self.insert_chars(char_width);
         }
 
-        // Clear paired cell when overwriting existing wide character
-        self.clear_wide_char_at(self.cursor_row, self.cursor_col);
-
-        // Write primary cell
-        let Some(idx) = self.cell_index(self.cursor_row, self.cursor_col) else {
+        let Some((row, col)) = self.cell_index(self.cursor_row, self.cursor_col) else {
             return;
         };
-        self.cells[idx] = Cell {
-            grapheme: char_to_smolstr(ch),
-            fg,
-            bg,
-            attrs,
-            width: char_width as u8,
-            hyperlink: self.current_hyperlink.clone(),
-            underline_style,
-            underline_color,
-        };
+        let line = &mut self.cells[row];
+        let compact = self.current_hyperlink.is_none() && line.can_append(col);
+        let symbol = compact && !ch.is_ascii() && self.pen == Pen::default();
+        if compact && ch.is_ascii() {
+            line.write_ascii(col, &[ch as u8], &self.pen);
+        } else if symbol && char_width == 2 && !emoji && ch.len_utf16() == 1 {
+            line.ascii[col..col + 2].copy_from_slice(&(ch as u16).to_le_bytes());
+            line.mark_wide(col, col + 2);
+        } else if symbol {
+            line.spans.push(Span::Symbol {
+                start: col, text: char_to_smolstr(ch), width: char_width as u8,
+                emoji, tail_emoji: emoji,
+            });
+        } else {
+            self.clear_wide_char_at(row, col);
+            self.cells[row][col] = Cell {
+                grapheme: char_to_smolstr(ch),
+                fg,
+                bg,
+                attrs,
+                width: char_width as u8,
+                hyperlink: self.current_hyperlink.clone(),
+                underline_style,
+                underline_color,
+            };
+        }
 
-        // Write continuation cell for wide characters
-        if char_width == 2 {
+        // Compact wide spans materialize both cells together.
+        if char_width == 2 && !symbol {
             let next_col = self.cursor_col + 1;
             if next_col < self.cols {
                 // Also clear existing wide character at continuation cell
@@ -1821,8 +2121,8 @@ impl Grid {
             2 => {
                 // Erase entire screen
                 let blank = self.blank_cell();
-                for cell in &mut self.cells {
-                    *cell = blank.clone();
+                for row in &mut self.cells {
+                    row.fill(blank.clone());
                 }
                 // Clear all wrapped flags
                 self.wrapped_lines.fill(false);
@@ -1904,17 +2204,14 @@ impl Grid {
     /// Clear row with current background color
     fn clear_row_with_bg(&mut self, row: usize) {
         if row < self.rows {
-            let blank = self.blank_cell();
-            let start = self.row_start(row);
-            self.cells[start..start + self.cols].fill(blank);
+            self.cells[row].reset(self.cols, self.pen.bg);
         }
     }
 
     /// Clear row with default colors (for internal use)
     fn clear_row(&mut self, row: usize) {
         if row < self.rows {
-            let start = self.row_start(row);
-            self.cells[start..start + self.cols].fill(Cell::default());
+            self.cells[row].reset(self.cols, Color::Default);
         }
     }
 
@@ -1983,37 +2280,36 @@ impl Grid {
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
         if to_scrollback {
-            for i in 0..n {
-                // Reuse row buffer from pool if available
-                let mut row_cells = self
-                    .row_pool
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(self.cols));
-                row_cells.clear();
-                row_cells.extend_from_slice(self.screen_row(i));
-                self.scrollback.push_back(row_cells);
-                // Save wrapped flag for this row
-                self.scrollback_wrapped
-                    .push_back(self.wrapped_lines.get(i).copied().unwrap_or(false));
-            }
-            // Return evicted rows to pool for reuse
+            // The history limit can be reduced after the grid is created.
             while self.scrollback.len() > self.max_scrollback {
-                if let Some(old_row) = self.scrollback.pop_front() {
-                    // Keep pool size bounded (max 32 rows)
-                    if self.row_pool.len() < 32 {
-                        self.row_pool.push(old_row);
-                    }
-                }
+                self.scrollback.pop_front();
                 self.scrollback_wrapped.pop_front();
             }
         }
+        let save_rows = to_scrollback && self.max_scrollback != 0;
+        if save_rows {
+            // Transfer ownership of each row to history. Reuse the oldest
+            // allocation for the blank row without moving the outgoing cells.
+            for i in 0..n {
+                let mut history = if self.scrollback.len() == self.max_scrollback {
+                    self.scrollback_wrapped.pop_front();
+                    self.scrollback.pop_front().unwrap()
+                } else {
+                    self.row_pool.pop().unwrap_or_default()
+                };
+                history.reset(self.cols, self.pen.bg);
+                std::mem::swap(&mut self.cells[i], &mut history);
+                self.scrollback.push_back(history);
+                self.scrollback_wrapped.push_back(self.wrapped_lines[i]);
+            }
+        }
 
-        self.row_map[top..=bottom].rotate_left(n);
+        self.cells[top..=bottom].rotate_left(n);
         self.wrapped_lines[top..=bottom].rotate_left(n);
-
-        // Clear bottom (using current background)
         for row in (bottom + 1 - n)..=bottom {
-            self.clear_row_with_bg(row);
+            if !save_rows {
+                self.clear_row_with_bg(row);
+            }
             self.wrapped_lines[row] = false;
         }
 
@@ -2052,9 +2348,9 @@ impl Grid {
             self.mark_image_rows_dirty(&removed);
         }
 
-        // Mark scroll region as dirty
-        for row in top..=bottom {
-            self.mark_dirty(row);
+        // A continuous stream can scroll thousands of times between draws.
+        if !self.all_dirty {
+            self.dirty_rows[top..=bottom].fill(true);
         }
     }
 
@@ -2065,9 +2361,17 @@ impl Grid {
         self.scrollback.len()
     }
 
+    pub(crate) fn plain_row(&self, row: usize) -> Option<&[u8]> {
+        let row = &self.cells[row];
+        (row.cells.get().is_none() && row.spans.is_empty()).then_some(&row.ascii)
+    }
+
+    pub(super) fn history_cell(&self, row: usize, col: usize) -> Option<&Cell> {
+        self.scrollback.get(row)?.read_cell(col)
+    }
+
     pub fn screen_row(&self, row: usize) -> &[Cell] {
-        let start = self.row_start(row);
-        &self.cells[start..start + self.cols]
+        &self.cells[row]
     }
 
     /// Get scrollback line (0 = oldest line)
@@ -2270,7 +2574,7 @@ impl Grid {
         let start = self.cursor_row;
 
         // Move rows from start+n to bottom to start
-        self.row_map[start..=bottom].rotate_left(n);
+        self.cells[start..=bottom].rotate_left(n);
         self.wrapped_lines[start..=bottom].rotate_left(n);
 
         // Clear bottom (using current background)
@@ -2316,10 +2620,8 @@ impl Grid {
         }
 
         // Left-shift via rotate (avoids per-cell String clone/alloc)
-        let row_start = self.row_start(row);
-        let row_end = row_start + self.cols;
-        if row_start + col < row_end && row_end <= self.cells.len() {
-            self.cells[row_start + col..row_end].rotate_left(n);
+        if row < self.rows && col < self.cols {
+            self.cells[row][col..].rotate_left(n);
         }
 
         // Fill right end with spaces (using current background)
@@ -2364,10 +2666,8 @@ impl Grid {
         }
 
         // Right-shift via rotate (avoids per-cell String clone/alloc)
-        let row_start = self.row_start(row);
-        let row_end = row_start + self.cols;
-        if row_start + col < row_end && row_end <= self.cells.len() {
-            self.cells[row_start + col..row_end].rotate_right(n);
+        if row < self.rows && col < self.cols {
+            self.cells[row][col..].rotate_right(n);
         }
 
         // Fill insertion position with spaces (using current background)
@@ -2426,7 +2726,7 @@ impl Grid {
         let n = n.min(region_height);
 
         // Shift rows down within scroll region
-        self.row_map[top..=bottom].rotate_right(n);
+        self.cells[top..=bottom].rotate_right(n);
         self.wrapped_lines[top..=bottom].rotate_right(n);
 
         // Fill top with spaces (using current background)
@@ -2455,9 +2755,9 @@ impl Grid {
         });
         self.mark_image_rows_dirty(&removed);
 
-        // Mark scroll region as dirty
-        for row in top..=bottom {
-            self.mark_dirty(row);
+        // A continuous stream can scroll thousands of times between draws.
+        if !self.all_dirty {
+            self.dirty_rows[top..=bottom].fill(true);
         }
     }
 
@@ -2734,14 +3034,13 @@ impl Grid {
         }
         // Save DECSC cursor before switching (per xterm ?1049 spec)
         self.save_dec_cursor();
-        self.normalize_rows();
         // Save current state (including pen and scroll region per xterm spec)
         let saved = AlternateScreen {
             saved_dec_cursor: self.saved_dec_cursor.take(),
             cols: self.cols,
             rows: self.rows,
-            cells: self.cells.clone(),
-            wrapped_lines: self.wrapped_lines.clone(),
+            cells: std::mem::take(&mut self.cells),
+            wrapped_lines: std::mem::take(&mut self.wrapped_lines),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             pen: self.pen.clone(),
@@ -2764,7 +3063,7 @@ impl Grid {
         };
         self.alternate_screen = Some(saved);
         // Clear screen and reset state for alternate buffer
-        self.cells = vec![Cell::default(); self.cols * self.rows];
+        self.cells = vec![Row::dense(vec![Cell::default(); self.cols]); self.rows];
         self.wrapped_lines = vec![false; self.rows];
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -2783,7 +3082,6 @@ impl Grid {
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
-            self.row_map = (0..self.rows).collect();
             self.wrapped_lines = saved.wrapped_lines;
             self.cursor_row = saved.cursor_row;
             self.cursor_col = saved.cursor_col;
@@ -2812,13 +3110,12 @@ impl Grid {
         if self.alternate_screen.is_some() {
             return;
         }
-        self.normalize_rows();
         let saved = AlternateScreen {
             saved_dec_cursor: self.saved_dec_cursor.take(),
             cols: self.cols,
             rows: self.rows,
-            cells: self.cells.clone(),
-            wrapped_lines: self.wrapped_lines.clone(),
+            cells: std::mem::take(&mut self.cells),
+            wrapped_lines: std::mem::take(&mut self.wrapped_lines),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             pen: self.pen.clone(),
@@ -2840,7 +3137,7 @@ impl Grid {
             ),
         };
         self.alternate_screen = Some(saved);
-        self.cells = vec![Cell::default(); self.cols * self.rows];
+        self.cells = vec![Row::dense(vec![Cell::default(); self.cols]); self.rows];
         self.wrapped_lines = vec![false; self.rows];
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -2858,7 +3155,6 @@ impl Grid {
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
-            self.row_map = (0..self.rows).collect();
             self.wrapped_lines = saved.wrapped_lines;
             self.cursor_row = saved.cursor_row;
             self.cursor_col = saved.cursor_col;
@@ -2894,7 +3190,7 @@ impl Grid {
         let n = n.min(bottom - self.cursor_row + 1);
 
         // Shift down
-        self.row_map[self.cursor_row..=bottom].rotate_right(n);
+        self.cells[self.cursor_row..=bottom].rotate_right(n);
         self.wrapped_lines[self.cursor_row..=bottom].rotate_right(n);
 
         // Clear inserted rows (using current background)
@@ -3300,7 +3596,6 @@ impl Grid {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
-        self.normalize_rows();
 
         let old_cols = self.cols;
 
@@ -3309,26 +3604,12 @@ impl Grid {
             self.reflow_resize(new_cols, new_rows);
         } else {
             // === Column count unchanged or alternate screen: simple resize ===
-            let mut new_cells = vec![Cell::default(); new_cols * new_rows];
-            let copy_rows = self.rows.min(new_rows);
-            let copy_cols = old_cols.min(new_cols);
-
-            for row in 0..copy_rows {
-                let src_start = row * old_cols;
-                let dst_start = row * new_cols;
-                if src_start + copy_cols > self.cells.len()
-                    || dst_start + copy_cols > new_cells.len()
-                {
-                    break;
-                }
-                new_cells[dst_start..dst_start + copy_cols]
-                    .clone_from_slice(&self.cells[src_start..src_start + copy_cols]);
+            self.cells.resize_with(new_rows, Row::default);
+            for row in &mut self.cells {
+                row.resize(new_cols, Cell::default());
             }
-
-            self.cells = new_cells;
             self.cols = new_cols;
             self.rows = new_rows;
-            self.row_map = (0..new_rows).collect();
 
             // Resize wrapped_lines
             self.wrapped_lines.resize(new_rows, false);
@@ -3436,19 +3717,18 @@ impl Grid {
         for (i, (row, wrapped)) in reflowed_rows.into_iter().zip(reflowed_wrapped).enumerate() {
             if i < screen_start.saturating_sub(self.max_scrollback) { continue; }
             if i < screen_start {
-                self.scrollback.push_back(row);
+                self.scrollback.push_back(Row::dense(row));
                 self.scrollback_wrapped.push_back(wrapped);
             } else if i - screen_start < new_rows {
-                self.cells.extend(row);
+                self.cells.push(Row::dense(row));
                 self.wrapped_lines.push(wrapped);
             }
         }
-        self.cells.resize(new_cols * new_rows, Cell::default());
+        self.cells.resize_with(new_rows, || Row::dense(vec![Cell::default(); new_cols]));
         self.wrapped_lines.resize(new_rows, false);
 
         self.cols = new_cols;
         self.rows = new_rows;
-        self.row_map = (0..new_rows).collect();
 
         // Adjust cursor to screen-relative position
         if new_cursor_row >= screen_start {
@@ -3626,6 +3906,197 @@ mod tests {
     }
 
     #[test]
+    fn split_graphemes_redraw_after_each_presentation() {
+        for dense in [false, true] {
+            for (base, suffix, expected) in [
+                ('か', "\u{3099}", "が"),
+                ('🇯', "🇵", "🇯🇵"),
+                ('👩', "\u{200d}💻", "👩‍💻"),
+                ('👍', "🏾", "👍🏾"),
+                ('1', "\u{fe0f}\u{20e3}", "1️⃣"),
+            ] {
+                let mut grid = Grid::new(8, 2);
+                grid.scroll_up(2);
+                if dense {
+                    let _ = grid.screen_row(0);
+                }
+                grid.put_char(base);
+                for ch in suffix.chars() {
+                    grid.clear_dirty();
+                    grid.put_char(ch);
+                    assert!(grid.is_row_dirty(0), "{base} + {ch:?}, dense={dense}");
+                    assert!(!grid.is_row_dirty(1));
+                }
+                assert_eq!(grid.cell(0, 0).grapheme.as_str(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn printable_prefix_stops_at_every_control_and_utf8_lane() {
+        let mut buf = [b'x'; 23];
+        for offset in 0..buf.len() {
+            for byte in 0..=255 {
+                buf[offset] = byte;
+                let expected = if matches!(byte, b' '..=b'~') { buf.len() } else { offset };
+                assert_eq!(printable_prefix(&buf), expected);
+            }
+            buf[offset] = b'x';
+        }
+    }
+
+    #[test]
+    fn compact_emoji_match_scalar_writes() {
+        let mut g = Grid::with_scrollback(12, 2, 0);
+        let snapshot = |g: &Grid| {
+            (g.cursor_col, g.last_char, g.zwj_cursor, format!("{:?}", &g.screen_row(0)[..6]))
+        };
+        let mut accepted = 0;
+        for cp in (0x2000..=0x2fff).chain(0x1f000..=0x1ffff) {
+            let base = char::from_u32(cp).unwrap();
+            if !is_emoji_presentation(cp) && !has_emoji_variation(base) { continue; }
+            for suffix in ["", "\u{fe0f}", "\u{200d}💻", "🇵", "🏽"] {
+                let text = format!("{base}{suffix}");
+                g.scroll_up(2);
+                g.cursor_col = 0;
+                g.put_char(' ');
+                let len = g.put_emoji_prefix(text.as_bytes());
+                if len == 0 { continue; }
+                assert_eq!(len, text.len());
+                accepted += 1;
+                let actual = snapshot(&g);
+
+                g.scroll_up(2);
+                g.cursor_col = 0;
+                let _ = g.screen_row(0);
+                g.put_char(' ');
+                for ch in text.chars() { g.put_char(ch); }
+                assert_eq!(actual, snapshot(&g), "{text:?}");
+            }
+        }
+        assert!(accepted > 3000);
+    }
+
+    #[test]
+    fn wide_runs_stop_before_partial_or_invalid_scalars() {
+        let mut g = Grid::with_scrollback(15, 2, 3);
+        g.scroll_up(2);
+        for suffix in [b"\xe3".as_slice(), b"\xe3\x81", b"\xe3\x81\x1b", b"\xe4\xff\x80", b"\xe3\x82\x99"] {
+            let bytes = ["字".as_bytes(), suffix].concat();
+            assert_eq!(g.put_wide_prefix(&bytes), 3);
+        }
+        assert_eq!(g.put_wide_prefix("一二三".as_bytes()), 6);
+        assert!(matches!(g.cells[0].spans.as_slice(), [Span::Wide { start: 0, end: 14 }]));
+        assert!(g.plain_row(0).is_none());
+        assert_eq!(g.cell(0, 12).ch(), '二');
+        assert_eq!(g.cell(0, 13).width, 0);
+        assert_eq!(g.cell(0, 14).ch(), ' ');
+    }
+
+    #[test]
+    fn compact_rows_match_dense_cells_across_edits_and_reflow() {
+        fn build(dense: bool) -> Grid {
+            let mut g = Grid::with_scrollback(48, 2, 3);
+            g.scroll_up(2);
+            if dense {
+                let _ = g.screen_row(0);
+            }
+            g.set_attr(CellAttrs::BLINK | CellAttrs::BOLD);
+            g.set_fg(Color::Indexed(3));
+            g.put_char('a');
+            assert_eq!(g.put_ascii_prefix(b"bc"), 2);
+            g.reset_attrs();
+            for ch in "日本語 👩‍💻 🇯🇵 ❤️ ✅ 123".chars() {
+                g.put_char(ch);
+            }
+            g.clear_dirty();
+            assert!(g.mark_blinking_rows());
+            assert!(g.is_row_dirty(0));
+            assert_eq!(g.cells[0].cells.get().is_some(), dense);
+            assert!(g.plain_row(0).is_none());
+            g
+        }
+        for col in 1..=28 {
+            let mut compact = build(false);
+            let mut dense = build(true);
+            for g in [&mut compact, &mut dense] {
+                g.move_cursor_to(1, col);
+                g.put_char('X');
+                g.put_ascii_prefix(b"YZ");
+                g.delete_chars(1);
+                g.insert_chars(2);
+                g.resize(17, 3);
+            }
+            assert_eq!(compact.scrollback_len(), dense.scrollback_len());
+            for i in 0..compact.scrollback_len() {
+                assert_eq!(format!("{:?}", compact.scrollback_row(i)),
+                    format!("{:?}", dense.scrollback_row(i)), "history at column {col}");
+            }
+            for i in 0..compact.rows() {
+                assert_eq!(format!("{:?}", compact.screen_row(i)),
+                    format!("{:?}", dense.screen_row(i)), "screen at column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_history_expands_on_read_and_survives_reuse() {
+        let mut grid = Grid::with_scrollback(8, 1, 2);
+        grid.scroll_up(1);
+        grid.put_char('a');
+        assert_eq!(grid.put_ascii_prefix(b"bc def"), 6);
+        grid.carriage_return();
+        grid.put_char('A');
+        assert_eq!(grid.cell(0, 0).ch(), 'A');
+        assert!(!grid.mark_blinking_rows());
+        assert_eq!(grid.plain_row(0), Some(&b"Abc def "[..]));
+        grid.linefeed();
+        assert_eq!(grid.history_cell(1, 1).unwrap().ch(), 'b');
+        assert!(grid.scrollback.back().unwrap().cells.get().is_none());
+        let text = |row: &[Cell]| row.iter().map(Cell::ch).collect::<String>();
+        assert_eq!(text(grid.scrollback_row(1).unwrap()), "Abc def ");
+
+        grid.carriage_return();
+        grid.put_ascii_prefix(b"new");
+        grid.set_fg(Color::Indexed(3));
+        grid.put_char('日');
+        assert_eq!(grid.cell(0, 3).fg, Color::Indexed(3));
+        assert_eq!(grid.cell(0, 4).width, 0);
+        grid.set_fg(Color::Default);
+        grid.scroll_up(1);
+        grid.scroll_up(1);
+        assert_eq!(text(grid.screen_row(0)), "        ");
+        assert_eq!(grid.scrollback_row(0).unwrap()[3].ch(), '日');
+    }
+
+    #[test]
+    fn scroll_moves_wide_cells_and_reuses_only_evicted_history() {
+        let mut grid = Grid::with_scrollback(4, 3, 2);
+        grid.put_char('日');
+        grid.put_char('本');
+        grid.put_char('語'); // soft-wraps to the second row
+        grid.set_bg(Color::Indexed(3));
+        grid.scroll_up(2);
+        assert_eq!(grid.scrollback_row(0).unwrap()[2].ch(), '本');
+        assert_eq!(grid.scrollback_row(1).unwrap()[0].ch(), '語');
+        assert_eq!(grid.scrollback_row(1).unwrap()[1].width, 0);
+        assert_eq!(grid.scrollback_wrapped, [true, false]);
+        for row in 1..3 {
+            assert!(grid.screen_row(row).iter().all(|cell|
+                cell.ch() == ' ' && cell.bg == Color::Indexed(3) && cell.width == 1));
+        }
+        grid.scroll_up(1);
+        assert_eq!(grid.scrollback_row(0).unwrap()[0].ch(), '語');
+        assert_eq!(grid.scrollback_wrapped, [false, false]);
+        grid.max_scrollback = 0;
+        grid.scroll_up(3);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(grid.scrollback_total(), 6);
+        assert!(grid.scrollback_wrapped.is_empty());
+        assert!(grid.screen_row(0).iter().all(|c| c.bg == Color::Indexed(3)));
+    }
+
+    #[test]
     fn rotated_rows_survive_whole_buffer_operations() {
         let fill = |grid: &mut Grid, from: u8, n: u8| {
             for c in from..from + n {
@@ -3634,7 +4105,7 @@ mod tests {
                 grid.linefeed();
             }
         };
-        // Scrolling leaves the row map rotated; each whole-buffer operation
+        // Scrolling rotates the rows. Each whole-buffer operation
         // must still see the rows in screen order.
         let mut grid = Grid::with_scrollback(3, 4, 10);
         fill(&mut grid, b'a', 6);
@@ -3696,7 +4167,8 @@ mod tests {
             } else {
                 grid.leave_alternate_screen_1047();
             }
-            assert_eq!(grid.cells.len(), 13 * 5);
+            assert_eq!(grid.cells.len(), 5);
+            assert!(grid.cells.iter().all(|row| row.len() == 13));
             assert_eq!(grid.cell(0, 0).grapheme.as_str(), "A");
             assert_eq!(grid.scroll_bottom, 4);
             grid.erase_in_display(2);

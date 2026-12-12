@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run the production LCD renderer without a window, seat or monitor.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [[ -f work/qemu/env ]]; then
+    source work/qemu/env
+fi
+case ${1:-auto} in
+    d3d12)
+        # Keep the WSL driver loaded until its thread-local destructors run.
+        export LD_LIBRARY_PATH="/usr/lib/wsl/lib:${LD_LIBRARY_PATH:-}"
+        export LD_PRELOAD="/usr/lib/wsl/lib/libd3d12core.so:/usr/lib/wsl/lib/libd3d12.so${LD_PRELOAD:+:$LD_PRELOAD}"
+        export GALLIUM_DRIVER=d3d12 BCON_EXPECT_RENDERER="${BCON_EXPECT_RENDERER:-D3D12}"
+        ;;
+    llvmpipe)
+        export GALLIUM_DRIVER=llvmpipe BCON_EXPECT_RENDERER=llvmpipe
+        ;;
+    auto) ;;
+    *) echo "Usage: $0 [auto|d3d12|llvmpipe]" >&2; exit 2 ;;
+esac
+exec cargo test --locked --release --bin bcon bench_gpu_text -- --ignored --nocapture

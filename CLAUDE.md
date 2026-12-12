@@ -248,7 +248,23 @@ See the rule at the top of this file. Never push/tag without explicit instructio
 
 ## Testing
 
-Run on actual TTY (Ctrl+Alt+F2), not inside X terminal.
+For behavior changes run `cargo test --locked` and, when the guest is
+prepared (`work/qemu/base.qcow2`), `tests/automation/qemu/test`. The latter
+builds the working tree and drives bcon on a headless Linux guest VT. See
+[automation](tests/automation/README.md) for setup, individual cases and artifacts.
+For rendering and input changes, inspect the relevant PNGs in the run directory
+(`index.html` lists frames in order). Exercise the affected operation and
+check its visible result and final state. When adding a regression case,
+verify that it fails on the broken output. Use a physical TTY for hardware-specific checks.
+
+For cross-terminal comparisons, run `tests/automation/qemu/compare --functional --jobs 4`
+and run `tests/automation/qemu/compare --bench` separately on an idle host.
+Check the per-terminal screenshots and raw results before attributing differences
+to a terminal. The desktop clients run through Weston.
+
+To update Unicode widths and emoji tables together, run
+`python3 scripts/update-unicode.py 18.0.0 0.2.3` with the desired Unicode
+and unicode-width crate versions, then run the tests above.
 
 ```bash
 # Build

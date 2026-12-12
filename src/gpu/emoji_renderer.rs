@@ -16,12 +16,15 @@ layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 
 uniform mat4 u_projection;
+uniform sampler2D u_texture;
 
 out vec2 v_uv;
 
 void main() {
     gl_Position = u_projection * vec4(a_pos, 0.0, 1.0);
-    v_uv = a_uv;
+    // Cached UVs use the square packing limit even when the texture grows.
+    vec2 atlas = vec2(textureSize(u_texture, 0));
+    v_uv = a_uv * vec2(1.0, atlas.x / atlas.y);
 }
 "#;
 

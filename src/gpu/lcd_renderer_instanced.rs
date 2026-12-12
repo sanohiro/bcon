@@ -24,6 +24,7 @@ layout(location = 3) in vec3 a_bg_color;
 layout(location = 4) in float a_lcd_disable; // 1.0 = use grayscale AA
 
 uniform mat4 u_projection;
+uniform sampler2D u_atlas;
 
 out vec2 v_uv;
 flat out vec4 v_fg_linear;
@@ -52,7 +53,9 @@ void main() {
     vec2 uv = a_uv_pos_size.xy + corner * a_uv_pos_size.zw;
 
     gl_Position = u_projection * vec4(pos, 0.0, 1.0);
-    v_uv = uv;
+    // Cached UVs use the square packing limit even when the texture grows.
+    vec2 atlas = vec2(textureSize(u_atlas, 0));
+    v_uv = uv * vec2(1.0, atlas.x / atlas.y);
     v_fg_linear = vec4(srgb_to_linear(a_fg_color.rgb), a_fg_color.a);
     v_bg_linear = srgb_to_linear(a_bg_color);
     v_lcd_disable = a_lcd_disable;
@@ -276,8 +279,7 @@ impl LcdTextRendererInstanced {
                 .create_buffer()
                 .map_err(|e| anyhow!("Failed to create VBO: {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let vbo_size = MAX_TEXT_QUADS * INSTANCE_FLOATS * 4;
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
+            // flush() supplies the full buffer with glBufferData on every draw.
 
             let stride = (INSTANCE_FLOATS * 4) as i32;
 
@@ -314,7 +316,7 @@ impl LcdTextRendererInstanced {
                 shader,
                 vao,
                 vbo,
-                instances: Vec::with_capacity(MAX_TEXT_QUADS * INSTANCE_FLOATS),
+                instances: Vec::new(),
                 glyph_count: 0,
                 default_bg: [0.0, 0.0, 0.0],
                 subpixel_bgr: false,

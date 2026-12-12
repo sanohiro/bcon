@@ -1,0 +1,233 @@
+//! Opt-in render completion benchmark. No seat, VT, window or display server.
+use crate::font::{
+    freetype::{HintingMode, LcdFilterMode, LcdMode},
+    lcd_atlas::LcdGlyphAtlas,
+};
+use glow::HasContext;
+use khronos_egl as egl;
+use std::time::Instant;
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and a monospace font"]
+fn bench_gpu_text() -> anyhow::Result<()> {
+    const W: u32 = 1024;
+    const H: u32 = 768;
+    const SURFACELESS_MESA: u32 = 0x31dd;
+    // SAFETY: use the system EGL library and the default native display
+    // required by EGL_MESA_platform_surfaceless. Lists are terminated.
+    // Keep the library loaded through thread-local driver teardown.
+    static EGL: std::sync::OnceLock<egl::DynamicInstance<egl::EGL1_5>> = std::sync::OnceLock::new();
+    let egl = EGL
+        .get_or_init(|| unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required().unwrap() });
+    let display = unsafe {
+        egl.get_platform_display(SURFACELESS_MESA, std::ptr::null_mut(), &[egl::ATTRIB_NONE])?
+    };
+    egl.initialize(display)?;
+    egl.bind_api(egl::OPENGL_ES_API)?;
+    let config = egl
+        .choose_first_config(
+            display,
+            &[
+                egl::SURFACE_TYPE,
+                egl::PBUFFER_BIT,
+                egl::RENDERABLE_TYPE,
+                egl::OPENGL_ES3_BIT,
+                egl::RED_SIZE,
+                8,
+                egl::GREEN_SIZE,
+                8,
+                egl::BLUE_SIZE,
+                8,
+                egl::NONE,
+            ],
+        )?
+        .expect("GLES3 pbuffer config");
+    let ctx = egl.create_context(
+        display,
+        config,
+        None,
+        &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
+    )?;
+    let surface = egl.create_pbuffer_surface(
+        display,
+        config,
+        &[egl::WIDTH, W as i32, egl::HEIGHT, H as i32, egl::NONE],
+    )?;
+    egl.make_current(display, Some(surface), Some(surface), Some(ctx))?;
+    // SAFETY: the GLES3 context stays current on this thread for all GL
+    // calls. Readback storage covers the complete RGBA8 surface.
+    unsafe {
+        let gl = glow::Context::from_loader_function(|name| {
+            egl.get_proc_address(name)
+                .map_or(std::ptr::null(), |f| f as *const _)
+        });
+        let renderer = gl.get_parameter_string(glow::RENDERER);
+        eprintln!("Renderer {renderer}");
+        if let Ok(required) = std::env::var("BCON_EXPECT_RENDERER") {
+            assert!(renderer.contains(&required), "expected {required}");
+        }
+        let font = crate::font::atlas::load_system_font()?;
+        let font = crate::font::freetype::FtFont::load(
+            crate::font::freetype::FaceSource::Memory(font),
+            16,
+            LcdMode::LcdHorizontal,
+            LcdFilterMode::Default,
+            None,
+            HintingMode::Light,
+        )?;
+        let mut atlas = LcdGlyphAtlas::new(
+            &gl,
+            font,
+            16,
+            None,
+            None,
+            LcdMode::LcdHorizontal,
+            LcdFilterMode::Default,
+            None,
+            true,
+            HintingMode::Light,
+        )?;
+        let mut tr = crate::gpu::LcdTextRendererInstanced::new(&gl)?;
+        tr.set_bg_color(0., 0., 0.);
+        gl.viewport(0, 0, W as i32, H as i32);
+        gl.clear_color(0., 0., 0., 1.);
+        let line = "ABCDEFGHIJ0123456789".repeat(5);
+        for rows in [1, 36] {
+            let mut samples = Vec::new();
+            for frame in 0..220 {
+                let start = Instant::now();
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                for row in 0..rows {
+                    tr.push_text(
+                        &line,
+                        (frame % 2) as f32,
+                        atlas.ascent + row as f32 * atlas.cell_height,
+                        [1.; 4],
+                        &atlas,
+                    );
+                }
+                tr.flush(&gl, &atlas, W, H);
+                gl.finish();
+                if frame >= 20 {
+                    samples.push(start.elapsed());
+                }
+            }
+            let mut pixels = vec![0; (W * H * 4) as usize];
+            gl.read_pixels(
+                0,
+                0,
+                W as i32,
+                H as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixels),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            let ink = pixels.chunks_exact(4).filter(|p| p[0] > 64).count();
+            assert!((500 * rows..20000 * rows).contains(&ink), "ink {ink}");
+            if rows == 36 {
+                // Keep the original instance buffer and UVs across multiple
+                // texture reallocations, then compare the full framebuffer.
+                for glyph_id in 1..=1800 {
+                    atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id });
+                    if glyph_id % 200 == 0 { atlas.upload_if_dirty(&gl); }
+                }
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.flush(&gl, &atlas, W, H);
+                let mut after = vec![0; pixels.len()];
+                gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut after));
+                assert!(pixels == after, "LCD atlas growth changed previously drawn glyphs");
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{rows}x100 glyphs p50 {:?} p95 {:?} p99 {:?} ink {ink}",
+                samples[99], samples[189], samples[197]
+            );
+        }
+        // Force a second emoji shelf and verify colors on both sides of
+        // the growth boundary. No system emoji font is required.
+        use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
+        let mut emoji = EmojiAtlas::new(None);
+        let mut icons = crate::gpu::EmojiRenderer::new(&gl)?;
+        let solid = |data| EmojiGlyph { width: 1, height: 1, data };
+        let red = emoji.add_glyph(1, solid(vec![255, 0, 0, 255]), 16).unwrap();
+        emoji.upload_if_dirty(&gl);
+        icons.begin();
+        icons.push_emoji(0., 0., 32., 32., red.uv_x, red.uv_y, red.uv_w, red.uv_h);
+        for id in 2..=64 {
+            emoji.add_glyph(id, solid(vec![0, 255, 0, 255]), 16).unwrap();
+        }
+        let blue = emoji.add_glyph(65, solid(vec![0, 0, 255, 255]), 16).unwrap();
+        assert!(blue.uv_y > 0.);
+        icons.push_emoji(32., 0., 32., 32., blue.uv_x, blue.uv_y, blue.uv_w, blue.uv_h);
+        emoji.upload_if_dirty(&gl);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        icons.flush(&gl, &emoji, W, H);
+        for (x, rgb) in [(16, [255, 0, 0]), (48, [0, 0, 255])] {
+            let mut pixel = [0; 4];
+            gl.read_pixels(x, H as i32 - 16, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixel));
+            assert_eq!(pixel[..3], rgb);
+        }
+        icons.destroy(&gl);
+        emoji.destroy(&gl);
+
+        // A new image ID at the same size can reuse the previous allocation.
+        // Read the framebuffer to catch stale pixels, including after a resize
+        // and after losing the GPU cache.
+        use crate::terminal::{Terminal, TerminalImage};
+        let mut term = Terminal::new(80, 40)?;
+        let mut renderer = crate::gpu::ImageRenderer::new(&gl)?;
+        for (id, size, rgba) in [
+            (1, 64, [255, 0, 0, 255]),
+            (2, 64, [0, 0, 255, 255]),
+            (3, 32, [0, 255, 0, 255]),
+            (4, 32, [255, 0, 255, 255]),
+            (5, 512, [255, 255, 0, 255]),
+            (6, 512, [0, 255, 255, 255]),
+        ] {
+            if id == 4 {
+                renderer.invalidate_all(&gl);
+            }
+            term.images.remove(id - 1);
+            let data = rgba.repeat((size * size) as usize);
+            term.images.insert(TerminalImage::new(id, size, size, data));
+            if id == 6 {
+                // As after a PTY read, only the live ID remains dirty.
+                term.grid.place_image(id, 0, size, size, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                term.dirty_image_ids.insert(id);
+                renderer.stage_replacement(&gl, 2, &mut term);
+                assert!(term.dirty_image_ids.contains(&id), "cross-pane reuse");
+                renderer.stage_replacement(&gl, 1, &mut term);
+                assert!(!term.dirty_image_ids.contains(&id), "replacement was not staged");
+            }
+            renderer.sync_textures(&gl, |_, image| term.images.contains(image).then_some(false));
+            renderer.begin();
+            renderer.draw_uv(crate::gpu::image_key(1, id), 0., 0., W as f32, H as f32, 0., 0., 1., 1.);
+            renderer.flush(&gl, W, H, &term.images);
+            renderer.discard_retired(&gl);
+            let mut pixel = [0; 4];
+            gl.read_pixels(
+                W as i32 / 2,
+                H as i32 / 2,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixel),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert_eq!(pixel, rgba);
+        }
+        renderer.destroy(&gl);
+        tr.destroy(&gl);
+        atlas.destroy(&gl);
+    }
+    egl.make_current(display, None, None, None)?;
+    egl.destroy_surface(display, surface)?;
+    egl.destroy_context(display, ctx)?;
+    egl.terminate(display)?;
+    Ok(())
+}
