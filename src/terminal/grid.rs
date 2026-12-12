@@ -563,6 +563,7 @@ pub enum Charset {
 /// Reference: VT100 User Guide, Table 3-9
 fn map_dec_special(ch: char) -> char {
     match ch {
+        '_' => ' ',        // Blank
         '`' => '◆',        // Diamond
         'a' => '▒',        // Checkerboard
         'b' => '\u{2409}', // HT symbol
@@ -646,6 +647,10 @@ pub struct TerminalModes {
     pub sixel_display_mode: bool,
     /// Sixel cursor to the right of the image (?8452)
     pub sixel_cursor_right: bool,
+    /// Line feed/new line mode (LNM, CSI 20 h): LF, VT and FF also return
+    pub linefeed_newline: bool,
+    /// URXVT mouse encoding (?1015)
+    pub mouse_urxvt: bool,
 }
 
 impl TerminalModes {
@@ -700,9 +705,11 @@ impl KeyboardState {
     pub fn kitty_push(&mut self, flags: u32) {
         // Stack limit per Kitty spec
         const MAX_STACK_DEPTH: usize = 256;
-        if self.kitty_stack.len() < MAX_STACK_DEPTH {
-            self.kitty_stack.push(self.kitty_flags);
+        // A full stack drops its oldest entry (spec)
+        if self.kitty_stack.len() >= MAX_STACK_DEPTH {
+            self.kitty_stack.remove(0);
         }
+        self.kitty_stack.push(self.kitty_flags);
         self.kitty_flags = flags;
     }
 
@@ -814,6 +821,8 @@ pub struct Grid {
     // ===== Window title (OSC 0/2) =====
     /// Window title (stored for tmux/status line queries)
     pub window_title: Option<String>,
+    /// Titles saved by XTWINOPS 22, restored by 23
+    pub title_stack: Vec<Option<String>>,
 
     // ===== Custom 256-color palette (OSC 4) =====
     /// Custom color palette overrides (None = use default)
@@ -884,6 +893,8 @@ struct AlternateScreen {
     modes_snapshot: ModeSnapshot,
     /// Main screen image placements (virtual ones stay active on both)
     image_placements: Vec<ImagePlacement>,
+    /// Main screen Kitty keyboard flags and stack: each screen has its own
+    keyboard: (u32, Vec<u32>),
 }
 
 /// Snapshot of mode flags for alternate screen save/restore
@@ -935,6 +946,7 @@ impl Grid {
             tab_stops,
             saved_dec_cursor: None,
             window_title: None,
+            title_stack: Vec::new(),
             custom_palette: [None; 256],
             modes: TerminalModes::new(),
             just_reset: false,
@@ -1209,6 +1221,7 @@ impl Grid {
         self.modes.mouse_mode = MouseMode::None;
         self.modes.mouse_sgr = false;
         self.modes.mouse_sgr_pixels = false;
+        self.modes.mouse_urxvt = false;
 
         // Reset other enhanced modes
         self.modes.bracketed_paste = false;
@@ -2092,6 +2105,40 @@ impl Grid {
         self.cursor_col = self.cols - 1;
     }
 
+    /// Move forward `n` tab stops (CHT)
+    pub fn tab_forward(&mut self, n: usize) {
+        for _ in 0..n.max(1) {
+            self.tab();
+        }
+    }
+
+    /// Move back `n` tab stops, stopping at column 0 (CBT)
+    pub fn tab_backward(&mut self, n: usize) {
+        self.cancel_pending_wrap();
+        for _ in 0..n.max(1) {
+            let col = self.cursor_col.min(self.cols - 1);
+            self.cursor_col = (0..col).rev().find(|&c| self.tab_stops[c]).unwrap_or(0);
+        }
+    }
+
+    /// Screen alignment pattern (DECALN, ESC # 8): fill the screen with
+    /// 'E', reset the margins and home the cursor
+    pub fn screen_alignment(&mut self) {
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.modes.origin_mode = false;
+        self.image_placements.retain(|p| p.is_virtual);
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                *self.cell_mut(row, col) = Cell { grapheme: SmolStr::new_inline("E"), ..Cell::default() };
+            }
+            self.wrapped_lines[row] = false;
+        }
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.mark_all_dirty();
+    }
+
     /// Set tab stop at current cursor column (ESC H / HTS)
     pub fn set_tab_stop(&mut self) {
         if self.cursor_col < self.cols {
@@ -2203,6 +2250,8 @@ impl Grid {
         if self.cursor_row < self.scroll_top || self.cursor_row > bottom {
             return;
         }
+        // The cursor moves to the left margin (VT510, xterm)
+        self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
         let start = self.cursor_row;
 
@@ -2437,6 +2486,15 @@ impl Grid {
             self.active_charset = saved.active_charset;
             self.modes.origin_mode = saved.origin_mode;
             self.modes.auto_wrap = saved.auto_wrap;
+        } else {
+            // Nothing saved: home, default rendition, origin mode off and
+            // ASCII in GL (DEC STD 070)
+            self.cursor_row = 0;
+            self.cursor_col = 0;
+            self.pen = Pen::default();
+            self.modes.origin_mode = false;
+            self.charset_g0 = Charset::Ascii;
+            self.active_charset = 0;
         }
     }
 
@@ -2544,9 +2602,52 @@ impl Grid {
             2004 => Some(self.modes.bracketed_paste),
             2026 => Some(self.modes.synchronized_update),
             80 => Some(self.modes.sixel_display_mode),
+            12 => Some(self.cursor.blink),
+            47 | 1047 => Some(self.alternate_screen.is_some()),
+            1015 => Some(self.modes.mouse_urxvt),
             8452 => Some(self.modes.sixel_cursor_right),
             _ => None, // Unknown mode
         }
+    }
+
+    /// The current SGR state as SGR parameters (for DECRQSS), starting
+    /// with 0 so that replaying it reproduces the state exactly
+    pub fn pen_sgr(&self) -> String {
+        let pen = &self.pen;
+        let mut sgr = vec!["0".to_string()];
+        for (attr, code) in [
+            (CellAttrs::BOLD, "1"),
+            (CellAttrs::DIM, "2"),
+            (CellAttrs::ITALIC, "3"),
+            (CellAttrs::BLINK, "5"),
+            (CellAttrs::INVERSE, "7"),
+            (CellAttrs::HIDDEN, "8"),
+            (CellAttrs::STRIKE, "9"),
+            (CellAttrs::OVERLINE, "53"),
+        ] {
+            if pen.attrs.contains(attr) {
+                sgr.push(code.into());
+            }
+        }
+        match pen.underline_style {
+            UnderlineStyle::None => {}
+            UnderlineStyle::Single => sgr.push("4".into()),
+            UnderlineStyle::Double => sgr.push("4:2".into()),
+            UnderlineStyle::Curly => sgr.push("4:3".into()),
+            UnderlineStyle::Dotted => sgr.push("4:4".into()),
+            UnderlineStyle::Dashed => sgr.push("4:5".into()),
+        }
+        let color = |base: u16, color: &Color| match *color {
+            Color::Default => None,
+            Color::Indexed(i) if i < 8 && base != 58 => Some((base - 8 + u16::from(i)).to_string()),
+            Color::Indexed(i) if i < 16 && base != 58 => Some((base + 44 + u16::from(i)).to_string()),
+            Color::Indexed(i) => Some(format!("{base};5;{i}")),
+            Color::Rgb(r, g, b) => Some(format!("{base};2;{r};{g};{b}")),
+        };
+        sgr.extend(color(38, &pen.fg));
+        sgr.extend(color(48, &pen.bg));
+        sgr.extend(pen.underline_color.as_ref().and_then(|c| color(58, c)));
+        sgr.join(";")
     }
 
     /// Get scroll region top/bottom (for DECRQSS)
@@ -2572,10 +2673,12 @@ impl Grid {
         let top = (top - 1).min(self.rows - 1);
         let bottom = (bottom - 1).min(self.rows - 1);
 
-        if top < bottom {
-            self.scroll_top = top;
-            self.scroll_bottom = bottom;
+        if top >= bottom {
+            // Invalid region: ignored entirely, the cursor stays (xterm)
+            return;
         }
+        self.scroll_top = top;
+        self.scroll_bottom = bottom;
         // Move cursor to home (respecting DECOM)
         if self.modes.origin_mode {
             self.cursor_row = self.scroll_top;
@@ -2639,6 +2742,10 @@ impl Grid {
                 auto_wrap: self.modes.auto_wrap,
             },
             image_placements: self.take_screen_placements(),
+            keyboard: (
+                std::mem::take(&mut self.keyboard.kitty_flags),
+                std::mem::take(&mut self.keyboard.kitty_stack),
+            ),
         };
         self.alternate_screen = Some(saved);
         // Clear screen and reset state for alternate buffer
@@ -2676,6 +2783,7 @@ impl Grid {
             self.modes.reverse_video = saved.modes_snapshot.reverse_video;
             self.modes.auto_wrap = saved.modes_snapshot.auto_wrap;
             self.restore_screen_placements(saved.image_placements);
+            (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
             // Restore DECSC cursor (per xterm ?1049 spec)
             self.restore_dec_cursor();
             // Mark all rows dirty for FBO cache invalidation
@@ -2711,6 +2819,10 @@ impl Grid {
                 auto_wrap: self.modes.auto_wrap,
             },
             image_placements: self.take_screen_placements(),
+            keyboard: (
+                std::mem::take(&mut self.keyboard.kitty_flags),
+                std::mem::take(&mut self.keyboard.kitty_stack),
+            ),
         };
         self.alternate_screen = Some(saved);
         self.cells = vec![Cell::default(); self.cols * self.rows];
@@ -2742,6 +2854,7 @@ impl Grid {
             self.charset_g1 = saved.charset_g1;
             self.active_charset = saved.active_charset;
             self.restore_screen_placements(saved.image_placements);
+            (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
             self.resize(cols, rows);
             self.mark_all_dirty();
         }
@@ -2761,6 +2874,8 @@ impl Grid {
         if self.cursor_row < self.scroll_top || self.cursor_row > bottom {
             return;
         }
+        // The cursor moves to the left margin (VT510, xterm)
+        self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
 
         // Shift down
@@ -3218,10 +3333,12 @@ impl Grid {
         // Clear row pool if column count changed (old rows have wrong size)
         if new_cols != old_cols {
             self.row_pool.clear();
-            // Resize tab stops
+            // Keep the tab stops set so far; new columns get the default
+            // stop every 8 columns
+            let old = self.tab_stops.len();
             self.tab_stops.resize(new_cols, false);
-            for i in 0..new_cols {
-                self.tab_stops[i] = i > 0 && i % 8 == 0;
+            for i in old..new_cols {
+                self.tab_stops[i] = i % 8 == 0;
             }
         }
 

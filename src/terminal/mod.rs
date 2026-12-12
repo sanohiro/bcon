@@ -2560,6 +2560,11 @@ impl Terminal {
                 suffix
             );
             self.pty.write(seq.as_bytes())?;
+        } else if self.grid.modes.mouse_urxvt {
+            // URXVT (1015): decimal coordinates, button offset by 32 as in
+            // the legacy encoding (releases report button 3)
+            let seq = format!("\x1b[{};{};{}M", u32::from(cb) + 32, col + 1, row + 1);
+            self.pty.write(seq.as_bytes())?;
         } else {
             let cx = col.saturating_add(1).min(223);
             let cy = row.saturating_add(1).min(223);
@@ -4186,5 +4191,82 @@ mod review_regression_tests {
         assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));
         assert_eq!((w(&t, 2), t.grid.cell(0, 4).ch()), (2, 'y'));
     }
+
+
+    #[test]
+    fn csi_and_esc_gaps() {
+        // CHT / CBT / HPA / HPR / VPR
+        let t = term(40, 5, b"\x1b[2I");
+        assert_eq!(t.grid.cursor_col, 16);
+        let t = term(40, 5, b"\x1b[20G\x1b[2Z");
+        assert_eq!(t.grid.cursor_col, 8);
+        let t = term(40, 5, b"\x1b[5`\x1b[2a\x1b[3e");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 6));
+        // Tab stops survive a column resize.
+        let mut t = term(40, 5, b"\x1b[3g\x1b[5G\x1bH\r");
+        t.grid.resize(50, 5);
+        feed(&mut t, b"\t");
+        assert_eq!(t.grid.cursor_col, 4);
+        // Invalid DECSTBM leaves the cursor alone.
+        let t = term(10, 5, b"\x1b[3;4H\x1b[4;2r");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
+        // Unknown SCS designators select ASCII.
+        let t = term(10, 5, b"\x1b(0\x1b(Aq");
+        assert_eq!(t.grid.cell(0, 0).ch(), 'q');
+        // DECALN
+        let t = term(4, 2, b"ab\x1b#8");
+        assert_eq!(row_text(&t, 1), "EEEE");
+        // LNM, multiple SM params
+        let t = term(10, 5, b"\x1b[4;20hab\ncd");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col, t.grid.modes.insert_mode), (1, 2, true));
+        // IL moves to the left margin.
+        let t = term(10, 5, b"abc\x1b[L");
+        assert_eq!(t.grid.cursor_col, 0);
+        // DECRC without DECSC homes and resets the rendition.
+        let t = term(10, 5, b"\x1b[3;3H\x1b[1m\x1b8");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 0));
+        // Out-of-range SGR colors are ignored, and do not leak into SGR codes.
+        let t = term(10, 5, b"\x1b[38;2;256;0;1mx");
+        assert!(!t.grid.cell(0, 0).attrs.contains(grid::CellAttrs::BOLD));
+        // XTWINOPS title stack and DECXCPR
+        let mut t = term(10, 5, b"\x1b]2;one\x07\x1b[22;0t\x1b]2;two\x07\x1b[23;0t");
+        assert_eq!(t.grid.window_title.as_deref(), Some("one"));
+        feed(&mut t, b"\x1b[2;3H\x1b[?6n");
+        assert_eq!(t.pty_response, b"\x1b[?2;3;1R");
+        feed(&mut t, b"\x1b[c");
+        assert_eq!(t.pty_response, b"\x1b[?62;4;22c");
+        feed(&mut t, b"\x1b[1c");
+        assert!(t.pty_response.is_empty());
+    }
+
+    #[test]
+    fn kitty_keyboard_stacks_are_per_screen() {
+        let mut t = term(10, 5, b"\x1b[>1u\x1b[?1049h");
+        assert_eq!(t.grid.keyboard.kitty_flags, 0);
+        feed(&mut t, b"\x1b[>5u\x1b[?1049l");
+        assert_eq!((t.grid.keyboard.kitty_flags, t.grid.keyboard.kitty_stack.len()), (1, 1));
+        // A full stack drops its oldest entry.
+        let mut kb = grid::KeyboardState::default();
+        for flags in 1..=300 {
+            kb.kitty_push(flags);
+        }
+        kb.kitty_pop(1);
+        assert_eq!(kb.kitty_flags, 299);
+        assert_eq!(kb.kitty_stack.len(), 255);
+    }
+
+
+    #[test]
+    fn decrqss_reports_the_current_sgr() {
+        // The DECRQSS reply is written at ST, after which the captured
+        // buffer is reused, so check the serialized state directly.
+        let t = term(10, 5, b"\x1b[1;3;4:3;31;48;5;200;58;2;1;2;3m");
+        assert_eq!(t.grid.pen_sgr(), "0;1;3;4:3;31;48;5;200;58;2;1;2;3");
+        let t = term(10, 5, b"\x1b[94;101m");
+        assert_eq!(t.grid.pen_sgr(), "0;94;101");
+        let t = term(10, 5, b"\x1b[1m\x1b[0m");
+        assert_eq!(t.grid.pen_sgr(), "0");
+    }
+
 
 }

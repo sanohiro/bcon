@@ -150,8 +150,11 @@ impl<'a> Perform for Performer<'a> {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
             0x0A | 0x0B | 0x0C => {
-                // LF, VT, FF
+                // LF, VT, FF (with LNM set, also a carriage return)
                 self.grid.linefeed();
+                if self.grid.modes.linefeed_newline {
+                    self.grid.carriage_return();
+                }
             }
             0x0D => self.grid.carriage_return(),     // CR
             0x0E => self.grid.shift_out(),           // SO - activate G1 charset
@@ -168,7 +171,7 @@ impl<'a> Perform for Performer<'a> {
         // DSR and DA only write a reply. Keep other CSI actions conservative,
         // including cursor, palette and synchronized-presentation changes.
         self.grid.output_changed |= !matches!((action, intermediates),
-            ('n', []) | ('c', [] | [b'?'] | [b'>']));
+            ('n', [] | [b'?']) | ('c', [] | [b'>']));
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
 
         match (action, intermediates) {
@@ -209,21 +212,38 @@ impl<'a> Perform for Performer<'a> {
                     .unwrap_or(1);
                 self.grid.move_cursor_to(row, col);
             }
-            ('G', []) => {
-                // CHA - Cursor Horizontal Absolute (column, 1-based)
+            ('G' | '`', []) => {
+                // CHA / HPA - Cursor Horizontal Absolute (column, 1-based)
                 self.grid.move_cursor_to_col(param_or_default(param0, 1));
+            }
+            ('a', []) => {
+                // HPR - Horizontal Position Relative
+                self.grid.move_cursor_forward(param_or_default(param0, 1));
+            }
+            ('e', []) => {
+                // VPR - Vertical Position Relative
+                self.grid.move_cursor_down(param_or_default(param0, 1));
+            }
+            ('I', []) => {
+                // CHT - Cursor Forward Tabulation
+                self.grid.tab_forward(param_or_default(param0, 1));
+            }
+            ('Z', []) => {
+                // CBT - Cursor Backward Tabulation
+                self.grid.tab_backward(param_or_default(param0, 1));
             }
             ('d', []) => {
                 // VPA - Vertical Position Absolute (row, 1-based)
                 self.grid
                     .move_cursor_to(param_or_default(param0, 1), self.grid.cursor_col + 1);
             }
-            ('J', []) => {
-                // ED - Erase in Display
+            ('J', [] | [b'?']) => {
+                // ED / DECSED - Erase in Display (no protected cells, so
+                // the selective form erases the same)
                 self.grid.erase_in_display(param0);
             }
-            ('K', []) => {
-                // EL - Erase in Line
+            ('K', [] | [b'?']) => {
+                // EL / DECSEL - Erase in Line
                 self.grid.erase_in_line(param0);
             }
             // === Line/Character Operations ===
@@ -300,12 +320,18 @@ impl<'a> Perform for Performer<'a> {
                     _ => {}
                 }
             }
-            ('c', []) | ('c', [b'?']) => {
+            ('n', [b'?']) if param0 == 6 => {
+                // DECXCPR - Extended cursor position report: CSI ? row ; col ; page R
+                let top = if self.grid.modes.origin_mode { self.grid.scroll_region().0 } else { 0 };
+                let row = self.grid.cursor_row.saturating_sub(top) + 1;
+                let col = (self.grid.cursor_col + 1).min(self.grid.cols());
+                self.pty_response.extend_from_slice(format!("\x1b[?{row};{col};1R").as_bytes());
+            }
+            ('c', []) if param0 == 0 => {
                 // DA1 - Primary Device Attributes
-                // Report VT220 compatible + feature flags
-                // 62: VT220, 1: 132 columns, 4: Sixel, 22: ANSI color, 29: ANSI text locator (mouse)
+                // 62: VT220, 4: Sixel, 22: ANSI color
                 log::debug!("DA1 query: responding with device attributes");
-                self.pty_response.extend_from_slice(b"\x1b[?62;1;4;22;29c");
+                self.pty_response.extend_from_slice(b"\x1b[?62;4;22c");
             }
             ('c', [b'>']) => {
                 // DA2 - Secondary Device Attributes
@@ -405,27 +431,14 @@ impl<'a> Perform for Performer<'a> {
                 // DECSTR - Soft Terminal Reset
                 self.grid.soft_reset();
             }
-            ('h', []) => {
-                // SM - Set Mode (ANSI modes)
-                match param0 {
-                    4 => {
-                        // IRM - Insert/Replace Mode
-                        self.grid.modes.insert_mode = true;
-                    }
-                    _ => {
-                        trace!("Unhandled SM mode: {}", param0);
-                    }
-                }
-            }
-            ('l', []) => {
-                // RM - Reset Mode (ANSI modes)
-                match param0 {
-                    4 => {
-                        // IRM - Insert/Replace Mode
-                        self.grid.modes.insert_mode = false;
-                    }
-                    _ => {
-                        trace!("Unhandled RM mode: {}", param0);
+            ('h' | 'l', []) => {
+                // SM / RM - Set / Reset ANSI modes (every parameter)
+                let enable = action == 'h';
+                for mode in params.iter().filter_map(|p| p.first().copied()) {
+                    match mode {
+                        4 => self.grid.modes.insert_mode = enable,       // IRM
+                        20 => self.grid.modes.linefeed_newline = enable, // LNM
+                        _ => trace!("Unhandled SM/RM mode: {}", mode),
                     }
                 }
             }
@@ -445,13 +458,8 @@ impl<'a> Perform for Performer<'a> {
                 } else {
                     // ANSI mode query
                     let pm = match param0 {
-                        4 => {
-                            if self.grid.modes.insert_mode {
-                                1
-                            } else {
-                                2
-                            }
-                        }
+                        4 => 2 - u8::from(self.grid.modes.insert_mode),
+                        20 => 2 - u8::from(self.grid.modes.linefeed_newline),
                         _ => 0,
                     };
                     let response = format!("\x1b[{};{}$y", param0, pm);
@@ -528,6 +536,32 @@ impl<'a> Perform for Performer<'a> {
                             format!("\x1b[8;{};{}t", self.grid.rows(), self.grid.cols()).as_bytes(),
                         );
                     }
+                    19 => {
+                        // Report screen size in characters: CSI 9 ; rows ; cols t
+                        self.pty_response.extend_from_slice(
+                            format!("\x1b[9;{};{}t", self.grid.rows(), self.grid.cols()).as_bytes(),
+                        );
+                    }
+                    22 => {
+                        // Push the window title (xterm keeps at most 10)
+                        let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                        if matches!(ps, 0 | 2) {
+                            if self.grid.title_stack.len() >= 10 {
+                                self.grid.title_stack.remove(0);
+                            }
+                            let title = self.grid.window_title.clone();
+                            self.grid.title_stack.push(title);
+                        }
+                    }
+                    23 => {
+                        // Pop the window title
+                        let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                        if matches!(ps, 0 | 2) {
+                            if let Some(title) = self.grid.title_stack.pop() {
+                                self.grid.window_title = title;
+                            }
+                        }
+                    }
                     _ => {
                         trace!("XTWINOPS: unsupported operation {}", param0);
                     }
@@ -598,12 +632,17 @@ impl<'a> Perform for Performer<'a> {
                 self.grid.set_charset_g1(super::grid::Charset::DecSpecial);
             }
             // Other charset designators - treat as ASCII
-            (_, [b'(']) | (_, [b')']) => {
-                trace!(
-                    "Unhandled SCS designator: 0x{:02x} intermediates={:?}",
-                    byte,
-                    intermediates
-                );
+            (_, [b'(']) => {
+                trace!("Unsupported G0 designator 0x{:02x}, using ASCII", byte);
+                self.grid.set_charset_g0(super::grid::Charset::Ascii);
+            }
+            (_, [b')']) => {
+                trace!("Unsupported G1 designator 0x{:02x}, using ASCII", byte);
+                self.grid.set_charset_g1(super::grid::Charset::Ascii);
+            }
+            (b'8', [b'#']) => {
+                // DECALN - Screen Alignment Pattern
+                self.grid.screen_alignment();
             }
             _ => {
                 trace!(
@@ -792,6 +831,22 @@ impl<'a> Performer<'a> {
                 // When set, cursor is visible
                 self.grid.modes.cursor_visible = enable;
             }
+            12 => {
+                // Cursor blinking (att610)
+                self.grid.cursor.blink = enable;
+            }
+            47 => {
+                // Alternate screen buffer (legacy form of 1047)
+                if enable {
+                    self.grid.enter_alternate_screen_1047();
+                } else {
+                    self.grid.leave_alternate_screen_1047();
+                }
+            }
+            1015 => {
+                // URXVT mouse encoding: CSI Cb ; Cx ; Cy M (decimal)
+                self.grid.modes.mouse_urxvt = enable;
+            }
             80 => {
                 // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
                 self.grid.modes.sixel_display_mode = enable;
@@ -973,15 +1028,16 @@ impl<'a> Performer<'a> {
         match mode {
             5 => {
                 // 256 colors: 38;5;n
+                // Out-of-range values are ignored (xterm)
                 let idx = iter.next()?.first().copied()?;
-                Some(Color::Indexed(idx as u8))
+                Some(Color::Indexed(u8::try_from(idx).ok()?))
             }
             2 => {
-                // True Color: 38;2;r;g;b
-                let r = iter.next()?.first().copied()? as u8;
-                let g = iter.next()?.first().copied()? as u8;
-                let b = iter.next()?.first().copied()? as u8;
-                Some(Color::Rgb(r, g, b))
+                // True Color: 38;2;r;g;b. Take all three before checking the
+                // range so the rest are not read as SGR codes.
+                let mut channel = || iter.next().and_then(|p| p.first().copied());
+                let (r, g, b) = (channel()?, channel()?, channel()?);
+                Some(Color::Rgb(u8::try_from(r).ok()?, u8::try_from(g).ok()?, u8::try_from(b).ok()?))
             }
             _ => None,
         }
@@ -1037,35 +1093,13 @@ impl<'a> Performer<'a> {
     /// Parse colon-separated color
     /// Format: 38:5:n or 38:2:r:g:b (also supports 38:2:colorspace:r:g:b)
     fn parse_colon_color(&self, subparams: &[u16]) -> Option<Color> {
-        if subparams.len() < 3 {
-            return None;
-        }
-
-        match subparams[1] {
-            5 => {
-                // 256 colors: 38:5:n
-                Some(Color::Indexed(subparams.get(2).copied()? as u8))
-            }
-            2 => {
-                // True Color
-                if subparams.len() >= 6 {
-                    // 38:2:colorspace:r:g:b (ignore colorspace)
-                    Some(Color::Rgb(
-                        subparams[3] as u8,
-                        subparams[4] as u8,
-                        subparams[5] as u8,
-                    ))
-                } else if subparams.len() >= 5 {
-                    // 38:2:r:g:b
-                    Some(Color::Rgb(
-                        subparams[2] as u8,
-                        subparams[3] as u8,
-                        subparams[4] as u8,
-                    ))
-                } else {
-                    None
-                }
-            }
+        let byte = |i: usize| subparams.get(i).and_then(|&v| u8::try_from(v).ok());
+        match *subparams.get(1)? {
+            // 256 colors: 38:5:n (out-of-range values are ignored)
+            5 => Some(Color::Indexed(byte(2)?)),
+            // True Color: 38:2:colorspace:r:g:b, or 38:2:r:g:b
+            2 if subparams.len() >= 6 => Some(Color::Rgb(byte(3)?, byte(4)?, byte(5)?)),
+            2 if subparams.len() == 5 => Some(Color::Rgb(byte(2)?, byte(3)?, byte(4)?)),
             _ => None,
         }
     }
@@ -1497,9 +1531,7 @@ impl<'a> Performer<'a> {
         let response = match query {
             // SGR (Select Graphic Rendition)
             "m" => {
-                // Report current SGR state as "0m" (simplified - always report reset)
-                // A full implementation would serialize the current pen state
-                Some("\x1bP1$r0m\x1b\\".to_string())
+                Some(format!("\x1bP1$r{}m\x1b\\", self.grid.pen_sgr()))
             }
             // DECSTBM (scroll region)
             "r" => {
@@ -1546,7 +1578,7 @@ impl<'a> Performer<'a> {
             // Set underline style (kitty extension)
             "Smulx" => Some("\x1b[4:%p1%dm".to_string()),
             // Set underline color
-            "Setulc" => Some("\x1b[58:2::%p1%d:%p2%d:%p3%dm".to_string()),
+            "Setulc" => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm".to_string()),
             // Cursor style (DECSCUSR)
             "Ss" => Some("\x1b[%p1%d q".to_string()),
             // Reset cursor style
@@ -1559,7 +1591,7 @@ impl<'a> Performer<'a> {
             "PS" => Some("\x1b[200~".to_string()),
             "PE" => Some("\x1b[201~".to_string()),
             // Synchronized output (CSI ? 2026 h/l)
-            "Sync" => Some("".to_string()),
+            "Sync" => Some("\x1b[?2026%?%p1%{1}%-%tl%eh%;".to_string()),
             // Focus events (CSI ? 1004 h/l)
             "focus" => Some("".to_string()),
             // Kitty keyboard protocol version
