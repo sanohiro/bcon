@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kitty graphics: images on the main screen come back after an alternate-screen app such as vim or less exits.
 - Kitty graphics: `a=p` replies `OK` or `ENOENT`, and replies include the `I` and `p` keys. Image numbers (`I=`) now refer to the newest image with that number for put, delete, frame and animation commands. Sending both `i` and `I` is rejected with `EINVAL`.
 - Kitty graphics: a placement with the same image id and placement id replaces the previous one.
+- Kitty graphics: `clear` (`ESC[2J`) also removes images placed with `C=1`, as in kitty. Images in the scrollback stay.
 - Kitty graphics and Sixel: images without `c`/`r` are drawn at their pixel size instead of being stretched to whole cells. With only `c` or only `r`, the other dimension follows the aspect ratio.
 - Kitty graphics: a z-index below -1,073,741,824 draws under cells with a non-default background. Other negative z-index images are no longer covered by cell backgrounds.
 - Kitty graphics animation: loading mode (`s=2`) plays and waits for new frames. Gapless frames (negative `z`) are skipped. Setting the state restarts the loop count, so a finished animation can be replayed. A frame keeps its gap when it is edited, or when `a=a` omits `z`.

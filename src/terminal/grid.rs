@@ -1826,8 +1826,14 @@ impl Grid {
                 }
                 // Clear all wrapped flags
                 self.wrapped_lines.fill(false);
-                // Erasing text leaves overlays and virtual placement definitions intact.
-                self.image_placements.retain(|p| p.overlay || p.is_virtual);
+                // Like kitty, clear every image on screen, C=1 ones included,
+                // so `clear` works. Virtual placements and images already in
+                // the scrollback stay (overlays are screen-relative).
+                let first_screen_row = self.scrollback_total;
+                self.image_placements.retain(|p| {
+                    p.is_virtual
+                        || (!p.overlay && p.row + p.covered_rows() as u64 <= first_screen_row)
+                });
                 // Mark all rows dirty
                 self.mark_all_dirty();
             }
@@ -3867,6 +3873,25 @@ mod tests {
         g.cursor_col = 0;
         g.put_char('X');
         assert_eq!(g.image_placements.len(), 1);
+    }
+
+    #[test]
+    fn clear_screen_removes_overlays_keeps_scrollback() {
+        let mut g = make_grid();
+        // A normal image that scrolls fully into the scrollback.
+        g.place_image(1, 0, 20, 20, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.cursor_row = g.rows - 1;
+        for _ in 0..g.rows {
+            g.linefeed();
+        }
+        g.cursor_row = 0;
+        g.cursor_col = 0;
+        g.place_image(2, 0, 20, 20, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.cursor_row = 3;
+        g.place_image(3, 0, 20, 20, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.erase_in_display(2);
+        let ids: Vec<u32> = g.image_placements.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![1]);
     }
 
     #[test]

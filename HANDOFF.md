@@ -70,10 +70,12 @@ whether each is intentional before changing anything.
   (place_image, same reason as the Sixel note below). kitty leaves it on
   the image's last row, right of the image, so `icat; echo` leaves one
   more blank line in bcon than in kitty.
-- `ESC[2J` (`clear`) keeps C=1 placements (`overlay`), which bcon treats
-  as persistent overlays since d8cfbc6. The spec says the clear-screen
-  code should remove all images. Seen live: C=1 test images stayed on
-  screen through `clear` until an explicit `a=d`.
+- Fixed: `ESC[2J` used to keep C=1 placements. It now clears every
+  on-screen image as kitty does (screen.c erase_in_display ->
+  grman_clear); scrollback images and virtual placements stay. mpv sends
+  `ESC[2J` only on reconfig, so playback is unaffected. C=1 placements
+  are still screen-relative and do not scroll with the text, unlike
+  kitty (investigate later).
 
 ## Sixel: possibly intentional deviations (investigate later)
 
