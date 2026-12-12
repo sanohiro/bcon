@@ -67,6 +67,7 @@ use super::{INDICES_PER_QUAD, VERTICES_PER_QUAD};
 /// Vertex data: position(2) + UV(2) = 4 floats
 const VERTEX_FLOATS: usize = 4;
 /// Maximum emoji per batch
+/// Quads per draw call (the index buffer's size); more are drawn in batches
 const MAX_EMOJI: usize = 1024;
 
 /// Emoji shader
@@ -223,10 +224,6 @@ impl EmojiRenderer {
         uv_w: f32,
         uv_h: f32,
     ) {
-        if self.glyph_count >= MAX_EMOJI {
-            return;
-        }
-
         // Round to integer pixels
         let x = x.round();
         let y = y.round();
@@ -291,15 +288,16 @@ impl EmojiRenderer {
             // Bind VAO
             gl.bind_vertex_array(Some(self.vao));
 
-            // Upload vertex data
+            // Upload and draw in batches the index buffer covers
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            let vertex_bytes = bytemuck_cast_slice(&self.vertices);
-            // Fresh storage each upload: the previous draw may still read the old one.
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
-
-            // Draw
-            let index_count = (self.glyph_count * INDICES_PER_QUAD) as i32;
-            gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_SHORT, 0);
+            for batch in self.vertices.chunks(MAX_EMOJI * VERTICES_PER_QUAD * VERTEX_FLOATS) {
+                let vertex_bytes = bytemuck_cast_slice(batch);
+                // Fresh storage each upload: the previous draw may still read the old one.
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
+                let quads = batch.len() / (VERTICES_PER_QUAD * VERTEX_FLOATS);
+                let index_count = (quads * INDICES_PER_QUAD) as i32;
+                gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_SHORT, 0);
+            }
 
             gl.bind_vertex_array(None);
             gl.disable(glow::BLEND);

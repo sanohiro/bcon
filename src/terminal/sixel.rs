@@ -11,13 +11,14 @@
 //! ```text
 //! DCS Pa ; Pb ; Ph q [sixel-data] ST
 //! ```
-//! - `Pa`: Pixel aspect ratio (usually 0 or 1)
-//! - `Pb`: Background mode (0=transparent, 1=use color 0)
+//! - `Pa`: Pixel aspect ratio macro (ignored; raster attributes set it)
+//! - `Pb`: Background mode (1 = transparent, 0/2 = declared area in color 0)
 //! - `Ph`: Horizontal grid size (ignored by most implementations)
 //!
 //! ### Data Characters
 //! - `0x3F-0x7E` ('?' to '~'): 6-bit pixel pattern, value = char - 0x3F
-//! - `#Pc;Pu;Px;Py;Pz`: Define color Pc (Pu=2: RGB as 0-100% each)
+//! - `#Pc;Pu;Px;Py;Pz`: Define color Pc (Pu=1: HLS, Pu=2: RGB as 0-100% each)
+//! - `"Pan;Pad;Ph;Pv`: Raster attributes (pixel aspect ratio, image size)
 //! - `#Pc`: Select color Pc for subsequent pixels
 //! - `!n<char>`: RLE - repeat character n times
 //! - `$`: Carriage return (X = 0, stay on same row)
@@ -35,6 +36,12 @@ const MAX_IMAGE_DIMENSION: u32 = 16384;
 
 /// Maximum pixel buffer size (256MB - same as Kitty)
 const MAX_PIXEL_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+
+/// Number of color registers (xterm's default)
+pub const COLOR_REGISTERS: usize = 1024;
+
+/// Pixel value of a position no sixel has painted
+const HOLE: u16 = u16::MAX;
 
 /// Sixel image data (after decoding)
 #[derive(Debug, Clone)]
@@ -66,17 +73,20 @@ enum State {
 ///
 /// Receives data in streaming fashion, generates SixelImage via finish() at the end.
 pub struct SixelDecoder {
-    /// Color palette (256 colors, RGB)
-    palette: [(u8, u8, u8); 256],
-    /// Currently selected color index
-    current_color: u8,
-    /// Pixel buffer (palette indices)
-    /// Unpainted pixels are 256 (treated as transparent)
+    /// Color registers (RGB)
+    palette: Vec<(u8, u8, u8)>,
+    /// Currently selected color register
+    current_color: u16,
+    /// Pixel buffer (color registers; HOLE = unpainted)
     pixels: Vec<u16>,
-    /// Current image width
+    /// Allocated buffer width
     width: u32,
-    /// Current image height
+    /// Allocated buffer height
     height: u32,
+    /// Extent of the painted pixels (exclusive). As in xterm, a band's
+    /// unset bits and `?` sixels do not grow the image.
+    painted_w: u32,
+    painted_h: u32,
     /// Current drawing X coordinate
     x: u32,
     /// Current drawing Y coordinate (row in 6-pixel units)
@@ -87,15 +97,30 @@ pub struct SixelDecoder {
     param_buf: String,
     /// Internal state
     state: State,
-    /// Raster attributes: aspect ratio (Pan, Pad) and image size (Ph, Pv)
-    raster_attr: Option<(u32, u32, u32, u32)>,
+    /// Pixel aspect ratio from raster attributes (vertical:horizontal)
+    aspect: (u32, u32),
+    /// Image size declared by raster attributes (Ph, Pv)
+    declared: (u32, u32),
+    /// P2 = 1: unpainted pixels stay transparent. Otherwise (0 or 2) the
+    /// declared area starts out in color register 0.
+    transparent_background: bool,
+    /// Whether sixel data has started (the background is laid then)
+    started: bool,
 }
 
 impl SixelDecoder {
-    /// Create new decoder
+    /// Create new decoder with default parameters (P2 = 0)
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_params(&[])
+    }
+
+    /// Create a decoder for `DCS P1 ; P2 ; P3 q`. P1 (aspect ratio macro)
+    /// and P3 (grid size) are ignored, as in most modern terminals; raster
+    /// attributes give the aspect ratio. P2 selects the background mode.
+    pub fn with_params(params: &[u16]) -> Self {
         // Default palette (VT340 compatible 16 colors + rest filled with black)
-        let mut palette = [(0u8, 0u8, 0u8); 256];
+        let mut palette = vec![(0u8, 0u8, 0u8); COLOR_REGISTERS];
 
         // VT340 default 16 colors
         palette[0] = (0, 0, 0); // black
@@ -121,13 +146,25 @@ impl SixelDecoder {
             pixels: Vec::new(),
             width: 0,
             height: 0,
+            painted_w: 0,
+            painted_h: 0,
             x: 0,
             y: 0,
             rle_count: None,
             param_buf: String::new(),
             state: State::Normal,
-            raster_attr: None,
+            aspect: (1, 1),
+            declared: (0, 0),
+            transparent_background: params.get(1) == Some(&1),
+            started: false,
         }
+    }
+
+    /// Parse the `P1;P2;P3` text of a DCS introducer.
+    pub fn params_from_text(text: &[u8]) -> Vec<u16> {
+        text.split(|&b| b == b';')
+            .map(|p| std::str::from_utf8(p).ok().and_then(|p| p.parse().ok()).unwrap_or(0))
+            .collect()
     }
 
     /// Process one byte in streaming fashion
@@ -194,18 +231,7 @@ impl SixelDecoder {
                 // Command end, parse and apply
                 self.parse_color_command();
                 self.state = State::Normal;
-                // Re-process if terminator is Sixel data
-                if (0x3F..=0x7E).contains(&byte) {
-                    self.handle_normal(byte);
-                } else if byte == b'#' {
-                    self.param_buf.clear();
-                    self.state = State::Color;
-                } else if byte == b'!' {
-                    self.param_buf.clear();
-                    self.state = State::Rle;
-                } else if byte == b'$' || byte == b'-' {
-                    self.handle_normal(byte);
-                }
+                self.handle_normal(byte);
             }
         }
     }
@@ -220,13 +246,15 @@ impl SixelDecoder {
                 }
             }
             _ => {
-                // Count finalized
+                // Count finalized; zero or omitted counts as 1
                 let count: u32 = self.param_buf.parse().unwrap_or(1);
-                self.rle_count = Some(count.max(1).min(MAX_IMAGE_DIMENSION));
+                self.rle_count = Some(count.clamp(1, MAX_IMAGE_DIMENSION));
                 self.state = State::Normal;
                 // Draw immediately if terminator is Sixel data
                 if (0x3F..=0x7E).contains(&byte) {
                     self.handle_normal(byte);
+                } else {
+                    self.rle_count = None;
                 }
             }
         }
@@ -244,107 +272,106 @@ impl SixelDecoder {
             _ => {
                 self.parse_raster_attr();
                 self.state = State::Normal;
-                // Re-process terminator
-                if (0x3F..=0x7E).contains(&byte)
-                    || byte == b'#'
-                    || byte == b'!'
-                    || byte == b'$'
-                    || byte == b'-'
-                {
-                    self.handle_normal(byte);
-                }
+                self.handle_normal(byte);
             }
         }
     }
 
     /// Parse color command
     fn parse_color_command(&mut self) {
-        let parts: Vec<&str> = self.param_buf.split(';').collect();
-        if parts.is_empty() {
+        let parts: Vec<u32> = self.param_buf.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+        let Some(&register) = parts.first() else {
             return;
-        }
-
-        let color_idx: u8 = parts[0].parse().unwrap_or(0);
-
-        if parts.len() == 1 {
-            // Color selection only: #Pc
-            self.current_color = color_idx;
-            trace!("Sixel: color selection #{}", color_idx);
-        } else if parts.len() >= 5 {
-            // Color definition: #Pc;Pu;Px;Py;Pz
-            let pu: u32 = parts[1].parse().unwrap_or(0);
-            let px: u32 = parts[2].parse().unwrap_or(0);
-            let py: u32 = parts[3].parse().unwrap_or(0);
-            let pz: u32 = parts[4].parse().unwrap_or(0);
-
-            let (r, g, b) = if pu == 1 {
-                hls_to_rgb(px.min(360), py.min(100), pz.min(100))
-            } else {
-                let channel = |v: u32| (v.min(100) * 255 / 100) as u8;
-                (channel(px), channel(py), channel(pz))
+        };
+        // DEC terminals wrap register indices.
+        let color_idx = (register as usize % COLOR_REGISTERS) as u16;
+        self.current_color = color_idx;
+        if let [_, pu, px, py, pz, ..] = parts[..] {
+            // Color definition: #Pc;Pu;Px;Py;Pz (1 = HLS, 2 = RGB 0-100)
+            let rgb = match pu {
+                1 => hls_to_rgb(px.min(360), py.min(100), pz.min(100)),
+                2 => {
+                    let channel = |v: u32| (v.min(100) * 255 / 100) as u8;
+                    (channel(px), channel(py), channel(pz))
+                }
+                _ => return,
             };
-
-            self.palette[color_idx as usize] = (r, g, b);
-            self.current_color = color_idx;
-            trace!(
-                "Sixel: color definition #{} = ({}, {}, {})",
-                color_idx,
-                r,
-                g,
-                b
-            );
+            self.palette[color_idx as usize] = rgb;
+            trace!("Sixel: color definition #{} = {:?}", color_idx, rgb);
         }
     }
 
-    /// Parse raster attributes
+    /// Parse raster attributes; omitted or zero aspect values count as 1.
     fn parse_raster_attr(&mut self) {
-        let parts: Vec<&str> = self.param_buf.split(';').collect();
-        if parts.len() >= 4 {
-            let pan: u32 = parts[0].parse().unwrap_or(1);
-            let pad: u32 = parts[1].parse().unwrap_or(1);
-            let ph: u32 = parts[2].parse().unwrap_or(0);
-            let pv: u32 = parts[3].parse().unwrap_or(0);
-            self.raster_attr = Some((pan, pad, ph, pv));
-
-            // Pre-allocate if image size is specified
-            if ph > 0 && pv > 0 {
-                self.ensure_size(ph, pv);
-            }
-            trace!("Sixel: raster attributes {}:{} {}x{}", pan, pad, ph, pv);
+        let mut parts = self.param_buf.split(';').map(|p| p.parse::<u32>().unwrap_or(0));
+        let mut next = || parts.next().unwrap_or(0);
+        let (pan, pad, ph, pv) = (next().max(1), next().max(1), next(), next());
+        self.aspect = reduce_aspect(pan, pad);
+        if ph > 0 && pv > 0 {
+            self.declared = (ph.min(MAX_IMAGE_DIMENSION), pv.min(MAX_IMAGE_DIMENSION));
+            self.ensure_size(self.declared.0, self.declared.1);
         }
+        trace!("Sixel: raster attributes {}:{} {}x{}", pan, pad, ph, pv);
+    }
+
+    /// Lay the background when the first sixel arrives (xterm): with P2 of
+    /// 0 or 2 the declared area starts out in color register 0.
+    #[cold]
+    fn start(&mut self) {
+        self.started = true;
+        if self.transparent_background {
+            return;
+        }
+        let (w, h) = (self.declared.0.min(self.width), self.declared.1.min(self.height));
+        for row in 0..h {
+            let start = (row * self.width) as usize;
+            self.pixels[start..start + w as usize].fill(0);
+        }
+        self.painted_w = self.painted_w.max(w);
+        self.painted_h = self.painted_h.max(h);
     }
 
     /// Draw Sixel pattern — hot path, called for every sixel data character.
     /// Writes directly to the pixel buffer without per-pixel ensure_size.
     #[inline(always)]
     fn draw_sixel(&mut self, pattern: u8, count: u32) {
+        if !self.started {
+            self.start();
+        }
         let py_base = self.y * 6;
-        let max_py = py_base + 5;
         if py_base >= MAX_IMAGE_DIMENSION {
             return;
         }
         let count = count.min(MAX_IMAGE_DIMENSION.saturating_sub(self.x));
+        if pattern == 0 {
+            // Moves right without painting or growing the image.
+            self.x += count;
+            return;
+        }
         let max_x = self.x + count;
         // Single ensure_size for the entire run
-        self.ensure_size(max_x, max_py + 1);
+        self.ensure_size(max_x, py_base + 6);
         let w = self.width;
         let color = self.current_color;
         let pixels = &mut self.pixels;
         let len = pixels.len();
-        for _ in 0..count.min(w.saturating_sub(self.x)) {
-            let px = self.x;
-            if pattern != 0 {
-                for bit in 0u32..6 {
-                    if (pattern >> bit) & 1 != 0 {
-                        let idx = ((py_base + bit) * w + px) as usize;
-                        if idx < len {
-                            pixels[idx] = u16::from(color);
-                        }
-                    }
-                }
+        let painted = count.min(w.saturating_sub(self.x));
+        let mut lowest = 0;
+        for bit in 0u32..6 {
+            if (pattern >> bit) & 1 == 0 {
+                continue;
             }
-            self.x += 1;
+            let row_start = ((py_base + bit) * w + self.x) as usize;
+            if row_start + painted as usize <= len {
+                pixels[row_start..row_start + painted as usize].fill(color);
+                lowest = py_base + bit + 1;
+            }
         }
+        if painted > 0 && lowest > 0 {
+            self.painted_w = self.painted_w.max(self.x + painted);
+            self.painted_h = self.painted_h.max(lowest);
+        }
+        self.x += count;
     }
 
     /// Ensure image size
@@ -374,10 +401,10 @@ impl SixelDecoder {
             // Initialize
             self.width = target_w;
             self.height = target_h;
-            self.pixels = vec![256; (target_w * target_h) as usize];
+            self.pixels = vec![HOLE; (target_w * target_h) as usize];
         } else {
             // Resize while preserving existing data
-            let mut new_pixels = vec![256u16; (target_w * target_h) as usize];
+            let mut new_pixels = vec![HOLE; (target_w * target_h) as usize];
             for row in 0..self.height {
                 let src_start = (row * self.width) as usize;
                 let src_end = src_start + self.width as usize;
@@ -394,57 +421,73 @@ impl SixelDecoder {
         }
     }
 
-    /// Decode complete, generate RGBA image
+    /// Decode complete, generate RGBA image. The image is the declared
+    /// raster size grown to cover every painted pixel, scaled by the pixel
+    /// aspect ratio.
     pub fn finish(self, id: u32) -> Option<SixelImage> {
-        if self.width == 0 || self.height == 0 {
+        let (src_w, src_h) = (
+            self.declared.0.max(self.painted_w).min(self.width),
+            self.declared.1.max(self.painted_h).min(self.height),
+        );
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let (pix_v, pix_h) = self.aspect;
+        let (width, height) = (src_w * pix_h, src_h * pix_v);
+        if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+            warn!("Sixel: scaled image {}x{} exceeds the size limit, skipping", width, height);
             return None;
         }
 
         // Check RGBA buffer size (4 bytes per pixel)
-        let rgba_size = (self.width as usize)
-            .checked_mul(self.height as usize)
+        let rgba_size = (width as usize)
+            .checked_mul(height as usize)
             .and_then(|wh| wh.checked_mul(4));
         let rgba_size = match rgba_size {
             Some(size) if size <= MAX_PIXEL_BUFFER_SIZE => size,
             _ => {
-                warn!(
-                    "Sixel: RGBA buffer too large ({}x{}x4), skipping",
-                    self.width, self.height
-                );
+                warn!("Sixel: RGBA buffer too large ({}x{}x4), skipping", width, height);
                 return None;
             }
         };
 
-        // Convert palette indices to RGBA — pre-build a 256-entry RGBA LUT
-        // so the inner loop is a single indexed copy per pixel.
-        let mut lut = [[0u8; 4]; 257];
-        for (entry, &(r, g, b)) in lut.iter_mut().zip(&self.palette) {
-            *entry = [r, g, b, 255];
-        }
-        let mut data = vec![0u8; rgba_size];
-        for (i, &idx) in self.pixels.iter().enumerate() {
-            let rgba = &lut[idx as usize];
-            let off = i * 4;
-            data[off] = rgba[0];
-            data[off + 1] = rgba[1];
-            data[off + 2] = rgba[2];
-            data[off + 3] = rgba[3];
+        let rgba = |idx: u16| match self.palette.get(idx as usize) {
+            Some(&(r, g, b)) => [r, g, b, 255],
+            None => [0, 0, 0, 0],
+        };
+        let mut data = Vec::with_capacity(rgba_size);
+        for row in 0..src_h {
+            let start = (row * self.width) as usize;
+            let line: Vec<u8> = self.pixels[start..start + src_w as usize]
+                .iter()
+                .flat_map(|&idx| std::iter::repeat_n(rgba(idx), pix_h as usize).flatten())
+                .collect();
+            for _ in 0..pix_v {
+                data.extend_from_slice(&line);
+            }
         }
 
-        trace!(
-            "Sixel: decode complete {}x{} ({} bytes)",
-            self.width,
-            self.height,
-            data.len()
-        );
+        trace!("Sixel: decode complete {}x{} ({} bytes)", width, height, data.len());
 
-        Some(SixelImage {
-            id,
-            width: self.width,
-            height: self.height,
-            data,
-        })
+        Some(SixelImage { id, width, height, data })
     }
+}
+
+/// Reduce a pixel aspect ratio (vertical:horizontal) the way xterm does:
+/// by their gcd, limited to 10:1 either way, and to single digits.
+fn reduce_aspect(vertical: u32, horizontal: u32) -> (u32, u32) {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let g = gcd(vertical, horizontal).max(1);
+    let (mut v, mut h) = (vertical / g, horizontal / g);
+    v = v.min(10 * h);
+    h = h.min(10 * v);
+    while v >= 10 && h >= 10 {
+        v /= 10;
+        h /= 10;
+    }
+    (v.clamp(1, 10), h.clamp(1, 10))
 }
 
 impl Default for SixelDecoder {
@@ -520,7 +563,7 @@ mod tests {
     #[test]
     fn palette_255_and_transparent_pixel_are_distinct() {
         let mut decoder = SixelDecoder::new();
-        for &byte in b"#255;2;100;0;0@?" {
+        for &byte in b"#255;2;100;0;0@?@" {
             decoder.push(byte);
         }
         let image = decoder.finish(1).unwrap();
@@ -553,4 +596,66 @@ mod tests {
         // Second column is blue
         assert_eq!(&img.data[4..8], &[0, 0, 255, 255]);
     }
+
+    fn decode(params: &[u16], data: &[u8]) -> SixelImage {
+        let mut decoder = SixelDecoder::with_params(params);
+        data.iter().for_each(|&b| decoder.push(b));
+        decoder.finish(1).unwrap()
+    }
+
+    #[test]
+    fn size_follows_painted_pixels_and_raster_attributes() {
+        // One painted bit: 1x1, not a full 6-pixel band.
+        let img = decode(&[0, 1], b"#1@");
+        assert_eq!((img.width, img.height), (1, 1));
+        // Trailing '?' sixels and unset bits do not grow the image.
+        let img = decode(&[0, 1], b"#1A??");
+        assert_eq!((img.width, img.height), (1, 2));
+        // A declared raster size is kept even when not fully painted...
+        let img = decode(&[0, 1], b"\"1;1;4;3#1@");
+        assert_eq!((img.width, img.height), (4, 3));
+        // ...and painted pixels beyond it still count.
+        let img = decode(&[0, 1], b"\"1;1;2;2#1~~~");
+        assert_eq!((img.width, img.height), (3, 6));
+    }
+
+    #[test]
+    fn background_mode_fills_the_declared_area_with_register_0() {
+        // P2 = 0: unpainted pixels in the raster area take register 0.
+        let img = decode(&[0, 0], b"\"1;1;2;1#0;2;0;0;100#1;2;100;0;0@");
+        assert_eq!(img.data, [255, 0, 0, 255, 0, 0, 255, 255]);
+        // P2 = 1: they stay transparent.
+        let img = decode(&[0, 1], b"\"1;1;2;1#1;2;100;0;0@");
+        assert_eq!(img.data, [255, 0, 0, 255, 0, 0, 0, 0]);
+        // Without raster attributes there is no area to fill (xterm).
+        let img = decode(&[], b"#1;2;100;0;0@?@");
+        assert_eq!(&img.data[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn raster_aspect_ratio_scales_pixels() {
+        let img = decode(&[0, 1], b"\"2;1;1;1#1@");
+        assert_eq!((img.width, img.height), (1, 2));
+        // Partial raster attributes are accepted; zero means 1.
+        let img = decode(&[0, 1], b"\"0;0#1@");
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(reduce_aspect(200, 100), (2, 1));
+        assert_eq!(reduce_aspect(1, 50), (1, 10));
+    }
+
+    #[test]
+    fn color_registers_wrap_and_reach_past_255() {
+        let img = decode(&[0, 1], b"#300;2;0;100;0@#1324@");
+        assert_eq!(&img.data[..8], &[0, 255, 0, 255, 0, 255, 0, 255]);
+        // An unknown color space defines nothing but still selects.
+        let img = decode(&[0, 1], b"#2;9;100;100;100@");
+        assert_eq!(&img.data[..4], &[204, 33, 33, 255]);
+    }
+
+    #[test]
+    fn dcs_parameter_text_is_parsed() {
+        assert_eq!(SixelDecoder::params_from_text(b"0;1;0"), [0, 1, 0]);
+        assert_eq!(SixelDecoder::params_from_text(b";1"), [0, 1]);
+    }
+
 }

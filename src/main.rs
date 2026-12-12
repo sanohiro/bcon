@@ -4292,7 +4292,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Pre-compute z<0 image coverage for background skip
         // Background rects are not drawn over z<0 images (they'd cover them)
         let has_z_neg_images = grid.image_placements.iter().any(|p| p.z < 0 && !p.is_virtual);
-        let z_neg_placements: Vec<(usize, usize, usize, usize)> = if has_z_neg_images {
+        // Kitty spec: images with z < INT32_MIN/2 go under cells with a
+        // non-default background; other negative z-index images go above
+        // all backgrounds (but below text). The flag marks the former.
+        let z_neg_placements: Vec<(usize, usize, usize, usize, bool)> = if has_z_neg_images {
             let scrollback_total = grid.scrollback_total();
             let scroll_offset = term.scroll_offset as u64;
             grid.image_placements.iter().filter(|p| p.z < 0 && !p.is_virtual).filter_map(|p| {
@@ -4309,6 +4312,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     p.col,
                     display_row as usize + p.height_cells,
                     p.col + p.width_cells,
+                    p.z < i32::MIN / 2,
                 ))
             }).collect()
         } else {
@@ -4385,18 +4389,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                // For cells covered by z<0 images: skip default background
-                // so the image shows through. Non-default backgrounds (explicit
-                // color, selection) are kept but drawn semi-transparent.
+                // Cells covered by z<0 images: the default background never
+                // hides the image. A non-default background hides images
+                // below INT32_MIN/2 and is covered by the others; a selection
+                // stays visible as a translucent tint over them.
                 if has_z_neg_images {
-                    let cell_covered = z_neg_placements.iter().any(|&(r0, c0, r1, c1)| {
+                    let covering = z_neg_placements.iter().filter(|&&(r0, c0, r1, c1, _)| {
                         row >= r0 && row < r1 && col >= c0 && col < c1
                     });
-                    if cell_covered {
-                        if matches!(cell.bg, terminal::grid::Color::Default) && !cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                    let mut covered = false;
+                    let mut above_bg = false;
+                    for &(.., below_bg) in covering {
+                        covered = true;
+                        above_bg |= !below_bg;
+                    }
+                    if covered {
+                        let default_bg = matches!(cell.bg, terminal::grid::Color::Default)
+                            && !cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
+                        let selected = row_selection.is_some_and(|(s, e)| col >= s && col < e);
+                        if selected {
+                            bg[3] = 0.5;
+                        } else if default_bg || above_bg {
                             bg[3] = 0.0;
-                        } else {
-                            bg[3] = 0.5; // Semi-transparent so image shows through
                         }
                     }
                 }
@@ -4713,6 +4727,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Combined into single loop to reduce grid traversals
             // Track ligature continuation columns to skip glyph drawing
             let mut ligature_skip_until: usize = 0;
+            // The placeholder cell directly to the left, for inheritance
+            let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
             for col in 0..grid.cols() {
                 let cell = term.display_cell(row, col);
                 if cell.width == 0 {
@@ -4786,43 +4802,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
                 if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
-                    // Decode image ID from foreground color (24-bit RGB)
-                    let image_id = match cell.fg {
-                        terminal::grid::Color::Rgb(r, g, b) => {
-                            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                        }
-                        terminal::grid::Color::Indexed(idx) => idx as u32,
-                        _ => 0,
-                    };
-                    // Decode placement ID from underline color
-                    let placement_id = match cell.underline_color {
-                        Some(terminal::grid::Color::Rgb(r, g, b)) => {
-                            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                        }
-                        _ => 0,
-                    };
-                    // Decode row/col from diacritical marks
-                    let mut chars = grapheme.chars();
-                    chars.next(); // skip U+10EEEE
-                    let img_row = chars.next()
-                        .and_then(terminal::grid::diacritical_to_index)
-                        .unwrap_or(0);
-                    let img_col = chars.next()
-                        .and_then(terminal::grid::diacritical_to_index)
-                        .unwrap_or(0);
+                    let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
+                    let placeholder = terminal::grid::PlaceholderCell::decode(cell, left);
+                    left_placeholder = Some((col, placeholder));
+                    let image_id = placeholder.image_id();
+                    let placement_id = placeholder.placement_id();
 
                     // Find the image and draw the appropriate tile
-                    if image_id > 0 && term.images.contains(image_id) {
+                    if let Some(image) = term.images.get(image_id).filter(|_| image_id > 0) {
                         let key = gpu::image_key(render_pane_id.0, image_id);
                         let virtual_placement = grid.image_placements.iter().find(|p| {
                             p.id == image_id && p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
                         });
                         if let Some(p) = virtual_placement {
-                            let cols = p.width_cells.max(1) as f32;
-                            let rows = p.height_cells.max(1) as f32;
-                            let u0 = img_col as f32 / cols;
-                            let v0 = img_row as f32 / rows;
-                            placeholder_tiles.push((key, x, y, u0, v0, u0 + 1.0 / cols, v0 + 1.0 / rows));
+                            if let Some(([dx, dy, w, h], [u0, v0, u1, v1])) = terminal::grid::placeholder_tile(
+                                (image.width, image.height),
+                                (p.width_cells as u32, p.height_cells as u32),
+                                (placeholder.row, placeholder.col),
+                                (cell_w, cell_h),
+                            ) {
+                                placeholder_tiles.push((key, x + dx, y + dy, w, h, u0, v0, u1, v1));
+                            }
                         }
                     }
                     continue;
@@ -5421,18 +5421,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Emoji check (use cached IS_EMOJI flag from Cell)
+                    // Text-default pictographs outside the BMP (U+1F5A5, ...)
+                    // are one cell wide and rarely in text fonts, so they
+                    // also try the emoji font, fitted into their cell.
                     let is_emoji_grapheme =
-                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI);
+                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                            || grapheme.chars().next().is_some_and(|c| {
+                                c as u32 >= 0x1F000 && font::emoji::is_emoji(c)
+                            });
                     let mut emoji_drawn = false;
                     if is_emoji_grapheme && emoji_atlas.is_available() {
                         // Search by entire grapheme (supports flags and ZWJ sequences)
+                        // Fit the square bitmap into the cells the emoji
+                        // occupies (one when it could not be widened).
+                        let cell_span_w = cell_w * f32::from(cell.width.max(1));
+                        let emoji_size = cell_h.min(cell_span_w);
+                        let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
+                        let emoji_y = y + (cell_h - emoji_size) / 2.0;
                         if let Some(info) = emoji_atlas.ensure_grapheme(gl, grapheme, cell_h as u32)
                         {
-                            let emoji_size = cell_h;
-                            let cell_span_w = cell_w * 2.0;
-                            let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                             emoji_renderer.push_emoji(
-                                emoji_x, y, emoji_size, emoji_size, info.uv_x, info.uv_y,
+                                emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                 info.uv_w, info.uv_h,
                             );
                             emoji_drawn = true;
@@ -5442,11 +5451,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Retry with first emoji if entire ZWJ sequence not found
                             if let Some(info) = emoji_atlas.ensure_glyph(first_emoji, cell_h as u32)
                             {
-                                let emoji_size = cell_h;
-                                let cell_span_w = cell_w * 2.0;
-                                let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                                 emoji_renderer.push_emoji(
-                                    emoji_x, y, emoji_size, emoji_size, info.uv_x, info.uv_y,
+                                    emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                     info.uv_w, info.uv_h,
                                 );
                                 emoji_drawn = true;
@@ -5637,18 +5643,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            // Source rect → UV coords
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
+            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
+            let (u0, v0, u1, v1) = placement.uv();
+            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
 
@@ -5662,8 +5659,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Z-order pass 2: Images with z >= 0 (above text) ===
         image_renderer.begin();
-        for (key,x,y,u0,v0,u1,v1) in placeholder_tiles {
-            image_renderer.draw_uv(key,x,y,cell_w,cell_h,u0,v0,u1,v1);
+        for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
+            image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
         for placement in &grid.image_placements {
             if placement.is_virtual || placement.z < 0 {
@@ -5686,17 +5683,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let draw_w = placement.width_cells as f32 * cell_w;
-            let draw_h = placement.height_cells as f32 * cell_h;
-            if placement.src_w > 0 && placement.src_h > 0 {
-                let u0 = placement.src_x as f32 / placement.pixel_width as f32;
-                let v0 = placement.src_y as f32 / placement.pixel_height as f32;
-                let u1 = (placement.src_x + placement.src_w) as f32 / placement.pixel_width as f32;
-                let v1 = (placement.src_y + placement.src_h) as f32 / placement.pixel_height as f32;
-                image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
-            } else {
-                image_renderer.draw(key, x, y, draw_w, draw_h);
-            }
+            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
+            let (u0, v0, u1, v1) = placement.uv();
+            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
 
@@ -6818,6 +6807,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         config_cursor_opacity,
                     ];
 
+                    // A block cursor covers both cells of a wide character.
+                    let cursor_cell = grid.cell(cursor_row, cursor_col);
+                    let block_w = if preedit_total_cols == 0 && cursor_cell.width == 2 {
+                        cell_w * 2.0
+                    } else {
+                        cell_w
+                    };
                     match grid.cursor.style {
                         terminal::grid::CursorStyle::Block => {
                             // First, draw cursor rectangle
@@ -6832,7 +6828,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             text_renderer.push_rect(
                                 cursor_x,
                                 cursor_y,
-                                cell_w,
+                                block_w,
                                 cell_h,
                                 [cursor_bg[0], cursor_bg[1], cursor_bg[2], 1.0],
                                 &glyph_atlas,
@@ -6843,8 +6839,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                             // Draw character under cursor in inverted color
                             // (only when not in preedit mode)
-                            if preedit_total_cols == 0 {
-                                let cell = grid.cell(cursor_row, cursor_col);
+                            let cell = cursor_cell;
+                            let emoji_info = (preedit_total_cols == 0
+                                && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                                && emoji_atlas.is_available())
+                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
+                            .flatten();
+                            if let Some(info) = emoji_info {
+                                // Color emoji keep their colors on top of the block.
+                                let emoji_size = cell_h.min(block_w);
+                                emoji_renderer.begin();
+                                emoji_renderer.push_emoji(
+                                    cursor_x + (block_w - emoji_size) / 2.0,
+                                    cursor_y + (cell_h - emoji_size) / 2.0,
+                                    emoji_size, emoji_size,
+                                    info.uv_x, info.uv_y, info.uv_w, info.uv_h,
+                                );
+                                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+                            } else if preedit_total_cols == 0 {
                                 let ch = cell.grapheme.chars().next().unwrap_or(' ');
                                 if ch != ' ' {
                                     // Choose text color based on cursor luminance (black for light cursor, white for dark)
@@ -6884,7 +6896,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                         gl.enable(glow::SCISSOR_TEST);
                                         let sx = cursor_x.floor() as i32;
                                         let sy = cursor_y.floor() as i32;
-                                        let sw = cell_w.ceil() as i32;
+                                        let sw = block_w.ceil() as i32;
                                         let sh = cell_h.ceil() as i32;
                                         match display_config.rotation {
                                             90 => gl.scissor(

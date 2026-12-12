@@ -28,6 +28,116 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 - Tests after fixes: Docker 124 passed. The scanout changes are not yet
   live-tested (flip timeouts did not occur on the VM).
 
+## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; merged into main locally, not pushed)
+
+Spec audits and fixes, one commit per area (see CHANGELOG Unreleased):
+Kitty graphics (50b1004, 745f258, 9f0d358), Sixel (f94d584), OSC
+(b0b1c8b), emoji/grapheme handling (3040e6d), CSI/ESC/DCS (8f1920c).
+Docker `cargo test --locked`: 165 passed after 60cfef2, no compiler warnings (clippy is
+not installed in the bcon-test image).
+
+Emoji tables are generated from Unicode 16.0 emoji-data.txt and
+emoji-variation-sequences.txt (src/font/emoji.rs). Text-default
+pictographs above U+1F000 (U+1F5A5 ...) are one cell and drawn from the
+emoji font when the cell has no IS_EMOJI flag.
+
+Live-checked on the Parallels VM (virgl, 2026-12-12, build 0a49165):
+img2sixel and Kitty a=T at native pixel size; main-screen images restored
+after vim; emoji widths and clusters (😀 🖥 👨‍⚕️ ✌🏽 🖐🏽 ©️ 1️⃣ 🇯🇵 ❤️ a🏽);
+block cursor over 漢 and 😀; z=-1 above and z<INT32_MIN/2 below a
+non-default background (opaque); mpv --vo=kitty playback; yazi Sixel
+preview switching. Seen once and not reproduced: one mpv frame showed only
+its top 24 px. Sixel P2=0/1 and DECGRA aspect 2:1 checked afterwards
+(work/t/p2.sh): background fill, transparency and doubled height as
+expected. Not checked: indexed images, URXVT mouse (barely touched on
+this branch, rarely used).
+
+## Kitty graphics: possibly intentional spec deviations (investigate later)
+
+Found while auditing against the kitty graphics spec (2026-12-12). Decide
+whether each is intentional before changing anything.
+
+- Printing text over a Kitty placement removes it (`remove_images_at_cell`,
+  added in af45f12; also `remove_images_at_row`). The spec says only
+  `ESC[2J` and the delete commands may remove images; text erase/overwrite
+  must not. Likely there for Sixel semantics, but it applies to Kitty
+  placements too (except C=1 overlays, virtual and z<0).
+- Partial scroll regions: the spec scrolls only images entirely inside the
+  margins and clips them at the region edge. bcon moves any placement whose
+  top row is inside the region and drops ones scrolled out of it whole.
+
+- After a Kitty image the cursor goes to column 0 of the row below it
+  (place_image, same reason as the Sixel note below). kitty leaves it on
+  the image's last row, right of the image, so `icat; echo` leaves one
+  more blank line in bcon than in kitty.
+- Fixed: `ESC[2J` used to keep C=1 placements. It now clears every
+  on-screen image as kitty does (screen.c erase_in_display ->
+  grman_clear); scrollback images and virtual placements stay. mpv sends
+  `ESC[2J` only on reconfig, so playback is unaffected. C=1 placements
+  are still screen-relative and do not scroll with the text, unlike
+  kitty (investigate later). Live-checked on the VM with build
+  60cfef2: z.sh C=1 images vanish on `clear`; mpv --vo=kitty plays. The
+  first mpv run after reinstalling stayed black for its whole 8 s (the
+  recorded byte stream replays fine and later runs played), so it looks
+  like a cold start, not the ED 2 change.
+
+## Sixel: possibly intentional deviations (investigate later)
+
+Found while auditing against xterm's graphics_sixel.c (2026-12-12).
+
+- Cursor after an image: bcon moves to the row below the image, column 0.
+  xterm leaves it on the image's last row at the starting column (the app
+  prints one newline). bcon's choice avoids landing on image cells, which
+  text writes would erase (see the Kitty note above); the two go together.
+- P1 (aspect ratio macro) is ignored, as foot/WezTerm do; xterm doubles
+  pixel height for P1=0/1 without raster attributes.
+- Shared color registers (?1070 reset) are not supported; every image
+  starts from the default palette (xterm's default, private registers).
+- With ?8452, an image reaching the bottom still scrolls one extra line.
+
+## OSC: possibly intentional deviations (investigate later)
+
+- X11 color names (`OSC 11;black`) are not accepted; only rgb:, rgbi: and
+  # specs.
+- OSC 52 data that is not base64 clears the clipboard (xterm); bcon
+  used to ignore it. Valid base64 that is not UTF-8 is still ignored.
+- OSC 7 directory and OSC 133 prompt marks are parsed and stored but
+  nothing reads them yet.
+- Raw C1 bytes (0x9D OSC, 0x9C ST) are not recognized in the VT path
+  (UTF-8 stream), but the Sixel/APC fast path accepts 0x9C as ST.
+- OSC 99 answers only p=title,body,close; icons, buttons and p=alive
+  are not supported.
+
+## CSI/ESC: possibly intentional deviations (investigate later)
+
+- SGR 21 turns bold off (Linux console behavior); xterm, kitty and
+  ECMA-48 make it double underline.
+- XTWINOPS 20/21 (report icon label / title) are not answered; xterm
+  disables them by default because they can inject text.
+- DECSTR also resets Kitty keyboard flags, modifyOtherKeys, DECSCNM and
+  the cursor shape; entering the alternate screen resets SGR, leaving it
+  restores DECOM/IRM/DECSCNM/DECAWM. xterm keeps modes across screens.
+- The initial cursor is a steady block, but `CSI 0 SP q` gives a blinking
+  block.
+- DECKPAM/DECKPNM (application keypad), ?9 X10 mouse (press only),
+  DECCOLM and the DEC locator are not implemented.
+- DECSC does not save the pending-wrap state; SCOSC saves only the
+  position (xterm saves the same state as DECSC).
+
+## Emoji and Nerd Font: left as is (investigate later)
+
+- VS15 (U+FE0E) does not narrow an emoji to text presentation; it stays
+  two cells and in color.
+- Combining marks on narrow cells can disappear when ligature shaping
+  draws the cell (the shaper sees only the base character).
+- Emoji bitmaps are resized to a square; non-square CBDT strikes are
+  slightly distorted.
+- Nerd Font icons are drawn at their natural size and may spill into the
+  next cell with non-Mono Nerd Fonts; Powerline U+E0B8-E0D4 are drawn
+  from the font, not generated to fit the cell.
+- A selection starting on the right half of a wide character skips it.
+- A full emoji atlas falls back to monochrome for the rest of the frame.
+
 ## Follow-ups from PR #30 (not started)
 
 - Kitty CSI u: use the unshifted key for Ctrl+Shift+punctuation (now legacy)

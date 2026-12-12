@@ -326,11 +326,6 @@ impl ImageRenderer {
         self.draw_queue.clear();
     }
 
-    /// Add image to draw queue (full texture)
-    pub fn draw(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32) {
-        self.draw_uv(key, x, y, w, h, 0.0, 0.0, 1.0, 1.0);
-    }
-
     /// Add image to draw queue with UV coordinates (texture sub-region)
     pub fn draw_uv(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
         self.draw_queue.push(DrawCall { key, x, y, w, h, u0, v0, u1, v1 });

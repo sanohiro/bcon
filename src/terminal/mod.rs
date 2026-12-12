@@ -286,7 +286,7 @@ pub struct TerminalImage {
     pub animation_state: AnimationState,
     /// Current frame index (0 = root frame)
     pub current_frame: u32,
-    /// Loop count (0 = infinite, 1 = infinite loop, n>1 = n-1 loops)
+    /// Loop count (0 or 1 = infinite, n>1 = play n-1 times)
     pub loop_count: u32,
     /// Current loop iteration
     pub current_loop: u32,
@@ -294,9 +294,67 @@ pub struct TerminalImage {
     pub root_gap: u32,
     /// Timestamp of last frame switch (for animation timer)
     pub last_frame_time: std::time::Instant,
+    /// Kitty image number (I=), 0 = none
+    pub number: u32,
+    /// Insertion order, to find the newest image with a number
+    seq: u64,
+    /// Palette indices of an f=8/16 image; `data` is recolored from these
+    /// whenever the terminal palette changes.
+    pub indexed: Option<IndexedPixels>,
+}
+
+/// Source pixels of an indexed color image (Kitty f=8/16)
+#[derive(Debug)]
+pub struct IndexedPixels {
+    /// One index byte per pixel, or index + alpha byte pairs
+    pub data: Vec<u8>,
+    pub has_alpha: bool,
+    /// Palette the RGBA data was last colored with
+    colored_with: Option<Box<IndexedPalette>>,
+}
+
+/// RGB of the 256 palette slots an indexed image can name
+pub type IndexedPalette = [[u8; 3]; 256];
+
+impl IndexedPixels {
+    pub fn new(data: Vec<u8>, has_alpha: bool) -> Self {
+        Self { data, has_alpha, colored_with: None }
+    }
+
+    /// Color the indices with `palette` into RGBA.
+    fn colorize(&self, palette: &IndexedPalette) -> Vec<u8> {
+        let step = if self.has_alpha { 2 } else { 1 };
+        self.data
+            .chunks_exact(step)
+            .flat_map(|px| {
+                let [r, g, b] = palette[px[0] as usize];
+                [r, g, b, if self.has_alpha { px[1] } else { 255 }]
+            })
+            .collect()
+    }
 }
 
 impl TerminalImage {
+    /// A still image with RGBA `data`
+    pub fn new(id: u32, width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self {
+            id,
+            width,
+            height,
+            data,
+            frames: Vec::new(),
+            animation_state: AnimationState::Stopped,
+            current_frame: 0,
+            loop_count: 0,
+            current_loop: 0,
+            root_gap: 0,
+            last_frame_time: std::time::Instant::now(),
+            number: 0,
+            seq: 0,
+            indexed: None,
+        }
+    }
+
     /// Total number of frames (1 = root only, 2+ = animated)
     pub fn total_frames(&self) -> u32 {
         1 + self.frames.len() as u32
@@ -308,7 +366,7 @@ impl TerminalImage {
             self.root_gap
         } else {
             let idx = self.current_frame.saturating_sub(1) as usize;
-            self.frames.get(idx).map(|f| f.gap).unwrap_or(40)
+            self.frames.get(idx).map(|f| f.gap).unwrap_or(0)
         }
     }
 
@@ -322,52 +380,67 @@ impl TerminalImage {
         }
     }
 
+    /// Gap (ms) of the frame at 0-based `index`; 0 = gapless (skipped)
+    fn frame_gap(&self, index: u32) -> u32 {
+        match index {
+            0 => self.root_gap,
+            n => self.frames.get(n as usize - 1).map_or(0, |f| f.gap),
+        }
+    }
+
+    /// Whether the animation timer should run for this image. Mirrors kitty:
+    /// a finished finite loop and a loading animation waiting on its last
+    /// frame both stay in their state but stop advancing.
+    fn is_animating(&self) -> bool {
+        self.animation_state != AnimationState::Stopped
+            && !self.frames.is_empty()
+            && (self.loop_count <= 1 || self.current_loop < self.loop_count - 1)
+            && !(self.animation_state == AnimationState::Loading
+                && self.current_frame + 1 >= self.total_frames())
+    }
+
+    #[cfg(test)]
+    fn animation_deadline_for_test(&self) -> Option<std::time::Instant> {
+        self.is_animating().then_some(self.last_frame_time)
+    }
+
     /// Advance animation by one tick. Returns true if frame changed.
     pub fn advance_animation(&mut self, now: std::time::Instant) -> bool {
-        if self.animation_state != AnimationState::Running {
+        if !self.is_animating() {
             return false;
         }
-        if self.frames.is_empty() {
-            return false;
-        }
-
-        let gap = self.current_gap();
-        if gap == 0 {
-            // gap=0 means skip this frame immediately
-            // but don't loop infinitely — advance once per call
-        }
-
-        let elapsed = now.duration_since(self.last_frame_time);
-        let gap_duration = std::time::Duration::from_millis(gap.max(1) as u64);
-
-        if elapsed < gap_duration {
+        let gap = std::time::Duration::from_millis(u64::from(self.current_gap()));
+        if now.duration_since(self.last_frame_time) < gap {
             return false;
         }
 
-        self.last_frame_time = now;
+        // Step to the next frame, skipping gapless ones as kitty does. Kitty
+        // spec: v=0 is ignored, v=1 loops forever, v=n (n>1) plays n-1
+        // times; kitty itself uses max_loops = v - 1.
         let total = self.total_frames();
-        let next = self.current_frame + 1;
-
-        if next >= total {
-            // Reached end of frames
-            // Kitty spec: v=0 is ignored, v=1 loops forever, v=n (n>1) plays
-            // n-1 times; kitty itself uses max_loops = v - 1.
-            if self.loop_count == 0 || self.loop_count == 1 {
-                // Infinite loop
-                self.current_frame = 0;
-            } else if self.current_loop + 1 < self.loop_count - 1 {
-                self.current_loop += 1;
-                self.current_frame = 0;
-            } else {
-                // Done looping
-                self.animation_state = AnimationState::Stopped;
-                return false;
+        let mut changed = false;
+        for _ in 0..total {
+            let next = (self.current_frame + 1) % total;
+            if next == 0 {
+                // Loading mode waits on the last frame for more frames.
+                if self.animation_state == AnimationState::Loading {
+                    break;
+                }
+                if self.loop_count > 1 {
+                    self.current_loop += 1;
+                    if self.current_loop >= self.loop_count - 1 {
+                        break;
+                    }
+                }
             }
-        } else {
             self.current_frame = next;
+            changed = true;
+            if self.frame_gap(next) > 0 {
+                break;
+            }
         }
-
-        true
+        self.last_frame_time = now;
+        changed
     }
 }
 
@@ -388,11 +461,18 @@ pub struct ImageRegistry {
     /// Images no client can name again (Sixel, Kitty without i=/I=).
     /// They are freed once their last placement is gone.
     unnamed: std::collections::HashSet<u32>,
+    /// Insertion counter, to find the newest image with a given number
+    seq: u64,
+    /// Images that had a placement at the end of the last output batch.
+    /// Eviction prefers the others, as the spec asks.
+    placed: std::collections::HashSet<u32>,
 }
 
 /// Calculate memory usage of a TerminalImage
 fn image_byte_size(image: &TerminalImage) -> usize {
-    image.data.len() + image.frames.iter().map(|f| f.data.len()).sum::<usize>()
+    image.data.len()
+        + image.frames.iter().map(|f| f.data.len()).sum::<usize>()
+        + image.indexed.as_ref().map_or(0, |p| p.data.len())
 }
 
 impl ImageRegistry {
@@ -403,13 +483,26 @@ impl ImageRegistry {
             next_id: 1,
             total_bytes: 0,
             unnamed: Default::default(),
+            seq: 0,
+            placed: Default::default(),
         }
+    }
+
+    /// The newest image created with Kitty image number `number` (I=)
+    pub fn newest_with_number(&self, number: u32) -> Option<u32> {
+        self.images
+            .values()
+            .filter(|i| number != 0 && i.number == number)
+            .max_by_key(|i| i.seq)
+            .map(|i| i.id)
     }
 
     /// Register image and return its ID.
     /// Evicts oldest images (by lowest ID) if count or memory limits are exceeded.
-    pub fn insert(&mut self, image: TerminalImage) -> u32 {
+    pub fn insert(&mut self, mut image: TerminalImage) -> u32 {
         let id = image.id;
+        self.seq += 1;
+        image.seq = self.seq;
         let new_size = image_byte_size(&image);
         self.unnamed.remove(&id);
 
@@ -418,24 +511,12 @@ impl ImageRegistry {
             self.total_bytes = self.total_bytes.saturating_sub(image_byte_size(&old));
         }
 
-        // Evict oldest images while over limits
-        while (self.images.len() >= MAX_IMAGE_COUNT
-            || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES)
-            && !self.images.is_empty()
+        // Evict while over limits
+        while self.images.len() >= MAX_IMAGE_COUNT
+            || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES
         {
-            // Find the smallest ID (oldest image)
-            let oldest_id = match self.images.keys().min().copied() {
-                Some(id) => id,
-                None => break,
-            };
-            if let Some(removed) = self.images.remove(&oldest_id) {
-                let removed_size = image_byte_size(&removed);
-                self.total_bytes = self.total_bytes.saturating_sub(removed_size);
-                log::trace!(
-                    "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
-                    oldest_id,
-                    removed_size
-                );
+            if !self.evict_one() {
+                break;
             }
         }
 
@@ -457,15 +538,14 @@ impl ImageRegistry {
         id
     }
 
-    /// Free unnamed images that no longer have a placement.
-    pub fn free_unplaced(&mut self, is_placed: impl Fn(u32) -> bool) {
-        if self.unnamed.is_empty() {
-            return;
-        }
-        let unplaced: Vec<u32> = self.unnamed.iter().copied().filter(|&id| !is_placed(id)).collect();
+    /// Record which images are placed, and free unnamed images that no
+    /// longer have a placement.
+    pub fn sync_placements(&mut self, placed: std::collections::HashSet<u32>) {
+        let unplaced: Vec<u32> = self.unnamed.iter().copied().filter(|id| !placed.contains(id)).collect();
         for id in unplaced {
             self.remove(id);
         }
+        self.placed = placed;
     }
 
     /// Get image by ID
@@ -484,23 +564,32 @@ impl ImageRegistry {
     /// Call after mutating images via get_mut() (e.g. frame add/replace).
     pub fn enforce_limits(&mut self) {
         self.total_bytes = self.images.values().map(image_byte_size).sum();
-        while (self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES)
-            && !self.images.is_empty()
-        {
-            let oldest_id = match self.images.keys().min().copied() {
-                Some(id) => id,
-                None => break,
-            };
-            if let Some(removed) = self.images.remove(&oldest_id) {
-                let removed_size = image_byte_size(&removed);
-                self.total_bytes = self.total_bytes.saturating_sub(removed_size);
-                log::trace!(
-                    "ImageRegistry: evicted image {} ({} bytes) after frame update",
-                    oldest_id,
-                    removed_size
-                );
+        while self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES {
+            if !self.evict_one() {
+                break;
             }
         }
+    }
+
+    /// Evict the oldest image without a placement, or failing that the
+    /// oldest image. Returns false when the registry is empty.
+    fn evict_one(&mut self) -> bool {
+        let victim = self
+            .images
+            .values()
+            .min_by_key(|i| (self.placed.contains(&i.id), i.seq))
+            .map(|i| i.id);
+        let Some(id) = victim else {
+            return false;
+        };
+        if let Some(removed) = self.remove(id) {
+            log::trace!(
+                "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
+                id,
+                image_byte_size(&removed)
+            );
+        }
+        true
     }
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
@@ -509,6 +598,9 @@ impl ImageRegistry {
             .images
             .get_mut(&frame.image_id)
             .ok_or("ENOENT:image not found")?;
+        if image.indexed.is_some() {
+            return Err("EINVAL:indexed color images cannot be animated");
+        }
         let total = image.total_frames();
         let number = if frame.frame_number == 0 {
             total + 1
@@ -551,9 +643,19 @@ impl ImageRegistry {
                 }
             }
         }
+        // z=0 (or none) keeps an edited frame's gap and gives a new frame
+        // the default 40ms; a negative z makes the frame gapless.
+        let old_gap = match number {
+            1 => Some(image.root_gap),
+            n => image.frames.get(n as usize - 2).map(|f| f.gap),
+        };
+        let gap = match frame.gap {
+            0 => old_gap.unwrap_or(40),
+            g => g.max(0) as u32,
+        };
         if number == 1 {
             image.data = canvas;
-            image.root_gap = frame.gap;
+            image.root_gap = gap;
         } else {
             let updated = ImageFrame {
                 number,
@@ -561,7 +663,7 @@ impl ImageRegistry {
                 height: image.height,
                 x: 0,
                 y: 0,
-                gap: frame.gap,
+                gap,
                 data: canvas,
             };
             if append {
@@ -598,7 +700,7 @@ impl ImageRegistry {
 
     /// Mutable iterator over all images
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
-        self.images.values().filter(|i| i.animation_state == AnimationState::Running && !i.frames.is_empty())
+        self.images.values().filter(|i| i.is_animating())
             .map(|i| i.last_frame_time + std::time::Duration::from_millis(u64::from(i.current_gap().max(1)))).min()
     }
 
@@ -723,6 +825,9 @@ pub struct Terminal {
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
     image_opener: Option<session_image::SessionImageOpener>,
+    /// Kitty replies sent, for tests (the PTY's other end is the shell)
+    #[cfg(test)]
+    kitty_replies: std::cell::RefCell<Vec<String>>,
 }
 
 impl Terminal {
@@ -787,6 +892,8 @@ impl Terminal {
             pending_notifications: HashMap::new(),
             allow_kitty_remote: false,
             image_opener: None,
+            #[cfg(test)]
+            kitty_replies: Default::default(),
         })
     }
 
@@ -838,6 +945,8 @@ impl Terminal {
             pending_notifications: HashMap::new(),
             allow_kitty_remote: false,
             image_opener: None,
+            #[cfg(test)]
+            kitty_replies: Default::default(),
         })
     }
 
@@ -999,8 +1108,12 @@ impl Terminal {
                 }
             }
         }
-        let placements = &self.grid.image_placements;
-        self.images.free_unplaced(|id| placements.iter().any(|p| p.id == id));
+        self.refresh_indexed_images();
+        // Spec: a relative placement lives as long as its parent.
+        if self.grid.remove_orphaned_placements() {
+            self.grid.mark_all_dirty();
+        }
+        self.images.sync_placements(self.grid.placed_image_ids());
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
         Ok(consumed - start)
     }
@@ -1218,8 +1331,9 @@ impl Terminal {
                     if (0x40..=0x7E).contains(&byte) {
                         if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
+                            let params = SixelDecoder::params_from_text(&self.apc_buffer);
                             self.dcs_handler = Some(DcsHandler::Sixel(
-                                SixelDecoder::new(),
+                                SixelDecoder::with_params(&params),
                             ));
                             self.apc_state = ApcState::DcsData;
                         } else {
@@ -1311,7 +1425,7 @@ impl Terminal {
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
-        let params: Vec<_> = self.apc_buffer.splitn(16, |b| *b == b';').collect();
+        let params: Vec<_> = self.apc_buffer.split(|b| *b == b';').collect();
         performer.osc_dispatch(&params, bell);
         if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
         self.apc_buffer.clear();
@@ -1330,34 +1444,16 @@ impl Terminal {
                     "Sixel image decode complete: {}x{} (id={})",
                     sixel_img.width, sixel_img.height, sixel_img.id
                 );
-                let term_img = TerminalImage {
-                    id: sixel_img.id,
-                    width: sixel_img.width,
-                    height: sixel_img.height,
-                    data: sixel_img.data,
-                    frames: Vec::new(),
-                    animation_state: AnimationState::Stopped,
-                    current_frame: 0,
-                    loop_count: 0,
-                    current_loop: 0,
-                    root_gap: 0,
-                    last_frame_time: std::time::Instant::now(),
-                };
+                let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                 let img_id = self.images.insert_unnamed(term_img);
                 self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
-                    let superseded = self.grid.place_image(
+                    let superseded = self.grid.place_sixel(
                         img_id,
-                        0,
                         image.width,
                         image.height,
                         self.cell_width,
                         self.cell_height,
-                        false,
-                        0, 0,
-                        0, // z=0: removed by text writes (yazi preview clear)
-                        0, 0,
-                        0, 0, 0, 0,
                     );
                     for old_id in superseded {
                         self.images.remove(old_id);
@@ -1380,293 +1476,380 @@ impl Terminal {
         let payload = &self.apc_buffer[1..];
         log::trace!("Kitty APC received: {} bytes payload", payload.len());
 
-        // Create new decoder if none exists
-        if self.kitty_decoder.is_none() {
-            self.kitty_decoder = Some(KittyDecoder::new());
+        // A delete, put, animation, compose or feature query that arrives
+        // during a chunked transfer is a command of its own, not the next
+        // chunk. A delete aborts the transfer (spec); the others run on
+        // their own and the transfer resumes afterwards.
+        let suspended = match self.kitty_decoder.as_ref().and(kitty::standalone_action(payload)) {
+            Some('d') => {
+                self.kitty_decoder = None;
+                None
+            }
+            Some(_) => self.kitty_decoder.take(),
+            None => None,
+        };
+
+        let decoder = self.kitty_decoder.get_or_insert_with(KittyDecoder::new);
+        let (done, response) = decoder.process(payload);
+        if let Some(resp) = response {
+            self.write_response(&resp);
         }
-
-        if let Some(ref mut decoder) = self.kitty_decoder {
-            let (done, response) = decoder.process(payload);
-
-            // Send response if any
-            if let Some(resp) = response {
-                self.write_response(&resp);
-            }
-
-            if done {
-                self.finish_kitty_decode();
-            }
+        if done {
+            self.finish_kitty_decode();
+        }
+        if suspended.is_some() {
+            // These commands carry no payload worth chunking; drop any rest.
+            self.kitty_decoder = suspended;
         }
     }
 
     /// Finish Kitty decode processing
     fn finish_kitty_decode(&mut self) {
-        use kitty::KittyAction;
+        use kitty::{KittyAction, ReplyKeys};
 
-        if let Some(decoder) = self.kitty_decoder.take() {
-            let params = decoder.params();
-            let action = params.action;
-            let quiet = params.quiet;
-            let no_cursor_move = params.do_not_move_cursor;
-            let display_cols = params.cols;
-            let display_rows = params.rows;
-            // Per Kitty graphics spec: terminals must not emit responses
-            // unless the client identified the command with i= or I=.
-            let client_requested_response = params.id != 0 || params.number != 0;
-            let id = if params.id != 0 {
-                params.id
+        let Some(decoder) = self.kitty_decoder.take() else {
+            return;
+        };
+        let params = decoder.params();
+        let action = params.action;
+        let quiet = params.quiet;
+        let number = params.number;
+        let spec = KittyPlacement::from_params(params);
+        // Per Kitty graphics spec: terminals must not emit responses
+        // unless the client identified the command with i= or I=.
+        let client_requested_response = params.id != 0 || number != 0;
+        let mut reply = ReplyKeys {
+            id: params.id,
+            number,
+            placement: params.placement_id,
+            frame: if matches!(action, KittyAction::Frame | KittyAction::Animation) {
+                params.frame_number
             } else {
-                self.images.next_id
-            };
+                0
+            },
+        };
 
-            log::trace!(
-                "Kitty finish_decode: action={:?}, id={}, quiet={}, C={}, U={}, size={}x{}, placements={}",
-                action,
-                id,
+        if params.id != 0 && number != 0 {
+            self.maybe_send_kitty_response(
+                true,
                 quiet,
-                if no_cursor_move { 1 } else { 0 },
-                if params.unicode_placement { 1 } else { 0 },
-                params.width,
-                params.height,
-                self.grid.image_placements.len()
+                reply,
+                Err("EINVAL:image id and image number are mutually exclusive"),
             );
+            return;
+        }
 
-            match action {
-                KittyAction::Delete => {
-                    // Default delete target is 'a' (all) per Kitty Graphics spec
-                    let target = params.delete_target.unwrap_or('a');
-                    let free_data = target.is_uppercase();
-                    let mut placed_ids: HashSet<u32> = HashSet::new();
-                    if target == 'A' {
-                        placed_ids.extend(self.images.images.keys().copied());
-                    } else if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
-                        placed_ids.extend(self.grid.image_placements.iter().map(|p| p.id));
+        // A feature query reports what bcon understands and changes nothing.
+        if action == KittyAction::Query && params.feature.is_some() {
+            let keys = kitty::supported_feature_keys(params);
+            let reply = ReplyKeys { id: params.id, ..Default::default() };
+            self.maybe_send_kitty_response(params.id != 0, quiet, reply, Ok(&keys));
+            return;
+        }
+
+        // The image the command acts on. A transmission given only a number
+        // creates a new image; any other command acts on the newest image
+        // with that number.
+        let creates = matches!(
+            action,
+            KittyAction::Transmit | KittyAction::TransmitAndDisplay | KittyAction::Query
+        );
+        let id = if params.id != 0 {
+            params.id
+        } else if number != 0 && !creates {
+            match self.images.newest_with_number(number) {
+                Some(id) => id,
+                None => {
+                    if action != KittyAction::Delete {
+                        self.maybe_send_kitty_response(
+                            true,
+                            quiet,
+                            reply,
+                            Err("ENOENT:no image with this number"),
+                        );
                     }
-                    match target {
-                        'a' | 'A' => {
-                            self.grid.image_placements.retain(|p| p.is_virtual);
-                        }
-                        'i' | 'I' | 'n' | 'N' => {
-                            // Image numbers currently resolve to IDs in bcon.
-                            self.grid.image_placements.retain(|p| {
-                                p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
-                            });
-                            if free_data && !self.grid.image_placements.iter().any(|p| p.id == id) {
-                                self.images.remove(id);
-                            }
-                        }
-                        'c' | 'C' => {
-                            // Delete at cursor position (convert to absolute)
-                            let abs_row = self.grid.cursor_row as u64 + self.grid.scrollback_total();
-                            let col = self.grid.cursor_col;
-                            self.grid.image_placements.retain(|p| {
-                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
-                                  && col >= p.col && col < p.col + p.width_cells)
-                            });
-                        }
-                        'p' | 'P' => {
-                            // Delete at specific cell (x=col, y=row, 1-based, convert to absolute)
-                            let col = params.x.saturating_sub(1) as usize;
-                            let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
-                            self.grid.image_placements.retain(|p| {
-                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
-                                  && col >= p.col && col < p.col + p.width_cells)
-                            });
-                        }
-                        'x' | 'X' => {
-                            // Delete at column (no row conversion needed)
-                            let col = params.x.saturating_sub(1) as usize;
-                            self.grid.image_placements.retain(|p| {
-                                p.is_virtual || !(col >= p.col && col < p.col + p.width_cells)
-                            });
-                        }
-                        'y' | 'Y' => {
-                            // Delete at row (1-based, convert to absolute)
-                            let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
-                            self.grid.image_placements.retain(|p| {
-                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
-                            });
-                        }
-                        'z' | 'Z' => {
-                            // Delete by z-index
-                            let z = params.z_index;
-                            self.grid.image_placements.retain(|p| p.is_virtual || p.z != z);
-                        }
-                        'q' | 'Q' => {
-                            // Delete at specific cell + z-index
-                            let col = params.x.saturating_sub(1) as usize;
-                            let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
-                            let z = params.z_index;
-                            self.grid.image_placements.retain(|p| {
-                                p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
-                                  && col >= p.col && col < p.col + p.width_cells
-                                  && p.z == z)
-                            });
-                        }
-                        'r' | 'R' => {
-                            // Delete by ID range (x <= id <= y)
-                            let min_id = params.x;
-                            let max_id = params.y;
-                            self.grid.image_placements.retain(|p| {
-                                !(p.id >= min_id && p.id <= max_id)
-                            });
-                            if free_data {
-                                let ids_to_remove: Vec<_> = self
-                                    .images
-                                    .images
-                                    .keys()
-                                    .copied()
-                                    .filter(|id| (min_id..=max_id).contains(id))
-                                    .collect();
-                                for rid in ids_to_remove {
-                                    self.images.remove(rid);
-                                }
-                            }
-                        }
-                        'f' | 'F' => {
-                            // Delete animation frames
-                            // For now, remove all extra frames from the image
-                            if let Some(image) = self.images.get_mut(id) {
-                                image.frames.clear();
-                                image.current_frame = 0;
-                                image.animation_state = AnimationState::Stopped;
-                                self.images.enforce_limits();
-                                self.dirty_image_ids.insert(id);
-                            }
-                        }
-                        _ => {}
+                    return;
+                }
+            }
+        } else {
+            self.images.next_id
+        };
+        if number != 0 && action != KittyAction::Query {
+            reply.id = id;
+        }
+
+        log::trace!(
+            "Kitty finish_decode: action={:?}, id={}, I={}, quiet={}, size={}x{}, placements={}",
+            action,
+            id,
+            number,
+            quiet,
+            params.width,
+            params.height,
+            self.grid.image_placements.len()
+        );
+
+        match action {
+            KittyAction::Delete => {
+                // Default delete target is 'a' (all) per Kitty Graphics spec
+                let target = params.delete_target.unwrap_or('a');
+                let free_data = target.is_uppercase();
+                let mut placed_ids: HashSet<u32> = HashSet::new();
+                if target == 'A' {
+                    placed_ids.extend(self.images.images.keys().copied());
+                } else if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
+                    placed_ids.extend(self.grid.image_placements.iter().map(|p| p.id));
+                }
+                match target {
+                    'a' | 'A' => {
+                        self.grid.image_placements.retain(|p| p.is_virtual);
                     }
-                    if !placed_ids.is_empty() {
-                        for placement in &self.grid.image_placements {
-                            placed_ids.remove(&placement.id);
-                        }
-                        for id in placed_ids {
+                    'i' | 'I' | 'n' | 'N' => {
+                        self.grid.image_placements.retain(|p| {
+                            p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
+                        });
+                        if free_data && !self.grid.references_image(id) {
                             self.images.remove(id);
                         }
                     }
-                    self.grid.mark_all_dirty();
-                }
-                KittyAction::Display => {
-                    if params.unicode_placement {
-                        self.place_virtual_image(id, params.placement_id, display_cols, display_rows, params.z_index);
-                    } else if params.parent_id > 0 {
-                        // Relative placement: position relative to parent
-                        if let Some(image) = self.images.get(id) {
-                            // Find parent placement
-                            let parent_pos = self.grid.image_placements.iter().find(|p| {
-                                p.id == params.parent_id
-                                    && !p.is_virtual
-                                    && (params.parent_placement_id == 0
-                                        || p.placement_id == params.parent_placement_id)
-                            }).map(|p| (p.row, p.col));
-
-                            if let Some((parent_row, parent_col)) = parent_pos {
-                                let width_cells = if display_cols > 0 {
-                                    display_cols as usize
-                                } else {
-                                    ((image.width + self.cell_width - 1) / self.cell_width) as usize
-                                };
-                                let height_cells = if display_rows > 0 {
-                                    display_rows as usize
-                                } else {
-                                    ((image.height + self.cell_height - 1) / self.cell_height) as usize
-                                };
-                                let abs_row = (parent_row as i64 + params.rel_v as i64).max(0) as u64;
-                                let col = (parent_col as i64 + params.rel_h as i64).max(0) as usize;
-                                let placement = grid::ImagePlacement {
-                                    id,
-                                    row: abs_row,
-                                    col,
-                                    width_cells,
-                                    height_cells,
-                                    pixel_width: image.width,
-                                    pixel_height: image.height,
-                                    overlay: no_cursor_move,
-                                    z: params.z_index,
-                                    offset_x: params.frame_x,
-                                    offset_y: params.frame_y,
-                                    src_x: params.x,
-                                    src_y: params.y,
-                                    src_w: params.width,
-                                    src_h: params.height,
-                                    is_virtual: false,
-                                    placement_id: params.placement_id,
-                                    parent_id: params.parent_id,
-                                    parent_placement_id: params.parent_placement_id,
-                                    rel_h: params.rel_h,
-                                    rel_v: params.rel_v,
-                                };
-                                self.grid.image_placements.push(placement);
-                                self.grid.mark_all_dirty();
+                    'c' | 'C' => {
+                        // Delete at cursor position (convert to absolute)
+                        let abs_row = self.grid.cursor_row as u64 + self.grid.scrollback_total();
+                        let col = self.grid.cursor_col;
+                        self.grid.image_placements.retain(|p| {
+                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                              && col >= p.col && col < p.col + p.width_cells)
+                        });
+                    }
+                    'p' | 'P' => {
+                        // Delete at specific cell (x=col, y=row, 1-based, convert to absolute)
+                        let col = params.x.saturating_sub(1) as usize;
+                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        self.grid.image_placements.retain(|p| {
+                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                              && col >= p.col && col < p.col + p.width_cells)
+                        });
+                    }
+                    'x' | 'X' => {
+                        // Delete at column (no row conversion needed)
+                        let col = params.x.saturating_sub(1) as usize;
+                        self.grid.image_placements.retain(|p| {
+                            p.is_virtual || !(col >= p.col && col < p.col + p.width_cells)
+                        });
+                    }
+                    'y' | 'Y' => {
+                        // Delete at row (1-based, convert to absolute)
+                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        self.grid.image_placements.retain(|p| {
+                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
+                        });
+                    }
+                    'z' | 'Z' => {
+                        // Delete by z-index
+                        let z = params.z_index;
+                        self.grid.image_placements.retain(|p| p.is_virtual || p.z != z);
+                    }
+                    'q' | 'Q' => {
+                        // Delete at specific cell + z-index
+                        let col = params.x.saturating_sub(1) as usize;
+                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let z = params.z_index;
+                        self.grid.image_placements.retain(|p| {
+                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                              && col >= p.col && col < p.col + p.width_cells
+                              && p.z == z)
+                        });
+                    }
+                    'r' | 'R' => {
+                        // Delete by ID range (x <= id <= y)
+                        let min_id = params.x;
+                        let max_id = params.y;
+                        self.grid.image_placements.retain(|p| {
+                            !(p.id >= min_id && p.id <= max_id)
+                        });
+                        if free_data {
+                            let ids_to_remove: Vec<_> = self
+                                .images
+                                .images
+                                .keys()
+                                .copied()
+                                .filter(|id| (min_id..=max_id).contains(id))
+                                .filter(|&id| !self.grid.references_image(id))
+                                .collect();
+                            for rid in ids_to_remove {
+                                self.images.remove(rid);
                             }
                         }
-                    } else if let Some(image) = self.images.get(id) {
-                        // Re-display of an existing image (a=p). Don't drop
-                        // superseded ids here — the image may still be owned
-                        // by other live placements; let registry LRU handle
-                        // reclamation.
-                        let _ = self.grid.place_image(
-                            id,
-                            params.placement_id,
-                            image.width,
-                            image.height,
-                            self.cell_width,
-                            self.cell_height,
-                            no_cursor_move,
-                            display_cols,
-                            display_rows,
-                            params.z_index,
-                            params.frame_x,
-                            params.frame_y,
-                            params.x,
-                            params.y,
-                            params.src_w,
-                            params.src_h,
+                    }
+                    'f' | 'F' => {
+                        // Delete animation frames
+                        // For now, remove all extra frames from the image
+                        if let Some(image) = self.images.get_mut(id) {
+                            image.frames.clear();
+                            image.current_frame = 0;
+                            image.animation_state = AnimationState::Stopped;
+                            self.images.enforce_limits();
+                            self.dirty_image_ids.insert(id);
+                        }
+                    }
+                    _ => {}
+                }
+                placed_ids.retain(|&id| !self.grid.references_image(id));
+                for id in placed_ids {
+                    self.images.remove(id);
+                }
+                self.grid.mark_all_dirty();
+            }
+            KittyAction::Display => {
+                // Re-display of an existing image (a=p). Don't drop
+                // superseded ids here — the image may still be owned by
+                // another client that places it again later; let registry
+                // LRU handle reclamation.
+                let result = self.place_kitty_image(id, &spec).map(|_| "");
+                self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
+            }
+            KittyAction::Query
+            | KittyAction::Transmit
+            | KittyAction::TransmitAndDisplay
+            | KittyAction::Frame
+            | KittyAction::Compose
+            | KittyAction::Animation => {
+                let pty = &self.pty;
+                let slot = &mut self.image_opener;
+                match decoder.finish(id, self.allow_kitty_remote, |path| {
+                    let uid = if nix::unistd::Uid::effective().is_root() {
+                        pty.logged_in_uid()
+                    } else {
+                        None
+                    };
+                    session_image::SessionImageOpener::open(slot, uid, path)
+                        .map_err(|e| e.to_string())
+                }) {
+                    // A query needs i= (kitty ignores one without it) and
+                    // stores nothing.
+                    Ok(_) if action == KittyAction::Query => {
+                        self.maybe_send_kitty_response(reply.id != 0, quiet, reply, Ok(""));
+                    }
+                    Ok(result) => {
+                        self.handle_kitty_result(
+                            result,
+                            action,
+                            quiet,
+                            client_requested_response,
+                            reply,
+                            number,
+                            &spec,
                         );
                     }
-                }
-                KittyAction::Query
-                | KittyAction::Transmit
-                | KittyAction::TransmitAndDisplay
-                | KittyAction::Frame
-                | KittyAction::Compose
-                | KittyAction::Animation => {
-                    let pty = &self.pty;
-                    let slot = &mut self.image_opener;
-                    match decoder.finish(self.images.next_id, self.allow_kitty_remote, |path| {
-                        let uid = if nix::unistd::Uid::effective().is_root() {
-                            pty.logged_in_uid()
+                    Err(e) => {
+                        log::warn!("Kitty decode error: {}", e);
+                        // Decode errors with a code are passed on; file and
+                        // shared memory reads already carry one fixed reply.
+                        let has_code = e.starts_with("EINVAL:") || e == kitty::FILE_READ_ERROR;
+                        let message = if has_code { e.as_str() } else { "EINVAL:image transfer failed" };
+                        let reply = if action == KittyAction::Query {
+                            ReplyKeys { number: 0, ..reply }
                         } else {
-                            None
+                            reply
                         };
-                        session_image::SessionImageOpener::open(slot, uid, path)
-                            .map_err(|e| e.to_string())
-                    }) {
-                        Ok(_) if action == KittyAction::Query => {
-                            self.maybe_send_kitty_response(client_requested_response, quiet, id, true, "");
-                        }
-                        Ok(result) => {
-                            self.handle_kitty_result(
-                                result,
-                                action,
-                                quiet,
-                                client_requested_response,
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!("Kitty decode error: {}", e);
-                            self.maybe_send_kitty_response(
-                                client_requested_response,
-                                quiet,
-                                id,
-                                false,
-                                "EINVAL:image transfer failed",
-                            );
-                        }
+                        let requested = if action == KittyAction::Query { reply.id != 0 } else { client_requested_response };
+                        self.maybe_send_kitty_response(requested, quiet, reply, Err(message));
                     }
                 }
             }
         }
+    }
+
+    /// Show image `id` as `spec` describes (a=p, and the display half of
+    /// a=T). Returns the ids of placements it superseded.
+    fn place_kitty_image(&mut self, id: u32, spec: &KittyPlacement) -> Result<Vec<u32>, &'static str> {
+        let Some(image) = self.images.get(id) else {
+            return Err("ENOENT:image not found");
+        };
+        let (width, height) = (image.width, image.height);
+        if spec.unicode_placement {
+            // Spec: a virtual placement cannot also be relative.
+            if spec.parent_id != 0 {
+                return Err("EINVAL:a virtual placement cannot be relative");
+            }
+            self.place_virtual_image(id, spec.placement_id, spec.cols, spec.rows, spec.z);
+            return Ok(Vec::new());
+        }
+        if spec.parent_id == 0 {
+            let old = self.grid.placement_origin(id, spec.placement_id);
+            let superseded = self.grid.place_image(
+                id,
+                spec.placement_id,
+                width,
+                height,
+                self.cell_width,
+                self.cell_height,
+                spec.no_cursor_move,
+                spec.cols,
+                spec.rows,
+                spec.z,
+                spec.cell_x,
+                spec.cell_y,
+                spec.src_x,
+                spec.src_y,
+                spec.src_w,
+                spec.src_h,
+            );
+            // Relative placements follow their parent when it moves.
+            if let (Some(old), Some(new)) = (old, self.grid.placement_origin(id, spec.placement_id)) {
+                self.grid.move_relative_children(id, spec.placement_id, old, new);
+            }
+            return Ok(superseded);
+        }
+
+        // Relative placement: position relative to the parent placement
+        let parent = self
+            .grid
+            .find_parent(spec.parent_id, spec.parent_placement_id)
+            .ok_or("ENOPARENT:parent placement not found")?;
+        let (parent_row, parent_col, parent_overlay) = (parent.row, parent.col, parent.overlay);
+        self.grid.check_relative_chain(id, spec.placement_id, parent)?;
+        if self.cell_width == 0 || self.cell_height == 0 {
+            return Ok(Vec::new());
+        }
+        let old = self.grid.placement_origin(id, spec.placement_id);
+        let mut placement = grid::ImagePlacement {
+            id,
+            row: (parent_row as i64 + spec.rel_v as i64).max(0) as u64,
+            col: (parent_col as i64 + spec.rel_h as i64).max(0) as usize,
+            width_cells: 0,
+            height_cells: 0,
+            pixel_width: width,
+            pixel_height: height,
+            // Rows count the same way as the parent's (screen or absolute);
+            // the cursor never moves for a relative placement.
+            overlay: parent_overlay,
+            z: spec.z,
+            offset_x: spec.cell_x,
+            offset_y: spec.cell_y,
+            src_x: spec.src_x,
+            src_y: spec.src_y,
+            src_w: spec.src_w,
+            src_h: spec.src_h,
+            req_cols: spec.cols,
+            req_rows: spec.rows,
+            is_virtual: false,
+            placement_id: spec.placement_id,
+            parent_id: spec.parent_id,
+            parent_placement_id: spec.parent_placement_id,
+            rel_h: spec.rel_h,
+            rel_v: spec.rel_v,
+        };
+        (placement.width_cells, placement.height_cells) =
+            placement.cells(self.cell_width, self.cell_height);
+        let new = (placement.row, placement.col);
+        self.grid.remove_placement(id, spec.placement_id);
+        self.grid.image_placements.push(placement);
+        if let Some(old) = old {
+            self.grid.move_relative_children(id, spec.placement_id, old, new);
+        }
+        self.grid.mark_all_dirty();
+        Ok(Vec::new())
     }
 
     /// Virtual placements describe how placeholder cells sample an image.
@@ -1692,6 +1875,8 @@ impl Terminal {
             src_y: 0,
             src_w: 0,
             src_h: 0,
+            req_cols: cols,
+            req_rows: rows,
             is_virtual: true,
             placement_id,
             parent_id: 0,
@@ -1703,6 +1888,54 @@ impl Terminal {
         self.grid.mark_all_dirty();
     }
 
+    /// The colors palette indices of an indexed (f=8/16) image stand for.
+    /// Kitty spec: 0-247 are the 256-color table, 248/249 the default
+    /// background/foreground, 250-253 the selection and cursor colors and
+    /// 254 the URL hover color. bcon blends selections into the cell and
+    /// draws cursor text in the cell's colors, so those slots fall back to
+    /// the default colors as the spec prescribes; 254 and 255 use the
+    /// default foreground.
+    fn indexed_palette(&self) -> IndexedPalette {
+        let g = &self.grid;
+        let rgb = |(r, g, b): (u8, u8, u8)| [r, g, b];
+        let fg = rgb(g.osc_fg_color().unwrap_or(g.default_colors.fg));
+        let bg = rgb(g.osc_bg_color().unwrap_or(g.default_colors.bg));
+        let cursor = rgb(g.osc_cursor_color().unwrap_or(g.default_colors.cursor));
+        let mut palette = [fg; 256];
+        for (index, slot) in palette.iter_mut().enumerate().take(248) {
+            *slot = rgb(g.get_palette_color(index as u8));
+        }
+        palette[248] = bg;
+        palette[250] = fg;
+        palette[251] = bg;
+        palette[252] = cursor;
+        palette[253] = bg;
+        palette
+    }
+
+    /// Recolor indexed (f=8/16) images whose palette changed, so they follow
+    /// OSC 4/10/11/12 color changes as the spec requires.
+    fn refresh_indexed_images(&mut self) {
+        if !self.images.images.values().any(|i| i.indexed.is_some()) {
+            return;
+        }
+        let palette = self.indexed_palette();
+        let mut changed = false;
+        for image in self.images.images.values_mut() {
+            let Some(pixels) = image.indexed.as_mut() else { continue };
+            if pixels.colored_with.as_deref() == Some(&palette) {
+                continue;
+            }
+            image.data = pixels.colorize(&palette);
+            pixels.colored_with = Some(Box::new(palette));
+            self.dirty_image_ids.insert(image.id);
+            changed = true;
+        }
+        if changed {
+            self.grid.mark_all_dirty();
+        }
+    }
+
     /// Handle Kitty decode result.
     ///
     /// `client_requested_response` reflects whether the client identified the
@@ -1710,45 +1943,36 @@ impl Terminal {
     /// must not emit responses for commands without one of those keys —
     /// chafa's transmissions omit both, so honoring this is what stops the
     /// "OK" reply from leaking into the shell's input as visible text.
+    #[allow(clippy::too_many_arguments)]
     fn handle_kitty_result(
         &mut self,
         result: kitty::KittyDecodeResult,
         action: kitty::KittyAction,
         quiet: u8,
         client_requested_response: bool,
+        reply: kitty::ReplyKeys,
+        number: u32,
+        spec: &KittyPlacement,
     ) {
         use kitty::{KittyAction, KittyDecodeResult};
 
         match result {
             KittyDecodeResult::Image(kitty_img) => {
-                let no_cursor_move = kitty_img.do_not_move_cursor;
-                let display_cols = kitty_img.display_cols;
-                let display_rows = kitty_img.display_rows;
                 info!(
-                    "Kitty image decode complete: {}x{} (id={}, C={}, c={}, r={})",
-                    kitty_img.width,
-                    kitty_img.height,
-                    kitty_img.id,
-                    if no_cursor_move { 1 } else { 0 },
-                    display_cols,
-                    display_rows,
+                    "Kitty image decode complete: {}x{} (id={}, I={}, indexed={:?})",
+                    kitty_img.width, kitty_img.height, kitty_img.id, number, kitty_img.indexed,
                 );
-                let term_img = TerminalImage {
-                    id: kitty_img.id,
-                    width: kitty_img.width,
-                    height: kitty_img.height,
-                    data: kitty_img.data,
-                    frames: Vec::new(),
-                    animation_state: AnimationState::Stopped,
-                    current_frame: 0,
-                    loop_count: 0,
-                    current_loop: 0,
-                    root_gap: 0,
-                    last_frame_time: std::time::Instant::now(),
-                };
+                let mut term_img =
+                    TerminalImage::new(kitty_img.id, kitty_img.width, kitty_img.height, kitty_img.data);
+                term_img.number = number;
+                if let Some(has_alpha) = kitty_img.indexed {
+                    let mut pixels = IndexedPixels::new(std::mem::take(&mut term_img.data), has_alpha);
+                    let palette = self.indexed_palette();
+                    term_img.data = pixels.colorize(&palette);
+                    pixels.colored_with = Some(Box::new(palette));
+                    term_img.indexed = Some(pixels);
+                }
                 let img_id = term_img.id;
-                let width = term_img.width;
-                let height = term_img.height;
 
                 // Always mark for GPU texture re-upload (handles both replacement
                 // and re-registration after resize cleared the terminal registry
@@ -1769,40 +1993,22 @@ impl Terminal {
                     self.images.insert_unnamed(term_img);
                 }
 
-                if action == KittyAction::TransmitAndDisplay && kitty_img.unicode_placement {
-                    self.place_virtual_image(img_id, kitty_img.placement_id, display_cols, display_rows, kitty_img.z_index);
-                } else if action == KittyAction::TransmitAndDisplay {
-                    let superseded = self.grid.place_image(
-                        img_id,
-                        kitty_img.placement_id,
-                        width,
-                        height,
-                        self.cell_width,
-                        self.cell_height,
-                        no_cursor_move,
-                        display_cols,
-                        display_rows,
-                        kitty_img.z_index,
-                        0, 0, // cell offset
-                        kitty_img.src_x, kitty_img.src_y,
-                        kitty_img.src_w, kitty_img.src_h,
-                    );
-                    // Drop images that were fully covered by this placement so
-                    // their memory and cached GPU textures are reclaimed every
-                    // frame (critical under `mpv --vo=kitty`-style streaming).
-                    for old_id in superseded {
-                        self.images.remove(old_id);
-                        self.dirty_image_ids.insert(old_id);
+                let mut result = Ok("");
+                if action == KittyAction::TransmitAndDisplay {
+                    match self.place_kitty_image(img_id, spec) {
+                        // Drop images that were fully covered by this placement so
+                        // their memory and cached GPU textures are reclaimed every
+                        // frame (critical under `mpv --vo=kitty`-style streaming).
+                        Ok(superseded) => {
+                            for old_id in superseded {
+                                self.images.remove(old_id);
+                                self.dirty_image_ids.insert(old_id);
+                            }
+                        }
+                        Err(e) => result = Err(e),
                     }
                 }
-
-                self.maybe_send_kitty_response(
-                    client_requested_response,
-                    quiet,
-                    img_id,
-                    true,
-                    "",
-                );
+                self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
             KittyDecodeResult::Frame(frame_data) => {
                 info!(
@@ -1822,9 +2028,8 @@ impl Terminal {
                 self.maybe_send_kitty_response(
                     client_requested_response,
                     quiet,
-                    id,
-                    result.is_ok(),
-                    result.err().unwrap_or(""),
+                    reply,
+                    result.map(|()| ""),
                 );
             }
             KittyDecodeResult::Compose(cmd) => {
@@ -1833,9 +2038,8 @@ impl Terminal {
                     cmd.image_id, cmd.src_frame, cmd.dst_frame
                 );
 
-                if let Some(image) = self.images.get_mut(cmd.image_id) {
-                    // Get source and destination frame data
-                    let result = compose_frames(
+                let result = match self.images.get_mut(cmd.image_id) {
+                    Some(image) => compose_frames(
                         image,
                         cmd.src_frame,
                         cmd.dst_frame,
@@ -1846,90 +2050,123 @@ impl Terminal {
                         cmd.width,
                         cmd.height,
                         cmd.compose_mode,
-                    );
-
-                    if result.is_ok() {
-                        self.dirty_image_ids.insert(cmd.image_id);
-                        self.grid.mark_all_dirty();
-                    }
-                    let (ok, msg) = match &result {
-                        Ok(()) => (true, String::new()),
-                        Err(e) => (false, e.clone()),
-                    };
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        cmd.image_id,
-                        ok,
-                        &msg,
-                    );
-                } else {
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        cmd.image_id,
-                        false,
-                        "ENOENT:image not found",
-                    );
+                    ),
+                    None => Err("ENOENT:image not found".to_string()),
+                };
+                if result.is_ok() {
+                    self.dirty_image_ids.insert(cmd.image_id);
+                    self.grid.mark_all_dirty();
                 }
+                let result = result.as_ref().map(|()| "").map_err(String::as_str);
+                self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
             KittyDecodeResult::Animation(cmd) => {
                 info!(
-                    "Kitty animation: image_id={}, state={}, frame={}, current={}",
-                    cmd.image_id, cmd.state, cmd.frame_number, cmd.current_frame
+                    "Kitty animation: image_id={}, state={}, frame={}, current={}, loops={}",
+                    cmd.image_id, cmd.state, cmd.frame_number, cmd.current_frame, cmd.loop_count
                 );
 
-                if let Some(image) = self.images.get_mut(cmd.image_id) {
-                    // Update animation state
-                    if cmd.state > 0 {
-                        image.animation_state = match cmd.state {
-                            1 => AnimationState::Stopped,
-                            2 => AnimationState::Loading,
-                            3 => AnimationState::Running,
-                            _ => image.animation_state,
-                        };
+                let result = match self.images.get_mut(cmd.image_id) {
+                    None => Err("ENOENT:image not found"),
+                    Some(image) if image.indexed.is_some() => {
+                        Err("EINVAL:indexed color images cannot be animated")
                     }
-
-                    // Update current frame
-                    if cmd.current_frame > 0 {
-                        image.current_frame = cmd.current_frame.min(image.total_frames()) - 1;
-                        // Convert to 0-based
-                    }
-
-                    // Update loop count
-                    if cmd.loop_count > 0 {
-                        image.loop_count = cmd.loop_count;
-                    }
-
-                    // Update gap for specific frame
-                    if cmd.frame_number > 0 && cmd.gap >= 0 {
-                        if cmd.frame_number == 1 {
-                            image.root_gap = cmd.gap as u32;
-                        } else {
-                            let frame_idx = (cmd.frame_number - 2) as usize;
-                            if frame_idx < image.frames.len() {
-                                image.frames[frame_idx].gap = cmd.gap as u32;
+                    Some(image) => {
+                        let now = std::time::Instant::now();
+                        // Gap for a specific frame: z=0 is ignored, a
+                        // negative z makes the frame gapless.
+                        if cmd.frame_number > 0 && cmd.gap != 0 {
+                            let gap = cmd.gap.max(0) as u32;
+                            if cmd.frame_number == 1 {
+                                image.root_gap = gap;
+                            } else if let Some(frame) =
+                                image.frames.get_mut(cmd.frame_number as usize - 2)
+                            {
+                                frame.gap = gap;
                             }
                         }
+                        // Current frame (c, 1-based); out of range is ignored
+                        let mut changed = false;
+                        if (1..=image.total_frames()).contains(&cmd.current_frame)
+                            && cmd.current_frame - 1 != image.current_frame
+                        {
+                            image.current_frame = cmd.current_frame - 1;
+                            image.last_frame_time = now;
+                            changed = true;
+                        }
+                        if cmd.state > 0 {
+                            let old = image.animation_state;
+                            image.animation_state = match cmd.state {
+                                1 => AnimationState::Stopped,
+                                2 => AnimationState::Loading,
+                                3 => AnimationState::Running,
+                                _ => old,
+                            };
+                            if old == AnimationState::Stopped
+                                && image.animation_state != AnimationState::Stopped
+                            {
+                                image.last_frame_time = now;
+                            }
+                            // Setting the state, stopping included, restarts
+                            // the loop count (as kitty does).
+                            image.current_loop = 0;
+                        }
+                        if cmd.loop_count > 0 {
+                            image.loop_count = cmd.loop_count;
+                        }
+                        if changed {
+                            self.dirty_image_ids.insert(cmd.image_id);
+                            self.grid.mark_all_dirty();
+                        }
+                        Ok("")
                     }
-
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        cmd.image_id,
-                        true,
-                        "",
-                    );
-                } else {
-                    self.maybe_send_kitty_response(
-                        client_requested_response,
-                        quiet,
-                        cmd.image_id,
-                        false,
-                        "ENOENT:image not found",
-                    );
-                }
+                };
+                self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
+        }
+    }
+}
+
+/// Where and how a Kitty command displays an image (a=p, a=T)
+#[derive(Debug, Clone, Copy)]
+struct KittyPlacement {
+    placement_id: u32,
+    cols: u32,
+    rows: u32,
+    z: i32,
+    cell_x: u32,
+    cell_y: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    no_cursor_move: bool,
+    unicode_placement: bool,
+    parent_id: u32,
+    parent_placement_id: u32,
+    rel_h: i32,
+    rel_v: i32,
+}
+
+impl KittyPlacement {
+    fn from_params(p: &kitty::KittyParams) -> Self {
+        Self {
+            placement_id: p.placement_id,
+            cols: p.cols,
+            rows: p.rows,
+            z: p.z_index,
+            cell_x: p.frame_x,
+            cell_y: p.frame_y,
+            src_x: p.x,
+            src_y: p.y,
+            src_w: p.src_w,
+            src_h: p.src_h,
+            no_cursor_move: p.do_not_move_cursor,
+            unicode_placement: p.unicode_placement,
+            parent_id: p.parent_id,
+            parent_placement_id: p.parent_placement_id,
+            rel_h: p.rel_h,
+            rel_v: p.rel_v,
         }
     }
 }
@@ -1947,6 +2184,9 @@ fn compose_frames(
     height: u32,
     compose_mode: u8,
 ) -> Result<(), String> {
+    if image.indexed.is_some() {
+        return Err("EINVAL:indexed color images cannot be animated".into());
+    }
     let frames = 1..=image.total_frames();
     if !frames.contains(&src_frame) || !frames.contains(&dst_frame) {
         return Err("ENOENT:frame not found".into());
@@ -2042,18 +2282,23 @@ impl Terminal {
     /// Send a Kitty graphics response only when the spec permits it:
     /// the client must have identified the command with `i=` or `I=`
     /// (`client_requested_response`), and `q=2` always suppresses output.
+    /// `result` is `Ok(extra keys)` for OK, `Err(message)` for a failure.
     fn maybe_send_kitty_response(
         &self,
         client_requested_response: bool,
         quiet: u8,
-        id: u32,
-        ok: bool,
-        message: &str,
+        keys: kitty::ReplyKeys,
+        result: Result<&str, &str>,
     ) {
-        if !client_requested_response || quiet >= 2 || (quiet == 1 && ok) {
+        if !client_requested_response || quiet >= 2 || (quiet == 1 && result.is_ok()) {
             return;
         }
-        let resp = kitty::make_response(id, ok, message);
+        let resp = match result {
+            Ok(extra) => kitty::make_response(keys, extra, "OK"),
+            Err(message) => kitty::make_response(keys, "", message),
+        };
+        #[cfg(test)]
+        self.kitty_replies.borrow_mut().push(String::from_utf8_lossy(&resp).into_owned());
         self.write_response(&resp);
     }
 
@@ -2314,6 +2559,11 @@ impl Terminal {
                 cy,
                 suffix
             );
+            self.pty.write(seq.as_bytes())?;
+        } else if self.grid.modes.mouse_urxvt {
+            // URXVT (1015): decimal coordinates, button offset by 32 as in
+            // the legacy encoding (releases report button 3)
+            let seq = format!("\x1b[{};{};{}M", u32::from(cb) + 32, col + 1, row + 1);
             self.pty.write(seq.as_bytes())?;
         } else {
             let cx = col.saturating_add(1).min(223);
@@ -3007,6 +3257,67 @@ mod wheel_tests {
 mod animation_tests {
     use super::*;
 
+    fn animated(gaps: &[u32], loops: u32, state: AnimationState) -> TerminalImage {
+        let mut image = TerminalImage::new(1, 1, 1, vec![0; 4]);
+        image.root_gap = gaps[0];
+        for (i, &gap) in gaps[1..].iter().enumerate() {
+            image.frames.push(ImageFrame { number: i as u32 + 2, width: 1, height: 1, x: 0, y: 0, gap, data: vec![0; 4] });
+        }
+        image.loop_count = loops;
+        image.animation_state = state;
+        image
+    }
+
+    /// Frames shown over `ticks` steps of 10ms.
+    fn run(image: &mut TerminalImage, ticks: usize) -> Vec<u32> {
+        let mut now = image.last_frame_time;
+        let mut shown = Vec::new();
+        for _ in 0..ticks {
+            now += std::time::Duration::from_millis(10);
+            if image.advance_animation(now) {
+                shown.push(image.current_frame);
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn loop_count_plays_n_minus_one_times() {
+        // v=3: two plays of frames 0,1, then it rests on the last frame.
+        let mut image = animated(&[10, 10], 3, AnimationState::Running);
+        assert_eq!(run(&mut image, 10), [1, 0, 1]);
+        assert!(!image.is_animating());
+        assert!(image.animation_deadline_for_test().is_none());
+        // Setting the state again (a=a,s=3) restarts the count.
+        image.current_loop = 0;
+        assert_eq!(run(&mut image, 10), [0, 1]);
+        // v=1 loops forever, v=2 plays once.
+        assert_eq!(run(&mut animated(&[10, 10], 1, AnimationState::Running), 6).len(), 6);
+        assert_eq!(run(&mut animated(&[10, 10], 2, AnimationState::Running), 6), [1]);
+    }
+
+    #[test]
+    fn loading_waits_on_the_last_frame() {
+        let mut image = animated(&[10, 10], 0, AnimationState::Loading);
+        assert_eq!(run(&mut image, 5), [1]);
+        assert!(!image.is_animating());
+        image.frames.push(ImageFrame { number: 3, width: 1, height: 1, x: 0, y: 0, gap: 10, data: vec![0; 4] });
+        assert!(image.is_animating());
+        assert_eq!(run(&mut image, 5), [2]);
+    }
+
+    #[test]
+    fn gapless_frames_are_skipped() {
+        let mut image = animated(&[10, 0, 10], 0, AnimationState::Running);
+        assert_eq!(run(&mut image, 2), [2, 0]);
+        // A gapless root (the default) is skipped too.
+        let mut image = animated(&[0, 10, 10], 0, AnimationState::Running);
+        assert_eq!(run(&mut image, 3), [1, 2, 1]);
+        // All gapless: still terminates.
+        let mut image = animated(&[0, 0], 0, AnimationState::Running);
+        run(&mut image, 3);
+    }
+
     fn feed_output(term: &mut Terminal, bytes: &[u8]) {
         term.read_buf[..bytes.len()].copy_from_slice(bytes);
         term.pending_output = 0..bytes.len();
@@ -3153,7 +3464,7 @@ mod animation_tests {
             ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         );
         term.process_output(b"\x1bc\x1b]11;?\x07");
-        assert_eq!(term.pty_response, b"\x1b]11;rgb:0000/0000/ffff\x1b\\");
+        assert_eq!(term.pty_response, b"\x1b]11;rgb:0000/0000/ffff\x07");
         assert_eq!(term.grid.display_colors(), (fg, bg));
 
     }
@@ -3173,19 +3484,7 @@ mod animation_tests {
 
     #[test]
     fn partial_frame_preserves_base_and_compose_updates_root() {
-        let root = TerminalImage {
-            id: 42,
-            width: 2,
-            height: 2,
-            data: [10, 20, 30, 255].repeat(4),
-            frames: Vec::new(),
-            animation_state: AnimationState::Stopped,
-            current_frame: 0,
-            loop_count: 0,
-            current_loop: 0,
-            root_gap: 0,
-            last_frame_time: std::time::Instant::now(),
-        };
+        let root = TerminalImage::new(42, 2, 2, [10, 20, 30, 255].repeat(4));
         let mut images = ImageRegistry::new();
         images.insert(root);
         let color = [200, 100, 50, 255];
@@ -3413,7 +3712,7 @@ mod review_regression_tests {
     #[test]
     fn unreferenceable_images_are_freed_with_their_last_placement() {
         for image in [SIXEL, KITTY_AUTO_ID] {
-            for clear in [&b"\x1b[H\x1b[2J"[..], b"\x1b[HXX", b"\x1b[?1049h\x1b[?1049l"] {
+            for clear in [&b"\x1b[H\x1b[2J"[..], b"\x1b[HXX"] {
                 let mut t = term(8, 4, image);
                 let id = t.grid.image_placements[0].id;
                 assert!(t.images.contains(id));
@@ -3421,6 +3720,15 @@ mod review_regression_tests {
                 assert!(t.grid.image_placements.is_empty());
                 assert!(!t.images.contains(id), "{image:?} {clear:?}");
             }
+        }
+        // Placed on the alternate screen, which is left.
+        for image in [SIXEL, KITTY_AUTO_ID] {
+            let mut t = term(8, 4, b"\x1b[?1049h");
+            feed(&mut t, image);
+            let id = t.grid.image_placements[0].id;
+            feed(&mut t, b"\x1b[?1049l");
+            assert!(t.grid.image_placements.is_empty());
+            assert!(!t.images.contains(id), "{image:?}");
         }
         // Scrolled out of the scrollback limit.
         let mut t = term(8, 2, SIXEL);
@@ -3454,4 +3762,522 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b[H\x1b[2J");
         assert!(t.images.contains(id));
     }
+
+    fn replies(t: &Terminal) -> Vec<String> {
+        std::mem::take(&mut *t.kitty_replies.borrow_mut())
+    }
+
+    #[test]
+    fn main_screen_images_survive_the_alternate_screen() {
+        for (enter, leave) in [(&b"\x1b[?1049h"[..], &b"\x1b[?1049l"[..]), (b"\x1b[?1047h", b"\x1b[?1047l")] {
+            for image in [SIXEL, KITTY_AUTO_ID] {
+                let mut t = term(8, 4, image);
+                let main = t.grid.image_placements[0].clone();
+                feed(&mut t, enter);
+                assert!(t.grid.image_placements.is_empty(), "alternate screen starts clean");
+                // Still referenced, so text and image cleanup there keep it.
+                feed(&mut t, b"\x1b[H\x1b[2J");
+                assert!(t.images.contains(main.id));
+                feed(&mut t, leave);
+                assert_eq!(t.grid.image_placements.len(), 1);
+                assert_eq!((t.grid.image_placements[0].id, t.grid.image_placements[0].row), (main.id, main.row));
+            }
+        }
+        // A delete-and-free on the alternate screen leaves the main image.
+        let mut t = term(8, 4, KITTY_ID_5);
+        feed(&mut t, b"\x1b[?1049h\x1b_Ga=d,d=A\x1b\\\x1b[?1049l");
+        assert!(t.images.contains(5));
+        assert_eq!(t.grid.image_placements.len(), 1);
+    }
+
+    #[test]
+    fn put_replies_ok_or_enoent_with_the_placement_id() {
+        let t = term(8, 4, b"\x1b_Ga=t,i=7,f=24,s=1,v=1;/wAA\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=7;OK\x1b\\"]);
+        let mut t = t;
+        feed(&mut t, b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=7,p=3;OK\x1b\\"]);
+        feed(&mut t, b"\x1b_Ga=p,i=99\x1b\\");
+        let r = replies(&t);
+        assert!(r[0].starts_with("\x1b_Gi=99;ENOENT:"), "{r:?}");
+        // q=1 hides OK, q=2 hides errors too.
+        feed(&mut t, b"\x1b_Ga=p,i=7,q=1\x1b\\\x1b_Ga=p,i=98,q=2\x1b\\");
+        assert!(replies(&t).is_empty());
+        // Unknown parent
+        feed(&mut t, b"\x1b_Ga=p,i=7,P=42\x1b\\");
+        assert!(replies(&t)[0].starts_with("\x1b_Gi=7;ENOPARENT:"));
+    }
+
+    #[test]
+    fn same_image_and_placement_id_moves_the_placement() {
+        let mut t = term(10, 6, b"\x1b_Ga=t,i=7,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b[1;1H\x1b_Ga=p,i=7,p=3,q=2\x1b\\\x1b[4;5H\x1b_Ga=p,i=7,p=3,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert_eq!((t.grid.image_placements[0].row, t.grid.image_placements[0].col), (3, 4));
+        // Without a placement id each put adds a placement.
+        feed(&mut t, b"\x1b_Ga=p,i=7,q=2\x1b\\\x1b_Ga=p,i=7,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 3);
+    }
+
+    #[test]
+    fn image_numbers_name_the_newest_image() {
+        let mut t = term(8, 8, b"\x1b_Ga=t,I=13,f=24,s=1,v=1;/wAA\x1b\\");
+        let first = t.images.newest_with_number(13).unwrap();
+        assert_eq!(replies(&t), [format!("\x1b_Gi={first},I=13;OK\x1b\\")]);
+        feed(&mut t, b"\x1b_Ga=t,I=13,f=24,s=1,v=1;/wAA\x1b\\");
+        let second = t.images.newest_with_number(13).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(replies(&t), [format!("\x1b_Gi={second},I=13;OK\x1b\\")]);
+        // Put by number acts on the newest image.
+        feed(&mut t, b"\x1b_Ga=p,I=13,p=2\x1b\\");
+        assert_eq!(replies(&t), [format!("\x1b_Gi={second},I=13,p=2;OK\x1b\\")]);
+        assert_eq!(t.grid.image_placements[0].id, second);
+        // Delete by number frees only the newest.
+        feed(&mut t, b"\x1b_Ga=d,d=N,I=13\x1b\\");
+        assert!(!t.images.contains(second) && t.images.contains(first));
+        assert!(t.grid.image_placements.is_empty());
+        assert_eq!(t.images.newest_with_number(13), Some(first));
+        // Unknown number, and i with I.
+        feed(&mut t, b"\x1b_Ga=p,I=99\x1b\\\x1b_Ga=t,i=3,I=4,f=24,s=1,v=1;/wAA\x1b\\");
+        let r = replies(&t);
+        assert!(r[0].starts_with("\x1b_GI=99;ENOENT:"), "{r:?}");
+        assert!(r[1].starts_with("\x1b_Gi=3,I=4;EINVAL:"), "{r:?}");
+        assert!(!t.images.contains(3));
+    }
+
+    #[test]
+    fn commands_during_a_chunked_transfer() {
+        // A delete aborts the transfer.
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=d,d=a\x1b\\\x1b_Gm=0;AP8A\x1b\\");
+        assert!(!t.images.contains(4));
+        // A put runs on its own and the transfer completes afterwards.
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=7,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=7,q=2\x1b\\\x1b_Ga=q,i=31,e=t\x1b\\");
+        assert!(t.grid.image_placements.iter().any(|p| p.id == 7));
+        assert_eq!(replies(&t), ["\x1b_Gi=31,e=t;OK\x1b\\"]);
+        feed(&mut t, b"\x1b_Gm=0;AP8A\x1b\\");
+        let image = t.images.get(4).expect("transfer completed");
+        assert_eq!(image.data, [255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn feature_queries_echo_supported_keys() {
+        let mut t = term(8, 4, b"\x1b_Ga=q,i=31,e=T,U=1,C=1,f=8,z=-5\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=31,e=T,U=1,C=1,f=8,z=-5;OK\x1b\\"]);
+        feed(&mut t, b"\x1b_Ga=q,i=31,e=f,r=1,X=1,f=8\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=31,e=f,r=1,X=1;OK\x1b\\"]);
+        feed(&mut t, b"\x1b_Ga=q,i=31,e=a,s=3,v=2,s=9\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=31,e=a,s=3,v=2;OK\x1b\\"]);
+        // Unknown action: no e in the reply. Without i: no reply.
+        feed(&mut t, b"\x1b_Ga=q,i=31,e=Z\x1b\\\x1b_Ga=q,e=T\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=31;OK\x1b\\"]);
+        // It stores nothing.
+        assert!(t.images.get(31).is_none());
+    }
+
+    #[test]
+    fn indexed_images_follow_the_palette() {
+        // 2x1 f=8: palette entry 1 and the default background (248).
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=8,f=8,s=2,v=1,q=2;Afg=\x1b\\");
+        let c1 = t.grid.get_palette_color(1);
+        let bg = t.grid.default_colors.bg;
+        assert_eq!(t.images.get(8).unwrap().data, [c1.0, c1.1, c1.2, 255, bg.0, bg.1, bg.2, 255]);
+        feed(&mut t, b"\x1b]4;1;rgb:00/ff/00\x1b\\");
+        assert_eq!(&t.images.get(8).unwrap().data[..4], [0, 255, 0, 255]);
+        assert!(t.dirty_image_ids.contains(&8));
+        // f=16 carries alpha.
+        feed(&mut t, b"\x1b_Ga=t,i=9,f=16,s=1,v=1,q=2;AYA=\x1b\\");
+        assert_eq!(t.images.get(9).unwrap().data, [0, 255, 0, 128]);
+        // Wrong size, unknown format, animation: refused.
+        feed(&mut t, b"\x1b_Ga=t,i=10,f=8,s=2,v=2;Afg=\x1b\\\x1b_Ga=q,i=11,f=7,s=1,v=1;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=f,i=8,f=8,s=2,v=1;Afg=\x1b\\\x1b_Ga=a,i=8,s=3\x1b\\");
+        let r = replies(&t);
+        assert!(!t.images.contains(10));
+        assert!(r[0].starts_with("\x1b_Gi=10;EINVAL"), "{r:?}");
+        assert!(r[1].starts_with("\x1b_Gi=11;EINVAL:unsupported format"), "{r:?}");
+        assert!(r[2].starts_with("\x1b_Gi=8;EINVAL:indexed"), "{r:?}");
+        assert!(r[3].starts_with("\x1b_Gi=8;EINVAL:indexed"), "{r:?}");
+        // A query for f=8 succeeds.
+        feed(&mut t, b"\x1b_Ga=q,i=12,f=8,s=1,v=1;AQ==\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=12;OK\x1b\\"]);
+    }
+
+    #[test]
+    fn frame_gaps_follow_the_spec() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=9,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        // New frames: default 40ms, explicit, gapless.
+        feed(&mut t, b"\x1b_Ga=f,i=9,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=f,i=9,f=24,s=1,v=1,z=70,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=f,i=9,f=24,s=1,v=1,z=-1,q=2;/wAA\x1b\\");
+        let gaps = |t: &Terminal| t.images.get(9).unwrap().frames.iter().map(|f| f.gap).collect::<Vec<_>>();
+        assert_eq!(gaps(&t), [40, 70, 0]);
+        // Editing a frame without z keeps its gap.
+        feed(&mut t, b"\x1b_Ga=f,i=9,r=3,f=24,s=1,v=1,q=2;AP8A\x1b\\");
+        assert_eq!(gaps(&t), [40, 70, 0]);
+        // a=a: z=0 or no z is ignored, negative makes the frame gapless.
+        feed(&mut t, b"\x1b_Ga=a,i=9,r=2,q=2\x1b\\\x1b_Ga=a,i=9,r=3,z=0,q=2\x1b\\");
+        assert_eq!(gaps(&t), [40, 70, 0]);
+        feed(&mut t, b"\x1b_Ga=a,i=9,r=2,z=-1,q=2\x1b\\\x1b_Ga=a,i=9,r=1,z=25,q=2\x1b\\");
+        assert_eq!(gaps(&t), [0, 70, 0]);
+        assert_eq!(t.images.get(9).unwrap().root_gap, 25);
+        // Current frame: in range is taken, out of range ignored.
+        feed(&mut t, b"\x1b_Ga=a,i=9,c=3,q=2\x1b\\\x1b_Ga=a,i=9,c=9,q=2\x1b\\");
+        assert_eq!(t.images.get(9).unwrap().current_frame, 2);
+    }
+
+    #[test]
+    fn relative_placement_uses_the_source_rectangle() {
+        let mut t = term(10, 6, b"\x1b_Ga=t,i=1,f=24,s=2,v=1,q=2;/wAAAP8A\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,q=2\x1b\\\x1b_Ga=p,i=1,p=2,P=1,Q=1,H=3,x=1,w=1,h=1,q=2\x1b\\");
+        let child = t.grid.image_placements.iter().find(|p| p.placement_id == 2).unwrap();
+        assert_eq!((child.src_x, child.src_w, child.src_h), (1, 1, 1));
+        assert_eq!(child.col, 3);
+    }
+
+    #[test]
+    fn placement_size_follows_kitty() {
+        let mut p = grid::ImagePlacement {
+            id: 1, row: 0, col: 0, width_cells: 0, height_cells: 0,
+            pixel_width: 100, pixel_height: 50, overlay: false, z: 0,
+            offset_x: 0, offset_y: 0, src_x: 0, src_y: 0, src_w: 0, src_h: 0,
+            req_cols: 0, req_rows: 0, is_virtual: false, placement_id: 0,
+            parent_id: 0, parent_placement_id: 0, rel_h: 0, rel_v: 0,
+        };
+        // Native size: drawn at its pixels, cells rounded up.
+        assert_eq!(p.draw_size(10.0, 20.0), (100.0, 50.0));
+        assert_eq!(p.cells(10, 20), (10, 3));
+        p.offset_x = 5;
+        assert_eq!(p.cells(10, 20), (11, 3));
+        p.offset_x = 0;
+        // Only c: height from the aspect ratio.
+        p.req_cols = 4;
+        assert_eq!(p.draw_size(10.0, 20.0), (40.0, 20.0));
+        assert_eq!(p.cells(10, 20), (4, 1));
+        // Only r: width from the aspect ratio.
+        (p.req_cols, p.req_rows) = (0, 2);
+        assert_eq!(p.draw_size(10.0, 20.0), (80.0, 40.0));
+        assert_eq!(p.cells(10, 20), (8, 2));
+        // Both: stretched over the cells.
+        p.req_cols = 3;
+        assert_eq!(p.draw_size(10.0, 20.0), (30.0, 40.0));
+        assert_eq!(p.cells(10, 20), (3, 2));
+        // Source rectangle: aspect and UV follow it; w=0 runs to the edge.
+        (p.req_cols, p.req_rows, p.src_x, p.src_w) = (0, 0, 60, 0);
+        assert_eq!(p.draw_size(10.0, 20.0), (40.0, 50.0));
+        assert_eq!(p.uv(), (0.6, 0.0, 1.0, 1.0));
+    }
+
+
+    #[test]
+    fn relative_placements_follow_and_die_with_their_parent() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b[2;3H\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=1,Q=1,H=2,V=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=3,P=1,Q=2,H=1,q=2\x1b\\");
+        let at = |t: &Terminal, pid| {
+            let p = t.grid.image_placements.iter().find(|p| p.placement_id == pid).unwrap();
+            (p.row, p.col)
+        };
+        assert_eq!((at(&t, 1), at(&t, 2), at(&t, 3)), ((1, 2), (2, 4), (2, 5)));
+        // Moving the parent moves the chain.
+        feed(&mut t, b"\x1b[5;6H\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        assert_eq!((at(&t, 1), at(&t, 2), at(&t, 3)), ((4, 5), (5, 7), (5, 8)));
+        // A cycle is refused.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,P=1,Q=3\x1b\\");
+        assert!(replies(&t)[0].starts_with("\x1b_Gi=1,p=1;ECYCLE:"));
+        // A virtual placement cannot be relative.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=9,U=1,P=1,Q=1\x1b\\");
+        assert!(replies(&t)[0].starts_with("\x1b_Gi=1,p=9;EINVAL:"));
+        // Deleting the parent deletes the chain.
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
+    fn relative_chains_have_a_depth_limit() {
+        let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
+        // 16 links are allowed, the 17th is refused.
+        for pid in 2..=18 {
+            let cmd = format!("\x1b_Ga=p,i=1,p={pid},P=1,Q={},H=1\x1b\\", pid - 1);
+            feed(&mut t, cmd.as_bytes());
+        }
+        let r = replies(&t);
+        assert!(r[..16].iter().all(|r| r.ends_with(";OK\x1b\\")), "{r:?}");
+        assert!(r[16].contains(";ETOODEEP:"), "{r:?}");
+    }
+
+    #[test]
+    fn placeholders_inherit_omitted_diacritics() {
+        use grid::PlaceholderCell;
+        let cell = |text: &str, fg: grid::Color| {
+            let mut c = Cell::default();
+            c.grapheme = text.into();
+            c.fg = fg;
+            c
+        };
+        let id42 = grid::Color::Indexed(42);
+        // Row only on the first column, nothing after (spec example).
+        let a = PlaceholderCell::decode(&cell("\u{10EEEE}\u{030D}", id42), None);
+        let b = PlaceholderCell::decode(&cell("\u{10EEEE}", id42), Some(a));
+        let c = PlaceholderCell::decode(&cell("\u{10EEEE}", id42), Some(b));
+        assert_eq!([(a.row, a.col), (b.row, b.col), (c.row, c.col)], [(1, 0), (1, 1), (1, 2)]);
+        // The third diacritic is the id's top byte, inherited along the row.
+        let d = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0305}\u{0305}\u{030E}", id42), None);
+        let e = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0305}\u{030D}", id42), Some(d));
+        assert_eq!((d.image_id(), e.image_id()), (42 + (2 << 24), 42 + (2 << 24)));
+        // A different color breaks inheritance.
+        let f = PlaceholderCell::decode(&cell("\u{10EEEE}", grid::Color::Indexed(7)), Some(a));
+        assert_eq!((f.row, f.col, f.image_id()), (0, 0, 7));
+        // Diacritics past bcon's old 34-entry prefix (kitty's full table)
+        let g = PlaceholderCell::decode(&cell("\u{10EEEE}\u{0487}\u{0592}", id42), None);
+        assert_eq!((g.row, g.col), (34, 35));
+    }
+
+    #[test]
+    fn placeholder_tiles_keep_the_aspect_ratio() {
+        // A 200x100 image in a 4x4 box of 10x10 cells: 40x20, centered.
+        let tile = |row, col| grid::placeholder_tile((200, 100), (4, 4), (row, col), (10.0, 10.0));
+        assert_eq!(tile(0, 0), None);
+        let ([x, y, w, h], [u0, v0, u1, v1]) = tile(1, 0).unwrap();
+        assert_eq!((x, y, w, h), (0.0, 0.0, 10.0, 10.0));
+        assert_eq!((u0, v0, u1, v1), (0.0, 0.0, 0.25, 0.5));
+        assert_eq!(tile(3, 3), None);
+    }
+
+
+    #[test]
+    fn sixel_display_mode_and_cursor_right() {
+        // DECSDM: top-left, cursor unchanged.
+        let mut t = term(10, 6, b"\x1b[?80h\x1b[3;4H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;8;16#1~~~~~~~~-~~~~~~~~-~~~~\x1b\\");
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col, p.overlay), (0, 0, true));
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
+        // ?8452: cursor right of the image on its last row.
+        let mut t = term(10, 6, b"\x1b[?8452h\x1b[2;3H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 4));
+        // Default: below the image.
+        let mut t = term(10, 6, b"\x1b[2;3H");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 0));
+        assert_eq!(t.grid.is_mode_set(80), Some(false));
+    }
+
+    #[test]
+    fn xtsmgraphics_reports_registers_and_geometry() {
+        let t = term(10, 6, b"\x1b[?1;1S");
+        assert_eq!(t.pty_response, b"\x1b[?1;0;1024S");
+        let t = term(10, 6, b"\x1b[?2;1S");
+        assert_eq!(t.pty_response, b"\x1b[?2;0;80;96S");
+        let t = term(10, 6, b"\x1b[?3;1S");
+        assert_eq!(t.pty_response, b"\x1b[?3;1;0S");
+    }
+
+
+    #[test]
+    fn eviction_prefers_images_without_placements() {
+        let mut reg = ImageRegistry::new();
+        let img = |id| TerminalImage::new(id, 1, 1, vec![0; 4]);
+        for id in 1..=MAX_IMAGE_COUNT as u32 {
+            reg.insert(img(id));
+        }
+        reg.sync_placements([1].into_iter().collect());
+        reg.insert(img(9999));
+        // Image 1 is the oldest but placed, so image 2 goes.
+        assert!(reg.contains(1));
+        assert!(!reg.contains(2));
+    }
+
+
+    #[test]
+    fn osc_replies_use_the_request_terminator() {
+        let t = term(10, 3, b"\x1b]10;?\x07");
+        assert!(t.pty_response.ends_with(b"\x07"));
+        // The OSC ends at the ESC of ST; the trailing `\` would clear the
+        // captured reply, so leave it out.
+        let t = term(10, 3, b"\x1b]4;1;?\x1b");
+        assert!(t.pty_response.starts_with(b"\x1b]4;1;rgb:"));
+        assert!(t.pty_response.ends_with(b"\x1b\\"));
+    }
+
+    #[test]
+    fn osc_values_may_contain_semicolons() {
+        let t = term(10, 3, b"\x1b]2;vim; main.rs\x07");
+        assert_eq!(t.grid.window_title.as_deref(), Some("vim; main.rs"));
+        let t = term(10, 3, b"\x1b]2;a\x07\x1b]1;icon\x07");
+        assert_eq!(t.grid.window_title.as_deref(), Some("a"));
+        let t = term(10, 3, b"\x1b]8;id=x;http://h/?a=1;b=2\x1b\\");
+        let link = t.grid.current_hyperlink.as_ref().unwrap();
+        assert_eq!((link.url.as_str(), link.id.as_deref()), ("http://h/?a=1;b=2", Some("x")));
+        let t = term(10, 3, b"\x1b]8;id=x;http://h\x1b\\\x1b]8;;\x1b\\");
+        assert!(t.grid.current_hyperlink.is_none());
+        let t = term(10, 3, b"\x1b]7;file://host/my%20dir;x\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/my dir;x"));
+    }
+
+    #[test]
+    fn dynamic_colors_chain_and_reset() {
+        let mut t = term(10, 3, b"\x1b]10;#ff0000;#00ff00;#0000ff\x07");
+        assert_eq!((t.grid.colors.fg, t.grid.colors.bg, t.grid.colors.cursor),
+            (Some((255, 0, 0)), Some((0, 255, 0)), Some((0, 0, 255))));
+        feed(&mut t, b"\x1b]11;?;?\x07");
+        assert_eq!(t.pty_response, b"\x1b]11;rgb:0000/ffff/0000\x07\x1b]12;rgb:0000/0000/ffff\x07");
+        feed(&mut t, b"\x1b]111\x07\x1b]112\x07");
+        assert_eq!((t.grid.colors.bg, t.grid.colors.cursor), (None, None));
+        // OSC 4 with many pairs, and OSC 104 with a list.
+        let many: String = (0..10).map(|i| format!(";{i};?")).collect();
+        feed(&mut t, format!("\x1b]4{many}\x07").as_bytes());
+        assert_eq!(t.pty_response.iter().filter(|&&b| b == 0x07).count(), 10);
+        feed(&mut t, b"\x1b]4;1;#010101;2;#020202;3;#030303\x07\x1b]104;1;2\x07");
+        assert_ne!(t.grid.get_palette_color(1), (1, 1, 1));
+        assert_ne!(t.grid.get_palette_color(2), (2, 2, 2));
+        assert_eq!(t.grid.get_palette_color(3), (3, 3, 3));
+    }
+
+    #[test]
+    fn osc_99_follows_the_kitty_notification_spec() {
+        // Chunks concatenate; base64 payloads decode.
+        let t = term(10, 3, b"\x1b]99;i=1:d=0;Hello \x1b\\\x1b]99;i=1:d=0;world\x1b\\\x1b]99;i=1:p=body:e=1;Ym9keTsgMQ==\x1b\\");
+        let n = t.notifications.back().unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str()), ("Hello world", "body; 1"));
+        // p=close drops a pending notification instead of showing it.
+        let t = term(10, 3, b"\x1b]99;i=2:d=0;x\x1b\\\x1b]99;i=2:p=close;\x1b\\");
+        assert!(t.notifications.is_empty() && t.pending_notifications.is_empty());
+        // Payload with ';'
+        let t = term(10, 3, b"\x1b]99;;Build done; 3 warnings\x1b\\");
+        assert_eq!(t.notifications.back().unwrap().title, "Build done; 3 warnings");
+    }
+
+    #[test]
+    fn osc_9_4_percent_is_optional() {
+        let mut t = term(10, 3, b"\x1b]9;4;1;40\x07");
+        assert_eq!(t.active_progress.as_ref().map(|p| (p.state, p.percent)), Some((1, 40)));
+        feed(&mut t, b"\x1b]9;4;3\x07");
+        assert_eq!(t.active_progress.as_ref().map(|p| p.state), Some(3));
+        feed(&mut t, b"\x1b]9;4;0\x07");
+        assert!(t.active_progress.is_none());
+    }
+
+
+    #[test]
+    fn emoji_widths_and_sequences() {
+        let w = |t: &Terminal, col| t.grid.cell(0, col).width;
+        // Text-default pictographs keep width 1 (UAX #11).
+        let t = term(10, 3, "\u{1F5A5}x".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));
+        let t = term(10, 3, "\u{1F600}x".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'));
+        // ZWJ sequences with text-default parts stay one cluster.
+        let t = term(10, 3, "\u{1F468}\u{200D}\u{2695}\u{FE0F}x".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1F468}\u{200D}\u{2695}\u{FE0F}");
+        assert_eq!(t.grid.cell(0, 2).ch(), 'x');
+        // A lone skin tone is shown, not dropped or glued to a letter.
+        let t = term(10, 3, " \u{1F3FD}a\u{1F3FD}".as_bytes());
+        assert_eq!(t.grid.cell(0, 1).ch(), '\u{1F3FD}');
+        assert_eq!(t.grid.cell(0, 3).grapheme.as_str(), "a");
+        assert_eq!(t.grid.cell(0, 4).ch(), '\u{1F3FD}');
+        // A stray ZWJ does not join across a cursor move.
+        let t = term(10, 3, "\u{1F468}\u{200D}\r\n\u{1F600}".as_bytes());
+        assert_eq!(t.grid.cell(1, 0).ch(), '\u{1F600}');
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{1F468}\u{200D}");
+        // Nothing joins to the end of a row that did not wrap.
+        let t = term(10, 3, "ab\r\n\u{0301}".as_bytes());
+        assert_eq!(t.grid.cell(0, 1).grapheme.as_str(), "b");
+        // Skin tones join text-default bases and widen them.
+        let t = term(10, 3, "\u{270C}\u{1F3FD}x\u{1F590}\u{1F3FD}y".as_bytes());
+        assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{270C}\u{1F3FD}");
+        assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'));
+        assert_eq!(t.grid.cell(0, 3).grapheme.as_str(), "\u{1F590}\u{1F3FD}");
+        assert_eq!((w(&t, 3), t.grid.cell(0, 5).ch()), (2, 'y'));
+        // VS16 after bases from emoji-variation-sequences.txt
+        for base in ['\u{00A9}', '\u{23EF}', '\u{1F170}', '1'] {
+            let t = term(10, 3, format!("{base}\u{FE0F}x").as_bytes());
+            assert_eq!((w(&t, 0), t.grid.cell(0, 2).ch()), (2, 'x'), "{base:?}");
+        }
+        // VS16 widens emoji bases only.
+        let t = term(10, 3, "a\u{FE0F}x\u{2764}\u{FE0F}y".as_bytes());
+        assert_eq!((w(&t, 0), t.grid.cell(0, 1).ch()), (1, 'x'));
+        assert_eq!((w(&t, 2), t.grid.cell(0, 4).ch()), (2, 'y'));
+    }
+
+
+    #[test]
+    fn csi_and_esc_gaps() {
+        // CHT / CBT / HPA / HPR / VPR
+        let t = term(40, 5, b"\x1b[2I");
+        assert_eq!(t.grid.cursor_col, 16);
+        let t = term(40, 5, b"\x1b[20G\x1b[2Z");
+        assert_eq!(t.grid.cursor_col, 8);
+        let t = term(40, 5, b"\x1b[5`\x1b[2a\x1b[3e");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 6));
+        // Tab stops survive a column resize.
+        let mut t = term(40, 5, b"\x1b[3g\x1b[5G\x1bH\r");
+        t.grid.resize(50, 5);
+        feed(&mut t, b"\t");
+        assert_eq!(t.grid.cursor_col, 4);
+        // Invalid DECSTBM leaves the cursor alone.
+        let t = term(10, 5, b"\x1b[3;4H\x1b[4;2r");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
+        // Unknown SCS designators select ASCII.
+        let t = term(10, 5, b"\x1b(0\x1b(Aq");
+        assert_eq!(t.grid.cell(0, 0).ch(), 'q');
+        // DECALN
+        let t = term(4, 2, b"ab\x1b#8");
+        assert_eq!(row_text(&t, 1), "EEEE");
+        // LNM, multiple SM params
+        let t = term(10, 5, b"\x1b[4;20hab\ncd");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col, t.grid.modes.insert_mode), (1, 2, true));
+        // IL moves to the left margin.
+        let t = term(10, 5, b"abc\x1b[L");
+        assert_eq!(t.grid.cursor_col, 0);
+        // DECRC without DECSC homes and resets the rendition.
+        let t = term(10, 5, b"\x1b[3;3H\x1b[1m\x1b8");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 0));
+        // Out-of-range SGR colors are ignored, and do not leak into SGR codes.
+        let t = term(10, 5, b"\x1b[38;2;256;0;1mx");
+        assert!(!t.grid.cell(0, 0).attrs.contains(grid::CellAttrs::BOLD));
+        // XTWINOPS title stack and DECXCPR
+        let mut t = term(10, 5, b"\x1b]2;one\x07\x1b[22;0t\x1b]2;two\x07\x1b[23;0t");
+        assert_eq!(t.grid.window_title.as_deref(), Some("one"));
+        feed(&mut t, b"\x1b[2;3H\x1b[?6n");
+        assert_eq!(t.pty_response, b"\x1b[?2;3;1R");
+        feed(&mut t, b"\x1b[c");
+        assert_eq!(t.pty_response, b"\x1b[?62;4;22c");
+        feed(&mut t, b"\x1b[1c");
+        assert!(t.pty_response.is_empty());
+    }
+
+    #[test]
+    fn kitty_keyboard_stacks_are_per_screen() {
+        let mut t = term(10, 5, b"\x1b[>1u\x1b[?1049h");
+        assert_eq!(t.grid.keyboard.kitty_flags, 0);
+        feed(&mut t, b"\x1b[>5u\x1b[?1049l");
+        assert_eq!((t.grid.keyboard.kitty_flags, t.grid.keyboard.kitty_stack.len()), (1, 1));
+        // A full stack drops its oldest entry.
+        let mut kb = grid::KeyboardState::default();
+        for flags in 1..=300 {
+            kb.kitty_push(flags);
+        }
+        kb.kitty_pop(1);
+        assert_eq!(kb.kitty_flags, 299);
+        assert_eq!(kb.kitty_stack.len(), 255);
+    }
+
+
+    #[test]
+    fn decrqss_reports_the_current_sgr() {
+        // The DECRQSS reply is written at ST, after which the captured
+        // buffer is reused, so check the serialized state directly.
+        let t = term(10, 5, b"\x1b[1;3;4:3;31;48;5;200;58;2;1;2;3m");
+        assert_eq!(t.grid.pen_sgr(), "0;1;3;4:3;31;48;5;200;58;2;1;2;3");
+        let t = term(10, 5, b"\x1b[94;101m");
+        assert_eq!(t.grid.pen_sgr(), "0;94;101");
+        let t = term(10, 5, b"\x1b[1m\x1b[0m");
+        assert_eq!(t.grid.pen_sgr(), "0");
+    }
+
+
 }

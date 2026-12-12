@@ -53,7 +53,7 @@ const fn cursor_style_from_decscusr(param: u16) -> Option<(CursorStyle, bool)> {
 use super::grid::{CellAttrs, Color, CursorStyle, Grid, Hyperlink, UnderlineStyle};
 use super::sixel::SixelDecoder;
 use super::{
-    AnimationState, DcsHandler, ImageRegistry, Notification, NotificationProgress, TerminalImage,
+    DcsHandler, ImageRegistry, Notification, NotificationProgress, TerminalImage,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -91,6 +91,8 @@ pub struct Performer<'a> {
     pub pending_notifications: &'a mut HashMap<String, Notification>,
     /// Whether notifications are enabled
     pub notifications_enabled: &'a bool,
+    /// Terminator of the OSC being handled; replies use the same one
+    osc_st: &'static str,
 }
 
 impl<'a> Performer<'a> {
@@ -129,6 +131,7 @@ impl<'a> Performer<'a> {
             active_progress,
             pending_notifications,
             notifications_enabled,
+            osc_st: "\x1b\\",
         }
     }
 }
@@ -147,8 +150,11 @@ impl<'a> Perform for Performer<'a> {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
             0x0A | 0x0B | 0x0C => {
-                // LF, VT, FF
+                // LF, VT, FF (with LNM set, also a carriage return)
                 self.grid.linefeed();
+                if self.grid.modes.linefeed_newline {
+                    self.grid.carriage_return();
+                }
             }
             0x0D => self.grid.carriage_return(),     // CR
             0x0E => self.grid.shift_out(),           // SO - activate G1 charset
@@ -165,7 +171,7 @@ impl<'a> Perform for Performer<'a> {
         // DSR and DA only write a reply. Keep other CSI actions conservative,
         // including cursor, palette and synchronized-presentation changes.
         self.grid.output_changed |= !matches!((action, intermediates),
-            ('n', []) | ('c', [] | [b'?'] | [b'>']));
+            ('n', [] | [b'?']) | ('c', [] | [b'>']));
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
 
         match (action, intermediates) {
@@ -206,21 +212,38 @@ impl<'a> Perform for Performer<'a> {
                     .unwrap_or(1);
                 self.grid.move_cursor_to(row, col);
             }
-            ('G', []) => {
-                // CHA - Cursor Horizontal Absolute (column, 1-based)
+            ('G' | '`', []) => {
+                // CHA / HPA - Cursor Horizontal Absolute (column, 1-based)
                 self.grid.move_cursor_to_col(param_or_default(param0, 1));
+            }
+            ('a', []) => {
+                // HPR - Horizontal Position Relative
+                self.grid.move_cursor_forward(param_or_default(param0, 1));
+            }
+            ('e', []) => {
+                // VPR - Vertical Position Relative
+                self.grid.move_cursor_down(param_or_default(param0, 1));
+            }
+            ('I', []) => {
+                // CHT - Cursor Forward Tabulation
+                self.grid.tab_forward(param_or_default(param0, 1));
+            }
+            ('Z', []) => {
+                // CBT - Cursor Backward Tabulation
+                self.grid.tab_backward(param_or_default(param0, 1));
             }
             ('d', []) => {
                 // VPA - Vertical Position Absolute (row, 1-based)
                 self.grid
                     .move_cursor_to(param_or_default(param0, 1), self.grid.cursor_col + 1);
             }
-            ('J', []) => {
-                // ED - Erase in Display
+            ('J', [] | [b'?']) => {
+                // ED / DECSED - Erase in Display (no protected cells, so
+                // the selective form erases the same)
                 self.grid.erase_in_display(param0);
             }
-            ('K', []) => {
-                // EL - Erase in Line
+            ('K', [] | [b'?']) => {
+                // EL / DECSEL - Erase in Line
                 self.grid.erase_in_line(param0);
             }
             // === Line/Character Operations ===
@@ -248,6 +271,24 @@ impl<'a> Perform for Performer<'a> {
             ('S', []) => {
                 // SU - Scroll Up Ps lines (default 1)
                 self.grid.scroll_up(param_or_default(param0, 1));
+            }
+            ('S', [b'?']) => {
+                // XTSMGRAPHICS - query graphics attributes:
+                // Pi 1 = color registers, 2 = sixel geometry, 3 = ReGIS (none).
+                // Pa 1 = read, 2 = reset, 3 = set, 4 = read maximum. Sizes are
+                // fixed, so set and reset answer with the current value.
+                let pa = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                let reply = match (param0, pa) {
+                    (1, 1..=4) => format!("\x1b[?1;0;{}S", super::sixel::COLOR_REGISTERS),
+                    (2, 1..=4) => {
+                        let w = (self.grid.cols() as u32 * self.cell_width).min(16384);
+                        let h = (self.grid.rows() as u32 * self.cell_height).min(16384);
+                        format!("\x1b[?2;0;{w};{h}S")
+                    }
+                    (1 | 2, _) => format!("\x1b[?{param0};2;0S"),
+                    _ => format!("\x1b[?{param0};1;0S"),
+                };
+                self.pty_response.extend_from_slice(reply.as_bytes());
             }
             ('T', []) => {
                 // SD - Scroll Down Ps lines (default 1)
@@ -279,12 +320,18 @@ impl<'a> Perform for Performer<'a> {
                     _ => {}
                 }
             }
-            ('c', []) | ('c', [b'?']) => {
+            ('n', [b'?']) if param0 == 6 => {
+                // DECXCPR - Extended cursor position report: CSI ? row ; col ; page R
+                let top = if self.grid.modes.origin_mode { self.grid.scroll_region().0 } else { 0 };
+                let row = self.grid.cursor_row.saturating_sub(top) + 1;
+                let col = (self.grid.cursor_col + 1).min(self.grid.cols());
+                self.pty_response.extend_from_slice(format!("\x1b[?{row};{col};1R").as_bytes());
+            }
+            ('c', []) if param0 == 0 => {
                 // DA1 - Primary Device Attributes
-                // Report VT220 compatible + feature flags
-                // 62: VT220, 1: 132 columns, 4: Sixel, 22: ANSI color, 29: ANSI text locator (mouse)
+                // 62: VT220, 4: Sixel, 22: ANSI color
                 log::debug!("DA1 query: responding with device attributes");
-                self.pty_response.extend_from_slice(b"\x1b[?62;1;4;22;29c");
+                self.pty_response.extend_from_slice(b"\x1b[?62;4;22c");
             }
             ('c', [b'>']) => {
                 // DA2 - Secondary Device Attributes
@@ -384,27 +431,14 @@ impl<'a> Perform for Performer<'a> {
                 // DECSTR - Soft Terminal Reset
                 self.grid.soft_reset();
             }
-            ('h', []) => {
-                // SM - Set Mode (ANSI modes)
-                match param0 {
-                    4 => {
-                        // IRM - Insert/Replace Mode
-                        self.grid.modes.insert_mode = true;
-                    }
-                    _ => {
-                        trace!("Unhandled SM mode: {}", param0);
-                    }
-                }
-            }
-            ('l', []) => {
-                // RM - Reset Mode (ANSI modes)
-                match param0 {
-                    4 => {
-                        // IRM - Insert/Replace Mode
-                        self.grid.modes.insert_mode = false;
-                    }
-                    _ => {
-                        trace!("Unhandled RM mode: {}", param0);
+            ('h' | 'l', []) => {
+                // SM / RM - Set / Reset ANSI modes (every parameter)
+                let enable = action == 'h';
+                for mode in params.iter().filter_map(|p| p.first().copied()) {
+                    match mode {
+                        4 => self.grid.modes.insert_mode = enable,       // IRM
+                        20 => self.grid.modes.linefeed_newline = enable, // LNM
+                        _ => trace!("Unhandled SM/RM mode: {}", mode),
                     }
                 }
             }
@@ -424,13 +458,8 @@ impl<'a> Perform for Performer<'a> {
                 } else {
                     // ANSI mode query
                     let pm = match param0 {
-                        4 => {
-                            if self.grid.modes.insert_mode {
-                                1
-                            } else {
-                                2
-                            }
-                        }
+                        4 => 2 - u8::from(self.grid.modes.insert_mode),
+                        20 => 2 - u8::from(self.grid.modes.linefeed_newline),
                         _ => 0,
                     };
                     let response = format!("\x1b[{};{}$y", param0, pm);
@@ -507,6 +536,32 @@ impl<'a> Perform for Performer<'a> {
                             format!("\x1b[8;{};{}t", self.grid.rows(), self.grid.cols()).as_bytes(),
                         );
                     }
+                    19 => {
+                        // Report screen size in characters: CSI 9 ; rows ; cols t
+                        self.pty_response.extend_from_slice(
+                            format!("\x1b[9;{};{}t", self.grid.rows(), self.grid.cols()).as_bytes(),
+                        );
+                    }
+                    22 => {
+                        // Push the window title (xterm keeps at most 10)
+                        let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                        if matches!(ps, 0 | 2) {
+                            if self.grid.title_stack.len() >= 10 {
+                                self.grid.title_stack.remove(0);
+                            }
+                            let title = self.grid.window_title.clone();
+                            self.grid.title_stack.push(title);
+                        }
+                    }
+                    23 => {
+                        // Pop the window title
+                        let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
+                        if matches!(ps, 0 | 2) {
+                            if let Some(title) = self.grid.title_stack.pop() {
+                                self.grid.window_title = title;
+                            }
+                        }
+                    }
                     _ => {
                         trace!("XTWINOPS: unsupported operation {}", param0);
                     }
@@ -577,12 +632,17 @@ impl<'a> Perform for Performer<'a> {
                 self.grid.set_charset_g1(super::grid::Charset::DecSpecial);
             }
             // Other charset designators - treat as ASCII
-            (_, [b'(']) | (_, [b')']) => {
-                trace!(
-                    "Unhandled SCS designator: 0x{:02x} intermediates={:?}",
-                    byte,
-                    intermediates
-                );
+            (_, [b'(']) => {
+                trace!("Unsupported G0 designator 0x{:02x}, using ASCII", byte);
+                self.grid.set_charset_g0(super::grid::Charset::Ascii);
+            }
+            (_, [b')']) => {
+                trace!("Unsupported G1 designator 0x{:02x}, using ASCII", byte);
+                self.grid.set_charset_g1(super::grid::Charset::Ascii);
+            }
+            (b'8', [b'#']) => {
+                // DECALN - Screen Alignment Pattern
+                self.grid.screen_alignment();
             }
             _ => {
                 trace!(
@@ -607,7 +667,8 @@ impl<'a> Perform for Performer<'a> {
             // Sixel: DCS q or DCS P q
             ('q', []) | ('q', [b'0'..=b'9']) => {
                 trace!("Sixel DCS started");
-                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::new()));
+                let params: Vec<u16> = params.iter().map(|p| p.first().copied().unwrap_or(0)).collect();
+                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_params(&params)));
             }
             // XTGETTCAP: DCS + q Pt ST
             ('q', [b'+']) => {
@@ -664,19 +725,7 @@ impl<'a> Perform for Performer<'a> {
                             sixel_img.width, sixel_img.height, sixel_img.id
                         );
                         // Convert SixelImage to TerminalImage
-                        let term_img = TerminalImage {
-                            id: sixel_img.id,
-                            width: sixel_img.width,
-                            height: sixel_img.height,
-                            data: sixel_img.data,
-                            frames: Vec::new(),
-                            animation_state: AnimationState::Stopped,
-                            current_frame: 0,
-                            loop_count: 0,
-                            current_loop: 0,
-                            root_gap: 0,
-                            last_frame_time: std::time::Instant::now(),
-                        };
+                        let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                         let img_id = self.images.insert_unnamed(term_img);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the
@@ -684,19 +733,12 @@ impl<'a> Perform for Performer<'a> {
                         self.dirty_image_ids.insert(img_id);
                         // Place image on grid
                         if let Some(image) = self.images.get(img_id) {
-                            let superseded = self.grid.place_image(
+                            let superseded = self.grid.place_sixel(
                                 img_id,
-                                0,
                                 image.width,
                                 image.height,
                                 self.cell_width,
                                 self.cell_height,
-                                false, // Sixel always moves cursor
-                                0,     // No explicit display cols
-                                0,     // No explicit display rows
-                                0,     // z=0: removed by text writes (yazi preview clear)
-                                0, 0,  // No cell offset
-                                0, 0, 0, 0, // No source rect
                             );
                             // `mpv --vo=sixel` replays the same absolute
                             // cell every frame because it resets the cursor
@@ -715,11 +757,13 @@ impl<'a> Perform for Performer<'a> {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }
+        // xterm answers with the terminator the request used.
+        self.osc_st = if bell_terminated { "\x07" } else { "\x1b\\" };
 
         let cmd = std::str::from_utf8(params[0]).unwrap_or("");
         trace!("OSC dispatch: cmd={}, params.len()={}", cmd, params.len());
@@ -728,25 +772,10 @@ impl<'a> Perform for Performer<'a> {
             "4" => self.handle_osc_4(params),
             "7" => self.handle_osc_7(params),
             "8" => self.handle_osc_8(params),
-            "10" => self.handle_osc_10(params),
-            "11" => self.handle_osc_11(params),
-            "12" => self.handle_osc_12(params),
+            "10" | "11" | "12" => self.handle_dynamic_colors(params),
             "52" => self.handle_osc_52(params),
             "104" => self.handle_osc_104(params),
-            "110" => {
-                // Reset foreground color to default
-                self.grid.colors.fg = None;
-                self.grid.mark_all_dirty();
-            }
-            "111" => {
-                // Reset background color to default
-                self.grid.colors.bg = None;
-                self.grid.mark_all_dirty();
-            }
-            "112" => {
-                // Reset cursor color to default
-                self.grid.colors.cursor = None;
-            }
+            "110" | "111" | "112" => self.set_dynamic_color(cmd.as_bytes()[2] - b'0' + 10, None),
             "9" => self.handle_osc_9(params),
             "99" => self.handle_osc_99(params),
             "133" => self.handle_osc_133(params),
@@ -801,6 +830,30 @@ impl<'a> Performer<'a> {
                 // DECTCEM: Text Cursor Enable Mode
                 // When set, cursor is visible
                 self.grid.modes.cursor_visible = enable;
+            }
+            12 => {
+                // Cursor blinking (att610)
+                self.grid.cursor.blink = enable;
+            }
+            47 => {
+                // Alternate screen buffer (legacy form of 1047)
+                if enable {
+                    self.grid.enter_alternate_screen_1047();
+                } else {
+                    self.grid.leave_alternate_screen_1047();
+                }
+            }
+            1015 => {
+                // URXVT mouse encoding: CSI Cb ; Cx ; Cy M (decimal)
+                self.grid.modes.mouse_urxvt = enable;
+            }
+            80 => {
+                // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
+                self.grid.modes.sixel_display_mode = enable;
+            }
+            8452 => {
+                // Sixel graphics leave the cursor to the right of the image
+                self.grid.modes.sixel_cursor_right = enable;
             }
 
             // === Xterm Extensions ===
@@ -975,15 +1028,16 @@ impl<'a> Performer<'a> {
         match mode {
             5 => {
                 // 256 colors: 38;5;n
+                // Out-of-range values are ignored (xterm)
                 let idx = iter.next()?.first().copied()?;
-                Some(Color::Indexed(idx as u8))
+                Some(Color::Indexed(u8::try_from(idx).ok()?))
             }
             2 => {
-                // True Color: 38;2;r;g;b
-                let r = iter.next()?.first().copied()? as u8;
-                let g = iter.next()?.first().copied()? as u8;
-                let b = iter.next()?.first().copied()? as u8;
-                Some(Color::Rgb(r, g, b))
+                // True Color: 38;2;r;g;b. Take all three before checking the
+                // range so the rest are not read as SGR codes.
+                let mut channel = || iter.next().and_then(|p| p.first().copied());
+                let (r, g, b) = (channel()?, channel()?, channel()?);
+                Some(Color::Rgb(u8::try_from(r).ok()?, u8::try_from(g).ok()?, u8::try_from(b).ok()?))
             }
             _ => None,
         }
@@ -1039,62 +1093,31 @@ impl<'a> Performer<'a> {
     /// Parse colon-separated color
     /// Format: 38:5:n or 38:2:r:g:b (also supports 38:2:colorspace:r:g:b)
     fn parse_colon_color(&self, subparams: &[u16]) -> Option<Color> {
-        if subparams.len() < 3 {
-            return None;
-        }
-
-        match subparams[1] {
-            5 => {
-                // 256 colors: 38:5:n
-                Some(Color::Indexed(subparams.get(2).copied()? as u8))
-            }
-            2 => {
-                // True Color
-                if subparams.len() >= 6 {
-                    // 38:2:colorspace:r:g:b (ignore colorspace)
-                    Some(Color::Rgb(
-                        subparams[3] as u8,
-                        subparams[4] as u8,
-                        subparams[5] as u8,
-                    ))
-                } else if subparams.len() >= 5 {
-                    // 38:2:r:g:b
-                    Some(Color::Rgb(
-                        subparams[2] as u8,
-                        subparams[3] as u8,
-                        subparams[4] as u8,
-                    ))
-                } else {
-                    None
-                }
-            }
+        let byte = |i: usize| subparams.get(i).and_then(|&v| u8::try_from(v).ok());
+        match *subparams.get(1)? {
+            // 256 colors: 38:5:n (out-of-range values are ignored)
+            5 => Some(Color::Indexed(byte(2)?)),
+            // True Color: 38:2:colorspace:r:g:b, or 38:2:r:g:b
+            2 if subparams.len() >= 6 => Some(Color::Rgb(byte(3)?, byte(4)?, byte(5)?)),
+            2 if subparams.len() == 5 => Some(Color::Rgb(byte(2)?, byte(3)?, byte(4)?)),
             _ => None,
         }
     }
 
-    /// OSC 52 (clipboard operation) handler
-    /// Format: ESC ] 52 ; <selection> ; <base64-data> ST
+    /// OSC 52 (clipboard): `52 ; Pc ; data`. `?` queries, base64 sets, and
+    /// anything else clears the selection (xterm).
     fn handle_osc_52(&mut self, params: &[&[u8]]) {
         // Max payload size (10MB base64 = ~7.5MB decoded)
         const MAX_OSC52_PAYLOAD: usize = 10 * 1024 * 1024;
 
-        // params[0] = "52", params[1] = selection type (e.g. "c"), params[2] = data
         if params.len() < 3 {
-            trace!(
-                "OSC 52: params not enough (len={}), returning",
-                params.len()
-            );
             return;
         }
-
         let data = params[2];
-
-        // Security: reject oversized payloads before any processing/logging
         if data.len() > MAX_OSC52_PAYLOAD {
             warn!("OSC 52: payload too large ({} bytes), ignoring", data.len());
             return;
         }
-
         trace!("OSC 52: data len={}", data.len());
 
         if data == b"?" {
@@ -1104,133 +1127,89 @@ impl<'a> Performer<'a> {
             let Ok(text) = self.clipboard.read() else {
                 return;
             };
-            use std::fmt::Write;
-            let encoded = base64_encode(text.as_bytes());
-            let mut response = String::new();
-            write!(&mut response, "\x1b]52;c;{}\x1b\\", encoded).ok();
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: decode base64 and store in clipboard
-            if let Some(decoded) = base64_decode(data) {
-                if let Ok(text) = String::from_utf8(decoded) {
-                    if let Err(e) = self.clipboard.set(text) {
-                        warn!("Clipboard set failed: {e}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// OSC 7 (current directory) handler
-    /// Format: ESC ] 7 ; file://hostname/path ST
-    fn handle_osc_7(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
-            return;
-        }
-
-        let uri = String::from_utf8_lossy(params[1]);
-        if let Some(path) = uri.strip_prefix("file://") {
-            // Extract path part from hostname/path
-            if let Some(pos) = path.find('/') {
-                let dir_path = &path[pos..];
-                *self.current_dir = Some(dir_path.to_string());
-                trace!("OSC 7: current directory = {}", dir_path);
-            }
-        }
-    }
-
-    /// OSC 8 (hyperlink) handler
-    /// Format: ESC ] 8 ; params ; URI ST
-    fn handle_osc_8(&mut self, params: &[&[u8]]) {
-        // params[0] = "8", params[1] = link params (e.g. "id=xxx"), params[2] = URI
-        let uri = if params.len() > 2 {
-            String::from_utf8_lossy(params[2]).to_string()
-        } else if params.len() > 1 {
-            // If params is in "8;URI" format
-            String::from_utf8_lossy(params[1]).to_string()
-        } else {
-            String::new()
-        };
-
-        if uri.is_empty() {
-            // Link end
-            self.grid.current_hyperlink = None;
-        } else {
-            // Link start
-            let id = if params.len() > 1 {
-                String::from_utf8_lossy(params[1])
-                    .split(':')
-                    .find_map(|p| p.strip_prefix("id="))
-                    .map(|s| s.to_string())
-            } else {
-                None
+            // Echo the selections the client asked about (xterm default:
+            // s 0), keeping only valid selection names.
+            let selection: String = match params[1] {
+                [] => "s0".into(),
+                pc => pc.iter().filter(|b| b"cpqs01234567".contains(b)).map(|&b| b as char).collect(),
             };
-
-            self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
-        }
-    }
-
-    /// OSC 10 (foreground color query/set) handler
-    /// Format: ESC ] 10 ; ? ST (query)
-    /// Format: ESC ] 10 ; rgb:RRRR/GGGG/BBBB ST (set)
-    /// Format: ESC ] 10 ; #RRGGBB ST (set)
-    fn handle_osc_10(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
-            return;
-        };
-
-        if param == b"?" {
-            // Query: return current foreground color
-            let (r, g, b) = self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg);
-            // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
-            let response = format!(
-                "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
+            let response = format!("\x1b]52;{};{}{}", selection, base64_encode(text.as_bytes()), self.osc_st);
             self.pty_response.extend_from_slice(response.as_bytes());
         } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                if self.grid.colors.fg != Some(rgb) {
-                    self.grid.colors.fg = Some(rgb);
-                    self.grid.mark_all_dirty();
-                }
-                trace!("OSC 10: foreground color set to {:?}", rgb);
+            // Data that is not base64 clears the selection (xterm). Valid
+            // base64 that is not UTF-8 is ignored: the clipboard holds text.
+            let text = match base64_decode(data) {
+                Some(decoded) => match String::from_utf8(decoded) {
+                    Ok(text) => text,
+                    Err(_) => return,
+                },
+                None => String::new(),
+            };
+            if let Err(e) = self.clipboard.set(text) {
+                warn!("Clipboard set failed: {e}");
             }
         }
     }
 
-    /// OSC 11 (background color query/set) handler
-    /// Format: ESC ] 11 ; ? ST (query)
-    /// Format: ESC ] 11 ; rgb:RRRR/GGGG/BBBB ST (set)
-    /// Format: ESC ] 11 ; #RRGGBB ST (set)
-    fn handle_osc_11(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
+    /// OSC 7 (current directory): `7 ; file://hostname/path`, the path
+    /// percent-encoded.
+    fn handle_osc_7(&mut self, params: &[&[u8]]) {
+        let uri = osc_rest(params, 1);
+        let Some(rest) = uri.strip_prefix(b"file://") else {
             return;
         };
+        if let Some(pos) = rest.iter().position(|&b| b == b'/') {
+            let dir_path = String::from_utf8_lossy(&percent_decode(&rest[pos..])).into_owned();
+            trace!("OSC 7: current directory = {}", dir_path);
+            *self.current_dir = Some(dir_path);
+        }
+    }
 
-        if param == b"?" {
-            // Query: return current background color
-            let (r, g, b) = self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg);
-            // X11 format: rgb:RRRR/GGGG/BBBB (16bit, duplicate 8bit value)
-            let response = format!(
-                "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                if self.grid.colors.bg != Some(rgb) {
-                    self.grid.colors.bg = Some(rgb);
-                    self.grid.mark_all_dirty();
-                }
-                trace!("OSC 11: background color set to {:?}", rgb);
+    /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
+    /// an empty URI ends the link.
+    fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        let uri = String::from_utf8_lossy(&osc_rest(params, 2)).into_owned();
+        if uri.is_empty() {
+            self.grid.current_hyperlink = None;
+            return;
+        }
+        let id = params.get(1).and_then(|p| {
+            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id=")).map(str::to_owned)
+        });
+        self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
+    }
+
+    /// OSC 10/11/12 (foreground, background, cursor color). As in xterm,
+    /// each further parameter applies to the next color: `10;?;?` queries
+    /// the foreground and the background.
+    fn handle_dynamic_colors(&mut self, params: &[&[u8]]) {
+        let first: u8 = std::str::from_utf8(params[0]).ok().and_then(|c| c.parse().ok()).unwrap_or(10);
+        for (slot, &spec) in (first..=12).zip(&params[1..]) {
+            if spec == b"?" {
+                let (r, g, b) = match slot {
+                    10 => self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg),
+                    11 => self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg),
+                    _ => self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor),
+                };
+                let response = format!("\x1b]{slot};{}{}", x11_rgb(r, g, b), self.osc_st);
+                self.pty_response.extend_from_slice(response.as_bytes());
+            } else if let Some(rgb) = parse_osc_color(spec) {
+                self.set_dynamic_color(slot, Some(rgb));
             }
+        }
+    }
+
+    /// Set (or with None reset) dynamic color 10, 11 or 12
+    fn set_dynamic_color(&mut self, slot: u8, rgb: Option<(u8, u8, u8)>) {
+        let color = match slot {
+            10 => &mut self.grid.colors.fg,
+            11 => &mut self.grid.colors.bg,
+            12 => &mut self.grid.colors.cursor,
+            _ => return,
+        };
+        if *color != rgb {
+            *color = rgb;
+            self.grid.mark_all_dirty();
         }
     }
 
@@ -1278,15 +1257,14 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 0/1/2 (window title) handler
-    /// Format: ESC ] 0 ; title ST (icon + title)
-    /// Format: ESC ] 2 ; title ST (title only)
+    /// OSC 0/1/2 (icon name and window title). The title is everything
+    /// after the first `;`. OSC 1 sets only the icon name, which bcon has
+    /// no use for.
     fn handle_osc_title(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
+        if params.len() < 2 || params[0] == b"1" {
             return;
         }
-        let title = String::from_utf8_lossy(params[1]).to_string();
-        self.grid.window_title = Some(title.clone());
+        self.grid.window_title = Some(String::from_utf8_lossy(&osc_rest(params, 1)).into_owned());
         trace!("OSC title updated");
     }
 
@@ -1315,10 +1293,7 @@ impl<'a> Performer<'a> {
             if data == b"?" {
                 // Query: respond with current color
                 let (r, g, b) = self.grid.get_palette_color(index);
-                let response = format!(
-                    "\x1b]4;{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                    index, r, r, g, g, b, b
-                );
+                let response = format!("\x1b]4;{index};{}{}", x11_rgb(r, g, b), self.osc_st);
                 self.pty_response.extend_from_slice(response.as_bytes());
             } else {
                 // Set: parse color value
@@ -1337,47 +1312,17 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 12 (cursor color query/set) handler
-    fn handle_osc_12(&mut self, params: &[&[u8]]) {
-        let param = if params.len() > 1 {
-            params[1]
-        } else {
-            return;
-        };
-
-        if param == b"?" {
-            // Query: return current cursor color
-            let (r, g, b) = self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor);
-            let response = format!(
-                "\x1b]12;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                r, r, g, g, b, b
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-        } else {
-            // Set: parse color value
-            if let Some(rgb) = parse_osc_color(param) {
-                self.grid.colors.cursor = Some(rgb);
-                trace!("OSC 12: cursor color set to {:?}", rgb);
-            }
-        }
-    }
-
-    /// OSC 104 (reset palette color) handler
-    /// Format: ESC ] 104 ST (reset all)
-    /// Format: ESC ] 104 ; index ST (reset one)
+    /// OSC 104 (reset palette colors): `104` resets all, `104;i;j;...`
+    /// resets the listed ones.
     fn handle_osc_104(&mut self, params: &[&[u8]]) {
-        if params.len() < 2 {
-            // Reset all palette colors
+        let indices = &params[1..];
+        if indices.iter().all(|p| p.is_empty()) {
             self.grid.reset_palette_color(None);
-        } else {
-            let index_str = std::str::from_utf8(params[1]).unwrap_or("");
-            if let Ok(idx) = index_str.parse::<u16>() {
-                if idx < 256 {
-                    self.grid.reset_palette_color(Some(idx as u8));
-                }
-            } else {
-                // No valid index = reset all
-                self.grid.reset_palette_color(None);
+            return;
+        }
+        for index in indices {
+            if let Some(idx) = std::str::from_utf8(index).ok().and_then(|i| i.parse::<u8>().ok()) {
+                self.grid.reset_palette_color(Some(idx));
             }
         }
     }
@@ -1396,28 +1341,19 @@ impl<'a> Performer<'a> {
 
         // Progress: params[1] == "4"
         if first == "4" {
-            if params.len() >= 4 {
-                // OSC 9;4;state;percent → params = ["9","4","state","percent"]
-                let state = std::str::from_utf8(params[2])
-                    .ok()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0);
-                let percent = std::str::from_utf8(params[3])
-                    .ok()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(100);
-                if state == 0 {
-                    *self.active_progress = None;
-                    debug!("OSC 9: progress stopped (state=0)");
-                } else {
-                    *self.active_progress = Some(NotificationProgress { state, percent });
-                    debug!("OSC 9: progress state={} percent={}%", state, percent);
-                }
-            } else {
-                // OSC 9;4 → stop progress
+            // OSC 9;4;state[;percent]. The percent is optional (state 3,
+            // indeterminate, has none); state 0 or none removes the bar.
+            let num = |i: usize| {
+                params.get(i).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u8>().ok())
+            };
+            let state = num(2).unwrap_or(0);
+            if state == 0 || state > 4 {
                 *self.active_progress = None;
                 debug!("OSC 9: progress stopped");
+            } else {
+                let percent = num(3).unwrap_or(0).min(100);
+                *self.active_progress = Some(NotificationProgress { state, percent });
+                debug!("OSC 9: progress state={} percent={}%", state, percent);
             }
             return;
         }
@@ -1438,28 +1374,22 @@ impl<'a> Performer<'a> {
         });
     }
 
-    /// OSC 99 (Kitty notification protocol) handler
-    /// Format: OSC 99 ; metadata ; payload ST
-    /// Metadata: colon-separated key=value pairs (e.g., "i=id:d=1:p=title")
+    /// OSC 99 (Kitty desktop notifications): `99 ; metadata ; payload`.
+    /// Metadata is colon-separated key=value pairs. Chunks sent with d=0
+    /// are concatenated per payload type until a chunk with d=1 (the
+    /// default); e=1 means the payload is base64; p=close closes.
     fn handle_osc_99(&mut self, params: &[&[u8]]) {
         if params.len() < 2 {
             return;
         }
-
-        // Parse metadata from params[1]
         let meta_str = String::from_utf8_lossy(params[1]);
-        let payload = if params.len() > 2 {
-            String::from_utf8_lossy(params[2]).to_string()
-        } else {
-            String::new()
-        };
+        let raw_payload = osc_rest(params, 2);
 
-        // Parse key=value pairs from metadata
         let mut id: Option<String> = None;
-        let mut done = true; // d=1 is default (complete)
-        let mut payload_type = String::from("title"); // p=title is default
-        let mut urgency: u8 = 1;
-
+        let mut done = true;
+        let mut payload_type = String::from("title");
+        let mut urgency: Option<u8> = None;
+        let mut base64 = false;
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
@@ -1468,118 +1398,82 @@ impl<'a> Performer<'a> {
                     }
                     "d" => done = value != "0",
                     "p" => payload_type = value.to_string(),
-                    "u" => urgency = value.parse().unwrap_or(1).min(2),
-                    "e" => {
-                        // e=1 means close notification with this id
-                        if value == "1" {
-                            if let Some(ref close_id) = id {
-                                self.pending_notifications.remove(close_id);
-                            }
-                            return;
-                        }
-                    }
+                    "u" => urgency = value.parse().ok().map(|u: u8| u.min(2)),
+                    "e" => base64 = value == "1",
                     _ => {}
                 }
             }
         }
 
-        // Handle query (p=?)
-        if payload_type == "?" {
-            // Report capabilities per Kitty notification spec:
-            //   metadata: i=<id>:p=?  (echo back query marker)
-            //   payload:  p=title,body:a=focus:o=always:u=0,1,2
-            let resp_id = id.as_deref().unwrap_or("");
-            let response = format!(
-                "\x1b]99;i={}:p=?;p=title,body:a=focus:o=always:u=0,1,2\x1b\\",
-                resp_id
-            );
-            self.pty_response.extend_from_slice(response.as_bytes());
-            debug!("OSC 99: query response sent");
+        match payload_type.as_str() {
+            "?" => {
+                // Report capabilities: i=<id>:p=? ; supported keys
+                let response = format!(
+                    "\x1b]99;i={}:p=?;p=title,body,close:a=focus:o=always:u=0,1,2{}",
+                    id.as_deref().unwrap_or(""),
+                    self.osc_st
+                );
+                self.pty_response.extend_from_slice(response.as_bytes());
+                return;
+            }
+            "close" => {
+                if let Some(close_id) = id {
+                    self.pending_notifications.remove(&close_id);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let payload = if base64 {
+            match base64_decode(&raw_payload) {
+                Some(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
+                None => return,
+            }
+        } else {
+            String::from_utf8_lossy(&raw_payload).into_owned()
+        };
+
+        // Chunks without an id cannot be continued, so each stands alone.
+        let key = id.clone().unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
+        const MAX_PENDING: usize = 32;
+        if !self.pending_notifications.contains_key(&key) && self.pending_notifications.len() >= MAX_PENDING {
+            if let Some(oldest) = self.pending_notifications.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone()) {
+                self.pending_notifications.remove(&oldest);
+            }
+        }
+        let entry = self.pending_notifications.entry(key.clone()).or_insert_with(|| Notification {
+            id: id.clone(),
+            title: String::new(),
+            body: String::new(),
+            urgency: 1,
+            timestamp: std::time::Instant::now(),
+        });
+        const MAX_TEXT: usize = 64 * 1024;
+        match payload_type.as_str() {
+            "title" if entry.title.len() < MAX_TEXT => entry.title.push_str(&payload),
+            "body" if entry.body.len() < MAX_TEXT => entry.body.push_str(&payload),
+            _ => {}
+        }
+        if let Some(u) = urgency {
+            entry.urgency = u;
+        }
+        if !done {
+            debug!("OSC 99 pending notification updated");
             return;
         }
 
-        if !done {
-            // Incomplete notification: store/update in pending
-            // Use a unique auto-generated key when id is not provided to avoid collisions
-            let notif_id = id
-                .clone()
-                .unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
-
-            // Cap pending notifications to prevent unbounded accumulation
-            const MAX_PENDING: usize = 32;
-            if !self.pending_notifications.contains_key(&notif_id)
-                && self.pending_notifications.len() >= MAX_PENDING
-            {
-                // Evict oldest pending notification by timestamp
-                if let Some(oldest_key) = self
-                    .pending_notifications
-                    .iter()
-                    .min_by_key(|(_, v)| v.timestamp)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.pending_notifications.remove(&oldest_key);
-                }
+        let Some(mut notif) = self.pending_notifications.remove(&key) else {
+            return;
+        };
+        if notif.title.is_empty() {
+            if notif.body.is_empty() {
+                return;
             }
-
-            let entry = self
-                .pending_notifications
-                .entry(notif_id)
-                .or_insert_with(|| Notification {
-                    id: id.clone(),
-                    title: String::new(),
-                    body: String::new(),
-                    urgency,
-                    timestamp: std::time::Instant::now(),
-                });
-            match payload_type.as_str() {
-                "title" => entry.title = payload,
-                "body" => entry.body = payload,
-                _ => {}
-            }
-            debug!("OSC 99 pending notification updated");
-        } else {
-            // Complete notification
-            let notif_id = id.clone().unwrap_or_default();
-            // Note: for complete (d=1, default) notifications without id,
-            // we use empty string since there's nothing to look up in pending
-
-            // Check if there's a pending notification to complete
-            let mut notif = if let Some(mut pending) = self.pending_notifications.remove(&notif_id)
-            {
-                // Update with final payload
-                match payload_type.as_str() {
-                    "title" => pending.title = payload,
-                    "body" => pending.body = payload,
-                    _ => {}
-                }
-                pending.urgency = urgency;
-                pending
-            } else {
-                // New complete notification
-                let mut n = Notification {
-                    id: id.clone(),
-                    title: String::new(),
-                    body: String::new(),
-                    urgency,
-                    timestamp: std::time::Instant::now(),
-                };
-                match payload_type.as_str() {
-                    "title" => n.title = payload,
-                    "body" => n.body = payload,
-                    _ => {}
-                }
-                n
-            };
-
-            // Default title if empty
-            if notif.title.is_empty() && !notif.body.is_empty() {
-                notif.title = notif.body.clone();
-                notif.body = String::new();
-            }
-
-            debug!("OSC 99 notification received");
-            self.push_notification(notif);
+            notif.title = std::mem::take(&mut notif.body);
         }
+        debug!("OSC 99 notification received");
+        self.push_notification(notif);
     }
 
     /// Push a notification to the history list (capped at MAX_NOTIFICATIONS)
@@ -1646,9 +1540,7 @@ impl<'a> Performer<'a> {
         let response = match query {
             // SGR (Select Graphic Rendition)
             "m" => {
-                // Report current SGR state as "0m" (simplified - always report reset)
-                // A full implementation would serialize the current pen state
-                Some("\x1bP1$r0m\x1b\\".to_string())
+                Some(format!("\x1bP1$r{}m\x1b\\", self.grid.pen_sgr()))
             }
             // DECSTBM (scroll region)
             "r" => {
@@ -1695,7 +1587,7 @@ impl<'a> Performer<'a> {
             // Set underline style (kitty extension)
             "Smulx" => Some("\x1b[4:%p1%dm".to_string()),
             // Set underline color
-            "Setulc" => Some("\x1b[58:2::%p1%d:%p2%d:%p3%dm".to_string()),
+            "Setulc" => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm".to_string()),
             // Cursor style (DECSCUSR)
             "Ss" => Some("\x1b[%p1%d q".to_string()),
             // Reset cursor style
@@ -1708,7 +1600,7 @@ impl<'a> Performer<'a> {
             "PS" => Some("\x1b[200~".to_string()),
             "PE" => Some("\x1b[201~".to_string()),
             // Synchronized output (CSI ? 2026 h/l)
-            "Sync" => Some("".to_string()),
+            "Sync" => Some("\x1b[?2026%?%p1%{1}%-%tl%eh%;".to_string()),
             // Focus events (CSI ? 1004 h/l)
             "focus" => Some("".to_string()),
             // Kitty keyboard protocol version
@@ -1757,6 +1649,40 @@ fn hex_decode(input: &[u8]) -> Vec<u8> {
 // ========== Base64 encode/decode ==========
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The OSC parameters from `from` on, joined again with `;`: titles, URIs
+/// and payloads may themselves contain `;`.
+fn osc_rest(params: &[&[u8]], from: usize) -> Vec<u8> {
+    params.get(from..).unwrap_or_default().join(&b';')
+}
+
+/// An 8-bit color as an X11 16-bit `rgb:` spec, as xterm replies
+fn x11_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
+}
+
+/// Decode `%XX` escapes in a URI component
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let hex = input
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (input[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
 
 fn base64_encode(input: &[u8]) -> String {
     let mut output = String::with_capacity((input.len() + 2) / 3 * 4);

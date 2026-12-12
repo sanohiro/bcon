@@ -29,6 +29,8 @@
 //! - `z=<gap>`: Inter-frame delay in ms
 //!
 //! ## Data Formats (f=)
+//! - 8: palette index (1 byte/pixel, opaque)
+//! - 16: palette index + alpha (2 bytes/pixel)
 //! - 24: RGB (3 bytes/pixel)
 //! - 32: RGBA (4 bytes/pixel, default)
 //! - 100: PNG (decoded automatically)
@@ -37,6 +39,10 @@
 //! - <https://sw.kovidgoyal.net/kitty/graphics-protocol/>
 
 use log::{info, trace, warn};
+
+/// The one reply for any failure to read image data from a file or shared
+/// memory object (the wording kitty uses)
+pub const FILE_READ_ERROR: &str = "EBADF:Failed to read image file";
 
 /// Maximum accumulated image data size (256MB)
 /// Allows 8K RGBA images (7680x4320x4 = 132MB raw)
@@ -91,6 +97,9 @@ pub struct KittyImage {
     pub unicode_placement: bool,
     /// Placement ID (p)
     pub placement_id: u32,
+    /// `Some(has_alpha)` when `data` holds palette indices (f=8/16)
+    /// instead of RGBA; the terminal colors them with its palette.
+    pub indexed: Option<bool>,
 }
 
 /// Frame data result from a=f action
@@ -108,8 +117,8 @@ pub struct KittyFrameData {
     pub x: u32,
     /// Y offset
     pub y: u32,
-    /// Gap to next frame (ms)
-    pub gap: u32,
+    /// Gap to next frame as sent (z): 0 = unspecified, negative = gapless
+    pub gap: i32,
     /// Frame data (RGBA)
     pub data: Vec<u8>,
     /// Base frame to copy from
@@ -158,7 +167,7 @@ pub struct KittyAnimationCmd {
     pub state: u8,
     /// Loop count (0 = no change)
     pub loop_count: u32,
-    /// Gap for frame_number (negative = no change)
+    /// Gap for frame_number (0 = no change, negative = gapless)
     pub gap: i32,
 }
 
@@ -211,6 +220,12 @@ pub enum KittyFormat {
     Rgba,
     /// PNG (f=100)
     Png,
+    /// Palette indices (f=8)
+    Indexed,
+    /// Palette indices with alpha (f=16)
+    IndexedAlpha,
+    /// Any other f value
+    Unsupported,
 }
 
 impl Default for KittyFormat {
@@ -273,6 +288,14 @@ pub struct KittyParams {
     pub z_index: i32,
     /// Delete target (d): a=all, i=id, etc.
     pub delete_target: Option<char>,
+    /// Bytes to read from a file or shared memory object (S, 0 = to the end)
+    pub data_size: u32,
+    /// Offset to start reading a file or shared memory object at (O)
+    pub data_offset: u32,
+    /// Feature query target action (e)
+    pub feature: Option<char>,
+    /// Keys of the first chunk in the order sent, for feature query replies
+    pub raw_keys: Vec<(String, String)>,
 
     // Animation parameters
     /// Frame number (r) - 1-based frame index
@@ -427,6 +450,7 @@ impl KittyDecoder {
     fn parse_params(&mut self, params_str: &str) {
         for part in params_str.split(',') {
             if let Some((key, value)) = part.split_once('=') {
+                self.params.raw_keys.push((key.to_string(), value.to_string()));
                 match key {
                     "a" => {
                         self.params.action = match value {
@@ -443,12 +467,26 @@ impl KittyDecoder {
                     }
                     "f" => {
                         self.params.format = match value {
+                            "8" => KittyFormat::Indexed,
+                            "16" => KittyFormat::IndexedAlpha,
                             "24" => KittyFormat::Rgb,
                             "32" => KittyFormat::Rgba,
                             "100" => KittyFormat::Png,
-                            _ => KittyFormat::Rgba,
+                            _ => KittyFormat::Unsupported,
                         };
                     }
+                    "S" => {
+                        self.params.data_size = value.parse().unwrap_or(0);
+                    }
+                    "O" => {
+                        self.params.data_offset = value.parse().unwrap_or(0);
+                    }
+                    "e" => {
+                        self.params.feature = value.chars().next();
+                    }
+                    // Usage hints may be ignored (spec: "The terminal is also
+                    // free to ignore the hint").
+                    "N" => {}
                     "t" => {
                         self.params.transmission = match value {
                             "d" => KittyTransmission::Direct,
@@ -559,11 +597,12 @@ impl KittyDecoder {
         }
     }
 
-    /// Decode complete, generate result based on action
+    /// Decode complete, generate result based on action.
+    /// `id` is the image the command acts on, already resolved from `i=`/`I=`.
     /// Unrestricted transfers require explicit opt-in in an unprivileged terminal.
     pub fn finish(
         self,
-        next_id: u32,
+        id: u32,
         allow_remote: bool,
         open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
     ) -> Result<KittyDecodeResult, String> {
@@ -571,7 +610,6 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let params = self.params;
-        let id = if params.id != 0 { params.id } else { next_id };
 
         // payload_buffer already contains decoded bytes (chunks are decoded
         // on arrival in process()).
@@ -613,7 +651,16 @@ impl KittyDecoder {
         }
 
         // Actions that need data (Transmit, TransmitAndDisplay, Display, Frame, Query)
-        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)?;
+        // Every failure to read a file or shared memory object gets the same
+        // reply, so a client learns nothing about files it cannot read
+        // (spec); the reason goes to the log only.
+        let direct = params.transmission == KittyTransmission::Direct;
+        let mut data = load_data_from_transmission(params.transmission, raw_data, allow_remote, open_staged)
+            .and_then(|data| if direct { Ok(data) } else { select_range(data, params.data_offset, params.data_size) })
+            .map_err(|e| {
+                warn!("Kitty: failed to read image data: {}", e);
+                FILE_READ_ERROR.to_string()
+            })?;
 
         // zlib decompression
         if params.compression == Some('z') {
@@ -622,6 +669,9 @@ impl KittyDecoder {
 
         // For Frame action, return frame data
         if params.action == KittyAction::Frame {
+            if matches!(params.format, KittyFormat::Indexed | KittyFormat::IndexedAlpha) {
+                return Err("EINVAL:indexed color frames are not supported".into());
+            }
             let (width, height, rgba) = decode_image_data(&params, data)?;
             return Ok(KittyDecodeResult::Frame(KittyFrameData {
                 image_id: id,
@@ -630,11 +680,7 @@ impl KittyDecoder {
                 height,
                 x: params.x,
                 y: params.y,
-                gap: if params.gap > 0 {
-                    params.gap as u32
-                } else {
-                    40
-                }, // default 40ms
+                gap: params.gap,
                 data: rgba,
                 base_frame: params.base_frame,
                 compose_mode: u8::from(params.frame_x == 1),
@@ -662,6 +708,11 @@ impl KittyDecoder {
             src_h: params.src_h,
             unicode_placement: params.unicode_placement,
             placement_id: params.placement_id,
+            indexed: match params.format {
+                KittyFormat::Indexed => Some(false),
+                KittyFormat::IndexedAlpha => Some(true),
+                _ => None,
+            },
         }))
     }
 
@@ -818,8 +869,39 @@ fn rgba_size(width: u32, height: u32) -> Result<usize, String> {
     Ok(pixels as usize * 4)
 }
 
+/// Keep `size` bytes (0 = all) of a file or shared memory object from
+/// `offset` on (the S and O keys).
+fn select_range(mut data: Vec<u8>, offset: u32, size: u32) -> Result<Vec<u8>, String> {
+    let start = offset as usize;
+    let end = if size == 0 { data.len() } else { start.saturating_add(size as usize) };
+    if start > data.len() || end > data.len() {
+        return Err("image data is smaller than the requested range".into());
+    }
+    data.truncate(end);
+    data.drain(..start);
+    Ok(data)
+}
+
 fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
     match params.format {
+        KittyFormat::Unsupported => Err("EINVAL:unsupported format".into()),
+        KittyFormat::Indexed | KittyFormat::IndexedAlpha => {
+            let (w, h) = (params.width, params.height);
+            if w == 0 || h == 0 {
+                return Err("missing width/height for indexed data".to_string());
+            }
+            // Same pixel limit as RGBA; the colored image is RGBA.
+            let pixels = rgba_size(w, h)? / 4;
+            let bpp = if params.format == KittyFormat::IndexedAlpha { 2 } else { 1 };
+            if data.len() != pixels * bpp {
+                return Err(format!(
+                    "indexed data size mismatch: expected {}, got {}",
+                    pixels * bpp,
+                    data.len()
+                ));
+            }
+            Ok((w, h, data))
+        }
         KittyFormat::Png => decode_png(&data),
         KittyFormat::Rgb => {
             let w = params.width;
@@ -1084,12 +1166,109 @@ fn read_shared_memory(name: &str) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-/// Generate Kitty response
-pub fn make_response(id: u32, ok: bool, message: &str) -> Vec<u8> {
-    if ok {
-        format!("\x1b_Gi={};OK\x1b\\", id).into_bytes()
-    } else {
-        format!("\x1b_Gi={};{}\x1b\\", id, message).into_bytes()
+/// Keys a reply echoes back to identify the command it answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReplyKeys {
+    /// Image id (i)
+    pub id: u32,
+    /// Image number (I)
+    pub number: u32,
+    /// Placement id (p)
+    pub placement: u32,
+    /// Frame number (r), for a=f and a=a
+    pub frame: u32,
+}
+
+/// Generate a Kitty response: `ESC _G i=..,I=..,p=..,r=..[,extra];message ESC \`.
+/// `extra` holds the supported keys of a feature query.
+pub fn make_response(keys: ReplyKeys, extra: &str, message: &str) -> Vec<u8> {
+    use std::fmt::Write;
+    let mut out = String::from("\x1b_G");
+    let pairs = [("i", keys.id), ("I", keys.number), ("p", keys.placement), ("r", keys.frame)];
+    for (key, value) in pairs.into_iter().filter(|&(_, v)| v != 0) {
+        if out.len() > 3 {
+            out.push(',');
+        }
+        let _ = write!(out, "{key}={value}");
+    }
+    if !extra.is_empty() {
+        if out.len() > 3 {
+            out.push(',');
+        }
+        out.push_str(extra);
+    }
+    let _ = write!(out, ";{message}\x1b\\");
+    out.into_bytes()
+}
+
+/// Whether an APC arriving during a chunked transfer is a command of its own
+/// rather than the transfer's next chunk. Continuation chunks carry only `m`
+/// and `q` (plus `a=f` for frames), so an explicit delete, put, animation,
+/// compose or feature query action marks a new command. Returns the action.
+pub fn standalone_action(data: &[u8]) -> Option<char> {
+    let text = std::str::from_utf8(data).ok()?;
+    let control = text.split(';').next()?;
+    let mut action = None;
+    let mut feature = false;
+    for part in control.split(',') {
+        match part.split_once('=') {
+            Some(("a", value)) => action = value.chars().next(),
+            Some(("e", _)) => feature = true,
+            _ => {}
+        }
+    }
+    match action? {
+        a @ ('d' | 'p' | 'a' | 'c') => Some(a),
+        'q' if feature => Some('q'),
+        _ => None,
+    }
+}
+
+/// Keys of a feature query (`a=q,e=<action>`) that bcon supports with that
+/// action, in the order they were sent, led by `e` itself. Empty when the
+/// action is unknown, which tells the client it is unsupported.
+pub fn supported_feature_keys(params: &KittyParams) -> String {
+    use std::fmt::Write;
+    let Some(action) = params.feature.filter(|a| "tTqpdfac".contains(*a)) else {
+        return String::new();
+    };
+    let mut out = format!("e={action}");
+    for (key, value) in &params.raw_keys {
+        if feature_supported(action, key, value) {
+            let _ = write!(out, ",{key}={value}");
+        }
+    }
+    out
+}
+
+fn feature_supported(action: char, key: &str, value: &str) -> bool {
+    let uint = || value.parse::<u32>().is_ok_and(|v| v != 0);
+    let int = || value.parse::<i32>().is_ok_and(|v| v != 0);
+    let one = || value == "1";
+    let transmit = matches!(action, 't' | 'T' | 'q' | 'f');
+    let display = matches!(action, 'T' | 'p');
+    match (key, action) {
+        ("t", _) if transmit => matches!(value, "d" | "f" | "t" | "s"),
+        ("o", _) if transmit => value == "z",
+        ("f", 'f') => matches!(value, "24" | "32" | "100"),
+        ("f", _) if transmit => matches!(value, "8" | "16" | "24" | "32" | "100"),
+        ("s" | "v" | "S" | "O", _) if transmit => uint(),
+        ("N", _) if transmit => one(),
+        ("x" | "y" | "c" | "r" | "Y", 'f') => uint(),
+        ("z", 'f') => int(),
+        ("X", 'f') => one(),
+        ("p" | "x" | "y" | "w" | "h" | "X" | "Y" | "c" | "r" | "P" | "Q", _) if display => uint(),
+        ("C" | "U", _) if display => one(),
+        ("z" | "H" | "V", _) if display => int(),
+        ("d", 'd') => value.len() == 1 && "aAcCfFnNiIpPqQrRxXyYzZ".contains(value),
+        ("p" | "x" | "y", 'd') => uint(),
+        ("z", 'd') => int(),
+        ("s", 'a') => matches!(value, "1" | "2" | "3"),
+        ("v" | "r" | "c", 'a') => uint(),
+        ("z", 'a') => int(),
+        ("r" | "c" | "x" | "y" | "w" | "h" | "X" | "Y", 'c') => uint(),
+        ("C", 'c') => one(),
+        _ => false,
     }
 }
 
@@ -1241,4 +1420,81 @@ mod tests {
         assert!(decoded.is_some(), "should not abort on stray bytes");
         assert_eq!(decoded.unwrap(), data);
     }
+
+    #[test]
+    fn data_range_selects_size_and_offset() {
+        let data = (0u8..10).collect::<Vec<_>>();
+        assert_eq!(select_range(data.clone(), 0, 0).unwrap(), data);
+        assert_eq!(select_range(data.clone(), 2, 3).unwrap(), [2, 3, 4]);
+        assert_eq!(select_range(data.clone(), 7, 0).unwrap(), [7, 8, 9]);
+        assert!(select_range(data.clone(), 8, 3).is_err());
+        assert!(select_range(data, 11, 0).is_err());
+    }
+
+    #[test]
+    fn replies_list_the_identifying_keys() {
+        let keys = ReplyKeys { id: 7, number: 13, placement: 2, frame: 0 };
+        assert_eq!(make_response(keys, "", "OK"), b"\x1b_Gi=7,I=13,p=2;OK\x1b\\");
+        let keys = ReplyKeys { number: 13, ..Default::default() };
+        assert_eq!(make_response(keys, "", "ENOENT:x"), b"\x1b_GI=13;ENOENT:x\x1b\\");
+        let keys = ReplyKeys { id: 31, ..Default::default() };
+        assert_eq!(make_response(keys, "e=T,U=1", "OK"), b"\x1b_Gi=31,e=T,U=1;OK\x1b\\");
+    }
+
+    #[test]
+    fn standalone_actions_are_recognized_mid_transfer() {
+        assert_eq!(standalone_action(b"a=d,d=a"), Some('d'));
+        assert_eq!(standalone_action(b"a=p,i=3;"), Some('p'));
+        assert_eq!(standalone_action(b"a=q,i=3,e=T"), Some('q'));
+        assert_eq!(standalone_action(b"a=q,i=3;AAAA"), None);
+        assert_eq!(standalone_action(b"m=1;AAAA"), None);
+        assert_eq!(standalone_action(b"a=f,m=1;AAAA"), None);
+    }
+
+    #[test]
+    fn indexed_and_unknown_formats() {
+        let decode = |cmd: &str| {
+            let mut decoder = KittyDecoder::new();
+            decoder.process(cmd.as_bytes());
+            decoder.finish(1, false, |_| Err("no session file".into()))
+        };
+        match decode("a=t,f=16,s=1,v=1;AYA=").expect("decode") {
+            KittyDecodeResult::Image(image) => {
+                assert_eq!(image.indexed, Some(true));
+                assert_eq!(image.data, [1, 128]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(decode("a=t,f=8,s=2,v=1;AQ==").is_err());
+        assert!(decode("a=t,f=7,s=1,v=1;/wAA").unwrap_err().starts_with("EINVAL"));
+    }
+
+
+    #[test]
+    fn file_read_failures_share_one_reply() {
+        let dir = std::env::temp_dir().join(format!("bcon-kitty-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("image.rgb");
+        std::fs::write(&file, [255u8, 0, 0]).unwrap();
+        let decode = |medium: &str, path: &std::path::Path, extra: &str| {
+            let mut decoder = KittyDecoder::new();
+            let cmd = format!("a=t,t={medium},f=24,s=1,v=1{extra};{}", b64_encode(path.to_str().unwrap().as_bytes()));
+            decoder.process(cmd.as_bytes());
+            decoder.finish(1, true, |p| std::fs::File::open(p).map_err(|e| e.to_string()))
+        };
+        assert!(decode("f", &file, "").is_ok());
+        let failures = [
+            decode("f", &dir.join("missing"), ""),
+            decode("f", &dir, ""),
+            decode("f", &file, ",S=4"),
+            decode("f", &file, ",O=4"),
+            decode("t", &dir.join("missing-tty-graphics-protocol"), ""),
+            decode("s", std::path::Path::new("/bcon-missing-shm"), ""),
+        ];
+        for failure in failures {
+            assert_eq!(failure.unwrap_err(), FILE_READ_ERROR);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 }
