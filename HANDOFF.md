@@ -1,9 +1,10 @@
 # Agent Handoff
 
-Status: no active task. PR #30 work finished: merged as #31 (d1185a4),
-released as v1.6.0 (2026-12-06), reply posted on #30 and #30 closed.
+Status: no active task. Source-review work merged as PR #38 (683e387,
+2026-12-11); no release or tag yet. PR #30 work finished earlier: merged
+as #31 (d1185a4), released as v1.6.0 (2026-12-06), #30 closed.
 
-## Branch fix/source-review-bugs (Claude Code, 2026-12-11; not pushed)
+## PR #38: fix/source-review-bugs (Claude Code, merged 2026-12-11)
 
 20 commits on main (d99e5a4..e91744f): VT/pane/wide-char bug fixes,
 render/input/drm/pty perf work, image redraw fixes (63015c6: a new
@@ -16,8 +17,8 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
 - Measured key-to-screen latency: shell 1.3 ms, vim 2.3 ms, IME preedit
   2.7 ms median (fcitx5 round trip ~1.4 ms). perf: bcon ~1% CPU under
   heavy output, mostly Grid::scroll_up row clone/clear; not worth changing.
-- VM still runs with a runtime drop-in
-  /run/systemd/system/bcon@tty2.service.d/latency.conf (gone on reboot).
+- The VM runs the f48ea3d build at /usr/local/bin/bcon without the
+  latency drop-in.
 - Helper scripts live in work/t/ (gitignored).
 - Code review (high, main...HEAD) fixed in f820f37 and e91744f: EBUSY on a
   retried flip now falls back to a modeset, a completed flip resets the
@@ -27,6 +28,11 @@ opt-in latency logging (`BCON_LATENCY=1`, src/latency.rs).
   fixes user_data to the CRTC id); documented in scanout.rs.
 - Tests after fixes: Docker 124 passed. The scanout changes are not yet
   live-tested (flip timeouts did not occur on the VM).
+- Pre-merge VM check of the final build: output, colors, Sixel/yazi,
+  split panes, Kitty animation, IME, scrollback all fine.
+- Known, not a regression: rapid `prlctl capture` while a Kitty animation
+  runs returns a partly drawn frame about 6 in 90 times, on both main and
+  this branch. Likely a capture artifact; on-screen flicker not confirmed.
 
 ## Branch fix/kitty-spec-gaps (Claude Code, 2026-12-12; merged into main locally, not pushed)
 
