@@ -1597,6 +1597,7 @@ impl Grid {
         // NFC normalization
         let normalized: String = combined.nfc().collect();
         self.cell_mut(row, col).grapheme = SmolStr::new(&normalized);
+        self.mark_dirty(row);
     }
 
     /// Add ZWJ or Variation Selector to previous cell's grapheme
@@ -1629,8 +1630,8 @@ impl Grid {
                 *width = 2;
                 *tail_emoji = *emoji;
                 self.cursor_col = *start + 2;
-                self.mark_dirty(row);
             }
+            self.mark_dirty(row);
             return true;
         }
 
@@ -1664,9 +1665,9 @@ impl Grid {
                 // Advance cursor past the widened cell so next char doesn't
                 // overwrite the continuation cell (which would clear the head)
                 self.cursor_col = (col + 2).min(self.cols);
-                self.mark_dirty(row);
             }
         }
+        self.mark_dirty(row);
         true
     }
 
@@ -1695,14 +1696,17 @@ impl Grid {
             append_scalar(text, ch);
             true
         }
-        if let Some(Span::Symbol { text, .. }) = self.cells[row].trailing_symbol(col) {
-            return merge(text, ch);
+        let merged = if let Some(Span::Symbol { text, .. }) = self.cells[row].trailing_symbol(col) {
+            merge(text, ch)
+        } else {
+            let col = self.find_wide_char_head(row, col);
+            is_regional_indicator(self.cell(row, col).ch())
+                && merge(&mut self.cell_mut(row, col).grapheme, ch)
+        };
+        if merged {
+            self.mark_dirty(row);
         }
-        let col = self.find_wide_char_head(row, col);
-        if !crate::font::emoji::is_regional_indicator(self.cell(row, col).ch()) {
-            return false;
-        }
-        merge(&mut self.cell_mut(row, col).grapheme, ch)
+        merged
     }
 
     // ========== Character writing ==========
@@ -1870,8 +1874,8 @@ impl Grid {
                 };
                 // Advance cursor past the widened cell
                 self.cursor_col = (col + 2).min(self.cols);
-                self.mark_dirty(row);
             }
+            self.mark_dirty(row);
             return;
         }
 
@@ -3899,6 +3903,33 @@ mod tests {
 
     fn rows_text(grid: &Grid) -> Vec<String> {
         (0..grid.rows()).map(|r| grid.screen_row(r).iter().map(|c| c.ch()).collect()).collect()
+    }
+
+    #[test]
+    fn split_graphemes_redraw_after_each_presentation() {
+        for dense in [false, true] {
+            for (base, suffix, expected) in [
+                ('か', "\u{3099}", "が"),
+                ('🇯', "🇵", "🇯🇵"),
+                ('👩', "\u{200d}💻", "👩‍💻"),
+                ('👍', "🏾", "👍🏾"),
+                ('1', "\u{fe0f}\u{20e3}", "1️⃣"),
+            ] {
+                let mut grid = Grid::new(8, 2);
+                grid.scroll_up(2);
+                if dense {
+                    let _ = grid.screen_row(0);
+                }
+                grid.put_char(base);
+                for ch in suffix.chars() {
+                    grid.clear_dirty();
+                    grid.put_char(ch);
+                    assert!(grid.is_row_dirty(0), "{base} + {ch:?}, dense={dense}");
+                    assert!(!grid.is_row_dirty(1));
+                }
+                assert_eq!(grid.cell(0, 0).grapheme.as_str(), expected);
+            }
+        }
     }
 
     #[test]
