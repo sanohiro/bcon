@@ -4256,7 +4256,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let partial_render = !full_clear && !grid.is_all_dirty() && !images_in_view;
         let (fg_color, bg_color) = grid.display_colors();
         if !full_clear || bg_color != canvas_bg {
-            let rect = pane.rect;
+            let mut rect = pane.rect;
+            // LCD filtering and italic bearings can extend past the first
+            // and last columns. Erase those fringes with the affected rows.
+            // A split pane must never clear its neighbour's pixels.
+            if !multi_pane {
+                rect.x = 0.0;
+                rect.width = screen_w as f32;
+            }
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
                 while let Some(first) = rows.next() {
@@ -4363,6 +4370,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .as_ref()
                 .and_then(|sel| sel.cols_for_row(row, grid.cols()));
 
+            // The pane clear already filled the default background. Compact
+            // rows have no custom attributes or transition glyphs.
+            if term.scroll_offset == 0 && row_selection.is_none() && !images_in_view
+                && grid.plain_row(row).is_some()
+            {
+                continue;
+            }
             for col in 0..grid.cols() {
                 let cell = term.display_cell(row, col);
 
@@ -4552,8 +4566,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             let shaped_map = shaped_glyphs.is_some().then_some(&shaped_cols[..]);
 
-            // Underline rendering: batch consecutive cells with same style into runs
-            let mut col = 0;
+            // Compact rows cannot have underlines.
+            let plain = term.scroll_offset == 0 && grid.plain_row(row).is_some();
+            let mut col = if plain { grid.cols() } else { 0 };
             while col < grid.cols() {
                 let cell = if term.scroll_offset > 0 {
                     term.display_cell(row, col)

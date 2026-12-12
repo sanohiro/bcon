@@ -88,7 +88,11 @@ impl<'a> TextShaper<'a> {
         let cacheable = cols <= 1024;
         self.row_key.clear();
         if cacheable {
-            self.row_key.extend(grid.screen_row(row).iter().map(|cell| (cell.ch(), cell.width)));
+            if let Some(ascii) = grid.plain_row(row) {
+                self.row_key.extend(ascii.iter().map(|&b| (b as char, 1)));
+            } else {
+                self.row_key.extend(grid.screen_row(row).iter().map(|cell| (cell.ch(), cell.width)));
+            }
             if let Some(shaped) = self.rows.get(&self.row_key) {
                 self.result_buf.clear();
                 self.result_buf.extend_from_slice(shaped);

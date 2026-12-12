@@ -1172,10 +1172,36 @@ impl Terminal {
         );
 
         let mut next = range.start;
-        for &byte in &self.read_buf[range] {
+        while next < range.end {
+            let byte = self.read_buf[next];
+            performer.printed = false;
             self.vt_parser.advance(&mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
+            // VTE returns to ground after print, including a complete UTF-8
+            // scalar. A CRLF in ground stays in ground. Keep all other
+            // controls and split pairs on the parser path.
+            if performer.printed {
+                while next < range.end {
+                    let bytes = &self.read_buf[next..range.end];
+                    let len = match bytes[0] {
+                        b'\r' if bytes.get(1) == Some(&b'\n') => {
+                            performer.grid.carriage_return();
+                            performer.grid.linefeed();
+                            if performer.grid.modes.linefeed_newline {
+                                performer.grid.carriage_return();
+                            }
+                            2
+                        }
+                        b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
+                        0xe3..=0xe9 => performer.grid.put_wide_prefix(bytes),
+                        0xe2 | 0xf0 => performer.grid.put_emoji_prefix(bytes),
+                        _ => break,
+                    };
+                    if len == 0 { break; }
+                    next += len;
+                }
+            }
         }
 
         drop(performer);
@@ -2670,12 +2696,7 @@ impl Terminal {
         if display_row < scrollback_rows_shown {
             // Fetch from scrollback
             let sb_idx = total_scrollback - self.scroll_offset + display_row;
-            if let Some(row) = self.grid.scrollback_row(sb_idx) {
-                if col < row.len() {
-                    return &row[col];
-                }
-            }
-            return Cell::empty_ref();
+            return self.grid.history_cell(sb_idx, col).unwrap_or_else(|| Cell::empty_ref());
         }
 
         // Fetch from grid row
@@ -3323,6 +3344,69 @@ mod animation_tests {
         term.pending_output = 0..bytes.len();
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    #[test]
+    fn printable_runs_match_bytewise_vte() {
+        let data = concat!(
+            "\x1b[20hzero\r\n\r\none\r\n\x1b[20ltwo\r\nthree\r\nplain row\r\n",
+            "日本語の表示。カナ漢字\x1b[2b\r\n全角か\u{3099}字\r\n",
+            "漢字🇯🇵👩‍💻❤️\r\n\x1b[32m色付き文字\x1b[m\r\n",
+            "あいうえお\r\x1b[2G追記\r\n漢字\u{fe0f}文字\r\n",
+            "a ✅ b 👩‍💻 c 🇯🇵 d ❤️ \x1b[2b\r\n",
+            "a 🇯🇵🇩🇪🇨 🇺 🏽 👍🏽 🧑‍🧑‍🧒 👨‍⚕️\r\n",
+            "abc日本語\rABCDEFGHIJK\x1b[2b\r\n",
+            "\x1b[1;31;4:3;58;5;9mstyled text\x1b[m\r\n",
+            "\x1b]8;;https://example.org\x1b\\link text\x1b]8;;\x07",
+            "\x1b(0lqqqqk\x1b(B\r\n\x1b[4hinsert\x1b[4l",
+            "👩‍💻1234e\u{301}plain\x1b[?7lmore-than-one-row\x1b[?7h",
+            "\x1b]2;not printed\x07\x1bP$qm\x1b\\end",
+        );
+        let mut reference = Terminal::new(10, 4).unwrap();
+        for byte in data.as_bytes() {
+            // Force the reference row into full cells before each write.
+            let _ = reference.grid.screen_row(reference.grid.cursor_row);
+            feed_output(&mut reference, std::slice::from_ref(byte));
+        }
+        for size in [2, 3, 7, 10, 33, data.len()] {
+            let mut actual = Terminal::new(10, 4).unwrap();
+            for chunk in data.as_bytes().chunks(size) {
+                feed_output(&mut actual, chunk);
+            }
+            let snapshot = |grid: &Grid| {
+                let mut rows = Vec::new();
+                for row in 0..grid.scrollback_len() {
+                    rows.push(format!("{:?}", grid.scrollback_row(row).unwrap()));
+                }
+                for row in 0..grid.rows() {
+                    rows.push(format!("{:?}", grid.screen_row(row)));
+                }
+                (grid.cursor_row, grid.cursor_col, rows)
+            };
+            assert_eq!(snapshot(&actual.grid), snapshot(&reference.grid), "chunk {size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "local throughput measurement, run with --release --ignored --nocapture"]
+    fn bench_terminal_scroll() {
+        for (kind, line) in [
+            ("blank", String::new()),
+            ("ascii", "x".repeat(70)),
+            ("cjk", "日本語の表示と入力を確認する。コンソールで開発中です。 Rust".into()),
+            ("emoji", "build ✅  開発 👩‍💻  🇯🇵  ❤️  ".to_owned() + &"output ".repeat(4)),
+        ] {
+            let mut term = Terminal::new(100, 37).unwrap();
+            let data = format!("{}\r\n", line).repeat(10000);
+            for iteration in 1..=3 {
+                let start = std::time::Instant::now();
+                for chunk in data.as_bytes().chunks(4096) {
+                    feed_output(&mut term, chunk);
+                }
+                eprintln!("{kind}, batch {iteration}: {:?}", start.elapsed());
+            }
+            assert_eq!(term.grid.scrollback_total(), 30000 - 36);
         }
     }
 
