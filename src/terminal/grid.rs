@@ -3128,6 +3128,12 @@ impl Grid {
 
     /// Whether any placement, including those of the main screen kept while
     /// the alternate screen is shown, still shows image `id`.
+    pub fn placed_image_ids(&self) -> std::collections::HashSet<u32> {
+        let alt = self.alternate_screen.iter().flat_map(|alt| &alt.image_placements);
+        self.image_placements.iter().chain(alt).map(|p| p.id).collect()
+    }
+
+    /// Whether any placement, on either screen, shows image `id`
     pub fn references_image(&self, id: u32) -> bool {
         self.image_placements.iter().any(|p| p.id == id)
             || self

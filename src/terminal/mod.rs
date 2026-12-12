@@ -463,6 +463,9 @@ pub struct ImageRegistry {
     unnamed: std::collections::HashSet<u32>,
     /// Insertion counter, to find the newest image with a given number
     seq: u64,
+    /// Images that had a placement at the end of the last output batch.
+    /// Eviction prefers the others, as the spec asks.
+    placed: std::collections::HashSet<u32>,
 }
 
 /// Calculate memory usage of a TerminalImage
@@ -481,6 +484,7 @@ impl ImageRegistry {
             total_bytes: 0,
             unnamed: Default::default(),
             seq: 0,
+            placed: Default::default(),
         }
     }
 
@@ -507,24 +511,12 @@ impl ImageRegistry {
             self.total_bytes = self.total_bytes.saturating_sub(image_byte_size(&old));
         }
 
-        // Evict oldest images while over limits
-        while (self.images.len() >= MAX_IMAGE_COUNT
-            || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES)
-            && !self.images.is_empty()
+        // Evict while over limits
+        while self.images.len() >= MAX_IMAGE_COUNT
+            || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES
         {
-            // Find the smallest ID (oldest image)
-            let oldest_id = match self.images.keys().min().copied() {
-                Some(id) => id,
-                None => break,
-            };
-            if let Some(removed) = self.images.remove(&oldest_id) {
-                let removed_size = image_byte_size(&removed);
-                self.total_bytes = self.total_bytes.saturating_sub(removed_size);
-                log::trace!(
-                    "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
-                    oldest_id,
-                    removed_size
-                );
+            if !self.evict_one() {
+                break;
             }
         }
 
@@ -546,15 +538,14 @@ impl ImageRegistry {
         id
     }
 
-    /// Free unnamed images that no longer have a placement.
-    pub fn free_unplaced(&mut self, is_placed: impl Fn(u32) -> bool) {
-        if self.unnamed.is_empty() {
-            return;
-        }
-        let unplaced: Vec<u32> = self.unnamed.iter().copied().filter(|&id| !is_placed(id)).collect();
+    /// Record which images are placed, and free unnamed images that no
+    /// longer have a placement.
+    pub fn sync_placements(&mut self, placed: std::collections::HashSet<u32>) {
+        let unplaced: Vec<u32> = self.unnamed.iter().copied().filter(|id| !placed.contains(id)).collect();
         for id in unplaced {
             self.remove(id);
         }
+        self.placed = placed;
     }
 
     /// Get image by ID
@@ -573,23 +564,32 @@ impl ImageRegistry {
     /// Call after mutating images via get_mut() (e.g. frame add/replace).
     pub fn enforce_limits(&mut self) {
         self.total_bytes = self.images.values().map(image_byte_size).sum();
-        while (self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES)
-            && !self.images.is_empty()
-        {
-            let oldest_id = match self.images.keys().min().copied() {
-                Some(id) => id,
-                None => break,
-            };
-            if let Some(removed) = self.images.remove(&oldest_id) {
-                let removed_size = image_byte_size(&removed);
-                self.total_bytes = self.total_bytes.saturating_sub(removed_size);
-                log::trace!(
-                    "ImageRegistry: evicted image {} ({} bytes) after frame update",
-                    oldest_id,
-                    removed_size
-                );
+        while self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES {
+            if !self.evict_one() {
+                break;
             }
         }
+    }
+
+    /// Evict the oldest image without a placement, or failing that the
+    /// oldest image. Returns false when the registry is empty.
+    fn evict_one(&mut self) -> bool {
+        let victim = self
+            .images
+            .values()
+            .min_by_key(|i| (self.placed.contains(&i.id), i.seq))
+            .map(|i| i.id);
+        let Some(id) = victim else {
+            return false;
+        };
+        if let Some(removed) = self.remove(id) {
+            log::trace!(
+                "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
+                id,
+                image_byte_size(&removed)
+            );
+        }
+        true
     }
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
@@ -1113,8 +1113,7 @@ impl Terminal {
         if self.grid.remove_orphaned_placements() {
             self.grid.mark_all_dirty();
         }
-        let grid = &self.grid;
-        self.images.free_unplaced(|id| grid.references_image(id));
+        self.images.sync_placements(self.grid.placed_image_ids());
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
         Ok(consumed - start)
     }
@@ -4070,6 +4069,21 @@ mod review_regression_tests {
         assert_eq!(t.pty_response, b"\x1b[?2;0;80;96S");
         let t = term(10, 6, b"\x1b[?3;1S");
         assert_eq!(t.pty_response, b"\x1b[?3;1;0S");
+    }
+
+
+    #[test]
+    fn eviction_prefers_images_without_placements() {
+        let mut reg = ImageRegistry::new();
+        let img = |id| TerminalImage::new(id, 1, 1, vec![0; 4]);
+        for id in 1..=MAX_IMAGE_COUNT as u32 {
+            reg.insert(img(id));
+        }
+        reg.sync_placements([1].into_iter().collect());
+        reg.insert(img(9999));
+        // Image 1 is the oldest but placed, so image 2 goes.
+        assert!(reg.contains(1));
+        assert!(!reg.contains(2));
     }
 
 }

@@ -53,6 +53,20 @@ whether each is intentional before changing anything.
   margins and clips them at the region edge. bcon moves any placement whose
   top row is inside the region and drops ones scrolled out of it whole.
 
+## Sixel: possibly intentional deviations (investigate later)
+
+Found while auditing against xterm's graphics_sixel.c (2026-12-12).
+
+- Cursor after an image: bcon moves to the row below the image, column 0.
+  xterm leaves it on the image's last row at the starting column (the app
+  prints one newline). bcon's choice avoids landing on image cells, which
+  text writes would erase (see the Kitty note above); the two go together.
+- P1 (aspect ratio macro) is ignored, as foot/WezTerm do; xterm doubles
+  pixel height for P1=0/1 without raster attributes.
+- Shared color registers (?1070 reset) are not supported; every image
+  starts from the default palette (xterm's default, private registers).
+- With ?8452, an image reaching the bottom still scrolls one extra line.
+
 ## Follow-ups from PR #30 (not started)
 
 - Kitty CSI u: use the unshifted key for Ctrl+Shift+punctuation (now legacy)

@@ -53,7 +53,7 @@ Direct transfers and private user-staged files work by default in the login cons
 | Scroll tracking | Yes (absolute row) | Yes (row offset) | Yes (Pin) | Yes (implicit via cells) |
 | Z-order | Yes (3 layers: below backgrounds, below text, above text) | Yes (3-pass) | Yes (3-layer) | Yes (z-index sort) |
 | Main-screen images kept across the alternate screen | Yes | Yes | Yes | ? |
-| Unicode placeholder | Yes (U+10EEEE) | Yes | Yes | No |
+| Unicode placeholder | Yes (U+10EEEE, full diacritic table, inheritance, aspect fit) | Yes | Yes | No |
 | Storage limit | 128 textures | 320MB | 320MB | 320MB |
 | Screen clear (`ESC[2J`) clears images | Yes | Yes | Yes | Yes |
 
@@ -86,7 +86,8 @@ Direct transfers and private user-staged files work by default in the login cons
 
 - Z<0 images: text background appears black over image area (LCD subpixel rendering constraint, same behavior as kitty)
 - With both `c` and `r` an image is stretched over the cells, as kitty does. The spec text describes letterboxing instead.
-- Text written over a Kitty placement removes it (Sixel semantics), and images in a partial scroll region move or vanish whole rather than being clipped. Both differ from the spec; see HANDOFF.md.
+- Text written over a Kitty placement removes it (Sixel semantics), and images in a partial scroll region move or vanish whole rather than being clipped. Both differ from the spec and are under review.
+- A relative placement cannot use a virtual (Unicode placeholder) placement as its parent (`ENOPARENT`).
 
 ## Test Suite
 
