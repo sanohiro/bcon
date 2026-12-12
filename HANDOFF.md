@@ -47,7 +47,10 @@ after vim; emoji widths and clusters (😀 🖥 👨‍⚕️ ✌🏽 🖐🏽 �
 block cursor over 漢 and 😀; z=-1 above and z<INT32_MIN/2 below a
 non-default background (opaque); mpv --vo=kitty playback; yazi Sixel
 preview switching. Seen once and not reproduced: one mpv frame showed only
-its top 24 px. Not checked: indexed images, Sixel P2/aspect, URXVT mouse.
+its top 24 px. Sixel P2=0/1 and DECGRA aspect 2:1 checked afterwards
+(work/t/p2.sh): background fill, transparency and doubled height as
+expected. Not checked: indexed images, URXVT mouse (barely touched on
+this branch, rarely used).
 
 ## Kitty graphics: possibly intentional spec deviations (investigate later)
 
@@ -69,7 +72,8 @@ whether each is intentional before changing anything.
   more blank line in bcon than in kitty.
 - `ESC[2J` (`clear`) keeps C=1 placements (`overlay`), which bcon treats
   as persistent overlays since d8cfbc6. The spec says the clear-screen
-  code should remove all images.
+  code should remove all images. Seen live: C=1 test images stayed on
+  screen through `clear` until an explicit `a=d`.
 
 ## Sixel: possibly intentional deviations (investigate later)
 
