@@ -92,27 +92,9 @@ impl SessionImageOpener {
             .stdin(Stdio::from(OwnedFd::from(worker)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-        ensure!(max_fd > 0, "cannot determine descriptor limit");
+        crate::utils::isolate_child_fds(&mut cmd)?;
         unsafe {
             cmd.pre_exec(move || {
-                // Do not pass the service's display, input or PTY descriptors into a user process.
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) < 0
-                {
-                    for fd in 3..max_fd as i32 {
-                        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                            let error = std::io::Error::last_os_error();
-                            if error.raw_os_error() != Some(libc::EBADF) {
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
                 // Private staging files need no supplementary groups.
                 nix::unistd::setgroups(&[])?;
                 nix::unistd::setgid(user.gid)?;

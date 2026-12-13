@@ -25,7 +25,7 @@ sudo apt install fonts-noto-cjk
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 <details>
@@ -121,7 +121,7 @@ sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 Tested on Fedora Cloud Base 45 x86_64 in QEMU with SELinux enforcing. The standard Noto COLRv1 font works.
@@ -153,12 +153,12 @@ Run only the command for your version.
 
 ```bash
 # Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy dbus-1-daemon
 ```
 
 ```bash
 # Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc dbus-1-daemon
 ```
 
 Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. If img2sixel produces no output, try `chafa -f sixels image.png`.
@@ -242,9 +242,9 @@ EOF
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon`.
+Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install the packages listed above for your distribution and use the `,jp` preset.
 
-**Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
+On Fedora and openSUSE, install the RPM to include the SELinux policy for console login. Keep SELinux enforcing.
 
 ```bash
 # Append ,vim or ,emacs for keybindings and ,jp for Japanese input.

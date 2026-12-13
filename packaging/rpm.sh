@@ -14,11 +14,14 @@ key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" && !seen
 test -n "$key"
 mkdir -p apt-repo/rpm
 gpg --armor --export "$key" > apt-repo/rpm/bcon.asc
+mkdir "$root/sources"
+cp "$(dirname "$spec")/bcon.cil" "$root/sources/"
 rpm --dbpath "$root/keys" --import "$PWD/apt-repo/rpm/bcon.asc"
 for arch in "$@"; do
     case $arch in x86_64|aarch64) ;; *) exit 1 ;; esac
+    ln -s "$PWD/release/bcon-linux-$arch.tar.gz" "$root/sources/"
     rpmbuild -bb --target "$arch" --define "_topdir $root" \
-        --define "_sourcedir $PWD/release" --define "bcon_version $version" "$spec"
+        --define "_sourcedir $root/sources" --define "bcon_version $version" "$spec"
     rpm="$root/RPMS/$arch/bcon-$version-1.$arch.rpm"
     rpm -qpR "$rpm" | grep 'libseat.so.1()(64bit)'
     rpmsign --define "_gpg_name $key" --define "__gpg /usr/bin/gpg" \

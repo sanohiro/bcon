@@ -141,6 +141,7 @@ pub fn start_user_bus(uid: u32) -> Result<UserBus> {
     }
     // Resolve NSS groups in the parent. Command propagates credential and exec failures.
     if Uid::effective().is_root() {
+        crate::utils::isolate_child_fds(&mut cmd)?;
         unsafe {
             cmd.pre_exec(move || {
                 setgroups(&groups)?;

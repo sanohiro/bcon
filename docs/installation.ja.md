@@ -25,7 +25,7 @@ sudo apt install fonts-noto-cjk
 **任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
 
 ```bash
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 <details>
@@ -121,7 +121,7 @@ sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 **任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
 
 ```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
@@ -153,12 +153,12 @@ sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 
 ```bash
 # Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy dbus-1-daemon
 ```
 
 ```bash
 # Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc dbus-1-daemon
 ```
 
 QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
@@ -242,9 +242,9 @@ EOF
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
-ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入してください。
+ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は、各 OS の日本語入力パッケージを導入して `,jp` を指定します。
 
-**Fedora と openSUSE** では、次の「ユーザー単位で起動する」を選んでください。検証環境ではサービス経由で認証するとログイン画面に戻りました。
+Fedora と openSUSE では、コンソールログイン用の SELinux ポリシーを含む RPM を導入してください。SELinux は Enforcing のまま使えます。
 
 ```bash
 # キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。

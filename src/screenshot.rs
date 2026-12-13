@@ -66,6 +66,7 @@ pub fn capture(
                 .stdout(Stdio::null());
             unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
             if Uid::effective().is_root() {
+                crate::utils::isolate_child_fds(&mut cmd)?;
                 use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
                 let groups = getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
                 // Resolve groups before spawning. Failed credential changes abort exec.
