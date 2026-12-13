@@ -20,19 +20,32 @@ for version in 0.0.1 0.0.2; do
     fi
     test "$(rpm -q --qf '%{VERSION}' bcon)" = "$version"
     rpm -V bcon
+    ls -Z /usr/bin/bcon | grep -F :bcon_exec_t:
     test -x /bin/login
     /usr/bin/bcon --version
     if [[ ${1:-} == prepare ]]; then
         exit 0
     fi
 done
+# A cache left by a previous service run must survive reinstall with the right label.
+install -d -m700 /var/cache/bcon
+/usr/sbin/restorecon /var/cache/bcon
 if [[ $ID == fedora ]]; then
     dnf -y "${dnf_args[@]}" remove --no-autoremove bcon
-    dnf -y "${dnf_args[@]}" --setopt=install_weak_deps=False install bcon
 else
     zypper -n --no-refresh remove bcon
+fi
+modules=$(/usr/sbin/semodule -l)
+if grep -q '^bcon$' <<<"$modules"; then
+    echo 'bcon policy remains after package removal' >&2
+    exit 1
+fi
+if [[ $ID == fedora ]]; then
+    dnf -y "${dnf_args[@]}" --setopt=install_weak_deps=False install bcon
+else
     zypper -n --no-refresh install --no-recommends bcon
 fi
+ls -Zd /var/cache/bcon | grep -F :bcon_cache_t:
 test -x /usr/bin/bcon-session
 grep -qx 'ExecStart=/usr/bin/bcon' /usr/lib/systemd/system/bcon@.service
 grep -qx 'Exec=/usr/bin/bcon-session' /usr/share/xsessions/bcon.desktop

@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Render COLRv1 emoji, including flags and ZWJ sequences, with the existing glyph atlas.
 - Build signed x86_64 and aarch64 RPMs and publish DNF and Zypper metadata alongside APT.
-- Test package upgrades, login, Japanese input, Nerd Font icons and graphics in Fedora and openSUSE guests.
+- Include a dedicated SELinux policy for the systemd login console and its user IME in Fedora and openSUSE RPMs.
+- Test RPM upgrades, service login, logout, reauthentication, Japanese input, Nerd Font icons and graphics with SELinux enforcing.
 
 - The systemd login console supports Kitty shared memory after a non-root login when `security.allow_kitty_remote` is enabled. The session helper opens and removes objects as the logged-in user.
 - Log startup stages with `BCON_STARTUP_TIMING=1` and frame completions with `BCON_FRAME_TIMING=1`.

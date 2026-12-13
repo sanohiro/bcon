@@ -86,11 +86,83 @@ sudo rm -r /var/tmp/bcon-test""")
         (tmp / "disk").rename(cache)
 
 
+def service_login(guest, password):
+    # Exercise the packaged service without a login profile or an autologin.
+    guest.shell("""set -e
+sudo bcon --init-config=system
+sudo systemctl disable getty@tty2
+sudo systemctl enable --now bcon@tty2
+sudo chvt 2""")
+
+    def prompt():
+        # Cloud images can have another login on their serial console.
+        return guest.shell("""pid=$(systemctl show -p MainPID --value bcon@tty2)
+ps --ppid "$pid" -o pid=,comm=,label= | grep ' login .*:local_login_t:' || true""").strip()
+
+    for run in (1, 2, 3):
+        if run == 2:
+            guest.shell("""set -e
+sudo systemctl stop bcon@tty2
+sudo bcon --init-config=system,jp --force
+sudo systemctl start bcon@tty2""")
+        wait_for("system login prompt", prompt)
+        old = prompt()
+        time.sleep(1)
+        guest.frame(f"service-login-{run}")
+        authenticate(guest, password)
+        # An open PAM session alone is insufficient. Check a command executed
+        # through the PTY and verify the file owner and real user ID over SSH.
+        wait_for("authenticated shell", lambda: guest.shell(
+            "ps -u tester -o tty=,comm= | grep -E '^pts/[0-9]+ +bash$' || true").strip())
+        guest.keys(f"i d spc minus u spc shift+dot spc u i d {run} ret")
+        wait_for("service UID", lambda: guest.shell(
+            f'test -O uid{run} && test "$(cat uid{run})" = "$(id -u)" && echo ok || true').strip())
+        guest.frame(f"service-shell-{run}")
+        if run == 2:
+            convert(guest, "service")
+        guest.keys("e x i t ret")
+        wait_for("new login prompt", lambda: bool(current := prompt()) and current != old)
+        wait_for("private IME shutdown", lambda: not guest.shell("pgrep -u tester -x fcitx5 || true").strip())
+        if run == 1:
+            print("PASS bcon@tty2 default system login and logout", flush=True)
+    guest.shell("""set -e
+test "$(sudo cat /sys/fs/selinux/enforce)" = 1
+sudo find /var/cache/bcon -type f -print -quit | grep -q .
+sudo systemctl disable --now bcon@tty2
+sudo rm /etc/bcon/config.toml""")
+    print("PASS bcon@tty2 authentication, shell, IME, logout and relogin", flush=True)
+
+
+def authenticate(guest, password):
+    guest.keys("t e s t e r ret")
+    time.sleep(1)
+    guest.keys(" ".join(password) + " ret")
+
+
+def convert(guest, prefix):
+    wait_for("login and IME", lambda: guest.shell("pgrep -u tester -x fcitx5 || true").strip())
+    time.sleep(1)
+    guest.keys("e c h o spc ctrl+spc n i h o n g o")
+    time.sleep(.4)
+    guest.frame(prefix + "-inline")
+    guest.keys("spc spc")
+    time.sleep(.5)
+    guest.frame(prefix + "-candidates")
+    guest.keys("up ret ctrl+spc spc shift+dot spc r e s u l t ret")
+    wait_for("Japanese commit", lambda: guest.shell("cat result 2>/dev/null || true").strip() == "日本語")
+    guest.shell("mv result " + prefix + "-result")
+
+
 def login(guest):
     # Exercise the distribution's own PAM stack. The account and password
     # exist only inside this offline overlay.
-    password = secrets.token_hex(8)
+    password = secrets.token_hex(10)
     guest.shell("sudo /usr/sbin/chpasswd", f"tester:{password}\n".encode())
+    try:
+        service_login(guest, password)
+    finally:
+        log = guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager")
+        (guest.artifacts / "service.log").write_text(log)
     guest.shell("""cat >> .bash_profile <<'PROFILE'
 if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
     exec bcon
@@ -98,19 +170,8 @@ fi
 PROFILE
 sudo chvt 2 && sudo systemctl restart getty@tty2""")
     time.sleep(2)
-    guest.keys("t e s t e r ret")
-    time.sleep(1)
-    guest.keys(" ".join(password) + " ret")
-    wait_for("login and IME", lambda: guest.shell("pgrep -u tester -x fcitx5 || true").strip())
-    time.sleep(1)
-    guest.keys("e c h o spc ctrl+spc n i h o n g o")
-    time.sleep(.4)
-    guest.frame("inline")
-    guest.keys("spc spc")
-    time.sleep(.5)
-    guest.frame("candidates")
-    guest.keys("up ret ctrl+spc spc shift+dot spc r e s u l t ret")
-    wait_for("Japanese commit", lambda: guest.shell("cat result 2>/dev/null || true").strip() == "日本語")
+    authenticate(guest, password)
+    convert(guest, "getty")
     guest.keys("e x i t ret")
     wait_for("bcon logout", lambda: not guest.shell("pgrep -u tester -x bcon || true").strip())
     guest.shell("sudo systemctl stop getty@tty2")
@@ -124,8 +185,7 @@ def check(distro):
     if not cache.exists():
         prepare(distro, path, cache)
     with machine(path, base=cache) as guest:
-        if distro == "fedora":
-            guest.shell("test $(getenforce) = Enforcing")
+        guest.shell('test "$(sudo cat /sys/fs/selinux/enforce)" = 1')
         packages(guest)
         guest.shell("sudo install -Dm644 /dev/stdin /usr/local/share/fonts/DejaVuSansMNerdFontMono-Regular.ttf",
                     (CACHE / "mono.ttf").read_bytes())

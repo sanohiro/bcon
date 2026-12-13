@@ -24,8 +24,13 @@ as well to download a new snapshot.
 The harness builds a prerelease and two stable RPMs with a disposable
 signing key. The guest runs the repository installer against a local copy of
 the signed repository, installs, upgrades, removes and reinstalls bcon. The
-test then logs in through the distribution's getty, selects an IME candidate
-and checks the committed text. The remaining checks use the installed binary
+test checks the SELinux label after installation and upgrade and verifies
+policy removal on uninstall. With SELinux enforcing, it starts the packaged
+`bcon@tty2` service, authenticates at the prompt, runs `id -u` in the shell,
+checks the UID and output file owner, then logs out. It repeats the test
+with Japanese input, commits a candidate and logs in again on the same
+service. A separate test exercises the regular getty and login profile.
+The remaining checks use the installed binary
 and the same screen assertions as the Debian suite. Look in
 `work/rpm/<distro>/` for screenshots and logs. No repository is published.
 

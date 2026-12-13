@@ -285,6 +285,9 @@ impl Pty {
         term_env: &str,
         extra_env: &[(&str, &str)],
     ) -> Result<Self> {
+        if Uid::effective().is_root() {
+            crate::utils::isolate_child_fds(&mut cmd)?;
+        }
         let child = cmd
             .stdin(pty.slave.try_clone()?)
             .stdout(pty.slave.try_clone()?)
@@ -708,6 +711,7 @@ impl Drop for Pty {
 /// - \n  Hostname (nodename)
 /// - \o  Domain name
 /// - \r  Kernel release
+/// - \S  Distribution name from os-release
 /// - \s  Kernel name (e.g., Linux)
 /// - \t  Current time
 /// - \v  Kernel version
@@ -717,6 +721,15 @@ impl Drop for Pty {
 pub fn read_issue(tty_name: &str) -> Option<String> {
     let content = std::fs::read_to_string("/etc/issue").ok()?;
     Some(expand_issue(&content, tty_name))
+}
+
+// Read the display name as data. Never source shell code in the login service.
+fn pretty_name(release: &str) -> Option<&str> {
+    let value = release.lines().find_map(|line| line.strip_prefix("PRETTY_NAME="))?;
+    let value = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(value);
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
 }
 
 /// Expand /etc/issue escape sequences
@@ -763,6 +776,12 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
                     // Kernel release
                     result.push_str(&release);
                 }
+                Some('S') if chars.peek() != Some(&'{') => {
+                    let release = std::fs::read_to_string("/etc/os-release")
+                        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+                        .unwrap_or_default();
+                    result.push_str(pretty_name(&release).unwrap_or(&sysname));
+                }
                 Some('s') => {
                     // Kernel name
                     result.push_str(&sysname);
@@ -789,6 +808,10 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
                 }
             }
         } else {
+            // The banner bypasses the PTY's normal output newline conversion.
+            if c == '\n' && !result.ends_with('\r') {
+                result.push('\r');
+            }
             result.push(c);
         }
     }
@@ -837,6 +860,17 @@ fn get_domainname() -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn issue_expands_distribution_name() {
+        assert_eq!(pretty_name("NAME=Fedora\nPRETTY_NAME=\"Fedora Linux 45\""), Some("Fedora Linux 45"));
+        assert_eq!(pretty_name("PRETTY_NAME='openSUSE Leap'"), Some("openSUSE Leap"));
+        assert_eq!(pretty_name("PRETTY_NAME=Linux"), Some("Linux"));
+        assert_eq!(pretty_name("PRETTY_NAME=\x1b[31m"), None);
+        assert_eq!(expand_issue("a\nb\r\n", "tty2"), "a\r\nb\r\n");
+        assert_ne!(expand_issue(r"\S", "tty2"), r"\S");
+        assert_eq!(expand_issue(r"\\S", "tty2"), r"\S");
+    }
 
     #[test]
     fn credentials_require_complete_real_and_effective_ids() {

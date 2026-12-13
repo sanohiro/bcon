@@ -18,3 +18,66 @@ pub fn unblock_vt_signals() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Only pass stdin, stdout and stderr across a service credential boundary.
+/// Drivers may leave DMA buffers inheritable. Mark them close-on-exec in
+/// the forked child so Rust can still report exec failures over its pipe.
+pub fn isolate_child_fds(cmd: &mut std::process::Command) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    anyhow::ensure!(max_fd > 0, "cannot determine descriptor limit");
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                for fd in 3..max_fd as i32 {
+                    if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::EBADF) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    #[test]
+    fn service_exec_drops_inheritable_fds_and_reports_exec_errors() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "test ! -e /proc/self/fd/42"]);
+        // Simulate an inheritable driver descriptor in the child only.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::dup2(1, 42) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        isolate_child_fds(&mut cmd).unwrap();
+        assert!(cmd.status().unwrap().success());
+
+        let mut missing = Command::new("/dev/null/no-such-command");
+        isolate_child_fds(&mut missing).unwrap();
+        assert_eq!(
+            missing.spawn().unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+    }
+}
