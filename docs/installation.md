@@ -283,12 +283,12 @@ EOF
 
 ## Start bcon
 
-On **Arch Linux**, the AUR package includes `/etc/bcon/config.toml`. To start bcon automatically at the login prompt, skip to **step 2**.
-
-[`--init-config` options](configuration.md#generating-a-config-file---init-config) · [Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
+For details on the settings used below, see the [`--init-config` options](configuration.md#generating-a-config-file---init-config), [available presets](configuration.md#available-presets), and [keybindings](keybinds.md).
 
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
+
+On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bcon/config.toml`.
 
 Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
