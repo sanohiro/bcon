@@ -18,7 +18,7 @@ UNIT
 if [[ ${1:-} == minimal ]]; then
     cat > .bcon-smoke <<'SHELL'
 #!/bin/bash
-printf 'bcon minimal console\n'
+printf '\033[48;2;0;160;0mbcon minimal console\033[0m\n'
 touch "$HOME/minimal-ready"
 read -r line
 printf '%s\n' "$line" > "$HOME/minimal-result"

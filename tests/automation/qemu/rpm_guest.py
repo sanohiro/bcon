@@ -61,11 +61,16 @@ users:
             guest.shell("bash -s minimal", (HERE / "start.sh").read_bytes())
             try:
                 wait_for("minimal shell", lambda: guest.shell("test ! -f minimal-ready || echo ready").strip())
+                # The PTY child can start before the first scanout and input setup.
+                guest.expect("minimal", lambda frame: sum(
+                    count for count, (r, g, b) in frame.crop((0, 0, 400, 64)).getcolors(400 * 64)
+                    if g > 120 and r < 50 and b < 50
+                ) > 150)
+                guest.keys("o k ret")
+                wait_for("minimal input", lambda: guest.shell("cat minimal-result 2>/dev/null || true").strip() == "ok")
             except TimeoutError:
                 print(guest.shell("cat bcon.log 2>/dev/null || sudo journalctl -b -u getty@tty2 --no-pager"))
                 raise
-            guest.keys("o k ret")
-            wait_for("minimal input", lambda: guest.shell("cat minimal-result 2>/dev/null || true").strip() == "ok")
             guest.shell("""set -e
 sudo systemctl stop getty@tty2
 sudo rm /run/systemd/system/getty@tty2.service.d/test.conf
