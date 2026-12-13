@@ -67,13 +67,18 @@ is only linked against an older glibc.
 <details>
 <summary><strong>Arch Linux</strong></summary>
 
-Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon) as your regular user. The package includes the session files.
+Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon) as your regular user. The package includes the session files and `/etc/bcon/config.toml`.
 
 ```bash
-yay -S bcon noto-fonts-emoji
+yay -S bcon
+sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
 ```
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+**Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
+
+```bash
+sudo pacman -S --needed ttf-dejavu-nerd
+```
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -84,7 +89,14 @@ sudo pacman -S --needed noto-fonts-cjk
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo pacman -S --needed fcitx5 fcitx5-mozc
+sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
+```
+
+For the systemd login console, run `sudoedit /etc/bcon/config.toml` to enable Japanese input. If the file has no `[terminal]` section, append these two lines. If it already has one, set `ime = true` in that section.
+
+```toml
+[terminal]
+ime = true
 ```
 
 <details>
@@ -172,7 +184,9 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 <details open>
 <summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
-Use the same steps on all distributions listed above. Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
+Skip this step if you installed `ttf-dejavu-nerd` on Arch Linux.
+
+Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
 
 ```sh
 (
@@ -237,19 +251,28 @@ EOF
 
 ## Start bcon
 
+On **Arch Linux**, the AUR package includes `/etc/bcon/config.toml`. To start bcon automatically at the login prompt, skip to **step 2**.
+
 [`--init-config` options](configuration.md#generating-a-config-file---init-config) · [Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
 
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon`.
+Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
 **Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
+
+### 1. Generate the configuration file (except on Arch Linux)
 
 ```bash
 # Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
 # Example  sudo bcon --init-config=system,vim,jp
 sudo bcon --init-config=system
+```
+
+### 2. Enable automatic startup
+
+```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
