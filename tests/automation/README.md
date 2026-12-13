@@ -1,5 +1,35 @@
 # Real-VT application testing
 
+## RPM guests
+
+Run one command per distribution from the repository root. Use the same QEMU
+prerequisites as the Debian tests, Python 3.11+ with Pillow and either Ubuntu
+24.04 with rpm, createrepo-c and GnuPG or Docker with BuildKit.
+
+```sh
+tests/automation/qemu/test rpm fedora
+tests/automation/qemu/test rpm leap
+tests/automation/qemu/test rpm tumbleweed
+```
+
+The first run downloads the x86_64 cloud image and provisions a networked
+overlay. Each subsequent run uses a fresh offline overlay of the cached guest.
+Remove the corresponding `work/rpm/<distro>/cache` to provision again after a
+dependency change. Tumbleweed snapshots change. Remove the cached cloud image
+as well to download a new snapshot.
+
+The harness packages the checkout twice with test versions and a disposable
+signing key. The guest runs the repository installer against a local copy of
+the signed repository, installs, upgrades, removes and reinstalls bcon. The
+test then logs in through the distribution's getty, selects an IME candidate
+and checks the committed text. The remaining checks use the installed binary
+and the same screen assertions as the Debian suite. Look in
+`work/rpm/<distro>/` for screenshots and logs. No repository is published.
+
+For the isolated COLRv1 test, point `BCON_COLRV1_FONT` at Noto-COLRv1.ttf and
+run `cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored`.
+CI tests a pinned font. Fedora exercises the distribution font.
+
 ## Native AArch64 Linux
 
 In an ARM64 Linux guest, including Parallels on Apple silicon, install

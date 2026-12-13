@@ -131,19 +131,25 @@ class Guest:
                    r"grep -q '^\[security\]' .config/bcon/config.toml || echo '[security]' >>.config/bcon/config.toml; "
                    r"sed -i '/^\[security\]/a allow_kitty_remote = true' .config/bcon/config.toml")
 
-    def upload(self):
-        subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
+    def upload(self, *, installed=False):
+        if not installed:
+            subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
         for name in ("start.sh", "worker.py", "scenarios.py", "touchpad.py"):
             shutil.copy(HERE / name, self.tmp / name)
         image = Image.new("RGB", (96, 48), "red")
         image.paste("blue", (48, 0, 96, 48))
-        image.save(self.tmp / "colors.png")
+        # The GdkPixbuf backend in some img2sixel builds only starts
+        # decoding once its input buffer fills, even for a complete PNG.
+        image.save(self.tmp / "colors.png", compress_level=0 if installed else 6)
         image.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(self.tmp / "reverse.png")
         shutil.copy(CACHE / "mono.ttf", self.tmp)
         video(self.tmp / "bars.y4m")
-        archive = subprocess.check_output(["tar", "cf", "-", "bcon", "worker.py", "start.sh", "scenarios.py", "touchpad.py",
-                                           "colors.png", "reverse.png", "mono.ttf", "bars.y4m"], cwd=self.tmp)
-        self.shell("tar xf - && bash start.sh", archive)
+        files = ["worker.py", "start.sh", "scenarios.py", "touchpad.py",
+                 "colors.png", "reverse.png", "mono.ttf", "bars.y4m"]
+        if not installed:
+            files.append("bcon")
+        archive = subprocess.check_output(["tar", "cf", "-", *files], cwd=self.tmp)
+        self.shell("tar xf - && bash start.sh" + (" installed" if installed else ""), archive)
         self.ready("alphabet")
         self.font = Font(Image.open(self.artifacts / "alphabet.png"))
         self.shell("touch calibrated")
@@ -778,7 +784,8 @@ def unicode_glyphs(image):
         return False
     # Emoji, regional indicator pair, and VS16 heart in their own two-cell slots.
     return (pixels(8, lambda r, g, b: r > 180 and g > 120 and b < 100) > 40
-            and pixels(38, lambda r, g, b: min(r, g, b) > 220) > 60
+            # COLRv1 shades the white field of the flag with a gradient.
+            and pixels(38, lambda r, g, b: min(r, g, b) > 155 and max(r, g, b) - min(r, g, b) < 18) > 100
             and pixels(38, lambda r, g, b: r > 150 and g < 90 and b < 120) > 10
             and pixels(68, lambda r, g, b: r > 180 and g < 90 and b < 90) > 80)
 
@@ -807,6 +814,9 @@ def image_bars(image, name):
     # 200x100 logo. Timg dithers two extra columns in its first band.
     sizes = {"sixel": (96, 48), "kitty": (32, 24), "fetch-logo": (200, 100),
              "chafa": (192, 96), "timg": (98, 48)}
+    # Chafa 1.18 fills the requested 20-column width.
+    if name == "chafa" and image.getpixel((207, 8))[2] > 200:
+        sizes[name] = (200, 100)
     w, h = sizes[name]
     frame = image.crop((8, 8, 8 + w, 8 + h))
     if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
@@ -854,7 +864,7 @@ def virgl_environment(tmp, display):
 
 
 @contextmanager
-def machine(artifacts, provision=None, *, base=None, display=(1024, 768), virgl=False, audio=False):
+def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -864,7 +874,7 @@ def machine(artifacts, provision=None, *, base=None, display=(1024, 768), virgl=
         if not provision:
             network += "restrict=on,"
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
-                        "-b", base, disk], check=True)
+                        "-b", base, disk] + (["12G"] if seed else []), check=True)
         env = virgl_environment(tmp, display) if virgl else None
         adapter = "virtio-vga-gl" if virgl else "virtio-vga"
         cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",
@@ -874,6 +884,8 @@ def machine(artifacts, provision=None, *, base=None, display=(1024, 768), virgl=
                "-nic", network + "hostfwd=tcp:127.0.0.1:0-:22",
                "-drive", f"file={disk},if=virtio,format=qcow2",
                "-qmp", f"unix:{tmp}/qmp,server=on,wait=off", "-serial", f"file:{artifacts}/serial.log"]
+        if seed:
+            cmd.extend(["-cdrom", str(seed)])
         if audio:
             cmd.extend(["-audiodev", f"wav,id=av,path={artifacts}/audio.wav,out.frequency=48000",
                         "-device", "intel-hda", "-device", "hda-output,audiodev=av"])

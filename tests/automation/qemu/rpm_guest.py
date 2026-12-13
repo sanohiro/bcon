@@ -1,0 +1,131 @@
+"""Check signed RPM updates and real VT rendering on Fedora and openSUSE."""
+import argparse
+import hashlib
+from pathlib import Path
+import secrets
+import subprocess
+import time
+import tempfile
+
+from run import CACHE, HERE, ROOT, machine, wait_for
+
+RPM = ROOT / "work/rpm"
+SCRIPTS = HERE.parent / "rpm"
+IMAGES = {
+    "fedora": ("https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/"
+               "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
+               "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0"),
+    "leap": ("https://download.opensuse.org/distribution/leap/16.0/appliances/"
+             "Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2", None),
+    "tumbleweed": ("https://download.opensuse.org/tumbleweed/appliances/"
+                   "openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2", None),
+}
+
+
+def packages(guest, prepare=False):
+    guest.shell("cat > packages.sh", (SCRIPTS / "packages.sh").read_bytes())
+    with (RPM / "packages.tar.gz").open("rb") as archive:
+        subprocess.run(guest.ssh + ["sudo bash packages.sh" + (" prepare" if prepare else "")],
+                       stdin=archive, check=True, timeout=2400)
+
+
+def prepare(distro, path, cache):
+    url, digest = IMAGES[distro]
+    image = RPM / Path(url).name
+    with tempfile.TemporaryDirectory(dir=path) as directory:
+        tmp = Path(directory)
+        if not image.exists():
+            curl = ["curl", "-fsSL", "--retry", "3"]
+            if not digest:
+                digest = subprocess.check_output(curl + [url + ".sha256"], text=True).split()[0]
+            subprocess.run(curl + [url, "-o", tmp / "image"], check=True)
+            with (tmp / "image").open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                    raise ValueError("Cloud image checksum mismatch")
+            (tmp / "image").rename(image)
+        (tmp / "meta-data").write_text("instance-id: bcon-test\n")
+        (tmp / "user-data").write_text(f"""#cloud-config
+users:
+  - name: tester
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - {(CACHE / 'key.pub').read_text().strip()}
+""")
+        subprocess.run(["genisoimage", "-quiet", "-output", "seed.iso", "-volid", "cidata",
+                        "-joliet", "-rock", "user-data", "meta-data"], cwd=tmp, check=True)
+        with machine(path, base=image, provision=tmp / "disk", seed=tmp / "seed.iso") as guest:
+            guest.shell("sudo bash -s", (SCRIPTS / "provision.sh").read_bytes(), timeout=2400)
+            packages(guest, prepare=True)
+            guest.shell("sudo systemctl poweroff --no-block")
+            guest.vm.wait(timeout=120)
+        (tmp / "disk").rename(cache)
+
+
+def login(guest):
+    # Exercise the distribution's own PAM stack. The account and password
+    # exist only inside this offline overlay.
+    password = secrets.token_hex(8)
+    guest.shell("sudo /usr/sbin/chpasswd", f"tester:{password}\n".encode())
+    guest.shell("""cat >> .bash_profile <<'PROFILE'
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
+PROFILE
+sudo chvt 2 && sudo systemctl restart getty@tty2""")
+    time.sleep(2)
+    guest.keys("t e s t e r ret")
+    time.sleep(1)
+    guest.keys(" ".join(password) + " ret")
+    wait_for("login and IME", lambda: guest.shell("pgrep -u tester -x fcitx5 || true").strip())
+    time.sleep(1)
+    guest.keys("e c h o spc ctrl+spc n i h o n g o")
+    time.sleep(.4)
+    guest.frame("inline")
+    guest.keys("spc spc")
+    time.sleep(.5)
+    guest.frame("candidates")
+    guest.keys("up ret ctrl+spc spc shift+dot spc r e s u l t ret")
+    wait_for("Japanese commit", lambda: guest.shell("cat result 2>/dev/null || true").strip() == "日本語")
+    guest.keys("e x i t ret")
+    wait_for("bcon logout", lambda: not guest.shell("pgrep -u tester -x bcon || true").strip())
+    guest.shell("sudo systemctl stop getty@tty2")
+    print("PASS login and candidate selection", flush=True)
+
+
+def check(distro):
+    path = RPM / distro
+    path.mkdir(exist_ok=True)
+    cache = path / "cache"
+    if not cache.exists():
+        prepare(distro, path, cache)
+    with machine(path, base=cache) as guest:
+        if distro == "fedora":
+            guest.shell("test $(getenforce) = Enforcing")
+        packages(guest)
+        guest.shell("sudo install -Dm644 /dev/stdin /usr/local/share/fonts/DejaVuSansMNerdFontMono-Regular.ttf",
+                    (CACHE / "mono.ttf").read_bytes())
+        print(guest.shell("""set -e
+sudo fc-cache -f
+bcon --init-config=user,jp
+grep '^symbols = .*Nerd' .config/bcon/config.toml
+grep '^cjk = ' .config/bcon/config.toml
+grep '^emoji = ' .config/bcon/config.toml
+mkdir -p .config/fcitx5"""))
+        engine = "anthy" if distro == "leap" else "mozc"
+        guest.shell("bash -s " + engine, (HERE / "ime-profile.sh").read_bytes())
+        login(guest)
+        guest.upload(installed=True)
+        if distro == "fedora":
+            guest.shell("grep -q Noto-COLRv1.ttf bcon.log")
+
+        for case in ("input", "kitty", "eza", "ime-edge", "unicode",
+                     "chafa" if distro == "tumbleweed" else "sixel"):
+            guest.case(case)
+            print("PASS", distro, case, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("distro", choices=IMAGES)
+    check(parser.parse_args().distro)

@@ -28,23 +28,7 @@ main = "DejaVu Sans Mono"
 cjk = "Noto Sans CJK JP"
 emoji = "Noto Color Emoji"
 CONFIG
-cat >.config/fcitx5/profile <<'PROFILE'
-[Groups/0]
-Name=Default
-Default Layout=us
-DefaultIM=mozc
-
-[Groups/0/Items/0]
-Name=keyboard-us
-Layout=
-
-[Groups/0/Items/1]
-Name=mozc
-Layout=
-
-[GroupOrder]
-0=Default
-PROFILE
+source ./ime-profile.sh
 if [[ ! -d .config/nvim ]]; then
     git clone --depth 1 https://github.com/LazyVim/starter .config/nvim
 fi

@@ -25,10 +25,18 @@ PROFILE
     exit
 fi
 
-chmod +x bcon worker.py
+if [[ ${1:-} == installed ]]; then
+    ln -s /usr/bin/bcon bcon
+    mkdir -p .config/nvim/lua/plugins
+else
+    chmod +x bcon
+fi
+chmod +x worker.py
 mkdir -p images repo .config/lazygit .config/zellij
-sed -i 's|main = "DejaVu Sans Mono"|main = "/home/tester/mono.ttf"|' .config/bcon/config.toml
-if [[ ! -f comparison ]]; then
+if [[ ${1:-} != installed ]]; then
+    sed -i 's|main = "DejaVu Sans Mono"|main = "/home/tester/mono.ttf"|' .config/bcon/config.toml
+fi
+if [[ ! -f comparison && ${1:-} != installed ]]; then
     cat >>.config/bcon/config.toml <<'KEYS'
 [keybinds]
 previous_prompt = "ctrl+shift+pageup"
