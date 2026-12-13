@@ -4,17 +4,25 @@
 
 ## 対応システム
 
-お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。標準の手順では Noto Color Emoji も導入します。絵文字がすでに表示できる場合は、絵文字パッケージを省けます。
+お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
+sudo apt install bcon
 ```
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo apt install fonts-noto-color-emoji
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -67,13 +75,26 @@ Ubuntu 20.04 と Debian 11 (bullseye) は glibc 2.31 のため非対応です。
 <details>
 <summary><strong>Arch Linux</strong></summary>
 
-一般ユーザーで [kay-ws さんが管理する AUR パッケージ](https://aur.archlinux.org/packages/bcon) を導入します。セッションファイルも含まれています。
+一般ユーザーで [kay-ws さんが管理する AUR パッケージ](https://aur.archlinux.org/packages/bcon) を導入します。セッションファイルと `/etc/bcon/config.toml` が含まれています。
 
 ```bash
-yay -S bcon noto-fonts-emoji
+yay -S bcon
+sudo pacman -S --needed ttf-dejavu
 ```
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+本文には等幅フォントが必要です。ここでは DejaVu Sans Mono を例にしています。お好みの等幅フォントがすでに入っていれば、上の `pacman` コマンドは不要です。
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo pacman -S --needed noto-fonts-emoji
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、Nerd Font を導入します。フォントは bcon が起動時に自動検出します。
+
+```bash
+sudo pacman -S --needed ttf-dejavu-nerd
+```
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -84,7 +105,14 @@ sudo pacman -S --needed noto-fonts-cjk
 **任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
 
 ```bash
-sudo pacman -S --needed fcitx5 fcitx5-mozc
+sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
+```
+
+ログイン画面から bcon を使う場合は、`sudoedit /etc/bcon/config.toml` で日本語入力を有効にします。`[terminal]` がなければ、ファイル末尾に次の 2 行を追加します。すでにある場合は、その中で `ime = true` に設定します。
+
+```toml
+[terminal]
+ime = true
 ```
 
 <details>
@@ -107,10 +135,18 @@ cd yay && makepkg -si
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon google-noto-color-emoji-fonts
+sudo dnf install bcon
 ```
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo dnf install google-noto-color-emoji-fonts
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -136,10 +172,18 @@ QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しまし�
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon google-noto-coloremoji-fonts
+sudo zypper install bcon
 ```
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo zypper install google-noto-coloremoji-fonts
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -172,7 +216,9 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 <details open>
 <summary><strong>Nerd Font のアイコン（全 OS 共通・推奨）</strong></summary>
 
-上記の全ディストリビューションで共通です。一般ユーザーで Bash または `sh` を開き、下のブロックを丸ごと貼り付けて実行してください。`sudo` で DejaVuSansM Nerd Font Mono を全ユーザー向けに導入し、フォントキャッシュを更新します。
+Arch Linux で上記の `ttf-dejavu-nerd` を導入済みの場合、この手順は不要です。
+
+一般ユーザーで Bash または `sh` を開き、下のブロックを丸ごと貼り付けて実行してください。`sudo` で DejaVuSansM Nerd Font Mono を全ユーザー向けに導入し、フォントキャッシュを更新します。
 
 ```sh
 (
@@ -237,19 +283,28 @@ EOF
 
 ## bcon を起動
 
+**Arch Linux** の AUR 版には `/etc/bcon/config.toml` が含まれています。ログイン画面で bcon を自動起動する場合は、**手順 2** に進んでください。
+
 [`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config) · [プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
 
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
-ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入してください。
+ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力には `dbus-daemon` が必要です（Arch Linux では上記の `dbus` に含まれます）。
 
 **Fedora と openSUSE** では、次の「ユーザー単位で起動する」を選んでください。検証環境ではサービス経由で認証するとログイン画面に戻りました。
+
+### 1. 設定ファイルの生成（Arch Linux を除く）
 
 ```bash
 # キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。
 # 例  sudo bcon --init-config=system,vim,jp
 sudo bcon --init-config=system
+```
+
+### 2. 自動起動の有効化
+
+```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```

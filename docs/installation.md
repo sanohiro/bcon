@@ -4,17 +4,25 @@ English | **[Japanese](installation.ja.md)**
 
 ## Supported Systems
 
-Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. The commands also work on desktops. They include Noto Color Emoji. Omit the emoji package if you already have a working emoji font.
+Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. The commands also work on desktops.
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
+sudo apt install bcon
 ```
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo apt install fonts-noto-color-emoji
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -67,13 +75,26 @@ is only linked against an older glibc.
 <details>
 <summary><strong>Arch Linux</strong></summary>
 
-Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon) as your regular user. The package includes the session files.
+Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon) as your regular user. The package includes the session files and `/etc/bcon/config.toml`.
 
 ```bash
-yay -S bcon noto-fonts-emoji
+yay -S bcon
+sudo pacman -S --needed ttf-dejavu
 ```
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+Terminal text requires a monospace font. DejaVu Sans Mono is one example. Skip the `pacman` command above if you already have a monospace font you like.
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo pacman -S --needed noto-fonts-emoji
+```
+
+**Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
+
+```bash
+sudo pacman -S --needed ttf-dejavu-nerd
+```
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -84,7 +105,14 @@ sudo pacman -S --needed noto-fonts-cjk
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo pacman -S --needed fcitx5 fcitx5-mozc
+sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
+```
+
+For the systemd login console, run `sudoedit /etc/bcon/config.toml` to enable Japanese input. If the file has no `[terminal]` section, append these two lines. If it already has one, set `ime = true` in that section.
+
+```toml
+[terminal]
+ime = true
 ```
 
 <details>
@@ -107,10 +135,18 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon google-noto-color-emoji-fonts
+sudo dnf install bcon
 ```
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo dnf install google-noto-color-emoji-fonts
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -136,10 +172,18 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon google-noto-coloremoji-fonts
+sudo zypper install bcon
 ```
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo zypper install google-noto-coloremoji-fonts
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -172,7 +216,9 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 <details open>
 <summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
-Use the same steps on all distributions listed above. Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
+Skip this step if you installed `ttf-dejavu-nerd` on Arch Linux.
+
+Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
 
 ```sh
 (
@@ -237,19 +283,28 @@ EOF
 
 ## Start bcon
 
+On **Arch Linux**, the AUR package includes `/etc/bcon/config.toml`. To start bcon automatically at the login prompt, skip to **step 2**.
+
 [`--init-config` options](configuration.md#generating-a-config-file---init-config) · [Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
 
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon`.
+Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
 **Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
+
+### 1. Generate the configuration file (except on Arch Linux)
 
 ```bash
 # Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
 # Example  sudo bcon --init-config=system,vim,jp
 sudo bcon --init-config=system
+```
+
+### 2. Enable automatic startup
+
+```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
