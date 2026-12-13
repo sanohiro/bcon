@@ -4,14 +4,22 @@ English | **[Japanese](installation.ja.md)**
 
 ## Supported Systems
 
-Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. On a desktop installation, use the same package and skip any fonts or input methods already configured.
+Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. The commands also work on desktops. They include Noto Color Emoji. Omit the emoji package if you already have a working emoji font.
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon fonts-noto-color-emoji
+```
+
+Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```bash
+sudo apt install fonts-noto-cjk
 ```
 
 <details>
@@ -56,7 +64,15 @@ is only linked against an older glibc.
 Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon) as your regular user. The package includes the session files.
 
 ```bash
-yay -S bcon
+yay -S bcon noto-fonts-emoji
+```
+
+Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```bash
+sudo pacman -S --needed noto-fonts-cjk
 ```
 
 <details>
@@ -79,7 +95,15 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon
+sudo dnf install bcon google-noto-color-emoji-fonts
+```
+
+Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```bash
+sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
 Tested on Fedora Cloud Base 45 x86_64 in QEMU with SELinux enforcing. The standard Noto COLRv1 font works.
@@ -94,31 +118,25 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon
+sudo zypper install bcon google-noto-coloremoji-fonts
+```
+
+Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```bash
+sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
 Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. If img2sixel produces no output, try `chafa -f sixels image.png`.
 
 </details>
 
-## Optional fonts
-
-Install only the fonts you want before generating your configuration. All three work with `bcon --init-config=user` without an input method.
+<a name="nerd-font"></a>
 
 <details>
-<summary><strong>Color emoji</strong></summary>
-
-| Distribution | Command |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-color-emoji` |
-| Arch Linux | `sudo pacman -S --needed noto-fonts-emoji` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-color-emoji-fonts` |
-| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-coloremoji-fonts` |
-
-</details>
-
-<details>
-<summary><strong>Nerd Font icons</strong></summary>
+<summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
 Use the same steps on all distributions listed above. Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
 
@@ -136,24 +154,12 @@ Use the same steps on all distributions listed above. Paste the entire block int
 
 </details>
 
-<details>
-<summary><strong>CJK fonts for Chinese, Japanese and Korean text</strong></summary>
-
-| Distribution | Command |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-cjk` |
-| Arch Linux | `sudo pacman -S --needed noto-fonts-cjk` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts` |
-| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-sans-cjk-fonts` |
-
-</details>
-
 ## Start bcon
 
 <details>
 <summary><strong>Japanese input (optional)</strong></summary>
 
-Install a CJK font above if Japanese text is missing. Then install Fcitx5 and the input engine for your distribution.
+Install the CJK font listed for your distribution if Japanese text is missing. Then install Fcitx5 and the input engine for your distribution.
 
 | Distribution | Command |
 | ---|--- |
@@ -205,7 +211,7 @@ EOF
 
 </details>
 
-Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
+Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
 
 ```bash
 bcon --init-config=user      # or --init-config=user,jp
