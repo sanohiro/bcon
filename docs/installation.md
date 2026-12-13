@@ -237,38 +237,23 @@ EOF
 
 ## Start bcon
 
-Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
+<details open>
+<summary><strong>Run bcon at the login prompt (systemd, recommended on Debian / Ubuntu)</strong></summary>
 
-```bash
-bcon --init-config=user      # or --init-config=user,jp
-bcon
-```
+Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon` and use `--init-config=system,jp`.
 
-<details>
-<summary><strong>Start automatically after a normal login</strong></summary>
-
-Add this at the end of the login file your shell already reads (`~/.bash_profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
-
-```bash
-if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
-    exec bcon
-fi
-```
-
-This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo. Use this method on Fedora and openSUSE. In the tested images, the standalone bcon@ service returned to the login prompt after authentication.
-
-</details>
-
-<details>
-<summary><strong>Run bcon at the login prompt on Debian / Ubuntu</strong></summary>
-
-Choose this instead of the login file method. Run from another VT or SSH. Use `system,jp` and install dbus-daemon for service-mode Japanese input.
+**Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
 
 ```bash
 sudo bcon --init-config=system
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
+
+Press Ctrl+Alt+F2 to log in through bcon. Do not also start bcon from your login file on the same console.
+
+<details>
+<summary><strong>Restore the default login and review service restrictions</strong></summary>
 
 Restore the default login before uninstalling.
 
@@ -278,6 +263,32 @@ sudo systemctl enable --now getty@tty2
 ```
 
 The service starts each console login through the system login program. A split opened by an authenticated user also opens a PAM session for that account. The unit’s `CapabilityBoundingSet` applies to programs launched from those sessions, including sudo. For administration requiring capabilities outside this set, use a regular getty or SSH login.
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>Run bcon for your user only</strong></summary>
+
+Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
+
+```bash
+bcon --init-config=user      # or --init-config=user,jp
+bcon
+```
+
+**Optional automatic startup after login**
+
+Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
+
+```bash
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
+```
+
+This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo.
 
 </details>
 
@@ -302,8 +313,10 @@ on a VT instead, disable that VT's getty so the two services do not own it.
 
 </details>
 
+## Build from source
+
 <details>
-<summary><strong>Build from source on Ubuntu / Debian</strong></summary>
+<summary><strong>Set up the build environment on Ubuntu / Debian</strong></summary>
 
 ```bash
 # Build dependencies
@@ -316,15 +329,10 @@ sudo apt install \
     libseat-dev libsystemd-dev \
     pkg-config cmake clang
 
-# Rust toolchain (1.82+) required
-cargo build --release
-
-# Generate config
-./target/release/bcon --init-config=vim,jp
+# Run from the repository root with stable Rust installed
+cargo build --locked --release
 ```
 
-```bash
-./target/release/bcon
-```
+To try the build, log in on a free console and run `./target/release/bcon` from the repository root.
 
 </details>

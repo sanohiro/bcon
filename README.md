@@ -106,21 +106,11 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs
 
-## Quick Start
+## Installation
 
-Open the [installation guide](docs/installation.md) for Ubuntu/Debian, Arch Linux, Fedora or openSUSE. It covers automatic startup after login, color emoji, Nerd Font icons, CJK fonts and Japanese input.
+**[Installation Guide](docs/installation.md)**
 
-<details>
-<summary><strong>Ubuntu / Debian</strong></summary>
-
-```bash
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
-bcon --init-config=user
-bcon
-```
-
-</details>
+Ubuntu / Debian · Arch Linux · Fedora · openSUSE
 
 ## Browse the web in bcon
 
