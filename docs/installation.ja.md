@@ -4,7 +4,7 @@
 
 ## 対応システム
 
-お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。標準の手順では Noto Color Emoji も導入します。絵文字がすでに表示できる場合は、絵文字パッケージを省けます。
+お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -13,6 +13,8 @@
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon fonts-noto-color-emoji
 ```
+
+本文の表示には**等幅フォント**が必要です。DejaVu Sans Mono は bcon の依存関係として入ります。絵文字を表示するには**絵文字フォント**も必要です。どちらも好みの書体を使えます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
 
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
@@ -74,6 +76,8 @@ yay -S bcon
 sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
 ```
 
+本文の表示には**等幅フォント**が必要です。上のコマンドで DejaVu Sans Mono を導入します。絵文字を表示するには**絵文字フォント**も必要です。どちらも好みの書体を使えます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+
 **推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、Nerd Font を導入します。フォントは bcon が起動時に自動検出します。
 
 ```bash
@@ -122,6 +126,8 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo dnf install bcon google-noto-color-emoji-fonts
 ```
 
+本文の表示には**等幅フォント**が必要です。DejaVu Sans Mono は bcon の依存関係として入ります。絵文字を表示するには**絵文字フォント**も必要です。どちらも好みの書体を使えます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
@@ -150,6 +156,8 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
 sudo zypper install bcon google-noto-coloremoji-fonts
 ```
+
+本文の表示には**等幅フォント**が必要です。DejaVu Sans Mono は bcon の依存関係として入ります。絵文字を表示するには**絵文字フォント**も必要です。どちらも好みの書体を使えます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
 
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
