@@ -1,10 +1,10 @@
 # Agent Handoff
 
-Status: no active handoff. The perf/scroll-and-ime branch is based on
-main after PR #39. See [review verification and remaining work](docs/performance.md#pre-merge-review)
-and the [Japanese checklist](docs/roadmap.ja.md). Keep stock mpv playback,
-physical GPU and trackpad tests, AArch64 execution and the long run open.
-No merge, release or tag is requested.
+Status: no active handoff. PR #40 merged at `d9522d0`. The
+[native AArch64 checks](docs/performance.md#aarch64-neon) passed on
+Parallels. Keep stock mpv shared-memory measurements, physical GPU and
+trackpad tests, and the long run open. See the
+[Japanese checklist](docs/roadmap.ja.md).
 
 ## Previous main baseline
 

@@ -2431,9 +2431,28 @@ existing decoder. Short tails use the same fallback. The existing
 The AArch64 Linux test build passed `cargo check`. A standalone test
 binary under QEMU user emulation (Cortex-A53) checked unaligned and
 truncated image buffers, channel order, alpha lanes, printable prefixes,
-Japanese text, invalid UTF-8 and combining marks. This validates the
-kernels. Full display integration and speed on ARM Linux remain to be
-measured. See the [native ARM checks](../tests/automation/README.md#native-aarch64-linux).
+Japanese text, invalid UTF-8 and combining marks.
+
+On 2026-12-13, we ran the [native ARM checks](../tests/automation/README.md#native-aarch64-linux)
+at `d9522d0` in Ubuntu 24.04.5 LTS (AArch64, two vCPUs) under Parallels
+on an Apple M1. The guest advertised ASIMD. With Cargo 1.94.0,
+`cargo test --locked --release --bin bcon` passed 224 tests with
+zero failures and 12 ignored. Coverage included the NEON wide-block
+test, invalid UTF-8, printable ASCII prefixes, unaligned RGB expansion
+and alpha checks in every channel-shuffle lane.
+
+We installed the release build and restarted `bcon@tty2`. After 2,000
+alternating ASCII and Japanese lines, the text sample and a 384×128
+Kitty image displayed correctly with red, green and blue in order.
+Stock mpv 0.37.0 played a five-second 640×360, 15 fps clip via
+`--vo=kitty`. We observed changing frames and a clean return to the
+shell. The renderer was virgl with KMS overlays disabled. This run
+did not measure frame drops, 60 fps playback or physical GPU scanout.
+
+In a separate run of `bench_terminal_scroll`, the second and third
+10,000-line batches took 0.572 and 0.576 ms for ASCII and 0.871 and
+0.831 ms for Japanese. These timings cover terminal processing only.
+We did not run a scalar baseline to quantify the NEON speedup.
 
 ### Reusing DRM state and scanning terminal payloads
 
@@ -3062,7 +3081,8 @@ After the fix, 223 Rust tests, two additional font-cache tests and
 Kitty shared memory recovery and scroll-cache checks. All 1,529 Unicode
 width probes matched. Of 232 frames compared with the preceding build,
 202 matched exactly, including Kitty, Sixel, Yazi, history and the
-bottom-edge preedit. The AArch64 build was checked without execution.
+bottom-edge preedit. That review only checked the AArch64 build.
+[Native Parallels testing](#aarch64-neon) followed after merge.
 
 ### Ongoing checks and deferred work
 
