@@ -2431,9 +2431,48 @@ existing decoder. Short tails use the same fallback. The existing
 The AArch64 Linux test build passed `cargo check`. A standalone test
 binary under QEMU user emulation (Cortex-A53) checked unaligned and
 truncated image buffers, channel order, alpha lanes, printable prefixes,
-Japanese text, invalid UTF-8 and combining marks. This validates the
-kernels. Full display integration and speed on ARM Linux remain to be
-measured. See the [native ARM checks](../tests/automation/README.md#native-aarch64-linux).
+Japanese text, invalid UTF-8 and combining marks.
+
+On 2026-12-13, we ran the [native ARM checks](../tests/automation/README.md#native-aarch64-linux)
+at `d9522d0` in Ubuntu 24.04.5 LTS (AArch64, two vCPUs) under Parallels
+on an Apple M1. The guest advertised ASIMD. With Cargo 1.94.0,
+`cargo test --locked --release --bin bcon` passed 224 tests with
+zero failures and 12 ignored. Coverage included the NEON wide-block
+test, invalid UTF-8, printable ASCII prefixes, unaligned RGB expansion
+and alpha checks in every channel-shuffle lane.
+
+We installed the release build and restarted `bcon@tty2`. After 2,000
+alternating ASCII and Japanese lines, the text sample and a 384×128
+Kitty image displayed correctly with red, green and blue in order.
+Stock mpv 0.37.0 played a five-second 640×360, 15 fps clip via
+`--vo=kitty`. We observed changing frames and a clean return to the
+shell. The renderer was virgl with KMS overlays disabled. This run
+did not measure frame drops, 60 fps playback or physical GPU scanout.
+
+#### Scroll processing with and without NEON
+
+We compared the release test binary with a temporary build of the
+same revision that returned `false` from `neon::available()`. This
+disables bcon's explicit NEON helpers. Both builds retain compiler
+optimizations and SIMD in dependencies.
+
+Each of two runs paired 24 invocations of `bench_terminal_scroll` per
+build, alternating which build ran first. For each invocation we averaged
+the second and third batches of 10,000 lines on a 100×37 grid. The table
+shows median milliseconds per batch. The benchmark excludes rendering.
+
+| Input | Run 1 off | Run 1 on | Run 2 off | Run 2 on |
+|---|---:|---:|---:|---:|
+| Japanese | 0.971 | 0.743 | 0.986 | 0.763 |
+| ASCII | 0.469 | 0.456 | 0.483 | 0.464 |
+| ANSI | 1.488 | 1.533 | 1.469 | 1.500 |
+| Mixed emoji | 1.789 | 1.859 | 1.767 | 1.891 |
+| Blank | 0.372 | 0.367 | 0.374 | 0.366 |
+
+Japanese took about 23% less time with NEON and finished faster in
+47 of 48 pairs. ASCII took 3–4% less time. ANSI took 2–3% longer and
+mixed emoji took 4–7% longer. These smaller differences warrant
+follow-up before drawing conclusions about interactive use.
 
 ### Reusing DRM state and scanning terminal payloads
 
@@ -3062,7 +3101,8 @@ After the fix, 223 Rust tests, two additional font-cache tests and
 Kitty shared memory recovery and scroll-cache checks. All 1,529 Unicode
 width probes matched. Of 232 frames compared with the preceding build,
 202 matched exactly, including Kitty, Sixel, Yazi, history and the
-bottom-edge preedit. The AArch64 build was checked without execution.
+bottom-edge preedit. That review only checked the AArch64 build.
+[Native Parallels testing](#aarch64-neon) followed after merge.
 
 ### Ongoing checks and deferred work
 
