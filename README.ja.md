@@ -56,7 +56,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **シャープなテキスト**: ピクセルアライン済みグリフレンダリング
 - **True Color**: 24bit フルカラーサポート
 - **リガチャ**: フォントリガチャ対応 (リガチャフォントが必要 — [推奨フォント](docs/configuration.md#recommended-fonts)参照)
-- **絵文字**: カラー絵文字レンダリング (Noto Color Emoji)
+- **絵文字**: カラー絵文字レンダリング (Noto Color Emoji, COLRv1)
 - **Powerline**: ピクセル精度の Powerline/Nerd Font グリフ
 - **HiDPI スケーリング**: 設定可能な表示倍率 (1.0x - 2.0x)
 - **HDR 検出**: EDID から HDR 対応を自動検出
@@ -106,24 +106,29 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## クイックスタート
 
-**Arch Linux** では、手順 1 で `yay -S bcon` を実行すると、[kay-ws さんがメンテナンスしている AUR パッケージ](https://aur.archlinux.org/packages/bcon)をインストールできます。
+[インストールガイド](docs/installation.ja.md) で Ubuntu/Debian・Arch Linux・Fedora・openSUSE の手順を選べます。ログイン時の自動起動、日本語入力、Nerd Font の設定も掲載しています。
 
-日本語環境（CJK フォント + fcitx5 IME）が必要な場合は [日本語環境セットアップ](docs/installation.md#japanese-environment-setup) を参照してください。
+<details>
+<summary><strong>Ubuntu / Debian</strong></summary>
 
 ```bash
-# 1. Debian/Ubuntu でインストール
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
+bcon --init-config=user
+bcon
+```
 
-# 2. (任意) Nerd Font をインストール (yazi, lsd 等のアイコン表示用)
-#    詳細: docs/configuration.md#nerd-fonts-icons
+</details>
 
-# 3. 設定生成 & サービス有効化
-sudo bcon --init-config=system,vim,jp  # または: system,emacs,jp / system,jp
-sudo systemctl disable getty@tty2
-sudo systemctl enable --now bcon@tty2
+## bcon で Web を見る
 
-# 4. bcon に切り替え: Ctrl+Alt+F2
+[casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) を使うと、X11 や Wayland を起動せずに、bcon のペインで Web を閲覧できます。ヘッドレス Chrome が JavaScript や CSS を含むページを描画し、bcon が Kitty graphics で表示します。マウスでリンクを開いたり、フォームに入力したりできます。
+
+Node.js と unzip を用意し、一般ユーザーで実行します。初回起動時に Chrome Headless Shell がダウンロードされます。
+
+```sh
+npm install -g @sanohiro/casty
+casty https://example.com
 ```
 
 ## mpv で動画を再生
@@ -175,6 +180,8 @@ mpv --vo=kitty video.mp4
 MIT
 
 ## 謝辞
+
+[Geeko Magazine 2026夏号](https://blog.geeko.jp/ftake/3644) に「bcon で端末ベースの Linux デスクトップ」が掲載されました。
 
 インスピレーション:
 - [Ghostty](https://github.com/ghostty-org/ghostty)

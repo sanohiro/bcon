@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Render COLRv1 emoji, including flags and ZWJ sequences, with the existing glyph atlas.
+- Build signed x86_64 and aarch64 RPMs and publish DNF and Zypper metadata alongside APT.
+- Test package upgrades, login, Japanese input, Nerd Font icons and graphics in Fedora and openSUSE guests.
+
 - Log startup stages with `BCON_STARTUP_TIMING=1` and frame completions with `BCON_FRAME_TIMING=1`.
 - Bind `previous_prompt` and `next_prompt` to navigate OSC 133 shell prompts in scrollback.
 - QEMU comparisons include foot, Alacritty and optional Rio on Weston.

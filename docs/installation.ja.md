@@ -4,6 +4,26 @@
 
 ## 対応システム
 
+お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じパッケージを使えます。設定済みのフォントや入力環境はそのまま使ってください。
+
+<details>
+<summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
+
+```bash
+curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
+sudo apt install bcon
+```
+
+**日本語入力と絵文字（任意）**
+
+```bash
+sudo apt install fonts-noto-cjk fonts-noto-color-emoji
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+```
+
+<details>
+<summary><strong>配布版の選択と旧版からの更新</strong></summary>
+
 bcon は 2 種類のバイナリを配布しています。`install.sh` が glibc のバージョンを
 判定して適切な方を選ぶため、通常はどちらか意識する必要はありません。
 
@@ -33,74 +53,141 @@ Ubuntu 20.04 と Debian 11 (bullseye) は glibc 2.31 のため非対応です。
 > バージョンが変わらない場合でも、インストール済みのパッケージがどの suite からも
 > 提供されなくなるため、apt は legacy 版で置き換えます。
 
-## 基本セットアップ (Debian/Ubuntu)
+</details>
 
-日本語環境が必要な場合は [日本語環境セットアップ](#日本語環境セットアップ) を参照してください。
+</details>
 
-```bash
-# 1. bcon をインストール
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+<details>
+<summary><strong>Arch Linux</strong></summary>
 
-# 2. (任意) Nerd Font をインストール (yazi, lsd 等のアイコン表示用)
-sudo apt install fontconfig curl  # 未インストールの場合
-sudo mkdir -p /usr/local/share/fonts
-cd /usr/local/share/fonts
-sudo curl -OL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Hack.tar.xz
-sudo tar xf Hack.tar.xz && sudo rm Hack.tar.xz
-sudo fc-cache -fv
-
-# 3. 設定ファイルを生成 (Nerd Font があれば自動検出)
-sudo bcon --init-config=system           # デフォルトキーバインド
-sudo bcon --init-config=system,vim       # Vim 風キーバインド
-sudo bcon --init-config=system,emacs     # Emacs 風キーバインド
-
-# 4. systemd サービスを有効化 (tty2)
-sudo systemctl disable getty@tty2
-sudo systemctl enable bcon@tty2
-sudo systemctl start bcon@tty2
-
-# 5. bcon に切り替え
-# Ctrl+Alt+F2
-```
-
-サービスのログインと、認証済みユーザーが開く分割ペインはシステムの login と PAM を通ります。unit の `CapabilityBoundingSet` は、そこから起動した sudo を含むプロセスにも適用されます。指定外の capability が必要な管理作業には、通常の getty または SSH ログインを使用してください。
-
-## 日本語環境セットアップ
+一般ユーザーで [kay-ws さんが管理する AUR パッケージ](https://aur.archlinux.org/packages/bcon) を導入します。セッションファイルも含まれています。
 
 ```bash
-# 1. bcon と日本語関連パッケージをインストール
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-cjk fonts-noto-color-emoji
-
-# fcitx5 最小インストール (推奨)
-# 通常の fcitx5 は Qt/GTK の GUI モジュールを大量にインストールする。
-# bcon は X11/Wayland を使わないため GUI は不要。--no-install-recommends で最小構成に。
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
-
-# 2. (任意) Nerd Font をインストール (yazi, lsd 等のアイコン表示用)
-sudo apt install fontconfig curl  # 未インストールの場合
-sudo mkdir -p /usr/local/share/fonts
-cd /usr/local/share/fonts
-sudo curl -OL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Hack.tar.xz
-sudo tar xf Hack.tar.xz && sudo rm Hack.tar.xz
-sudo fc-cache -fv
-
-# 3. 設定ファイルを生成 (Nerd Font があれば自動検出)
-sudo bcon --init-config=system,jp        # デフォルトキーバインド
-sudo bcon --init-config=system,vim,jp    # Vim 風キーバインド
-sudo bcon --init-config=system,emacs,jp  # Emacs 風キーバインド
-
-# 4. systemd サービスを有効化 (tty2)
-sudo systemctl disable getty@tty2
-sudo systemctl enable bcon@tty2
-sudo systemctl start bcon@tty2
-
-# 5. bcon に切り替え
-# Ctrl+Alt+F2
-
-# IME 切り替え: Ctrl+Space (fcitx5 デフォルト)
+yay -S bcon
 ```
+
+<details>
+<summary><strong>yay がない場合</strong></summary>
+
+```bash
+sudo pacman -S --needed git base-devel
+git clone https://aur.archlinux.org/yay.git
+cd yay && makepkg -si
+```
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>Fedora</strong></summary>
+
+[リリース一覧](https://github.com/sanohiro/bcon/releases) に RPM が公開されてから利用できます。curl がなければ先に導入し、鍵の登録時にはフィンガープリントを確認してください。以降は OS の通常の更新でアップデートできます。
+
+```bash
+curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
+sudo dnf install bcon
+```
+
+**日本語入力と絵文字（任意）**
+
+```bash
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc \
+    google-noto-sans-cjk-jp-fonts google-noto-color-emoji-fonts
+```
+
+QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
+
+</details>
+
+<details>
+<summary><strong>openSUSE Leap / Tumbleweed</strong></summary>
+
+[リリース一覧](https://github.com/sanohiro/bcon/releases) に RPM が公開されてから利用できます。curl がなければ先に導入し、鍵の登録時にはフィンガープリントを確認してください。以降は OS の通常の更新でアップデートできます。
+
+```bash
+curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
+sudo zypper refresh bcon
+sudo zypper install bcon
+```
+
+最小構成では logind によるセッションの有効化に polkit が必要な場合があります。
+
+```bash
+sudo zypper install polkit
+```
+
+**日本語入力と絵文字（任意）**
+
+```bash
+# Leap 16.0
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy \
+    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
+```
+
+```bash
+# Tumbleweed
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc \
+    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
+```
+
+QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
+
+</details>
+
+## bcon を起動
+
+<details>
+<summary><strong>Nerd Font のアイコン（任意）</strong></summary>
+
+設定ファイルを生成する前に導入します。すでにアイコンを表示できていればこの手順は不要です。
+
+```sh
+(
+    set -e
+    font=$(mktemp)
+    trap 'rm -f "$font"' EXIT
+    curl -fsSL https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/DejaVuSansMono/Regular/DejaVuSansMNerdFontMono-Regular.ttf -o "$font"
+    echo "f0ad5d5e932a02c7c0169b67bb4a7a1d8ecde33ab42c7d584b4c91cebef98300  $font" | sha256sum -c -
+    sudo install -Dm644 "$font" /usr/local/share/fonts/DejaVuSansMNerdFontMono-Regular.ttf
+    sudo fc-cache -f
+)
+```
+
+</details>
+
+<details>
+<summary><strong>日本語環境セットアップ</strong></summary>
+
+Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
+
+```sh
+. /etc/os-release
+engine=mozc
+if [ "$ID" = opensuse-leap ]; then engine=anthy; fi
+mkdir -p ~/.config/fcitx5
+if [ ! -e ~/.config/fcitx5/profile ]; then
+    cat >"$HOME/.config/fcitx5/profile" <<PROFILE
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=$engine
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=$engine
+Layout=
+
+[GroupOrder]
+0=Default
+PROFILE
+fi
+```
+
+Ctrl+Space で入力を切り替えます。`nihongo` と入力してスペースで変換し、Enter で「日本語」を確定します。
 
 **Emacs ユーザー向け:** Ctrl+Space は `set-mark-command` (C-SPC) とバッティングします。Super(Win)+Space に変更する場合:
 
@@ -112,29 +199,77 @@ cat >> ~/.config/fcitx5/config << 'EOF'
 EOF
 ```
 
-## ユーザーログインセッション (sudo 不要)
+</details>
 
-GDM/SDDM などのログイン画面から直接起動:
+空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
 
 ```bash
-# 1. bcon をインストール
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
-
-# 2. セッションファイルをインストール
-sudo cp /usr/share/bcon/bcon-session /usr/local/bin/
-sudo chmod +x /usr/local/bin/bcon-session
-sudo cp /usr/share/bcon/bcon.desktop /usr/share/wayland-sessions/
-
-# 3. ユーザー設定ファイルを生成
-bcon --init-config=vim,jp    # ~/.config/bcon/config.toml に保存
-
-# 4. ログイン画面で「bcon」セッションを選択
+bcon --init-config=user      # 日本語入力ありなら --init-config=user,jp
+bcon
 ```
 
-デスクトップ環境なしで直接 bcon にログイン。メモリ節約・起動時間短縮に効果的。
+<details>
+<summary><strong>通常のログイン後に自動起動する</strong></summary>
 
-## ソースからビルド
+ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。tty2 は空いている VT に読み替え、getty は有効のままにします。
+
+```bash
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
+```
+
+次のログインから tty2 だけで起動します。SSH や GUI には影響しません。bcon を終了するとログアウトします。解除するには追記した部分を削除します。Fedora と openSUSE の検証環境では bcon@ サービスから認証するとログイン画面に戻ったため、この方法を推奨します。
+
+</details>
+
+<details>
+<summary><strong>Debian / Ubuntu でログイン画面から bcon を使う</strong></summary>
+
+ログインファイルでの自動起動と併用せず、別の VT または SSH から設定します。日本語入力を使う場合は dbus-daemon を導入し、`system,jp` を指定します。
+
+```bash
+sudo bcon --init-config=system
+sudo systemctl disable getty@tty2
+sudo systemctl enable --now bcon@tty2
+```
+
+削除する前に標準のログインへ戻します。
+
+```bash
+sudo systemctl disable --now bcon@tty2
+sudo systemctl enable --now getty@tty2
+```
+
+サービスのログインと、認証済みユーザーが開く分割ペインはシステムの login と PAM を通ります。unit の `CapabilityBoundingSet` は、そこから起動した sudo を含むプロセスにも適用されます。指定外の capability が必要な管理作業には、通常の getty または SSH ログインを使用してください。
+
+</details>
+
+<details>
+<summary><strong>GUI のログイン画面と一般ユーザーでの起動</strong></summary>
+
+ディスプレイマネージャーに bcon セッションが表示される場合は、ログイン時に選択できます。
+
+bcon はデフォルトで libseat 対応。以下が可能:
+- root 権限なしで実行
+- セッション追跡 (`loginctl list-sessions`)
+- スクリーンロック、電源管理との連携
+- GDM/SDDM ログインセッション
+
+同じバイナリが `sudo` でもユーザーセッションでも動作します。
+
+rootless で試す場合は空いているテキスト VT（GNOME では通常
+`Ctrl+Alt+F3`）に切り替え、
+そこでログインしてから `bcon --backend=seatd` を実行します。この対話的な
+起動では getty を停止する必要はありません。ログイン後は getty から
+ログインセッションへ VT が引き継がれています。システムサービスから
+VT 上で bcon を直接起動する場合は、同じ VT の競合を避けるため
+その VT の getty を停止してください。
+
+</details>
+
+<details>
+<summary><strong>Ubuntu / Debian でソースからビルド</strong></summary>
 
 ```bash
 # ビルド依存パッケージ
@@ -154,81 +289,8 @@ cargo build --release
 ./target/release/bcon --init-config=vim,jp
 ```
 
-## 手動起動
-
-TTY (仮想コンソール) から直接実行:
-
 ```bash
-# TTY に切り替え
-Ctrl+Alt+F2
-
-# bcon を実行
-sudo ./target/release/bcon
-
-# グラフィカルセッションに戻る
-Ctrl+Alt+F1  # または F7
+./target/release/bcon
 ```
 
-## rootless モード
-
-bcon はデフォルトで libseat 対応。以下が可能:
-- root 権限なしで実行
-- セッション追跡 (`loginctl list-sessions`)
-- スクリーンロック、電源管理との連携
-- GDM/SDDM ログインセッション
-
-同じバイナリが `sudo` でもユーザーセッションでも動作します。
-
-rootless で試す場合は空いているテキスト VT（GNOME では通常
-`Ctrl+Alt+F3`）に切り替え、
-そこでログインしてから `bcon --backend=seatd` を実行します。この対話的な
-起動では getty を停止する必要はありません。ログイン後は getty から
-ログインセッションへ VT が引き継がれています。システムサービスから
-VT 上で bcon を直接起動する場合は、同じ VT の競合を避けるため
-その VT の getty を停止してください。
-
-
-## Arch Linux ユーザー向け
-Debian/Ubuntu と比べていくつか違いがあります。
-
-1. パッケージマネージャー (公式リポジトリ用)
-
-Arch では apt の代わりに pacman を使います。
-```
-sudo apt install [package-name]
-```
-```
-sudo pacman -S [package-name]
-```
-
-2. AUR (Arch User Repository) と AUR ヘルパー
-
-bcon パッケージは AUR に登録されています (community-maintained by @kay-ws)。
-パッケージ取得には AUR ヘルパー (yay, paru 等) が必要です。
-```
-yay -S [AUR-package-name]       # sudo は付けない
-```
-
-AUR ヘルパーが未導入の場合、以下の手順で入手できます。
-(ここでは「yay」を例とします。)
-```bash
-sudo pacman -S --needed git base-devel
-git clone https://aur.archlinux.org/yay.git
-cd yay && makepkg -si
-```
-
-3. bcon のインストール
-
-以下を
-```
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
-```
-次で置き換えます。
-```
-yay -S bcon
-```
-
-4. ユーザーログインセッション
-
-セッションファイル (`bcon-session`, `bcon.desktop`) は AUR パッケージが最終配置先に直接インストールするため、手動コピーは不要です。
+</details>
