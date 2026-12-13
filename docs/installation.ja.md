@@ -237,38 +237,23 @@ EOF
 
 ## bcon を起動
 
-フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
+<details open>
+<summary><strong>ログイン画面から bcon を使う（systemd・Debian / Ubuntu で推奨）</strong></summary>
 
-```bash
-bcon --init-config=user      # 日本語入力ありなら --init-config=user,jp
-bcon
-```
+ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入し、`--init-config=system,jp` を指定します。
 
-<details>
-<summary><strong>通常のログイン後に自動起動する</strong></summary>
-
-ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。tty2 は空いている VT に読み替え、getty は有効のままにします。
-
-```bash
-if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
-    exec bcon
-fi
-```
-
-次のログインから tty2 だけで起動します。SSH や GUI には影響しません。bcon を終了するとログアウトします。解除するには追記した部分を削除します。Fedora と openSUSE の検証環境では bcon@ サービスから認証するとログイン画面に戻ったため、この方法を推奨します。
-
-</details>
-
-<details>
-<summary><strong>Debian / Ubuntu でログイン画面から bcon を使う</strong></summary>
-
-ログインファイルでの自動起動と併用せず、別の VT または SSH から設定します。日本語入力を使う場合は dbus-daemon を導入し、`system,jp` を指定します。
+**Fedora と openSUSE** では、次の「ユーザー単位で起動する」を選んでください。検証環境ではサービス経由で認証するとログイン画面に戻りました。
 
 ```bash
 sudo bcon --init-config=system
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
+
+Ctrl+Alt+F2 で bcon のログイン画面に切り替えます。同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+
+<details>
+<summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>
 
 削除する前に標準のログインへ戻します。
 
@@ -278,6 +263,32 @@ sudo systemctl enable --now getty@tty2
 ```
 
 サービスのログインと、認証済みユーザーが開く分割ペインはシステムの login と PAM を通ります。unit の `CapabilityBoundingSet` は、そこから起動した sudo を含むプロセスにも適用されます。指定外の capability が必要な管理作業には、通常の getty または SSH ログインを使用してください。
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>ユーザー単位で起動する</strong></summary>
+
+フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
+
+```bash
+bcon --init-config=user      # 日本語入力ありなら --init-config=user,jp
+bcon
+```
+
+**ログイン後の自動起動（任意）**
+
+ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。tty2 は空いている VT に読み替え、getty は有効のままにします。
+
+```bash
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
+```
+
+次のログインから tty2 だけで起動します。SSH や GUI には影響しません。bcon を終了するとログアウトします。解除するには追記した部分を削除します。
 
 </details>
 
@@ -304,8 +315,10 @@ VT 上で bcon を直接起動する場合は、同じ VT の競合を避ける�
 
 </details>
 
+## ソースからビルド
+
 <details>
-<summary><strong>Ubuntu / Debian でソースからビルド</strong></summary>
+<summary><strong>Ubuntu / Debian でビルド環境を準備する</strong></summary>
 
 ```bash
 # ビルド依存パッケージ
@@ -318,15 +331,10 @@ sudo apt install \
     libseat-dev libsystemd-dev \
     pkg-config cmake clang
 
-# Rust ツールチェイン (1.82+) が必要
-cargo build --release
-
-# 設定ファイル生成
-./target/release/bcon --init-config=vim,jp
+# 安定版の Rust を導入し、リポジトリのルートで実行
+cargo build --locked --release
 ```
 
-```bash
-./target/release/bcon
-```
+ビルドしたバイナリを試すには、空いているコンソールにログインし、リポジトリのルートで `./target/release/bcon` を実行します。
 
 </details>

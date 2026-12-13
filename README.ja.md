@@ -104,21 +104,11 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー
 
-## クイックスタート
+## インストール
 
-[インストールガイド](docs/installation.ja.md) で Ubuntu/Debian・Arch Linux・Fedora・openSUSE の手順を選べます。ログイン時の自動起動、カラー絵文字、Nerd Font、CJK フォント、日本語入力の設定も掲載しています。
+**[インストールガイド](docs/installation.ja.md)**
 
-<details>
-<summary><strong>Ubuntu / Debian</strong></summary>
-
-```bash
-curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
-bcon --init-config=user
-bcon
-```
-
-</details>
+Ubuntu / Debian · Arch Linux · Fedora · openSUSE
 
 ## bcon で Web を見る
 
