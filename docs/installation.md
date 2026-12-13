@@ -165,6 +165,8 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 
 </details>
 
+---
+
 <a name="nerd-font"></a>
 
 <details open>

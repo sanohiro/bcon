@@ -165,6 +165,8 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 
 </details>
 
+---
+
 <a name="nerd-font"></a>
 
 <details open>
