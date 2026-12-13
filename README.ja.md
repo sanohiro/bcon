@@ -135,9 +135,11 @@ casty https://example.com
 
 **ローカルで再生性能を重視するなら、Kitty グラフィックスと共有メモリの併用がおすすめです。** 映像データが PTY を通らないため、[初回の QEMU での再生比較](docs/performance.md#shared-memory-with-stock-mpv)では最も多くのフレームを表示できました。ただし、mpv 0.40.0 では[共有メモリ名の再利用](docs/performance.md#who-removes-the-shared-memory-name)により、30 fps でもフレームが欠けることがあります。
 
-共有メモリを使う場合は、mpv と同じマシンで一般ユーザーとして bcon を起動し、
-`~/.config/bcon/config.toml` の `[security]` に `allow_kitty_remote = true` を設定します。
-端末出力からローカルファイルの読み取りも要求できるようになるため、[画像転送の権限](docs/configuration.ja.md#クリップボードと画像転送の権限)を確認し、信頼できる環境でのみ有効にしてください。
+mpv は bcon と同じマシンで実行します。ログインコンソールでは `/etc/bcon/config.toml`、
+一般ユーザーで起動した場合は `~/.config/bcon/config.toml` の `[security]` に
+`allow_kitty_remote = true` を設定します。端末出力からログインユーザーの共有メモリの
+読み取りと削除を要求できます。一般ユーザーで bcon を起動した場合は、ほかのローカルファイルの
+読み取りも許可するため、[信頼できる環境](docs/configuration.ja.md#クリップボードと画像転送の権限)でのみ有効にしてください。
 
 ```bash
 mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4

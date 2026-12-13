@@ -1,4 +1,5 @@
 //! Open a login user's staged Kitty image with that user's filesystem permissions.
+use super::kitty::{self, KittyParams, KittyTransmission};
 use anyhow::{anyhow, ensure, Context, Result};
 use nix::fcntl::{openat, OFlag};
 use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
@@ -15,6 +16,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const MAX_PATH: usize = 4096;
+// The high bit of the length tags a POSIX shared object. Only those
+// requests have a second phase authorizing cleanup after the read.
+const SHM: u16 = 1 << 15;
 
 fn open_staged(path: &Path) -> Result<File> {
     let uid = Uid::effective();
@@ -123,13 +127,22 @@ impl SessionImageOpener {
         })
     }
 
-    pub fn open(slot: &mut Option<Self>, login_uid: Option<u32>, path: &str) -> Result<File> {
+    pub fn read(
+        slot: &mut Option<Self>,
+        login_uid: Option<u32>,
+        path: &str,
+        params: &mut KittyParams,
+        spare: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let shared = params.transmission == KittyTransmission::SharedMemory;
         ensure!(
             !path.is_empty() && path.len() <= MAX_PATH,
             "invalid image path length"
         );
         if !Uid::effective().is_root() {
-            return open_staged(Path::new(path));
+            ensure!(!shared, "unexpected shared object");
+            return kitty::read_regular_image(&open_staged(Path::new(path))?, params)
+                .map_err(anyhow::Error::msg);
         }
         let uid = login_uid.filter(|id| *id != 0).map(Uid::from_raw);
         if slot.as_ref().map(|s| s.uid) != uid {
@@ -139,23 +152,51 @@ impl SessionImageOpener {
         if slot.is_none() {
             *slot = Some(Self::start(uid)?);
         }
-        let result = slot.as_mut().unwrap().request(path);
+        let helper = slot.as_mut().unwrap();
+        let result = Self::request(&mut helper.socket, helper.uid, path, shared);
         if result.is_err() {
             *slot = None; // Discard a broken or timed-out connection before the next frame.
         }
-        result?.context("image is not accessible in the login user's staging directory")
+        let file = result?.context("image is not accessible to the login user")?;
+        if !shared {
+            return kitty::read_regular_image(&file, params).map_err(anyhow::Error::msg);
+        }
+        // Invalid ranges must leave the object intact. Once validated, even
+        // a short read completes the protocol and releases the producer's name.
+        let range = file
+            .metadata()
+            .map_err(|e| e.to_string())
+            .and_then(|meta| kitty::image_range(&meta, params));
+        let valid = range.is_ok();
+        let pixels = range.and_then(|r| kitty::read_shm_pixels(&file, params, r, spare));
+        let socket = &mut slot.as_mut().unwrap().socket;
+        let mut ack = [0];
+        if let Err(e) = socket
+            .write_all(&[u8::from(valid)])
+            .and_then(|_| socket.read_exact(&mut ack))
+        {
+            *slot = None;
+            return Err(e.into());
+        }
+        pixels.map_err(anyhow::Error::msg)
     }
 
-    fn request(&mut self, path: &str) -> Result<Option<File>> {
+    fn request(
+        socket: &mut UnixStream,
+        uid: Uid,
+        path: &str,
+        shared: bool,
+    ) -> Result<Option<File>> {
         let mut request = Vec::with_capacity(2 + path.len());
-        request.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        let size = path.len() as u16 | if shared { SHM } else { 0 };
+        request.extend_from_slice(&size.to_be_bytes());
         request.extend_from_slice(path.as_bytes());
-        self.socket.write_all(&request)?;
+        socket.write_all(&request)?;
         let mut reply = [0];
         let mut iov = [IoSliceMut::new(&mut reply)];
         let mut space = nix::cmsg_space!([RawFd; 1]);
         let msg = recvmsg::<()>(
-            self.socket.as_raw_fd(),
+            socket.as_raw_fd(),
             &mut iov,
             Some(&mut space),
             MsgFlags::MSG_CMSG_CLOEXEC,
@@ -177,7 +218,7 @@ impl SessionImageOpener {
         if let Some(file) = &file {
             let meta = file.metadata()?;
             ensure!(
-                meta.uid() == self.uid.as_raw() && meta.is_file(),
+                meta.uid() == uid.as_raw() && meta.is_file(),
                 "unexpected image descriptor"
             );
         }
@@ -192,7 +233,11 @@ pub fn run() -> Result<()> {
         !Uid::effective().is_root(),
         "image opener requires a login user"
     );
-    let mut input = std::io::stdin().lock();
+    serve(std::io::stdin().lock())
+}
+
+fn serve(mut input: impl Read + AsRawFd) -> Result<()> {
+    let fd = input.as_raw_fd();
     let mut path = [0; MAX_PATH];
     loop {
         let mut length = [0; 2];
@@ -200,23 +245,39 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         input.read_exact(&mut length[1..])?;
-        let size = u16::from_be_bytes(length) as usize;
+        let header = u16::from_be_bytes(length);
+        let shared = header & SHM != 0;
+        let size = (header & !SHM) as usize;
         ensure!(size > 0 && size <= path.len(), "invalid image path length");
         input.read_exact(&mut path[..size])?;
-        let file = std::str::from_utf8(&path[..size])
-            .ok()
-            .and_then(|name| open_staged(Path::new(name)).ok());
+        let file = std::str::from_utf8(&path[..size]).ok().and_then(|name| {
+            if shared {
+                kitty::open_owned_shm(name)
+                    .ok()
+                    .map(|(file, key)| (file, Some(key)))
+            } else {
+                open_staged(Path::new(name)).ok().map(|file| (file, None))
+            }
+        });
         let iov = [IoSlice::new(&[0])];
-        if let Some(file) = file {
+        if let Some((file, key)) = file {
             sendmsg::<()>(
-                0,
+                fd,
                 &iov,
                 &[ControlMessage::ScmRights(&[file.as_raw_fd()])],
                 MsgFlags::MSG_NOSIGNAL,
                 None,
             )?;
+            if let Some(key) = key {
+                let mut cleanup = [0];
+                input.read_exact(&mut cleanup)?;
+                if cleanup == [1] {
+                    kitty::unlink_if_same(&file, &key);
+                }
+                sendmsg::<()>(fd, &iov, &[], MsgFlags::MSG_NOSIGNAL, None)?;
+            }
         } else {
-            sendmsg::<()>(0, &iov, &[], MsgFlags::MSG_NOSIGNAL, None)?;
+            sendmsg::<()>(fd, &iov, &[], MsgFlags::MSG_NOSIGNAL, None)?;
         }
     }
 }
@@ -225,6 +286,56 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_shm_cleanup_waits_for_validation_and_preserves_replacements() {
+        let uid = Uid::effective();
+        if uid.is_root() {
+            return;
+        }
+        let (mut client, worker) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let thread = std::thread::spawn(move || serve(worker));
+        let original = tempfile::NamedTempFile::new_in("/dev/shm").unwrap();
+        let path = original.path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let request =
+            |socket: &mut UnixStream| SessionImageOpener::request(socket, uid, name, true).unwrap();
+        let finish = |socket: &mut UnixStream, valid: bool| {
+            socket.write_all(&[u8::from(valid)]).unwrap();
+            let mut ack = [1];
+            socket.read_exact(&mut ack).unwrap();
+            assert_eq!(ack, [0]);
+        };
+
+        let first = request(&mut client).unwrap();
+        finish(&mut client, false);
+        assert!(path.exists());
+
+        let second = request(&mut client).unwrap();
+        assert_eq!(
+            first.metadata().unwrap().ino(),
+            second.metadata().unwrap().ino()
+        );
+        let replacement = tempfile::NamedTempFile::new_in("/dev/shm").unwrap();
+        let replacement = replacement.persist(path).unwrap();
+        finish(&mut client, true);
+        assert!(path.exists());
+
+        let third = request(&mut client).unwrap();
+        assert_eq!(
+            third.metadata().unwrap().ino(),
+            replacement.metadata().unwrap().ino()
+        );
+        finish(&mut client, true);
+        assert!(!path.exists());
+        assert!(request(&mut client).is_none());
+        drop(client);
+        thread.join().unwrap().unwrap();
+    }
 
     #[test]
     fn private_staging_directory_is_required_for_default_file_transfers() {

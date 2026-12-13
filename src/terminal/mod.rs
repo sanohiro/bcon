@@ -1849,13 +1849,13 @@ impl Terminal {
                     && (params.transmission == kitty::KittyTransmission::SharedMemory
                         || decoder.streaming_rgb())).then_some(params.transmission);
                 let spare = std::mem::take(&mut self.images.video_spare);
-                match decoder.finish(id, self.allow_kitty_remote, spare, |path| {
+                match decoder.finish(id, self.allow_kitty_remote, spare, |path, params, spare| {
                     let uid = if nix::unistd::Uid::effective().is_root() {
                         pty.logged_in_uid()
                     } else {
                         None
                     };
-                    session_image::SessionImageOpener::open(slot, uid, path)
+                    session_image::SessionImageOpener::read(slot, uid, path, params, spare)
                         .map_err(|e| e.to_string())
                 }) {
                     // A query needs i= (kitty ignores one without it) and

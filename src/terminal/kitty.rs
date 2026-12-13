@@ -710,7 +710,7 @@ impl KittyDecoder {
         id: u32,
         allow_remote: bool,
         spare: Vec<u8>,
-        open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
+        read_session: impl FnOnce(&str, &mut KittyParams, Vec<u8>) -> Result<Vec<u8>, String>,
     ) -> Result<KittyDecodeResult, String> {
         if self.discard {
             return Err("image transfer expired or exceeds memory limit".into());
@@ -769,7 +769,7 @@ impl KittyDecoder {
         // reply, so a client learns nothing about files it cannot read
         // (spec); the reason goes to the log only.
         let direct = params.transmission == KittyTransmission::Direct;
-        let mut data = load_data_from_transmission(&mut params, raw_data, allow_remote, spare, open_staged)
+        let mut data = load_data_from_transmission(&mut params, raw_data, allow_remote, spare, read_session)
             .map_err(|e| {
                 warn!("Kitty: failed to read image data: {}", e);
                 FILE_READ_ERROR.to_string()
@@ -853,7 +853,7 @@ fn read_image_file(path: &str, params: &KittyParams) -> Result<Vec<u8>, String> 
     read_regular_image(&file, params)
 }
 
-fn read_regular_image(file: &std::fs::File, params: &KittyParams) -> Result<Vec<u8>, String> {
+pub(super) fn read_regular_image(file: &std::fs::File, params: &KittyParams) -> Result<Vec<u8>, String> {
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     read_range(file, image_range(&metadata, params)?)
 }
@@ -935,12 +935,12 @@ fn load_data_from_transmission(
     raw_data: Vec<u8>,
     allow_remote: bool,
     spare: Vec<u8>,
-    open_staged: impl FnOnce(&str) -> Result<std::fs::File, String>,
+    read_session: impl FnOnce(&str, &mut KittyParams, Vec<u8>) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let transmission = params.transmission;
     let privileged = nix::unistd::Uid::effective().is_root();
-    if matches!(transmission, KittyTransmission::TempFile | KittyTransmission::SharedMemory) && privileged {
-        return Err("file and shared memory transfers require an unprivileged bcon".into());
+    if transmission == KittyTransmission::TempFile && privileged {
+        return Err("temporary file transfers require an unprivileged bcon".into());
     }
     match transmission {
         KittyTransmission::Direct => Ok(raw_data),
@@ -948,7 +948,7 @@ fn load_data_from_transmission(
             let path = String::from_utf8(raw_data).map_err(|_| "invalid file path encoding")?;
             let path = path.trim();
             if privileged || !allow_remote {
-                return read_regular_image(&open_staged(path)?, params);
+                return read_session(path, params, spare);
             }
             info!("Kitty: reading image from file: {}", path);
             read_image_file(path, params)
@@ -973,6 +973,9 @@ fn load_data_from_transmission(
             let name = String::from_utf8(raw_data).map_err(|_| "invalid shm name encoding")?;
             let name = name.trim();
             info!("Kitty: reading image from shared memory: {}", name);
+            if privileged {
+                return read_session(name, params, spare);
+            }
             read_shared_memory(name, params, spare)
         }
     }
@@ -989,7 +992,7 @@ fn rgba_size(width: u32, height: u32) -> Result<usize, String> {
 
 // Validate the opened descriptor before allocating or unlinking. A file can
 // contain several images, so compare the selected range with the raw layout.
-fn image_range(metadata: &std::fs::Metadata, params: &KittyParams) -> Result<std::ops::Range<usize>, String> {
+pub(super) fn image_range(metadata: &std::fs::Metadata, params: &KittyParams) -> Result<std::ops::Range<usize>, String> {
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_DATA_SIZE as u64 {
         return Err("expected a regular image file within the size limit".into());
     }
@@ -1340,10 +1343,8 @@ fn open_shared_memory(name: &std::ffi::CStr) -> std::io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-fn read_shared_memory(name: &str, params: &mut KittyParams, spare: Vec<u8>) -> Result<Vec<u8>, String> {
+pub(super) fn open_owned_shm(name: &str) -> Result<(std::fs::File, std::ffi::CString), String> {
     use std::os::unix::fs::MetadataExt;
-
-    // Accept names with or without one leading slash. mpv omits it.
     let leaf = name.strip_prefix('/').unwrap_or(name);
     if matches!(leaf, "" | "." | "..") || leaf.contains('/') {
         return Err("invalid shm name".into());
@@ -1352,25 +1353,37 @@ fn read_shared_memory(name: &str, params: &mut KittyParams, spare: Vec<u8>) -> R
 
     let file = open_shared_memory(&c_name).map_err(|e| format!("shm_open failed: {e}"))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    let range = image_range(&metadata, params)?;
-    if metadata.uid() != nix::unistd::Uid::effective().as_raw() {
+    if !metadata.is_file() || metadata.uid() != nix::unistd::Uid::effective().as_raw() {
         return Err("shared memory belongs to another user".into());
     }
 
-    read_then_unlink(file, &c_name, |file| {
-        // A producer can truncate the object. Use bounded reads rather than
-        // mmap, expanding packed RGB directly into the texture buffer.
-        if params.format == KittyFormat::Rgb && params.compression.is_none()
-            && range.start == 0
-        {
-            let bytes = rgba_size(params.width, params.height)?;
-            let rgba = crate::latency::video(crate::latency::VideoStage::Convert,
-                || read_packed_rgb(file, bytes, spare))?;
-            params.format = KittyFormat::Rgba;
-            return Ok(rgba);
-        }
-        read_range(file, range)
-    })
+    Ok((file, c_name))
+}
+
+fn read_shared_memory(name: &str, params: &mut KittyParams, spare: Vec<u8>) -> Result<Vec<u8>, String> {
+    let (file, c_name) = open_owned_shm(name)?;
+    let range = image_range(&file.metadata().map_err(|e| e.to_string())?, params)?;
+    read_then_unlink(file, &c_name, |file| read_shm_pixels(file, params, range, spare))
+}
+
+pub(super) fn read_shm_pixels(
+    file: &std::fs::File,
+    params: &mut KittyParams,
+    range: std::ops::Range<usize>,
+    spare: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    // A producer can truncate the object. Use bounded reads rather than
+    // mmap, expanding packed RGB directly into the texture buffer.
+    if params.format == KittyFormat::Rgb && params.compression.is_none()
+        && range.start == 0
+    {
+        let bytes = rgba_size(params.width, params.height)?;
+        let rgba = crate::latency::video(crate::latency::VideoStage::Convert,
+            || read_packed_rgb(file, bytes, spare))?;
+        params.format = KittyFormat::Rgba;
+        return Ok(rgba);
+    }
+    read_range(file, range)
 }
 
 /// Kitty t=s requires read, unlink, then close. Clean up a validated object
@@ -1380,9 +1393,13 @@ fn read_then_unlink(
     name: &std::ffi::CStr,
     read: impl FnOnce(&std::fs::File) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    use std::os::unix::fs::MetadataExt;
-
     let result = read(&file);
+    unlink_if_same(&file, name);
+    result
+}
+
+pub(super) fn unlink_if_same(file: &std::fs::File, name: &std::ffi::CStr) {
+    use std::os::unix::fs::MetadataExt;
     // Renaming the previous frame keeps its link count nonzero. Verify
     // the name still identifies our open object. POSIX has no atomic
     // compare-and-unlink, so replacement after this check is still possible.
@@ -1401,7 +1418,6 @@ fn read_then_unlink(
             }
         }
     }
-    result
 }
 
 fn read_packed_rgb(mut source: impl std::io::Read, rgba_bytes: usize, mut pixels: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1597,7 +1613,7 @@ mod tests {
             decoder.process(body.as_bytes());
         }
 
-        let result = decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).expect("decode");
+        let result = decoder.finish(1, false, Vec::new(), |_, _, _| Err("no session file".into())).expect("decode");
         match result {
             KittyDecodeResult::Image(img) => {
                 assert_eq!(img.width, w);
@@ -1681,7 +1697,7 @@ mod tests {
             assert!(!d.process(format!("m=1;{}", b64_encode(chunk)).as_bytes()).0);
         }
         assert!(d.process(b"m=0;").0);
-        let KittyDecodeResult::Image(img) = d.finish(1, false, Vec::new(), |_| unreachable!()).unwrap()
+        let KittyDecodeResult::Image(img) = d.finish(1, false, Vec::new(), |_, _, _| unreachable!()).unwrap()
             else { panic!("expected image") };
         let mut expected = vec![0; 640 * 360 * 4];
         expand_rgb_scalar(&mut expected, &input);
@@ -1703,7 +1719,7 @@ mod tests {
                         assert!(d.payload_buffer.len() < 3);
                     }
                     assert!(d.process(b"m=0;").0);
-                    let KittyDecodeResult::Image(img) = d.finish(1, false, spare, |_| unreachable!()).unwrap()
+                    let KittyDecodeResult::Image(img) = d.finish(1, false, spare, |_, _, _| unreachable!()).unwrap()
                         else { panic!("expected image") };
                     assert_eq!(img.data, rgb_to_rgba(&bytes, 3, 1).unwrap());
                 }
@@ -1718,7 +1734,7 @@ mod tests {
         let body = format!("a=T,t=s,f=24,s=640,v=360,C=1,q=2,m=1;{}", b64_encode(name));
         assert!(decoder.process(body.as_bytes()).0);
         assert_eq!(decoder.payload_buffer, name);
-        assert!(decoder.finish(1, false, Vec::new(), |_| panic!("unexpected file access")).is_err());
+        assert!(decoder.finish(1, false, Vec::new(), |_, _, _| panic!("unexpected file access")).is_err());
     }
 
     #[test]
@@ -1730,7 +1746,7 @@ mod tests {
         let last = format!("a=T;{}", b64_encode(&rgba[2..]));
         assert!(decoder.process(last.as_bytes()).0);
 
-        match decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).expect("decode") {
+        match decoder.finish(1, false, Vec::new(), |_, _, _| Err("no session file".into())).expect("decode") {
             KittyDecodeResult::Image(image) => assert_eq!(image.data, rgba),
             _ => panic!("expected Image result"),
         }
@@ -1744,7 +1760,7 @@ mod tests {
         decoder.expire(decoder.last_chunk + std::time::Duration::from_secs(61));
         assert_eq!(decoder.payload_buffer.capacity(), 0);
         assert!(decoder.process(b"m=0;AwQ=").0);
-        assert!(decoder.finish(1, false, Vec::new(), |_| Err("no session file".into())).is_err());
+        assert!(decoder.finish(1, false, Vec::new(), |_, _, _| Err("no session file".into())).is_err());
     }
 
     /// Reproduces the mpv v0.40.0 bug from issue #7: RGB data is slightly
@@ -1765,7 +1781,7 @@ mod tests {
         let first = format!("a=T,f=24,s={},v={},m=0;{}", w, h, b64);
         decoder.process(first.as_bytes());
 
-        let result = decoder.finish(1, false, Vec::new(), |_| Err("no session file".into()));
+        let result = decoder.finish(1, false, Vec::new(), |_, _, _| Err("no session file".into()));
         assert!(result.is_ok(), "should not reject short RGB data");
         match result.unwrap() {
             KittyDecodeResult::Image(img) => {
@@ -1830,7 +1846,7 @@ mod tests {
         let decode = |cmd: &str| {
             let mut decoder = KittyDecoder::new();
             decoder.process(cmd.as_bytes());
-            decoder.finish(1, false, Vec::new(), |_| Err("no session file".into()))
+            decoder.finish(1, false, Vec::new(), |_, _, _| Err("no session file".into()))
         };
         match decode("a=t,f=16,s=1,v=1;AYA=").expect("decode") {
             KittyDecodeResult::Image(image) => {
@@ -1948,6 +1964,16 @@ mod tests {
     }
 
     #[test]
+    fn shared_memory_requires_opt_in_before_session_access() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=t,t=s,f=24,s=1,v=1;ZnJhbWU=");
+        let result = decoder.finish(1, false, Vec::new(), |_, _, _| {
+            panic!("shared memory reached the session without permission")
+        });
+        assert!(matches!(result, Err(e) if e == FILE_READ_ERROR));
+    }
+
+    #[test]
     fn file_read_failures_share_one_reply() {
         let dir = std::env::temp_dir().join(format!("bcon-kitty-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1957,7 +1983,12 @@ mod tests {
             let mut decoder = KittyDecoder::new();
             let cmd = format!("a=t,t={medium},f=24,s=1,v=1{extra};{}", b64_encode(path.to_str().unwrap().as_bytes()));
             decoder.process(cmd.as_bytes());
-            decoder.finish(1, true, Vec::new(), |p| std::fs::File::open(p).map_err(|e| e.to_string()))
+            decoder.finish(1, true, Vec::new(), |p, params, _| {
+                if params.transmission != KittyTransmission::File {
+                    return Err("no session".into());
+                }
+                read_regular_image(&std::fs::File::open(p).map_err(|e| e.to_string())?, params)
+            })
         };
         assert!(decode("f", &file, "").is_ok());
         let failures = [
