@@ -56,7 +56,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Sharp Text**: Pixel-aligned glyph rendering
 - **True Color**: Full 24-bit color support
 - **Ligatures**: Font ligature support (requires a ligature font — see [Recommended Fonts](docs/configuration.md#recommended-fonts))
-- **Emoji**: Color emoji rendering (Noto Color Emoji)
+- **Emoji**: Color emoji rendering (Noto Color Emoji, COLRv1)
 - **Powerline**: Pixel-perfect Powerline/Nerd Font glyphs
 - **HiDPI Scaling**: Configurable display scale (1.0x - 2.0x)
 - **HDR Detection**: Automatic HDR capability detection from EDID
@@ -108,24 +108,29 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## Quick Start
 
-On **Arch Linux**, run `yay -S bcon` for step 1 to install the [AUR package maintained by kay-ws](https://aur.archlinux.org/packages/bcon).
+Open the [installation guide](docs/installation.md) for Ubuntu/Debian, Arch Linux, Fedora or openSUSE. It covers automatic startup after login, Japanese input and Nerd Fonts.
 
-For Japanese environment (CJK fonts + fcitx5 IME), see [Japanese Environment Setup](docs/installation.md#japanese-environment-setup) instead.
+<details>
+<summary><strong>Ubuntu / Debian</strong></summary>
 
 ```bash
-# 1. Install on Debian/Ubuntu
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
+bcon --init-config=user
+bcon
+```
 
-# 2. (Optional) Install Nerd Font for icons (yazi, lsd, etc.)
-#    See: docs/configuration.md#nerd-fonts-icons
+</details>
 
-# 3. Generate config & enable service
-sudo bcon --init-config=system,vim    # or: system,emacs / system,jp / system,vim,jp
-sudo systemctl disable getty@tty2
-sudo systemctl enable --now bcon@tty2
+## Browse the web in bcon
 
-# 4. Switch to bcon: Ctrl+Alt+F2
+[casty](https://github.com/sanohiro/casty) runs a full Chrome rendering engine in a bcon pane without X11 or Wayland. Headless Chrome handles JavaScript and CSS, and bcon displays the page via Kitty graphics. You can follow links with the mouse and fill in forms alongside your editor.
+
+With Node.js and unzip installed, run these commands as your regular user. The first launch downloads Chrome Headless Shell.
+
+```sh
+npm install -g @sanohiro/casty
+casty https://example.com
 ```
 
 ## Video playback with mpv
@@ -187,6 +192,8 @@ applies to your distribution. The installer picks it automatically.
 MIT
 
 ## Acknowledgments
+
+[Geeko Magazine, Summer 2026](https://blog.geeko.jp/ftake/3644) featured bcon in an article about a terminal-based Linux desktop.
 
 Inspired by:
 - [Ghostty](https://github.com/ghostty-org/ghostty)

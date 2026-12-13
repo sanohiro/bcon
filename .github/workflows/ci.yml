@@ -31,7 +31,7 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libseat-dev libsystemd-dev \
             pkg-config cmake clang \
-            python3-pil fonts-dejavu-core
+            python3-pil fonts-dejavu-core rpm createrepo-c
 
       - name: Test QEMU harness without a VM
         run: /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests/automation/qemu -v
@@ -49,5 +49,14 @@ jobs:
           BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
           sudo env BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
 
+      - name: Render COLRv1 emoji
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/Noto-COLRv1.ttf -o "$RUNNER_TEMP/emoji.ttf"
+          echo "0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2  $RUNNER_TEMP/emoji.ttf" | sha256sum -c -
+          BCON_COLRV1_FONT="$RUNNER_TEMP/emoji.ttf" cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored
+
       - name: Build
         run: cargo build --release
+
+      - name: Build and sign RPM test repositories with a temporary key
+        run: tests/automation/rpm/build.sh

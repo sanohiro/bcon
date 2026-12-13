@@ -35,6 +35,7 @@ def prepare():
                 subprocess.run(guest.ssh + ["tar xf -"], stdin=tar.stdout, check=True)
                 if tar.wait():
                     raise RuntimeError("Unable to send application archives")
+            guest.shell("cat >ime-profile.sh", (HERE / "ime-profile.sh").read_bytes())
             guest.shell("bash -s", (HERE / "apps.sh").read_bytes(), timeout=3600)
             guest.shell("sudo systemctl poweroff --no-block")
             guest.vm.wait(timeout=120)

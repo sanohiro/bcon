@@ -194,7 +194,7 @@ jobs:
 
   release:
     needs: [build-x86_64, build-aarch64, build-legacy-x86_64, build-legacy-aarch64]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v7
@@ -268,10 +268,25 @@ jobs:
 
           ls -la release/
 
+      - name: Build signed RPM packages and repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        if: env.APT_GPG_PRIVATE_KEY != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          unset APT_GPG_PRIVATE_KEY
+          packaging/rpm.sh "$RELEASE_TAG" x86_64 aarch64
+
       - name: Generate checksums
         run: |
           cd release
-          sha256sum *.tar.gz *.deb > checksums.txt
+          shopt -s nullglob
+          sha256sum *.tar.gz *.deb *.rpm > checksums.txt
           cat checksums.txt
 
       - name: Read the release changelog and contributor credits
@@ -299,7 +314,10 @@ jobs:
 
             ```sh
             curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-            sudo apt install bcon
+            # Choose your package manager
+            sudo apt install bcon     # Debian / Ubuntu
+            sudo dnf install bcon     # Fedora
+            sudo zypper install bcon  # openSUSE Leap / Tumbleweed
             ```
 
             The installer picks the right build for your system automatically.
@@ -310,6 +328,7 @@ jobs:
 
             | Your system | glibc | Download |
             |---|---|---|
+            | Fedora, openSUSE Leap 16.0 and Tumbleweed | 2.39+ | Signed RPM for x86_64 or aarch64 |
             | Ubuntu 24.04+, Debian 13 (trixie) | 2.39+ | `bcon_amd64.deb` / `bcon_arm64.deb`<br>`bcon-linux-x86_64.tar.gz` / `bcon-linux-aarch64.tar.gz` |
             | Ubuntu 22.04, Debian 12 (bookworm), Raspberry Pi OS (bookworm, 64-bit) | 2.34+ | `bcon_legacy_amd64.deb` / `bcon_legacy_arm64.deb`<br>`bcon-linux-x86_64-legacy.tar.gz` / `bcon-linux-aarch64-legacy.tar.gz` |
 
@@ -397,7 +416,7 @@ jobs:
 
           ls -laR
 
-      - name: Deploy apt repo to GitHub Pages
+      - name: Deploy APT and RPM repositories to GitHub Pages
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
         if: env.APT_GPG_PRIVATE_KEY != ''

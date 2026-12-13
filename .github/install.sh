@@ -1,8 +1,43 @@
 #!/bin/sh
-# bcon apt repository installer
+# bcon package repository installer
 # Usage: curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 
 set -e
+
+. /etc/os-release
+case "$ID" in
+    fedora|opensuse-leap|opensuse-tumbleweed)
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64|aarch64) ;;
+            *) echo "Unsupported RPM architecture: $arch" >&2; exit 1 ;;
+        esac
+        base=https://sanohiro.github.io/bcon/rpm
+        if [ "$ID" = fedora ]; then
+            dir=/etc/yum.repos.d
+            manager=dnf
+        else
+            dir=/etc/zypp/repos.d
+            manager=zypper
+        fi
+        # Check availability before changing the machine.
+        curl -fsSL "$base/$arch/repodata/repomd.xml.asc" -o /dev/null
+        {
+            echo '[bcon]'
+            echo 'name=bcon'
+            echo "baseurl=$base/$arch/"
+            echo 'enabled=1'
+            echo 'gpgcheck=1'
+            echo 'repo_gpgcheck=1'
+            echo "gpgkey=$base/bcon.asc"
+            if [ "$manager" = zypper ]; then
+                echo 'autorefresh=1'
+                echo 'pkg_gpgcheck=1'
+            fi
+        } > "$dir/bcon.repo"
+        echo "Repository added. Run '$manager install bcon' to install."
+        exit 0 ;;
+esac
 
 # Pick the suite that matches this system's glibc.
 #

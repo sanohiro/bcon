@@ -15,6 +15,24 @@ UNIT
     sudo systemctl restart getty@tty2
 }
 
+if [[ ${1:-} == minimal ]]; then
+    cat > .bcon-smoke <<'SHELL'
+#!/bin/bash
+printf '\033[48;2;0;160;0mbcon minimal console\033[0m\n'
+touch "$HOME/minimal-ready"
+read -r line
+printf '%s\n' "$line" > "$HOME/minimal-result"
+SHELL
+    chmod +x .bcon-smoke
+    cat >> .bash_profile <<'PROFILE'
+if [[ $(tty) == /dev/tty2 && -x "$HOME/.bcon-smoke" ]]; then
+    exec env SHELL="$HOME/.bcon-smoke" bcon 2>bcon.log
+fi
+PROFILE
+    start_login
+    exit
+fi
+
 if [[ ${1:-} == unit ]]; then
     cat > .bash_profile <<'PROFILE'
 if [[ $(tty) == /dev/tty2 ]]; then
@@ -25,10 +43,18 @@ PROFILE
     exit
 fi
 
-chmod +x bcon worker.py
+if [[ ${1:-} == installed ]]; then
+    ln -s /usr/bin/bcon bcon
+    mkdir -p .config/nvim/lua/plugins
+else
+    chmod +x bcon
+fi
+chmod +x worker.py
 mkdir -p images repo .config/lazygit .config/zellij
-sed -i 's|main = "DejaVu Sans Mono"|main = "/home/tester/mono.ttf"|' .config/bcon/config.toml
-if [[ ! -f comparison ]]; then
+if [[ ${1:-} != installed ]]; then
+    sed -i 's|main = "DejaVu Sans Mono"|main = "/home/tester/mono.ttf"|' .config/bcon/config.toml
+fi
+if [[ ! -f comparison && ${1:-} != installed ]]; then
     cat >>.config/bcon/config.toml <<'KEYS'
 [keybinds]
 previous_prompt = "ctrl+shift+pageup"

@@ -573,6 +573,8 @@ pub struct EmojiLoader {
     /// Font size (for strike index selection)
     target_size: u32,
     face_index: u32,
+    /// The v1 paint graph stays in the font until an atlas miss.
+    has_colrv1: bool,
     /// COLR layer map (base_glyph_id -> layer list)
     colr_layers: HashMap<u16, Vec<ColrLayer>>,
     /// CPAL color palette (RGBA)
@@ -643,6 +645,7 @@ impl EmojiLoader {
             face_index,
             cmap: HashMap::new(),
             target_size,
+            has_colrv1: false,
             colr_layers: HashMap::new(),
             cpal_colors: Vec::new(),
             fontdue_font: None,
@@ -718,30 +721,41 @@ impl EmojiLoader {
         if colr_offset > 0 && cpal_offset > 0 {
             loader.parse_cpal(data, cpal_offset);
             loader.parse_colr(data, colr_offset);
-            loader.fontdue_font = fontdue::Font::from_bytes(data, fontdue::FontSettings { collection_index: face_index, ..Default::default() }).ok();
+            loader.has_colrv1 = sigilbuzz::Face::parse_bytes(data, face_index)
+                .and_then(|face| face.colr())
+                .ok()
+                .flatten()
+                .is_some_and(|colr| colr.has_v1());
+            if !loader.colr_layers.is_empty() {
+                loader.fontdue_font = fontdue::Font::from_bytes(data, fontdue::FontSettings {
+                    collection_index: face_index, ..Default::default()
+                }).ok();
+            }
             info!(
-                "EmojiLoader: COLR/CPAL parsed, {} color glyphs, {} palette entries",
+                "EmojiLoader: COLRv1={}, {} v0 glyphs, {} palette entries",
+                loader.has_colrv1,
                 loader.colr_layers.len(),
                 loader.cpal_colors.len()
             );
         }
 
+        let no_color = loader.glyphs.is_empty() && loader.colr_layers.is_empty() && !loader.has_colrv1;
         // sbix/SVG not supported
-        if sbix_offset > 0 && loader.glyphs.is_empty() && loader.colr_layers.is_empty() {
+        if sbix_offset > 0 && no_color {
             warn!("EmojiLoader: this font uses sbix (Apple) format (not supported)");
         }
-        if svg_offset > 0 && loader.glyphs.is_empty() && loader.colr_layers.is_empty() {
+        if svg_offset > 0 && no_color {
             warn!("EmojiLoader: this font uses SVG format (not supported)");
         }
 
         // Fail if both CBDT and COLR are empty
-        if loader.glyphs.is_empty() && loader.colr_layers.is_empty() {
+        if no_color {
             warn!("EmojiLoader: no glyphs were loaded");
             return None;
         }
 
         info!(
-            "EmojiLoader: {} glyphs loaded, {} cmap entries",
+            "EmojiLoader: {} bitmaps indexed, {} cmap entries",
             loader.glyphs.len(),
             loader.cmap.len()
         );
@@ -1092,11 +1106,6 @@ impl EmojiLoader {
             version, num_base_glyphs, num_layer_records
         );
 
-        // COLRv1 is more complex, only v0 is supported
-        if version > 0 {
-            warn!("COLR: version {} not supported (v0 only)", version);
-        }
-
         // BaseGlyphRecord: glyph_id (u16), first_layer_idx (u16), num_layers (u16)
         for i in 0..num_base_glyphs {
             let record_offset = base_glyph_offset + i * 6;
@@ -1250,8 +1259,39 @@ impl EmojiLoader {
         self.decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
     }
 
+    fn has_v1_paint(&self, id: u16) -> bool {
+        self.has_colrv1 && sigilbuzz::Face::parse_bytes(&self.data, self.face_index)
+            .and_then(|face| face.colr())
+            .ok()
+            .flatten()
+            .is_some_and(|table| table.paint(id).is_some())
+    }
+
+    // Share the original bytes with rustybuzz and render only on atlas misses.
+    fn render_colrv1(&self, id: u16, size: f32) -> Option<EmojiGlyph> {
+        let face = sigilbuzz::Face::parse_bytes(&self.data, self.face_index).ok()?;
+        let mut pix = sigilbuzz_render::Rasterizer::new()
+            .rasterize_colrv1_glyph(&face, id, 0, size, &[])
+            .ok()?;
+        // The emoji shader expects straight RGBA, like the PNG decoder.
+        for pixel in pix.data.chunks_exact_mut(4) {
+            let a = u16::from(pixel[3]);
+            if a != 0 && a != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        Some(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data })
+    }
+
     /// Dynamically render and get COLR glyph
     pub fn get_colr_glyph(&self, glyph_id: u16, size: f32) -> Option<EmojiGlyph> {
+        if self.has_colrv1 {
+            if let Some(glyph) = self.render_colrv1(glyph_id, size) {
+                return Some(glyph);
+            }
+        }
         self.render_colr_glyph(glyph_id, size)
     }
 
@@ -1277,7 +1317,7 @@ impl EmojiLoader {
         if infos.len() == 1 {
             let glyph_id = infos[0].glyph_id as u16;
             let in_cbdt = self.glyphs.contains_key(&glyph_id);
-            let in_colr = self.colr_layers.contains_key(&glyph_id);
+            let in_colr = self.colr_layers.contains_key(&glyph_id) || self.has_v1_paint(glyph_id);
             trace!(
                 "  glyph_id={}, in_cbdt={}, in_colr={}",
                 glyph_id, in_cbdt, in_colr
@@ -1665,6 +1705,30 @@ impl EmojiAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
+    fn colrv1_emoji_and_sequences() {
+        let loader = EmojiLoader::load(std::env::var("BCON_COLRV1_FONT").unwrap(), 0, 20).unwrap();
+        assert!(loader.has_colrv1);
+        for emoji in ["😀", "🇯🇵", "❤️", "👩‍💻"] {
+            let id = loader.shape_grapheme(emoji).unwrap();
+            let glyph = loader.get_colr_glyph(id, 40.0).unwrap();
+            let color_pixels = glyph.data.chunks_exact(4)
+                .filter(|p| p[3] > 128 && p[0].abs_diff(p[2]) > 60)
+                .count();
+            assert!(color_pixels > 30, "{emoji}");
+        }
+
+        let mut atlas = EmojiAtlas::new(None);
+        atlas.loader = Some(loader);
+        let first = atlas.ensure_glyph('😀', 20).unwrap();
+        for _ in 0..100 {
+            let hit = atlas.ensure_glyph('😀', 20).unwrap();
+            assert_eq!((hit.uv_x, hit.uv_y), (first.uv_x, first.uv_y));
+            assert_eq!(atlas.glyphs.len(), 1);
+        }
+    }
 
     #[test]
     fn atlas_stages_only_populated_rows_and_clears_on_resize() {
