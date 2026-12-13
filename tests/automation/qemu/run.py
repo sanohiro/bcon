@@ -328,7 +328,7 @@ class Guest:
         for chord in TUI[name][1]:
             self.key(*chord.split("+"))
 
-    def case(self, name, *, kitty_size=(32, 24)):
+    def case(self, name):
         self.health()
         if name == "vt":
             for attempt in range(3):
@@ -500,7 +500,7 @@ class Guest:
                         reverse=True, minimum=350))
             self.shell("grep -q 'shm_open failed:' bcon.log")
         elif name in ("sixel", "kitty"):
-            self.expect(name, lambda im: image_bars(im, name, kitty_size=kitty_size))
+            self.expect(name, lambda im: image_bars(im, name))
         elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)
@@ -869,7 +869,7 @@ def virgl_environment(tmp, display):
 
 
 @contextmanager
-def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False):
+def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False, guest_cls=Guest):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -895,7 +895,7 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
             cmd.extend(["-audiodev", f"wav,id=av,path={artifacts}/audio.wav,out.frequency=48000",
                         "-device", "intel-hda", "-device", "hda-output,audiodev=av"])
         with (artifacts / "qemu.log").open("w") as log, subprocess.Popen(cmd, stderr=log, env=env) as vm:
-            guest = Guest(tmp, artifacts)
+            guest = guest_cls(tmp, artifacts)
             guest.virgl = virgl
             guest.vm = vm
             guest.display = display

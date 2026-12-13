@@ -2,10 +2,12 @@
 import hashlib
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from package_guest import check_console, cloud_seed
-from run import ROOT, HERE, machine
+from run import HERE, ROOT, Guest, image_bars, machine
+from screen import cell
 
 ARCH = ROOT / "work/arch"
 IMAGE = "Arch-Linux-x86_64-cloudimg.qcow2"
@@ -51,6 +53,48 @@ def prepare(cache):
         (tmp / "disk").rename(cache)
 
 
+class Aur171Guest(Guest):
+    """Record only reproduced 1.7.1 defects. All other failures stay fatal."""
+
+    def case(self, name):
+        self.regressions = []
+        super().case(name)
+        if self.regressions:
+            print(f"XFAIL AUR 1.7.1-1 {name}: " + ", ".join(self.regressions), flush=True)
+            return False
+        return True
+
+    def known_frame(self, label, frame):
+        if label == "kitty" and image_bars(frame, "kitty", kitty_size=(40, 40)):
+            return "32x24 image stretched to 40x40"
+        if label in ("edge-preedit", "edge-conversion"):
+            # Only the first wide character fits at column 99.
+            gray = frame.convert("L")
+            ref = self.font.kana if label == "edge-preedit" else self.font.japanese
+            # Use the same reverse-video tolerance as Font.find.
+            first = [cell(gray, x, 0) for x in (98, 99)]
+            distance = sum((a ^ b).bit_count() for a, b in zip(first, ref))
+            if (all(first) and not gray.crop((908, 8, 988, 28)).getbbox() and
+                    distance <= .52 * sum(x.bit_count() for x in ref[:2])):
+                return label + " clipped"
+        if label == "chafa" and frame.getbbox() == (8, 148, 18, 168):
+            if self.shell("grep -F 'Sixel image decode complete: 200x102' bcon.log || true"):
+                return "decoded Sixel missing from display"
+
+    def expect(self, label, condition):
+        start = time.monotonic()
+
+        def check(frame):
+            if condition(frame):
+                return True
+            if time.monotonic() - start >= 2 and (issue := self.known_frame(label, frame)):
+                self.regressions.append(issue)
+                return True
+            return False
+
+        super().expect(label, check)
+
+
 def check_package(guest):
     print(guest.shell("""set -e
 pacman -Q bcon mesa fontconfig
@@ -91,13 +135,13 @@ def check():
         artifacts.mkdir(exist_ok=True)
         print(f"Arch Linux ({variant})", flush=True)
         try:
-            with machine(artifacts, base=cache) as guest:
+            cls = Aur171Guest if variant == "aur" else Guest
+            with machine(artifacts, base=cache, guest_cls=cls) as guest:
                 if variant == "aur":
                     check_package(guest)
                 else:
                     install_checkout(guest)
-                check_console(guest, "arch", session_wrapper=variant == "checkout",
-                              legacy_kitty=variant == "aur")
+                check_console(guest, "arch", session_wrapper=variant == "checkout")
         except Exception as exc:
             exc.add_note(f"Arch {variant} artifacts: {artifacts}")
             failures.append(exc)

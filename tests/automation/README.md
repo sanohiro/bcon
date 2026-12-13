@@ -54,13 +54,17 @@ and test tools. Each run boots two independent offline overlays.
   configuration, then enables Japanese input in that file. The 1.7.1-1
   desktop wrapper still names /usr/local/bin/bcon. The test reports this
   known issue and uses the installed bcon directly for the getty login.
-  It also reports the old release's 40×40 scaling of a 32×24 Kitty image
-  separately and checks the image seam and deletion. The checkout must
-  preserve the original 32×24 pixels.
+  Three reproduced rendering failures are reported as `XFAIL` only when
+  the observed frame matches the pinned version's known behavior. These
+  are a 32×24 Kitty image stretched to 40×40, clipped IME composition at
+  column 99 and missing Chafa output after a successful Sixel decode.
+  Deletion, committed text and the rest of each test still run. Unexpected
+  failures stop that variant and make the command fail.
 - `work/arch/checkout/` tests the current release build and session files
   with the AUR install paths. The getty test invokes bcon-session to check
   that it launches the sibling binary. This exercises the wrapper on a VT.
-  GDM and SDDM are outside the scope of this test.
+  GDM and SDDM are outside the scope of this test. All rendering checks
+  are mandatory on the checkout.
 
 Both runs exercise service login, logout, reauthentication, Japanese
 conversion and the application screen checks. Inspect the screenshots and
