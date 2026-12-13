@@ -237,14 +237,18 @@ EOF
 
 ## Start bcon
 
+[`--init-config` options](configuration.md#generating-a-config-file---init-config) · [Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
+
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon` and use `--init-config=system,jp`.
+Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon`.
 
 **Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
 
 ```bash
+# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
+# Example  sudo bcon --init-config=system,vim,jp
 sudo bcon --init-config=system
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
@@ -271,10 +275,12 @@ The service starts each console login through the system login program. A split 
 <details>
 <summary><strong>Run bcon for your user only</strong></summary>
 
-Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
+Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Skip configuration generation if you already have a config.
 
 ```bash
-bcon --init-config=user      # or --init-config=user,jp
+# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
+# Example  bcon --init-config=user,emacs,jp
+bcon --init-config=user
 bcon
 ```
 
