@@ -1,0 +1,559 @@
+//! Optional KMS plane assignment. A failed test must never expose a partial frame.
+use super::{Device, DisplayConfig};
+use drm::control::{
+    atomic::AtomicModeReq, crtc, framebuffer, plane, property, AtomicCommitFlags as Flags,
+    Device as _, ResourceHandle,
+};
+use drm::{ClientCapability, Device as _, DriverCapability};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+type Prop = property::Handle;
+type Fb = framebuffer::Handle;
+
+fn properties(
+    device: &Device,
+    object: impl ResourceHandle,
+) -> io::Result<Vec<(String, Prop, u64)>> {
+    device
+        .get_properties(object)?
+        .into_iter()
+        .map(|(id, value)| {
+            Ok((
+                device
+                    .get_property(id)?
+                    .name()
+                    .to_string_lossy()
+                    .into_owned(),
+                id,
+                value,
+            ))
+        })
+        .collect()
+}
+
+fn lookup(props: &[(String, Prop, u64)], name: &str) -> Option<(Prop, u64)> {
+    props.iter().find(|p| p.0 == name).map(|p| (p.1, p.2))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Direct,
+    Above,
+    Below,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub layout: Layout,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct Plane {
+    id: plane::Handle,
+    fb: Prop,
+    input: Option<Prop>,
+    props: [Prop; 9],
+    argb: bool,
+    z: Option<u64>,
+}
+
+impl Plane {
+    fn new(info: &plane::Info, props: &[(String, Prop, u64)]) -> Option<Self> {
+        let id = |name| lookup(props, name).map(|p| p.0);
+        Some(Self {
+            id: info.handle(),
+            fb: id("FB_ID")?,
+            input: id("IN_FENCE_FD"),
+            props: [
+                id("CRTC_ID")?,
+                id("SRC_X")?,
+                id("SRC_Y")?,
+                id("SRC_W")?,
+                id("SRC_H")?,
+                id("CRTC_X")?,
+                id("CRTC_Y")?,
+                id("CRTC_W")?,
+                id("CRTC_H")?,
+            ],
+            argb: info.formats().contains(&(gbm::Format::Argb8888 as u32)),
+            z: lookup(props, "zpos").map(|p| p.1),
+        })
+    }
+
+    fn place(
+        &self,
+        req: &mut AtomicModeReq,
+        crtc: crtc::Handle,
+        fb: Fb,
+        rect: Region,
+        changed: bool,
+    ) {
+        let (w, h) = (u64::from(rect.width), u64::from(rect.height));
+        let values = [
+            u32::from(crtc) as u64,
+            0,
+            0,
+            w << 16,
+            h << 16,
+            rect.x as u64,
+            rect.y as u64,
+            w,
+            h,
+        ];
+        req.add_raw_property(self.id.into(), self.fb, u32::from(fb) as u64);
+        // KMS retains plane geometry until explicitly changed.
+        if !changed {
+            return;
+        }
+        for (prop, value) in self.props.into_iter().zip(values) {
+            req.add_raw_property(self.id.into(), prop, value);
+        }
+    }
+
+    fn disable(&self, req: &mut AtomicModeReq) {
+        req.add_raw_property(self.id.into(), self.fb, 0);
+        req.add_raw_property(self.id.into(), self.props[0], 0);
+    }
+}
+
+pub struct Atomic {
+    primary: Plane,
+    overlay: Option<Plane>,
+    crtc: crtc::Handle,
+    vrr: Option<(Prop, u64)>,
+    output: Option<Prop>,
+    active: Option<Region>,
+    initialized: bool,
+    rejected: Vec<Region>,
+}
+
+impl Atomic {
+    pub fn discover(device: &Device, config: &DisplayConfig) -> Option<Self> {
+        // drm-rs uses the event CRTC to identify the pending frame.
+        if device
+            .get_driver_capability(DriverCapability::CRTCInVBlankEvent)
+            .ok()?
+            == 0
+        {
+            return None;
+        }
+        device
+            .set_client_capability(ClientCapability::Atomic, true)
+            .ok()?;
+        let crtc = config.crtc_handle;
+        let mut primary = None;
+        let mut overlay = None;
+        for handle in device.plane_handles().ok()? {
+            let info = device.get_plane(handle).ok()?;
+            if !device
+                .resources()
+                .filter_crtcs(info.possible_crtcs())
+                .contains(&crtc)
+                || !info.formats().contains(&(gbm::Format::Xrgb8888 as u32))
+            {
+                continue;
+            }
+            let props = properties(device, handle).ok()?;
+            match lookup(&props, "type")?.1 {
+                1 if info.crtc() == Some(crtc) => primary = Plane::new(&info, &props),
+                0 if info.crtc().is_none()
+                    && overlay.is_none()
+                    && lookup(&props, "alpha").is_none_or(|p| p.1 == 65535)
+                    && lookup(&props, "rotation").is_none_or(|p| p.1 == 1)
+                    && lookup(&props, "pixel blend mode").is_none_or(|p| p.1 == 0) =>
+                {
+                    overlay = Plane::new(&info, &props);
+                }
+                _ => {}
+            }
+        }
+        let primary = primary?;
+        let overlay = overlay.filter(|p| p.z.zip(primary.z).is_none_or(|(a, b)| a > b));
+        let props = properties(device, crtc).ok()?;
+        let connector = properties(device, config.connector_handle).ok()?;
+        let vrr = if lookup(&connector, "vrr_capable").is_some_and(|p| p.1 == 1) {
+            lookup(&props, "VRR_ENABLED")
+        } else {
+            None
+        };
+        let output = lookup(&props, "OUT_FENCE_PTR").map(|p| p.0);
+        log::info!(
+            "KMS atomic: overlay={} VRR={} fences={}",
+            overlay.is_some(),
+            vrr.is_some(),
+            primary.input.is_some() && output.is_some()
+        );
+        Some(Self {
+            primary,
+            overlay,
+            crtc,
+            vrr,
+            output,
+            active: None,
+            initialized: false,
+            rejected: Vec::new(),
+        })
+    }
+
+    pub fn accepts(&self, region: Region) -> bool {
+        self.supports(region.layout) && !self.rejected.contains(&region)
+    }
+
+    fn record_failure(&mut self, region: Region, err: &io::Error) {
+        // Only cache layout errors from TEST_ONLY. Keep memory bounded even
+        // when a client sends a different image offset every frame.
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            if self.rejected.len() == 8 {
+                self.rejected.remove(0);
+            }
+            self.rejected.push(region);
+        }
+    }
+
+    fn supports(&self, layout: Layout) -> bool {
+        match layout {
+            Layout::Direct => true,
+            Layout::Above => self.overlay.is_some(),
+            Layout::Below => self.overlay.as_ref().is_some_and(|p| p.argb),
+        }
+    }
+
+    pub fn needed(&self) -> bool {
+        self.active.is_some() || self.vrr.is_some()
+    }
+
+    pub fn submit(
+        &mut self,
+        device: &Device,
+        config: &DisplayConfig,
+        base: Fb,
+        layer: Option<(Region, Fb)>,
+        fence: Option<&OwnedFd>,
+    ) -> io::Result<Option<OwnedFd>> {
+        let mut req = AtomicModeReq::new();
+        let region = layer.map(|v| v.0);
+        if region.is_some_and(|r| !self.accepts(r)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let changed = !self.initialized || region != self.active;
+        let mut rendered = &self.primary;
+        let mut primary = base;
+        if let Some((rect, video)) = layer {
+            match rect.layout {
+                Layout::Direct => primary = video,
+                Layout::Above => self
+                    .overlay
+                    .as_ref()
+                    .unwrap()
+                    .place(&mut req, self.crtc, video, rect, changed),
+                Layout::Below => {
+                    primary = video;
+                    rendered = self.overlay.as_ref().unwrap();
+                    rendered.place(
+                        &mut req,
+                        self.crtc,
+                        base,
+                        Region {
+                            x: 0,
+                            y: 0,
+                            width: config.width,
+                            height: config.height,
+                            ..rect
+                        },
+                        changed,
+                    );
+                }
+            }
+        }
+        if !uses_overlay(region) && uses_overlay(self.active) {
+            self.overlay.as_ref().unwrap().disable(&mut req);
+        }
+        req.add_raw_property(
+            self.primary.id.into(),
+            self.primary.fb,
+            u32::from(primary) as u64,
+        );
+        if !self.initialized {
+            if let Some((prop, _)) = self.vrr {
+                req.add_raw_property(self.crtc.into(), prop, 1);
+            }
+        }
+        if changed {
+            if let Err(err) = device.atomic_commit(Flags::TEST_ONLY, req.clone()) {
+                if let Some(region) = region {
+                    self.record_failure(region, &err);
+                }
+                return Err(err);
+            }
+        }
+        if let (Some(input), Some(fence)) = (rendered.input, fence) {
+            req.add_raw_property(rendered.id.into(), input, fence.as_raw_fd() as u64);
+        }
+        let release = self.commit(device, req)?;
+        if region != self.active {
+            log::info!(
+                "KMS layout {:?}, release fence={}",
+                region,
+                release.is_some()
+            );
+        }
+        self.active = region;
+        self.initialized = true;
+        Ok(release)
+    }
+
+    /// The image is still on screen. Only the new terminal BO needs a fence.
+    pub(super) fn update_terminal(
+        &self,
+        device: &Device,
+        region: Region,
+        fb: Fb,
+        fence: Option<&OwnedFd>,
+    ) -> io::Result<Option<OwnedFd>> {
+        if self.active != Some(region) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let plane = match region.layout {
+            Layout::Above => &self.primary,
+            Layout::Below => self.overlay.as_ref().ok_or(io::ErrorKind::Unsupported)?,
+            Layout::Direct => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let mut req = AtomicModeReq::new();
+        req.add_raw_property(plane.id.into(), plane.fb, u32::from(fb) as u64);
+        if let (Some(input), Some(fence)) = (plane.input, fence) {
+            req.add_raw_property(plane.id.into(), input, fence.as_raw_fd() as u64);
+        }
+        self.commit(device, req)
+    }
+
+    /// Change only the video FB. The terminal BO remains on the same
+    /// plane and has no new GPU writes or acquire fence.
+    pub(super) fn update_video(
+        &self,
+        device: &Device,
+        region: Region,
+        fb: Fb,
+    ) -> io::Result<Option<OwnedFd>> {
+        if self.active != Some(region) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let plane = match region.layout {
+            Layout::Above => self.overlay.as_ref().ok_or(io::ErrorKind::Unsupported)?,
+            Layout::Below => &self.primary,
+            Layout::Direct => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let mut req = AtomicModeReq::new();
+        req.add_raw_property(plane.id.into(), plane.fb, u32::from(fb) as u64);
+        self.commit(device, req)
+    }
+
+    fn commit(&self, device: &Device, mut req: AtomicModeReq) -> io::Result<Option<OwnedFd>> {
+        let mut out = -1i32;
+        if let Some(prop) = self.output {
+            req.add_raw_property(self.crtc.into(), prop, std::ptr::addr_of_mut!(out) as u64);
+        }
+        // The kernel copies the output descriptor into 'out' during the ioctl.
+        device.atomic_commit(Flags::NONBLOCK | Flags::PAGE_FLIP_EVENT, req)?;
+        // SAFETY: a nonnegative descriptor is newly installed by KMS.
+        let release = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
+
+        Ok(release)
+    }
+
+    pub fn restore(&mut self, device: &Device) -> io::Result<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let mut req = AtomicModeReq::new();
+        if uses_overlay(self.active) {
+            self.overlay.as_ref().unwrap().disable(&mut req);
+        }
+        if let Some((prop, saved)) = self.vrr {
+            req.add_raw_property(self.crtc.into(), prop, saved);
+        }
+        if uses_overlay(self.active) || self.vrr.is_some() {
+            device.atomic_commit(Flags::empty(), req)?;
+        }
+        self.active = None;
+        self.initialized = false;
+        Ok(())
+    }
+}
+
+fn uses_overlay(region: Option<Region>) -> bool {
+    matches!(
+        region.map(|r| r.layout),
+        Some(Layout::Above | Layout::Below)
+    )
+}
+
+#[test]
+#[ignore = "requires the disposable QEMU VKMS device"]
+fn vkms_plane_transitions() -> anyhow::Result<()> {
+    use drm::buffer::Buffer;
+    use std::os::fd::AsRawFd;
+    let device = Device::open("/dev/dri/card1")?;
+    assert_eq!(device.get_driver()?.name(), "vkms");
+    let config = DisplayConfig::auto_detect(&device)?;
+    let size = (config.width, config.height);
+    let background = device.create_dumb_buffer(size, gbm::Format::Xrgb8888, 32)?;
+    let mut video = super::video::Video::new(
+        &device,
+        &config,
+        Region {
+            layout: Layout::Direct,
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        },
+    )?;
+    assert!(video.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true)?);
+    let base = device.add_framebuffer(&background, 24, 32)?;
+    let alpha = device.add_framebuffer(&background, 32, 32)?;
+    let image = video.fb.handle();
+    super::set_crtc(&device, &config, base)?;
+    let mut kms = Atomic::discover(&device, &config).expect("atomic VKMS");
+    assert!(kms.vrr.is_none());
+    // VKMS has the CRTC property but no capable display. Inject only in
+    // this test to exercise property updates and restoration, not timing.
+    let vrr = lookup(&properties(&device, config.crtc_handle)?, "VRR_ENABLED").unwrap();
+    assert_eq!(vrr.1, 0);
+    kms.vrr = Some(vrr);
+    let overlay = kms.overlay.as_ref().unwrap().id;
+    let primary = kms.primary.id;
+    let dma = device.buffer_to_prime_fd(background.handle(), libc::O_CLOEXEC as u32)?;
+    let acquire = super::video::export_fence(&dma).expect("sync_file");
+    let mut second = super::video::Video::new(&device, &config, video.region)?;
+    assert!(second.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true)?);
+    for (layout, image) in [
+        (Some(Layout::Direct), image),
+        (Some(Layout::Above), image),
+        (Some(Layout::Above), second.fb.handle()),
+        (Some(Layout::Below), image),
+        (Some(Layout::Below), second.fb.handle()),
+        (None, image),
+        (Some(Layout::Above), image),
+    ] {
+        let region = layout.map(|layout| {
+            (
+                Region {
+                    layout,
+                    x: 0,
+                    y: 0,
+                    width: size.0,
+                    height: size.1,
+                },
+                image,
+            )
+        });
+        let fb = if layout == Some(Layout::Below) {
+            alpha
+        } else {
+            base
+        };
+        let release = kms
+            .submit(&device, &config, fb, region, Some(&acquire))?
+            .expect("release fence");
+        for fd in [release.as_raw_fd(), device.as_raw_fd()] {
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll receives one valid pollfd.
+            assert_eq!(unsafe { libc::poll(&mut p, 1, 2000) }, 1);
+            assert_ne!(p.revents & libc::POLLIN, 0);
+        }
+        assert!(device
+            .receive_events()?
+            .any(|e| matches!(e,drm::control::Event::PageFlip(f) if f.crtc == config.crtc_handle)));
+        let (low, high) = match layout {
+            Some(Layout::Above) => (base, Some(image)),
+            Some(Layout::Below) => (image, Some(alpha)),
+            Some(Layout::Direct) => (image, None),
+            None => (base, None),
+        };
+        assert_eq!(device.get_plane(primary)?.framebuffer(), Some(low));
+        assert_eq!(device.get_plane(overlay)?.framebuffer(), high);
+    }
+    // A rejected source rectangle must leave the previous overlay in place.
+    let invalid = Region {
+        layout: Layout::Above,
+        x: 0,
+        y: 0,
+        width: size.0 + 1,
+        height: size.1,
+    };
+    let err = kms
+        .submit(&device, &config, base, Some((invalid, image)), None)
+        .unwrap_err();
+    // Some kernels report insufficient plane space instead of EINVAL.
+    // Only EINVAL is stable enough to cache until a modeset.
+    assert_eq!(
+        kms.accepts(invalid),
+        err.raw_os_error() != Some(libc::EINVAL)
+    );
+    // Exercise the error policy independently of VKMS-specific errno values.
+    let mut invalid = invalid;
+    for offset in 1..=12 {
+        invalid.x = offset;
+        kms.record_failure(invalid, &io::Error::from_raw_os_error(libc::EBUSY));
+        assert!(kms.accepts(invalid));
+        kms.record_failure(invalid, &io::Error::from_raw_os_error(libc::EINVAL));
+        assert!(!kms.accepts(invalid));
+    }
+    assert_eq!(kms.rejected.len(), 8);
+    assert!(kms.accepts(Region { x: 1, ..invalid }));
+    assert!(!kms.accepts(Region { x: 11, ..invalid }));
+    assert!(kms.accepts(Region {
+        width: size.0,
+        ..invalid
+    }));
+    assert_eq!(device.get_plane(overlay)?.framebuffer(), Some(image));
+    let read_vrr = || -> io::Result<u64> {
+        Ok(
+            lookup(&properties(&device, config.crtc_handle)?, "VRR_ENABLED")
+                .unwrap()
+                .1,
+        )
+    };
+    assert_eq!(read_vrr()?, 1);
+    kms.restore(&device)?;
+    assert_eq!(read_vrr()?, 0);
+    assert_eq!(device.get_plane(overlay)?.framebuffer(), None);
+    assert!(Atomic::discover(&device, &config).unwrap().accepts(invalid));
+
+    // The guest's virtio card has GBM support. Repeated alpha views must
+    // reuse the same registration, and both IDs must retire with the BO.
+    let gpu = Device::open("/dev/dri/card0")?;
+    assert_eq!(gpu.get_driver()?.name(), "virtio_gpu");
+    let gbm = crate::gpu::GbmDevice::new(gpu.dup_fd()?)?;
+    let bo = gbm.device().create_buffer_object::<super::DrmFramebuffer>(
+        128,
+        64,
+        gbm::Format::Argb8888,
+        gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
+    )?;
+    let mut bo = bo;
+    let registration = super::DrmFramebuffer::from_bo(&gpu, &bo)?;
+    let primary = registration.handle();
+    bo.set_userdata(registration)?;
+    let alpha = super::DrmFramebuffer::alpha_view(&gpu, &bo)?;
+    assert_ne!(primary, alpha);
+    for _ in 0..100 {
+        assert_eq!(super::DrmFramebuffer::alpha_view(&gpu, &bo)?, alpha);
+    }
+    for handle in [primary, alpha] {
+        gpu.get_framebuffer(handle)?;
+    }
+    drop(bo);
+    for handle in [primary, alpha] {
+        assert!(gpu.get_framebuffer(handle).is_err());
+    }
+    Ok(())
+}

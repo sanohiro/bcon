@@ -341,6 +341,11 @@ pub struct KeybindConfig {
     /// Scroll down (default: "shift+pagedown")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub scroll_down: Vec<String>,
+    /// Scroll to OSC 133 prompts. Unbound so applications keep their keys.
+    #[serde(default, deserialize_with = "deserialize_keybind")]
+    pub previous_prompt: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_keybind")]
+    pub next_prompt: Vec<String>,
 
     // === Text selection (scrollback) ===
     /// Extend selection left (default: "shift+left")
@@ -741,6 +746,8 @@ impl KeybindConfig {
             font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
             font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
             font_reset: vec!["ctrl+0".to_string()],
+            previous_prompt: Vec::new(),
+            next_prompt: Vec::new(),
             scroll_up: vec!["shift+pageup".to_string()],
             scroll_down: vec!["shift+pagedown".to_string()],
             select_left: vec!["shift+left".to_string()],
@@ -786,6 +793,8 @@ impl KeybindConfig {
             font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
             font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
             font_reset: vec!["ctrl+0".to_string()],
+            previous_prompt: Vec::new(),
+            next_prompt: Vec::new(),
             scroll_up: vec!["alt+shift+v".to_string()],
             scroll_down: vec!["alt+shift+n".to_string()],
             select_left: vec!["shift+left".to_string()],
@@ -829,6 +838,8 @@ impl KeybindConfig {
             font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
             font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
             font_reset: vec!["ctrl+0".to_string()],
+            previous_prompt: Vec::new(),
+            next_prompt: Vec::new(),
             scroll_up: vec!["ctrl+shift+u".to_string()],
             scroll_down: vec!["ctrl+shift+d".to_string()],
             select_left: vec!["shift+left".to_string()],

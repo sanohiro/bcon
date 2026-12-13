@@ -58,7 +58,28 @@ pub fn is_emoji(c: char) -> bool {
 
 /// Whether `c` followed by VS16 (U+FE0F) is an emoji presentation sequence
 pub fn has_emoji_variation(c: char) -> bool {
-    in_table(EMOJI_VARIATION_BASES, c as u32)
+    // Use a small mask for the frequently encountered symbol block.
+    const MASK: [u64; 64] = {
+        let mut mask = [0; 64];
+        let mut i = 0;
+        while i < EMOJI_VARIATION_BASES.len() {
+            let (mut cp, end) = EMOJI_VARIATION_BASES[i];
+            while cp <= end {
+                if cp >= 0x2000 && cp < 0x3000 {
+                    mask[(cp - 0x2000) as usize / 64] |= 1 << (cp % 64);
+                }
+                cp += 1;
+            }
+            i += 1;
+        }
+        mask
+    };
+    let cp = c as u32;
+    if (0x2000..0x3000).contains(&cp) {
+        MASK[(cp - 0x2000) as usize / 64] & (1 << (cp % 64)) != 0
+    } else {
+        in_table(EMOJI_VARIATION_BASES, cp)
+    }
 }
 
 fn in_table(table: &[(u32, u32)], cp: u32) -> bool {
@@ -1329,7 +1350,7 @@ pub struct EmojiAtlas {
     glyphs: HashMap<u16, EmojiGlyphInfo>,
     sequences: HashMap<smol_str::SmolStr, Option<u16>>,
     full: bool,
-    dirty_rows: std::ops::Range<u32>,
+    damage: super::AtlasDamage,
     /// Texture width
     pub width: u32,
     /// Texture height
@@ -1379,7 +1400,7 @@ impl EmojiAtlas {
             texture_rows: 0,
             sequences: HashMap::new(),
             full: false,
-            dirty_rows: 0..0,
+            damage: Default::default(),
             glyphs: HashMap::new(),
             width,
             height,
@@ -1492,8 +1513,7 @@ impl EmojiAtlas {
             let dst = ((y as usize + row) * self.width as usize + x as usize) * 4;
             self.data[dst..dst + pixels.len()].copy_from_slice(pixels);
         }
-        if self.dirty_rows.is_empty() { self.dirty_rows = y..end; }
-        else { self.dirty_rows.end = self.dirty_rows.end.max(end); }
+        self.damage.add(x..x + w, y..end);
 
         // Register glyph info (width/height is logical size = drawing size)
         let info = EmojiGlyphInfo {
@@ -1569,20 +1589,14 @@ impl EmojiAtlas {
 
                 // SRGB8_ALPHA8: GPU automatically converts sRGB -> linear
                 // (no need for manual conversion in shader)
-                if new_texture || self.dirty_rows.end > self.texture_rows {
-                    self.texture_rows = super::texture_rows(self.dirty_rows.end, self.height);
-                    self.dirty_rows.start = 0;
+                if new_texture || self.damage.rows.end > self.texture_rows {
+                    self.texture_rows = super::texture_rows(self.damage.rows.end, self.height);
+                    self.damage.rows.start = 0;
+                    self.damage.cols = 0..self.width;
                     gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::SRGB8_ALPHA8 as i32, self.width as i32,
                         self.texture_rows as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
                 }
-                {
-                    let rows = self.dirty_rows.clone();
-                    let stride = self.width as usize * 4;
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, rows.start as i32, self.width as i32,
-                        rows.len() as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(&self.data[rows.start as usize * stride..rows.end as usize * stride]));
-                }
-                self.dirty_rows = 0..0;
+                std::mem::take(&mut self.damage).upload(gl, self.width, glow::RGBA, &self.data);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
         }
@@ -1615,7 +1629,10 @@ impl EmojiAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.dirty_rows = 0..(self.data.len() / (self.width as usize * 4)) as u32;
+        self.damage = super::AtlasDamage {
+            cols: 0..self.width,
+            rows: 0..(self.data.len() / (self.width as usize * 4)) as u32,
+        };
         self.dirty = !self.data.is_empty();
     }
 
@@ -1631,7 +1648,7 @@ impl EmojiAtlas {
     pub fn resize(&mut self, _new_cell_height: u32) {
         self.texture_rows = 0;
         self.full = false;
-        self.dirty_rows = 0..0;
+        self.damage = Default::default();
         // Clear cached glyphs
         self.glyphs.clear();
         // Clear atlas data
@@ -1657,8 +1674,11 @@ mod tests {
         atlas.add_glyph(1, pixel, 18).unwrap();
         assert_eq!(atlas.data.len(), 37 * atlas.width as usize * 4);
         assert_eq!(&atlas.data[..4], &[255, 0, 0, 255]);
+        assert_eq!(atlas.damage.cols, 0..36);
+        assert_eq!(atlas.damage.rows, 0..37);
         atlas.invalidate();
-        assert_eq!(atlas.dirty_rows, 0..37);
+        assert_eq!(atlas.damage.cols, 0..atlas.width);
+        assert_eq!(atlas.damage.rows, 0..37);
         atlas.resize(16);
         assert!(atlas.data.is_empty() && atlas.glyphs.is_empty());
         assert!(!atlas.dirty);

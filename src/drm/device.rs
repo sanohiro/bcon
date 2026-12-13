@@ -373,7 +373,7 @@ impl Device {
             let possible = encoder.possible_crtcs();
             let filtered = resources.filter_crtcs(possible);
 
-            for crtc_handle in filtered.into_iter().filter(|handle| !occupied.contains(handle)) {
+            if let Some(crtc_handle) = filtered.into_iter().find(|handle| !occupied.contains(handle)) {
                 let crtc = self.get_crtc(crtc_handle)?;
                 return Ok((crtc_handle, crtc));
             }

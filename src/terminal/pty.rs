@@ -108,10 +108,45 @@ fn login_command() -> Command {
     cmd
 }
 
+/// The socket bounds the backlog and applies backpressure only to this
+/// reader. Closing the receiving end interrupts both poll and write_all.
+fn relay_scroll(master: OwnedFd, mut tx: std::os::unix::net::UnixStream) {
+    use std::io::{Read, Write};
+    let mut fds = [
+        libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: tx.as_raw_fd(), events: 0, revents: 0 },
+    ];
+    let mut master = std::fs::File::from(master);
+    let mut buf = [0; 65536];
+    loop {
+        let mut n = 0;
+        while n < buf.len() {
+            match master.read(&mut buf[n..]) {
+                Ok(0) if n == 0 => return,
+                Ok(0) => break,
+                Ok(size) => n += size,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if n == 0 && err.kind() != io::ErrorKind::WouldBlock => return,
+                Err(_) => break,
+            }
+        }
+        if n != 0 {
+            if tx.write_all(&buf[..n]).is_err() { return; }
+            continue;
+        }
+        // A quiet period ends the burst. The next read can go straight
+        // to the PTY again. Both descriptors are owned for the whole poll.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) };
+        if ready <= 0 || fds[1].revents != 0 || fds[0].revents & libc::POLLIN == 0 { return; }
+    }
+}
+
 /// PTY management structure
 pub struct Pty {
     /// Master side file descriptor
     master: ManuallyDrop<OwnedFd>,
+    relay: Option<std::os::unix::net::UnixStream>,
+    short_reads: u8,
     /// Child process PID
     child_pid: Pid,
     reaped: std::cell::Cell<bool>,
@@ -268,6 +303,8 @@ impl Pty {
         );
         Ok(Self {
             master: ManuallyDrop::new(pty.master),
+            relay: None,
+            short_reads: 0,
             child_pid,
             reaped: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
@@ -275,16 +312,49 @@ impl Pty {
         })
     }
 
-    /// Non-blocking read from PTY
-    ///
-    /// Returns number of bytes read if data available.
-    /// Returns Ok(0) if no data.
-    pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        match nix::unistd::read(self.master.as_raw_fd(), buf) {
-            Ok(n) => Ok(n),
-            // Linux reports EIO while the PTY has no open slave.
-            Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EIO) => Ok(0),
-            Err(e) => Err(anyhow!("PTY read error: {}", e)),
+    pub fn output_fd(&self) -> RawFd {
+        self.relay.as_ref().map_or_else(|| self.master_fd(), AsRawFd::as_raw_fd)
+    }
+
+    /// Keep draining a burst of small writes while the main thread draws.
+    /// Large transfers and interactive output normally stay on the direct path.
+    pub fn start_scroll_reader(&mut self) {
+        if self.relay.is_some() || self.short_reads < 4 { return; }
+        self.short_reads = 0;
+        let start = || -> io::Result<_> {
+            let master = self.master.try_clone()?;
+            let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
+            rx.set_nonblocking(true)?;
+            std::thread::Builder::new().name("pty-scroll".into())
+                .spawn(move || relay_scroll(master, tx))?;
+            Ok(rx)
+        };
+        match start() {
+            Ok(rx) => self.relay = Some(rx),
+            Err(err) => log::debug!("Using direct PTY reads: {err}"),
+        }
+    }
+
+    /// Only one thread reads the master. EOF on the relay transfers ownership
+    /// back after the last queued byte, even if the child already exited.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        loop {
+            match nix::unistd::read(self.output_fd(), buf) {
+                Ok(0) if self.relay.is_some() => self.relay = None,
+                Ok(n) => {
+                    if self.relay.is_none() {
+                        self.short_reads = if n < 2048 && n < buf.len() {
+                            self.short_reads.saturating_add(1)
+                        } else { 0 };
+                    }
+                    return Ok(n);
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                // Linux reports EIO while the PTY has no open slave.
+                Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EIO) => return Ok(0),
+                Err(e) => return Err(anyhow!("PTY read error: {}", e)),
+            }
         }
     }
 
@@ -401,7 +471,7 @@ impl Pty {
     }
 
     pub fn unread_output(&self) -> bool {
-        fd_has_unread_bytes(self.master_fd())
+        self.relay.is_some() || fd_has_unread_bytes(self.master_fd())
     }
 
     /// Get the UID of the child process
@@ -485,21 +555,30 @@ impl Pty {
             return false;
         }
         let Some(group) = self.foreground_group() else { return false };
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{group}/status")) else { return false };
-        let Some(uids) = status.lines().find_map(|line| line.strip_prefix("Uid:")) else { return false };
-        let mut ids = uids.split_whitespace().take(2).filter_map(|id| id.parse::<u32>().ok());
-        ids.next() == Some(owner) && ids.next() == Some(owner)
+        Self::process_uids(group) == Some((owner, owner))
     }
 
-    /// Read the real UID of a process from /proc/<pid>/status
+    /// Read fresh credentials for each check. Linux puts Uid near the
+    /// beginning of status. Avoid a stat, heap buffer and EOF probe on
+    /// every key and IME reply. Missing or incomplete records fail closed.
+    fn process_uids(pid: i32) -> Option<(u32, u32)> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(format!("/proc/{pid}/status")).ok()?;
+        let mut buf = [0; 1024];
+        let n = file.read(&mut buf).ok()?;
+        Self::parse_uids(&buf[..n])
+    }
+
+    fn parse_uids(status: &[u8]) -> Option<(u32, u32)> {
+        let end = memchr::memrchr(b'\n', status)?;
+        let status = std::str::from_utf8(&status[..end]).ok()?;
+        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        let mut ids = line.split_ascii_whitespace();
+        Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
+    }
+
     fn uid_of_pid(pid: i32) -> Option<u32> {
-        let content = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
-        for line in content.lines() {
-            if line.starts_with("Uid:") {
-                return line.split_whitespace().nth(1)?.parse().ok();
-            }
-        }
-        None
+        Self::process_uids(pid).map(|(real, _)| real)
     }
 
     /// Get the home directory of the child process's owner
@@ -759,6 +838,118 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
+    #[test]
+    fn credentials_require_complete_real_and_effective_ids() {
+        assert_eq!(Pty::parse_uids(b"Name:\ttest\nUid:\t1000\t0\t0\t0\nGid:"), Some((1000, 0)));
+        assert_eq!(Pty::parse_uids(b"Uid: 1000 1000"), None);
+        assert_eq!(Pty::parse_uids(b"Uid: 1000 bad 1000 1000\n"), None);
+        assert_eq!(Pty::parse_uids(b"Uid: 1000\n"), None);
+        assert_eq!(
+            Pty::process_uids(std::process::id() as i32),
+            Some((Uid::current().as_raw(), Uid::effective().as_raw())),
+        );
+    }
+
+    #[test]
+    fn scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "head -c 131072 /dev/zero && printf tail"]);
+        let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        pty.short_reads = 4;
+        pty.start_scroll_reader();
+        assert_ne!(pty.output_fd(), pty.master_fd());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut out = Vec::new();
+        let mut buf = [0; 4096];
+        while pty.is_alive() || pty.unread_output() {
+            assert!(std::time::Instant::now() < deadline);
+            let n = pty.read(&mut buf)?;
+            if n == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out.len(), 131076);
+        assert!(out[..131072].iter().all(|&b| b == 0));
+        assert_eq!(&out[131072..], b"tail");
+        assert_eq!(pty.output_fd(), pty.master_fd());
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_reader_returns_to_direct_reads_and_preserves_input() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let slave = pair.slave.try_clone()?;
+        let mut pty = Pty::spawn_command(Command::new("true"), pair, "xterm", &[])?;
+        let mut buf = [0; 4096];
+        for i in 0..4 {
+            pty.start_scroll_reader();
+            assert_eq!(pty.output_fd(), pty.master_fd());
+            nix::unistd::write(slave.as_raw_fd(), &[b'a' + i])?;
+            let mut fd = libc::pollfd { fd: pty.output_fd(), events: libc::POLLIN, revents: 0 };
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+            assert_eq!(pty.read(&mut buf)?, 1);
+            assert_eq!(buf[0], b'a' + i);
+        }
+        pty.start_scroll_reader();
+        assert_ne!(pty.output_fd(), pty.master_fd());
+        let mut fd = libc::pollfd { fd: pty.output_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        assert_eq!(pty.read(&mut buf)?, 0);
+        assert_eq!(pty.output_fd(), pty.master_fd());
+        pty.write_all(b"input\n")?;
+        fd.fd = slave.as_raw_fd();
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        let n = nix::unistd::read(fd.fd, &mut buf)?;
+        assert_eq!(&buf[..n], b"input\n");
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_preserves_pending_bytes_and_frame_boundary() -> Result<()> {
+        let mut term = crate::terminal::Terminal::new(8, 3)?;
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let output = "\x1b[?2026hB\x1b[?2026lC";
+        let mut cmd = Command::new("printf");
+        cmd.arg(output);
+        term.pty = Pty::spawn_command(cmd, pair, "xterm-256color", &[])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !term.pty.unread_output() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        term.read_buf[..2].copy_from_slice(b"XA");
+        term.pending_output = 1..term.read_buf.len();
+        term.prefetch_pty();
+        assert_eq!(term.pending_output, 1..term.read_buf.len());
+        assert!(term.pty.unread_output());
+
+        term.pending_output = 1..2;
+        while term.pending_output.end < 2 + output.len() {
+            assert!(std::time::Instant::now() < deadline);
+            term.prefetch_pty();
+        }
+        assert_eq!(term.pending_output, 1..2 + output.len());
+        assert_eq!(term.grid.cursor_col, 0);
+        term.process_pty_output(4096)?;
+        assert!(term.grid.frame_complete);
+        assert_eq!(term.grid.cell(0, 0).ch(), 'A');
+        assert_eq!(term.grid.cell(0, 1).ch(), 'B');
+        term.prefetch_pty();
+        assert_eq!(term.process_pty_output(4096)?, 1);
+        assert_eq!(term.grid.cell(0, 2).ch(), 'C');
+        assert!(!term.has_buffered_output());
+        Ok(())
+    }
+
     /// Include terminal setup and exec, but time the first output separately.
     #[test]
     #[ignore = "launches a short-lived shell in a real PTY 110 times"]
@@ -774,7 +965,7 @@ mod tests {
             let mut shell = Command::new("/bin/sh");
             shell.args(["-c", "test -t 0 && test -t 1 && test -t 2 && printf ready"]);
             unsafe { shell.pre_exec(prepare_child_tty); }
-            let pty = Pty::spawn_command(shell, pair, "xterm-256color", &[])?;
+            let mut pty = Pty::spawn_command(shell, pair, "xterm-256color", &[])?;
             let spawned = start.elapsed();
             let mut marker = [0; 5];
             let mut n = 0;

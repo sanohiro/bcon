@@ -464,10 +464,10 @@ impl LcdTextRenderer {
         let gw = glyph.width as f32;
         let gh = glyph.height as f32;
 
-        let u0 = glyph.uv_x;
-        let v0 = glyph.uv_y;
-        let u1 = glyph.uv_x + glyph.uv_w;
-        let v1 = glyph.uv_y + glyph.uv_h;
+        let scale = 0.5 / crate::font::lcd_atlas::ATLAS_SIDE as f32;
+        let [u0, v0, uw, vh] = glyph.atlas.map(|v| f32::from(v) * scale);
+        let u1 = u0 + uw;
+        let v1 = v0 + vh;
 
         let [fr, fg_c, fb, fa] = fg;
         let [br, bg_c, bb] = bg;

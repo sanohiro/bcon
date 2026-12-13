@@ -1140,8 +1140,11 @@ impl<'a> Performer<'a> {
                 [] => "s0".into(),
                 pc => pc.iter().filter(|b| b"cpqs01234567".contains(b)).map(|&b| b as char).collect(),
             };
-            let response = format!("\x1b]52;{};{}{}", selection, base64_encode(text.as_bytes()), self.osc_st);
-            self.pty_response.extend_from_slice(response.as_bytes());
+            self.pty_response.extend_from_slice(b"\x1b]52;");
+            self.pty_response.extend_from_slice(selection.as_bytes());
+            self.pty_response.push(b';');
+            base64_simd::STANDARD.encode_append(text.as_bytes(), self.pty_response);
+            self.pty_response.extend_from_slice(self.osc_st.as_bytes());
         } else {
             // Data that is not base64 clears the selection (xterm). Valid
             // base64 that is not UTF-8 is ignored: the clipboard holds text.
@@ -1231,7 +1234,7 @@ impl<'a> Performer<'a> {
             "A" => {
                 // Prompt started (fresh line)
                 trace!("Shell integration: prompt started");
-                self.grid.shell.prompt_row = Some(self.grid.cursor_row);
+                self.grid.mark_prompt();
             }
             "B" => {
                 // Prompt ended, command input starts
@@ -1653,10 +1656,6 @@ fn hex_decode(input: &[u8]) -> Vec<u8> {
     output
 }
 
-// ========== Base64 encode/decode ==========
-
-const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// The OSC parameters from `from` on, joined again with `;`: titles, URIs
 /// and payloads may themselves contain `;`.
 fn osc_rest(params: &[&[u8]], from: usize) -> Vec<u8> {
@@ -1691,31 +1690,12 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    let mut output = String::with_capacity((input.len() + 2) / 3 * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        output.push(BASE64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        output.push(BASE64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            output.push(BASE64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            output.push('=');
-        }
-        if chunk.len() > 2 {
-            output.push(BASE64_TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            output.push('=');
-        }
-    }
-    output
-}
-
 fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(decoded) = base64_simd::STANDARD.decode_to_vec(input) {
+        return Some(decoded);
+    }
+    // Preserve the existing treatment of whitespace and missing or
+    // noncanonical padding in OSC 52 and OSC 99 payloads.
     let mut output = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;

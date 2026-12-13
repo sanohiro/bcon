@@ -1,30 +1,79 @@
 //! Ownership of the displayed framebuffer and the one queued for the next vblank.
 
+use super::atomic::{Atomic, Layout, Region};
+use super::video::{read_fence, Video};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use crate::pane::PaneId;
 use anyhow::Result;
-use drm::control::{crtc, Device as _, Event, PageFlipFlags};
+use drm::control::{crtc, framebuffer, Device as _, Event, PageFlipFlags};
 use log::warn;
 
 use super::{set_crtc, Device, DisplayConfig, DrmFramebuffer};
 
 pub struct Frame {
-    // Fields drop in declaration order: remove the FB before returning its BO to GBM.
-    fb: DrmFramebuffer,
-    _bo: gbm::BufferObject<std::fs::File>,
+    fb: framebuffer::Handle,
+    // Keep the buffer locked until a later flip retires it.
+    bo: Option<gbm::BufferObject<DrmFramebuffer>>,
+    video: Option<Video>,
+    owner: Option<PaneId>,
 }
 
 impl Frame {
-    pub fn new(device: &Device, bo: gbm::BufferObject<std::fs::File>) -> Result<Self> {
+    pub fn new(device: &Device, mut bo: gbm::BufferObject<DrmFramebuffer>) -> Result<Self> {
+        // GBM can return the same buffer on later swaps. Attach the DRM
+        // registration to the BO itself so destruction also removes the FB,
+        // even if a new BO later gets the same numeric GEM handle.
+        let fb = if let Some(cached) = bo.userdata()? {
+            cached.handle()
+        } else {
+            let registration = DrmFramebuffer::from_bo(device, &bo)?;
+            let handle = registration.handle();
+            bo.set_userdata(registration)?;
+            handle
+        };
         Ok(Self {
-            fb: DrmFramebuffer::from_bo(device, &bo)?,
-            _bo: bo,
+            fb,
+            bo: Some(bo),
+            video: None,
+            owner: None,
         })
+    }
+
+    pub fn direct(video: Video) -> Self {
+        Self {
+            fb: video.fb.handle(),
+            bo: None,
+            video: Some(video),
+            owner: None,
+        }
+    }
+
+    pub fn attach(&mut self, device: &Device, video: Video, owner: PaneId) -> Result<()> {
+        self.set_terminal_format(device, video.region)?;
+        self.video = Some(video);
+        self.owner = Some(owner);
+        Ok(())
+    }
+
+    fn set_terminal_format(&mut self, device: &Device, region: Region) -> Result<()> {
+        if region.layout == Layout::Below {
+            // The terminal surface is ARGB. Legacy primary scanout ignores
+            // its alpha, so register a distinct view for the foreground.
+            let bo = self
+                .bo
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing foreground buffer"))?;
+            self.fb = DrmFramebuffer::alpha_view(device, bo)?;
+        }
+        Ok(())
     }
 }
 
 struct Pending {
     frame: Frame,
+    release: Option<OwnedFd>,
     crtc: crtc::Handle,
     deadline: Instant,
 }
@@ -36,6 +85,10 @@ const MAX_FLIP_TIMEOUTS: u32 = 3;
 
 pub struct Scanout {
     current: Option<Frame>,
+    atomic: Option<Atomic>,
+    spare: Option<Video>,
+    retry: Option<(Region, Instant)>,
+    stranded: Option<Frame>,
     pending: Option<Pending>,
     modeset: bool,
     legacy: bool,
@@ -50,6 +103,10 @@ impl Scanout {
     pub fn new() -> Self {
         Self {
             current: None,
+            atomic: None,
+            spare: None,
+            retry: None,
+            stranded: None,
             pending: None,
             modeset: true,
             legacy: false,
@@ -58,12 +115,191 @@ impl Scanout {
         }
     }
 
+    pub fn showing_video(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.frame.video.is_some())
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.stranded.is_some()
+    }
+
     pub fn require_modeset(&mut self) {
         self.modeset = true;
     }
 
+    pub fn reset(&mut self, device: &Device) {
+        if let Some(atomic) = &mut self.atomic {
+            if let Err(err) = atomic.restore(device) {
+                warn!("Could not restore KMS properties: {err}");
+            }
+        }
+        self.atomic = None;
+        self.spare = None;
+        self.retry = None;
+        self.require_modeset();
+    }
+
+    pub fn prepare(
+        &mut self,
+        device: &Device,
+        config: &DisplayConfig,
+        region: Region,
+        pixels: &[u8],
+    ) -> Option<Video> {
+        if self.modeset
+            || self.legacy
+            || self.flips_resume_at.is_some()
+            || self
+                .retry
+                .is_some_and(|(r, until)| r == region && Instant::now() < until)
+            || !self.atomic.as_ref()?.accepts(region)
+        {
+            return None;
+        }
+        let spare = self.spare.take().filter(|v| v.region == region);
+        let fresh = spare.is_none();
+        let result = (|| -> Result<_> {
+            let mut video = match spare {
+                Some(spare) => spare,
+                None => Video::new(device, config, region)?,
+            };
+            if !video.upload(pixels, fresh)? {
+                self.spare = Some(video);
+                return Ok(None);
+            }
+            Ok(Some(video))
+        })();
+        match result {
+            Ok(frame) => frame,
+            Err(err) => {
+                log::debug!("KMS image buffer unavailable: {err}");
+                self.reject(region);
+                None
+            }
+        }
+    }
+
+    pub fn reject(&mut self, region: Region) {
+        // An allocation failure, lost master or busy CRTC can be transient.
+        // Only a failed atomic layout test can blacklist a region for the mode.
+        self.retry = Some((region, Instant::now() + Duration::from_millis(100)));
+        self.spare = None;
+    }
+
+    fn retire(&mut self) {
+        let Some(next) = self.pending.take() else {
+            return;
+        };
+        // Only after completion may the CPU overwrite a displayed image.
+        // A terminal-only update already transferred its video to next.
+        let retired = self.current.take().and_then(|f| f.video);
+        self.spare = retired.or_else(|| self.spare.take()).filter(|v| {
+            next.frame
+                .video
+                .as_ref()
+                .is_some_and(|n| n.region == v.region)
+        });
+        self.current = Some(next.frame);
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|p| p.deadline)
+    }
+
+    pub fn can_reuse_terminal(&self, owner: PaneId, region: Region) -> bool {
+        !self.modeset
+            && !self.legacy
+            && self.flips_resume_at.is_none()
+            && self.pending.is_none()
+            && self.atomic.is_some()
+            && self.current.as_ref().is_some_and(|f| {
+                f.bo.is_some()
+                    && f.owner == Some(owner)
+                    && f.video.as_ref().is_some_and(|v| v.region == region)
+            })
+    }
+
+    pub fn can_reuse_video(&self, owner: PaneId, region: Region, source: (u64, u32)) -> bool {
+        self.can_reuse_terminal(owner, region)
+            && !self
+                .retry
+                .is_some_and(|(r, until)| r == region && Instant::now() < until)
+            && self
+                .current
+                .as_ref()
+                .and_then(|f| f.video.as_ref())
+                .and_then(|v| v.source)
+                == Some(source)
+    }
+
+    pub fn update_terminal(
+        &mut self,
+        device: &Device,
+        config: &DisplayConfig,
+        mut frame: Frame,
+        owner: PaneId,
+        region: Region,
+        source: (u64, u32),
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.can_reuse_video(owner, region, source),
+            "video plane changed"
+        );
+        frame.set_terminal_format(device, region)?;
+        let fence = frame.bo.as_ref().and_then(read_fence);
+        let release = self.atomic.as_ref().unwrap().update_terminal(
+            device,
+            region,
+            frame.fb,
+            fence.as_ref(),
+        )?;
+        // The previous frame must retain ownership on commit failure.
+        frame.video = self.current.as_mut().unwrap().video.take();
+        frame.owner = Some(owner);
+        self.pending = Some(Pending {
+            frame,
+            release,
+            crtc: config.crtc_handle,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        Ok(())
+    }
+
+    pub fn update_video(
+        &mut self,
+        device: &Device,
+        config: &DisplayConfig,
+        video: Video,
+        owner: PaneId,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.can_reuse_terminal(owner, video.region),
+            "terminal plane changed"
+        );
+        let release =
+            self.atomic
+                .as_ref()
+                .unwrap()
+                .update_video(device, video.region, video.fb.handle())?;
+        // Transfer the lock only after acceptance. Both the displayed and
+        // pending frames reference this BO. The pending frame keeps it
+        // alive even if the event is lost and a modeset becomes necessary.
+        let current = self.current.as_mut().unwrap();
+        let frame = Frame {
+            fb: current.fb,
+            bo: current.bo.take(),
+            owner: current.owner,
+            video: Some(video),
+        };
+        self.pending = Some(Pending {
+            frame,
+            release,
+            crtc: config.crtc_handle,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        Ok(())
     }
 
     /// Called only when there is room to submit another frame.
@@ -74,15 +310,39 @@ impl Scanout {
             discard_events(device);
         }
         if !self.modeset && !self.legacy && self.flips_resume_at.is_none() {
-            match device.page_flip(
-                config.crtc_handle,
-                frame.fb.handle(),
-                PageFlipFlags::EVENT,
-                None,
-            ) {
+            let layer = frame.video.as_ref().map(|v| (v.region, v.fb.handle()));
+            if let Some(atomic) = self
+                .atomic
+                .as_mut()
+                .filter(|a| layer.is_some() || a.needed())
+            {
+                let fence = frame.bo.as_ref().and_then(read_fence);
+                match atomic.submit(device, config, frame.fb, layer, fence.as_ref()) {
+                    Ok(release) => {
+                        self.pending = Some(Pending {
+                            frame,
+                            release,
+                            crtc: config.crtc_handle,
+                            deadline: Instant::now() + Duration::from_secs(1),
+                        });
+                        return Ok(());
+                    }
+                    // The GL surface omits the promoted image. Leave the old
+                    // frame visible and ask the caller for full composition.
+                    Err(e) if layer.is_some() => return Err(e.into()),
+                    Err(e) => {
+                        warn!("Atomic presentation unavailable ({e}), restoring page flips");
+                        atomic.restore(device)?;
+                        self.atomic = None;
+                    }
+                }
+            }
+            anyhow::ensure!(layer.is_none(), "image plane no longer available");
+            match device.page_flip(config.crtc_handle, frame.fb, PageFlipFlags::EVENT, None) {
                 Ok(()) => {
                     self.pending = Some(Pending {
                         frame,
+                        release: None,
                         crtc: config.crtc_handle,
                         deadline: Instant::now() + Duration::from_secs(1),
                     });
@@ -106,7 +366,20 @@ impl Scanout {
                 Err(e) => return Err(e.into()),
             }
         }
-        set_crtc(device, config, &frame.fb)?;
+        anyhow::ensure!(
+            frame.video.is_none(),
+            "image plane requires atomic presentation"
+        );
+        if let Some(atomic) = self.atomic.as_mut() {
+            atomic.restore(device)?;
+        }
+        set_crtc(device, config, frame.fb)?;
+        self.stranded = None;
+        if self.modeset {
+            self.atomic = Atomic::discover(device, config);
+        }
+        self.spare = None;
+        self.retry = None;
         self.current = Some(frame);
         self.modeset = false;
         Ok(())
@@ -131,10 +404,12 @@ impl Scanout {
         // SAFETY: `pfd` is a valid pollfd for the duration of the call, nfds is 1.
         if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
             if let Ok(mut events) = device.receive_events() {
-                if events
-                    .any(|event| matches!(event, Event::PageFlip(ev) if ev.crtc == pending.crtc))
-                {
-                    self.current = self.pending.take().map(|p| p.frame);
+                if let Some(flip) = events.find_map(|event| match event {
+                    Event::PageFlip(ev) if ev.crtc == pending.crtc => Some(ev),
+                    _ => None,
+                }) {
+                    crate::latency::drm_flip(flip.frame, flip.duration);
+                    self.retire();
                     // Only consecutive timeouts give flips up for good.
                     self.flip_timeouts = 0;
                     return;
@@ -150,12 +425,35 @@ impl Scanout {
             if !self.legacy && self.flips_resume_at.is_none() {
                 warn!("DRM page flip completion timed out, recovering with a modeset");
             }
+            // An explicit release fence is independent confirmation of
+            // completion when the vblank event was lost. Keep late events
+            // quarantined just as for a modeset recovery.
+            let completed = pending.release.as_ref().is_some_and(|f| {
+                let mut poll = libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: the release fd and pollfd live for the duration of poll.
+                unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLIN != 0 }
+            });
             // A late event cannot acknowledge a different buffer while we stop
             // queueing flips. Keep both buffers alive if recovery itself fails.
             self.flip_timed_out();
+            if completed {
+                self.retire();
+                return;
+            }
             let Some(pending) = &self.pending else { return };
-            if set_crtc(device, config, &pending.frame.fb).is_ok() {
-                self.current = self.pending.take().map(|p| p.frame);
+            if pending.frame.video.is_some() {
+                // A single legacy modeset cannot reproduce a multi-plane
+                // frame. Keep buffers locked until the next full modeset.
+                self.modeset = true;
+                self.stranded = self.pending.take().map(|p| p.frame);
+                return;
+            }
+            if set_crtc(device, config, pending.frame.fb).is_ok() {
+                self.retire();
                 self.modeset = false;
             }
         }
@@ -184,7 +482,11 @@ impl Scanout {
 /// for the new flip; drm-rs fixes `user_data` to the CRTC id, so events
 /// cannot be told apart more precisely.
 fn discard_events(device: &Device) {
-    let mut pfd = libc::pollfd { fd: device.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut pfd = libc::pollfd {
+        fd: device.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     // SAFETY: `pfd` is a valid pollfd for the duration of the call, nfds is 1.
     while unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
         match device.receive_events() {
@@ -192,4 +494,167 @@ fn discard_events(device: &Device) {
             Err(_) => break,
         }
     }
+}
+
+#[test]
+#[ignore = "requires the disposable QEMU VKMS device"]
+fn vkms_video_reuse() -> Result<()> {
+    use drm::Device as _;
+    let device = Device::open("/dev/dri/card1")?;
+    assert_eq!(device.get_driver()?.name(), "vkms");
+    let config = DisplayConfig::auto_detect(&device)?;
+    let gbm = crate::gpu::GbmDevice::new(device.dup_fd()?)?;
+    use glow::HasContext;
+    let gbm_surface = crate::gpu::GbmSurface::new(gbm.device(), config.width, config.height)?;
+    let egl = crate::gpu::EglContext::new(gbm.device(), gbm_surface.surface())?;
+    let renderer = crate::gpu::GlRenderer::new(&egl)?;
+    let gl = renderer.gl();
+    // The benchmark uses a solid terminal surface so redraw includes
+    // the clear, optional cutout, EGL swap, GBM lock and KMS submission.
+    let surface = |below: Option<Region>| -> Result<Frame> {
+        // SAFETY: the EGL window is current for the duration of the test.
+        unsafe {
+            gl.clear_color(0.2, 0.4, 0.6, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        if let Some(region) = below {
+            super::video::cutout(gl, region, config.height);
+        }
+        egl.swap_buffers()?;
+        Frame::new(&device, gbm_surface.lock_front_buffer()?)
+    };
+    let finish = |scanout: &mut Scanout| {
+        let end = Instant::now() + Duration::from_secs(2);
+        while scanout.pending.is_some() {
+            assert!(Instant::now() < end);
+            scanout.dispatch(&device, &config, || true);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(scanout.flip_timeouts, 0);
+    };
+    let owner = PaneId(1);
+    let mut scanout = Scanout::new();
+    scanout.present(&device, &config, surface(None)?)?;
+    let mut pixels = vec![255; (config.width - 64) as usize * (config.height - 64) as usize * 4];
+    for layout in [Layout::Above, Layout::Below] {
+        let region = Region {
+            layout,
+            x: 32,
+            y: 32,
+            width: config.width - 64,
+            height: config.height - 64,
+        };
+        let hole = (layout == Layout::Below).then_some(region);
+        assert!(!scanout.can_reuse_terminal(owner, region));
+        let mut frame = surface(hole)?;
+        frame.attach(
+            &device,
+            scanout.prepare(&device, &config, region, &pixels).unwrap(),
+            owner,
+        )?;
+        scanout.present(&device, &config, frame)?;
+        finish(&mut scanout);
+        assert!(!scanout.can_reuse_terminal(PaneId(2), region));
+        assert!(!scanout.can_reuse_terminal(owner, Region { x: 1, ..region }));
+        let mut samples = [Vec::new(), Vec::new()];
+        for reuse in [false, true, true, false] {
+            for _ in 0..8 {
+                assert!(scanout.can_reuse_terminal(owner, region));
+                let old = scanout.current.as_ref().unwrap().fb;
+                pixels[0] ^= 255;
+                let next = scanout.prepare(&device, &config, region, &pixels).unwrap();
+                let image = next.fb.handle();
+                // Exclude common video preparation and vblank wait.
+                let start = Instant::now();
+                if reuse {
+                    scanout.update_video(&device, &config, next, owner)?;
+                } else {
+                    let mut redraw = surface(hole)?;
+                    redraw.attach(&device, next, owner)?;
+                    scanout.present(&device, &config, redraw)?;
+                }
+                samples[reuse as usize].push(start.elapsed().as_micros());
+                assert!(!scanout.can_reuse_terminal(owner, region));
+                finish(&mut scanout);
+                let displayed = scanout.current.as_ref().unwrap();
+                assert!(displayed.bo.is_some());
+                assert_eq!(displayed.fb == old, reuse);
+                let ids: Vec<_> = device
+                    .plane_handles()?
+                    .into_iter()
+                    .filter_map(|plane| device.get_plane(plane).unwrap().framebuffer())
+                    .collect();
+                assert!(ids.contains(&displayed.fb) && ids.contains(&image));
+            }
+        }
+        let median = samples.map(|mut times| {
+            times.sort_unstable();
+            (times[7] + times[8]) as f64 / 2.0
+        });
+        eprintln!(
+            "KMS {layout:?} {}x{} median us: redraw {}, reuse {}",
+            config.width, config.height, median[0], median[1]
+        );
+        // Include upload for the text-only comparison. Both sides render
+        // and lock the same foreground before the timer starts.
+        let key = (5, 0);
+        let mut samples = [Vec::new(), Vec::new()];
+        for reuse in [false, true, true, false] {
+            for _ in 0..8 {
+                let mut redraw = surface(hole)?;
+                let image = scanout
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .video
+                    .as_ref()
+                    .unwrap()
+                    .fb
+                    .handle();
+                let start = Instant::now();
+                if reuse {
+                    scanout.update_terminal(&device, &config, redraw, owner, region, key)?;
+                } else {
+                    let mut video = scanout.prepare(&device, &config, region, &pixels).unwrap();
+                    video.source = Some(key);
+                    redraw.attach(&device, video, owner)?;
+                    scanout.present(&device, &config, redraw)?;
+                }
+                samples[reuse as usize].push(start.elapsed().as_micros());
+                finish(&mut scanout);
+                assert!(scanout.can_reuse_video(owner, region, key));
+                assert!(!scanout.can_reuse_video(owner, region, (5, 1)));
+                assert!(!scanout.can_reuse_video(owner, region, (6, 0)));
+                assert_eq!(
+                    image
+                        == scanout
+                            .current
+                            .as_ref()
+                            .unwrap()
+                            .video
+                            .as_ref()
+                            .unwrap()
+                            .fb
+                            .handle(),
+                    reuse
+                );
+                assert!(scanout.spare.is_some());
+            }
+        }
+        let median = samples.map(|mut times| {
+            times.sort_unstable();
+            (times[7] + times[8]) as f64 / 2.0
+        });
+        eprintln!(
+            "KMS {layout:?} text-only median us: upload {}, reuse {}",
+            median[0], median[1]
+        );
+        scanout.reject(region);
+        assert!(!scanout.can_reuse_video(owner, region, key));
+    }
+    scanout.present(&device, &config, surface(None)?)?;
+    finish(&mut scanout);
+    assert!(scanout.current.as_ref().unwrap().video.is_none());
+    scanout.reset(&device);
+    Ok(())
 }

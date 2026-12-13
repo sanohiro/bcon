@@ -224,7 +224,7 @@ pub struct CandidateState {
 /// Preedit segment
 pub struct PreeditSegment {
     pub text: String,
-    /// 0=normal, 1=highlighted (conversion target)
+    /// Fcitx format flags, including 16 for the conversion target
     pub format: i32,
 }
 
@@ -246,9 +246,129 @@ impl PreeditState {
     }
 
     /// Return full preedit text
-    #[allow(dead_code)]
-    pub fn text(&self) -> String {
-        self.segments.iter().map(|s| s.text.as_str()).collect()
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        match self.segments.as_slice() {
+            [] => Cow::Borrowed(""),
+            [segment] => Cow::Borrowed(&segment.text),
+            segments => Cow::Owned(segments.iter().map(|s| s.text.as_str()).collect()),
+        }
+    }
+}
+
+pub struct PreeditGlyph<'a> {
+    pub text: &'a str,
+    pub highlighted: bool,
+    pub width: usize,
+}
+
+pub struct PreeditLine<'a> {
+    pub start: usize,
+    pub width: usize,
+    pub caret: usize,
+    pub glyphs: Vec<PreeditGlyph<'a>>,
+}
+
+impl PreeditState {
+    /// Fit complete clusters in the active pane. Fcitx reports a byte offset
+    /// into the original concatenated UTF-8 string, before normalization.
+    pub fn layout<'a>(&self, text: &'a str, column: usize, columns: usize) -> PreeditLine<'a> {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let budget = columns.saturating_sub(1);
+        let cursor = usize::try_from(self.cursor).unwrap_or(text.len()).min(text.len());
+        let mut segments = self.segments.iter();
+        let (mut boundary, mut highlighted) = (0, false);
+        let mut glyphs = Vec::new();
+        let mut caret = 0;
+        for (byte, cluster) in text.grapheme_indices(true) {
+            while boundary <= byte {
+                let Some(segment) = segments.next() else { break };
+                boundary += segment.text.len();
+                highlighted = segment.format & 16 != 0;
+            }
+            let width = cluster.width();
+            if width == 0 { continue; }
+            if byte + cluster.len() <= cursor { caret += 1; }
+            glyphs.push(PreeditGlyph { text: cluster, highlighted, width });
+        }
+        // Keep the cluster under the caret visible, then fill to its left.
+        let mut first = caret;
+        let mut width = glyphs.get(caret).map_or(0, |g| g.width.min(budget));
+        while first > 0 && width + glyphs[first - 1].width <= budget {
+            first -= 1;
+            width += glyphs[first].width;
+        }
+        glyphs.drain(..first);
+        width = 0;
+        let mut offset = 0;
+        for (i, glyph) in glyphs.iter().enumerate() {
+            if width + glyph.width > budget {
+                glyphs.truncate(i);
+                break;
+            }
+            width += glyph.width;
+            if i < caret - first { offset = width; }
+        }
+        let start = column.min(budget - width);
+        PreeditLine { start, width, caret: start + offset, glyphs }
+    }
+}
+
+#[cfg(test)]
+mod preedit_tests {
+    use super::*;
+
+    #[test]
+    fn preedit_keeps_joined_emoji_intact_across_segments() {
+        for emoji in ["👩‍💻", "🇯🇵", "👍🏽", "❤️"] {
+            let (head, tail) = emoji.split_at(emoji.chars().next().unwrap().len_utf8());
+            let mut state = PreeditState {
+                segments: vec![
+                    PreeditSegment { text: format!("a{head}"), format: 16 },
+                    PreeditSegment { text: format!("{tail}b"), format: 0 },
+                ],
+                cursor: (1 + head.len()) as i32,
+            };
+            let text = state.text().into_owned();
+            let line = state.layout(&text, 8, 3);
+            assert_eq!((line.start, line.width, line.caret), (0, 2, 0));
+            assert_eq!(line.glyphs.len(), 1);
+            assert_eq!(line.glyphs[0].text, emoji);
+            assert!(line.glyphs[0].highlighted);
+            state.cursor = (1 + emoji.len()) as i32;
+            let line = state.layout(&text, 8, 4);
+            assert_eq!((line.start, line.width, line.caret), (0, 3, 2));
+            assert_eq!(line.glyphs[0].text, emoji);
+            assert!(!line.glyphs[1].highlighted);
+        }
+    }
+
+    #[test]
+    fn composition_fits_next_to_caret_and_keeps_clusters_whole() {
+        let mut state = PreeditState {
+            segments: vec![
+                PreeditSegment { text: "にほ".into(), format: 0 },
+                PreeditSegment { text: "んご".into(), format: 16 },
+            ],
+            cursor: 12,
+        };
+        let text = state.text().into_owned();
+        let line = state.layout(&text, 98, 100);
+        assert_eq!((line.start, line.width, line.caret), (91, 8, 99));
+        assert!(!line.glyphs[1].highlighted && line.glyphs[2].highlighted);
+        let line = state.layout(&text, 9, 5);
+        assert_eq!(line.glyphs[0].text, "ん");
+        assert_eq!(line.caret, 4);
+        state.cursor = 3;
+        let line = state.layout(&text, 9, 5);
+        assert_eq!((line.caret, line.glyphs[1].text), (2, "ほ"));
+        state.segments[0].text = "か".into();
+        state.segments[1].text = "\u{3099}字".into();
+        let text = state.text();
+        let line = state.layout(&text, 0, 3);
+        assert_eq!((line.caret, line.glyphs[0].text), (0, "か\u{3099}"));
+        assert!(state.layout(&text, 1, 1).glyphs.is_empty());
     }
 }
 
@@ -380,7 +500,7 @@ impl ImeClient {
     ///
     /// Returns Err if fcitx5 is not running or D-Bus connection fails.
     /// 3 second timeout.
-    pub fn try_new(address: Option<String>) -> Result<Self> {
+    fn try_new(endpoint: Endpoint) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<ImeEvent>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (key_tx, key_rx) = tokio::sync::mpsc::channel::<RawKeyEvent>(64);
@@ -397,7 +517,7 @@ impl ImeClient {
         let thread = std::thread::Builder::new()
             .name("bcon-ime".into())
             .spawn(move || {
-                ime_thread(event_tx, key_rx, ready_tx, address, cancelled, focused);
+                ime_thread(event_tx, key_rx, ready_tx, endpoint, cancelled, focused);
             })
             .map_err(|e| anyhow!("Failed to start IME thread: {}", e))?;
 
@@ -449,15 +569,11 @@ impl ImeClient {
     }
 
     /// Get all pending IME events
-    pub fn poll_events(&self) -> Vec<ImeEvent> {
+    pub fn poll_events(&self) -> mpsc::TryIter<'_, ImeEvent> {
         use std::io::Read;
         let mut bytes = [0; 256];
-        while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
-        let mut events = Vec::new();
-        while let Ok(event) = self.event_rx.try_recv() {
-            events.push(event);
-        }
-        events
+        while matches!((&self.wake).read(&mut bytes), Ok(n) if n == bytes.len()) {}
+        self.event_rx.try_iter()
     }
 }
 
@@ -466,6 +582,11 @@ impl ImeClient {
 pub struct ImeAttempt {
     pub bus: Option<UserBus>,
     pub client: Result<ImeClient>,
+}
+
+struct Endpoint {
+    address: String,
+    launching: bool,
 }
 
 pub fn connect_in_background(
@@ -478,6 +599,7 @@ pub fn connect_in_background(
         .spawn(move || {
             let mut bus = None;
             let client = (|| {
+                let launching = address.is_none() || (uid.is_none() && restart_user_daemon);
                 let address = match address {
                     Some(address) => {
                         if uid.is_none() && restart_user_daemon {
@@ -494,10 +616,25 @@ pub fn connect_in_background(
                         address
                     }
                 };
-                ImeClient::try_new(Some(address))
+                ImeClient::try_new(Endpoint { address, launching })
             })();
             ImeAttempt { bus, client }
         })
+}
+
+async fn preload_group_mozc(connection: &zbus::Connection) -> zbus::Result<()> {
+    let proxy = zbus::Proxy::new(
+        connection, "org.fcitx.Fcitx5", "/controller", "org.fcitx.Fcitx.Controller1",
+    ).await?;
+    let group: String = proxy.call("CurrentInputMethodGroup", &()).await?;
+    let (_, methods): (String, Vec<(String, String)>) =
+        proxy.call("InputMethodGroupInfo", &(group,)).await?;
+    if methods.iter().any(|(name, _)| name == "mozc") {
+        // Read-only request. No switch, synthetic key, or reply needed.
+        proxy.call_noreply("GetConfig", &("fcitx://config/inputmethod/mozc",)).await?;
+        info!("IME: requested Mozc preload for active group");
+    }
+    Ok(())
 }
 
 /// IME thread main function
@@ -505,7 +642,7 @@ fn ime_thread(
     event_tx: EventSender,
     key_rx: tokio::sync::mpsc::Receiver<RawKeyEvent>,
     ready_tx: mpsc::Sender<Result<()>>,
-    address: Option<String>,
+    endpoint: Endpoint,
     cancelled: tokio::sync::oneshot::Receiver<()>,
     focused: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -523,7 +660,7 @@ fn ime_thread(
     rt.block_on(async move {
         tokio::select! {
             _ = cancelled => {}
-            result = ime_async_main(event_tx, key_rx, ready_tx, address, focused) => {
+            result = ime_async_main(event_tx, key_rx, ready_tx, endpoint, focused) => {
                 if let Err(e) = result {
                     warn!("IME thread error: {e}");
                 }
@@ -537,17 +674,12 @@ async fn ime_async_main(
     event_tx: EventSender,
     mut key_rx: tokio::sync::mpsc::Receiver<RawKeyEvent>,
     ready_tx: mpsc::Sender<Result<()>>,
-    address: Option<String>,
+    endpoint: Endpoint,
     mut focused: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let connection = match &address {
-        Some(address) => {
-            zbus::connection::Builder::address(address.as_str())?
-                .build()
-                .await
-        }
-        None => zbus::Connection::session().await,
-    };
+    let connection = zbus::connection::Builder::address(endpoint.address.as_str())?
+        .build()
+        .await;
     let connection = match connection {
         Ok(c) => {
             info!("IME: D-Bus session connected");
@@ -558,6 +690,20 @@ async fn ime_async_main(
             return Ok(());
         }
     };
+
+    if endpoint.launching {
+        // The launcher reports a running process before fcitx owns its bus
+        // name. Subscribe first so registration cannot race the owner check.
+        // try_new bounds the whole handshake and drops the cancellation sender.
+        let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+        let name = "org.fcitx.Fcitx5";
+        let mut owners = dbus.receive_name_owner_changed_with_args(&[(0, name)]).await?;
+        while !dbus.name_has_owner(name.try_into()?).await? {
+            if owners.next().await.is_none() {
+                return Err(anyhow!("IME bus disconnected during startup"));
+            }
+        }
+    }
 
     // fcitx5 Controller proxy
     info!("IME: connecting to fcitx5 InputMethod...");
@@ -619,6 +765,16 @@ async fn ime_async_main(
     }
     info!("fcitx5 IME thread started");
 
+    // Keep discovery and loading off the key path. A shared daemon may
+    // have Mozc installed even when this group never uses it.
+    let preload_connection = connection.clone();
+    tokio::spawn(async move {
+        if let Err(e) = preload_group_mozc(&preload_connection).await {
+            log::debug!("Skipping Mozc preload: {e}");
+        }
+    });
+
+    let trace_latency = std::env::var_os("BCON_LATENCY").is_some_and(|v| v != "0");
     let mut unhandled_keys = std::collections::HashSet::new();
     loop {
         tokio::select! {
@@ -718,6 +874,8 @@ async fn ime_async_main(
             key = key_rx.recv() => {
                 let Some(key_event) = key else { break };
 
+                let start = (trace_latency && key_event.action == KeyAction::Press)
+                    .then(std::time::Instant::now);
                 match ic.process_key_event(
                     key_event.keysym,
                     key_event.keycode,
@@ -726,8 +884,12 @@ async fn ime_async_main(
                     0, // time
                 ).await {
                     Ok(handled) => {
+                        let elapsed = start.map(|at| at.elapsed());
                         if forward_unhandled(&mut unhandled_keys, &key_event, handled) {
                             let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
+                        }
+                        if let Some(elapsed) = elapsed {
+                            info!("IME round trip: {} us", elapsed.as_micros());
                         }
                     }
                     Err(e) => {

@@ -25,14 +25,15 @@ struct PhasedGlyphKey {
     phase: u8, // 0, 1, 2
 }
 
+pub const ATLAS_SIDE: u32 = 2048;
+const _: () = assert!(ATLAS_SIDE * 2 <= u16::MAX as u32);
+
 /// Glyph information
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(dead_code)]
 pub struct GlyphInfo {
-    pub uv_x: f32,
-    pub uv_y: f32,
-    pub uv_w: f32,
-    pub uv_h: f32,
+    /// Origin and extent in half texels, independent of GPU texture growth.
+    pub atlas: [u16; 4],
     pub width: u32,
     pub height: u32,
     pub bearing_x: f32,
@@ -97,7 +98,7 @@ pub struct LcdGlyphAtlas {
 
     // CPU-side texture data (RGB8)
     atlas_data: Vec<u8>,
-    dirty_rows: Option<std::ops::Range<u32>>,
+    damage: super::AtlasDamage,
 
     /// Enable subpixel phase rendering
     subpixel_positioning: bool,
@@ -178,8 +179,8 @@ impl LcdGlyphAtlas {
         );
 
         // Atlas size (RGB8 uses 3x memory)
-        let atlas_width = 2048u32;
-        let atlas_height = 2048u32;
+        let atlas_width = ATLAS_SIDE;
+        let atlas_height = ATLAS_SIDE;
 
         // RGB8 format (3 bytes per pixel)
         let mut atlas_data = vec![0u8; (atlas_width * 2 * 3) as usize];
@@ -246,16 +247,10 @@ impl LcdGlyphAtlas {
                     }
                 }
 
-                let aw_f = atlas_width as f32;
-                let ah_f = atlas_height as f32;
-
                 glyphs.insert(
                     ch,
                     GlyphInfo {
-                        uv_x: x0 as f32 / aw_f,
-                        uv_y: y0 as f32 / ah_f,
-                        uv_w: bw as f32 / aw_f,
-                        uv_h: bh as f32 / ah_f,
+                        atlas: [x0, y0, bw, bh].map(|v| (v * 2) as u16),
                         width: bw,
                         height: bh,
                         bearing_x: ft_glyph.bearing_x as f32,
@@ -366,7 +361,7 @@ impl LcdGlyphAtlas {
             row_height,
             atlas_data,
             subpixel_positioning,
-            dirty_rows: None,
+            damage: Default::default(),
             texture_rows,
         })
     }
@@ -508,20 +503,12 @@ impl LcdGlyphAtlas {
             }
         }
 
-        let aw = self.atlas_width as f32;
-        let ah = self.atlas_height as f32;
-
         self.cursor_x += bw + pad;
         self.row_height = self.row_height.max(bh);
-        let rows = self.dirty_rows.get_or_insert(y0..y0 + bh);
-        rows.start = rows.start.min(y0);
-        rows.end = rows.end.max(y0 + bh);
+        self.damage.add(x0..x0 + bw, y0..y0 + bh);
 
         Some(GlyphInfo {
-            uv_x: x0 as f32 / aw,
-            uv_y: y0 as f32 / ah,
-            uv_w: bw as f32 / aw,
-            uv_h: bh as f32 / ah,
+            atlas: [x0, y0, bw, bh].map(|v| (v * 2) as u16),
             width: bw,
             height: bh,
             bearing_x: glyph.bearing_x as f32,
@@ -532,33 +519,21 @@ impl LcdGlyphAtlas {
 
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
-        let Some(mut rows) = self.dirty_rows.take() else {
-            return;
-        };
-        let stride = self.atlas_width as usize * 3;
+        if self.damage.rows.is_empty() { return; }
+        let mut damage = std::mem::take(&mut self.damage);
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            if rows.end > self.texture_rows {
-                self.texture_rows = super::texture_rows(rows.end, self.atlas_height);
+            if damage.rows.end > self.texture_rows {
+                self.texture_rows = super::texture_rows(damage.rows.end, self.atlas_height);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D, 0, glow::RGB8 as i32, self.atlas_width as i32,
                     self.texture_rows as i32, 0, glow::RGB, glow::UNSIGNED_BYTE, None,
                 );
                 // Redefining the texture discards every previous shelf.
-                rows.start = 0;
+                damage.rows.start = 0;
+                damage.cols = 0..self.atlas_width;
             }
-            let data = &self.atlas_data[rows.start as usize * stride..rows.end as usize * stride];
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                rows.start as i32,
-                self.atlas_width as i32,
-                rows.len() as i32,
-                glow::RGB,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(data),
-            );
+            damage.upload(gl, self.atlas_width, glow::RGB, &self.atlas_data);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
 
@@ -860,7 +835,15 @@ impl LcdGlyphAtlas {
         None
     }
 
-    /// Ensure glyph by glyph ID (for ligature support via text shaper)
+    /// Resolve a shaped glyph with one lookup on the common cache hit.
+    pub fn resolve_glyph_id(&mut self, key: GlyphKey) -> Option<GlyphInfo> {
+        if let Some(info) = self.glyph_id_map.get(&key) {
+            return Some(*info);
+        }
+        self.ensure_glyph_id(key);
+        self.get_glyph_by_id(&key).copied()
+    }
+
     /// Rasterizes from main font using glyph ID and caches in glyph_id_map
     pub fn ensure_glyph_id(&mut self, key: GlyphKey) {
         if self.full || self.glyph_id_map.contains_key(&key) {
@@ -899,7 +882,10 @@ impl LcdGlyphAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.dirty_rows = Some(0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32);
+        self.damage = super::AtlasDamage {
+            cols: 0..self.atlas_width,
+            rows: 0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32,
+        };
     }
 
     pub fn is_full(&self) -> bool { self.full }
@@ -947,8 +933,7 @@ impl LcdGlyphAtlas {
             self.ensure_glyph(ch);
         }
 
-        self.dirty_rows = Some(0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32);
-
+        self.invalidate();
     }
 
     /// Change font size and rebuild atlas
