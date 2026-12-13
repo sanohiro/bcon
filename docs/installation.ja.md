@@ -283,12 +283,12 @@ EOF
 
 ## bcon を起動
 
-**Arch Linux** の AUR 版には `/etc/bcon/config.toml` が含まれています。ログイン画面で bcon を自動起動する場合は、**手順 2** に進んでください。
-
-[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config) · [プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
+以下の手順で使う設定については、[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config)、[プリセット一覧](configuration.ja.md#利用可能なプリセット)、[キーバインド一覧](keybinds.ja.md)をご覧ください。
 
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
+
+**Arch Linux** の AUR 版には `/etc/bcon/config.toml` が含まれているため、**手順 2** に進んでください。
 
 ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力には `dbus-daemon` が必要です（Arch Linux では上記の `dbus` に含まれます）。
 
