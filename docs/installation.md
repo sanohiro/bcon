@@ -14,13 +14,6 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
 ```
 
-**Optional Japanese input and emoji**
-
-```bash
-sudo apt install fonts-noto-cjk fonts-noto-color-emoji
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
-```
-
 <details>
 <summary><strong>Build selection and older installations</strong></summary>
 
@@ -89,13 +82,6 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo dnf install bcon
 ```
 
-**Optional Japanese input and emoji**
-
-```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc \
-    google-noto-sans-cjk-jp-fonts google-noto-color-emoji-fonts
-```
-
 Tested on Fedora Cloud Base 45 x86_64 in QEMU with SELinux enforcing. The standard Noto COLRv1 font works.
 
 </details>
@@ -111,30 +97,30 @@ sudo zypper refresh bcon
 sudo zypper install bcon
 ```
 
-**Optional Japanese input and emoji**
-
-```bash
-# Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy \
-    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
-```
-
-```bash
-# Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc \
-    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
-```
-
 Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. If img2sixel produces no output, try `chafa -f sixels image.png`.
 
 </details>
 
-## Start bcon
+## Optional fonts
+
+Install only the fonts you want before generating your configuration. All three work with `bcon --init-config=user` without an input method.
 
 <details>
-<summary><strong>Nerd Font icons (optional)</strong></summary>
+<summary><strong>Color emoji</strong></summary>
 
-Install before generating the bcon configuration. Skip this step if your Nerd Font already works.
+| Distribution | Command |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-color-emoji` |
+| Arch Linux | `sudo pacman -S --needed noto-fonts-emoji` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-color-emoji-fonts` |
+| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-coloremoji-fonts` |
+
+</details>
+
+<details>
+<summary><strong>Nerd Font icons</strong></summary>
+
+Use the same steps on all distributions listed above. Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
 
 ```sh
 (
@@ -151,7 +137,31 @@ Install before generating the bcon configuration. Skip this step if your Nerd Fo
 </details>
 
 <details>
-<summary><strong>Japanese Environment Setup</strong></summary>
+<summary><strong>CJK fonts for Chinese, Japanese and Korean text</strong></summary>
+
+| Distribution | Command |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-cjk` |
+| Arch Linux | `sudo pacman -S --needed noto-fonts-cjk` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts` |
+| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-sans-cjk-fonts` |
+
+</details>
+
+## Start bcon
+
+<details>
+<summary><strong>Japanese input (optional)</strong></summary>
+
+Install a CJK font above if Japanese text is missing. Then install Fcitx5 and the input engine for your distribution.
+
+| Distribution | Command |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install --no-install-recommends fcitx5 fcitx5-mozc` |
+| Arch Linux | `sudo pacman -S --needed fcitx5 fcitx5-mozc` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc` |
+| openSUSE Leap 16.0 | `sudo zypper install --no-recommends fcitx5 fcitx5-anthy` |
+| openSUSE Tumbleweed | `sudo zypper install --no-recommends fcitx5 fcitx5-mozc` |
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
