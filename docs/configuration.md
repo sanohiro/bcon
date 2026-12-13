@@ -81,15 +81,16 @@ allow_kitty_remote = false
 - **Clipboard.** Apps can copy with OSC 52. Press Ctrl+V in an app such as casty to let it read the clipboard for that paste. Ctrl+Shift+V pastes through bcon. Enable `allow_clipboard_read` to allow queries at any time, including from applications over SSH.
 - **Image transfer.** Direct transfers and Kitty file transfers (`t=f`) from a private directory owned by the logged-in user work by default, including in the systemd login console. The directory must be under `/tmp`, `/dev/shm`, or `/run/user/<uid>`. Use inline transfer when the terminal cannot access the client’s files, such as over SSH. Unprivileged bcon sessions can enable `allow_kitty_remote` for other file paths, temporary-file deletion, and shared memory.
 
-For a trusted local session running bcon as a regular user with
-`allow_kitty_remote` enabled, `mpv --vo=kitty --vo-kitty-use-shm=yes VIDEO`
-sends the pixels through POSIX shared memory (`t=s`). This setting also
-allows file requests from terminal output, including remote applications.
-Leave it off when running untrusted commands. The packaged root console
-does not accept shared memory. Ordinary `mpv --vo=kitty VIDEO` works
-without this permission.
+With `allow_kitty_remote = true`, local `mpv --vo=kitty --vo-kitty-use-shm=yes VIDEO`
+can use POSIX shared memory (`t=s`). On the systemd console, set this in
+`/etc/bcon/config.toml`. A helper opens and unlinks objects as the pane's
+logged-in user. Root logins and unauthenticated panes cannot use this
+transfer. The console still restricts file paths and rejects temporary-file
+deletion. Only enable this on trusted systems. Terminal output, including
+output from SSH, can request reads and deletion of shared objects belonging
+to the session user. Direct `mpv --vo=kitty VIDEO` needs no opt-in.
 
-Shared objects must belong to the bcon user. Files and shared objects
+Files and shared objects
 must be regular files of at most 256 MiB. For raw pixels, the selected
 range must match the dimensions and format after decompression. Use
 `O` and `S` to select a single image within a larger object. mpv 0.40.0

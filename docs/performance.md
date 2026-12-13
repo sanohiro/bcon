@@ -2449,6 +2449,26 @@ Stock mpv 0.37.0 played a five-second 640×360, 15 fps clip via
 shell. The renderer was virgl with KMS overlays disabled. This run
 did not measure frame drops, 60 fps playback or physical GPU scanout.
 
+#### Console playback after login
+
+On the same Parallels guest, we tested the session helper with stock mpv
+0.37.0 under a non-root login on tty2. The system service ran as root with
+`security.allow_kitty_remote = true`. The [console test](../tests/automation/README.md#shared-memory-after-console-login)
+confirmed that a valid RGB object was removed, while an invalid range
+and an object owned by another user left the originals intact.
+
+We looped the 640×360 clip at 15 fps with `--no-config --no-audio --vo=kitty`.
+With `--vo-kitty-use-shm=yes`, all 231 logged requests decoded. Direct
+transfer subsequently completed 5,146 decodes. Playback logged no warnings.
+These counts do not measure presentation or dropped frames.
+
+For each mode, 12 bcon screenshots showed the full height of the test
+pattern. In separate samples taken during the same runs, `prlctl capture`
+showed partial or black video in 4 of 20 shared-memory captures and 0 of
+20 direct captures. Earlier direct runs also produced partial captures,
+including with the previous binary. The samples were not frame-aligned.
+Whether the visible window flickers remains unresolved.
+
 #### Scroll processing with and without NEON
 
 We compared the release test binary with a temporary build of the

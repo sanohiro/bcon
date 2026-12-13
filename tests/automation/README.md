@@ -54,6 +54,15 @@ listings, Kitty images and mpv playback on a Linux VT. Record which
 renderer and KMS layout were selected. A virtual GPU without direct
 scanout will exercise the GL fallback.
 
+## Shared memory after console login
+
+With `security.allow_kitty_remote = true` in the system config, log in as a
+regular user on a bcon VT and run `python3 tests/automation/kitty-shm-login.py`.
+It checks invalid size rejection, successful RGB transfer, cleanup and a
+missing object. To test ownership, pass the path to a disposable, readable
+three-byte file in `/dev/shm` owned by another user. A successful test
+leaves that fixture intact. Remove it afterwards.
+
 ## Headless QEMU regression tests
 
 On an x86-64 Linux host (including WSL2), install the

@@ -673,7 +673,8 @@ impl Default for NotificationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// Allow unrestricted file, temporary-file, and shm transfers in unprivileged sessions.
+    /// Allow user-owned shared memory, including after console login.
+    /// Only unprivileged bcon also enables other files and temporary-file deletion.
     /// Direct transfers and private user-staged files work without this option.
     pub allow_kitty_remote: bool,
     /// Allow OSC 52 reads without a Ctrl+V keypress in the requesting pane.

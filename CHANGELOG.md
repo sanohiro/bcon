@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build signed x86_64 and aarch64 RPMs and publish DNF and Zypper metadata alongside APT.
 - Test package upgrades, login, Japanese input, Nerd Font icons and graphics in Fedora and openSUSE guests.
 
+- The systemd login console supports Kitty shared memory after a non-root login when `security.allow_kitty_remote` is enabled. The session helper opens and removes objects as the logged-in user.
 - Log startup stages with `BCON_STARTUP_TIMING=1` and frame completions with `BCON_FRAME_TIMING=1`.
 - Bind `previous_prompt` and `next_prompt` to navigate OSC 133 shell prompts in scrollback.
 - QEMU comparisons include foot, Alacritty and optional Rio on Weston.
@@ -29,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Read only the requested Kitty file or shared memory range. Check file type, size and raw pixel dimensions before decoding. Only accept shared objects owned by the bcon user.
+- Read only the requested Kitty file or shared memory range. Check file type, size and raw pixel dimensions before decoding. Only accept shared objects owned by the session user.
 - Read packed RGB from shared memory in 192 KiB blocks before uploading RGBA textures.
 - Read Kitty shared memory before unlinking and closing it. Check the object identity before cleanup to avoid deleting a replacement frame.
 - Decode complete 4096-byte Kitty continuation payloads directly from the PTY input buffer.

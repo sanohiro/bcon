@@ -141,10 +141,11 @@ tests](docs/performance.md#shared-memory-with-stock-mpv). With mpv 0.40.0,
 [reuse of the same name](docs/performance.md#who-removes-the-shared-memory-name)
 can cause missing frames even at 30 fps.
 
-This optional mode requires bcon to run as a regular user on the same
-machine as mpv. Set `allow_kitty_remote = true` under
-`[security]` in `~/.config/bcon/config.toml`. This also allows terminal output
-to request local files. Enable it only in [trusted sessions](docs/configuration.md#clipboard-and-image-permissions).
+Run mpv on the same machine as bcon. Set `allow_kitty_remote = true`
+under `[security]` in `/etc/bcon/config.toml` for the login console or
+`~/.config/bcon/config.toml` for a regular user session. Terminal output
+can then request reads and removal of the signed-in user's shared objects.
+Enable this only in [trusted sessions](docs/configuration.md#clipboard-and-image-permissions).
 
 ```bash
 mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
