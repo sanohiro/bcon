@@ -38,6 +38,34 @@ For the isolated COLRv1 test, point `BCON_COLRV1_FONT` at Noto-COLRv1.ttf and
 run `cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored`.
 CI tests a pinned font. Fedora exercises the distribution font.
 
+## Arch Linux and AUR
+
+Run `tests/automation/qemu/test arch` on an x86_64 host with the QEMU
+prerequisites below, Python 3.11+, Pillow, genisoimage and the bcon build
+dependencies. This test uses the external [bcon AUR package](https://aur.archlinux.org/packages/bcon).
+It never publishes packages or runs makepkg on the host.
+
+The first run downloads the Arch cloud image, verifies its checksum, and
+builds the reviewed AUR revision as an ordinary user inside a networked VM.
+It checks for Mesa and fc-cache before installing the optional fonts, IME
+and test tools. Each run boots two independent offline overlays.
+
+- `work/arch/aur/` tests the installed package with its original system
+  configuration, then enables Japanese input in that file. The 1.7.1-1
+  desktop wrapper still names /usr/local/bin/bcon. The test reports this
+  known issue and uses the installed bcon directly for the getty login.
+- `work/arch/checkout/` tests the current release build and session files
+  with the AUR install paths. The getty test invokes bcon-session to check
+  that it launches the sibling binary. This exercises the wrapper on a VT.
+  GDM and SDDM are outside the scope of this test.
+
+Both runs exercise service login, logout, reauthentication, Japanese
+conversion and the application screen checks. Inspect the screenshots and
+service journal in each directory. To update the AUR revision, review the
+PKGBUILD and update the commit and checksums in `qemu/arch_guest.py`.
+To refresh the rolling OS image, remove the cached cloud image and
+`work/arch/cache-<revision>` before running the test again.
+
 ## Native AArch64 Linux
 
 In an ARM64 Linux guest, including Parallels on Apple silicon, install

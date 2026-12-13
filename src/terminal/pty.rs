@@ -776,7 +776,16 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
                     // Kernel release
                     result.push_str(&release);
                 }
-                Some('S') if chars.peek() != Some(&'{') => {
+                Some('S') => {
+                    // Arch's issue file names the default os-release field explicitly.
+                    if chars.peek() == Some(&'{') {
+                        let field = "{PRETTY_NAME}";
+                        if !chars.clone().take(field.len()).eq(field.chars()) {
+                            result.push_str(r"\S");
+                            continue;
+                        }
+                        chars.by_ref().take(field.len()).for_each(drop);
+                    }
                     let release = std::fs::read_to_string("/etc/os-release")
                         .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
                         .unwrap_or_default();
@@ -869,6 +878,8 @@ mod tests {
         assert_eq!(pretty_name("PRETTY_NAME=\x1b[31m"), None);
         assert_eq!(expand_issue("a\nb\r\n", "tty2"), "a\r\nb\r\n");
         assert_ne!(expand_issue(r"\S", "tty2"), r"\S");
+        assert_eq!(expand_issue(r"\S{PRETTY_NAME}!", "tty2"), expand_issue(r"\S!", "tty2"));
+        assert_eq!(expand_issue(r"\S{ID}", "tty2"), r"\S{ID}");
         assert_eq!(expand_issue(r"\\S", "tty2"), r"\S");
     }
 

@@ -10,8 +10,10 @@ Open your distribution below. These examples start with a minimal installation a
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
+sudo apt update
+sudo apt install curl gpg ca-certificates
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon libgl1-mesa-dri fontconfig
 ```
 
 The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
@@ -33,7 +35,7 @@ sudo apt install fonts-noto-cjk
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 <details>
@@ -157,7 +159,7 @@ sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 **Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
 
 ```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 Tested on Fedora Cloud Base 45 x86_64 in QEMU with SELinux enforcing. The standard Noto COLRv1 font works.
@@ -197,12 +199,12 @@ Run only the command for your version.
 
 ```bash
 # Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy dbus-1-daemon
 ```
 
 ```bash
 # Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc dbus-1-daemon
 ```
 
 Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. If img2sixel produces no output, try `chafa -f sixels image.png`.
@@ -238,6 +240,8 @@ Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to in
 
 <details>
 <summary><strong>Configure Japanese input (optional, all distributions)</strong></summary>
+
+When creating a bcon configuration, append `,jp` to the preset in the startup instructions. Use `sudo bcon --init-config=system,jp` for the login console or `bcon --init-config=user,jp` for per-user startup. If a configuration already exists, including the one shipped by the AUR package, set `ime = true` under `[terminal]` in that file.
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
@@ -355,6 +359,8 @@ This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block
 <summary><strong>Desktop login and rootless mode</strong></summary>
 
 If your display manager lists the packaged bcon session, select it at login.
+
+On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, use the systemd login console or launch bcon directly from a text console.
 
 bcon includes libseat support by default, enabling:
 - Running without root privileges

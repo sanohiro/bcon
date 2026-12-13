@@ -10,8 +10,10 @@
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
+sudo apt update
+sudo apt install curl gpg ca-certificates
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon libgl1-mesa-dri fontconfig
 ```
 
 本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
@@ -33,7 +35,7 @@ sudo apt install fonts-noto-cjk
 **任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
 
 ```bash
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 <details>
@@ -157,7 +159,7 @@ sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 **任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
 
 ```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
 ```
 
 QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
@@ -197,12 +199,12 @@ sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 
 ```bash
 # Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy dbus-1-daemon
 ```
 
 ```bash
 # Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc dbus-1-daemon
 ```
 
 QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
@@ -238,6 +240,8 @@ Arch Linux で上記の `ttf-dejavu-nerd` を導入済みの場合、この手�
 
 <details>
 <summary><strong>日本語入力の設定（任意・全 OS 共通）</strong></summary>
+
+bcon の設定を新規作成するときは、起動手順のコマンドに `,jp` を付けます。ログイン画面で使う場合は `sudo bcon --init-config=system,jp`、一般ユーザーで使う場合は `bcon --init-config=user,jp` です。AUR 版などで設定ファイルがすでにある場合は、既存の設定の `[terminal]` に `ime = true` を追加します。
 
 Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
 
@@ -355,6 +359,8 @@ fi
 <summary><strong>GUI のログイン画面と一般ユーザーでの起動</strong></summary>
 
 ディスプレイマネージャーに bcon セッションが表示される場合は、ログイン時に選択できます。
+
+Arch Linux の AUR 版 1.7.1-1 では、デスクトップ用の起動スクリプトが `/usr/local/bin/bcon` を参照します。実際のインストール先は `/usr/bin/bcon` なので、このバージョンでは systemd のログイン画面か、テキストコンソールからの直接起動を使ってください。
 
 bcon はデフォルトで libseat 対応。以下が可能:
 - root 権限なしで実行
