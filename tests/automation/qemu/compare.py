@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 
-from gui import GUI, prepare
+from gui import GUI, EXTRA_GUI, EXTRA_TERMS, RIO_GUI, prepare, prepare_extra, prepare_rio
 from playback import capture, complete_playback, HD, RATES, SECONDS, SHARED, valid_audio
 from PIL import Image, ImageChops
 from run import CACHE, EDITORS, HERE, ROOT, has_color, machine, wait_for
@@ -21,7 +21,8 @@ from scenarios import DOCUMENT, OUTPUT, TUI
 from screen import Font, bars, video
 
 PASTES = {"clipboard": "bcon-52", "tmux": "tmux52", "nvim52": "nvim52"}
-TERMS = ("bcon", "kitty", "wezterm", "ghostty")
+DEFAULT_TERMS = ("bcon", "kitty", "wezterm", "ghostty", *EXTRA_TERMS)
+TERMS = (*DEFAULT_TERMS, "rio")
 CASES = (
     "probe",
     "idle",
@@ -34,6 +35,7 @@ CASES = (
     "cjkburst",
     "emojiburst",
     "listing",
+    "syncls",
     "buffered",
     "bdir",
     "mixed",
@@ -58,6 +60,14 @@ CASES = (
 
 
 def upload(g, term, result, warm):
+    if term == "bcon" and os.getenv("BCON_FRAME_TIMING") == "1":
+        g.shell("touch frame-timing")
+        result["frame_timing"] = True
+    if term == "bcon" and os.getenv("BCON_LATENCY") == "1":
+        g.shell("touch key-timing")
+        result["key_timing"] = True
+    if term == "bcon" and os.getenv("BCON_STARTUP_TIMING") == "1":
+        g.shell("touch startup-timing")
     if term == "bcon" and os.getenv("BCON_VIDEO_TIMING") == "1":
         g.shell("touch video-timing")
         result["video_timing"] = True
@@ -159,10 +169,12 @@ def finish(g, name):
 def scroll(g, layout):
     x, y, w, h = layout
     seen = {}
+    polls = []
     start = time.perf_counter()
     g.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 30})
     while time.perf_counter() - start < 6:
         im = g.frame()
+        polls.append(time.perf_counter())
         r, green, blue = im.getpixel((x + w * 3, y + h // 2))
         if (green, blue) == (96, 201) and 50 < r <= 170:
             seen.setdefault(r - 50, round(1000 * (time.perf_counter() - start), 2))
@@ -170,12 +182,61 @@ def scroll(g, layout):
                 break
     im.save(g.artifacts / "scroll.png")
     g.key("ret")
-    return seen
+    return seen, [round(1000 * (b - a), 3) for a, b in zip(polls, polls[1:])]
+
+
+def terminal_counters(g):
+    # syscr counts process-wide read-like calls, including non-PTY fds.
+    # The context switch fields in /proc/PID/status describe the main thread.
+    data = g.shell("p=/proc/$(cat terminal.pid); cat $p/io; grep ctxt_switches $p/status")
+    fields = dict(line.split(":", 1) for line in data.splitlines())
+    return {k: int(fields[k]) for k in ("syscr", "voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")}
+
+
+def measure_io(g, name, result, run):
+    before = terminal_counters(g)
+    value = run()
+    after = terminal_counters(g)
+    result[name + "_counters"] = {k: after[k] - v for k, v in before.items()}
+    return value
+
+
+def clock_offset(g):
+    """Bracket host minus guest monotonic time using one SSH connection."""
+    command = ("timeout 10 python3 -u -c 'import sys,time; "
+               "[print(time.perf_counter()) for _ in sys.stdin]'")
+    lower, upper = [], []
+    with subprocess.Popen(g.ssh + [command], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        for _ in range(40):
+            start = time.perf_counter()
+            proc.stdin.write(b"x\n")
+            proc.stdin.flush()
+            guest = float(proc.stdout.readline())
+            lower.append(start - guest)
+            upper.append(time.perf_counter() - guest)
+    return max(lower), min(upper)
+
+
+def listing_phases(bounds, keys, visible, usage, durations):
+    # Include drift between the two probes in the reported uncertainty.
+    low = min(a for a, _ in bounds)
+    high = max(b for _, b in bounds)
+    if any(a > b for a, b in bounds):
+        raise RuntimeError("inconsistent host and guest clocks")
+    offset = (low + high) / 2
+    before, after = [], []
+    for key, screen, child, elapsed in zip(keys, visible, usage, durations, strict=True):
+        pre = 1000 * (child["start_s"] + offset - key)
+        before.append(round(pre, 2))
+        after.append(round(screen - elapsed - pre, 2))
+    return {"offset_bounds_s": bounds, "offset_half_range_ms": round(500 * (high - low), 3),
+            "key_to_command_ms": before, "command_end_to_screen_ms": after}
 
 
 def listing(g, name, result):
     rows = int(g.shell(f"cat {name}.ready"))
     samples = []
+    keys = []
     partial = 0
     x, y, w, h = g.layout
     region = (x, y, x + 5*w, y + (rows - 1)*h)
@@ -202,6 +263,7 @@ def listing(g, name, result):
         final = digits(frame)
         partial += any(data != final for data, _ in observations)
         visible = next((t for data, t in observations if data == final), elapsed)
+        keys.append(start)
         samples.append(round(1000 * visible, 2))
         if not g.font.numbered_rows(normalized(frame, g.layout), 10001 - rows, rows):
             frame.save(g.artifacts / f"{name}-error.png")
@@ -222,11 +284,56 @@ def listing(g, name, result):
     result[name + "_samples_ms"] = samples
     result[name + "_ms"] = statistics.median(samples)
     result[name + "_partial"] = partial
+    return keys
 
 
-def latency(g, name):
+def scroll_frames(log, start, end):
+    """Filter by guest dispatch time. KMS timestamps may use a different clock."""
+    flips, events = [], []
+    for line in log.splitlines():
+        fields = line.split()
+        if fields[0] == "BCON_FRAME_US":
+            flips.append(int(fields[1]))
+        elif fields[0] == "BCON_DRM_FLIP":
+            sequence, kms, dispatch = map(int, fields[1:])
+            if start <= dispatch <= end:
+                events.append({"sequence": sequence, "kms_us": kms, "dispatch_us": dispatch})
+    return flips, events
+
+
+def key_stages(log):
+    stages = {}
+    for line in log.splitlines():
+        if "IME round trip: " in line:
+            us = line.split("IME round trip: ")[1].split()[0]
+            stages.setdefault("ime_ms", []).append(int(us) / 1000)
+        if "latency: total " in line:
+            total = line.split("latency: total ", 1)[1].split()[0]
+            stages.setdefault("total_ms", []).append(float(total))
+            for part in line.split(" = ", 1)[1].split(" + "):
+                stage, elapsed = part.split()[:2]
+                if elapsed != "?":
+                    stages.setdefault(stage + "_ms", []).append(float(elapsed))
+    return stages
+
+
+def check_key_frames(log, presses):
+    frames = sum(line.startswith("BCON_FRAME_US ") for line in log.splitlines())
+    # Each press changes the marker once. Allow an occasional cursor or
+    # startup frame, but catch a second swap on most ordinary presses.
+    if frames < presses or frames * 2 >= presses * 3:
+        raise RuntimeError(f"unexpected {frames} guest frames for {presses} key presses")
+    return frames
+
+
+def latency(g, name, profile=None):
+    if profile is not None:
+        offset = int(g.shell("stat -c %s bcon.log"))
     if name == "click":
         g.pointer(380, 280)
+    elif name in ("burst", "cjkburst", "emojiburst"):
+        # A Wayland pointer left over from a wheel test can obscure digits.
+        g.pointer(1000, 747)
     samples = []
     previews = set()
     for i in range(11 if name in ("burst", "cjkburst", "emojiburst") else 100):
@@ -258,6 +365,16 @@ def latency(g, name):
         samples.append(round(1000 * elapsed, 2))
         time.sleep(0.07)
     frame.save(g.artifacts / f"{name}.png")
+    if profile is not None:
+        # Exclude the Return key used to release the worker after the samples.
+        log = g.shell(f"tail -c +{offset + 1} bcon.log")
+        profile["key_stages"] = key_stages(log)
+        if profile.get("frame_timing"):
+            profile["key_frames"] = check_key_frames(log, len(samples))
+        if profile.get("first_ime_ms") is not None:
+            count = len(profile["key_stages"].get("ime_ms", []))
+            if count != len(samples):
+                raise RuntimeError(f"fcitx5 handled {count}/{len(samples)} key presses")
     g.key("ret")
     if name in ("preview", "kittyload") and len(previews) != 2:
         raise RuntimeError(f"did not observe both {name} colors")
@@ -266,9 +383,12 @@ def latency(g, name):
 
 def burst_rows(image, font, name, rows):
     # Skip the first row (marker) and the last (cursor). Check that
-    # repeated wide clusters still occupy exactly their expected columns.
+    # ASCII digits and wide clusters occupy their expected columns.
     for y in range(1, rows - 1):
-        if name == "cjkburst":
+        if name == "burst":
+            if font.find(image, "0123456789" * 7, [y]) != (0, y):
+                return False
+        elif name == "cjkburst":
             if font.find(image, "日本語", [y]) != (0, y) or font.find(image, "Rust", [y]) != (55, y):
                 return False
         else:
@@ -494,24 +614,44 @@ def exercise(g, name, layout, result):
             im = normalized(g.frame(name), layout)
             ok = g.font.find(im, "1", [2]) == (0, 2)
             g.keys("e x i t spc 0 ret")
-        elif name in ("listing", "buffered", "bdir"):
-            listing(g, name, result)
+        elif name in ("listing", "syncls", "buffered", "bdir"):
+            trace = name == "listing" and os.getenv("BCON_LISTING_TIMING") == "1"
+            if trace:
+                initial = clock_offset(g)
+            keys = measure_io(g, name, result, lambda: listing(g, name, result))
+            if trace:
+                bounds = [initial, clock_offset(g)]
             ok = True
         elif name == "scroll":
-            seen = scroll(g, layout)
+            seen, result["scroll_poll_ms"] = scroll(g, layout)
             result["scroll_ms"] = seen
             result["updates"] = len(seen)
+            if result["version"].startswith("bcon "):
+                x, y, w, h = layout
+                marker = (x + w * 3, y + h // 2)
+                wait_for("scroll clear", lambda: g.frame().getpixel(marker) != (170, 96, 201), 4)
+                g.key("ret")
+                with Image.open(g.artifacts / "scroll.png") as frame:
+                    result["scroll_matches_redraw"] = snapshot(
+                        g, "scroll-redraw", lambda im: ImageChops.difference(frame, im).getbbox() is None
+                    )
+                g.key("ret")
+                if not result["scroll_matches_redraw"]:
+                    ok = False
+                count = int(g.shell("grep -c 'FBO created:' bcon.log || true"))
+                if frame.width * frame.height <= 2 * 1024 * 1024 and count < 2:
+                    raise RuntimeError("scroll test did not allocate the second framebuffer")
             if 120 not in seen:
                 ok = False
         elif name in ("burst", "cjkburst", "emojiburst"):
-            samples = latency(g, name)
+            samples = measure_io(g, name, result, lambda: latency(g, name))
             result[name + "_samples_ms"] = samples
             result[name + "_ms"] = statistics.median(samples)
-            if name != "burst":
-                with Image.open(g.artifacts / f"{name}.png") as frame:
-                    ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
+            with Image.open(g.artifacts / f"{name}.png") as frame:
+                ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
         elif name in ("latency", "typing", "click", "preview", "kittyload"):
-            samples = latency(g, name)
+            profile = result if name == "latency" and result.get("key_timing") else None
+            samples = latency(g, name, profile)
             prefix = "" if name == "latency" else name + "_"
             result[prefix + "latency_ms"] = samples
             result[prefix + "median_ms"] = round(statistics.median(samples), 2)
@@ -571,6 +711,15 @@ def exercise(g, name, layout, result):
     info = finish(g, name)
     value = info["value"]
     result["grid"] = info["grid"]
+    if name == "scroll" and result.get("frame_timing"):
+        start, end = value
+        log = g.shell("grep -E '^BCON_(FRAME_US|DRM_FLIP) ' bcon.log || true")
+        flips, events = scroll_frames(log, start, end)
+        result["scroll_drm_flips"] = events
+        result["scroll_retired_us"] = [t - start for t in flips if start <= t <= end]
+        result["scroll_retired"] = len(result["scroll_retired_us"])
+        if not result["scroll_retired"]:
+            raise RuntimeError("no frame timestamps in the guest scroll interval")
     if name in RATES:
         result[name].update(value)
         result[name]["complete"] = complete_playback(name, result[name])
@@ -603,8 +752,16 @@ def exercise(g, name, layout, result):
         result["idle_cpu_pct"] = value
     if name in ("preview", "kittyload"):
         result[name + "_rate"] = value
-    if name in ("listing", "buffered", "bdir"):
-        result[name + "_process_ms"] = value
+    if name in ("listing", "syncls", "buffered", "bdir"):
+        if name == "syncls":
+            result["drain_samples_ms"] = value["drain"]
+            result["drain_ms"] = statistics.median(value["drain"])
+        if trace:
+            result["listing_phases"] = listing_phases(
+                bounds, keys, result["listing_samples_ms"], value["usage"], value["durations"])
+        result[name + "_child_usage"] = value["usage"]
+        result[name + "_process_ms"] = value["durations"]
+        result[name + "_process_median_ms"] = statistics.median(value["durations"])
     if name == "mixed":
         result["mixed"] = value
         for kind, samples in value.items():
@@ -644,14 +801,29 @@ def memory_kib(g):
     totals = {}
     # The main heap is only part of anonymous memory. Secondary arenas,
     # thread stacks and private mappings can all grow independently.
-    snapshot = g.shell("""pid=$(cat terminal.pid)
+    snapshot = g.shell(r"""pid=$(cat terminal.pid)
 cat /proc/$pid/smaps_rollup
-awk '
-    /^[0-9a-f]+-/ { heap = ($NF == "[heap]") }
+awk -v exe="$(readlink /proc/$pid/exe)" '
+    /^[0-9a-f]+-/ {
+        heap = ($NF == "[heap]")
+        group = "Other"
+        if (heap) group = "Heap"
+        else if ($6 == exe) group = "Executable"
+        else if ($6 ~ /\/libLLVM/) group = "LLVM"
+        else if ($6 ~ /\/(libgallium|libEGL|libGL|libgbm|libdrm|libvulkan|[^/]+_dri\.so)/) group = "Graphics"
+        else if ($6 ~ /\.(ttf|ttc|otf)$/) group = "Fonts"
+        else if ($6 ~ /\.so(\.|$)/) group = "Libraries"
+        else if (NF == 5) group = "Anonymous"
+    }
+    /^Rss:/ { resident[group] += $2 }
+    /^Pss:/ { proportional[group] += $2 }
+    /^Private_(Clean|Dirty):/ { private_kib[group] += $2 }
     heap && /^Rss:/ { rss += $2 }
     heap && /^Size:/ { size += $2 }
     heap && /^AnonHugePages:/ { huge += $2 }
     END {
+        for (g in resident)
+            print "Mapping:", g, resident[g], proportional[g]+0, private_kib[g]+0
         print "Heap_Rss:", rss + 0, "kB"
         print "Heap_Size:", size + 0, "kB"
         print "Heap_AnonHugePages:", huge + 0, "kB"
@@ -659,6 +831,9 @@ awk '
 ' /proc/$pid/smaps""")
     for line in snapshot.splitlines():
         key, _, value = line.partition(":")
+        if key == "Mapping":
+            group, rss, pss, private = value.split()
+            totals["Mapping_" + group] = {"rss": int(rss), "pss": int(pss), "private": int(private)}
         if key in ("Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Private_Dirty", "Swap",
                    "Heap_Rss", "Heap_Size", "Heap_AnonHugePages"):
             totals[key] = int(value.split()[0])
@@ -672,14 +847,15 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
     stage = "boot"
     try:
         display = (2048, 1152) if set(cases).intersection(HD) else (1024, 768)
-        with machine(path, base=GUI, display=display, virgl=virgl, audio="hda60" in cases) as g:
+        base = EXTRA_GUI if term in EXTRA_TERMS else GUI
+        if term == "rio":
+            base = RIO_GUI
+        with machine(path, base=base, display=display, virgl=virgl, audio="hda60" in cases) as g:
             if virgl:
                 g.shell("touch virgl")
                 result["virgl_capture"] = True
             if SHARED.intersection(cases) and term == "bcon":
-                g.shell("sed -i '/^allow_kitty_remote *=/d' .config/bcon/config.toml; "
-                        r"grep -q '^\[security\]' .config/bcon/config.toml || echo '[security]' >>.config/bcon/config.toml; "
-                        r"sed -i '/^\[security\]/a allow_kitty_remote = true' .config/bcon/config.toml")
+                g.enable_kitty_shm()
             if "bdir" in cases:
                 g.shell("cat > bdir && chmod +x bdir", (ROOT / "scripts/bdir").read_bytes())
             layout = upload(g, term, result, warm)
@@ -689,6 +865,9 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
             result["version"] = g.shell(
                 {
                     "bcon": "./bcon --version",
+                    "rio": "rio --version",
+                    "foot": "foot --version",
+                    "alacritty": "alacritty --version",
                     "kitty": "kitty --version",
                     "ghostty": "ghostty +version",
                     "wezterm": "./squashfs-root/AppRun --version",
@@ -710,9 +889,36 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                 renderer = result["renderer"].lower()
                 if "virgl" not in renderer or any(t in renderer for t in ("llvmpipe", "softpipe", "swrast")):
                     raise RuntimeError(f"GPU acceleration unavailable ({renderer})")
-            result["rss_kib"] = int(g.shell("ps -p $(cat terminal.pid) -o rss="))
+            memory = memory_kib(g)
+            result["initial_memory_kib"] = memory
+            result["rss_kib"] = memory["Rss"]
+            result["pss_kib"] = memory["Pss"]
+            if term == "rio":
+                result["renderer"] = g.shell(
+                    "grep -o -m1 '/[^ ]*libvulkan_[^ ]*' /proc/$(cat terminal.pid)/maps || true"
+                ).strip()
+            if term == "bcon" and os.getenv("BCON_STARTUP_TIMING") == "1":
+                log = g.shell("grep '^BCON_STARTUP_US ' bcon.log || true")
+                stages = {}
+                for line in log.splitlines():
+                    _, stage, elapsed = line.split()
+                    stages[stage] = int(elapsed)
+                if "submitted" not in stages or "retired" not in stages:
+                    raise RuntimeError("missing first frame timing")
+                result["startup_us"] = stages
+                print("bcon startup_us", stages, flush=True)
             g.layout = layout
             g.font = calibrate(g, layout)
+            if result.get("key_timing"):
+                # The alphabet screen is dismissed with the first physical key.
+                initial = key_stages(g.shell("grep -m1 'IME round trip:' bcon.log || true"))
+                if initial.get("ime_ms"):
+                    result["first_ime_ms"] = initial["ime_ms"][0]
+                elif "ime" in cases:
+                    raise RuntimeError("fcitx5 missed the calibration key")
+                result["preload_mozc"] = bool(g.shell(
+                    "grep -m1 'IME: requested Mozc preload' bcon.log || true"
+                ).strip())
             start = time.monotonic()
             for cycle in range(1, cycles + 1):
                 if cycle > 1:
@@ -741,6 +947,30 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
         print(term, result["error"], flush=True)
     (path / "result.json").write_text(json.dumps(result, indent=2))
     return result
+
+
+def timing_gap(results, key, jobs):
+    """Show elapsed time against the fastest peer only for complete sequential data."""
+    if key == "drain_ms":  # Independent of the terminal being compared.
+        return ""
+    if jobs != 1 or "bcon" not in results or len(results) < 2 or not key.endswith("_ms"):
+        return ""
+    prefix = key.split("_", 1)[0]
+    case = {
+        "parse": "flood", "ansi": "mixed", "cjk": "mixed", "emoji": "mixed",
+        "median": "latency", "p95": "latency", "p99": "latency",
+    }.get(prefix, prefix)
+    if any(r.get("cases", {}).get(case) in ("difference", "error") for r in results.values()):
+        return ""
+    values = {term: result.get(key) for term, result in results.items()}
+    if any("error" in r for r in results.values()) or not all(
+        isinstance(v, (int, float)) and v > 0 for v in values.values()
+    ):
+        return ""
+    elapsed = values.pop("bcon")
+    peer = min(values, key=values.get)
+    change = 100 * (elapsed / values[peer] - 1)
+    return f" · bcon {change:+.1f}% vs {peer}"
 
 
 def report(directory, results, cases, jobs):
@@ -776,10 +1006,18 @@ def report(directory, results, cases, jobs):
         ("term", "TERM"),
         ("kvm", "KVM"),
         ("warm", "Relaunch"),
+        ("preload_mozc", "Early Mozc load requested"),
+        ("first_ime_ms", "First fcitx5 key request (ms)"),
+        ("key_frames", "Guest frames during 100 key presses"),
         ("visible_ms", "Launch signal to visible marker (ms)"),
         *((f"{case}_{stat}_ms", f"{title} during scroll, {stat} (ms)")
           for case, title in (("typing", "Key"), ("click", "Click"))
           for stat in ("median", "p95", "p99")),
+        *((f"{case}_process_median_ms", f"{case} command duration in guest (ms)")
+          for case in ("listing", "syncls", "buffered", "bdir")),
+        ("drain_ms", "ls to separate PTY reader in guest (ms)"),
+        ("syncls_ms", "10k files with synchronized display (ms)"),
+        ("syncls_partial", "Partial synchronized listings / 11"),
         ("listing_ms", "10k files to visible listing (ms)"),
         ("listing_partial", "Partial listings observed / 11"),
         ("buffered_ms", "10k files buffered (ms)"),
@@ -793,6 +1031,7 @@ def report(directory, results, cases, jobs):
         ("cycles_completed", "Cycles in one terminal"),
         ("cycle_rss_kib", "Final cycle RSS (KiB)"),
         ("rss_kib", "Terminal RSS (KiB)"),
+        ("pss_kib", "Terminal PSS (KiB)"),
         ("rss_after_flood_kib", "Terminal RSS after bursts (KiB)"),
         ("median_ms", "Key to QMP frame, median (ms)"),
         ("p95_ms", "Key to QMP frame, p95 (ms)"),
@@ -804,6 +1043,7 @@ def report(directory, results, cases, jobs):
         ("preview_median_ms", "Key during Sixel preview, median (ms)"),
         ("preview_p95_ms", "Key during Sixel preview, p95 (ms)"),
         ("updates", "Scroll updates seen / 120"),
+        ("scroll_retired", "Guest presentations retired during scroll"),
         ("parse_ms", "10,000 lines to cursor reply (ms)"),
         *((kind + "_ms", f"10,000 {kind} lines to cursor reply (ms)") for kind in ("ansi", "cjk", "emoji")),
         ("rss_after_mixed_kib", "RSS after mixed output (KiB)"),
@@ -815,13 +1055,41 @@ def report(directory, results, cases, jobs):
     ):
         if any(key in r for r in results.values()):
             row(
-                title,
+                title + timing_gap(results, key, jobs),
                 [
                     repr(r[key]) if key == "ime" and key in r else r.get(key, "—")
                     for r in results.values()
                 ],
                 metric=key.endswith(("_ms", "_pct", "_kib")) or key == "updates",
             )
+    memory = [r.get("initial_memory_kib", {}) for r in results.values()]
+    for group in ("Executable", "Heap", "Anonymous", "LLVM", "Graphics", "Fonts", "Libraries", "Other"):
+        mappings = [m.get("Mapping_" + group) for m in memory]
+        if any(mappings):
+            row(f"{group} mappings · RSS / PSS / private (KiB)",
+                [f"{m['rss']} / {m['pss']} / {m['private']}" if m else "—" for m in mappings])
+    for case in ("listing", "syncls", "buffered", "bdir", "burst", "cjkburst", "emojiburst"):
+        samples = [r.get(case + "_child_usage", []) for r in results.values()]
+        if any(samples):
+            for key in ("user_ms", "system_ms", "voluntary", "involuntary"):
+                row(f"{case} · child {key}, median",
+                    [statistics.median(v[key] for v in group) if group else "—" for group in samples])
+        counters = [r.get(case + "_counters", {}) for r in results.values()]
+        if any(counters):
+            for key in ("syscr", "voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"):
+                row(f"{case} · {key} over 11 runs", [c.get(key, "—") for c in counters])
+    for key, values in results.get("bcon", {}).get("key_stages", {}).items():
+        row(f"bcon key · {key}, median ({len(values)} samples)",
+            [statistics.median(values) if term == "bcon" else "—" for term in results])
+    phases = [r.get("listing_phases", {}) for r in results.values()]
+    if any(phases):
+        for key in ("key_to_command_ms", "command_end_to_screen_ms"):
+            row(f"listing · estimated {key}, median",
+                [statistics.median(p[key]) if p else "—" for p in phases])
+        row("listing · clock offset half range (ms)", [p.get("offset_half_range_ms", "—") for p in phases])
+    for stage in results.get("bcon", {}).get("startup_us", {}):
+        row(f"Startup · {stage} (µs from start)",
+            [r.get("startup_us", {}).get(stage, "—") for r in results.values()])
     for case in cases:
         if first_memory:
             for key, label in (("Rss", "RSS"), ("Heap_Size", "heap size"),
@@ -918,6 +1186,8 @@ figure{{margin:0}}img{{width:100%}}p,nav{{max-width:85ch;line-height:1.6}}nav a{
 Review requires visual inspection. Measured records a value without a threshold.
 Key timings include display sampling and compositor overhead. Virgl captures also include GPU readback. RSS excludes separate processes such as Weston.
 Blue bars show values relative to the largest measurement in each row.
+Signed percentages compare bcon elapsed time with the fastest other terminal in this run.
+Negative values mean less time.
 CPR measures cursor position, not glyph availability.</p>
 <table id="checks"><thead><tr><th>Check</th>{columns}</tr></thead><tbody>{"".join(rows)}</tbody></table>
 <h2>Display captures</h2><nav>{links}</nav>{"".join(figures)}""")
@@ -925,10 +1195,11 @@ CPR measures cursor position, not glyph availability.</p>
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--term", nargs="+", choices=TERMS, default=TERMS)
+    parser.add_argument("--reverse-even", action="store_true", help="reverse the terminal order in even rounds")
+    parser.add_argument("--term", nargs="+", choices=TERMS, default=DEFAULT_TERMS)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
-    timing = ("idle", "latency", "typing", "click", "scroll", "listing", "buffered", "bdir", "flood", "burst", "mixed", "cjkburst", "emojiburst")
+    timing = ("idle", "latency", "typing", "click", "scroll", "listing", "syncls", "buffered", "bdir", "flood", "burst", "mixed", "cjkburst", "emojiburst")
     group.add_argument("--playback", action="store_const", const=("play30", "play60", "small60"), dest="only")
     group.add_argument("--bench", action="store_const", const=timing, dest="only")
     group.add_argument(
@@ -975,6 +1246,10 @@ def main():
     if args.repeat < 1:
         parser.error("repeat must be positive")
     prepare()
+    if set(args.term).intersection(EXTRA_TERMS):
+        prepare_extra()
+    if "rio" in args.term:
+        prepare_rio()
     mpv_path = None
     if args.mpv_shm_fix:
         from mpv_build import build
@@ -988,10 +1263,12 @@ def main():
     cases = list(dict.fromkeys(args.only))
     failed = False
     for i in range(args.repeat):
+        order = terms[::-1] if args.reverse_even and i % 2 else terms
         directory = Path(tempfile.mkdtemp(prefix="compare-", dir=CACHE))
         print(directory, flush=True)
         metadata = {
             "round": i + 1,
+            "term_order": order,
             "cycles": args.cycles,
             "jobs": args.jobs,
             "virgl_capture": args.virgl,
@@ -1006,7 +1283,7 @@ def main():
         with ThreadPoolExecutor(args.jobs) as pool:
             results = dict(
                 zip(
-                    terms, pool.map(lambda term, path=directory: evaluate(term, cases, path, args.warm, args.cycles, args.virgl, mpv_path), terms)
+                    order, pool.map(lambda term, path=directory: evaluate(term, cases, path, args.warm, args.cycles, args.virgl, mpv_path), order)
                 )
             )
         for term, r in results.items():

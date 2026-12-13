@@ -207,6 +207,7 @@ dependencies = [
  "drm 0.11.1",
  "env_logger",
  "flate2",
+ "foldhash",
  "fontconfig",
  "fontdue",
  "freetype-rs",

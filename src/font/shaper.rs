@@ -6,48 +6,52 @@
 //! Since terminals use fixed-width grids, shaping only affects
 //! **glyph selection** (positions are fixed to cell grid).
 
-use crate::font::atlas::GlyphKey;
 use crate::terminal::grid::Grid;
 use log::debug;
+use std::collections::HashMap;
 use std::str::FromStr;
 
-/// Shaped glyph
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
+/// Main-font glyph at its original column. A zero ID uses character fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapedGlyph {
-    /// Atlas lookup key (glyph_id=0 means char-based fallback)
-    pub key: GlyphKey,
-    /// Column position in original text
-    pub cluster: u32,
-    /// Occupied cell count (ligature: 2+)
+    pub glyph_id: u16,
     pub cell_span: u8,
-    /// Original character for fallback
-    pub ch: char,
+}
+
+type Row = Vec<Option<ShapedGlyph>>;
+// The bounded maps compare complete keys even on a hash collision.
+// Separate storage lets callers borrow a hit without copying the row.
+#[derive(Default)]
+struct RowCache {
+    index: HashMap<Vec<u32>, usize, foldhash::fast::RandomState>,
+    glyphs: Vec<Row>,
 }
 
 /// Text shaper
 pub struct TextShaper<'a> {
     face_main: rustybuzz::Face<'a>,
-    buffer: Option<rustybuzz::UnicodeBuffer>,
-    row_key: Vec<(char, u8)>,
-    rows: std::collections::HashMap<Vec<(char, u8)>, Vec<(usize, ShapedGlyph)>>,
+    buffer: rustybuzz::UnicodeBuffer,
+    // The face and features are fixed for the lifetime of this shaper.
+    plans: Vec<(
+        rustybuzz::Script,
+        rustybuzz::Direction,
+        rustybuzz::ShapePlan,
+    )>,
+    ascii_supported: [Option<bool>; 128],
+    row_key: Vec<u32>,
+    rows: RowCache,
+    segments: HashMap<Vec<u32>, Row, foldhash::fast::RandomState>,
     /// Previous generation of `rows`: a full cache keeps recent rows here
     /// instead of reshaping the whole screen at once.
-    old_rows: std::collections::HashMap<Vec<(char, u8)>, Vec<(usize, ShapedGlyph)>>,
+    old_rows: RowCache,
     features: Vec<rustybuzz::Feature>,
-    /// Reusable buffer: result list
-    result_buf: Vec<(usize, ShapedGlyph)>,
-    /// Reusable buffer: segment characters
-    segment_chars_buf: Vec<char>,
-    /// Reusable buffer: segment column positions
-    segment_cols_buf: Vec<usize>,
+    result_buf: Row,
 }
 
 impl<'a> TextShaper<'a> {
     /// Create shaper from font data
     pub fn new(font_data: &'a [u8], index: u32) -> Option<Self> {
         let face_main = rustybuzz::Face::from_slice(font_data, index & 0xffff)?;
-
 
         // Enable OTF features: calt, liga, clig
         let features = ["calt", "liga", "clig"]
@@ -59,14 +63,15 @@ impl<'a> TextShaper<'a> {
 
         Some(Self {
             face_main,
-            buffer: None,
+            buffer: rustybuzz::UnicodeBuffer::new(),
+            plans: Vec::new(),
+            ascii_supported: [None; 128],
             row_key: Vec::new(),
             rows: Default::default(),
+            segments: Default::default(),
             old_rows: Default::default(),
             features,
             result_buf: Vec::with_capacity(256),
-            segment_chars_buf: Vec::with_capacity(128),
-            segment_cols_buf: Vec::with_capacity(128),
         })
     }
 
@@ -75,12 +80,8 @@ impl<'a> TextShaper<'a> {
     /// Scans cells in line and shapes consecutive half-width character segments
     /// that exist in main font using rustybuzz. CJK/wide characters pass through without shaping.
     ///
-    /// Returns: List of (column position, ShapedGlyph)
-    pub fn shape_line(
-        &mut self,
-        grid: &Grid,
-        row: usize,
-    ) -> &[(usize, ShapedGlyph)] {
+    /// Returns one slot per column, ready for the renderer.
+    pub fn shape_line(&mut self, grid: &Grid, row: usize) -> &[Option<ShapedGlyph>] {
         let cols = grid.cols();
 
         // Grid attributes do not affect shaping. Key by the exact text and cell widths
@@ -88,131 +89,148 @@ impl<'a> TextShaper<'a> {
         let cacheable = cols <= 1024;
         self.row_key.clear();
         if cacheable {
+            // Unicode scalars use 21 bits. Pack width in the high byte so the
+            // whole row can be hashed as a contiguous slice of integers.
             if let Some(ascii) = grid.plain_row(row) {
-                self.row_key.extend(ascii.iter().map(|&b| (b as char, 1)));
+                self.row_key
+                    .extend(ascii.iter().map(|&b| b as u32 | (1 << 24)));
             } else {
-                self.row_key.extend(grid.screen_row(row).iter().map(|cell| (cell.ch(), cell.width)));
+                self.row_key.extend(
+                    grid.screen_row(row)
+                        .iter()
+                        .map(|cell| cell.ch() as u32 | ((cell.width as u32) << 24)),
+                );
             }
-            if let Some(shaped) = self.rows.get(&self.row_key) {
-                self.result_buf.clear();
-                self.result_buf.extend_from_slice(shaped);
-                return &self.result_buf;
+            if let Some(&index) = self.rows.index.get(&self.row_key) {
+                return &self.rows.glyphs[index];
             }
-            if let Some(shaped) = self.old_rows.remove(&self.row_key) {
-                self.result_buf.clear();
-                self.result_buf.extend_from_slice(&shaped);
-                self.cache_row(shaped);
-                return &self.result_buf;
+            if let Some((key, index)) = self.old_rows.index.remove_entry(&self.row_key) {
+                let shaped = std::mem::take(&mut self.old_rows.glyphs[index]);
+                return self.cache_row(key, shaped);
             }
         }
-        // Clear and reuse internal buffers
+        self.shape_uncached(grid, row, cacheable)
+    }
+
+    // Keep plan lookup and glyph fallback out of the row-cache hit path.
+    #[inline(never)]
+    fn shape_uncached(
+        &mut self,
+        grid: &Grid,
+        row: usize,
+        cacheable: bool,
+    ) -> &[Option<ShapedGlyph>] {
+        let cols = grid.cols();
         self.result_buf.clear();
-        self.segment_chars_buf.clear();
-        self.segment_cols_buf.clear();
-
-        let mut col = 0;
-        while col < cols {
-            let cell = grid.cell(row, col);
-
-            // Skip continuation cells (width=0), space, NUL
-            if cell.width == 0 {
-                // Flush if segment exists
-                self.flush_segment_internal();
-                col += 1;
-                continue;
+        self.result_buf.resize(cols, None);
+        if let Some(ascii) = grid.plain_row(row) {
+            for (col, &byte) in ascii.iter().enumerate() {
+                self.push_cell(col, char::from(byte), 1);
             }
-
-            let ch = cell.ch();
-
-            if ch == ' ' || ch == '\0' {
-                // Flush if segment exists
-                self.flush_segment_internal();
-                col += 1;
-                continue;
+        } else {
+            for (col, cell) in grid.screen_row(row).iter().enumerate() {
+                self.push_cell(col, cell.ch(), cell.width);
             }
-
-            // Wide character (width=2) -> pass through without shaping
-            if cell.width == 2 {
-                self.flush_segment_internal();
-                self.result_buf.push((
-                    col,
-                    ShapedGlyph {
-                        key: GlyphKey {
-                            font_idx: 0,
-                            glyph_id: 0,
-                        },
-                        cluster: col as u32,
-                        cell_span: 2,
-                        ch,
-                    },
-                ));
-                col += 2; // Wide character occupies 2 cells
-                continue;
-            }
-
-            // No glyph in main font -> pass through
-            if self.face_main.glyph_index(ch).is_none_or(|id| id.0 == 0) {
-                self.flush_segment_internal();
-                self.result_buf.push((
-                    col,
-                    ShapedGlyph {
-                        key: GlyphKey {
-                            font_idx: 0,
-                            glyph_id: 0,
-                        },
-                        cluster: col as u32,
-                        cell_span: 1,
-                        ch,
-                    },
-                ));
-                col += 1;
-                continue;
-            }
-
-            // Half-width character in main font -> add to segment
-            self.segment_chars_buf.push(ch);
-            self.segment_cols_buf.push(col);
-            col += 1;
         }
-
-        // Flush remaining segment at end of line
-        self.flush_segment_internal();
+        self.flush_segment(cols);
 
         if cacheable {
-            self.cache_row(self.result_buf.clone());
+            let shaped = std::mem::take(&mut self.result_buf);
+            return self.cache_row(self.row_key.clone(), shaped);
         }
         &self.result_buf
     }
 
-    fn cache_row(&mut self, shaped: Vec<(usize, ShapedGlyph)>) {
-        if self.rows.len() >= 256 {
-            self.old_rows = std::mem::take(&mut self.rows);
+    #[inline]
+    fn push_cell(&mut self, col: usize, ch: char, width: u8) {
+        let visible = width != 0 && !matches!(ch, ' ' | '\0');
+        if visible && width == 1 && self.supports(ch) {
+            self.buffer.add(ch, col as u32);
+        } else {
+            self.flush_segment(col);
+            if visible {
+                self.result_buf[col] = Some(ShapedGlyph {
+                    glyph_id: 0,
+                    cell_span: width,
+                });
+            }
         }
-        self.rows.insert(self.row_key.clone(), shaped);
     }
 
-    /// Shape collected consecutive segment using internal buffers
-    fn flush_segment_internal(&mut self) {
-        if self.segment_chars_buf.is_empty() {
+    fn supports(&mut self, ch: char) -> bool {
+        let lookup = || self.face_main.glyph_index(ch).is_some_and(|id| id.0 != 0);
+        if ch.is_ascii() {
+            *self.ascii_supported[ch as usize].get_or_insert_with(lookup)
+        } else {
+            lookup()
+        }
+    }
+
+    fn cache_row(&mut self, key: Vec<u32>, shaped: Row) -> &[Option<ShapedGlyph>] {
+        if self.rows.glyphs.len() >= 256 {
+            std::mem::swap(&mut self.rows, &mut self.old_rows);
+            self.rows.index.clear();
+            self.rows.glyphs.clear();
+        }
+        let index = self.rows.glyphs.len();
+        self.rows.index.insert(key, index);
+        self.rows.glyphs.push(shaped);
+        &self.rows.glyphs[index]
+    }
+
+    fn shape_segment(&mut self) -> rustybuzz::GlyphBuffer {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.guess_segment_properties();
+        let script = buffer.script();
+        let direction = buffer.direction();
+        // Language is unset. rustybuzz exposes an unset script as UNKNOWN
+        // for runs of digits and punctuation. Preserve None when planning.
+        let plan = match self
+            .plans
+            .iter()
+            .position(|p| (p.0, p.1) == (script, direction))
+        {
+            Some(i) => &self.plans[i].2,
+            None => {
+                let plan = rustybuzz::ShapePlan::new(
+                    &self.face_main,
+                    direction,
+                    (script != rustybuzz::script::UNKNOWN).then_some(script),
+                    None,
+                    &self.features,
+                );
+                if self.plans.len() == 8 {
+                    self.plans.clear();
+                }
+                self.plans.push((script, direction, plan));
+                &self.plans.last().unwrap().2
+            }
+        };
+        rustybuzz::shape_with_plan(&self.face_main, plan, buffer)
+    }
+
+    fn flush_segment(&mut self, end: usize) {
+        if self.buffer.is_empty() {
             return;
         }
-
-        let mut buffer = self.buffer.take().unwrap_or_else(rustybuzz::UnicodeBuffer::new);
-
-        // Add each character with cluster=column number
-        for (i, &ch) in self.segment_chars_buf.iter().enumerate() {
-            buffer.add(ch, self.segment_cols_buf[i] as u32);
+        // Each add represents one consecutive single-width cell. The run
+        // is shaped in isolation. Only cluster offsets depend on its column.
+        let start = end - self.buffer.len();
+        let cacheable = end <= self.row_key.len() && end - start <= 32;
+        if cacheable {
+            if let Some(glyphs) = self.segments.get(&self.row_key[start..end]) {
+                self.result_buf[start..end].copy_from_slice(glyphs);
+                self.buffer.clear();
+                return;
+            }
         }
-
-        // Execute shaping
-        let glyph_buffer = rustybuzz::shape(&self.face_main, &self.features, buffer);
-
+        let glyph_buffer = self.shape_segment();
         let infos = glyph_buffer.glyph_infos();
-
-        let segment_start = self.result_buf.len();
-        let end = self.segment_cols_buf.last().copied().unwrap() as u32 + 1;
-        let rtl = infos.first().zip(infos.last()).is_some_and(|(a, b)| a.cluster > b.cluster);
-        let mut next = end;
+        let rtl = infos
+            .first()
+            .zip(infos.last())
+            .is_some_and(|(a, b)| a.cluster > b.cluster);
+        let mut next = end as u32;
         for index in 0..infos.len() {
             // Visit clusters in descending column order in either writing direction.
             let i = if rtl { index } else { infos.len() - 1 - index };
@@ -221,26 +239,133 @@ impl<'a> TextShaper<'a> {
             let cluster = info.cluster;
             let cell_span = next.saturating_sub(cluster).clamp(1, u8::MAX as u32) as u8;
             next = cluster;
-            let ch = self.segment_cols_buf.binary_search(&(cluster as usize)).ok()
-                .map(|i| self.segment_chars_buf[i]).unwrap_or(' ');
-
-            self.result_buf.push((
-                cluster as usize,
-                ShapedGlyph {
-                    key: GlyphKey {
-                        font_idx: 0,
-                        glyph_id,
-                    },
-                    cluster,
+            // For a shared cluster the renderer uses the last glyph in
+            // rustybuzz output order. LTR output is visited backwards here.
+            let slot = &mut self.result_buf[cluster as usize];
+            if rtl || slot.is_none() {
+                *slot = Some(ShapedGlyph {
+                    glyph_id,
                     cell_span,
-                    ch,
-                },
-            ));
+                });
+            }
         }
+        if cacheable {
+            if self.segments.len() == 256 {
+                self.segments.clear();
+            }
+            self.segments.insert(
+                self.row_key[start..end].to_vec(),
+                self.result_buf[start..end].to_vec(),
+            );
+        }
+        self.buffer = glyph_buffer.clear();
+    }
+}
 
-        self.buffer = Some(glyph_buffer.clear());
-        if !rtl { self.result_buf[segment_start..].reverse(); }
-        self.segment_chars_buf.clear();
-        self.segment_cols_buf.clear();
+#[test]
+#[ignore = "requires a local font or BCON_FONT"]
+fn cached_plans_match_fresh_shaping() {
+    let data = crate::load_test_font().unwrap();
+    let mut shaper = TextShaper::new(&data, 0).unwrap();
+    // Force hits, script changes and eviction, including unassigned script runs.
+    for text in [
+        "ffi",
+        "->",
+        "abc",
+        "123",
+        "سلام",
+        "שלום",
+        "عربي",
+        "é",
+        "日本語",
+        "한국",
+        "हिन्दी",
+        "Ελλάδα",
+        "текст",
+        "===",
+        "ffi",
+        "سلام",
+    ] {
+        let mut fresh = rustybuzz::UnicodeBuffer::new();
+        for (col, ch) in text.chars().enumerate() {
+            fresh.add(ch, col as u32);
+            shaper.buffer.add(ch, col as u32);
+        }
+        let expected = rustybuzz::shape(&shaper.face_main, &shaper.features, fresh);
+        let actual = shaper.shape_segment();
+        let glyphs = |buf: &rustybuzz::GlyphBuffer| {
+            buf.glyph_infos()
+                .iter()
+                .map(|g| (g.cluster, g.glyph_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(glyphs(&actual), glyphs(&expected), "{text}");
+        shaper.buffer = actual.clear();
+    }
+}
+
+#[test]
+#[ignore = "requires a local font or BCON_FONT"]
+fn cached_segments_match_uncached_at_different_columns() {
+    let data = crate::load_test_font().unwrap();
+    let mut shaper = TextShaper::new(&data, 0).unwrap();
+    for i in 0..650 {
+        let mut grid = Grid::new(96, 1);
+        for ch in format!(
+            "{i} {}ffi => 日本語 שלום == سلام 👩‍💻 -> abc",
+            " ".repeat(i % 13)
+        )
+        .chars()
+        {
+            grid.put_char(ch);
+        }
+        let mut reference = TextShaper::new(&data, 0).unwrap();
+        // Bypass both row and segment caches. The reference has no row key.
+        let expected = reference.shape_uncached(&grid, 0, false);
+        assert_eq!(shaper.shape_line(&grid, 0), expected);
+        assert_eq!(shaper.shape_line(&grid, 0), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a local font or BCON_FONT"]
+fn bench_shaped_rows() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let data = crate::load_test_font().unwrap();
+    let mut shaper = TextShaper::new(&data, 0).unwrap();
+    let rows: Vec<_> = (0..600)
+        .map(|i| {
+            let mut grid = Grid::new(100, 2);
+            for ch in format!("日本語 {i} foo->bar == baz != ffi  => <= === abcde | 1234567890 (:;) 👩‍💻 é سلام  שלום").chars() {
+                grid.put_char(ch);
+            }
+            grid
+        })
+        .collect();
+
+    let expected = shaper.shape_line(&rows[0], 0).to_vec();
+    assert_eq!(expected.len(), 100);
+    for col in [0, 2, 4] {
+        let wide = expected[col].unwrap();
+        assert_eq!((wide.glyph_id, wide.cell_span), (0, 2));
+        assert!(expected[col + 1].is_none());
+    }
+    assert!(expected[6].is_none());
+    assert!(expected[7].is_some());
+
+    // Exercise a cache hit, promotion after one generation and a cold miss.
+    for count in [32, 300, 600] {
+        for grid in &rows[..count] {
+            shaper.shape_line(grid, 0);
+        }
+        assert_eq!(shaper.shape_line(&rows[0], 0), expected);
+        let loops = if count == 32 { 300_000 } else { 6_000 };
+        let start = Instant::now();
+        for grid in rows[..count].iter().cycle().take(loops) {
+            black_box(shaper.shape_line(grid, 0));
+        }
+        eprintln!("{count} rows, {:?} per row", start.elapsed() / loops as u32);
     }
 }

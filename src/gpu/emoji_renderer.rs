@@ -270,7 +270,9 @@ impl EmojiRenderer {
         unsafe {
             // Enable blending
             gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // Preserve premultiplied coverage on transparent KMS foregrounds.
+            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA,
+                                   glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 
             // Bind shader
             self.shader.bind(gl);

@@ -16,7 +16,7 @@ def display(text):
     print(text, end="", flush=True)
 
 
-def run(case):
+def run(case, *, check_removal=False):
     display("\033[2J\033[H")
     if case == "input":
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
@@ -39,12 +39,69 @@ def run(case):
     elif case == "clipboard":
         data = base64.b64encode("bcon-52".encode()).decode()
         display(f"\033]52;c;{data}\aPaste > ")
+    elif case == "eza-link":
+        Path("eza-target.txt").touch()
+        subprocess.run(["eza", "--hyperlink", "eza-target.txt"], check=True)
     elif case == "link":
         Path("link-target.txt").touch()
         subprocess.run(["ls", "--hyperlink=auto", "link-target.txt"], check=True)
     elif case == "sixel":
         subprocess.run(["img2sixel", "colors.png"], check=True)
+    elif case == "kitty-shm":
+        import tempfile
+
+        def send(row, missing=False):
+            with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as shared:
+                shared.write(row * 24)
+            path = Path(shared.name)
+            if missing:
+                path.unlink()
+            payload = base64.b64encode(path.name.encode()).decode()
+            display(f"\033[H\033_Ga=T,t=s,f=24,s=32,v=24,S=2304,q=2;{payload}\033\\")
+            return path
+
+        red, blue = b"\xff\x00\x00" * 16, b"\x00\x00\xff" * 16
+        first = send(red + blue)
+        Path(case + ".ready").touch()
+        input()
+        if first.exists():
+            raise AssertionError("First SHM frame still linked")
+        display("\033_Ga=d,d=A,q=2;\033\\")
+        send(red + blue, missing=True)
+        last = send(blue + red)
+        input()
+        if last.exists():
+            raise AssertionError("Last SHM frame still linked")
+        display("\033_Ga=d,d=A,q=2;\033\\")
+        return
+    elif case == "planes":
+        delete = "\033_Ga=d,d=A,q=2;\033\\"
+        display("\033[?25l")
+        for i, z in enumerate((1, 1, 1, -1, 1, -1, 1)):
+            text = "guard" if i in (2, 3) else ""
+            if i >= 5:
+                text = "guard\033[12;5Hsubtitle"
+            display(delete + "\033[2J\033[H" + text + "\033[6;1H")
+            a, b = (b"\xff\x00\x00", b"\x00\x00\xff")
+            if i % 2:
+                a, b = b, a
+            if i == 4:
+                a, b = a + b"\x00", b + b"\xff"
+            data = base64.b64encode((a * 500 + b * 500) * 500).decode()
+            header = f"a=T,f={len(a)*8},s=1000,v=500,i=77,C=1,z={z},"
+            for start in range(0, len(data), 4096):
+                more = int(start + 4096 < len(data))
+                display(f"\033_G{header}q=2,m={more};{data[start:start+4096]}\033\\")
+                header = ""
+            Path(case + ".ready").touch()
+            input()
+        display(delete + "\033[2;1H\033[?25h")
+        input()
+        return
     elif case == "kitty":
+        # The standalone runner also checks the frame after deletion.
+        if check_removal:
+            display("\033[6;1Hretained\033[H")
         pixels = (b"\xff\x00\x00" * 16 + b"\x00\x00\xff" * 16) * 24
         display("\033_Ga=T,f=24,s=32,v=24,q=2;" + base64.b64encode(pixels).decode() + "\033\\")
     elif case == "alternate":
@@ -54,6 +111,8 @@ def run(case):
         # Exercise prompt, pre-exec and exit-status hooks in interactive shells.
         directory = Path(case + "-rc").resolve()
         directory.mkdir()
+        starship = directory / "starship.toml"
+        starship.write_text("add_newline = false\nformat = 'bcon shell > '\n")
         hooks = r"""
 mark() { printf '\033]133;%s\007' "$1"; }
 prompt() {
@@ -61,6 +120,7 @@ prompt() {
     if [ -n "$seen" ]; then mark "D;$status_code"; fi
     seen=yes
     mark A
+    PS1="$(starship prompt)$(printf '\033]133;B\007')"
 }
 PS1="$(printf 'bcon shell > \033]133;B\007')"
 """
@@ -72,8 +132,21 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
             args = ["zsh", "-i"]
         (directory / f".{case}rc").write_text(hooks)
         Path(case + ".ready").touch()
-        subprocess.run(args, env=dict(os.environ, ZDOTDIR=str(directory)), check=True)
+        subprocess.run(args, env=dict(os.environ, ZDOTDIR=str(directory), STARSHIP_CONFIG=str(starship)), check=True)
         return
+    elif case == "tmux-panes":
+        Path(case + ".ready").touch()
+        subprocess.run(["tmux", "-L", "panes", "-f", "/dev/null",
+                        "new-session", "echo west; cat", ";",
+                        "split-window", "-h", "echo east; cat"], check=True)
+        return
+    elif case == "fetch-logo":
+        # Use a pre-encoded Sixel logo so this check needs no ImageMagick.
+        with open("logo.six", "wb") as logo:
+            subprocess.run(["img2sixel", "-w", "200", "-h", "100", "colors.png"],
+                           stdout=logo, check=True)
+        subprocess.run(["fastfetch", "--raw", str(Path("logo.six").resolve()), "--logo-width", "20",
+                        "--logo-height", "5", "--structure", "OS:Kernel:Terminal"], check=True)
     elif case == "tmux":
         subprocess.run(["tmux", "-L", "test", "-f", "/dev/null", "new-session",
                         "tmux set -s set-clipboard on && tmux set-buffer -w tmux52 && sleep .5"],
@@ -85,7 +158,47 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                         "+sleep 300m", "+qa"], check=True)
         display("Paste Neovim clipboard > ")
     elif case == "unicode":
-        display("日本語 かな 漢字\r\n😀 🇯🇵 ❤️")
+        display("日本語 かな 漢字\r\n😀 🇯🇵 ❤️\r\nが か\u3099 か X\r\n👩‍💻 X")
+    elif case == "scroll-cache":
+        rows = [f"row{i:02} 日本語 " + "abcd" * 18 for i in range(41)]
+        display("\033[2 q" + "\r\n".join(rows[:37]))
+        Path(case + ".ready").touch()
+        for i in range(37, 41):
+            while not Path(f"shift-{i}").exists():
+                time.sleep(.02)
+            display("\r\n" + rows[i])
+        while not Path("repaint-scroll").exists():
+            time.sleep(.02)
+        display("\033[?2026h\033[2J\033[H" + "\r\n".join(rows[-37:]) + "\033[?2026l")
+        Path("repaint-scroll.done").touch()
+        input()
+        return
+    elif case == "row-damage":
+        rows = [f"line {n:02} 日本語" for n in range(34)]
+        display("\033[2 q" + "\r\n".join(rows))
+        Path(case + ".ready").touch()
+        for n, row in enumerate((16, 16, 16, 16, 2, 29, 28, 28)):
+            while not Path(f"edit-{n}").exists():
+                time.sleep(.02)
+            rows[row] = f"edit{n} 日本語"
+            display(f"\033[{row + 1};1H\033[K{rows[row]}")
+        while not Path("repaint").exists():
+            time.sleep(.02)
+        display("\033[?2026h\033[2J\033[H" + "\r\n".join(rows) + "\033[29;13H\033[?2026l")
+        Path("repaint.done").touch()
+        input()
+        return
+    elif case == "wide-cursor":
+        display("日本語\033[2 q\033[1;3H")
+        Path(case + ".ready").touch()
+        while not Path("move-cursor").exists():
+            time.sleep(.05)
+        display("\033[1;9H")
+        input()
+        # Keep the steady block for later captures. DECSCUSR 0 would
+        # enable blinking and make the next image depend on capture time.
+        display("\033[2 q")
+        return
     elif case == "geometry":
         display("┌────┬────┐\r\n│    │    │\r\n├────┼────┤\r\n│    │    │\r\n└────┴────┘\r\n")
         display("██▀▀▄▄▌▐\r\n")
@@ -98,7 +211,14 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("scrollback\r\n" + "scrolling\r\n"*36 + "bottom")
     elif case == "mouse":
         display("dragtext here\r\nPaste > ")
-    elif case == "ime":
+    elif case == "split-load":
+        Path("split-active").touch()
+        display("leftpane > ")
+    elif case == "ime-bottom":
+        display("\033[37;99H")
+    elif case == "ime-edge":
+        display("\033[1;99H")
+    elif case in ("ime", "ime-flag"):
         display("Mozc > ")
     elif case in OUTPUT:
         if case == "delta":
@@ -132,6 +252,10 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         raise ValueError(case)
     Path(case + ".ready").touch()
     Path(case + ".received").write_text(input())
+    if case == "kitty" and check_removal:
+        # Remove the placement without clearing or rewriting the surrounding text.
+        display("\033_Ga=d,d=A,q=2;\033\\")
+        input()
     if case == "alternate":
         display("\033[?1049l")
         input()
@@ -140,6 +264,18 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
 if __name__ == "__main__":
     if os.environ.get("TERM_PROGRAM") != "bcon" or not sys.stdin.isatty():
         sys.exit("Expected a bcon PTY")
+    if Path("split-active").exists():
+        Path("split-active").unlink()
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                display("load 日本語 0123456789\r\n" * 80)
+                time.sleep(.004)
+        except KeyboardInterrupt:
+            display("\033[2J\033[Hinterrupted\033[999;999H\033[2 q")
+            Path("split-input").write_text(input())
+            sys.exit(0)
+        sys.exit("Missing Ctrl+C in the busy pane")
     os.environ["SHELL"] = "/bin/bash"
     alphabet = "".join(map(chr, range(33, 127)))
     display(f"\033[2J\033[H{alphabet}\r\n\033[1m{alphabet}\033[0m\r\n日本語にほんご\r\n")
@@ -152,5 +288,5 @@ if __name__ == "__main__":
             time.sleep(0.1)
         name = Path("request").read_text().strip()
         Path("request").unlink()
-        run(name)
+        run(name, check_removal=True)
         Path(name + ".done").touch()

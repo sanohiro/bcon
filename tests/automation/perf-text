@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Measure the parser and shaper separately from Cargo and the graphics driver.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if ! command -v perf >/dev/null || ! perf stat -e cycles:u -- true >/dev/null 2>&1; then
+    echo "Linux perf needs access to user-space CPU counters on this host." >&2
+    exit 1
+fi
+mkdir -p work
+out=$(mktemp -d "$PWD/work/perf-text-XXXXXXXX")
+echo "$out"
+if [[ -z ${BCON_FONT:-} && -f work/qemu/mono.ttf ]]; then
+    export BCON_FONT="$PWD/work/qemu/mono.ttf"
+fi
+cargo test --locked --release --bin bcon --no-run --config 'profile.release.strip=false' \
+    --message-format=json-render-diagnostics >"$out/build.jsonl"
+binary=$(python3 - "$out/build.jsonl" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    for line in stream:
+        item = json.loads(line)
+        if (item.get("executable") and item["target"]["name"] == "bcon"
+                and item["profile"]["test"]):
+            print(item["executable"])
+            break
+    else:
+        sys.exit("No bcon test executable in Cargo output")
+PY
+)
+# Retain symbols even if a subsequent build replaces the test executable.
+cp "$binary" "$out/bench"
+"$out/bench" --ignored cached_plans_match_fresh_shaping
+events=cycles:u,instructions:u,branches:u,branch-misses:u,cache-misses:u
+if perf stat -e L1-icache-load-misses:u -- true >/dev/null 2>&1; then
+    events+=,L1-icache-load-misses:u
+fi
+for name in bench_shaped_rows bench_terminal_scroll; do
+    prefix="$out/$name"
+    perf stat -r 5 -e "$events" -o "$prefix.stat" \
+        "$out/bench" --ignored --nocapture "$name" >"$prefix.log" 2>&1
+    cat "$prefix.stat"
+    perf record -q -e cycles:u -F 1600 -o "$prefix.data" -- \
+        "$out/bench" --ignored "$name"
+    perf report --stdio --no-children -i "$prefix.data" >"$prefix.report"
+done

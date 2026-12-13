@@ -10,6 +10,7 @@ keywords = ["terminal", "console", "gpu", "drm", "kms"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+foldhash = "0.1.5"
 # Display & GPU
 drm = "0.11"
 gbm = { version = "0.15", default-features = false, features = ["drm-support"] }

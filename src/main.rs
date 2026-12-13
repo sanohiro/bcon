@@ -24,6 +24,8 @@ mod gpu;
 mod gpu_bench;
 mod input;
 mod latency;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod pane;
 mod session;
 mod terminal;
@@ -81,11 +83,19 @@ fn read_pollfd(fd: i32) -> libc::pollfd {
 fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, preserve_frames: bool) {
     for (index, tab) in tabs.tabs.iter().enumerate() {
         for pane in tab.panes.values() {
-            let mut fd = read_pollfd(pane.terminal.pty_fd());
+            let mut fd = read_pollfd(pane.terminal.output_fd());
+            let master = pane.terminal.pty_fd();
+            if fd.fd != master { fd.events |= libc::POLLRDHUP; }
             if preserve_frames && tabs.awaiting_present(index, pane) {
                 fd.events = 0;
             }
-            if pane.terminal.wants_write() { fd.events |= libc::POLLOUT; }
+            if pane.terminal.wants_write() {
+                if fd.fd == master {
+                    fd.events |= libc::POLLOUT;
+                } else {
+                    fds.push(libc::pollfd { fd: master, events: libc::POLLOUT, revents: 0 });
+                }
+            }
             if fd.events != 0 { fds.push(fd); }
         }
     }
@@ -102,6 +112,7 @@ fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
         if ready <= 0
             || fds.iter().any(|p| {
+                if p.revents & libc::POLLRDHUP != 0 { return true; }
                 if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0 {
                     return p.revents & (libc::POLLIN | libc::POLLOUT) != 0;
                 }
@@ -1032,15 +1043,17 @@ fn test_shaper_mode() -> Result<()> {
         let shaped = shaper.shape_line(&grid, 0);
 
         eprintln!("Input: \"{}\"", test);
-        eprintln!("  Shaping result ({} glyphs):", shaped.len());
+        eprintln!("  Shaping result ({} glyphs):", shaped.iter().flatten().count());
 
         let mut has_ligature = false;
         let mut has_calt = false;
-        for (col, sg) in shaped {
+        for (col, slot) in shaped.iter().enumerate() {
+            let Some(sg) = slot else { continue };
+            let ch = grid.cell(0, col).ch();
             // Compare with default glyph ID (without shaping)
-            let default_gid = font_main.glyph_index(sg.ch).map_or(0, |id| id.0);
+            let default_gid = font_main.glyph_index(ch).map_or(0, |id| id.0);
             let is_substituted =
-                sg.key.glyph_id != 0 && default_gid != 0 && sg.key.glyph_id != default_gid;
+                sg.glyph_id != 0 && default_gid != 0 && sg.glyph_id != default_gid;
             let is_merged = sg.cell_span > 1;
 
             let marker = if is_merged {
@@ -1054,7 +1067,7 @@ fn test_shaper_mode() -> Result<()> {
             };
             eprintln!(
                 "    col={:<3} glyph_id={:<5} (default={:<5}) span={} ch='{}'{}",
-                col, sg.key.glyph_id, default_gid, sg.cell_span, sg.ch, marker
+                col, sg.glyph_id, default_gid, sg.cell_span, ch, marker
             );
         }
         if has_ligature || has_calt {
@@ -1166,8 +1179,8 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
-    let events = client.poll_events();
-    let active = !events.is_empty() || !state.preedit.is_empty() || state.candidates.is_some();
+    let mut events = client.poll_events().peekable();
+    let active = events.peek().is_some() || !state.preedit.is_empty() || state.candidates.is_some();
     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
     if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
         || !term.ime_foreground_allowed(owner)) {
@@ -1202,7 +1215,9 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
             }
             input::ime::ImeEvent::PreeditClear => {
                 trace!("IME PreeditClear");
-                // Mark cursor row dirty before clearing preedit (for FBO cache)
+                // fcitx5 can clear an already empty overlay on an ordinary key.
+                // An unnecessary swap here delays reading the application's echo.
+                if state.preedit.is_empty() { continue; }
                 term.grid.mark_dirty(term.grid.cursor_row);
                 state.preedit.clear();
                 redraw = true;
@@ -1227,8 +1242,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
             }
             input::ime::ImeEvent::ClearCandidates => {
                 trace!("IME ClearCandidates");
-                state.candidates = None;
-                redraw = true;
+                redraw |= state.candidates.take().is_some();
             }
         }
     }
@@ -1333,7 +1347,37 @@ fn truncate_to_width(s: &str, max_cols: usize) -> String {
     result
 }
 
+/// Consecutive successful swaps with the same preview and edit row.
+/// A buffer of age N contains that scene only after N matching swaps.
+struct PreviewHistory<K> {
+    key: K,
+    frames: usize,
+}
+
+impl<K: PartialEq> PreviewHistory<K> {
+    fn next(previous: Option<Self>, key: K, age: usize) -> (Self, bool) {
+        let prior = previous.filter(|p| p.key == key).map_or(0, |p| p.frames);
+        let reuse = age != 0 && age <= prior;
+        (Self { key, frames: prior.saturating_add(1) }, reuse)
+    }
+}
+
+#[test]
+fn preview_needs_an_unbroken_history_covering_the_back_buffer() {
+    let (one, reuse) = PreviewHistory::next(None, 7, 1);
+    assert!(!reuse);
+    let (two, reuse) = PreviewHistory::next(Some(one), 7, 2);
+    assert!(!reuse);
+    let (three, reuse) = PreviewHistory::next(Some(two), 7, 2);
+    assert!(reuse);
+    let (four, reuse) = PreviewHistory::next(Some(three), 7, 0);
+    assert!(!reuse);
+    let (_, reuse) = PreviewHistory::next(Some(four), 8, 1);
+    assert!(!reuse);
+}
+
 fn main() -> Result<()> {
+    let mut startup = latency::Startup::new();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).format_timestamp_millis().init();
 
     // Check command line arguments
@@ -1501,6 +1545,8 @@ fn main() -> Result<()> {
     let mut kb_font_increase = config::ParsedKeybinds::parse(&cfg.keybinds.font_increase);
     let mut kb_font_decrease = config::ParsedKeybinds::parse(&cfg.keybinds.font_decrease);
     let mut kb_font_reset = config::ParsedKeybinds::parse(&cfg.keybinds.font_reset);
+    let mut kb_previous_prompt = config::ParsedKeybinds::parse(&cfg.keybinds.previous_prompt);
+    let mut kb_next_prompt = config::ParsedKeybinds::parse(&cfg.keybinds.next_prompt);
     let mut kb_scroll_up = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_up);
     let mut kb_scroll_down = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_down);
     let mut kb_select_left = config::ParsedKeybinds::parse(&cfg.keybinds.select_left);
@@ -1758,6 +1804,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut last_connector_snapshot =
         drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
 
+    startup.mark("display");
     // Load font (supports both file paths and font family names via fontconfig)
     // Falls back to system monospace if the configured font cannot be resolved
     let mut font_data: font::fontconfig::FontData = if cfg.font.main.is_empty() {
@@ -1835,6 +1882,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Base font size (for reset)
     let base_font_size = font_size;
 
+    startup.mark("main_font");
     // Prepare the desktop session bus before starting a non-root shell.
     let dbus_addr = input::ime::ensure_ime_environment();
     let extra_env: Vec<(&str, &str)> = if let Some(ref addr) = dbus_addr {
@@ -1857,7 +1905,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         .context("Failed to initialize terminal")
     };
     let early_terminal = if !is_root && initial_drm_master {
-        Some(start_terminal()?)
+        let term = start_terminal()?;
+        startup.mark("pty");
+        Some(term)
     } else {
         None
     };
@@ -2012,21 +2062,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Join both workers even on input setup errors.
     let gbm_file = drm_device.dup_fd()?;
+    let clock = startup.clock();
     let (gbm_device, (keyboard, mut evdev_keyboard), (cjk_font_data, emoji_resolved_path, symbols_font_data)) = std::thread::scope(|scope| -> Result<_> {
         info!("Creating GBM device...");
         let worker = std::thread::Builder::new().name("gbm-init".into())
-            .spawn_scoped(scope, move || gpu::GbmDevice::new(gbm_file))?;
+            .spawn_scoped(scope, move || latency::timed(clock, || gpu::GbmDevice::new(gbm_file)))?;
         let faces = std::thread::Builder::new().name("font-lookup".into())
-            .spawn_scoped(scope, resolve_faces);
-        let input = setup_input();
-        let device = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))??;
-        let resolved = match faces {
+            .spawn_scoped(scope, || latency::timed(clock, resolve_faces));
+        let (input, input_done) = latency::timed(clock, setup_input);
+        let (device, gbm_done) = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))?;
+        let (resolved, fonts_done) = match faces {
             Ok(worker) => worker.join().map_err(|_| anyhow::anyhow!("font lookup panicked"))?,
-            Err(_) => resolve_faces(),
+            Err(_) => latency::timed(clock, resolve_faces),
         };
-        Ok((device, input?, resolved))
+        startup.record("input", input_done);
+        startup.record("gbm", gbm_done);
+        startup.record("fallback_fonts", fonts_done);
+        Ok((device?, input?, resolved))
     })?;
 
+    startup.mark("devices_and_fonts");
     // Create GBM surface
     let gbm_surface = gpu::GbmSurface::new(
         gbm_device.device(),
@@ -2052,6 +2107,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Note: This may fail if we don't have DRM master, but that's OK
     let mut saved_crtcs: Vec<_> = drm::SavedCrtc::save(&drm_device, &display_config).into_iter().collect();
 
+    startup.mark("egl");
     // Render first frame and set mode (only if we have DRM master).
     let mut scanout = drm::scanout::Scanout::new();
 
@@ -2083,6 +2139,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         info!("Phase 1 complete (mode set deferred)");
     }
 
+    startup.mark("modeset");
     // Phase 2: Text rendering initialization (FreeType + LCD subpixel)
     info!("Phase 2: fonts & shaders...");
     let gl = renderer.gl();
@@ -2102,6 +2159,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         hinting_mode
     );
 
+    startup.mark("glyph_atlas");
     // Text shaper for ligature support (rustybuzz)
     let mut text_shaper = font::shaper::TextShaper::new(&font_data.bytes, font_data.index);
     if text_shaper.is_some() {
@@ -2117,8 +2175,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         info!("No emoji font (monochrome fallback)");
     }
 
+    startup.mark("emoji_atlas");
     // Create LCD text renderer (FreeType + linear color space compositing)
-    // Uses GPU instancing: 1 draw call per flush, 66% less data transfer
+    // Uses GPU instancing: 1 draw call per flush
     info!("Compiling GPU shaders...");
     let mut text_renderer =
         gpu::LcdTextRendererInstanced::new(gl).context("Failed to initialize LCD text renderer")?;
@@ -2162,9 +2221,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         curly_renderer.set_rotation(rot);
     }
 
-    // Create FBO for cached rendering (enables partial updates)
-    let fbo = gpu::Fbo::new(gl, display_config.width, display_config.height)
-        .context("Failed to initialize FBO")?;
+    startup.mark("shaders");
+    // Allocate the retained frame only when a partial repaint can use it.
+    let mut fbo: Option<gpu::Fbo> = None;
 
     info!("Phase 2 initialization complete");
     info!("Phase 2 complete");
@@ -2186,11 +2245,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if !initial_drm_master { kb.suspend(); }
     }
 
+    startup.mark("fbo");
     info!("Input initialization complete");
 
     let init_term = match early_terminal {
         Some(term) => term,
-        None => start_terminal()?,
+        None => {
+            let term = start_terminal()?;
+            startup.mark("pty");
+            term
+        }
     };
 
     // Wrap terminal in TabManager (pane/tab abstraction)
@@ -2308,6 +2372,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut pane_hit_rects = Vec::new();
     let mut tab_hit_rects = Vec::new();
     let mut previous_layout = Vec::new();
+    let mut preview_history = None;
+    // Allocate lazily and cap the automatic RGBA8 cache at 8 MiB.
+    let mut reuse_scroll =
+        u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
+    let mut spare_fbo: Option<gpu::Fbo> = None;
+    let mut spare_expiry = None;
+    let mut spare_margins_valid = false;
+    let mut blit_history = gpu::fbo::BlitHistory::default();
     let mut frame_layout = Vec::new();
     let mut previous_background = None;
 
@@ -2422,6 +2494,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         // Drop DRM master on Disable so other VTs (e.g., getty@tty1) can render.
                         // With libseat, master is managed by the seat daemon automatically.
+                        if drm_master_held { scanout.reset(&drm_device); }
                         if drm_master_held && !seatd_manages_drm {
                             if let Err(e) = drm_device.drop_master() {
                                 log::warn!("Failed to drop DRM master: {}", e);
@@ -2529,6 +2602,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             evdev.suspend();
                         }
 
+                        if drm_master_held { scanout.reset(&drm_device); }
                         if drm_master_held {
                             if let Err(e) = drm_device.drop_master() {
                                 warn!("Cannot release DRM master: {e}");
@@ -2702,6 +2776,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 kb_font_increase = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_increase);
                 kb_font_decrease = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_decrease);
                 kb_font_reset = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_reset);
+                kb_previous_prompt = config::ParsedKeybinds::parse(&new_cfg.keybinds.previous_prompt);
+                kb_next_prompt = config::ParsedKeybinds::parse(&new_cfg.keybinds.next_prompt);
                 kb_scroll_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_up);
                 kb_scroll_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_down);
                 kb_select_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_left);
@@ -2819,6 +2895,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                                     cursor.move_to(x, y);
                                                 }
                                             }
+                                            if drm_master_held { scanout.reset(&drm_device); }
                                             display_config = new_config;
                                             scanout.require_modeset();
                                             info!("Display switch scheduled (will apply on next frame)");
@@ -2954,6 +3031,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let alt = raw.mods_alt;
                     let keysym = raw.keysym;
 
+                    let previous = kb_previous_prompt.matches(ctrl, shift, alt, raw.keycode, keysym);
+                    if previous || kb_next_prompt.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        let offset = term.grid.prompt_offset(term.scroll_offset, previous);
+                        if offset != term.scroll_offset {
+                            term.scroll_offset = offset;
+                            term.selection = None;
+                            term.mark_all_dirty();
+                            needs_redraw = true;
+                        }
+                        continue;
+                    }
                     // Scroll up (configurable)
                     if kb_scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         term.scroll_back(grid_rows / 2);
@@ -3739,7 +3827,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Middle button: Paste (mouse mode off, or Shift held)
                             let _ = term.paste_clipboard();
                         }
-                        needs_redraw = true;
+                        // A reported press changes no local pixels. The PTY
+                        // response will schedule the application's redraw.
+                        needs_redraw |= !report_to_app;
                     }
                     input::MouseEvent::Move { x, y } => {
                         // Account for terminal margin when converting to cell coordinates
@@ -3801,8 +3891,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             mouse_selecting = false;
                             if let Some(sel) = &term.selection {
                                 if sel.anchor_row == sel.end_row && sel.anchor_col == sel.end_col {
-                                    // Single click (no drag): clear selection
+                                    // Clear even if the press was already displayed.
                                     term.selection = None;
+                                    needs_redraw = true;
                                 } else {
                                     term.copy_selection();
                                 }
@@ -3838,9 +3929,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let _ = term.send_mouse_press(button, col.min(last_col), row.min(last_row), pixel);
                             }
                         } else {
+                            let previous = term.scroll_offset;
                             if steps > 0 { term.scroll_forward(steps as usize); }
                             else { term.scroll_back(steps.unsigned_abs() as usize); }
-                            needs_redraw = true;
+                            needs_redraw |= term.scroll_offset != previous;
                         }
                     }
                     input::MouseEvent::Gesture(action) => {
@@ -4065,7 +4157,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Frames of images out of view are uploaded when they show again.
                 if term.grid.image_placements.iter()
                     .any(|p| advanced.contains(&p.id) && term.placement_in_view(p)) {
-                    term.grid.mark_all_dirty();
+                    term.grid.mark_images_dirty();
                     needs_redraw = true;
                 }
             }
@@ -4078,7 +4170,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         if scanout.deadline().is_some() {
             scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
-            if scanout.deadline().is_none() { latency::flip_done(); }
+            if scanout.deadline().is_none() {
+                needs_redraw |= scanout.recovering();
+                startup.finish();
+                latency::flip_done();
+            }
         }
         let awaiting_echo = echo_wait_until.is_some();
         // Another reason to draw, or the echo itself, ends the wait for it.
@@ -4092,19 +4188,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             None
         };
-        // A producer can briefly drain the PTY between writes. After at
-        // least a screenful of scrolling, give it one poll tick to resume.
+        // A producer can briefly drain the PTY between writes. Batch multi-line
+        // bursts and keep the original deadline even across short trailing reads.
+        // A lone line or pair of lines stays immediate on an idle terminal.
         // Poll input and display events too, and never defer a user action.
         let scrolled = focused.grid.scrollback_total().saturating_sub(previous_scroll);
         let mut scroll_poll = None;
+        let mut prefetch_scroll = false;
         if visible_changed && !had_input && !awaiting_echo && scrolled > 0
             && !focused.grid.frame_complete && !focused.is_synchronized_update()
             && focused.grid.image_placements.is_empty()
         {
-            let full_screen = scrolled >= focused.grid.rows() as u64;
+            let burst = scrolled >= 3 || scroll_batch_until.is_some();
             let queued = focused.has_buffered_output()
-                || terminal::pty::fd_has_unread_bytes(focused.pty_fd());
-            if (queued || full_screen) && tab_mgr.active_tab().panes.len() == 1 {
+                || terminal::pty::fd_has_unread_bytes(focused.output_fd());
+            prefetch_scroll = tab_mgr.active_tab().pane_count() == 1;
+            if (queued || burst) && prefetch_scroll {
+                tab_mgr.active_terminal_mut().start_scroll_reader();
                 let now = Instant::now();
                 let until = *scroll_batch_until.get_or_insert_with(|| {
                     let hz = display_config.mode.vrefresh().max(1) as u64;
@@ -4124,7 +4224,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         {
             let pane = tab_mgr.active_tab_mut().active_pane_mut();
             let term = &mut pane.terminal;
-            if term.grid.frame_complete && !term.is_synchronized_update() {
+            if term.grid.frame_complete && !term.is_synchronized_update() && !scanout.showing_video() {
                 image_renderer.stage_replacement(gl, pane.id.0, term);
             }
         }
@@ -4134,6 +4234,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
                 break;
+            }
+            // Only the spare can be discarded. The retained target still
+            // supplies unchanged rows and must survive an idle period.
+            if !needs_redraw && scanout.deadline().is_none()
+                && spare_expiry.is_some_and(|at| Instant::now() >= at)
+            {
+                if let Some(buffer) = spare_fbo.take() {
+                    buffer.destroy(gl);
+                    info!("Released idle scroll framebuffer");
+                }
+                spare_margins_valid = false;
+                spare_expiry = None;
             }
             idle_fds.clear();
             if scanout.deadline().is_some() {
@@ -4181,8 +4293,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             wait_for_activity(&mut idle_fds, deadline);
             continue;
         }
+        // A full PTY can stall the writer while the driver is busy. Drain
+        // between rendering stages without changing this frame's grid.
+        if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
         scroll_batch_until = None;
         needs_redraw = false;
+        startup.mark("frame_start");
         latency::frame_start();
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
@@ -4196,13 +4312,134 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter(|pane| pane.terminal.images.contains(id))
                 .map(|pane| pane.terminal.dirty_image_ids.contains(&id))
         });
-        // Render screen to FBO
+        // Choose the render target
         let multi_pane = tab_mgr.active_tab().pane_count() > 1
             && tab_mgr.active_tab().zoomed_pane.is_none();
         let canvas_bg = if multi_pane { config_bg } else {
             tab_mgr.active_terminal().grid.display_colors().1
         };
-        fbo.bind(gl);
+        // For short prompts and large bursts a complete draw can be
+        // cheaper than sampling the retained frame. Keep small scrolls
+        // cached so the next frame can reuse the unchanged rows.
+        let term = tab_mgr.active_terminal();
+        let grid = &term.grid;
+        let owner = tab_mgr.active_pane_id();
+        // A skipped swap or a transition to a hardware plane breaks the
+        // sequence. Publish a new history only after a successful flip.
+        let prior_preview = preview_history.take();
+        let mut reuse_video = None;
+        let mut video = if tab_mgr.active_tab().pane_count() == 1 && tab_mgr.tab_count() == 1
+            && hw_cursor.is_some() && !notification_panel_open
+            && drm_master_held && screenshot_request.is_none() && preedit.is_empty()
+            && candidate_state.is_none() && toast_notifications.is_empty() && bell_flash_until.is_none()
+        {
+            drm::video::candidate(term, &display_config, (margin_x, margin_y), (cell_w, cell_h))
+                .and_then(|(region, image)| {
+                    let key = image.scanout_key();
+                    if scanout.can_reuse_video(owner, region, key) {
+                        reuse_video = Some((region, key));
+                        return None;
+                    }
+                    if !grid.has_dirty_rows() { return None; }
+                    let mut video = scanout.prepare(&drm_device, &display_config, region, image.current_frame_data())?;
+                    video.source = Some(key);
+                    Some(video)
+                })
+        } else { None };
+        // A synchronized update can end without changing either plane.
+        // Retire the PTY boundary even when no flip is needed, otherwise
+        // a client such as Yazi cannot send the following frame.
+        if reuse_video.is_some() && !grid.text_dirty() {
+            let term = tab_mgr.active_terminal_mut();
+            term.dirty_image_ids.clear();
+            term.clear_dirty();
+            term.grid.frame_complete = false;
+            continue;
+        }
+        use drm::atomic::Layout;
+        if video.as_ref().is_some_and(|v| v.region.layout == Layout::Direct
+            || (!grid.text_dirty() && scanout.can_reuse_terminal(owner, v.region)))
+        {
+            if vt_switcher.as_ref().is_some_and(|vt| !vt.is_focused()) { continue; }
+            let v = video.take().unwrap();
+            let region = v.region;
+            startup.mark("rendered");
+            latency::rendered();
+            let result = if region.layout == Layout::Direct {
+                scanout.present(&drm_device, &display_config, drm::scanout::Frame::direct(v))
+            } else {
+                scanout.update_video(&drm_device, &display_config, v, owner)
+            };
+            match result {
+                Ok(()) => {
+                    // No EGL swap or GL work on a video-only frame. Force a
+                    // complete repaint when returning to the retained image.
+                    previous_background = None;
+                    let term = tab_mgr.active_terminal_mut();
+                    term.dirty_image_ids.clear();
+                    term.clear_dirty();
+                    term.grid.frame_complete = false;
+                    startup.mark("submitted");
+                    latency::presented(false);
+                    last_present_warning = None;
+                    continue;
+                }
+                Err(e) => {
+                    log::debug!("KMS video update rejected: {e}");
+                    scanout.reject(region);
+                }
+            }
+        }
+        let promoted = video.as_ref().map(|v| v.region).or(reuse_video.map(|v| v.0));
+        let direct_frame = !multi_pane && !term.is_synchronized_update()
+            && ((grid.has_dirty_rows()
+                    && grid.image_placements.iter().any(|p| term.placement_in_view(p)))
+                || (term.scroll_offset == 0 && grid.image_placements.is_empty()
+                    && (previous_layout.is_empty()
+                        || (grid.is_all_dirty() && (scrolled == 0 || scrolled > grid.rows() as u64 / 4))
+                        || grid.is_sparse_screen())
+                    && !grid.has_color_symbols()));
+        // Reuse the actual back buffer only while a single edit row
+        // (including its cursor) is the sole changing part of the scene.
+        // Every buffer in the age interval must have this same signature.
+        let preview = if direct_frame && promoted.is_none() && display_config.rotation == 0
+            && !grid.image_placements.is_empty() && hw_cursor.is_some() && drm_master_held
+            && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
+            && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
+            && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
+            && preedit.is_empty() && candidate_state.is_none() && term.active_progress.is_none()
+            && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
+            && grid.dirty_row_indices().eq([grid.cursor_row])
+        {
+            term.isolated_images(cell_w, cell_h).map(|image| {
+                let key = (owner, image, grid.cursor_row, canvas_bg, margin_x, margin_y, cell_w, cell_h);
+                PreviewHistory::next(prior_preview, key, egl_context.buffer_age())
+            })
+        } else { None };
+        let reuse_image = matches!(preview, Some((_, true)));
+        let mut retained = if direct_frame {
+            gpu::Fbo::unbind(gl);
+            unsafe {
+                gl.viewport(0, 0, display_config.width as i32, display_config.height as i32);
+                gl.clear_color(canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
+                if reuse_image {
+                    let top = (margin_y + grid.cursor_row as f32 * cell_h) as i32;
+                    gl.enable(glow::SCISSOR_TEST);
+                    gl.scissor(0, display_config.height as i32 - top - cell_h as i32,
+                        display_config.width as i32, cell_h as i32);
+                }
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            None
+        } else {
+            let buffer = match &mut fbo {
+                Some(buffer) => buffer,
+                None => fbo.insert(gpu::Fbo::new(gl, display_config.width, display_config.height)
+                    .context("Failed to initialize FBO")?),
+            };
+            buffer.bind(gl);
+            Some(buffer)
+        };
 
         for (id, pane) in &mut tab_mgr.active_tab_mut().panes {
             pane.terminal.invalidate_highlights(*id == current_active_pid);
@@ -4253,12 +4490,76 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         frame_layout.sort_unstable_by_key(|item| item.0.0);
-        let full_clear = frame_layout != previous_layout || previous_background != Some(canvas_bg);
-        previous_background = Some(canvas_bg);
+        let full_clear = direct_frame || frame_layout != previous_layout || previous_background != Some(canvas_bg);
+        // Invalidate the retained image before the next partial repaint.
+        previous_background = (!direct_frame).then_some(canvas_bg);
         std::mem::swap(&mut previous_layout, &mut frame_layout);
-        if full_clear {
-            fbo.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
+        if let Some(buffer) = retained.as_deref().filter(|_| full_clear) {
+            buffer.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
         }
+
+        // Reuse only a stable, unrotated live text pane.
+        // Both frames must qualify. A declined copy retains full damage.
+        let term = tab_mgr.active_terminal_mut();
+        let track_scroll = reuse_scroll && !multi_pane && display_config.rotation == 0
+            && tab_bar_info.is_empty() && cell_h.fract() == 0.0
+            && margin_y + cell_h * term.grid.rows() as f32 <= screen_h as f32
+            && term.scroll_offset == 0 && !term.is_synchronized_update()
+            && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
+            && term.grid.image_placements.is_empty();
+        // After the first copy each buffer has the same untouched margins.
+        // Reset on any change that could place other content there.
+        if full_clear || !track_scroll { spare_margins_valid = false; }
+        let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
+        if shift > 0 {
+            let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
+            if spare_fbo.is_none() {
+                match cached.spare(gl) {
+                    Ok(buffer) => spare_fbo = Some(buffer),
+                    Err(e) => {
+                        warn!("Scroll buffer unavailable: {e}");
+                        reuse_scroll = false;
+                        cached.bind(gl);
+                    }
+                }
+            }
+            if let Some(dst) = &mut spare_fbo {
+                if !spare_margins_valid {
+                    dst.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
+                    spare_margins_valid = true;
+                }
+                dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
+                                 shift as i32 * cell_h as i32);
+                std::mem::swap(dst, cached);
+                term.grid.scroll_copied();
+                spare_expiry = Some(Instant::now() + Duration::from_secs(30));
+            }
+        }
+
+        // Restrict the final retained texture copy only on a stable text
+        // surface. Scroll copies move the whole grid, not just the new rows.
+        // If VT loss defers the swap, the next frame must be a full copy.
+        let mut next_history = std::mem::take(&mut blit_history);
+        let blit_rows = if !full_clear && shift == 0 && !multi_pane && display_config.rotation == 0
+            && !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
+            && !term.is_synchronized_update() && term.scroll_offset == 0
+            && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
+            && tab_bar_info.is_empty() && hw_cursor.is_some() && !notification_panel_open
+            && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
+            && bell_flash_until.is_none() && term.active_progress.is_none()
+        {
+            let grid = &term.grid;
+            let tiles = grid.rows().div_ceil(64).max(1);
+            let mut mask = 0;
+            for row in grid.dirty_row_indices().chain(std::iter::once(grid.cursor_row)) {
+                mask |= 1u64 << (row / tiles).min(63);
+            }
+            next_history.record(egl_context.buffer_age(), mask)
+                .map(|rows| (rows, margin_y, tiles as f32 * cell_h))
+        } else {
+            next_history = Default::default();
+            None
+        };
 
         // Build pane render list: inactive panes first, active pane last
         // (active pane is rendered last so its overlays are on top)
@@ -4276,8 +4577,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let ascent = glyph_atlas.ascent;
 
-        // Preedit total columns (computed during active pane rendering)
-        let mut preedit_total_cols = 0usize;
 
         for &(render_pane_id, is_active) in &pane_render_list {
         // --- Per-pane variable setup ---
@@ -4302,9 +4601,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A placement can blend over multiple rows. Redraw that pane together
         // while one is in view; placements scrolled out of view do not count.
         let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
-        let partial_render = !full_clear && !grid.is_all_dirty() && !images_in_view;
+        let partial_render = reuse_image || (!full_clear && !grid.is_all_dirty() && !images_in_view);
         let (fg_color, bg_color) = grid.display_colors();
-        if !full_clear || bg_color != canvas_bg {
+        if let Some(fbo) = retained.as_deref().filter(|_| !full_clear || bg_color != canvas_bg) {
             let mut rect = pane.rect;
             // LCD filtering and italic bearings can extend past the first
             // and last columns. Erase those fringes with the affected rows.
@@ -4364,9 +4663,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             last_luma[slot].1
         };
-        // Determine if partial rendering is possible (no overlays active)
-        // When overlays are active, we must render all rows for correctness
-
+        let lcd_mix_for = |fg_luma: f32, bg_luma: f32, bg: [f32; 3]| {
+            let chroma = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
+            let mix = ((chroma - 0.06) / 0.14).clamp(0.0, 1.0);
+            let contrast = (fg_luma - bg_luma).abs();
+            let factor = 1.0 - ((contrast - 0.30) / 0.30).clamp(0.0, 1.0);
+            // Bright backgrounds need some suppression even at high contrast.
+            let bright = ((bg_luma - 0.70) / 0.20).clamp(0.0, 1.0);
+            (mix * factor).max(bright * 0.75).clamp(0.0, 0.85)
+        };
+        let plain_bg = [default_bg[0], default_bg[1], default_bg[2]];
+        let plain_mix = lcd_mix_for(luma(0, &default_fg), luma(1, &plain_bg), plain_bg);
 
         // === Pass 1: Background color (run-length encoded) ===
         // Selection is blended into background here (not in separate pass)
@@ -4421,7 +4728,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // The pane clear already filled the default background. Compact
             // rows have no custom attributes or transition glyphs.
-            if term.scroll_offset == 0 && row_selection.is_none() && !images_in_view
+            if term.scroll_offset == 0 && row_selection.is_none()
                 && grid.plain_row(row).is_some()
             {
                 continue;
@@ -4573,14 +4880,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Pass 2: Text rendering (FreeType LCD mode) ===
         let max_cols = grid.cols();
-        // Shaped glyph per column, reused across rows.
-        let mut shaped_cols: Vec<Option<font::shaper::ShapedGlyph>> = Vec::with_capacity(max_cols);
 
         for row in 0..grid.rows() {
             // Skip non-dirty rows when partial rendering is enabled
             if partial_render && !grid.is_row_dirty(row) {
                 continue;
             }
+
+            // A plain row has no decorations or image placeholders. Background,
+            // selection and search highlights were drawn in earlier passes.
+            // Keep shaping the complete line for ligatures, but skip trailing
+            // spaces in the glyph loop and skip blank lines entirely.
+            let plain = if term.scroll_offset == 0 { grid.plain_row(row) } else { None };
+            let glyph_cols = plain.map_or(max_cols, |bytes| bytes.trim_ascii_end().len());
+            if glyph_cols == 0 { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
             let row_selection = term
@@ -4598,26 +4911,35 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Build shaped glyph map for this row (ligature detection)
             // Only shape when not scrolling back (scroll_offset == 0)
-            let shaped_glyphs = if term.scroll_offset == 0 {
+            let shaped_map = if term.scroll_offset == 0 {
                 text_shaper.as_mut().map(|shaper| shaper.shape_line(grid, row))
             } else {
                 None
             };
-            // Index by column for O(1) lookup (a later glyph for the same column wins)
-            shaped_cols.clear();
-            if let Some(glyphs) = shaped_glyphs {
-                shaped_cols.resize(max_cols, None);
-                for &(col, sg) in glyphs {
-                    if let Some(slot) = shaped_cols.get_mut(col) {
-                        *slot = Some(sg);
+            // Compact ASCII has uniform colors and no decorations. Submit
+            // shaped glyphs directly until a font fallback is required.
+            let mut first_col = 0;
+            if row_selection.is_none() && row_search_matches.is_empty() {
+                if let (Some(bytes), Some(glyphs)) = (plain, shaped_map) {
+                    let baseline = (margin_y + row as f32 * cell_h + ascent).round();
+                    while first_col < glyph_cols {
+                        if bytes[first_col] == b' ' {
+                            first_col += 1;
+                            continue;
+                        }
+                        let Some(sg) = glyphs[first_col].filter(|sg| sg.glyph_id != 0) else { break };
+                        let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
+                        let Some(info) = glyph_atlas.resolve_glyph_id(key) else { break };
+                        let x = margin_x + first_col as f32 * cell_w;
+                        text_renderer.push_glyph_with_info(&info, x, baseline, default_fg, plain_bg, plain_mix);
+                        first_col += sg.cell_span as usize;
                     }
+                    if first_col >= glyph_cols { continue; }
                 }
             }
-            let shaped_map = shaped_glyphs.is_some().then_some(&shaped_cols[..]);
 
             // Compact rows cannot have underlines.
-            let plain = term.scroll_offset == 0 && grid.plain_row(row).is_some();
-            let mut col = if plain { grid.cols() } else { 0 };
+            let mut col = if plain.is_some() { grid.cols() } else { 0 };
             while col < grid.cols() {
                 let cell = if term.scroll_offset > 0 {
                     term.display_cell(row, col)
@@ -4822,7 +5144,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let mut ligature_skip_until: usize = 0;
             // The placeholder cell directly to the left, for inheritance
             let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
-            for col in 0..grid.cols() {
+            for col in first_col..glyph_cols {
                 let cell = term.display_cell(row, col);
                 if cell.width == 0 {
                     continue;
@@ -5484,20 +5806,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 glyph_atlas.ensure_glyph(first_char);
                                 let baseline_y = (y + ascent).round();
 
-                                // Apply same lcd_mix logic as normal text
-
-                                let bg_chroma =
-                                    bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
-                                let mut lcd_mix = ((bg_chroma - 0.06) / 0.14).clamp(0.0, 1.0);
-                                let fg_luma = luma(0, &fg);
-                                let bg_luma = luma(1, &bg);
-                                let contrast = (fg_luma - bg_luma).abs();
-                                let contrast_factor =
-                                    1.0 - ((contrast - 0.30) / 0.30).clamp(0.0, 1.0);
-                                lcd_mix = (lcd_mix * contrast_factor).clamp(0.0, 1.0);
-                                let bright = ((bg_luma - 0.70) / 0.20).clamp(0.0, 1.0);
-                                lcd_mix = lcd_mix.max(bright * 0.75);
-                                lcd_mix = lcd_mix.clamp(0.0, 0.85);
+                                let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
                                 text_renderer.push_text_with_bg_lcd(
                                     grapheme,
@@ -5566,77 +5875,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         let baseline_y = (y + ascent).round();
 
-                        // Calculate LCD mix factor for colored backgrounds
-                        // Uses gradual mixing (0.0-0.7) instead of binary on/off
-                        let bg_chroma = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
-
-                        // chroma <= 0.06: full LCD, chroma >= 0.20: max reduction
-                        let mut lcd_mix = ((bg_chroma - 0.06) / 0.14).clamp(0.0, 1.0);
-
-                        // Preserve LCD when fg/bg contrast is high (text remains sharp)
-
-                        let fg_luma = luma(0, &fg);
-                        let bg_luma = luma(1, &bg);
-                        let contrast = (fg_luma - bg_luma).abs();
-                        // High contrast (>0.60) -> reduce lcd_mix, low contrast -> keep lcd_mix
-                        let contrast_factor = 1.0 - ((contrast - 0.30) / 0.30).clamp(0.0, 1.0);
-
-                        lcd_mix = (lcd_mix * contrast_factor).clamp(0.0, 1.0);
-
-                        // 明るい背景は必ずLCD抑制を効かせる (contrast_factorが0でも無効化されない)
-                        let bright = ((bg_luma - 0.70) / 0.20).clamp(0.0, 1.0);
-                        lcd_mix = lcd_mix.max(bright * 0.75);
-                        lcd_mix = lcd_mix.clamp(0.0, 0.85);
+                        let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
                         // Try ligature rendering via shaped glyph map
                         let mut ligature_drawn = false;
                         if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                            if let Some(ref smap) = shaped_map {
-                                if let Some(sg) = smap.get(col).and_then(Option::as_ref) {
-                                    if sg.key.glyph_id > 0 && sg.cell_span > 1 {
-                                        // Ligature glyph: spans multiple cells
-                                        let lcd_key = font::lcd_atlas::GlyphKey {
-                                            font_idx: sg.key.font_idx,
-                                            glyph_id: sg.key.glyph_id,
-                                        };
-                                        glyph_atlas.ensure_glyph_id(lcd_key);
-                                        if let Some(glyph_info) =
-                                            glyph_atlas.get_glyph_by_id(&lcd_key)
-                                        {
-                                            text_renderer.push_glyph_with_info(
-                                                glyph_info,
-                                                x,
-                                                baseline_y,
-                                                fg,
-                                                bg,
-                                                lcd_mix,
-                                            );
-                                            // Mark next cells as ligature continuation
-                                            ligature_skip_until = col + sg.cell_span as usize;
-                                            ligature_drawn = true;
-                                        }
-                                    } else if sg.key.glyph_id > 0 && sg.cell_span == 1 {
-                                        // Contextual alternate: single cell, different glyph
-                                        let lcd_key = font::lcd_atlas::GlyphKey {
-                                            font_idx: sg.key.font_idx,
-                                            glyph_id: sg.key.glyph_id,
-                                        };
-                                        glyph_atlas.ensure_glyph_id(lcd_key);
-                                        if let Some(glyph_info) =
-                                            glyph_atlas.get_glyph_by_id(&lcd_key)
-                                        {
-                                            text_renderer.push_glyph_with_info(
-                                                glyph_info,
-                                                x,
-                                                baseline_y,
-                                                fg,
-                                                bg,
-                                                lcd_mix,
-                                            );
-                                            ligature_drawn = true;
-                                        }
-                                    }
-                                    // glyph_id == 0: fall through to char-based rendering
+                            if let Some(sg) = shaped_map
+                                .and_then(|map| map[col])
+                                .filter(|sg| sg.glyph_id != 0)
+                            {
+                                let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
+                                if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
+                                    text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
+                                    ligature_skip_until = col + sg.cell_span as usize;
+                                    ligature_drawn = true;
                                 }
                             }
                         }
@@ -5716,7 +5968,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Z-order pass 1: Images with z < 0 (below text) ===
         image_renderer.begin();
         for placement in &grid.image_placements {
-            if placement.is_virtual || placement.z >= 0 {
+            if reuse_image || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -5744,7 +5996,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
-        text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        if let Some(r) = promoted.filter(|r| r.layout == Layout::Below) {
+            // Match the GL underlay pass. Clear before the foreground, so
+            // text, including overhanging glyphs, survives the cutout.
+            drm::video::cutout(gl, r, display_config.height);
+            text_renderer.flush_over_video(gl, &glyph_atlas, screen_w, screen_h);
+        } else {
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
 
         // === Emoji rendering (after text) ===
         emoji_atlas.upload_if_dirty(gl);
@@ -5756,7 +6015,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
         for placement in &grid.image_placements {
-            if placement.is_virtual || placement.z < 0 {
+            if reuse_image || promoted.is_some() || placement.is_virtual || placement.z < 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -5784,6 +6043,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         } // end of per-pane rendering loop
 
+        if reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+
         // Clear dirty flags for all panes after rendering
         {
             let tab = tab_mgr.active_tab_mut();
@@ -5794,6 +6055,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
         }
+
+        if track_scroll && reuse_scroll {
+            tab_mgr.active_terminal_mut().grid.track_scroll();
+        }
+
+        if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
 
         // Re-bind active terminal for post-rendering overlays (candidate window, copy mode, etc.)
         let term = tab_mgr.active_terminal();
@@ -5833,6 +6100,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let selection_color = [config_selection.0, config_selection.1, config_selection.2];
         let selection_alpha = 0.35_f32;
 
+        startup.mark("pane_rendered");
         // === Pane dividers (drawn in FBO, after all pane content) ===
         // Only draw divider lines between panes (not around outer edges)
         if !pane_dividers.is_empty() && (any_content_dirty || full_clear) {
@@ -5844,119 +6112,86 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
-        // Unbind FBO and blit to screen
-        fbo.unbind(gl);
-        fbo.blit_to_screen(gl, display_config.width, display_config.height);
+        if let Some(buffer) = retained {
+            buffer.blit_to_screen(gl, display_config.width, display_config.height, blit_rows);
+        } else {
+            // Image draws can disable blending. Match the state left by the blit
+            // for cursors, selections and input method overlays.
+            unsafe { gl.enable(glow::BLEND); }
+        }
+        startup.mark("screen_blit");
+
+        // The inline composition and the candidate list must render the
+        // same grapheme, including variation selectors and joiners.
+        let push_ime_emoji = |renderer: &mut gpu::EmojiRenderer,
+                              atlas: &mut font::emoji::EmojiAtlas,
+                              text: &str, x: f32, y: f32, span: f32| {
+            let emoji = text.chars().next().is_some_and(|c| {
+                font::emoji::is_emoji_presentation(c as u32)
+                    || text.contains('\u{fe0f}') || text.contains('\u{20e3}')
+            });
+            if !emoji || text.contains('\u{fe0e}') || !atlas.is_available() {
+                return false;
+            }
+            let Some(info) = atlas.ensure_grapheme(gl, text, cell_h as u32) else {
+                return false;
+            };
+            let size = cell_h.min(span);
+            renderer.push_emoji(
+                x + (span - size) / 2.0, y + (cell_h - size) / 2.0,
+                size, size, info.uv_x, info.uv_y, info.uv_w, info.uv_h,
+            );
+            true
+        };
 
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
+        let mut preedit_start = grid.cursor_col;
+        let mut preedit_caret = None;
         if !preedit.is_empty() && term.scroll_offset == 0 {
+            use unicode_normalization::UnicodeNormalization;
+            let text = preedit.text();
+            let line = preedit.layout(&text, grid.cursor_col, grid.cols());
+            preedit_start = line.start;
+            preedit_caret = Some((line.caret, line.caret < line.start + line.width));
+            let pe_y = margin_y + grid.cursor_row as f32 * cell_h;
             text_renderer.begin();
-            let pe_col = grid.cursor_col;
-            let pe_row = grid.cursor_row;
-            let pe_y = margin_y + pe_row as f32 * cell_h;
-
-            // Calculate total width first (for background)
-            // fcitx5 format flags: 8=Underline(composing), 16=Highlight(conversion target)
-            let total_cols: usize = preedit
-                .segments
-                .iter()
-                .flat_map(|seg| seg.text.chars())
-                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                .sum();
-
-            // Pass A: Draw background for entire preedit area (covers grid content)
-            let pe_x = margin_x + pe_col as f32 * cell_w;
-            let pe_w = total_cols as f32 * cell_w;
-            text_renderer.push_rect(
-                pe_x,
-                pe_y,
-                pe_w,
-                cell_h,
-                [bg_color.0, bg_color.1, bg_color.2, 1.0], // Terminal background
-                &glyph_atlas,
-            );
-
-            // Pass B: Draw highlight backgrounds for conversion target segments
-            let mut offset_col = 0usize;
-            for seg in &preedit.segments {
-                let is_highlight = (seg.format & 16) != 0;
-                let seg_cols: usize = seg
-                    .text
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
-
-                if is_highlight {
-                    let seg_x = margin_x + (pe_col + offset_col) as f32 * cell_w;
-                    let seg_w = seg_cols as f32 * cell_w;
-                    text_renderer.push_rect(
-                        seg_x,
-                        pe_y,
-                        seg_w,
-                        cell_h,
-                        [0.7, 0.7, 0.7, 1.0], // Highlight background
-                        &glyph_atlas,
-                    );
+            // Paint all backgrounds before glyphs so overhangs survive.
+            let mut x = margin_x + line.start as f32 * cell_w;
+            for glyph in &line.glyphs {
+                let bg = if glyph.highlighted { [0.7, 0.7, 0.7, 1.0] } else { default_bg };
+                let width = glyph.width as f32 * cell_w;
+                text_renderer.push_rect(x, pe_y, width, cell_h, bg, &glyph_atlas);
+                if !glyph.highlighted {
+                    text_renderer.push_rect(x, pe_y + cell_h - 2.0, width, 2.0, [1.0; 4], &glyph_atlas);
                 }
-                offset_col += seg_cols;
+                x += width;
             }
-
-            // Pass C: Draw text and underlines
-            offset_col = 0;
-            for seg in &preedit.segments {
-                let is_highlight = (seg.format & 16) != 0;
-                let (fg, pe_bg, lcd_off) = if is_highlight {
-                    // Black text on gray highlight — disable LCD to avoid subpixel artifacts
-                    ([0.0, 0.0, 0.0, 1.0], [0.7, 0.7, 0.7], 1.0)
+            let mut x = margin_x + line.start as f32 * cell_w;
+            emoji_renderer.begin();
+            for glyph in line.glyphs {
+                let span = glyph.width as f32 * cell_w;
+                if push_ime_emoji(&mut emoji_renderer, &mut emoji_atlas, glyph.text, x, pe_y, span) {
+                    x += span;
+                    continue;
+                }
+                let (fg, bg, lcd_off) = if glyph.highlighted {
+                    ([0.0, 0.0, 0.0, 1.0], [0.7; 3], 1.0)
                 } else {
-                    // White text on terminal background — LCD enabled
-                    (
-                        [1.0, 1.0, 1.0, 1.0],
-                        [bg_color.0, bg_color.1, bg_color.2],
-                        0.0,
-                    )
+                    ([1.0; 4], [bg_color.0, bg_color.1, bg_color.2], 0.0)
                 };
-
-                let seg_start = offset_col;
-                for ch in seg.text.chars() {
-                    let char_x = margin_x + (pe_col + offset_col) as f32 * cell_w;
-                    let baseline_y = (pe_y + ascent).round();
-                    let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-
-                    // Skip zero-width characters for positioning but still render them
+                for ch in glyph.text.nfc() {
                     glyph_atlas.ensure_glyph(ch);
                     text_renderer.push_char_with_bg(
-                        ch,
-                        char_x,
-                        baseline_y,
-                        fg,
-                        pe_bg,
-                        lcd_off,
-                        &glyph_atlas,
-                    );
-                    offset_col += ch_w;
-                }
-
-                // Underline for composing (non-highlight) segments
-                if !is_highlight {
-                    let ul_x = margin_x + (pe_col + seg_start) as f32 * cell_w;
-                    let ul_w = (offset_col - seg_start) as f32 * cell_w;
-                    let ul_y = pe_y + cell_h - 2.0;
-                    text_renderer.push_rect(
-                        ul_x,
-                        ul_y,
-                        ul_w,
-                        2.0,
-                        [1.0, 1.0, 1.0, 1.0],
-                        &glyph_atlas,
+                        ch, x, (pe_y + ascent).round(), fg, bg, lcd_off, &glyph_atlas,
                     );
                 }
+                x += glyph.width as f32 * cell_w;
             }
-
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            preedit_total_cols = total_cols;
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Candidate window rendering (3 passes: UI background -> candidate text) ===
@@ -5968,7 +6203,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let corner_radius = UI_CORNER_RADIUS;
                 let highlight_radius = UI_HIGHLIGHT_RADIUS;
 
-                // Calculate candidate text width (use unwrap_or(0) for control chars)
+                use unicode_normalization::UnicodeNormalization;
+                use unicode_segmentation::UnicodeSegmentation;
+                use unicode_width::UnicodeWidthStr;
                 let mut max_label_w = 0.0_f32;
                 let mut max_text_w = 0.0_f32;
                 for (label, text) in &cands.candidates {
@@ -5976,10 +6213,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         .chars()
                         .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
                         .sum();
-                    let text_cols: usize = text
-                        .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                        .sum();
+                    let text_cols = text.width();
                     max_label_w = max_label_w.max(label_cols as f32 * cell_w);
                     max_text_w = max_text_w.max(text_cols as f32 * cell_w);
                 }
@@ -5996,7 +6230,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let win_h = padding * 2.0 + num_cands * item_h - item_gap + indicator_h;
 
                 // Window position: directly below preedit (include margin)
-                let pe_col = grid.cursor_col;
+                let pe_col = preedit_start;
                 let pe_row = grid.cursor_row;
                 let mut win_x = margin_x + pe_col as f32 * cell_w;
                 let mut win_y = margin_y + (pe_row + 1) as f32 * cell_h;
@@ -6007,7 +6241,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 if win_y + win_h > screen_h as f32 {
                     // Display above
-                    win_y = (pe_row as f32 * cell_h - win_h).max(0.0);
+                    win_y = (margin_y + pe_row as f32 * cell_h - win_h).max(0.0);
                 }
 
                 // Pass 2: UI background rendering (rounded rectangle)
@@ -6044,6 +6278,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Pass 3: Candidate text rendering
                 text_renderer.begin();
+                emoji_renderer.begin();
 
                 // Background colors for LCD subpixel compositing
                 let win_bg = rgb(UI_CANDIDATE_BG);
@@ -6084,19 +6319,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         &glyph_atlas,
                     );
 
-                    // Text rendering
-                    let text_x = win_x + padding + max_label_w + label_text_gap;
-                    for ch in text.chars() {
-                        glyph_atlas.ensure_glyph(ch);
+                    let mut x = label_x + max_label_w + label_text_gap;
+                    for cluster in text.graphemes(true) {
+                        let span = cluster.width() as f32 * cell_w;
+                        if !push_ime_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
+                            for ch in cluster.nfc() {
+                                glyph_atlas.ensure_glyph(ch);
+                                text_renderer.push_char_with_bg(
+                                    ch, x, baseline_y, text_color, item_bg, 0.0, &glyph_atlas,
+                                );
+                            }
+                        }
+                        x += span;
                     }
-                    text_renderer.push_text_with_bg(
-                        text,
-                        text_x,
-                        baseline_y,
-                        text_color,
-                        item_bg,
-                        &glyph_atlas,
-                    );
                 }
 
                 // Page indicator
@@ -6132,6 +6367,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 glyph_atlas.upload_if_dirty(gl);
                 text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+                emoji_atlas.upload_if_dirty(gl);
+                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
             }
         }
 
@@ -6819,9 +7056,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
 
                 if should_draw {
-                    // Display at end of preedit when composing
-                    let cursor_x =
-                        margin_x + (grid.cursor_col + preedit_total_cols) as f32 * cell_w;
+                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((grid.cursor_col, false));
+                    let cursor_x = margin_x + cursor_col as f32 * cell_w;
                     let cursor_y = margin_y + grid.cursor_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
                         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
@@ -6829,7 +7065,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         [config_cursor.0, config_cursor.1, config_cursor.2]
                     };
                     let cursor_row = grid.cursor_row;
-                    let cursor_col = grid.cursor_col;
 
                     // Draw according to cursor style
                     // Compute actual background under cursor (selection/search/inverse)
@@ -6902,12 +7137,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // A block cursor covers both cells of a wide character.
                     let cursor_cell = grid.cell(cursor_row, cursor_col);
-                    let block_w = if preedit_total_cols == 0 && cursor_cell.width == 2 {
+                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 {
                         cell_w * 2.0
                     } else {
                         cell_w
                     };
-                    match grid.cursor.style {
+                    // A block would obscure the character being edited.
+                    let style = if inside_preedit { terminal::grid::CursorStyle::Bar } else { grid.cursor.style };
+                    match style {
                         terminal::grid::CursorStyle::Block => {
                             // First, draw cursor rectangle
                             let cursor_bg = [
@@ -6933,7 +7170,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Draw character under cursor in inverted color
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
-                            let emoji_info = (preedit_total_cols == 0
+                            let emoji_info = (preedit_caret.is_none()
                                 && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
                                 && emoji_atlas.is_available())
                             .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
@@ -6949,7 +7186,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     info.uv_x, info.uv_y, info.uv_w, info.uv_h,
                                 );
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-                            } else if preedit_total_cols == 0 {
+                            } else if preedit_caret.is_none() {
                                 let ch = cell.grapheme.chars().next().unwrap_or(' ');
                                 if ch != ' ' {
                                     // Choose text color based on cursor luminance (black for light cursor, white for dark)
@@ -7165,15 +7402,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
+            startup.mark("rendered");
             latency::rendered();
             let frame = (|| -> Result<_> {
                 egl_context.swap_buffers()?;
                 let bo = gbm_surface.lock_front_buffer()?;
-                let frame = drm::scanout::Frame::new(&drm_device, bo)?;
+                let mut frame = drm::scanout::Frame::new(&drm_device, bo)?;
+                if let Some((region, key)) = reuse_video {
+                    return scanout.update_terminal(&drm_device, &display_config, frame, owner, region, key);
+                }
+                if let Some(v) = video { frame.attach(&drm_device, v, owner)?; }
                 scanout.present(&drm_device, &display_config, frame)
             })();
+            if frame.is_ok() {
+                blit_history = next_history;
+                preview_history = preview.map(|(history, _)| history);
+            }
             match frame {
                 Ok(()) => {
+                    startup.mark("submitted");
+                    if scanout.deadline().is_none() { startup.finish(); }
                     latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
@@ -7186,7 +7435,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         warn!("Display presentation failed, keeping sessions active: {e}");
                         last_present_warning = Some(now);
                     }
-                    present_retry = Some(now + Duration::from_millis(100));
+                    if let Some(region) = promoted {
+                        scanout.reject(region);
+                        needs_redraw = true;
+                    } else {
+                        present_retry = Some(now + Duration::from_millis(100));
+                    }
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
                 }
             }
@@ -7215,7 +7469,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     terminal::pty::finish_reaping();
 
     // Resource cleanup
-    fbo.destroy(gl);
+    if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
+    if let Some(buffer) = fbo { buffer.destroy(gl); }
     emoji_renderer.destroy(gl);
     image_renderer.destroy(gl);
     ui_renderer.destroy(gl);
@@ -7231,6 +7486,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             wait_for_activity(&mut [read_pollfd(drm_device.as_raw_fd())], deadline);
             scanout.dispatch(&drm_device, &display_config, || false);
         }
+        scanout.reset(&drm_device);
         for crtc in saved_crtcs.iter().rev() {
             if let Err(e) = crtc.restore(&drm_device) { warn!("{e}"); }
         }

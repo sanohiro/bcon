@@ -176,8 +176,25 @@ pub fn presented(completed: bool) {
     }
 }
 
+thread_local! {
+    static TRACE: bool = std::env::var_os("BCON_FRAME_TIMING").as_deref() == Some("1".as_ref());
+}
+
+/// Keep the raw KMS timestamp separate from monotonic dispatch time.
+/// Some virtual drivers report zero for every sequence number.
+pub fn drm_flip(sequence: u32, timestamp: Duration) {
+    if TRACE.with(|enabled| *enabled) {
+        if let Some(now) = monotonic_usec() {
+            eprintln!("BCON_DRM_FLIP {sequence} {} {now}", timestamp.as_micros());
+        }
+    }
+}
+
 /// The submitted frame is on screen.
 pub fn flip_done() {
+    if TRACE.with(|enabled| *enabled) {
+        if let Some(ts) = monotonic_usec() { eprintln!("BCON_FRAME_US {ts}"); }
+    }
     with(|t, now| {
         let (Some(start), Some(rendered), Some(presented)) = (t.frame_start, t.rendered, t.presented) else {
             return;
@@ -230,4 +247,49 @@ pub fn flip_done() {
             );
         }
     });
+}
+
+
+/// Collect cumulative microseconds on the main thread. Defer logging until
+/// the first content frame retires so logging does not delay each stage.
+pub struct Startup(Option<(Instant, Vec<(&'static str, u128)>)>);
+
+pub fn timed<T>(clock: Option<Instant>, f: impl FnOnce() -> T) -> (T, Option<u128>) {
+    let value = f();
+    (value, clock.map(|start| start.elapsed().as_micros()))
+}
+
+impl Startup {
+    pub fn clock(&self) -> Option<Instant> {
+        self.0.as_ref().map(|(start, _)| *start)
+    }
+
+    pub fn record(&mut self, stage: &'static str, elapsed: Option<u128>) {
+        if let (Some((_, marks)), Some(us)) = (&mut self.0, elapsed) {
+            marks.push((stage, us));
+        }
+    }
+
+    pub fn new() -> Self {
+        Self((std::env::var_os("BCON_STARTUP_TIMING").as_deref() == Some("1".as_ref()))
+            .then(|| (Instant::now(), Vec::with_capacity(24))))
+    }
+
+    pub fn mark(&mut self, stage: &'static str) {
+        if let Some((start, marks)) = &mut self.0 {
+            if marks.len() < 24 {
+                marks.push((stage, start.elapsed().as_micros()));
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if let Some((start, marks)) = self.0.take() {
+            let end = start.elapsed().as_micros();
+            for (stage, elapsed) in marks {
+                eprintln!("BCON_STARTUP_US {stage} {elapsed}");
+            }
+            eprintln!("BCON_STARTUP_US retired {end}");
+        }
+    }
 }

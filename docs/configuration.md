@@ -81,6 +81,29 @@ allow_kitty_remote = false
 - **Clipboard.** Apps can copy with OSC 52. Press Ctrl+V in an app such as casty to let it read the clipboard for that paste. Ctrl+Shift+V pastes through bcon. Enable `allow_clipboard_read` to allow queries at any time, including from applications over SSH.
 - **Image transfer.** Direct transfers and Kitty file transfers (`t=f`) from a private directory owned by the logged-in user work by default, including in the systemd login console. The directory must be under `/tmp`, `/dev/shm`, or `/run/user/<uid>`. Use inline transfer when the terminal cannot access the client’s files, such as over SSH. Unprivileged bcon sessions can enable `allow_kitty_remote` for other file paths, temporary-file deletion, and shared memory.
 
+For a trusted local session running bcon as a regular user with
+`allow_kitty_remote` enabled, `mpv --vo=kitty --vo-kitty-use-shm=yes VIDEO`
+sends the pixels through POSIX shared memory (`t=s`). This setting also
+allows file requests from terminal output, including remote applications.
+Leave it off when running untrusted commands. The packaged root console
+does not accept shared memory. Ordinary `mpv --vo=kitty VIDEO` works
+without this permission.
+
+Shared objects must belong to the bcon user. Files and shared objects
+must be regular files of at most 256 MiB. For raw pixels, the selected
+range must match the dimensions and format after decompression. Use
+`O` and `S` to select a single image within a larger object. mpv 0.40.0
+can reuse a name before bcon opens it, so playback may miss frames.
+
+## Japanese input startup
+
+When IME support is enabled, bcon checks the active fcitx5 group in the
+background after connecting. If the group includes Mozc, bcon requests
+its configuration to let fcitx5 load the add-on before the first key.
+This can use CPU and memory earlier in a shared daemon. The request
+does not change the active input method or settings. If group discovery
+is unavailable, bcon leaves loading to fcitx5.
+
 ## Display rotation
 
 For tablets or portrait monitors, add this to your configuration:
@@ -129,6 +152,9 @@ render_mode = "lcd"
 lcd_filter = "light"
 
 [keybinds]
+# Optional OSC 133 prompt navigation, unbound by default
+previous_prompt = "ctrl+shift+pageup"
+next_prompt = "ctrl+shift+pagedown"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]

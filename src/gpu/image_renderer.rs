@@ -160,6 +160,8 @@ pub struct ImageRenderer {
     ebo: glow::Buffer,
     /// Texture cache (key -> (texture, last_access_generation))
     textures: HashMap<u64, CachedTexture>,
+    /// Bytes in active textures, excluding the retired allocation.
+    texture_bytes: usize,
     /// At most one retired allocation, available only during this render.
     retired: Option<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
@@ -236,6 +238,7 @@ impl ImageRenderer {
                 vbo,
                 ebo,
                 textures: HashMap::new(),
+                texture_bytes: 0,
                 retired: None,
                 generation: 0,
                 draw_queue: Vec::new(),
@@ -255,8 +258,9 @@ impl ImageRenderer {
         if bytes > MAX_TEXTURE_BYTES {
             return;
         }
-        let mut used: usize = self.textures.values().map(|entry| entry.bytes).sum();
-        while self.textures.len() >= MAX_CACHED_TEXTURES || used + bytes > MAX_TEXTURE_BYTES {
+        while self.textures.len() >= MAX_CACHED_TEXTURES
+            || self.texture_bytes + bytes > MAX_TEXTURE_BYTES
+        {
             let Some((&oldest, _)) = self
                 .textures
                 .iter()
@@ -265,7 +269,7 @@ impl ImageRenderer {
                 break;
             };
             if let Some(entry) = self.textures.remove(&oldest) {
-                used -= entry.bytes;
+                self.texture_bytes -= entry.bytes;
                 unsafe {
                     gl.delete_texture(entry.texture);
                 }
@@ -277,6 +281,7 @@ impl ImageRenderer {
                 // flush uploads all pixels before the first draw of this key.
                 // No old image ID or placement survives the transfer.
                 entry.dirty = true;
+                self.texture_bytes += bytes;
                 self.textures.insert(key, entry);
                 return;
             }
@@ -330,6 +335,7 @@ impl ImageRenderer {
 
             gl.bind_texture(glow::TEXTURE_2D, None);
 
+            self.texture_bytes += bytes;
             self.textures.insert(
                 key,
                 CachedTexture {
@@ -435,6 +441,7 @@ impl ImageRenderer {
                 let Some(image) = images.get(key as u32) else { continue };
                 if self.textures.get(&key).is_some_and(|entry| entry.size != (image.width, image.height)) {
                     let entry = self.textures.remove(&key).unwrap();
+                    self.texture_bytes -= entry.bytes;
                     gl.delete_texture(entry.texture);
                 }
                 if !self.textures.contains_key(&key) { self.upload_image(gl, key, image); }
@@ -459,12 +466,17 @@ impl ImageRenderer {
 
     /// Keep dirtiness until the image is next visible, even across hidden tabs.
     pub fn sync_textures(&mut self, gl: &glow::Context, state: impl Fn(u32, u32) -> Option<bool>) {
+        debug_assert_eq!(
+            self.texture_bytes,
+            self.textures.values().map(|entry| entry.bytes).sum::<usize>()
+        );
         self.discard_retired(gl);
         self.textures.retain(|&key, entry| {
             if let Some(changed) = state((key >> 32) as u32, key as u32) {
                 entry.dirty |= changed;
                 true
             } else {
+                self.texture_bytes -= entry.bytes;
                 if self.retired.is_none() {
                     self.retired = Some(*entry);
                 } else {
@@ -491,6 +503,7 @@ impl ImageRenderer {
             }
         }
         self.textures.clear();
+        self.texture_bytes = 0;
         log::info!("ImageRenderer: all textures invalidated");
     }
 

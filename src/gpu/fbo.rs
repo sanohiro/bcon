@@ -5,6 +5,7 @@
 use anyhow::{anyhow, Result};
 use glow::HasContext;
 use log::info;
+use std::rc::Rc;
 
 /// Vertex shader for FBO blit (full screen quad)
 const BLIT_VERTEX_SHADER: &str = r#"#version 300 es
@@ -52,6 +53,11 @@ pub struct Fbo {
     texture: glow::Texture,
     width: u32,
     height: u32,
+    blit: Rc<Blitter>,
+}
+
+// Both scroll targets use the same immutable screen-copy pipeline.
+struct Blitter {
     blit_program: glow::Program,
     blit_vao: glow::VertexArray,
     u_texture: glow::UniformLocation,
@@ -60,6 +66,14 @@ pub struct Fbo {
 impl Fbo {
     /// Create FBO with specified size
     pub fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        Self::allocate(gl, width, height, None)
+    }
+
+    pub fn spare(&self, gl: &glow::Context) -> Result<Self> {
+        Self::allocate(gl, self.width, self.height, Some(Rc::clone(&self.blit)))
+    }
+
+    fn allocate(gl: &glow::Context, width: u32, height: u32, shared: Option<Rc<Blitter>>) -> Result<Self> {
         unsafe {
             // Create texture for color attachment
             let texture = gl
@@ -111,16 +125,16 @@ impl Fbo {
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
 
-            // Create blit shader program
-            let blit_program = compile_program(gl, BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
-            let u_texture = gl
-                .get_uniform_location(blit_program, "u_texture")
-                .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
-
-            // Create empty VAO for vertex-less rendering
-            let blit_vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
+            let blit = if let Some(blit) = shared {
+                blit
+            } else {
+                let blit_program = compile_program(gl, BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+                let u_texture = gl.get_uniform_location(blit_program, "u_texture")
+                    .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
+                let blit_vao = gl.create_vertex_array()
+                    .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
+                Rc::new(Blitter { blit_program, blit_vao, u_texture })
+            };
 
             info!("FBO created: {}x{}", width, height);
 
@@ -129,9 +143,7 @@ impl Fbo {
                 texture,
                 width,
                 height,
-                blit_program,
-                blit_vao,
-                u_texture,
+                blit,
             })
         }
     }
@@ -145,7 +157,7 @@ impl Fbo {
     }
 
     /// Unbind FBO (return to default framebuffer)
-    pub fn unbind(&self, gl: &glow::Context) {
+    pub fn unbind(gl: &glow::Context) {
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
@@ -182,8 +194,28 @@ impl Fbo {
         }
     }
 
+    /// Experiment with scrolling between distinct buffers. The caller
+    /// redraws the exposed rows and keeps both margins clear.
+    pub(crate) fn copy_rows_up(&self, gl: &glow::Context, previous: &Self,
+                               top: i32, height: i32, shift: i32) {
+        assert_ne!(self.framebuffer, previous.framebuffer);
+        assert_eq!(self.size(), previous.size());
+        assert!(shift > 0 && shift < height && top >= 0 && top + height <= self.height as i32);
+        let y = self.height as i32 - top;
+        let w = self.width as i32;
+        self.bind(gl);
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(previous.framebuffer));
+            gl.blit_framebuffer(0, y - height, w, y - shift,
+                                0, y - height + shift, w, y,
+                                glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
+        }
+    }
+
     /// Blit FBO to screen (default framebuffer)
-    pub fn blit_to_screen(&self, gl: &glow::Context, screen_width: u32, screen_height: u32) {
+    pub fn blit_to_screen(&self, gl: &glow::Context, screen_width: u32, screen_height: u32,
+                          bands: Option<(u64, f32, f32)>) {
         unsafe {
             // Bind default framebuffer
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -193,16 +225,30 @@ impl Fbo {
             gl.disable(glow::BLEND);
 
             // Use blit shader
-            gl.use_program(Some(self.blit_program));
-            gl.uniform_1_i32(Some(&self.u_texture), 0);
+            gl.use_program(Some(self.blit.blit_program));
+            gl.uniform_1_i32(Some(&self.blit.u_texture), 0);
 
             // Bind FBO texture
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
 
             // Draw full screen quad
-            gl.bind_vertex_array(Some(self.blit_vao));
-            gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
+            gl.bind_vertex_array(Some(self.blit.blit_vao));
+            if let Some((mut rows, margin, step)) = bands {
+                gl.enable(glow::SCISSOR_TEST);
+                while rows != 0 {
+                    let start = rows.trailing_zeros();
+                    let end = start + (rows >> start).trailing_ones();
+                    let top = (margin + (start as f32 - 1.) * step).floor().max(0.) as i32;
+                    let bottom = (margin + (end as f32 + 1.) * step).ceil().min(screen_height as f32) as i32;
+                    gl.scissor(0, screen_height as i32 - bottom, screen_width as i32, bottom - top);
+                    gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
+                    rows &= u64::MAX.checked_shl(end).unwrap_or(0);
+                }
+                gl.disable(glow::SCISSOR_TEST);
+            } else {
+                gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
+            }
 
             gl.bind_vertex_array(None);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -250,12 +296,14 @@ impl Fbo {
     }
 
     /// Release resources
-    pub fn destroy(&self, gl: &glow::Context) {
+    pub fn destroy(self, gl: &glow::Context) {
         unsafe {
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.texture);
-            gl.delete_program(self.blit_program);
-            gl.delete_vertex_array(self.blit_vao);
+            if let Ok(blit) = Rc::try_unwrap(self.blit) {
+                gl.delete_program(blit.blit_program);
+                gl.delete_vertex_array(blit.blit_vao);
+            }
         }
     }
 }
@@ -320,4 +368,38 @@ fn compile_shader(gl: &glow::Context, shader_type: u32, source: &str) -> Result<
 
         Ok(shader)
     }
+}
+
+/// Up to 64 groups of rows, tracked across four successful EGL swaps.
+/// Include the cursor from the last use of the buffer even if no cells
+/// changed. An unknown age or incomplete history requires a full copy.
+#[derive(Default)]
+pub struct BlitHistory([u64; 4]);
+
+impl BlitHistory {
+    pub fn record(&mut self, age: usize, rows: u64) -> Option<u64> {
+        let history = self.0;
+        self.0.rotate_right(1);
+        self.0[0] = rows;
+        let prior = history.get(..age)?;
+        if prior.is_empty() || prior.contains(&0) { return None; }
+        let mask = prior.iter().fold(rows, |acc, old| acc | old);
+        // Join runs separated by one or two rows (glyph overhang).
+        let expanded = mask | (mask << 1) | (mask >> 1);
+        let merged = mask | (expanded & (expanded << 1) & (expanded >> 1));
+        let runs = (merged & !(merged << 1)).count_ones();
+        (runs <= 4).then_some(merged)
+    }
+}
+
+#[test]
+fn blit_history_includes_old_cursors_and_ignores_unknown_buffers() {
+    let mut history = BlitHistory::default();
+    assert_eq!(history.record(0, 1), None);
+    assert_eq!(history.record(2, 1 << 63), None);
+    assert_eq!(history.record(2, 2), Some((1 << 63) | 3));
+    assert_eq!(history.record(1, 16), Some(30));
+    assert_eq!(history.record(4, 4), Some((1 << 63) | 31));
+    assert_eq!(history.record(5, 1), None);
+    assert_eq!(history.record(1, 0x111111), None);
 }

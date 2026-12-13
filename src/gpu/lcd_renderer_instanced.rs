@@ -1,7 +1,7 @@
 //! LCD subpixel rendering text renderer (Instanced version)
 //!
 //! High-quality text rendering with FreeType + RGB atlas + LCD shader
-//! Uses GPU instancing: 1 instance = 1 glyph (66% less data transfer vs 4-vertex approach)
+//! Uses GPU instancing: 1 instance = 1 glyph
 
 use anyhow::{anyhow, Result};
 use glow::HasContext;
@@ -53,9 +53,9 @@ void main() {
     vec2 uv = a_uv_pos_size.xy + corner * a_uv_pos_size.zw;
 
     gl_Position = u_projection * vec4(pos, 0.0, 1.0);
-    // Cached UVs use the square packing limit even when the texture grows.
+    // Convert half texels against the current physical texture dimensions.
     vec2 atlas = vec2(textureSize(u_atlas, 0));
-    v_uv = uv * vec2(1.0, atlas.x / atlas.y);
+    v_uv = uv * (0.5 / atlas);
     v_fg_linear = vec4(srgb_to_linear(a_fg_color.rgb), a_fg_color.a);
     v_bg_linear = srgb_to_linear(a_bg_color);
     v_lcd_disable = a_lcd_disable;
@@ -76,6 +76,7 @@ uniform float u_stem_darkening;
 uniform float u_contrast;
 uniform float u_fringe_reduction;
 uniform int u_subpixel_bgr;
+uniform bool u_over_video;
 
 out vec4 frag_color;
 
@@ -127,7 +128,8 @@ void main() {
     vec3 blended_srgb = linear_to_srgb(blended_linear);
 
     float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
-    frag_color = vec4(blended_srgb, alpha);
+    // With blending off the RGB already includes the entire background.
+    frag_color = vec4(blended_srgb, u_over_video ? 1.0 : alpha);
 }
 "#;
 
@@ -140,6 +142,7 @@ pub struct LcdShaderInstanced {
     pub u_stem_darkening: glow::UniformLocation,
     pub u_contrast: glow::UniformLocation,
     pub u_fringe_reduction: glow::UniformLocation,
+    u_over_video: glow::UniformLocation,
     pub u_subpixel_bgr: glow::UniformLocation,
 }
 
@@ -185,6 +188,8 @@ impl LcdShaderInstanced {
             u_stem_darkening,
             u_contrast,
             u_fringe_reduction,
+            u_over_video: unsafe { gl.get_uniform_location(program, "u_over_video") }
+                .ok_or_else(|| anyhow!("u_over_video uniform not found"))?,
             u_subpixel_bgr,
         })
     }
@@ -246,16 +251,24 @@ impl LcdShaderInstanced {
 
 use super::MAX_TEXT_QUADS;
 
-/// Per-instance data: pos_size(4) + uv_pos_size(4) + fg(4) + bg(3) + lcd_disable(1) = 16 floats
-const INSTANCE_FLOATS: usize = 16;
+// Logical atlas positions are integer texels or a half-texel sample
+// for solid rectangles. Keep geometry and colors at full precision.
+#[repr(C)]
+struct Instance {
+    rect: [f32; 4],
+    atlas: [u16; 4],
+    fg: [f32; 4],
+    bg: [f32; 3],
+    lcd_disable: f32,
+}
+const _: () = assert!(std::mem::size_of::<Instance>() == 56);
 
 /// LCD text renderer using GPU instancing
 pub struct LcdTextRendererInstanced {
     shader: LcdShaderInstanced,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    instances: Vec<f32>,
-    glyph_count: usize,
+    instances: Vec<Instance>,
     default_bg: [f32; 3],
     subpixel_bgr: bool,
     gamma: f32,
@@ -281,7 +294,7 @@ impl LcdTextRendererInstanced {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             // flush() supplies the full buffer with glBufferData on every draw.
 
-            let stride = (INSTANCE_FLOATS * 4) as i32;
+            let stride = std::mem::size_of::<Instance>() as i32;
 
             // a_pos_size: location=0, vec4 (position xy, size wh)
             gl.enable_vertex_attrib_array(0);
@@ -290,34 +303,33 @@ impl LcdTextRendererInstanced {
 
             // a_uv_pos_size: location=1, vec4 (uv position, uv size)
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 16);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_SHORT, false, stride, 16);
             gl.vertex_attrib_divisor(1, 1);
 
             // a_fg_color: location=2, vec4
             gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 32);
+            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 24);
             gl.vertex_attrib_divisor(2, 1);
 
             // a_bg_color: location=3, vec3
             gl.enable_vertex_attrib_array(3);
-            gl.vertex_attrib_pointer_f32(3, 3, glow::FLOAT, false, stride, 48);
+            gl.vertex_attrib_pointer_f32(3, 3, glow::FLOAT, false, stride, 40);
             gl.vertex_attrib_divisor(3, 1);
 
             // a_lcd_disable: location=4, float
             gl.enable_vertex_attrib_array(4);
-            gl.vertex_attrib_pointer_f32(4, 1, glow::FLOAT, false, stride, 60);
+            gl.vertex_attrib_pointer_f32(4, 1, glow::FLOAT, false, stride, 52);
             gl.vertex_attrib_divisor(4, 1);
 
             gl.bind_vertex_array(None);
 
-            info!("LCD instanced text renderer initialized (66% less GPU transfer)");
+            info!("LCD instanced text renderer initialized (56 bytes per instance)");
 
             Ok(Self {
                 shader,
                 vao,
                 vbo,
                 instances: Vec::new(),
-                glyph_count: 0,
                 default_bg: [0.0, 0.0, 0.0],
                 subpixel_bgr: false,
                 gamma: LCD_DEFAULT_GAMMA,
@@ -359,7 +371,6 @@ impl LcdTextRendererInstanced {
 
     pub fn begin(&mut self) {
         self.instances.clear();
-        self.glyph_count = 0;
     }
 
     /// Add a character with specific background and LCD disable flag
@@ -563,32 +574,19 @@ impl LcdTextRendererInstanced {
         }
 
         // Position and size
-        let gx = (x + glyph.bearing_x).floor() + 0.5;
+        let gx = (x + glyph.bearing_x).round();
         let gy = (y - bearing_y).round();
 
         let gw = glyph.width as f32;
         let gh = glyph.height as f32;
 
-        // UV position and size
-        let u0 = glyph.uv_x;
-        let v0 = glyph.uv_y;
-        let uw = glyph.uv_w;
-        let vh = glyph.uv_h;
-
-        let [fr, fg_c, fb, fa] = fg;
-        let [br, bg_c, bb] = bg;
-
-        // 16 floats per instance
-        #[rustfmt::skip]
-        self.instances.extend_from_slice(&[
-            gx, gy, gw, gh,           // pos_size
-            u0, v0, uw, vh,           // uv_pos_size
-            fr, fg_c, fb, fa,         // fg_color
-            br, bg_c, bb,             // bg_color
-            lcd_disable,              // lcd_disable flag
-        ]);
-
-        self.glyph_count += 1;
+        self.instances.push(Instance {
+            rect: [gx, gy, gw, gh],
+            atlas: glyph.atlas,
+            fg,
+            bg,
+            lcd_disable,
+        });
     }
 
     /// Add glyph scaled to specific size (for Powerline characters)
@@ -609,26 +607,13 @@ impl LcdTextRendererInstanced {
             return;
         }
 
-        // UV coordinates from glyph
-        let u0 = glyph.uv_x;
-        let v0 = glyph.uv_y;
-        let uw = glyph.uv_w;
-        let vh = glyph.uv_h;
-
-        let [fr, fg_c, fb, fa] = fg;
-        let [br, bg_c, bb] = bg;
-
-        // Draw at specified position and size (scaled)
-        #[rustfmt::skip]
-        self.instances.extend_from_slice(&[
-            x, y, w, h,               // pos_size (scaled)
-            u0, v0, uw, vh,           // uv_pos_size
-            fr, fg_c, fb, fa,         // fg_color
-            br, bg_c, bb,             // bg_color
-            lcd_disable,              // lcd_disable flag
-        ]);
-
-        self.glyph_count += 1;
+        self.instances.push(Instance {
+            rect: [x, y, w, h],
+            atlas: glyph.atlas,
+            fg,
+            bg,
+            lcd_disable,
+        });
     }
 
     /// Add rectangle (using default background)
@@ -653,28 +638,29 @@ impl LcdTextRendererInstanced {
         h: f32,
         fg: [f32; 4],
         bg: [f32; 3],
-        atlas: &LcdGlyphAtlas,
+        _atlas: &LcdGlyphAtlas,
     ) {
+        self.instances.push(Instance {
+            rect: [x, y, w, h],
+            atlas: [1, 1, 0, 0], // Center of the reserved solid texel.
+            fg,
+            bg,
+            lcd_disable: 0.,
+        });
+    }
 
-        let (u, v) = atlas.solid_uv();
-        let [fr, fg_c, fb, fa] = fg;
-        let [br, bg_c, bb] = bg;
-
-        #[rustfmt::skip]
-        self.instances.extend_from_slice(&[
-            x, y, w, h,               // pos_size
-            u, v, 0.0, 0.0,           // uv_pos_size (size=0 for solid)
-            fr, fg_c, fb, fa,         // fg_color
-            br, bg_c, bb,             // bg_color
-            0.0,                      // lcd_disable (not used for rects)
-        ]);
-
-        self.glyph_count += 1;
+    pub fn flush_over_video(&self, gl: &glow::Context, atlas: &LcdGlyphAtlas, width: u32, height: u32) {
+        if self.instances.is_empty() { return; }
+        self.shader.bind(gl);
+        // SAFETY: flush keeps this program bound. Restore its default for UI draws.
+        unsafe { gl.uniform_1_i32(Some(&self.shader.u_over_video), 1); }
+        self.flush(gl, atlas, width, height);
+        unsafe { gl.uniform_1_i32(Some(&self.shader.u_over_video), 0); }
     }
 
     /// Upload and draw
     pub fn flush(&self, gl: &glow::Context, atlas: &LcdGlyphAtlas, width: u32, height: u32) {
-        if self.glyph_count == 0 {
+        if self.instances.is_empty() {
             return;
         }
 
@@ -698,10 +684,10 @@ impl LcdTextRendererInstanced {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            for batch in self.instances.chunks(MAX_TEXT_QUADS * INSTANCE_FLOATS) {
+            for batch in self.instances.chunks(MAX_TEXT_QUADS) {
                 // Fresh storage each upload: the previous draw may still read the old one.
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (batch.len() / INSTANCE_FLOATS) as i32);
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
             }
 
             gl.bind_vertex_array(None);

@@ -2,6 +2,7 @@
 //!
 //! GBM + EGL + OpenGL ES setup
 
+use crate::drm::DrmFramebuffer;
 use anyhow::{anyhow, Context, Result};
 use gbm::AsRaw;
 use glow::HasContext;
@@ -35,7 +36,7 @@ impl GbmDevice {
 /// GBM surface
 #[allow(dead_code)]
 pub struct GbmSurface {
-    surface: gbm::Surface<std::fs::File>,
+    surface: gbm::Surface<DrmFramebuffer>,
     width: u32,
     height: u32,
 }
@@ -44,7 +45,7 @@ impl GbmSurface {
     /// Create GBM surface
     pub fn new(device: &gbm::Device<std::fs::File>, width: u32, height: u32) -> Result<Self> {
         let surface = device
-            .create_surface::<std::fs::File>(
+            .create_surface::<DrmFramebuffer>(
                 width,
                 height,
                 gbm::Format::Argb8888,
@@ -61,12 +62,12 @@ impl GbmSurface {
     }
 
     /// Reference to internal surface
-    pub fn surface(&self) -> &gbm::Surface<std::fs::File> {
+    pub fn surface(&self) -> &gbm::Surface<DrmFramebuffer> {
         &self.surface
     }
 
     /// Lock front buffer and get buffer object
-    pub fn lock_front_buffer(&self) -> Result<gbm::BufferObject<std::fs::File>> {
+    pub fn lock_front_buffer(&self) -> Result<gbm::BufferObject<DrmFramebuffer>> {
         unsafe {
             self.surface
                 .lock_front_buffer()
@@ -94,6 +95,7 @@ pub struct EglContext {
     display: egl::Display,
     context: egl::Context,
     surface: egl::Surface,
+    buffer_age: bool,
     #[allow(dead_code)]
     config: egl::Config,
 }
@@ -102,7 +104,7 @@ impl EglContext {
     /// Initialize EGL with GBM platform
     pub fn new(
         gbm_device: &gbm::Device<std::fs::File>,
-        gbm_surface: &gbm::Surface<std::fs::File>,
+        gbm_surface: &gbm::Surface<DrmFramebuffer>,
     ) -> Result<Self> {
         // Load EGL library
         let lib = unsafe {
@@ -181,15 +183,25 @@ impl EglContext {
             .make_current(display, Some(surface), Some(surface), Some(context))
             .context("Failed to make EGL context current")?;
 
-        info!("EGL context created");
+        let buffer_age = instance.query_string(Some(display), egl::EXTENSIONS)
+            .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_EXT_buffer_age"));
+        info!("EGL context created, buffer age={buffer_age}");
 
         Ok(Self {
             instance,
             display,
             context,
             surface,
+            buffer_age,
             config,
         })
+    }
+
+    pub fn buffer_age(&self) -> usize {
+        const EGL_BUFFER_AGE_EXT: egl::Int = 0x313D;
+        if !self.buffer_age { return 0; }
+        self.instance.query_surface(self.display, self.surface, EGL_BUFFER_AGE_EXT)
+            .unwrap_or(0).max(0) as usize
     }
 
     /// Swap buffers

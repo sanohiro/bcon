@@ -38,8 +38,38 @@ python3 -c 'import time; print(time.monotonic_ns())' >launch.ns
 case $term in
     bcon)
         export SHELL="$cmd" RUST_LOG=info
+        if [[ -f key-timing ]]; then export BCON_LATENCY=1; fi
+        if [[ -f frame-timing ]]; then export BCON_FRAME_TIMING=1; fi
+        if [[ -f startup-timing ]]; then export BCON_STARTUP_TIMING=1; fi
         if [[ -f video-timing ]]; then export BCON_VIDEO_TIMING=1; fi
         exec ./bcon --backend=seatd ;;
+    rio)
+        mkdir -p .config/rio
+        cat >.config/rio/config.toml <<TOML
+margin = [8]
+line-height = 1.05
+[window]
+colorspace = "display-p3"
+[fonts]
+family = "$font"
+size = 16.5
+[navigation]
+mode = "Plain"
+[colors]
+background = "#000000"
+foreground = "#ffffff"
+[renderer]
+backend = "Vulkan"
+TOML
+        for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+            if [[ -f $icd ]]; then export VK_DRIVER_FILES="$icd"; break; fi
+        done
+        exec rio -e "$cmd" ;;
+    foot)
+        exec foot -o pad=8x8 -o line-height=20px -f "$font:size=12" -o colors.background=000000 -o colors.foreground=ffffff "$cmd" ;;
+    alacritty)
+        exec alacritty -o window.padding.x=8 -o window.padding.y=8 -o font.offset.y=1 -o "font.normal.family='$font'" -o 'font.size=12.0' \
+            -o "colors.primary.background='#000000'" -o "colors.primary.foreground='#ffffff'" -e "$cmd" ;;
     kitty)
         exec kitty --config NONE -o linux_display_server=wayland -o "font_family=$font" -o font_size=12 -o hide_window_decorations=yes -o background=#000000 -o foreground=#ffffff "$cmd" ;;
     ghostty)

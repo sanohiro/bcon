@@ -28,4 +28,15 @@ fi
 if [[ ${BCON_COMPARE:-} == 1 ]]; then
     exec python3 tests/automation/qemu/compare.py "$@"
 fi
+if [[ ${1:-} == kms ]]; then
+    shift
+    exec python3 tests/automation/qemu/kms.py "$@"
+fi
+if [[ ${1:-} == rows ]]; then
+    shift
+    exec python3 tests/automation/qemu/rows.py "$@"
+fi
+if [[ $# == 1 && $1 == rotation ]]; then
+    exec python3 tests/automation/qemu/rotation.py
+fi
 exec python3 tests/automation/qemu/run.py "$@"

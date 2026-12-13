@@ -102,7 +102,7 @@ pub struct RawKeyEvent {
     /// xkb modifier state (STATE_MODS_EFFECTIVE)
     pub xkb_state: u32,
     /// xkbcommon UTF-8 output
-    pub utf8: String,
+    pub utf8: smol_str::SmolStr,
     /// true=press/repeat, false=release (for backward compatibility)
     pub is_press: bool,
     /// Key action (Press, Repeat, Release)
@@ -200,7 +200,7 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
     event.keysym = normalize_keypad_navigation(mods.state.key_get_one_sym(xkb_keycode).raw());
-    event.utf8 = mods.state.key_get_utf8(xkb_keycode);
+    event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
 }
@@ -691,7 +691,7 @@ impl EvdevKeyboard {
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
                             xkb_state: ime_state,
-                            utf8,
+                            utf8: utf8.into(),
                             is_press: key_state == KeyState::Pressed,
                             action,
                             mods_shift: false,
@@ -1684,7 +1684,7 @@ mod modifier_state_tests {
             keysym: 0,
             keycode: 30, // KEY_A
             xkb_state: 0,
-            utf8: String::new(),
+            utf8: Default::default(),
             is_press: true,
             action: KeyAction::Repeat,
             mods_shift: false,
@@ -1775,7 +1775,7 @@ mod modifier_state_tests {
             keysym: keysyms::KEY_a,
             keycode: 30,
             xkb_state: 0,
-            utf8: "a".to_string(),
+            utf8: "a".into(),
             is_press: true,
             action: KeyAction::Press,
             mods_shift: false,

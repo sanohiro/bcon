@@ -15,6 +15,8 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 
 ![bcon — Claude Code, yazi with image preview, and vim running in split panes on Linux TTY](demo/screenshot-split-panes.png)
 
+[Performance measurements](docs/performance.md) · [Development checklist (Japanese)](docs/roadmap.ja.md)
+
 ## Why bcon?
 
 AI coding tools (Claude Code, Codex, Gemini CLI) have transformed development workflows. We spend less time in VSCode and more time in the terminal.
@@ -62,7 +64,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
 - **Kitty Graphics Protocol** supports fast local file transfer in the login console and direct image transfer over SSH. [Image transfer permissions](docs/configuration.md#clipboard-and-image-permissions)
-- **Video Playback**: `mpv --vo=kitty` for near-realtime terminal video playback
+- **[Video playback with mpv](#video-playback-with-mpv)** uses Kitty graphics and optionally shared memory for local videos.
 
 ### Terminal
 - **Scrollback**: Configurable scrollback buffer (default: 10,000 lines)
@@ -124,6 +126,38 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 
 # 4. Switch to bcon: Ctrl+Alt+F2
+```
+
+## Video playback with mpv
+
+**For best local playback performance**, we recommend Kitty graphics with shared memory. It kept video
+pixels off the PTY and delivered the most frames in our [QEMU playback
+tests](docs/performance.md#shared-memory-with-stock-mpv). With mpv 0.40.0,
+[reuse of the same name](docs/performance.md#who-removes-the-shared-memory-name)
+can cause missing frames even at 30 fps.
+
+This optional mode requires bcon to run as a regular user on the same
+machine as mpv. Set `allow_kitty_remote = true` under
+`[security]` in `~/.config/bcon/config.toml`. This also allows terminal output
+to request local files. Enable it only in [trusted sessions](docs/configuration.md#clipboard-and-image-permissions).
+
+```bash
+mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
+```
+
+For frequent playback, add this alias to `~/.bashrc` or `~/.zshrc` and run
+`mpv-bcon video.mp4` in a new shell. The usual `mpv` command stays unchanged.
+
+```bash
+alias mpv-bcon='mpv --vo=kitty --vo-kitty-use-shm=yes'
+```
+
+**To play without extra setup**, use direct Kitty transfer. This works
+without shared memory or an alias, including with the system service above
+and over SSH. Try it if frames go missing with shared memory.
+
+```bash
+mpv --vo=kitty video.mp4
 ```
 
 ## Documentation

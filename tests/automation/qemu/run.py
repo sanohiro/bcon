@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from screen import Font, bars, geometry, video, icons, gallery
 from scenarios import DOCUMENT, OUTPUT, TUI
@@ -22,8 +22,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "geometry", "history", "mouse", "wheel", "touchpad", "events", "clipboard", "alternate", "sixel", "kitty", "link",
-         "unicode", "ime", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
+CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
+         "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
 def wait_for(description, check, timeout=45):
@@ -39,6 +39,7 @@ class Guest:
     def __init__(self, tmp, artifacts):
         self.tmp = tmp
         self.artifacts = artifacts
+        self.rotation = 0
         self.channel = socket.socket(socket.AF_UNIX)
         self.channel.settimeout(15)
 
@@ -86,6 +87,9 @@ class Guest:
     def frame(self, label=None):
         with Image.open(self.screendump()) as image:
             frame = image.convert("RGB")
+        if self.rotation:
+            # The configured rotation is clockwise. Compare in logical coordinates.
+            frame = frame.rotate(self.rotation, expand=True)
         if label is not None:
             frame.save(self.artifacts / (label + ".png"))
         return frame
@@ -120,6 +124,12 @@ class Guest:
 
     def ready(self, label):
         self.expect(label, lambda im: has_color(im, (53, 184, 104), 1000))
+
+    def enable_kitty_shm(self):
+        # Only in the disposable overlay for cases requiring named transfers.
+        self.shell("sed -i '/^allow_kitty_remote *=/d' .config/bcon/config.toml; "
+                   r"grep -q '^\[security\]' .config/bcon/config.toml || echo '[security]' >>.config/bcon/config.toml; "
+                   r"sed -i '/^\[security\]/a allow_kitty_remote = true' .config/bcon/config.toml")
 
     def upload(self):
         subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
@@ -160,6 +170,13 @@ class Guest:
             self.key(*chord.split("+"))
 
     def pointer(self, x, y, button=None, down=True):
+        width, height = self.display
+        if self.rotation == 90:
+            x, y = width - 1 - y, x
+        elif self.rotation == 180:
+            x, y = width - 1 - x, height - 1 - y
+        elif self.rotation == 270:
+            x, y = y, height - 1 - x
         events = [{"type": "abs", "data": {"axis": axis, "value": round(p*32767/size)}}
                   for axis, p, size in (("x", x, self.display[0]), ("y", y, self.display[1]))]
         if button:
@@ -172,6 +189,8 @@ class Guest:
 
     def compose(self, name, position):
         self.shell("timeout 15 sh -c 'until grep -q fcitx5.IME.thread.started bcon.log; do sleep .2; done'")
+        # The guest profile includes Mozc in the active group.
+        self.shell("timeout 5 sh -c 'until grep -q IME:.requested.Mozc.preload bcon.log; do sleep .1; done'")
         self.keys("ctrl+spc n i h o n g o")
         row = [position[1]]
         self.expect(name+"-preedit", lambda im: self.font.find(im, "にほんご", row) == position)
@@ -182,6 +201,13 @@ class Guest:
     def editor(self, name):
         emacs = name == "emacs"
         self.words(name, "riginal", "日本語")
+        # Complete a unique filename without opening it or modifying the buffer.
+        self.shell("touch bconcomplete.txt")
+        self.keys("ctrl+x ctrl+f" if emacs else "shift+semicolon e spc")
+        self.keys("b c o n c o m tab")
+        self.words(name+"-completion", "bconcomplete.txt")
+        self.keys("ctrl+g" if emacs else "esc")
+        self.shell("rm bconcomplete.txt")
         self.keys("ctrl+x 2" if emacs else "shift+semicolon s p l i t ret")
         if name == "lazyvim":
             # splitbelow can preserve the previous line's screen position.
@@ -213,8 +239,8 @@ class Guest:
 
     def interactive(self, name):
         if name == "casty":
-            home = lambda im: has_color(im, (237, 91, 63), 2000)
-            submitted = lambda im: has_color(im, (35, 150, 220), 10000)
+            home = lambda im: browser_page(im, (237, 91, 63))
+            submitted = lambda im: browser_page(im, (35, 150, 220))
             self.expect(name, home)
             self.pointer(80, 50, "left")
             self.pointer(80, 50, "left", False)
@@ -226,39 +252,55 @@ class Guest:
             self.keys("alt+right")
             self.expect("casty-forward", submitted)
         elif name in ("mpv", "video"):
-            self.expect(name, lambda im: bars(im, large=True))
+            self.expect(name, lambda im: player_frame(im))
             self.keys("shift+dot" if name == "mpv" else "dot")
-            self.expect(name+"-next", lambda im: bars(im, reverse=True, large=True))
+            self.expect(name+"-next", lambda im: player_frame(im, reverse=True))
             self.keys("shift+comma" if name == "mpv" else "spc")
-            self.expect(name+"-return", lambda im: bars(im, large=True))
+            self.expect(name+"-return", lambda im: player_frame(im))
         elif name == "yazi":
-            def preview(im):
-                return im.crop((638, 26, 1008, 320))
-            self.expect(name, lambda im: bars(preview(im))
-                        and im.crop((632, 65, 634, 695)).convert("L").getextrema()[0] > 80)
+            def preview(im, reverse=False):
+                return (bars(im.crop((638, 28, 734, 76)), reverse=reverse)
+                        and divider(im, 632, 65, 695))
+
+            self.expect(name, preview)
             self.keys("j j j j")
-            self.expect("yazi-last", lambda im: bars(preview(im), reverse=True))
+            self.expect("yazi-last", lambda im: preview(im, True))
             self.keys("k")
             self.expect("yazi-text", lambda im: self.font.find(im, "preview") == (63, 1)
                         and im.crop((638, 48, 734, 76)).convert("L").getextrema()[1] < 40)
             self.keys("g g")
-            self.expect("yazi-return", lambda im: bars(preview(im)))
+            self.expect("yazi-return", preview)
+            self.keys("pgdn pgdn")
+            self.expect("yazi-scroll", lambda im: self.font.find(im, "tailmarker") == (63, 1)
+                        and self.font.find(im, "65.txt", [35]) == (18, 35)
+                        and divider(im, 632, 65, 695)
+                        and im.crop((638, 48, 734, 76)).convert("L").getextrema()[1] < 40)
+            self.keys("g g")
+            self.expect("yazi-top", preview)
         elif name == "lazygit":
-            self.words(name, "Unstaged", "before", "after")
+            def diff_view(label, state):
+                self.expect(label, lambda im: divider(im, 352, 110, 685)
+                            and all(self.font.find(im, word) for word in (state, "before", "after")))
+
+            diff_view(name, "Unstaged")
             self.keys("spc")
-            self.words("lazygit-stage", "Staged", "before", "after")
+            diff_view("lazygit-stage", "Staged")
             self.shell("git -C repo diff --quiet && test $(git -C repo diff --cached --name-only) = sample")
             self.keys("spc")
-            self.words("lazygit-unstage", "Unstaged", "before", "after")
+            diff_view("lazygit-unstage", "Unstaged")
             self.shell("git -C repo diff --cached --quiet && test $(git -C repo diff --name-only) = sample")
         elif name == "btop":
             self.words(name, "cpu", "mem", "proc")
             self.keys("f b c o n ret")
             self.expect("btop-filter", lambda im: self.font.find(im, "bcon", range(12, 13))
                         and self.font.find(im, "bcon", range(14, 17))
-                        and not self.font.find(im, "filter", range(12, 13)))
+                        and not self.font.find(im, "filter", range(12, 13))
+                        and divider(im, 462, 288, 712)
+                        and im.crop((490, 388, 994, 688)).getbbox() is None)
             self.keys("delete")
-            self.words("btop-reset", "filter", "cpu", "Program")
+            self.expect("btop-reset", lambda im: self.font.find(im, "filter", [12])
+                        and divider(im, 462, 288, 712)
+                        and im.crop((490, 388, 994, 688)).convert("L").getextrema()[1] > 100)
         elif name == "zellij":
             self.words(name, "tester", "localhost")
             self.keys("ctrl+p r")
@@ -266,9 +308,15 @@ class Guest:
                         and im.crop((502, 65, 504, 695)).convert("L").getextrema()[0] > 80)
             self.keys("e c h o spc r i g h t ret")
             self.expect("zellij-command", lambda im: self.font.find(im, "right", range(3, 4)) == (50, 3))
-            self.keys("e x i t ret")
+            self.keys("alt+left e c h o spc w e s t ret")
+            self.expect("zellij-west", lambda im: self.font.find(im, "west", [3]) == (0, 3)
+                        and self.font.find(im, "right", [3]) == (50, 3)
+                        and divider(im, 502, 65, 695))
+            self.keys("alt+right e x i t ret")
             self.expect("zellij-close", lambda im: self.font.find(im, "tester", range(1, 2)) == (0, 1)
-                        and not self.font.find(im, "right"))
+                        and not self.font.find(im, "right")
+                        and self.font.find(im, "west", [2]) == (0, 2)
+                        and not divider(im, 502, 65, 695))
         else:
             raise ValueError(name)
         for chord in TUI[name][1]:
@@ -276,13 +324,52 @@ class Guest:
 
     def case(self, name):
         self.health()
+        if name == "vt":
+            for attempt in range(3):
+                self.shell("sudo timeout 4 chvt 1 && test $(cat /sys/class/tty/tty0/active) = tty1")
+                time.sleep(0.3)
+                self.shell("sudo timeout 4 chvt 2")
+                self.ready(f"vt-{attempt}")
+                self.health()
+            return
         if name in ("rg", "delta", "bash", "zsh"):
             start = int(self.shell("wc -l < bcon.log")) + 1
+        if name == "yazi":
+            # Scroll a real directory past one full viewport.
+            self.shell('for i in $(seq 10 65); do echo tailmarker >images/z$i.txt; done')
         self.shell(f"echo {name} > pending && mv pending request")
         self.shell(f"timeout 45 sh -c 'until test -e {name}.ready; do sleep .1; done'")
         self.health()
         expected = None
-        if name == "input":
+        if name == "planes":
+            def picture(im, stage):
+                colors = [(255, 0, 0), (0, 0, 255)]
+                if stage % 2:
+                    colors.reverse()
+                if stage == 5:
+                    if not self.font.find(im, "subtitle", rows=[11]):
+                        return False
+                    # Only the text cells can differ from the uniform bars.
+                    im = im.copy()
+                    im.paste(colors[0], (48, 228, 128, 248))
+                if stage == 4:
+                    colors[0] = (0, 0, 0)
+                return (all(im.crop((x, 108, x + 500, 608)).getcolors(1) == [(250000, color)]
+                            for x, color in zip((8, 508), colors))
+                        and (self.font.find(im, "guard") if stage in (2, 3, 5, 6)
+                             else im.getbbox() == (508 if stage == 4 else 8, 108, 1008, 608)))
+            for i in range(7):
+                self.expect(f"planes-{i}", lambda im: picture(im, i))
+                self.key("ret")
+            # The pinned virtio guest supports direct scanout and output fences.
+            # Pixels alone cannot distinguish successful promotion from fallback.
+            self.shell("grep -q 'KMS layout Some.*Direct.*release fence=true' bcon.log && "
+                       "grep -q 'KMS layout None.*release fence=true' bcon.log")
+            self.expect("planes-removed", lambda im: self.font.find(im, "guard")
+                        and self.font.find(im, "subtitle", rows=[11])
+                        and not im.crop((8, 108, 1008, 228)).getbbox()
+                        and not im.crop((8, 248, 1008, 608)).getbbox())
+        elif name == "input":
             self.expect(name, lambda im: has_color(im, (17, 153, 221), 1000))
             self.capture()
             for key in "bcon":
@@ -300,6 +387,56 @@ class Guest:
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A")
         elif name == "geometry":
             self.expect(name, geometry)
+        elif name == "scroll-cache":
+            def shifted(i):
+                self.shell(f"touch shift-{i}")
+                self.expect(f"shift-{i}", lambda im: self.font.find(im, f"row{i}", [36]) == (0, 36))
+
+            def allocations():
+                return int(self.shell("grep -c 'FBO created:' bcon.log || true"))
+
+            self.expect(name, lambda im: self.font.find(im, "row36", [36]) == (0, 36))
+            for i in range(37, 40):
+                shifted(i)
+            before = self.frame("before-idle")
+            count = allocations()
+            if count < 2:
+                raise AssertionError("scroll did not allocate a spare framebuffer")
+            wait_for("idle scroll release", lambda: self.shell(
+                "grep -F 'Released idle scroll framebuffer' bcon.log || true"), 40)
+            if ImageChops.difference(before, self.frame("after-idle")).getbbox():
+                raise AssertionError("idle release changed the visible frame")
+            shifted(40)
+            if allocations() != count + 1:
+                raise AssertionError("scroll did not recreate exactly one framebuffer")
+            resumed = self.frame("resumed")
+            self.shell("touch repaint-scroll && timeout 5 sh -c 'until test -e repaint-scroll.done; do sleep .02; done'")
+            time.sleep(.2)
+            if ImageChops.difference(resumed, self.frame("scroll-repaint")).getbbox():
+                raise AssertionError("resumed scroll differs from full redraw")
+        elif name == "row-damage":
+            self.words(name, "line")
+            for n, row in enumerate((16, 16, 16, 16, 2, 29, 28, 28)):
+                self.shell(f"touch edit-{n}")
+                self.expect(f"edit-{n}", lambda im: self.font.find(im, f"edit{n}", [row]) == (0, row))
+            partial = self.frame("edited")
+            self.shell("touch repaint && timeout 5 sh -c 'until test -e repaint.done; do sleep .02; done'")
+            time.sleep(.2)
+            if ImageChops.difference(partial, self.frame("repaint")).getbbox():
+                raise AssertionError("partial text update differs from full redraw")
+        elif name == "wide-cursor":
+            def block(im):
+                # Both halves must show the gray block and white glyph ink.
+                for x in (28, 38):
+                    pixels = im.crop((x, 8, x + 10, 28)).convert("L").histogram()
+                    if sum(pixels[120:137]) < 70 or sum(pixels[220:]) < 10:
+                        return False
+                return True
+
+            self.expect(name, block)
+            self.shell("touch move-cursor")
+            self.expect(name + "-restored", lambda im: not block(im)
+                        and self.font.find(im, "日本語", [0]) == (0, 0))
         elif name == "history":
             def live(im):
                 return (self.font.numbered_rows(im, 11963)
@@ -331,6 +468,15 @@ class Guest:
             self.words(name+"-down", "bottom")
         elif name == "mouse":
             self.words(name, "dragtext")
+            # Hold the button across a frame. Releasing a single-cell
+            # selection must clear it even with no PTY output or motion.
+            self.pointer(213, 18)
+            cell = (208, 8, 218, 28)
+            idle = self.frame().crop(cell).tobytes()
+            self.pointer(213, 18, "left")
+            self.expect("mouse-press", lambda im: im.crop(cell).tobytes() != idle)
+            self.pointer(213, 18, "left", False)
+            self.expect("mouse-release", lambda im: im.crop(cell).tobytes() == idle)
             self.pointer(11, 15, "left")
             self.pointer(50, 15)
             self.pointer(83, 15)
@@ -341,12 +487,23 @@ class Guest:
             expected = "dragtext"
         elif name == "alternate":
             self.expect(name, lambda im: has_color(im, (237, 91, 63), 1000))
+        elif name == "kitty-shm":
+            self.expect(name, lambda im: image_bars(im, "kitty"))
+            self.key("ret")
+            self.expect("kitty-shm-recovered", lambda im: bars(im.crop((8, 8, 40, 32)),
+                        reverse=True, minimum=350))
+            self.shell("grep -q 'shm_open failed:' bcon.log")
         elif name in ("sixel", "kitty"):
-            self.expect(name, lambda im: color_bars(im, name))
-        elif name in ("link", "clipboard"):
+            self.expect(name, lambda im: image_bars(im, name))
+        elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)
-            if name == "link":
+            if name == "eza-link":
+                self.words(name, "eza-target.txt")
+                self.click_link(self.frame("before-eza-click"))
+                output = self.shell("eza --hyperlink eza-target.txt")
+                expected = re.search(r"8;[^;]*;(file://[^\x07\x1b]+)", output)[1]
+            elif name == "link":
                 self.click_link(self.frame("before-click"))
                 output = self.shell("ls --hyperlink=always link-target.txt")
                 expected = re.search(r"8;;(file://[^\x07\x1b]+)", output)[1]
@@ -365,22 +522,143 @@ class Guest:
             markers = r"prompt started.*prompt ended.*command execution started.*exit_code=Some\(1\)"
             wait_for("OSC 133 A/B/C/D", lambda: re.search(
                 markers, self.shell(f"tail -n +{start} bcon.log"), re.S), 8)
+            self.keys("s e q spc 6 0 ret")
+            self.expect(name+"-live", lambda im: self.font.find(im, "shell", [36]))
+            self.keys("ctrl+shift+pgup")
+            self.expect(name+"-previous", lambda im: self.font.find(im, "seq", [0]))
+            self.keys("ctrl+shift+pgdn")
+            self.expect(name+"-next", lambda im: self.font.find(im, "shell", [36]))
             for key in "exit 0":
                 if key == " ":
                     key = "spc"
                 self.key(key)
             self.key("ret")
+        elif name == "tmux-panes":
+            self.words(name, "west", "east")
+            self.keys("ctrl+b left a b c")
+            self.expect("tmux-west", lambda im: self.font.find(im, "abc", [1]) == (0, 1))
+            self.keys("ctrl+b right x y z")
+            self.expect("tmux-east", lambda im: self.font.find(im, "xyz", [1]) == (51, 1)
+                        and im.crop((512, 48, 514, 708)).convert("L").getextrema()[0] > 60)
+            self.keys("ret ctrl+d")
+            self.expect("tmux-close", lambda im: self.font.find(im, "abc", [1]) == (0, 1)
+                        and im.crop((500, 8, 1008, 708)).getbbox() is None)
+            self.keys("ret ctrl+d")
+        elif name == "fetch-logo":
+            self.expect(name, lambda im: image_bars(im, name)
+                        and self.font.find(im, "Debian"))
         elif name in ("tmux", "nvim52"):
             self.expect(name, visible_text)
             self.key("ctrl", "shift", "v")
             expected = "tmux52" if name == "tmux" else "nvim52"
         elif name == "unicode":
-            self.expect(name, lambda im: self.font.find(im, "日本語", [0]) == (0, 0) and unicode_glyphs(im))
+            self.expect(name, lambda im: self.font.find(im, "日本語", [0]) == (0, 0)
+                        and unicode_glyphs(im) and self.font.find(im, "X", [2]) == (9, 2)
+                        and self.font.find(im, "X", [3]) == (3, 3))
+        elif name == "split-load":
+            self.words(name, "leftpane")
+            self.keys("ctrl+shift+ret")
+            self.expect("split-shell", lambda im: im.crop((530, 8, 760, 28)).convert("L")
+                        .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
+            self.keys("p y t h o n 3 spc w o r k e r dot p y ret")
+            busy = lambda im: im.crop((530, 60, 940, 690)).convert("L").histogram()
+            self.expect("split-busy", lambda im: sum(busy(im)[120:]) > 5000)
+            self.pointer(60, 18, "left")
+            self.pointer(60, 18, "left", False)
+            self.keys("a b c")
+            self.expect("split-left", lambda im: self.font.find(im, "abc", range(3))
+                        and sum(busy(im)[120:]) > 5000)
+            self.keys("ctrl+shift+right ctrl+c")
+            self.shell("timeout 10 sh -c 'until grep -q fcitx5.IME.thread.started bcon.log; do sleep .1; done'")
+            self.expect("split-stop", lambda im: sum(busy(im)[120:]) < 100)
+            self.keys("ctrl+shift+left ctrl+shift+f l e f t ret")
+
+            def highlighted(im):
+                # The current match is orange. Check all four matched cells.
+                for x in range(8, 48, 10):
+                    colors = im.crop((x, 8, x + 10, 28)).getcolors(200)
+                    if sum(n for n, (r, g, b) in colors if r > g + 25 and g > b + 25) <= 50:
+                        return False
+                return True
+
+            self.expect("split-search", highlighted)
+            self.keys("esc ctrl+shift+right")
+            self.expect("split-clear", lambda im: not highlighted(im)
+                        and self.font.find(im, "leftpane", [0]) == (0, 0))
+            self.keys("ctrl+spc n i h o n g o")
+            # Mozc updates predictions after the preedit. A partial list
+            # can already contain enough ink to pass a brightness threshold.
+            def full_candidates(im, min_width, min_height):
+                # Earlier conversions affect how many rows Mozc suggests.
+                # The completed popup is aligned with the right and bottom
+                # edges regardless of whether it has two or three predictions.
+                box = im.crop((513, 350, 1024, 728)).getbbox()
+                if not box:
+                    return False
+                left, top, right, bottom = box
+                return (right == 511 and bottom == 378 and right - left >= min_width
+                        and bottom - top >= min_height and (bottom - top - min_height) % 24 == 0
+                        and im.crop((8, 350, 511, 748)).getbbox() is None)
+
+            # The right pane's cell grid starts one pixel left of the
+            # unsplit grid. Align its last nine columns with the calibration.
+            self.expect("split-preedit", lambda im: full_candidates(im, 126, 60)
+                        and self.font.find(im.crop((909, 0, 1024, 768)), "にほんご", [36]) == (0, 36))
+            self.keys("spc spc")
+            self.expect("split-candidates", lambda im: full_candidates(im, 126, 248))
+            self.keys("esc esc n i h o n g o spc ret ctrl+spc ret")
+            self.shell("timeout 10 sh -c 'until test -s split-input; do sleep .1; done'")
+            if self.shell("cat split-input") != "日本語":
+                raise AssertionError("IME commit reached the wrong pane or had unexpected text")
+            self.key("ctrl", "d")
+            self.words("split-restored", "leftpane", "abc")
+            expected = "abc"
+        elif name == "ime-bottom":
+            self.keys("ctrl+spc n i h o n g o")
+            self.expect("bottom-preedit", lambda im: self.font.find(im, "にほんご", [36]) == (91, 36))
+            self.key("spc")
+            self.expect("bottom-conversion", lambda im: self.font.find(im, "日本語", [36]) == (93, 36))
+            self.key("spc")
+            self.expect("bottom-candidates", lambda im: im.crop((700, 440, 1024, 728)).convert("L")
+                        .point(lambda v: 255 if v > 20 else 0).histogram()[255] > 2500)
+            self.keys("esc esc ctrl+spc")
+            expected = ""
+        elif name == "ime-flag":
+            # Mozc offers national flags on the second page of the reading
+            # for "flag". Each flag is a pair of regional indicators.
+            self.keys("ctrl+spc k o k k i spc spc pgdn")
+            self.expect("ime-flag-page", lambda im: flag_candidates(im, False))
+            self.keys("down down")
+            self.expect("ime-flag-selected", lambda im: flag_candidates(im, True))
+            self.keys("ret ctrl+spc")
+            self.expect("ime-flag-committed", lambda im: im.crop((78, 30, 312, 276)).getbbox() is None)
+            expected = "🇯🇵"
+        elif name == "ime-edge":
+            # The worker is at column 99 of 100. Reserve one cell for the caret.
+            self.keys("ctrl+spc n i h o n g o")
+            self.expect("edge-preedit", lambda im: self.font.find(im, "にほんご", [0]) == (91, 0))
+            self.key("spc")
+            self.expect("edge-conversion", lambda im: self.font.find(im, "日本語", [0]) == (93, 0))
+            self.keys("ret ctrl+spc")
+            expected = "日本語"
         elif name == "ime":
             self.keys("ctrl+spc n i h o n g o")
             self.expect("ime-before-cancel", lambda im: self.font.find(im, "にほんご", [0]) == (7, 0))
             self.keys("esc ctrl+spc")
             self.expect("ime-cancel", lambda im: im.crop((88, 8, 158, 28)).convert("L").getextrema()[1] < 40)
+            # Move between two conversion segments, then cancel. The final
+            # committed line must contain only the subsequent short phrase.
+            self.keys("ctrl+spc " + " ".join("watashihanihongowohanashimasu") + " spc")
+            self.expect("ime-segment-first", lambda im: segment_highlight(im, False))
+            self.key("right")
+            self.expect("ime-segment-next", lambda im: segment_highlight(im, True))
+            self.key("left")
+            self.expect("ime-segment-back", lambda im: segment_highlight(im, False))
+            self.keys("esc esc ctrl+spc")
+            # The guest dictionary offers a red apple after the four text forms.
+            self.keys("ctrl+spc r i n g o spc spc spc spc spc")
+            self.expect("ime-emoji", apple_candidates)
+            self.keys("esc esc ctrl+spc")
             self.compose(name, (7, 0))
             expected = "日本語"
         elif name in EDITORS:
@@ -389,7 +667,7 @@ class Guest:
             self.interactive(name)
         elif name in OUTPUT:
             if name in ("chafa", "timg"):
-                self.expect(name, bars)
+                self.expect(name, lambda im: image_bars(im, name))
             elif name == "ucs":
                 self.expect(name, visible_text)
             else:
@@ -418,7 +696,12 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes"):
+            self.key("ret")
+        if name == "kitty":
+            self.expect("kitty-removed", lambda im: self.font.find(im, "retained")
+                        and not has_color(im, (255, 0, 0), 1)
+                        and not has_color(im, (0, 0, 255), 1))
             self.key("ret")
         if name == "alternate":
             self.expect("restored", lambda im: has_color(im, (179, 89, 206), 1000)
@@ -433,7 +716,7 @@ class Guest:
         if expected is not None and actual != expected:
             raise AssertionError(f"expected {expected!r}, got {actual!r}")
         self.ready(name + "-after")
-        if name in TUI or name in EDITORS or name in ("chafa", "timg", "kitty", "sixel"):
+        if name in TUI or name in EDITORS or name in ("chafa", "timg", "kitty", "kitty-shm", "sixel", "fetch-logo", "tmux-panes"):
             # Exclude the status strip and mouse pointer at the upper left.
             self.expect(name + "-after", lambda im: im.crop((320, 8, 1008, 748)).getbbox() is None
                         and im.crop((8, 160, 320, 748)).getbbox() is None)
@@ -445,11 +728,54 @@ def visible_text(image):
     return not has_color(image, (53, 184, 104), 1000) and sum(image.convert("L").histogram()[80:]) > 270
 
 
+def flag_candidates(image, japan):
+    def flag(x, y, japanese):
+        colors = image.crop((x, y, x + 20, y + 20)).getcolors(400)
+        red = sum(n for n, (r, g, b) in colors if r > 145 and g < 90 and b < 120)
+        white = sum(n for n, rgb in colors if min(rgb) > 220)
+        blue = sum(n for n, (r, g, b) in colors if r < 60 and b > r + 65 and g < 90)
+        return red > 10 and (white > 60 and blue == 0 if japanese else blue > 15)
+
+    return flag(78, 8, japan) and flag(126, 36, False) and flag(126, 84, True)
+
+
+def apple_candidates(image):
+    # Check the inline selection and both candidate rows. The text atlas
+    # alone can leave empty boxes in the list even when preedit looks right.
+    def ink(x, y, matches):
+        colors = image.crop((x, y, x + 20, y + 20)).getcolors(400)
+        return sum(count for count, rgb in colors if matches(*rgb))
+
+    def red(r, g, b):
+        return r > 190 and g < 100 and b < 90
+
+    return (ink(78, 8, red) > 100 and ink(126, 132, red) > 100
+            and ink(126, 156, lambda r, g, b: g > 150 and g > r + 25 and b < 100) > 100)
+
+
+def segment_highlight(image, second):
+    # The first two segments occupy four and eight cells after "Mozc > ".
+    # Check the entire second segment and the start of the unselected third.
+    def highlighted(x):
+        return sum(image.crop((x, 8, x + 40, 28)).convert("L").histogram()[120:]) > 480
+
+    return [highlighted(x) for x in (78, 118, 158, 198)] == [not second, second, second, False]
+
+
 def unicode_glyphs(image):
     def pixels(x, match):
         region = image.crop((x, 28, x+20, 48))
         return sum(n for n, rgb in region.getcolors(400) if match(*rgb))
 
+    # Precomposed and decomposed voiced kana must match each other,
+    # differ from the unvoiced base and have visible ink.
+    kana = [image.crop((x, 48, x + 20, 68)) for x in (8, 38, 68)]
+    if not (kana[0] == kana[1] and kana[1] != kana[2] and all(k.getbbox() for k in kana)):
+        return False
+    # The joined emoji occupies one two-cell slot, followed by a space.
+    joined = image.crop((8, 68, 28, 88))
+    if sum(n for n, rgb in joined.getcolors(400) if max(rgb) - min(rgb) > 80) < 30:
+        return False
     # Emoji, regional indicator pair, and VS16 heart in their own two-cell slots.
     return (pixels(8, lambda r, g, b: r > 180 and g > 120 and b < 100) > 40
             and pixels(38, lambda r, g, b: min(r, g, b) > 220) > 60
@@ -462,20 +788,37 @@ def has_color(image, color, minimum):
     return any(rgb == color and count >= minimum for count, rgb in counts)
 
 
-def color_bars(image, name):
-    # img2sixel quantizes 255 to 247 with the Debian default palette.
-    width, height = (96, 48) if name == "sixel" else (32, 24)
-    area = image.crop((0, 0, 128, 80))
-    pixels = area.load()
-    matches = 0
-    for y in range(area.height):
-        for x in range(area.width - width // 2):
-            red, green, blue = pixels[x, y]
-            if red >= 245 and green <= 10 and blue <= 10:
-                red, green, blue = pixels[x + width // 2, y]
-                if blue >= 245 and red <= 10 and green <= 10:
-                    matches += 1
-    return matches >= width * height * 0.45
+def divider(image, x, top, bottom):
+    return image.crop((x, top, x + 2, bottom)).convert("L").getextrema()[0] > 80
+
+
+def browser_page(image, color):
+    # Exclude the browser toolbar and form, keep the entire viewport below.
+    return image.crop((8, 68, 1008, 748)).getcolors(1) == [(680000, color)]
+
+
+def player_frame(image, reverse=False):
+    # A 2:1 image centered on the cell grid, including both black margins.
+    return image.getbbox() == (8, 108, 1008, 608) and bars(image, reverse=reverse, large=True)
+
+
+def image_bars(image, name):
+    # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
+    # 200x100 logo. Timg dithers two extra columns in its first band.
+    sizes = {"sixel": (96, 48), "kitty": (32, 24), "fetch-logo": (200, 100),
+             "chafa": (192, 96), "timg": (98, 48)}
+    w, h = sizes[name]
+    frame = image.crop((8, 8, 8 + w, 8 + h))
+    if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
+        return False
+    if name != "timg":
+        # Reject even a single missing scanline or gap at the color seam.
+        red, _, blue = frame.split()
+        if ImageChops.add(red, blue).getextrema()[0] < 225:
+            return False
+    if name in ("chafa", "timg", "sixel"):
+        return image.crop((8 + w, 8, 1008, 8 + h)).getbbox() is None
+    return True
 
 
 def virgl_environment(tmp, display):
@@ -572,13 +915,18 @@ def machine(artifacts, provision=None, *, base=None, display=(1024, 768), virgl=
                             out.write((size - 44).to_bytes(4, "little"))
 
 
-def guest_units(artifacts):
-    """Run tests that need a login seat or another UID inside the disposable VM."""
+def unit_binary(*, release=False):
     build = subprocess.check_output(
         ["cargo", "test", "--locked", "--bin", "bcon", "--no-run",
-         "--message-format=json-render-diagnostics"], cwd=ROOT)
+         *(["--release"] if release else []), "--message-format=json-render-diagnostics"], cwd=ROOT)
     binary, = [msg["executable"] for msg in map(json.loads, build.splitlines())
                if msg.get("executable") and msg["profile"]["test"]]
+    return binary
+
+
+def guest_units(artifacts):
+    """Run tests that need a login seat or another UID inside the disposable VM."""
+    binary = unit_binary()
     with machine(artifacts) as guest:
         subprocess.run(["strip", "-o", guest.tmp / "unit", binary], check=True)
         guest.shell("cat >unit && chmod +x unit", (guest.tmp / "unit").read_bytes())
@@ -602,7 +950,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=CASES, default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "kitty-shm", "scroll-cache"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():
@@ -622,6 +970,8 @@ def main():
                        cwd=ROOT, check=True)
         stage = "boot"
         with machine(artifacts) as guest:
+            if "kitty-shm" in args.only:
+                guest.enable_kitty_shm()
             guest.upload()
             result["sha256"] = hashlib.sha256((guest.tmp / "bcon").read_bytes()).hexdigest()
             result["kvm"] = guest.qmp("query-kvm")["enabled"]

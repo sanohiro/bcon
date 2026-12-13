@@ -357,14 +357,28 @@ impl SixelDecoder {
         let len = pixels.len();
         let painted = count.min(w.saturating_sub(self.x));
         let mut lowest = 0;
-        for bit in 0u32..6 {
-            if (pattern >> bit) & 1 == 0 {
-                continue;
-            }
-            let row_start = ((py_base + bit) * w + self.x) as usize;
-            if row_start + painted as usize <= len {
-                pixels[row_start..row_start + painted as usize].fill(color);
+        // Literal columns are common in dithered images. Visit only the
+        // set bits in ascending order so the last write gives the height.
+        if painted == 1 {
+            let mut bits = pattern;
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                let offset = ((py_base + bit) * w + self.x) as usize;
+                if offset >= len { break; }
+                pixels[offset] = color;
                 lowest = py_base + bit + 1;
+                bits &= bits - 1;
+            }
+        } else {
+            for bit in 0u32..6 {
+                if (pattern >> bit) & 1 == 0 {
+                    continue;
+                }
+                let row_start = ((py_base + bit) * w + self.x) as usize;
+                if row_start + painted as usize <= len {
+                    pixels[row_start..row_start + painted as usize].fill(color);
+                    lowest = py_base + bit + 1;
+                }
             }
         }
         if painted > 0 && lowest > 0 {
@@ -590,6 +604,24 @@ mod tests {
         }
         let image = decoder.finish(1).unwrap();
         assert_eq!(&image.data[..8], &[255, 0, 0, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn literal_columns_match_runs_for_every_sixel_mask() {
+        for pattern in b'?'..=b'~' {
+            for count in [2, 7, 65] {
+                let prefix = b"\"1;1;1;1#1;2;100;0;0";
+                let mut literal = prefix.to_vec();
+                literal.extend(std::iter::repeat_n(pattern, count));
+                let mut run = prefix.to_vec();
+                run.extend_from_slice(format!("!{count}").as_bytes());
+                run.push(pattern);
+                let a = decode(&[0, 1], &literal);
+                let b = decode(&[0, 1], &run);
+                assert_eq!((a.width, a.height), (b.width, b.height));
+                assert_eq!(a.data, b.data, "pattern={pattern} count={count}");
+            }
+        }
     }
 
     #[test]

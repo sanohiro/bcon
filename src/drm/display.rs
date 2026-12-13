@@ -197,11 +197,35 @@ fn get_connector_edid(device: &Device, connector: connector::Handle) -> Result<V
 pub struct DrmFramebuffer {
     device_fd: std::os::unix::io::RawFd,
     fb: framebuffer::Handle,
+    alpha: std::cell::Cell<Option<framebuffer::Handle>>,
 }
 
 impl DrmFramebuffer {
+    pub(super) fn from_dumb(device: &Device, buffer: &drm::control::dumbbuffer::DumbBuffer) -> Result<Self> {
+        Ok(Self { device_fd: device.as_raw_fd(), fb: device.add_framebuffer(buffer, 24, 32)?, alpha: std::cell::Cell::new(None) })
+    }
+
     /// Create framebuffer from GBM BO
     pub fn from_bo<T>(device: &Device, bo: &gbm::BufferObject<T>) -> Result<Self> {
+        Ok(Self {
+            device_fd: device.as_raw_fd(),
+            fb: Self::register(device, bo, 24)?,
+            alpha: std::cell::Cell::new(None),
+        })
+    }
+
+    /// Keep both interpretations of the same ARGB buffer until GBM destroys it.
+    pub(super) fn alpha_view(device: &Device, bo: &gbm::BufferObject<Self>) -> Result<framebuffer::Handle> {
+        let cached = bo.userdata()?.context("unregistered GBM buffer")?;
+        if let Some(fb) = cached.alpha.get() {
+            return Ok(fb);
+        }
+        let fb = Self::register(device, bo, 32)?;
+        cached.alpha.set(Some(fb));
+        Ok(fb)
+    }
+
+    fn register<T>(device: &Device, bo: &gbm::BufferObject<T>, depth: u32) -> Result<framebuffer::Handle> {
         let raw_handle = bo
             .handle()
             .map_err(|e| anyhow!("Failed to get BO handle: {:?}", e))?;
@@ -222,7 +246,7 @@ impl DrmFramebuffer {
                 height,
                 pitch: stride,
                 bpp: 32,
-                depth: 24,
+                depth,
                 handle,
             };
 
@@ -243,15 +267,9 @@ impl DrmFramebuffer {
                 fb_cmd.fb_id, width, height, stride
             );
 
-            // SAFETY: framebuffer::Handle from the drm crate is a newtype wrapper around u32.
-            // Both types have identical memory layout, so transmute is safe.
-            std::mem::transmute::<u32, framebuffer::Handle>(fb_cmd.fb_id)
+            fb_cmd.fb_id
         };
-
-        Ok(Self {
-            device_fd: device.as_raw_fd(),
-            fb,
-        })
+        drm::control::from_u32(fb).context("invalid DRM framebuffer ID")
     }
 
     pub fn handle(&self) -> framebuffer::Handle {
@@ -261,21 +279,22 @@ impl DrmFramebuffer {
 
 impl Drop for DrmFramebuffer {
     fn drop(&mut self) {
-        // SAFETY: framebuffer::Handle is a newtype wrapper around u32 (same layout).
-        // We need the raw u32 value for the ioctl call.
-        unsafe {
-            let mut fb_id = std::mem::transmute::<framebuffer::Handle, u32>(self.fb);
-            libc::ioctl(self.device_fd, DRM_IOCTL_MODE_RMFB, &mut fb_id as *mut _);
+        for handle in self.alpha.get().into_iter().chain([self.fb]) {
+            let mut fb_id = u32::from(handle);
+            // SAFETY: RMFB reads one live framebuffer ID during the ioctl.
+            unsafe {
+                libc::ioctl(self.device_fd, DRM_IOCTL_MODE_RMFB, &mut fb_id as *mut _);
+            }
         }
     }
 }
 
 /// Set display mode
-pub fn set_crtc(device: &Device, config: &DisplayConfig, fb: &DrmFramebuffer) -> Result<()> {
+pub fn set_crtc(device: &Device, config: &DisplayConfig, fb: framebuffer::Handle) -> Result<()> {
     device
         .set_crtc(
             config.crtc_handle,
-            Some(fb.handle()),
+            Some(fb),
             (0, 0),
             &[config.connector_handle],
             Some(config.mode),

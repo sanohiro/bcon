@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 if [[ -f work/qemu/env ]]; then source work/qemu/env; fi
 dir=tests/automation/qemu
-groups=(unit gpu seat apps functional bench startup media playback hd shared repeat profile)
+groups=(unit gpu seat apps rotation functional scroll bench startup media playback hd shared repeat profile)
 if [[ ${1:-} == --help ]]; then
     echo "Usage: $dir/check [${groups[*]} virgl motion] (default: all except virgl and motion)"
     exit 0
@@ -36,7 +36,7 @@ for group; do
         unit)
             run_check rust cargo test --locked
             run_check fixtures python3 -m unittest discover -s "$dir"
-            for benchmark in bench_pty_spawn bench_sixel_decode bench_terminal_scroll; do
+            for benchmark in bench_pty_spawn bench_shaped_rows bench_sixel_decode bench_terminal_scroll bench_history_memory; do
                 run_check "$benchmark" cargo test --release --locked --bin bcon "$benchmark" -- --ignored --nocapture
             done
             ;;
@@ -60,12 +60,16 @@ for group; do
             ;;
         seat) run_check seat "$dir/test" --guest-unit ;;
         apps) run_check apps "$dir/test" ;;
+        rotation) run_check rotation "$dir/test" rotation ;;
         functional)
             run_check functional "$compare" --functional --jobs 4
             if [[ -n ${BCON_PIXEL_BASELINE:-} ]]; then
                 candidate=$(awk '/^\/.*\/compare-[^/]+$/ {print; exit}' "$out/functional.log")
                 run_check pixels python3 "$dir/pixels.py" "$BCON_PIXEL_BASELINE" "$candidate"
             fi
+            ;;
+        scroll)
+            run_check scroll "$compare" --term bcon --only scroll ucs
             ;;
         bench) run_check bench "$compare" --bench ;;
         startup)
@@ -76,11 +80,14 @@ for group; do
         playback) run_check playback "$compare" --term bcon kitty --only play60 small60 ;;
         hd) run_check hd "$compare" --term bcon --only hd60 fullhd60 ;;
         shared)
+            run_check shm-recovery "$dir/test" --only kitty-shm
             run_check shm "$compare" --term bcon --only shm60
             run_check shmhd "$compare" --term bcon --only shmhd60 shmfullhd60
             ;;
         repeat) run_check repeat "$compare" --term bcon --only mixed preview play60 --cycles 3 ;;
-        profile) run_check profile env BCON_VIDEO_TIMING=1 "$compare" --term bcon --only play30 play60 small60
+        profile)
+            run_check profile-keys env BCON_LATENCY=1 BCON_FRAME_TIMING=1 "$compare" --term bcon --only latency ime
+            run_check profile env BCON_VIDEO_TIMING=1 "$compare" --term bcon --only play30 play60 small60
             run_check profile-shm env BCON_VIDEO_TIMING=1 "$compare" --term bcon --only shm60
             ;;
     esac

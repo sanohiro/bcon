@@ -1,5 +1,6 @@
 //! DRM/KMS display management
 
+pub mod atomic;
 pub mod cursor;
 pub mod device;
 pub mod display;
@@ -8,6 +9,7 @@ pub mod hdr;
 pub mod hotplug;
 pub mod ioctl_helpers;
 pub mod scanout;
+pub mod video;
 
 #[allow(unused_imports)]
 pub use device::{

@@ -10,18 +10,34 @@ use std::time::Instant;
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and a monospace font"]
 fn bench_gpu_text() -> anyhow::Result<()> {
-    const W: u32 = 1024;
-    const H: u32 = 768;
-    const SURFACELESS_MESA: u32 = 0x31dd;
     // SAFETY: use the system EGL library and the default native display
     // required by EGL_MESA_platform_surfaceless. Lists are terminated.
     // Keep the library loaded through thread-local driver teardown.
     static EGL: std::sync::OnceLock<egl::DynamicInstance<egl::EGL1_5>> = std::sync::OnceLock::new();
     let egl = EGL
         .get_or_init(|| unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required().unwrap() });
-    let display = unsafe {
+    // Let thread-local driver destructors run while the display is alive.
+    // Some WSL drivers unload their callbacks during eglTerminate.
+    let result = std::thread::spawn(move || render_text(egl)).join();
+    let display = surfaceless(egl)?;
+    egl.terminate(display)?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+type BenchEgl = egl::DynamicInstance<egl::EGL1_5>;
+
+fn surfaceless(egl: &BenchEgl) -> anyhow::Result<egl::Display> {
+    const SURFACELESS_MESA: u32 = 0x31dd;
+    // SAFETY: EGL_MESA_platform_surfaceless requires the default native display.
+    Ok(unsafe {
         egl.get_platform_display(SURFACELESS_MESA, std::ptr::null_mut(), &[egl::ATTRIB_NONE])?
-    };
+    })
+}
+
+fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
+    const W: u32 = 1024;
+    const H: u32 = 768;
+    let display = surfaceless(egl)?;
     egl.initialize(display)?;
     egl.bind_api(egl::OPENGL_ES_API)?;
     let config = egl
@@ -75,6 +91,8 @@ fn bench_gpu_text() -> anyhow::Result<()> {
             None,
             HintingMode::Light,
         )?;
+        let ids: Vec<_> = ('A'..='Z').filter_map(|ch| font.get_glyph_index(ch))
+            .filter_map(|id| u16::try_from(id).ok()).collect();
         let mut atlas = LcdGlyphAtlas::new(
             &gl,
             font,
@@ -92,6 +110,31 @@ fn bench_gpu_text() -> anyhow::Result<()> {
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(0., 0., 0., 1.);
         let line = "ABCDEFGHIJ0123456789".repeat(5);
+        // Upload individual glyphs at nonzero atlas offsets and compare
+        // against restoring the entire texture from the same CPU cache.
+        tr.begin();
+        for (index, glyph_id) in ids.into_iter().enumerate() {
+            let key = crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id };
+            if let Some(info) = atlas.resolve_glyph_id(key) {
+                atlas.upload_if_dirty(&gl);
+                assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
+                tr.push_glyph_with_info(&info, index as f32 * 20., 24., [1.; 4], [0.; 3], 0.);
+            }
+        }
+        let read_text = |atlas: &LcdGlyphAtlas| {
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.flush(&gl, atlas, W, H);
+            let mut pixels = vec![0; (W * H * 4) as usize];
+            gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixels));
+            pixels
+        };
+        let partial = read_text(&atlas);
+        assert!(partial.chunks_exact(4).any(|pixel| pixel[0] > 64));
+        atlas.invalidate();
+        atlas.upload_if_dirty(&gl);
+        assert!(partial == read_text(&atlas), "strided upload differs from full atlas");
+
         for rows in [1, 36] {
             let mut samples = Vec::new();
             for frame in 0..220 {
@@ -146,6 +189,152 @@ fn bench_gpu_text() -> anyhow::Result<()> {
                 samples[99], samples[189], samples[197]
             );
         }
+        // Compare the same changing lines with full redraw and two distinct
+        // FBOs. Read back the last frame outside the timed section.
+        let first = crate::gpu::Fbo::new(&gl, W, H)?;
+        let second = first.spare(&gl)?;
+        let buffers = [first, second];
+        let lines: Vec<_> = (0..37).map(|i| format!("{i:02} {}", &line[..96])).collect();
+        let black = (0.0, 0.0, 0.0);
+        for count in [12, 98] {
+            for step in [1, 8, 30] {
+                let mut reference = Vec::new();
+                for mode in ["redraw", "copy", "ring"] {
+                    let mut samples = Vec::new();
+                    for buffer in &buffers {
+                        buffer.clear(&gl, 0., 0., 0., 1.);
+                    }
+                    for frame in 0..120 {
+                        let start = Instant::now();
+                        let ring = mode == "ring";
+                        let offset = if ring { frame * step % 37 } else { 0 };
+                        let dst = &buffers[if ring { 0 } else { frame % 2 }];
+                        dst.bind(&gl);
+                        let first = if mode != "redraw" && frame > 0 {
+                            if !ring {
+                                dst.copy_rows_up(
+                                    &gl,
+                                    &buffers[1 - frame % 2],
+                                    8,
+                                    740,
+                                    step as i32 * 20,
+                                );
+                            }
+                            let start_row = (37 - step + offset) % 37;
+                            let n = step.min(37 - start_row);
+                            dst.clear_region(
+                                &gl,
+                                0.,
+                                (8 + start_row * 20) as f32,
+                                W as f32,
+                                (n * 20) as f32,
+                                0,
+                                black,
+                            );
+                            if n < step {
+                                dst.clear_region(
+                                    &gl,
+                                    0.,
+                                    8.,
+                                    W as f32,
+                                    ((step - n) * 20) as f32,
+                                    0,
+                                    black,
+                                );
+                            }
+                            37 - step
+                        } else {
+                            dst.clear(&gl, 0., 0., 0., 1.);
+                            0
+                        };
+                        tr.begin();
+                        for row in first..37 {
+                            tr.push_text(
+                                &lines[(frame * step + row) % 37][..count],
+                                8.,
+                                8. + atlas.ascent + (((row + offset) % 37) * 20) as f32,
+                                [1.; 4],
+                                &atlas,
+                            );
+                        }
+                        tr.flush(&gl, &atlas, W, H);
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                        let top = H as i32 - 8;
+                        let low = top - 740;
+                        let cut = offset as i32 * 20;
+                        gl.blit_framebuffer(
+                            0,
+                            low,
+                            W as i32,
+                            top - cut,
+                            0,
+                            low + cut,
+                            W as i32,
+                            top,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                        if cut > 0 {
+                            gl.blit_framebuffer(
+                                0,
+                                top - cut,
+                                W as i32,
+                                top,
+                                0,
+                                low,
+                                W as i32,
+                                low + cut,
+                                glow::COLOR_BUFFER_BIT,
+                                glow::NEAREST,
+                            );
+                        }
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                        gl.finish();
+                        if frame >= 20 {
+                            samples.push(start.elapsed());
+                        }
+                    }
+                    let mut pixels = vec![0; (W * H * 4) as usize];
+                    gl.read_pixels(
+                        0,
+                        0,
+                        W as i32,
+                        H as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(&mut pixels),
+                    );
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                    if mode != "redraw" {
+                        assert!(pixels == reference, "scroll by {step} changed pixels");
+                    } else {
+                        assert!(pixels.chunks_exact(4).filter(|p| p[0] > 64).count() > 2000);
+                        reference = pixels;
+                    }
+                    samples.sort_unstable();
+                    eprintln!(
+                        "scroll {count} {step} {mode} p50 {:?} p95 {:?}",
+                        samples[49], samples[94]
+                    );
+                }
+            }
+        }
+        crate::gpu::Fbo::unbind(&gl);
+        // Either target may be the spare after an odd number of scrolls.
+        // Dropping either owner must preserve the surviving blit program.
+        let [first, second] = buffers;
+        first.destroy(&gl);
+        let replacement = second.spare(&gl)?;
+        for buffer in [second, replacement] {
+            buffer.clear(&gl, 0., 1., 0., 1.);
+            buffer.blit_to_screen(&gl, W, H, None);
+            let mut pixel = [0; 4];
+            gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixel));
+            assert_eq!(pixel[..3], [0, 255, 0]);
+            buffer.destroy(&gl);
+        }
+
         // Force a second emoji shelf and verify colors on both sides of
         // the growth boundary. No system emoji font is required.
         use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
@@ -156,7 +345,16 @@ fn bench_gpu_text() -> anyhow::Result<()> {
         emoji.upload_if_dirty(&gl);
         icons.begin();
         icons.push_emoji(0., 0., 32., 32., red.uv_x, red.uv_y, red.uv_w, red.uv_h);
-        for id in 2..=64 {
+        let green = emoji.add_glyph(2, solid(vec![0, 255, 0, 255]), 16).unwrap();
+        emoji.upload_if_dirty(&gl);
+        assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
+        icons.push_emoji(64., 0., 32., 32., green.uv_x, green.uv_y, green.uv_w, green.uv_h);
+        icons.flush(&gl, &emoji, W, H);
+        let mut pixel = [0; 4];
+        gl.read_pixels(80, H as i32 - 16, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut pixel));
+        assert_eq!(pixel[..3], [0, 255, 0]);
+        for id in 3..=64 {
             emoji.add_glyph(id, solid(vec![0, 255, 0, 255]), 16).unwrap();
         }
         let blue = emoji.add_glyph(65, solid(vec![0, 0, 255, 255]), 16).unwrap();
@@ -228,6 +426,6 @@ fn bench_gpu_text() -> anyhow::Result<()> {
     egl.make_current(display, None, None, None)?;
     egl.destroy_surface(display, surface)?;
     egl.destroy_context(display, ctx)?;
-    egl.terminate(display)?;
+    egl.release_thread()?;
     Ok(())
 }

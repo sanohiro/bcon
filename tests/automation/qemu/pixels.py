@@ -19,11 +19,14 @@ def frames(directory):
     data = json.loads((path / "result.json").read_text())
     if data["layout"] != [8, 8, 10, 20] or data["grid"] != [100, 37]:
         raise ValueError(f"unexpected grid in {path}")
-    return {p.stem: p for p in path.glob("*.png") if not p.stem.endswith("-after")}
+    images = {p.stem: p for p in path.glob("*.png") if not p.stem.endswith("-after")}
+    return images, data.get("virgl_capture", False)
 
 
 def check(before, after):
-    a, b = frames(before), frames(after)
+    (a, gpu_before), (b, gpu_after) = frames(before), frames(after)
+    if gpu_before != gpu_after:
+        raise ValueError("use two virgl captures or two software captures for pixel comparison")
     if not a or not b:
         raise ValueError("both runs must contain captures")
     counts = {"identical": 0, "masked": 0, "review": 0, "failed": 0}
