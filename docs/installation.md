@@ -292,8 +292,6 @@ On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bc
 
 Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
-**Fedora and openSUSE** users should choose the per-user option below. In our tests the service returned to the login prompt after authentication.
-
 ### 1. Generate the configuration file (except on Arch Linux)
 
 ```bash
