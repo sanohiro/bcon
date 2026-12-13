@@ -14,9 +14,7 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon fonts-noto-color-emoji
 ```
 
-ここでは一般的な組み合わせとして、**等幅フォント**に DejaVu Sans Mono、**絵文字フォント**に Noto Color Emoji を使います。どちらもお好みの書体に変更できます。
-
-本文の表示に必要な等幅フォントは、bcon と一緒にインストールされます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
 
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
@@ -78,9 +76,7 @@ yay -S bcon
 sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
 ```
 
-ここでは一般的な組み合わせとして、**等幅フォント**に DejaVu Sans Mono、**絵文字フォント**に Noto Color Emoji を使います。どちらもお好みの書体に変更できます。
-
-本文の表示に必要な等幅フォントは、bcon と一緒にインストールされます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。すでに使いたいフォントが入っている場合は、該当するパッケージを省いてください。両方とも入っていれば、上の `pacman` コマンドは不要です。
 
 **推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、Nerd Font を導入します。フォントは bcon が起動時に自動検出します。
 
@@ -130,9 +126,7 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo dnf install bcon google-noto-color-emoji-fonts
 ```
 
-ここでは一般的な組み合わせとして、**等幅フォント**に DejaVu Sans Mono、**絵文字フォント**に Noto Color Emoji を使います。どちらもお好みの書体に変更できます。
-
-本文の表示に必要な等幅フォントは、bcon と一緒にインストールされます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
 
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
@@ -163,9 +157,7 @@ sudo zypper refresh bcon
 sudo zypper install bcon google-noto-coloremoji-fonts
 ```
 
-ここでは一般的な組み合わせとして、**等幅フォント**に DejaVu Sans Mono、**絵文字フォント**に Noto Color Emoji を使います。どちらもお好みの書体に変更できます。
-
-本文の表示に必要な等幅フォントは、bcon と一緒にインストールされます。絵文字がすでに表示できる場合は、上のコマンドから絵文字パッケージを省けます。
+等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
 
 [Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
 
