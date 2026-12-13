@@ -237,14 +237,18 @@ EOF
 
 ## bcon を起動
 
+[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config) · [プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
+
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
-ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入し、`--init-config=system,jp` を指定します。
+ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入してください。
 
 **Fedora と openSUSE** では、次の「ユーザー単位で起動する」を選んでください。検証環境ではサービス経由で認証するとログイン画面に戻りました。
 
 ```bash
+# キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。
+# 例  sudo bcon --init-config=system,vim,jp
 sudo bcon --init-config=system
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
@@ -271,10 +275,12 @@ sudo systemctl enable --now getty@tty2
 <details>
 <summary><strong>ユーザー単位で起動する</strong></summary>
 
-フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
+フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。既存の設定がある場合は生成を省いてください。
 
 ```bash
-bcon --init-config=user      # 日本語入力ありなら --init-config=user,jp
+# キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。
+# 例  bcon --init-config=user,emacs,jp
+bcon --init-config=user
 bcon
 ```
 
