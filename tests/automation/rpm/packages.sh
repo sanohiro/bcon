@@ -23,9 +23,6 @@ for version in 0.0.1 0.0.2; do
     test -x /bin/login
     /usr/bin/bcon --version
     if [[ ${1:-} == prepare ]]; then
-        rpm -e bcon
-        rm -f /etc/yum.repos.d/bcon.repo /etc/zypp/repos.d/bcon.repo
-        rm -r /var/tmp/bcon-test
         exit 0
     fi
 done

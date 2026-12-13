@@ -13,7 +13,10 @@ tests/automation/qemu/test rpm tumbleweed
 ```
 
 The first run downloads the x86_64 cloud image and provisions a networked
-overlay. Each subsequent run uses a fresh offline overlay of the cached guest.
+overlay. It installs bcon with weak dependencies disabled and checks keyboard
+input through a real VT before adding IMEs, extra fonts or test applications.
+Only tar and kbd are requested first for the test harness. Each subsequent run
+uses a fresh offline overlay of the cached guest.
 Remove the corresponding `work/rpm/<distro>/cache` to provision again after a
 dependency change. Tumbleweed snapshots change. Remove the cached cloud image
 as well to download a new snapshot.

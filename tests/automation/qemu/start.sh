@@ -15,6 +15,24 @@ UNIT
     sudo systemctl restart getty@tty2
 }
 
+if [[ ${1:-} == minimal ]]; then
+    cat > .bcon-smoke <<'SHELL'
+#!/bin/bash
+printf 'bcon minimal console\n'
+touch "$HOME/minimal-ready"
+read -r line
+printf '%s\n' "$line" > "$HOME/minimal-result"
+SHELL
+    chmod +x .bcon-smoke
+    cat >> .bash_profile <<'PROFILE'
+if [[ $(tty) == /dev/tty2 && -x "$HOME/.bcon-smoke" ]]; then
+    exec env SHELL="$HOME/.bcon-smoke" bcon 2>bcon.log
+fi
+PROFILE
+    start_login
+    exit
+fi
+
 if [[ ${1:-} == unit ]]; then
     cat > .bash_profile <<'PROFILE'
 if [[ $(tty) == /dev/tty2 ]]; then

@@ -55,9 +55,28 @@ users:
         subprocess.run(["genisoimage", "-quiet", "-output", "seed.iso", "-volid", "cidata",
                         "-joliet", "-rock", "user-data", "meta-data"], cwd=tmp, check=True)
         with machine(path, base=image, provision=tmp / "disk", seed=tmp / "seed.iso") as guest:
-            guest.shell("sudo bash -s", (SCRIPTS / "provision.sh").read_bytes(), timeout=2400)
+            provision = (SCRIPTS / "provision.sh").read_bytes()
+            guest.shell("sudo bash -s bootstrap", provision, timeout=2400)
             packages(guest, prepare=True)
-            guest.shell("sudo systemctl poweroff --no-block")
+            guest.shell("bash -s minimal", (HERE / "start.sh").read_bytes())
+            try:
+                wait_for("minimal shell", lambda: guest.shell("test ! -f minimal-ready || echo ready").strip())
+            except TimeoutError:
+                print(guest.shell("cat bcon.log 2>/dev/null || sudo journalctl -b -u getty@tty2 --no-pager"))
+                raise
+            guest.keys("o k ret")
+            wait_for("minimal input", lambda: guest.shell("cat minimal-result 2>/dev/null || true").strip() == "ok")
+            guest.shell("""set -e
+sudo systemctl stop getty@tty2
+sudo rm /run/systemd/system/getty@tty2.service.d/test.conf
+sudo systemctl daemon-reload
+rm .bcon-smoke minimal-ready minimal-result
+sudo rpm -e bcon
+sudo rm -f /etc/yum.repos.d/bcon.repo /etc/zypp/repos.d/bcon.repo
+sudo rm -r /var/tmp/bcon-test""")
+            print("PASS minimal console before optional packages", flush=True)
+            guest.shell("sudo bash -s", provision, timeout=2400)
+            guest.shell("sudo systemd-run --on-active=2s systemctl poweroff")
             guest.vm.wait(timeout=120)
         (tmp / "disk").rename(cache)
 

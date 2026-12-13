@@ -2,7 +2,16 @@
 # Cache OS dependencies in a networked guest. No bcon installation is retained.
 set -euo pipefail
 . /etc/os-release
-common=(git-core kbd python3 tar eza libsixel-utils fcitx5)
+if [[ ${1:-} == bootstrap ]]; then
+    # Only tools needed to unpack the test repository and switch VTs.
+    if [[ $ID == fedora ]]; then
+        dnf -y --setopt=install_weak_deps=False install tar kbd
+    else
+        zypper -n install --no-recommends tar kbd
+    fi
+    exit
+fi
+common=(git-core python3 eza libsixel-utils fcitx5)
 case "$ID" in
     fedora)
         dnf -y --setopt=install_weak_deps=False install "${common[@]}" fcitx5-mozc \
