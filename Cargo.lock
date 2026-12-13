@@ -229,6 +229,8 @@ dependencies = [
  "rustybuzz",
  "sd-notify",
  "serde",
+ "sigilbuzz",
+ "sigilbuzz-render",
  "smol_str",
  "tempfile",
  "thiserror",
@@ -649,7 +651,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -1197,6 +1199,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "mio"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1345,7 +1356,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -1644,6 +1655,32 @@ name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+
+[[package]]
+name = "sigilbuzz"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4463da420ce7f5b9d17966649b56a976bb62b4882ccf44f0d151d1fc9f7713c"
+
+[[package]]
+name = "sigilbuzz-paint"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f5b8791fba6ec6dae0cc0e2b8b77ed5f0b62b777383623e5ec3e9274708c623"
+dependencies = [
+ "sigilbuzz",
+]
+
+[[package]]
+name = "sigilbuzz-render"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c3d353927b549048275fc629e1f39121cbe0c7310ecc6dbeab59d19ac732255"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "sigilbuzz",
+ "sigilbuzz-paint",
+]
 
 [[package]]
 name = "signal-hook-registry"
