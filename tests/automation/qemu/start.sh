@@ -28,6 +28,13 @@ fi
 chmod +x bcon worker.py
 mkdir -p images repo .config/lazygit .config/zellij
 sed -i 's|main = "DejaVu Sans Mono"|main = "/home/tester/mono.ttf"|' .config/bcon/config.toml
+if [[ ! -f comparison ]]; then
+    cat >>.config/bcon/config.toml <<'KEYS'
+[keybinds]
+previous_prompt = "ctrl+shift+pageup"
+next_prompt = "ctrl+shift+pagedown"
+KEYS
+fi
 echo 'return {{ "saghen/blink.cmp", opts = { fuzzy = { implementation = "lua" } } }}' >.config/nvim/lua/plugins/fuzzy.lua
 cp colors.png reverse.png images/
 # Keep Yazi permission labels independent of the host umask.

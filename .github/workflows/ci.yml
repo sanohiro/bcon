@@ -30,7 +30,11 @@ jobs:
             libdbus-1-dev libwayland-dev \
             libfontconfig1-dev libfreetype-dev \
             libseat-dev libsystemd-dev \
-            pkg-config cmake clang
+            pkg-config cmake clang \
+            python3-pil fonts-dejavu-core
+
+      - name: Test QEMU harness without a VM
+        run: /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests/automation/qemu -v
 
       - uses: Swatinem/rust-cache@v2
 
@@ -39,6 +43,8 @@ jobs:
           test_bin=$(cargo test --locked --no-run --bin bcon --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
           "$test_bin"
+          BCON_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
+            "$test_bin" --ignored font::shaper::cached_
           test_case=terminal::pty::tests::authenticated_pane_pty_is_writable_by_its_shell_user
           BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
           sudo env BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"

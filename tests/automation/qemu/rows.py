@@ -1,0 +1,116 @@
+"""Measure text editing and scrolling on the login seat of a disposable guest."""
+import json
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from PIL import ImageChops
+from run import CACHE, HERE, ROOT, machine, wait_for
+
+CASES = ("edit", "status", "scroll-one", "scroll-four", "preview", "overlap", "two-previews", "removed")
+WORKER = r'''#!/usr/bin/python3
+import base64
+import os
+from pathlib import Path
+import time
+import tty
+
+tty.setraw(0)
+def out(text):
+    print(text, end="", flush=True)
+
+scene = "\033[2J\033[H" + "\r\n".join(str(i) + " Dense terminal 日本語 " * 4 for i in range(34))
+out("\033[2 q" + scene)
+for case in range(8):
+    if case == 4:
+        out(scene)
+        data = base64.b64encode((b"\xff\x00\x00" * 16 + b"\x00\xff\x00" * 16) * 24).decode()
+        out("\033[3;20H\033_Ga=T,i=84,f=24,s=32,v=24,c=40,r=22,C=1,q=2;" + data + "\033\\")
+    if case == 6:
+        out("\033[3;68H\033_Ga=T,i=85,f=24,s=1,v=1,c=20,r=10,C=1,q=2;AAD/\033\\")
+    if case == 7:
+        out("\033_Ga=d,d=A,q=2;\033\\")
+    out("\033[999;1H")
+    Path(f"ready-{case}").touch()
+    for i in range(80):
+        if os.read(0, 1) != b"x":
+            raise RuntimeError("unexpected input")
+        if case == 0:
+            out(f"\033[17;3H{i:04} test 日本語")
+        elif case == 1:
+            out(f"\033[?2026h\033[3;1H{i:04} test 日本語\033[33;1Hstatus {i:04}\033[?2026l")
+        elif case >= 4:
+            out(f"\033[{12 if case == 5 else 33};3H{i:04} test 日本語")
+        else:
+            out((f"{i:03d} " + "journal text " * 6 + "\r\n") * (1 if case == 2 else 4))
+    Path(f"done-{case}").touch()
+    while not Path(f"next-{case}").exists():
+        time.sleep(.01)
+time.sleep(30)
+'''
+
+
+def run(binary, reference):
+    directory = Path(tempfile.mkdtemp(prefix="rows-", dir=CACHE))
+    print(binary, directory, flush=True)
+    with machine(directory) as guest:
+        guest.shell("cat >bcon", binary.read_bytes())
+        guest.shell("cat >worker.py", WORKER.encode())
+        guest.shell("cat >mono.ttf && touch colors.png reverse.png", (CACHE / "mono.ttf").read_bytes())
+        startup = (HERE / "start.sh").read_bytes().replace(
+            b"export RUST_LOG=info,bcon::terminal::parser=trace", b"export RUST_LOG=info BCON_LATENCY=1")
+        guest.shell("bash -s", startup)
+        for index, name in enumerate(CASES):
+            def wait_file(prefix):
+                wait_for(name, lambda: guest.shell(f"test -f {prefix}-{index} && echo yes || true"), 15)
+
+            wait_file("ready")
+            time.sleep(.25)
+            offset = int(guest.shell("stat -c %s bcon.log"))
+            for _ in range(80):
+                guest.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 10})
+                time.sleep(.044)
+            wait_file("done")
+            time.sleep(.15)
+            picture = guest.frame(name)
+            if name in ("preview", "overlap", "two-previews", "removed"):
+                # The preview covers columns 19..58. Check both halves
+                # and the underlying text after deleting the placement.
+                colors = [picture.getpixel((x, 180)) for x in (280, 530)]
+                expected = [(255, 0, 0), (0, 255, 0)]
+                blue = picture.getpixel((770, 130)) == (0, 0, 255)
+                if blue != (name == "two-previews"):
+                    raise AssertionError(f"unexpected second preview state in {name}")
+                if name == "removed":
+                    if any(rgb in expected for rgb in colors):
+                        raise AssertionError("preview remained after deletion")
+                elif colors != expected:
+                    raise AssertionError(f"missing preview in {name}: {colors}")
+            if ImageChops.difference(reference.setdefault(name, picture), picture).getbbox():
+                raise AssertionError(f"{name} differs from the first binary")
+            log = guest.shell(f"tail -c +{offset + 1} bcon.log")
+            samples = [list(map(float, match)) for match in re.findall(
+                r"latency: total ([\d.]+).*render ([\d.]+) \+ swap ([\d.]+)", log)]
+            (directory / f"{name}.json").write_text(json.dumps(samples))
+            if len(samples) < 70:
+                raise AssertionError(f"{name} recorded only {len(samples)} key timings")
+            summary = {stage: (statistics.median(values), sorted(values)[int(.95 * len(values))])
+                       for stage, values in zip(("total", "render", "swap"), zip(*samples))}
+            if name == "preview":
+                print("First preview edit (total, render, swap) ms", samples[0], flush=True)
+            print(name, len(samples), "p50/p95 ms", summary, flush=True)
+            guest.shell(f"touch next-{index}")
+
+
+if __name__ == "__main__":
+    binaries = list(map(Path, sys.argv[1:]))
+    if not binaries:
+        subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
+        binaries = [ROOT / "target/release/bcon"]
+    reference = {}
+    for binary in binaries:
+        run(binary, reference)

@@ -1,8 +1,8 @@
 #!/usr/bin/env rustc
-//! Selection と base64 のスタンドアロンテスト
-//! macOS でも実行可能（Linux 依存なし）
+//! Standalone selection and Base64 tests
+//! Runs on macOS without Linux dependencies.
 //!
-//! 実行: rustc tests/standalone_test.rs -o /tmp/bcon_test && /tmp/bcon_test
+//! Run with `rustc tests/standalone_test.rs -o /tmp/bcon_test && /tmp/bcon_test`
 
 fn main() {
     test_base64_encode();
@@ -12,7 +12,7 @@ fn main() {
     test_selection_contains_single_row();
     test_selection_contains_multi_row();
     test_selection_contains_reversed();
-    eprintln!("\n=== 全テスト通過 ===");
+    eprintln!("\n=== All tests passed ===");
 }
 
 // ========== Base64 ==========
@@ -137,7 +137,7 @@ impl Selection {
 }
 
 fn test_selection_normalized() {
-    // 順方向
+    // Forward
     let s = Selection {
         anchor_row: 1,
         anchor_col: 5,
@@ -146,7 +146,7 @@ fn test_selection_normalized() {
     };
     assert_eq!(s.normalized(), (1, 5, 3, 10));
 
-    // 逆方向
+    // Backward
     let s = Selection {
         anchor_row: 3,
         anchor_col: 10,
@@ -155,7 +155,7 @@ fn test_selection_normalized() {
     };
     assert_eq!(s.normalized(), (1, 5, 3, 10));
 
-    // 同一点
+    // Same point
     let s = Selection {
         anchor_row: 2,
         anchor_col: 3,
@@ -168,7 +168,7 @@ fn test_selection_normalized() {
 }
 
 fn test_selection_contains_single_row() {
-    // 同一行選択: row=5, col 3..7
+    // Single row, columns 3 through 6 on row 5
     let s = Selection {
         anchor_row: 5,
         anchor_col: 3,
@@ -178,14 +178,14 @@ fn test_selection_contains_single_row() {
     assert!(!s.contains(5, 2));
     assert!(s.contains(5, 3));
     assert!(s.contains(5, 6));
-    assert!(!s.contains(5, 7)); // end_col は含まない
+    assert!(!s.contains(5, 7)); // end_col is exclusive
     assert!(!s.contains(4, 5));
     assert!(!s.contains(6, 5));
     eprintln!("[OK] selection contains (single row)");
 }
 
 fn test_selection_contains_multi_row() {
-    // 複数行選択: (1,5) → (3,10)
+    // Multiple rows from (1, 5) to (3, 10)
     let s = Selection {
         anchor_row: 1,
         anchor_col: 5,
@@ -193,21 +193,21 @@ fn test_selection_contains_multi_row() {
         end_col: 10,
     };
 
-    // 開始行
+    // First row
     assert!(!s.contains(1, 4));
     assert!(s.contains(1, 5));
-    assert!(s.contains(1, 80)); // 開始行は sc 以降すべて
+    assert!(s.contains(1, 80)); // All columns from sc onward
 
-    // 中間行 (全選択)
+    // Entire middle row
     assert!(s.contains(2, 0));
     assert!(s.contains(2, 50));
 
-    // 終了行
+    // Last row
     assert!(s.contains(3, 0));
     assert!(s.contains(3, 9));
-    assert!(!s.contains(3, 10)); // end_col は含まない
+    assert!(!s.contains(3, 10)); // end_col is exclusive
 
-    // 範囲外
+    // Outside the selection
     assert!(!s.contains(0, 5));
     assert!(!s.contains(4, 0));
 
@@ -215,7 +215,7 @@ fn test_selection_contains_multi_row() {
 }
 
 fn test_selection_contains_reversed() {
-    // 逆方向選択でも同じ結果
+    // Reversing the selection gives the same result
     let s = Selection {
         anchor_row: 3,
         anchor_col: 10,

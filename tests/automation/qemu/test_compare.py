@@ -1,0 +1,124 @@
+"""Check the elapsed-time comparison used in the HTML report."""
+import unittest
+
+from unittest.mock import Mock
+
+from compare import check_key_frames, key_stages, listing_phases, measure_io, memory_kib, scroll_frames, terminal_counters, timing_gap
+
+
+class MemoryTest(unittest.TestCase):
+    def test_mapping_counts_stay_separate_from_rollup(self):
+        guest = Mock()
+        guest.shell.return_value = (
+            "Rss: 2048 kB\nPss: 1400 kB\nPrivate_Dirty: 700 kB\n"
+            "Mapping: LLVM 1024 400 80\nMapping: Heap 1024 1000 920\nHeap_Rss: 1024 kB\n"
+        )
+        memory = memory_kib(guest)
+        self.assertEqual(memory["Rss"], 2048)
+        self.assertEqual(memory["Mapping_LLVM"], {"rss": 1024, "pss": 400, "private": 80})
+        self.assertEqual(memory["Mapping_Heap"]["rss"], memory["Heap_Rss"])
+
+
+class ScrollFramesTest(unittest.TestCase):
+    def test_zero_sequences_and_independent_clocks(self):
+        flips, events = scroll_frames(
+            "BCON_FRAME_US 200\nBCON_DRM_FLIP 0 5000 199\nBCON_DRM_FLIP 0 5010 200\n"
+            "BCON_DRM_FLIP 0 5011 210\nBCON_FRAME_US 210\n", 200, 210)
+        self.assertEqual(flips, [200, 210])
+        self.assertEqual([event["kms_us"] for event in events], [5010, 5011])
+
+
+class KeyStagesTest(unittest.TestCase):
+    def test_one_visible_change_per_key(self):
+        frame = "INFO IME round trip: 480 us\nBCON_FRAME_US 10000\n"
+        self.assertEqual(check_key_frames(frame * 101, 100), 101)
+        for count in (0, 99, 150, 200):
+            with self.assertRaises(RuntimeError):
+                check_key_frames(frame * count, 100)
+
+    def test_key_and_ime_samples_are_independent(self):
+        stages = key_stages(
+            "INFO IME round trip: 521 us\n"
+            "INFO latency: total 8.4 ms = queue ? + send 0.8 + echo 1.1 + wait 0.1\n"
+            "INFO IME round trip: 702 us\n"
+        )
+        self.assertEqual(stages["ime_ms"], [0.521, 0.702])
+        self.assertEqual(stages["total_ms"], [8.4])
+        self.assertEqual(stages["send_ms"], [0.8])
+        self.assertNotIn("queue_ms", stages)
+
+
+class ListingPhasesTest(unittest.TestCase):
+    def test_pair_individual_trials_and_include_offset_drift(self):
+        phases = listing_phases(
+            [(9.999, 10.0), (10.0, 10.001)], [11, 12], [64, 52],
+            [{"start_s": 1.002}, {"start_s": 2.001}], [45, 42],
+        )
+        self.assertEqual(phases["offset_half_range_ms"], 1)
+        self.assertEqual(phases["key_to_command_ms"], [2, 1])
+        self.assertEqual(phases["command_end_to_screen_ms"], [17, 9])
+
+    def test_reject_invalid_clocks_and_missing_samples(self):
+        with self.assertRaises(RuntimeError):
+            listing_phases([(1, 0)], [], [], [], [])
+        with self.assertRaises(ValueError):
+            listing_phases([(0, 0)], [0], [], [], [])
+
+
+class TerminalCountersTest(unittest.TestCase):
+    def test_measure_io_reports_deltas_without_changing_samples(self):
+        guest = Mock()
+        guest.shell.side_effect = [
+            f"syscr: {count}\nvoluntary_ctxt_switches: 4\nnonvoluntary_ctxt_switches: 9"
+            for count in (200, 211)
+        ]
+        result = {}
+        self.assertEqual(measure_io(guest, "burst", result, lambda: [4, 7]), [4, 7])
+        self.assertEqual(result["burst_counters"], {
+            "syscr": 11, "voluntary_ctxt_switches": 0, "nonvoluntary_ctxt_switches": 0,
+        })
+
+    def test_separate_process_reads_from_main_thread_switches(self):
+        guest = Mock()
+        guest.shell.return_value = (
+            "rchar: 100000\nsyscr: 421\nsyscw: 500\n"
+            "voluntary_ctxt_switches:\t60\nnonvoluntary_ctxt_switches:\t9\n"
+        )
+        self.assertEqual(terminal_counters(guest), {
+            "syscr": 421, "voluntary_ctxt_switches": 60, "nonvoluntary_ctxt_switches": 9,
+        })
+
+
+class TimingGapTest(unittest.TestCase):
+    def setUp(self):
+        self.results = {
+            "bcon": {"listing_ms": 7},
+            "kitty": {"listing_ms": 20},
+            "foot": {"listing_ms": 10},
+        }
+
+    def test_fastest_peer_is_the_denominator(self):
+        gap = timing_gap(self.results, "listing_ms", 1)
+        self.assertIn("-30.0% vs foot", gap)
+        self.results["bcon"]["listing_ms"] = 15
+        self.assertIn("+50.0% vs foot", timing_gap(self.results, "listing_ms", 1))
+
+    def test_omit_bad_output_only_for_the_affected_workload(self):
+        self.results["foot"]["cases"] = {"burst": "difference"}
+        for result in self.results.values():
+            result["burst_ms"] = 5
+        self.assertFalse(timing_gap(self.results, "burst_ms", 1))
+        self.assertIn("-30.0% vs foot", timing_gap(self.results, "listing_ms", 1))
+
+    def test_no_terminal_ranking_for_separate_pty(self):
+        for result in self.results.values():
+            result["drain_ms"] = result["listing_ms"]
+        self.assertFalse(timing_gap(self.results, "drain_ms", 1))
+
+    def test_omit_incomplete_or_parallel_results(self):
+        self.assertFalse(timing_gap(self.results, "listing_ms", 2))
+        self.assertFalse(timing_gap({"bcon": self.results["bcon"]}, "listing_ms", 1))
+        for invalid in ({}, {"listing_ms": 0}, {"listing_ms": 2, "error": "timeout"}):
+            with self.subTest(invalid=invalid):
+                self.results["kitty"] = invalid
+                self.assertFalse(timing_gap(self.results, "listing_ms", 1))

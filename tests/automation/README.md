@@ -1,5 +1,26 @@
 # Real-VT application testing
 
+## Native AArch64 Linux
+
+In an ARM64 Linux guest, including Parallels on Apple silicon, install
+the [build dependencies](../../docs/installation.md) and run the following
+from the repository root.
+
+```sh
+uname -m
+cargo test --locked --release --bin bcon
+```
+
+Check that the architecture is `aarch64` and that
+`neon::wide_blocks_leave_unaccepted_groups_untouched` appears in the
+results. The regular RGB expansion, channel shuffle, printable prefix
+and wide decoder tests also exercise NEON on supported CPUs. No tuning
+flags are needed. For performance comparisons use the same guest, display
+size, font and renderer for both builds. Exercise long ASCII and Japanese
+listings, Kitty images and mpv playback on a Linux VT. Record which
+renderer and KMS layout were selected. A virtual GPU without direct
+scanout will exercise the GL fallback.
+
 ## Headless QEMU regression tests
 
 On an x86-64 Linux host (including WSL2), install the
@@ -10,14 +31,15 @@ Run these commands from the repository root.
 ```sh
 sudo apt install qemu-system-x86 qemu-utils genisoimage openssh-client curl binutils python3-pil npm
 tests/automation/qemu/test
-tests/automation/qemu/test --only geometry unicode ime events mouse wheel touchpad history
+tests/automation/qemu/test --only geometry wide-cursor unicode ime ime-edge ime-bottom split-load events mouse wheel touchpad history
 tests/automation/qemu/test --only yazi lazygit zellij video lazyvim
 tests/automation/qemu/test --guest-unit
 ```
 
 Use `tests/automation/qemu/check` to run the short suites in sequence.
 It runs Rust and fixture tests, the PTY launch benchmark, GPU checks,
-seat ownership, app operations, four-terminal comparisons, startup,
+history search and resize, seat ownership, app operations, six-terminal
+comparisons, scroll and redraw pixel comparisons, startup,
 video, mixed workloads and stage profiling. It selects D3D12 when the WSL
 GPU and driver are available. For a subset, list groups in execution order,
 for example `tests/automation/qemu/check unit apps functional`. Use
@@ -27,6 +49,20 @@ Each invocation writes logs and `status.tsv` under `work/qemu/check-*`.
 It continues after a failed group, then exits nonzero if any command
 failed. A successful timing command means the measurement completed.
 Check the frame counts, gaps, errors and timing distributions separately.
+
+`tests/automation/qemu/check rotation` boots fresh guests with 0°, 90°, 180°
+and 270° clockwise display rotation. The portrait guests use 768×1024
+scanout to keep the logical grid at 100×37. The harness rotates the
+captured pixels back into logical coordinates and sends tablet events
+in physical coordinates. It checks box drawing, Unicode, wide cursors,
+Sixel, Kitty images, Japanese conversion and mouse selection in each guest.
+It compares 24 captures per rotation with the upright guest pixel for pixel.
+These include two selections on the flag candidate page and three frames from paused
+mpv playback.
+The split-pane captures include a search match, its removal, a preedit and
+a conversion list. The guest waits for the full Mozc prediction window
+before capturing the preedit.
+Only the scaled joined emoji, apples and individual flag bitmaps allow one level of rounding per color channel.
 
 The optional `--guest-unit` run builds the Rust test binary and exercises
 PTY ownership both as the tester and through login as guest root. It also
@@ -65,19 +101,27 @@ or layout changes intentionally, review the frames before adjusting a check.
 | Cases | Actions and assertions |
 | --- | --- |
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data. |
-| `geometry`, `unicode` | Check full strokes, intersections and blank interiors of a box grid, block quadrants, Japanese text and color emoji. |
+| `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
+| `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. |
 | `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. |
-| `mouse`, `wheel`, `touchpad` | Select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
+| `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
 | `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
-| `ime`, `bash`, `zsh` | Type nihongo, verify にほんご and 日本語 at the insertion cell, check cancellation and commit, echo Japanese in both shells and check OSC 133 hooks on command failure. |
-| `nvim`, `lazyvim`, `emacs`, `doom` | Split a 62-line document, search for an off-screen target, close the split, edit, undo, compose Japanese at the insertion point, save and compare the entire file. |
+| `split-load` | Type in one pane while the other prints continuously. Change focus by mouse, interrupt the writer, find and clear a match in the left pane, compose Japanese in the right pane and close the split. |
+| `ime-flag` | Type kokki in Mozc, page through conversions, check the British and Japanese flag glyphs in the inline selection and candidate list, then verify the committed pair of regional indicators. |
+| `ime-bottom` | Check the candidate window above the last row and commit Japanese at the right edge. |
+| `ime-edge` | Compose at column 99 of 100. Verify that both the hiragana and converted kanji move left enough to leave room for the caret, then check the committed line. |
+| `ime`, `bash`, `zsh` | Type nihongo, verify the hiragana and converted kanji at the insertion cell, move between segments in a multi-segment Mozc conversion, verify the inline red apple and the red and green apples in the candidate list, check cancellation and commit, echo Japanese in both shells and check OSC 133 hooks on command failure. Navigate from live output to an earlier Starship prompt and back. |
+| `nvim`, `lazyvim`, `emacs`, `doom` | Complete a filename, split a 62-line document, search for an off-screen target, close the split, edit, undo, compose Japanese at the insertion point, save and compare the entire file. |
 | `tmux`, `nvim52` | Set the clipboard with OSC 52 through the application and check a real paste. |
-| `link`, `rg`, `delta` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
+| `link`, `rg`, `delta`, `eza-link` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
+| `tmux-panes` | Switch panes with the tmux prefix, type on each side, check the continuous divider and verify that closing the pane clears it. |
+| `kitty-shm` (separate) | Remove one named RGB image before delivery. Verify the open error, the next frame, ownership cleanup and the cleared screen. |
+| `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
-| `sixel`, `kitty`, `chafa`, `timg` | Check red/blue image regions and order from img2sixel, raw Kitty, Chafa and timg. |
-| `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview and return to the first image. |
-| `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, split the terminal, run a command in the right pane and close it. |
-| `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions and their seam. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. |
+| `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
+| `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, check the dividers, run commands in both sides of a split and close the right pane. |
+| `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions, their seam and the empty margins. |
 | `casty` | Click an input on a local page, submit a form, verify the HTTP request, go back and forward and check the displayed page colors. |
 | `ucs` | Save the ucs-detect wide-character sample to `width.json`. Any difference from the guest's wcwidth tables fails the case. |
 
@@ -94,6 +138,94 @@ readiness once the fixture can consume input. Assert an observable result before
 returning to the green ready marker. Keep application downloads in preparation.
 Software rendering is suitable for these functional checks. Measure GPU performance,
 flicker and physical monitor behavior separately on hardware.
+
+## Virtual KMS tests
+
+Run these from the repository root after preparing the application guest.
+The host needs a C compiler, pkg-config and libdrm development headers
+compatible with the guest. The runner builds a standalone probe on the
+host and executes it only inside a fresh virtual machine. It takes DRM
+master and changes the virtual display mode. The probe is independent of
+the bcon executable. Use the application runner for actual terminal coverage.
+
+```sh
+tests/automation/qemu/test kms
+tests/automation/qemu/test kms --virgl
+tests/automation/qemu/test kms --vkms /path/to/vkms.ko
+tests/automation/qemu/test --only input vt geometry unicode ime kitty sixel
+```
+
+The default interaction suite keeps remote Kitty transfers disabled.
+`tests/automation/qemu/test --only kitty-shm` enables them in a disposable
+guest. `tests/automation/qemu/check shared` runs this recovery case before
+the stock mpv playback tests.
+
+Run `tests/automation/qemu/test --only planes vt` for the direct scanout
+regression. The pinned virtio guest must show the expected pixels, enter
+direct scanout and return to GPU composition with a release fence. Check
+`planes-*.png` alongside the KMS layout transitions in `bcon.log`.
+
+Run `tests/automation/qemu/test --only row-damage` to compare eight
+edits, including cursor jumps and Japanese text, against a full repaint.
+Run `tests/automation/qemu/test rows` for the release timing benchmark,
+or append paths to multiple bcon binaries in the desired order. Each
+binary gets its own disposable guest. The worker reads 80 keys per case
+and waits for the controller to capture the final display. The eight cases
+cover a line edit, a distant status update, one- and four-line scrolls,
+edits below a Kitty preview, edits in its rows, edits below two previews
+and deletion of both images. Color probes check both previews and the
+cleared regions after deletion.
+Inspect the first preview sample as well as the steady-state percentiles.
+Later runs
+must match the first run pixel for pixel. The JSON rows under
+`work/qemu/rows-*` report guest key-to-flip, render and swap durations
+in milliseconds. The timing tracker can miss keys during warmup or
+coalescing. The worker checks every input byte independently.
+
+With `--vkms`, the KMS runner executes two release-mode Rust tests on
+the disposable VKMS card. See `rust.log` for allocation, plane, fence,
+VRR restoration, invalid layout and buffer lifetime checks. The
+video-only comparison excludes common video upload. The text-only
+comparison excludes common foreground rendering. Both exclude vblank.
+
+After the probes release DRM, the runner bind-mounts the VKMS card over
+card0 inside the guest and launches the normal bcon binary. Inspect
+`state-0` through `state-10` for guest DRM debugfs snapshots. Only the
+video framebuffer should change on frames 1, 5 and 8. Only the terminal
+framebuffer should change on frames 2 and 7. Both should change on
+frames 3 and 6. Frames 8–10 compare the combined subtitle planes with
+the GL cursor fallback and verify removal. See `subtitle-*.png`.
+Yazi then opens, leaves and revisits a 360×680 Sixel preview.
+The runner checks that a trailing synchronized update keeps the image
+on its plane and that Yazi can still process input and exit.
+
+The optional VKMS module must match the guest kernel. The test guest
+used Linux 6.12.121+deb13-amd64 with the Linux 6.12 VKMS sources built
+against matching headers. The runner loads the supplied module only in
+the disposable guest with overlay and writeback enabled. It expects
+virtio on card0 and VKMS on card1. Each device must support 1024×768.
+The VKMS run checks an unsupported layout, pending cross-device fences,
+two planes and pixel readback. A separate producer fills a pair of PRIME
+buffers with a changing pattern. The probe verifies every pixel for
+direct scanout, video over a background, video under an ARGB strip,
+removal and a software fallback after the driver rejects overlay scaling.
+An offset source crop must match every expected pixel when accepted.
+The standalone subtitle test changes a premultiplied translucent strip
+and its background separately. On drivers exposing FB_DAMAGE_CLIPS,
+`cell-full` and `cell-clip` alternate a 10×20 pixel change. The latter
+includes creating and destroying the blob on each atomic commit.
+The scaling fallback reverses both axes and halves the width. This is a standalone
+KMS probe. Stock mpv sends Kitty data through the PTY or POSIX shared
+memory. A successful VRR test commit alone
+does not demonstrate a variable refresh display.
+
+The logs in `work/qemu/kms-*/card*.log` contain submit and completion
+times in microseconds. Compare `flip` with `atomic`, then `atomic` with
+`fresh` (new framebuffer), `test` (extra test commit) and `fence`
+(already signaled input fence and an output fence). The `copy` and
+`prime` cases include a separate CPU producer. The `vt` application
+case switches away and back three times and checks the original PID
+and visible ready marker.
 
 ## GPU rendering in a headless guest
 
@@ -134,6 +266,8 @@ measurements separate from the default software comparison and native DRM.
 ```sh
 tests/automation/qemu/check motion
 tests/automation/qemu/compare --term bcon --virgl --only hda60 --require-playback
+tests/automation/qemu/compare --term bcon --virgl --only shm30 shm60 --require-playback
+tests/automation/qemu/compare --term bcon --virgl --only shmhd60 shmfullhd60 --require-playback
 tests/automation/qemu/compare --term bcon --virgl --only shm60 --mpv-shm-fix --require-playback
 tests/automation/qemu/compare --term bcon --virgl --only shmhd60 shmfullhd60 --mpv-shm-fix
 ```
@@ -177,7 +311,10 @@ The launcher builds bcon in release mode. On first use it installs Debian's
 Weston and Kitty, the WezTerm 20240203 stable AppImage and the community
 Ghostty 1.4.0 Debian package from mkasberg/ghostty-ubuntu. Both GitHub
 artifacts have pinned SHA-256 digests in `qemu/gui.py`. Prepare one image
-at a time. Normal runs use offline overlays with no host display or input.
+at a time. Selecting foot or Alacritty creates a second cached layer
+(`gui-foot-alacritty.qcow2`) over `gui.qcow2` with both Debian packages.
+If rebuilding the GUI base, rebuild its dependent layer too. Normal runs
+use offline overlays with no host display or input.
 
 ```sh
 # All comparisons, one VM at a time
@@ -188,6 +325,17 @@ tests/automation/qemu/compare --functional --jobs 4
 
 # Timing only. For repeated measurements add --repeat 3.
 tests/automation/qemu/compare --bench
+
+# Compare the scrolled frame with a full redraw and check Unicode widths
+tests/automation/qemu/check scroll
+
+# Guest startup stages in result.json and index.html
+BCON_STARTUP_TIMING=1 tests/automation/qemu/compare --term bcon --only probe --repeat 3
+
+# Visible listings and response under load, sequentially
+tests/automation/qemu/compare --term bcon foot alacritty --only listing buffered bdir mixed typing click scroll
+tests/automation/qemu/compare --term bcon foot alacritty rio --only listing mixed burst typing click --repeat 2 --reverse-even
+BCON_FRAME_TIMING=1 BCON_STARTUP_TIMING=1 tests/automation/qemu/compare --term bcon --only scroll --cycles 3
 
 # Time input during a 30 Hz Sixel preview and check for both colors
 tests/automation/qemu/compare --term bcon --only preview
@@ -219,12 +367,18 @@ tests/automation/qemu/compare --term bcon ghostty --only geometry keys ime
 Every terminal gets a fresh VM and the same virtio display (1024×768
 by default, 2048×1152 for HD playback), QMP
 keyboard and mouse, font file and application fixtures. bcon owns the DRM
-seat directly. The other three run on Weston with its DRM backend and
+seat directly. The five default references run on Weston with its DRM backend and
 software GL. WezTerm uses the desktop shell and Alt+Enter after its first
-frame. Kitty and Ghostty use the kiosk shell. The desktop is outside the
+frame. Kitty, Ghostty, foot and Alacritty use the kiosk shell. The desktop is outside the
 terminal launch measurement. The terminal decides its cell metrics, glyph
 fallbacks and scrollback policy. The test measures the grid from a colored
 strip and calibrates character shapes for each terminal separately.
+
+Request Rio explicitly with `--term rio`. The harness caches a separate
+overlay with the checksum-pinned Rio 0.5.32 Debian package and Mesa Vulkan
+drivers. Rio uses Lavapipe on Weston. The display-p3 setting preserves the
+fixture marker RGB values in this guest. Check the measured grid before
+comparing runs. Terminal PSS excludes the compositor process.
 
 Open the printed directory's `index.html` to compare PNGs side by side.
 Click a terminal name for its raw data. A difference is specific to this
@@ -233,7 +387,7 @@ difference. Use `--strict` to fail on any reference difference as well.
 Review entries require visual inspection. `--repeat` starts a new overlay
 per round, so it tests repeatability and does not measure long-term leaks.
 
-Compare two reviewed `--functional` runs using
+Compare two reviewed `--functional` runs with the same capture backend using
 `python3 tests/automation/qemu/pixels.py BASELINE CANDIDATE`. Supply the
 two printed comparison directories. The tool compares bcon's standard
 100×37 grid, skips the ready screens ending in `-after` and fails on a
@@ -311,7 +465,11 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   appends all measurements, cumulative elapsed time and terminal RSS to
   `cycles.jsonl`. Each record also includes `memory_kib` for each completed
   workload. The guest reads the terminal process's `smaps_rollup` and
-  its main `[heap]` mapping from `smaps`. `Heap_Size` is the mapped size,
+  groups mappings from `smaps` by pathname. The HTML and
+  `initial_memory_kib` report RSS, PSS and private clean plus dirty pages
+  for each group. Driver allocations can also land in the heap or anonymous
+  mappings, so these groups do not measure ownership by subsystem.
+  Per-mapping PSS rounding and sampling times can affect the sums. `Heap_Size` is the mapped size,
   `Heap_Rss` counts resident pages and `Heap_AnonHugePages` tracks anonymous
   huge pages within that mapping. These overlap and exclude separate
   allocator mappings. Repeat `idle` to check whether huge page promotion
@@ -336,13 +494,25 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   Japanese, then emoji including flags and ZWJ sequences. Each burst ends
   with a cursor position reply. Compare like workloads across binaries.
   The final RSS includes scrollback, driver pages and font caches.
+- `tests/automation/perf-text` requires Linux perf with user-mode cycle
+  counters. It verifies cached shaping against fresh plans, then runs
+  five measurements and a sampled profile each for shaping and scrolling.
+  It uses `BCON_FONT`, falling back to the QEMU font when available.
+  The printed directory under `work/` contains the test executable,
+  logs, counters, perf data and reports. Compare runs with the same font
+  on an idle host. See the [profiling results](../../docs/performance.md#profiling-the-text-and-presentation-paths).
+- `cargo test --locked --release --bin bcon bench_shaped_rows -- --ignored --nocapture`
+  times 100-column rows with 32, 300 and 600 distinct strings. It checks
+  wide glyph fallback, empty continuation slots and results across cache
+  generations. Set `BCON_FONT=work/qemu/mono.ttf` for the QEMU font.
 - `cargo test --locked --release --bin bcon bench_pty_spawn -- --ignored --nocapture`
   runs 10 warmups and 100 measured launches. The three cumulative times
   cover opening a PTY, starting `/bin/sh -c` with a controlling terminal
   and reading its first marker. No prompt, GPU or user profile is involved.
   The comparison report records the release executable size as `binary_bytes`.
-- `--only listing buffered bdir` compares GNU ls, the same command with
-  64 KiB stdout buffering and the repository's synchronized wrapper. All
+- `--only listing syncls buffered bdir` compares GNU ls, the same ls
+  with synchronized updates, ls with 64 KiB stdout buffering, and the
+  repository's wrapper combining buffering and synchronization. All
   use `-1 --color=never` on 10,000 real files in the C locale. Fixture
   creation is outside the timed region. Each of 11 QMP keys starts one
   process. The host compares the visible filename numbers to the final screen,
@@ -350,8 +520,77 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   verifies earlier numbers with the mouse wheel on the last run.
   `*_ms` is the median time to the first observed final row pattern.
   `*_partial` counts runs with an observed intermediate row pattern.
-  Unsampled frames may exist. `*_process_ms` records guest process times.
+  Unsampled frames may exist. `*_process_ms` records elapsed guest command
+  times, including spawn, output backpressure and exit. The report shows
+  `*_process_median_ms` separately. The host and guest intervals overlap.
+  Subtracting their medians cannot isolate rendering costs.
+  Each entry in `*_child_usage` corresponds to the same index in
+  `*_process_ms`. The worker samples Linux `RUSAGE_CHILDREN` around each
+  invocation and records user and system CPU milliseconds and voluntary
+  and involuntary context switch counts. These cover reaped children.
+  A voluntary switch alone cannot identify a blocked PTY write. No
+  other child runs in this interval. The HTML table shows medians.
+  Set `BCON_LISTING_TIMING=1` with `--only listing` to estimate how
+  much time precedes and follows each command. The host bounds the
+  guest clock offset with 40 SSH round trips before and after the series.
+  The report includes the half range of those bounds. Inspect
+  `listing_phases` in result.json for paired intervals. The final interval
+  includes worker output, presentation and screen sampling. A negative
+  estimate can occur if final rows precede exit or clocks drift.
+  `syncls` wraps the command with DEC mode 2026. Terminals that support
+  it can defer intermediate frames while continuing to parse the output.
+  Inspect the partial count. The same fixture also times 11 runs with
+  stdout on a separate PTY using the same tty settings. A Python loop
+  reads through EOF and verifies 10,000 lines outside the timer. The
+  `drain_ms` median includes process launch, PTY traffic and reader
+  overhead. It is a control, not a lower bound or a terminal ranking.
+  For the four listing and three burst cases, `*_counters` gives
+  differences across all 11 samples. Linux `/proc/PID/io` reports read-like
+  calls (`syscr`) for the whole terminal process, including unrelated file
+  descriptors. `/proc/PID/status` reports voluntary and involuntary context
+  switches for the main thread. Sampling occurs outside the key timers.
+  The counts include the test handshakes and, for listings, the wheel check.
   `typing` and `click` separately measure input during continuous output.
+- The scroll case checks for a second framebuffer when it fits within
+  8 MiB. After timing ends, the guest clears the screen and writes the
+  visible rows again without scrolling. The host compares `scroll.png`
+  and `scroll-redraw.png` pixel for pixel. The surfaceless GPU benchmark also
+  compares the final RGBA pixels after 120 frames with 1, 8 and 30 rows
+  per step. The 30-row case deliberately exceeds the live cutoff.
+- `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only latency`
+  records bcon's key stages in `key_stages` and shows medians in the HTML
+  report. Queue runs from the libinput timestamp to key handling. Send
+  includes IME dispatch and acceptance into the PTY input queue.
+  The separate `ime_ms` samples time fcitx5 ProcessKeyEvent calls for
+  presses. They overlap send and can include keys without a visible echo.
+  The first Return used during grid calibration is reported separately
+  as `first_ime_ms`. Use `--only ime latency` on fresh boots. With
+  key timing enabled, the IME case requires a calibration reply and
+  the latency case checks for 100 fcitx5 calls after that reply.
+  `preload_mozc` records whether bcon requested early loading by
+  calibration time. Inspect the preedit and conversion screenshots.
+  `key_stages.total_ms` measures guest input through page flip. With
+  `BCON_FRAME_TIMING=1` as well, the profile check counts guest frames
+  during the 100 color changes. It accepts 100–149 to allow incidental
+  redraws and catch a redundant swap on most keys. The count excludes
+  the Return that ends the test. Keep diagnostics off for normal timing runs.
+- `BCON_FRAME_TIMING=1` logs frame retirements on the guest monotonic
+  clock. Each `BCON_DRM_FLIP` line records the raw sequence number, KMS
+  timestamp and guest monotonic dispatch time in microseconds. The scroll
+  result includes these as `scroll_drm_flips`. A sequence can remain zero
+  on virtual hardware. Check clock domains before subtracting timestamps.
+  Compare `scroll_retired_us` relative to the worker start with
+  `updates` and host `scroll_poll_ms`. These clocks have different origins.
+- `BCON_STARTUP_TIMING=1` records cumulative `startup_us` in the guest
+  from bcon main entry. The PTY mark records terminal creation. Device,
+  input and fallback font setup overlap. The retired mark records the end
+  of the first content submission or its pending flip, including synchronous
+  fallback. It does not guarantee that the worker marker was present or
+  visible on the host. Compare uninstrumented runs for overall latency.
+- For sequential runs with complete positive timing values, the HTML report
+  shows `100 × (bcon time / fastest peer time − 1)` per timing row. Negative
+  values indicate a shorter elapsed time. Check the operation results and
+  display geometry before interpreting these differences.
 - `--bench` runs sequentially. `startup_ms` uses the guest clock from just
   before launching the terminal to the Python PTY worker starting.
   `visible_ms` uses the host clock from signaling the guest over SSH to
@@ -390,10 +629,12 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
 - `burst` sends a key that triggers the same 10,000 lines followed by a
   colored marker. The median of 11 key-to-marker times includes the final
   virtual display update and QMP polling. There is no cursor query.
+  Check the final capture for all 70 digits of each interior row. A failed
+  output check suppresses the time advantage label for that workload.
 - `cjkburst` and `emojiburst` use the Japanese and emoji lines from `mixed`
   with the same 11 key-to-marker samples. After timing, the last capture
   is checked across all interior rows. Japanese rows must show the calibrated
-  日本語 glyphs and the expected Rust column. Emoji rows must have color in
+  Japanese glyphs and the expected Rust column. Emoji rows must have color in
   each of four icon positions and the expected following text position.
   This detects missing rows, color loss and width drift. Inspect the PNGs
   to verify individual glyph shapes.
@@ -709,7 +950,8 @@ atlas, shaders and instanced renderer. It times a clear, submission of 100
 or 3,600 ASCII glyphs and a blocking `glFinish`. After 20 warmup frames
 it measures 200 frames per workload and checks GL errors and ink coverage
 with a pixel readback outside the timer. It compares the full framebuffer
-before and after LCD atlas growth and samples emoji colors on both sides
-of a texture expansion. It then checks image replacement
+before and after LCD atlas growth, compares strided glyph uploads against
+a full restore, verifies that the unpack stride is reset, and samples
+emoji colors on both sides of a texture expansion. It then checks image replacement
 using fresh IDs, a size change and texture cache invalidation. This isolates rendering. PTY input,
 frame scheduling, KMS and physical display latency are outside its scope.

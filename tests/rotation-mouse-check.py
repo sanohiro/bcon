@@ -20,20 +20,20 @@ def emit(data):
 
 def draw(targets, active, result=""):
     emit("\x1b[2J\x1b[H")
-    emit("マウス位置テスト: 緑の [番号] の中央をクリックしてください。q で終了。\n")
-    emit("カーソルの見た目とクリック位置が一致するかも確認してください。")
+    emit("Click the center of the green target. Press q to quit.\r\n")
+    emit("Check that the pointer lines up with the click.")
     for index, (x, y) in enumerate(targets):
         color = "\x1b[32;1m" if index == active else "\x1b[90m"
         emit(f"\x1b[{y};{x}H{color}[ {index + 1} ]\x1b[0m")
     rows = shutil.get_terminal_size().lines
     emit(f"\x1b[{rows - 1};1H\x1b[2K{result}")
-    emit(f"\x1b[{rows};1H\x1b[2K{active + 1}/{len(targets)} をクリック")
+    emit(f"\x1b[{rows};1H\x1b[2KClick {active + 1}/{len(targets)}")
 
 
 def main():
     size = shutil.get_terminal_size()
     if size.columns < 25 or size.lines < 12:
-        raise SystemExit("端末が小さすぎます")
+        raise SystemExit("Terminal too small")
     targets = [
         (5, 5),
         (size.columns - 8, 5),
@@ -70,13 +70,13 @@ def main():
                             break
                         draw(targets, active, f"OK: {x.decode()},{y.decode()}")
                     else:
-                        draw(targets, active, f"ずれ: click={x.decode()},{y.decode()} target={tx + 2},{ty}")
+                        draw(targets, active, f"Mismatch  click={x.decode()},{y.decode()} target={tx + 2},{ty}")
                 match = EVENT.search(buffer)
             buffer = buffer[-100:]
     finally:
         emit("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[2J\x1b[H")
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    print(f"マウス位置: {active}/{len(targets)} 成功")
+    print(f"Mouse targets hit  {active}/{len(targets)}")
 
 
 if __name__ == "__main__":

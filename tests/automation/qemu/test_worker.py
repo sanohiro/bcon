@@ -1,0 +1,25 @@
+"""Check the different acknowledgements used by the two guest runners."""
+import unittest
+from unittest.mock import patch
+
+from worker import run
+
+
+class KittyFixtureTest(unittest.TestCase):
+    def test_only_standalone_runner_waits_for_deletion(self):
+        for standalone in (False, True):
+            with (
+                self.subTest(standalone=standalone),
+                patch("worker.Path"),
+                patch("worker.display") as display,
+                patch("builtins.input", return_value="") as key,
+            ):
+                if standalone:
+                    run("kitty", check_removal=True)
+                else:
+                    run("kitty")
+                self.assertEqual(key.call_count, 2 if standalone else 1)
+                output = "".join(call.args[0] for call in display.call_args_list)
+                self.assertIn("\033_Ga=T,", output)
+                self.assertEqual("retained" in output, standalone)
+                self.assertEqual("\033_Ga=d," in output, standalone)

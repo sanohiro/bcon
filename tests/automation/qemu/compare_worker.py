@@ -2,9 +2,11 @@
 """Shared workload running on the real foreground PTY of each terminal."""
 
 import base64
+import errno
 import json
 import os
 import re
+import resource
 import select
 import statistics
 import subprocess
@@ -78,6 +80,40 @@ MIXED = {
     "cjk": "日本語の表示と入力を確認する。コンソールで開発中です。" + " Rust",
     "emoji": "build ✅  開発 👩‍💻  🇯🇵  ❤️  " + "output " * 4,
 }
+
+
+def drain_listing(directory):
+    """Keep ls on a tty but drain its bytes without parsing or drawing."""
+    reader, writer = os.openpty()
+    try:
+        termios.tcsetattr(writer, termios.TCSANOW, termios.tcgetattr(1))
+        termios.tcsetwinsize(writer, termios.tcgetwinsize(1))
+        data = bytearray()
+        start = time.perf_counter()
+        with subprocess.Popen(["ls", "-1", "--color=never", directory], stdout=writer,
+                              env=dict(os.environ, LC_ALL="C")) as child:
+            os.close(writer)
+            writer = -1
+            while True:
+                try:
+                    chunk = os.read(reader, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:  # Linux PTY slave closed
+                        break
+                    raise
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if child.wait():
+                raise RuntimeError("ls PTY drain failed")
+        duration = round(1000 * (time.perf_counter() - start), 2)
+        if len(data.splitlines()) != 10000:
+            raise AssertionError("incomplete ls PTY drain")
+        return duration
+    finally:
+        os.close(reader)
+        if writer >= 0:
+            os.close(writer)
 
 
 def write_burst():
@@ -280,31 +316,52 @@ def workload(name):
                 display(f"\033[H\033[48;2;{color}m" + " " * 22 + "\033[0m")
             os.read(0, 1)
         return
-    if name in ("listing", "buffered", "bdir"):
+    if name in ("listing", "syncls", "buffered", "bdir"):
         directory = Path("files")
         directory.mkdir(exist_ok=True)
         for i in range(10000):
             (directory / f"{i:05d}-source-file.rs").touch()
         durations = []
+        usage = []
         saved = termios.tcgetattr(0)
         try:
             tty.setcbreak(0)  # Keep shell output processing enabled.
-            cmd = {"listing": ["ls"], "buffered": ["stdbuf", "-o64K", "ls"], "bdir": ["./bdir"]}[name]
+            if name == "syncls":
+                drain = [drain_listing(directory) for _ in range(11)]
+            cmd = {"listing": ["ls"], "syncls": ["ls"], "buffered": ["stdbuf", "-o64K", "ls"], "bdir": ["./bdir"]}[name]
             Path(f"{name}.ready").write_text(str(os.get_terminal_size().lines))
             for i in range(11):
                 if os.read(0, 1) != b"x":
                     raise ValueError("unexpected listing input")
-                start = time.perf_counter()
-                subprocess.run([*cmd, "-1", "--color=never", directory], check=True,
-                               env=dict(os.environ, LC_ALL="C"))
-                durations.append(round(1000 * (time.perf_counter() - start), 2))
+                if name == "syncls":
+                    display("\033[?2026h")
+                try:
+                    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    start = time.perf_counter()
+                    subprocess.run([*cmd, "-1", "--color=never", directory], check=True,
+                                   env=dict(os.environ, LC_ALL="C"))
+                    durations.append(round(1000 * (time.perf_counter() - start), 2))
+                finally:
+                    if name == "syncls":
+                        display("\033[?2026l")
                 color = "17;153;221" if i % 2 == 0 else "237;91;63"
                 display(f"10000  \033[48;2;{color}m" + " " * 22 + "\033[0m")
+                after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                usage.append({
+                    "start_s": start,
+                    "user_ms": round((after.ru_utime - before.ru_utime) * 1000, 3),
+                    "system_ms": round((after.ru_stime - before.ru_stime) * 1000, 3),
+                    "voluntary": after.ru_nvcsw - before.ru_nvcsw,
+                    "involuntary": after.ru_nivcsw - before.ru_nivcsw,
+                })
                 os.read(0, 1)
                 display("\033[2J\033[H")
         finally:
             termios.tcsetattr(0, termios.TCSANOW, saved)
-        return durations
+        result = {"durations": durations, "usage": usage}
+        if name == "syncls":
+            result["drain"] = drain
+        return result
     if name == "mixed":
         values = {}
         with raw():
@@ -336,12 +393,27 @@ def workload(name):
             Path("scroll.ready").touch()
             os.read(0, 1)
             start = time.monotonic()
+            writes = []
             for index in range(1, 121):
                 time.sleep(max(0, start + index / 60 - time.monotonic()))
+                writes.append(time.monotonic_ns() // 1000)
                 lines = (f"{index:03d} " + "terminal scroll " * 4 + "\r\n") * 4
                 display(lines + f"\0337\033[H\033[48;2;{index + 50};96;201m          \033[0m\0338")
             os.read(0, 1)
-        return
+            end = time.monotonic_ns() // 1000
+            if Path("comparison").read_text().strip() == "bcon":
+                # The host must see the clear before checking the reference frame.
+                display("\033[2J\033[H")
+                os.read(0, 1)
+                rows = os.get_terminal_size().lines
+                # Four rows per update, followed by an empty cursor row.
+                body = "".join(
+                    f"{120 - offset // 4:03d} " + "terminal scroll " * 4 + "\r\n"
+                    for offset in reversed(range(rows - 1))
+                )
+                display(body + "\0337\033[H\033[48;2;170;96;201m          \033[0m\0338")
+                os.read(0, 1)
+            return [writes[0], end]
     if name in ("latency", "typing", "click", "preview", "kittyload"):
         images = name in ("preview", "kittyload")
         hz = {"preview": 30, "kittyload": 60}.get(name, 120)

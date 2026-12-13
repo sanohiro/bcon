@@ -99,10 +99,10 @@ def frame(phase, elapsed, duration, count, images, sixels, paths):
             green = (count * 5 + row * 13) % 256
             blue = (count * 3 + row * 17) % 256
             line = (f"\x1b[38;2;{red};{green};{blue}m{count:05d} / {row:02d} "
-                    "ABC 123 日本語 かな カナ 😀 ─── 画面更新\x1b[0m\r\n")
+                    "ABC 123 日本語 かな カナ 😀 ─── screen refresh\x1b[0m\r\n")
             output.extend(line.encode())
     elif phase == "sixel" and sixels:
-        output.extend("Sixel 192x192 / 赤 緑 青 黄\r\n".encode())
+        output.extend("Sixel 192x192 / red green blue yellow\r\n".encode())
         output.extend(sixels[variant])
     elif phase == "kitty-inline":
         output.extend("Kitty inline chunks / PNG 192x192\r\n".encode())
@@ -116,7 +116,7 @@ def frame(phase, elapsed, duration, count, images, sixels, paths):
 
 def run(minutes, end_wall=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise SystemExit("bcon の端末内で実行してください")
+        raise SystemExit("Run this test inside bcon")
     duration = minutes * 60
     started = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = Path.home() / f"bcon-stress-{started}.log"
