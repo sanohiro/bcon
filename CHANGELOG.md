@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Log startup stages with `BCON_STARTUP_TIMING=1` and frame completions with `BCON_FRAME_TIMING=1`.
+- Bind `previous_prompt` and `next_prompt` to navigate OSC 133 shell prompts in scrollback.
+- QEMU comparisons include foot, Alacritty and optional Rio on Weston.
 - Headless QEMU tests drive applications, compare screenshots, measure visible latency and check video counters and stereo HDA output. GPU capture via virgl and a separate mpv test patch are optional.
 - `scripts/bdir` buffers directory listings and requests synchronized display updates on a terminal.
 - Kitty graphics: indexed-color images (`f=8`, `f=16`). They are drawn with the terminal palette and follow palette changes (OSC 4/10/11/12).
@@ -17,10 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel: the background mode (`P2`), the pixel aspect ratio and size from raster attributes, 1024 color registers, DECSDM (`?80`), cursor-right placement (`?8452`) and XTSMGRAPHICS queries.
 - New control sequences: CHT, CBT, HPA, HPR, VPR, DECALN, LNM, DECSED/DECSEL, DECXCPR (`CSI ? 6 n`), XTWINOPS 19 and the 22/23 title stack, `?12` cursor blink, `?47`, and the URXVT mouse encoding (`?1015`). DECRQSS reports the current SGR.
 - OSC colors accept `rgb:` with 1-4 hex digits per component, `#RRRGGGBBB`, `#RRRRGGGGBBBB` and `rgbi:`. OSC 10/11/12 take chained values (`OSC 10;fg;bg;cursor`).
-- `BCON_LATENCY=1` logs key-to-screen latency per stage (input queue, PTY write, echo, render, swap, page flip), including the IME preedit round trip, and a frame timing summary every 5 seconds.
+- Automatically request early loading of Mozc when the active fcitx5 group includes it. This keeps the selected input method unchanged.
+- `BCON_LATENCY=1` logs key-to-screen latency per stage (input queue, PTY write, echo, render, swap, page flip), including the IME preedit round trip, individual fcitx5 request times and a frame timing summary every 5 seconds.
 
 ### Changed
 
+- Read only the requested Kitty file or shared memory range. Check file type, size and raw pixel dimensions before decoding. Only accept shared objects owned by the bcon user.
+- Read packed RGB from shared memory in 192 KiB blocks before uploading RGBA textures.
+- Read Kitty shared memory before unlinking and closing it. Check the object identity before cleanup to avoid deleting a replacement frame.
+- Decode complete 4096-byte Kitty continuation payloads directly from the PTY input buffer.
+- Keep blank rows compact when creating or resizing screens. Skip glyph work for empty rows and trailing spaces in plain text.
+- Reuse an equally sized pixel buffer for chunked Kitty RGB images and avoid clearing pixels that the decoder overwrites.
+- Draw single-pane image updates directly into the back buffer to skip a full-screen copy during Kitty and Sixel playback.
+- Reuse the DRM framebuffer registration for each GBM scanout buffer until that buffer is destroyed.
+- Limit scrollback row storage growth and release large history buffers when the application clears saved lines (ED 3).
+- Skip redundant redraws when fcitx5 clears an already empty candidate list or preedit. This lets bcon read the application's response sooner.
+- Wait for newly launched fcitx5 to register on D-Bus during background setup. Read only the start of the foreground process status for IME permission checks.
+- Read up to 24 KiB of queued PTY text while retaining 4 KiB parser checks for input responsiveness. Keep the same display deadline across short reads during a scroll burst. Drain queued output between rendering stages and use a temporary reader for repeated short writes during single-pane scrolling. This helps commands like ls finish sooner.
+- Reuse rendered rows for small scrolls when a second framebuffer costs at most 8 MiB.
+- Accelerate common SGR sequences and long Japanese runs on SSSE3 CPUs. Search compact history and resize fitting lines without expanding them.
+- Process mixed runs of wide characters, emoji and ASCII within a single compact row.
+- Use circular storage for screen rows and soft-wrap flags during full-screen scrolling.
 - Update character widths and emoji data to Unicode 18.0. Symbols such as ☰ now occupy two columns.
 - Move compact text rows into scrollback, parse common ASCII and Japanese text in runs and batch scrolling while polling for input.
 - Overlap GBM, font and input setup. On an active display, regular user shells can start once the grid size is known. Privileged login still waits for display and input initialization.
@@ -33,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Draw color emoji in inline IME preedit and candidate lists using the same grapheme atlas as committed text.
+- Align glyphs to whole pixels so text stays in place when switching between the grid and IME preedit on rotated displays.
+- Keep inline IME composition and the caret within the active pane near its right edge.
 - Redraw the affected row when a combining mark or emoji sequence arrives across frame boundaries.
 - Erase LCD glyph fringes in the left and right margins when redrawing rows in a single pane.
 - Handle mpv Kitty shared memory frames with `m=1` when remote transfers are enabled.

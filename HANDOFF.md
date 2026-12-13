@@ -1,9 +1,10 @@
 # Agent Handoff
 
-Status: no active task. The console performance and QEMU work includes
-regression tests for split graphemes, early texture uploads and stereo A/V
-timing. See [remaining validation](docs/performance.md#ongoing-checks-and-deferred-work)
-for long sessions, stock mpv playback and physical hardware checks.
+Status: no active handoff. The perf/scroll-and-ime branch is based on
+main after PR #39. See [review verification and remaining work](docs/performance.md#pre-merge-review)
+and the [Japanese checklist](docs/roadmap.ja.md). Keep stock mpv playback,
+physical GPU and trackpad tests, AArch64 execution and the long run open.
+No merge, release or tag is requested.
 
 ## Previous main baseline
 
@@ -60,7 +61,7 @@ emoji font when the cell has no IS_EMOJI flag.
 Live-checked on the Parallels VM (virgl, 2026-12-12, build 0a49165):
 img2sixel and Kitty a=T at native pixel size; main-screen images restored
 after vim; emoji widths and clusters (😀 🖥 👨‍⚕️ ✌🏽 🖐🏽 ©️ 1️⃣ 🇯🇵 ❤️ a🏽);
-block cursor over 漢 and 😀; z=-1 above and z<INT32_MIN/2 below a
+block cursor over U+6F22 and U+1F600, z=-1 above and z<INT32_MIN/2 below a
 non-default background (opaque); mpv --vo=kitty playback; yazi Sixel
 preview switching. Seen once and not reproduced: one mpv frame showed only
 its top 24 px. Sixel P2=0/1 and DECGRA aspect 2:1 checked afterwards

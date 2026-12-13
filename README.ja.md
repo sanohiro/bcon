@@ -15,6 +15,8 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 
 ![bcon — Linux TTY 上で Claude Code、yazi（画像プレビュー付き）、vim を分割ペインで表示](demo/screenshot-split-panes.png)
 
+[開発チェックリスト](docs/roadmap.ja.md) · [性能測定](docs/performance.md)
+
 ## なぜ bcon？
 
 AI コーディングツール（Claude Code、Codex、Gemini CLI など）の登場により、開発ワークフローは大きく変わりました。VSCode を開く機会は減り、ターミナルで過ごす時間が増えています。
@@ -62,6 +64,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ### グラフィックス
 - **Sixel グラフィックス**: ターミナル内画像表示
 - **Kitty グラフィックスプロトコル**で、ログインコンソールではローカルファイル経由、SSH 越しでは直接転送で画像を表示できます。[画像転送の設定](docs/configuration.ja.md#クリップボードと画像転送の権限)
+- **[mpv で動画を再生](#mpv-で動画を再生)** できます。ローカルでは共有メモリも利用できます。
 
 ### ターミナル
 - **スクロールバック**: 設定可能なバッファ (デフォルト: 10,000 行)
@@ -121,6 +124,32 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 
 # 4. bcon に切り替え: Ctrl+Alt+F2
+```
+
+## mpv で動画を再生
+
+**ローカルで再生性能を重視するなら、Kitty グラフィックスと共有メモリの併用がおすすめです。** 映像データが PTY を通らないため、[初回の QEMU での再生比較](docs/performance.md#shared-memory-with-stock-mpv)では最も多くのフレームを表示できました。ただし、mpv 0.40.0 では[共有メモリ名の再利用](docs/performance.md#who-removes-the-shared-memory-name)により、30 fps でもフレームが欠けることがあります。
+
+共有メモリを使う場合は、mpv と同じマシンで一般ユーザーとして bcon を起動し、
+`~/.config/bcon/config.toml` の `[security]` に `allow_kitty_remote = true` を設定します。
+端末出力からローカルファイルの読み取りも要求できるようになるため、[画像転送の権限](docs/configuration.ja.md#クリップボードと画像転送の権限)を確認し、信頼できる環境でのみ有効にしてください。
+
+```bash
+mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
+```
+
+よく動画を見る場合は、次のエイリアスを `~/.bashrc` または `~/.zshrc` に追加しておくと便利です。
+新しいシェルで `mpv-bcon video.mp4` と入力すれば、普段の `mpv` の動作を変えずに共有メモリで再生できます。
+
+```bash
+alias mpv-bcon='mpv --vo=kitty --vo-kitty-use-shm=yes'
+```
+
+**追加設定なしで再生する場合**は、Kitty の直接転送を使えます。共有メモリもエイリアスも不要です。
+上の手順で有効にした systemd サービスや SSH 接続先でも使えます。共有メモリでフレームが欠ける場合もこちらを試してください。
+
+```bash
+mpv --vo=kitty video.mp4
 ```
 
 ## ドキュメント

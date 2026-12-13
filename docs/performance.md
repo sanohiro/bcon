@@ -6,6 +6,1206 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 13, 2026 short trials
+
+### History and glyph placement
+
+Eight alternating release benchmark runs per build used 20,000 history
+lines on the host. Median RSS in KiB follows. The final column measures
+the process immediately after ED 3. Allocators can keep freed pages.
+
+| History storage | Filled | Searched | Resized | Erased |
+| --- | ---: | ---: | ---: | ---: |
+| Previous deque | 13,946 | 17,638 | 16,204 | 16,204 |
+| Capped growth and shrinking on erase | 13,844 | 17,556 | 16,116 | 14,556 |
+
+Search took 8.23 and 8.22 ms respectively. Resize took 0.92 and 1.01 ms.
+A second four-pair run saved 1,716 KiB after erase. A separate prototype
+reused pages of 128 row descriptors. It saved only 212 KiB after erase and
+increased median resize from 0.43 to 0.55 ms in that trial. Keep the deque,
+reuse evicted rows and release excess capacity on explicit erase.
+
+The inverted display exposed a one-pixel difference between grid and
+preedit text. The instanced text renderer now rounds both vertex axes to
+whole pixels. Mozc's inline composition and candidate list now use the color
+atlas for emoji. The apple conversion checks both the inline red apple and
+the red and green candidate icons. The old candidate list showed empty boxes
+and failed the same check. The rotation check compares 15 captures per orientation with
+the upright guest. On two software-rendered functional runs, 49 of 59
+captures matched exactly, eight differed only in known dynamic regions
+and two btop views required visual review of live data. Comparing the final
+candidate fix with the preceding build changed one additional capture.
+The preedit suggestions now advance by the grid width (20 pixels per
+Japanese character in this fixture). The pixel comparison flagged the
+changed spacing and two independent final runs matched throughout the
+candidate list. The separate inline caret was in different blink phases.
+
+### Release measurements
+
+One fresh QEMU llvmpipe guest reached PTY creation at 6.77 ms, completed
+parallel device and font setup at 233 ms, finished EGL at 335 ms and
+retired the first frame at 547 ms on the guest clock. On the host,
+launch signal to visible marker took 585 ms. These stages overlap.
+Median key-to-visible time was 13.00 ms (p95 13.92 ms), including the
+test harness. The median fcitx5 round trip was 0.49 ms. All 120 scroll
+updates were observed. The 10,000-line ASCII burst reached its visible
+marker in 18.70 ms. Listing 10,000 files took 54.35 ms with a median
+child runtime of 38.14 ms. The target of under 50 ms remains open.
+
+The following samples show process memory in KiB before each comparison workload.
+
+| Guest backend | RSS | PSS | LLVM RSS | Graphics RSS | Main heap RSS | Executable RSS | Font files RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 129,968 | 124,449 | 56,788 | 13,228 | 28,240 | 5,364 | 1,116 |
+| virgl | 92,224 | 86,725 | 40,660 | 12,200 | 14,076 | 5,480 | 1,116 |
+
+The table shows selected mappings. The report also records private clean
+and dirty pages, other libraries and anonymous mappings. Heap and anonymous
+allocations can belong to drivers as well as bcon. Guest accounting omits
+host GPU allocations. The backend difference is not a saving from a code change.
+
+### Four-second virgl playback samples
+
+QEMU used D3D12 on an RTX 4070 Ti. Apply the strict playback predicate
+to the numbered frames, maximum gap, duration, transfer errors, player
+counters and stereo pulses where present.
+
+| mpv | Kitty transfer | Width | Rate | Observed | Max gap (ms) | Strict result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Stock | Direct | 1000 | 30 | 120/120 | 36.77 | Pass |
+| Stock | Direct | 1000 | 60 | 239/240 | 23.99 | One player drop |
+| Stock | Direct | 640 | 60 | 240/240 | 23.37 | Pass |
+| Stock | Direct with HDA | 640 | 60 | 240/240 | 21.96 | Pass |
+| Stock | Shared | 1000 | 60 | 240/240 | 19.19 | One shared memory open error |
+| Patched | Shared | 1000 | 60 | 240/240 | 20.18 | Pass |
+| Patched | Shared | 1280 | 60 | 240/240 | 26.05 | Pass |
+| Patched | Shared | 1920 | 60 | 240/240 | 30.07 | One player drop |
+
+Some shared memory runs overlapped a separate software rotation test.
+Use these as short correctness checks. A difference of one frame does
+not establish a speedup. The HDA pulses followed the video markers by
+14.57–19.67 ms in this capture.
+
+### Skipping the screen copy for image updates
+
+A visible image already forces the renderer to rebuild the pane. With a
+single visible pane and dirty rows, bcon clears the back buffer and draws
+the same layers there, including cursor and IME overlays. The retained
+framebuffer becomes invalid until the next full repaint. Split views and
+synchronized updates in progress stay on the existing path.
+
+Stock mpv sent direct Kitty graphics in four-second clips. Each entry is
+one run. The virgl order was before, after, after, before. The llvmpipe pair ran before then after.
+Compute the median of each frame's render plus swap time from
+`BCON_VIDEO_TIMING=1`, excluding page flip waits. On llvmpipe, some
+work moved from rendering into swap, so rendering alone would overstate
+the savings.
+
+| Backend | Width and fps | Median render + swap before (µs) | After (µs) | Frames before | After |
+| --- | --- | ---: | ---: | ---: | ---: |
+| virgl | 1000 at 60 | 582, 566 | 526.5, 563.5 | 235, 236 | 237, 236 |
+| virgl | 640 at 60 | 369, 374.5 | 367, 350 | 240, 240 | 240, 240 |
+| virgl | 1000 at 30 | 695.5, 702 | 624, 642 | 120, 120 | 120, 120 |
+| llvmpipe | 1000 at 60 | 7869 | 6422 | 229 | 240 |
+| llvmpipe | 640 at 60 | 6325.5 | 5152.5 | 240 | 240 |
+| llvmpipe | 1000 at 30 | 7597 | 6498.5 | 120 | 120 |
+
+All 30 fps runs passed. The first 640 px virgl run after the change
+had a 38.19 ms gap, exceeding the 33.33 ms limit despite showing every
+frame. No 1000 px run at 60 fps passed. Even with all 240 counters
+visible, llvmpipe recorded one mpv output drop including padding.
+The virgl PTY read stage still took about 12.3–12.4 ms at that size
+and rate. These short runs do not establish a sustained frame rate.
+
+### Shared memory with stock mpv
+
+The guest reported KVM enabled and virgl on D3D12 with an RTX 4070 Ti.
+The test used Debian mpv 0.40.0 with `--vo=kitty --vo-kitty-use-shm=yes`
+and enabled remote image access only in the throwaway unprivileged guest.
+The [Kitty transport specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+uses a POSIX name. Only the command and encoded name travel through the PTY.
+The earlier PTY probe counted about 63 reads larger than 4096 bytes per
+1000 px frame. A 4 KiB hard limit per syscall would be an inaccurate
+model of this setup.
+
+The following medians are in microseconds. Read and conversion include
+the shared memory read. The packed prototype reads RGB without conversion.
+Upload covers the GL call and may exclude deferred work. Runs in each
+pair used fresh virtual machines. The old and packed builds ran in both
+orders, with the larger block run between the pairs.
+
+| Width | Path | Read and conversion | Upload | Seen / 240 | Open failures including padding |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1280 | 48 KiB to RGBA | 1112, 1122 | 443, 466 | 240, 239 | 2, 4 |
+| 1280 | Packed RGB texture | 1466, 462 | 1618, 1616 | 240, 240 | 3, 4 |
+| 1280 | 192 KiB to RGBA | 1076 | 450 | 240 | 3 |
+| 1920 | 48 KiB to RGBA | 2758, 2371 | 1308, 1445 | 214, 240 | 52, 2 |
+| 1920 | Packed RGB texture | 1211, 1464 | 3706, 3667 | 238, 232 | 4, 10 |
+| 1920 | 192 KiB to RGBA | 2819 | 1229 | 240 | 1 |
+
+Keep RGBA uploads. Packed textures increased GL submission time on this
+driver. Larger reads reduce the number of full or partial blocks for
+1920×1080 from 127 to 32 at the cost of 144 KiB more scratch space.
+The 1080p conversion time did not consistently improve. Opening a shared
+object cannot recover an earlier frame already overwritten by the sender.
+All the HD samples in this table missed the strict playback target.
+
+A further run without stage timing showed 240/240 at 720p and 232/240
+at 1080p, with six and 33 failed opens respectively, including padding.
+At 1000 px with timing enabled, median PTY read time fell from about
+12.6 ms for direct transfer to 6 µs for shared memory. The shared 60 fps
+run showed all counters but failed two opens. At 30 fps all 120 counters
+appeared without errors and passed the strict check.
+
+### Direct Kitty continuations
+
+When the receive buffer contains the entire `Gm=1;` header, 4096 Base64
+bytes and the two-byte terminator, decode the payload directly from the
+input slice. Strict Base64 validation excludes embedded control bytes.
+Incomplete, cancelled, expired and nonstandard chunks retain the usual APC
+parser. Size checks, RGB conversion and the final chunk still share the
+regular decoder.
+
+An optimized Rust harness replayed a 1024×540 RGB transfer with 540 APCs
+through the terminal parser. Each sample comprised 20 frames. The table
+gives the median of 11 samples per version in alternating order. This
+excludes PTY reads, rendering and presentation.
+
+| Bytes per parser input | Buffered (µs/frame) | Direct when complete (µs/frame) |
+| ---: | ---: | ---: |
+| 4095 | 987 | 936 |
+| 8192 | 646 | 587 |
+| 24576 | 608 | 511 |
+| 65536 | 594 | 482 |
+
+At 4095 bytes every chunk is split, so treat the small difference as
+noise. A short virgl check with stock mpv saw 230 then 233 of 240 frames
+at 1000 px, and 240 twice at 640 px. During a separate stream of 640×360
+images the p95 key-to-marker time was 47.60 then 42.22 ms. A build
+overlapped part of this check. Use the parser results to judge the local
+cost of copying.
+
+### Blank screens and short text
+
+Create default rows as a byte per column instead of eagerly allocating
+every cell. This applies to initial grids, alternate screens, reset and
+new rows on resize. A cut through a span still materializes the row.
+Plain rows skip trailing spaces during glyph drawing. Highlighting runs
+in the earlier passes, nonblank lines keep full-line shaping, and styled
+rows and history retain their normal paths.
+
+An optimized x86-64 Rust harness timed allocation and destruction of
+the row deque only. It alternated the two constructors over 11 batches
+of 100 grids per version. The figures exclude font and GPU setup, shell
+launch and display. Each full cell occupied 48 bytes on this build.
+
+| Columns × rows | Dense rows (µs) | Compact rows (µs) |
+| --- | ---: | ---: |
+| 100 × 37 | 56.78 | 0.95 |
+| 200 × 65 | 289.61 | 1.72 |
+| 384 × 108 | 1008.18 | 3.05 |
+
+A first rendering trial overlapped a build and missed one 640 px frame.
+The following pair ran on an otherwise idle host with virgl, the optimized
+Kitty parser in both builds, and the new renderer and compact initialization
+tested first. Render time covers CPU submission including uploads. Swap and
+flip waits are separate. The numbered clips ran for four seconds.
+
+| Stock mpv direct Kitty | Median render before (µs) | After (µs) | Frames before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 640 px at 60 fps | 264.5 | 105 | 240 | 240 |
+| 1000 px at 30 fps | 532 | 403 | 120 | 120 |
+| 1000 px at 60 fps | 457 | 286.5 | 233 | 231 |
+
+Both builds passed the first two clips. Neither passed the last. The PTY
+read stage still took about 12.6 ms per frame at 1000 px and 60 fps.
+Both showed all 120 scroll updates and matched the full redraw. ASCII
+burst times were 26.77 then 26.75 ms in before/after order. Median key
+latency was 20.61 then 20.74 ms, p95 was 23.73 then 22.32 ms. Listing
+10,000 files took 79.38 then 85.10 ms, with median process times of
+45.23 then 54.23 ms. A single pair cannot isolate the cause of this
+difference.
+
+A separate llvmpipe pair showed 54.89 and 55.66 ms for listing and
+18.52 and 18.77 ms for the ASCII burst. Japanese output took 18.88 and
+18.98 ms, emoji output 19.18 and 19.38 ms. Key p95 was 13.78 and 13.70 ms.
+Both builds showed all 120 scroll updates and matched the full redraw.
+The measurements support lower rendering cost on sparse screens. They
+do not demonstrate faster listings, typing or bulk output.
+
+The 43 standalone guest cases and 33 bcon application comparisons passed.
+Among 59 captures, 48 matched exactly and eight differed only within
+known variable regions. Two btop screens showed live data changes.
+The remaining rg capture showed the new argument in the fixture source.
+Replaying rg with the same fixture on the earlier binary matched exactly.
+
+### Reusing direct Kitty RGB storage
+
+Chunked RGB transfers can overwrite an equally sized, superseded pixel
+buffer. Each pane keeps at most one spare of up to 8 MiB, shared with
+the existing shared-memory path. Deleting images or clearing the last
+placement releases the spare. Direct input keeps its existing frame
+scheduling. Only complete received pixels count towards the output.
+Truncating the previous contents before padding ensures a short final
+chunk cannot expose stale pixels.
+
+An isolated optimized x86-64 Rust harness fed 3072 decoded bytes per
+chunk into the old and new RGB converters. It alternated the order over
+13 batches of 80 frames and kept the previous image alive. Median time
+per frame fell from 62 to 48 µs at 640×360, 157 to 121 µs at 1000×562
+and 884 to 488 µs at 1920×1080. The harness excludes PTY reads, Base64,
+GPU work and display timing.
+
+Two unprofiled virgl cycles per build used the same stock mpv clips
+and 100 key presses under 640×360 Kitty load. At 640 px all runs showed
+240/240 frames and passed. At 1000 px the original showed 233 frames
+twice and the candidate showed 232 twice. Key p95 was 42.41 and 42.04 ms
+before, 42.75 and 42.86 ms after. RSS after the second cycle was 96,780
+and 96,644 KiB respectively. The candidate used 4,128 KiB more immediately
+after the second 1000 px clip. Reuse can retain pixels longer.
+
+A separate profiled virgl pair at 60 fps reduced median RGB conversion
+from 325 to 249 µs at 720p and from 844.5 to 659 µs at 1080p.
+However, visible frames out of 240 went from 184 to 180 and 65 to 66,
+respectively. Neither size passed. The conversion savings justify reuse
+as a local optimization. These runs show no consistent improvement in
+playback or memory use.
+
+After adding cleanup on the last placement, a fresh virgl run measured
+256 µs at 720p and 579 µs at 1080p. It showed 206 and 73 of 240 frames
+with no Kitty errors. Both missed the 60 fps target. This was an unpaired
+verification run.
+
+A separate trial relayed direct Kitty output through the temporary
+scroll reader. Moving reads off the main thread shortened the measured
+read stage but delivered only 217 out of 240 frames at 1000 px. A
+concurrent build may have affected this exploratory run. Waiting for a
+page flip at direct RGB replacement boundaries also showed no clear gain
+at 227 frames versus 228. Neither trial changed the default reader.
+
+### Trials left out of the defaults
+
+- A 100 µs wait for short writes in the temporary PTY relay increased the
+  median time to show 10,000 ls entries from 56.06 to 56.87 ms over 22
+  listings per build. The child took 39.45 and 39.28 ms respectively.
+- Filtering repeated empty preedit clears on the IME worker in a combined
+  trial did not show an improvement. Median fcitx5 round trip was 0.50 ms
+  before and 0.52 ms with the prototype. Other builds ran concurrently,
+  so the small difference is inconclusive.
+- Replacing the screen shader with a framebuffer blit increased software
+  swap time from about 2.11 to 2.46 ms. Key-to-visible p95 was 13.63–14.42
+  ms with the shader and 16.42–17.39 ms with the blit. A virgl pair showed
+  120 and 118 scroll updates respectively.
+- A Cargo package override at optimization level 2 produced 7,120,416
+  bytes versus 6,500,992 for the reference release. Applying level 2 only
+  to the last rustc invocation produced 6,377,080 bytes and did not predict
+  the profile build. Size optimization at level z on selected dependencies
+  produced 6,528,072 bytes. Keep the existing release profile.
+- A one-off allocator trim returned about 2,060 KiB on llvmpipe and 380
+  KiB on virgl. This does not justify trimming on every command.
+
+### Virtual display capabilities
+
+On both QEMU devices a libdrm probe successfully tested the existing
+primary plane assignment with an atomic TEST_ONLY commit. A dumb buffer
+exported as a DMA-BUF imported on a second DRM file descriptor. The probe
+found one primary plane and no connector VRR capability property. It did
+not test an external producer, synchronization, zero-copy presentation,
+multi-plane scanout, physical input latency or adaptive refresh.
+
+## DRM scheduling and plane experiments
+
+The direct DRM backend in Gamescope and the
+DRM backend in Smithay are useful independently of their window protocols.
+The links pin the inspected revisions. They do not identify a particular
+SteamOS release.
+
+The [eight-trial checklist](roadmap.ja.md#10-drm-固有の最適化) tracks
+execution separately from adoption. The notes below group related designs.
+Run each prototype against the same baseline in both orders before combining
+changes. Record the backend, supported properties, sample counts, timing
+distributions, memory, visual checks and decision for each trial. Keep
+hardware-only checks open when a guest lacks the required capabilities.
+
+1. **Measure the presentation deadline.** [Gamescope's vblank timer](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/vblankmanager.cpp#L110-L235)
+   reacts quickly to expensive frames and decays the estimate on cheaper
+   ones. It models VRR separately. [Smithay's Anvil example](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/anvil/src/udev.rs#L1325-L1375)
+   illustrates the risk of waiting too long when a copy is needed.
+   In [bcon scanout](../src/drm/scanout.rs), retain flip sequence and
+   timestamp alongside submission and dispatch time. Verify the clock
+   domain before subtracting timestamps. The existing one-second deadline
+   detects a stuck flip. It cannot predict refresh. Under continuous load,
+   try preparing the next draw while the current flip is pending. Keep
+   isolated keys immediate. Measure missed refreshes, key p95/p99, motion
+   gaps, extra buffer memory and stale frames against the existing path.
+2. **Test buffer ownership before adding planes.** [Smithay's queue](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L2445-L2476)
+   separates queued work from pending scanout. Its [completion handler](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L2622-L2632)
+   promotes the pending frame and submits queued work. Try one replaceable
+   prepared state only where coalescing is legal. Preserve required image
+   frames, synchronized updates and input order. Test VT loss, late events
+   and modesets. Compare primary-only nonblocking atomic commits with the
+   current event-driven page flips first.
+3. **Reuse plane decisions.** Gamescope [invalidates failed layouts on modeset](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/Backends/DRMBackend.cpp#L2896-L2912)
+   and [records rejected configurations](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/Backends/DRMBackend.cpp#L3083-L3131).
+   Smithay [checks plane compatibility](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L695-L728)
+   before skipping a test. Start with one opaque, stationary video rectangle.
+   Check format, modifier, scaling, rotation, alpha and stacking. Keep the
+   terminal plane unchanged on video-only updates. On overlap with IME,
+   selection or text, fall back to GPU composition. A later option is
+   [Smithay's underlay technique](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L2199-L2248).
+4. **Separate transport from composition.** [mpv's DRM PRIME overlay](https://github.com/mpv-player/mpv/blob/55de5f1627c4a1b308fb08d420a34d09798a34ec/video/out/hwdec/hwdec_drmprime_overlay.c)
+   retains video frames across presentation. [Kitty shared memory](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+   supplies image bytes. A [DMA-BUF](https://docs.kernel.org/driver-api/dma-buf.html)
+   experiment needs a cooperating producer, format and layout metadata,
+   synchronization and a release signal. Count uploads and copies separately.
+   Keep the standard Kitty path for unmodified clients.
+5. **Validate VRR on a physical connector.** Check both connector capability
+   and CRTC support following the [KMS documentation](https://docs.kernel.org/gpu/drm-kms.html).
+   Compare fixed refresh and VRR with single keystrokes after idle, mouse
+   motion, scrolling and video. Check flicker and measure input to light.
+   The [Presto paper](https://www.yecl.org/publications/yun2017www.pdf)
+   motivates examining each synchronization boundary. Its mobile results
+   cannot predict bcon latency.
+
+### DRM trial results
+
+Only the framebuffer lifetime change went into the default rendering path.
+The release builds use the existing event-driven page flips. No tuning
+options were added. See the [guest probe instructions](../tests/automation/README.md#virtual-kms-tests).
+
+**Registration lifetime.** Each GBM surface buffer owns its DRM framebuffer
+registration through GBM user data. The displayed and pending frames keep
+their respective buffers locked. Recycling a buffer reuses the registration.
+Destroying the buffer removes it, so a recycled numeric handle cannot
+accidentally identify an unrelated buffer. A debug log count over scroll,
+IME, Kitty and Sixel dropped from 148 registrations to 2. Both runs
+retired 147 frames. The same process survived three VT round trips.
+After termination the guest framebuffer list contained only fbcon.
+
+**Release comparison.** Fresh virgl guests ran the original, candidate,
+candidate and original binaries in that order. There were 200 key samples
+per variant for each typing case and 22 runs per variant for each output
+case. The table pools samples. Percentiles use the sorted value at
+floor(p × N) with zero-based indexing. Host activity and guest scheduling
+vary. The small differences in elapsed time do not establish a speedup.
+
+| Measurement | Original | GBM reuse |
+| --- | ---: | ---: |
+| Key to visible, median / p95 / p99 (ms) | 20.91 / 23.95 / 27.58 | 21.02 / 23.73 / 25.56 |
+| Typing under load, median / p95 / p99 (ms) | 37.89 / 42.26 / 44.61 | 38.34 / 42.10 / 44.43 |
+| 10,000 files, median / p95 (ms) | 84.52 / 89.57 | 84.75 / 100.83 |
+| 10,000 lines, median / p95 (ms) | 26.05 / 30.26 | 26.48 / 29.01 |
+| Initial guest RSS (KiB) | 92,260 | 92,308 |
+| Scroll updates per run | 120, 120 | 120, 120 |
+| Stock mpv direct at terminal width, frames out of 240 | 232, 233 | 234, 235 |
+
+**Visual checks.** All 33 application cases passed. One initial mpv
+image switch differed in the top left 10×20 image cell, which showed a
+cursor and glyph. Four samples per switch across five repetitions on each
+build did not reproduce it. With the original comparison rules the repeat
+suite had 49 identical captures, eight with only known dynamic regions
+and two btop views reviewed separately. The transient remains unexplained.
+
+**Scheduling prototypes.** The temporary prediction used a decaying
+maximum of draw and submission cost, a 500 µs margin and the previous
+flip dispatch to limit the existing scroll batch deadline. In two
+llvmpipe runs per variant, loaded typing p95 went from 20.89 to 28.67 ms.
+All virtio sequences were zero. Keep the raw KMS timestamp and dispatch
+time separate and revisit timing on a clocked physical output.
+
+Preparing a scroll draw before the previous flip retired never triggered
+on llvmpipe, including in the combined prediction trial. In two virgl
+runs it triggered only two and five times. Loaded typing median moved
+from 36.86 to 30.79 ms, but p95 moved from 43.76 to 43.97 ms. The control
+showed 120 and 116 updates and the prototype 117 and 119. There is too
+little evidence to keep that scheduling change. These exploratory runs
+included tracing and some overlapped other work.
+
+**Isolated KMS experiments.** The probe alternates the test order and
+excludes the first two frames of each block. Each comparison below has
+48 samples per path. These are virtual driver observations. The test
+uses 1024×768 linear buffers and measures from the beginning of submission
+work to ioctl return and to page flip dispatch. The transfer cases also
+include producer signaling and filling the buffer.
+
+- On virtual KMS (VKMS), legacy flip and nonblocking atomic completion
+  medians were 16.64 and 16.63 ms. Passing an already signaled fence
+  gave 16.63 ms. No consistent improvement justified changing the default.
+  A separate cross-device check passed pending VKMS fences to virtio-gpu.
+- Rejecting an unsupported half-width overlay once reduced 100 identical
+  test commits to one per layout. The automatic KMS path now caches up to eight rejected regions.
+  A two-plane writeback test checked every pixel after three changes behind
+  a transparent rectangle and a return to primary-only display. Physical
+  overlay cost and real text/IME overlap remain open.
+- Both virtual drivers accepted a test-only VRR property update without
+  advertising a capable connector. Do not infer variable refresh from that.
+- Sharing two DMA-BUFs between a CPU producer and the display process
+  avoided a 3 MiB copy per frame. Median time through submission went
+  from 287 to 156.5 µs on virtio, 719 to 366.5 µs on virgl and 676 to
+  459.5 µs on VKMS. VKMS completion still took about 16.63 ms. The sender
+  uses inherited buffers and explicit release tokens. This does not
+  measure mpv, GPU decode or standard Kitty transport. A cooperating
+  player and buffer exchange protocol remain future work.
+
+## Short writes during scroll rendering
+
+[WezTerm's PTY reader](https://github.com/wez/wezterm/blob/20240203-110809-5046fc22/mux/src/lib.rs#L266-L329)
+forwards output through a socket pair to a parser thread. The
+[parser](https://github.com/wez/wezterm/blob/20240203-110809-5046fc22/mux/src/lib.rs#L138-L235)
+can group actions before delivering them. In bcon, parsing stays on the
+main thread so synchronized updates, response ordering and keyboard
+input keep the same boundaries.
+
+During an eligible single-pane scroll, four consecutive short PTY reads
+(under 2 KiB each) allow a temporary reader to take over the master.
+It combines immediately available bytes up to 64 KiB and forwards
+them through a bounded Unix socket. Only the reader can block on a full
+socket. The main thread continues to send input directly to the
+nonblocking PTY. A 50 ms quiet interval ends the reader without holding
+back any data. The main thread consumes the queued tail before resuming
+direct reads. A failed thread or socket setup leaves direct reads active.
+An always-on reader improved ls but cost time on large ASCII bursts in
+initial trials. This is why the switch depends on the write pattern.
+
+### Before and after
+
+Four sequential fresh QEMU/KVM guests ran
+`BCON_LISTING_TIMING=1 tests/automation/qemu/compare --term bcon --only listing burst flood scroll`
+with llvmpipe. The baseline already prefetched output between rendering
+stages. Each row gives medians in milliseconds. The calls column counts
+read-like calls across all terminal threads during the 11 listings.
+
+| Temporary reader | ls command | ls visible | ASCII burst visible | Parser reply | Calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 46.37 | 59.34 | 23.16 | 2.50 | 24671 |
+| On | 39.02 | 53.50 | 23.45 | 2.75 | 18038 |
+| On | 39.91 | 55.27 | 23.90 | 2.66 | 17883 |
+| Off | 48.31 | 63.26 | 24.13 | 2.38 | 25907 |
+
+Across 22 listings per build the command median fell from 47.19 to
+39.16 ms and the visible median from 62.09 to 54.34 ms. The command
+ranges were 44.29–53.48 and 33.55–43.60 ms. Median child CPU fell
+from 44.49 to 38.07 ms. Key to command stayed close at 1.87 and
+1.89 ms. The estimated interval after command completion grew from
+11.83 to 13.55 ms as the producer finished earlier. Final rows and
+history screenshots were byte-identical. All guests showed all 120
+paced updates.
+
+The ASCII burst medians were 23.96 and 23.68 ms, with maxima of
+25.51 and 36.16 ms. Parser reply medians were 2.44 and 2.71 ms on
+only six samples per variant. A follow-up ran `--only flood --cycles 12`
+on four fresh guests in on/off/off/on order. With 72 samples per build,
+median parser reply was 2.57 ms before and 2.59 ms after. Nearest-rank
+p95 went from 3.38 to 3.45 ms and maximum from 4.59 to 3.87 ms.
+No sample exceeded 5 ms. This is a parser test, so it leaves the
+visible ASCII burst outlier above unexplained.
+
+The guest scheduler and syscall probe from [the initial investigation](#where-listing-time-goes)
+was repeated after this change. Each of 11 commands still issued 10,000
+writes. Median total time inside writes fell from 37.34 to 31.74 ms,
+time asleep inside writes from 1.61 to 0.51 ms and scheduled time from
+35.28 to 31.06 ms. These traced runs include instrumentation and were
+taken separately. Both scheduling and work while running matter.
+
+### Six-terminal listing comparison
+
+A separate sequential run used
+`BCON_LISTING_TIMING=1 tests/automation/qemu/compare --bench`. Each
+terminal passed the final-row and history checks. All 11 listings per
+terminal showed intermediate output. These are medians in milliseconds,
+with a clock offset half range below 0.4 ms. Each column summarizes its
+own samples, so column medians need not sum to the last column.
+
+| Terminal | Key to command | Command | End to screen | Key to screen |
+| --- | ---: | ---: | ---: | ---: |
+| bcon | 1.90 | 38.17 | 13.98 | 55.52 |
+| Alacritty | 1.33 | 40.48 | 25.11 | 68.08 |
+| foot | 1.27 | 42.94 | 25.07 | 69.26 |
+| WezTerm | 1.40 | 42.61 | 27.03 | 71.62 |
+| Ghostty | 2.07 | 43.69 | 40.91 | 84.76 |
+| kitty | 1.39 | 42.62 | 36.65 | 85.78 |
+
+These results apply to this VM and this plain ls workload. bcon used
+the guest console and llvmpipe. The other clients ran under Weston.
+bcon led the command and visible intervals in this run. The gap to
+Alacritty on the command was only 2.31 ms. With synchronized updates
+bcon took 44.45 ms for the command and 56.69 ms to display it. The
+temporary reader only starts during ordinary scrolling.
+
+After testing the initial Mozc request, we reran just the listing
+case in reverse terminal order with the default IME settings. All six
+passed. Command and visible medians in milliseconds were Alacritty
+40.99 / 70.21, foot 41.39 / 65.39, Ghostty 49.08 / 90.97, WezTerm
+39.94 / 70.61, kitty 46.39 / 95.00 and bcon 39.69 / 58.67. The
+command lead over WezTerm was only 0.25 ms in this run. The measurement
+supports a faster bcon than the earlier build, with less evidence for
+a stable ordering among the fastest producers.
+
+bcon's separate 100-key visual latency test had a 13.32 ms median
+and 19.22 ms p95. During continuous scrolling key p95 was 26.03 ms
+and click p95 was 20.52 ms. Inspect each interval individually.
+Disabling fcitx5 in an isolated diagnostic reduced key-to-command
+from 1.92 to 1.20 ms. The normal benchmarks retain Japanese input.
+No key bypass or change to the user's shell or ls is required.
+
+### First key and warm input with fcitx5
+
+In the QEMU Japanese profile, fcitx5 sometimes loaded the Mozc add-on
+while the first Return was waiting for a reply. The guest daemon log
+reported load completion within 1 ms of the reply in two traced boots.
+The [fcitx5 preload timer](https://github.com/fcitx/fcitx5/blob/master/src/lib/fcitx/instance.cpp#L1523-L1547)
+can initiate this work after startup. With preloading disabled in a
+disposable guest, the first request took 0.60 ms but a subsequent request
+at the Japanese input switch took 233 ms.
+
+When the active fcitx5 group includes Mozc, bcon sends the read-only
+[configuration request](https://github.com/fcitx/fcitx5/blob/master/src/modules/dbus/dbusmodule.cpp#L390-L417)
+that makes compatible versions resolve the Mozc engine. bcon requests
+no reply. There is no synthetic keystroke or input method change.
+This shifts initialization work earlier and may increase CPU and memory
+use in the shared daemon. Group discovery runs after connection and
+fails quietly on unsupported controllers.
+
+Run `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only ime latency`
+on fresh boots. The table compares earlier builds with the request
+enabled and disabled. The current build selects it automatically.
+The first request here is the Return used to finish screen calibration.
+Its duration depends on the phase of daemon initialization. An earlier
+or later key can miss the stall even without preloading. Warm columns
+are medians for 100 further key presses. All times are milliseconds.
+
+| Early load | First fcitx5 call | Warm fcitx5 call | Queue | Send including IME |
+| --- | ---: | ---: | ---: | ---: |
+| On | 0.464 | 0.498 | 0.17 | 0.68 |
+| Off | 203.206 | 0.470 | 0.18 | 0.67 |
+| Off | 179.130 | 0.470 | 0.17 | 0.68 |
+| On | 0.536 | 0.458 | 0.16 | 0.67 |
+| On | 0.518 | 0.479 | 0.17 | 0.69 |
+
+All five IME cases passed. Preedit and conversion images were identical
+across boots. The warm input measurements show no consistent improvement.
+The request timer covers the D-Bus call. Send also includes key dispatch,
+thread wakeups and acceptance into the PTY input queue.
+
+With automatic group detection, three fresh boots of the Japanese
+profile recorded one preload request each. The first calls took 0.548,
+0.501 and 0.559 ms. All three preedit and conversion screenshots matched
+the earlier shared session. A guest with only keyboard-us in its active
+group recorded no preload request. With 300 warm keys the pooled fcitx5
+median was 0.492 ms, send 0.68 ms and visible response 13.37 ms
+(p95 18.97 ms). Adding `listing` and `BCON_LISTING_TIMING=1` gave
+33 listings with medians of 1.96 ms to command start, 37.89 ms for
+ls and 54.46 ms to the final frame. The group query runs on IME
+connection. No command start or exit hook is involved.
+
+### Avoiding redundant frames on ordinary keys
+
+With fcitx5 active, a plain English key can produce an empty candidate
+list after the key has been forwarded. Clearing an already empty overlay
+scheduled a frame before the PTY reply. A separate trace found one swap
+between the PTY write and the first output on every measured key.
+The renderer now invalidates the overlay only when there was something
+to clear. The physical key still goes through fcitx5.
+
+On December 13 we ran fresh QEMU/KVM guests with llvmpipe in updated,
+original, original, updated order. We used `BCON_LATENCY=1` and
+`BCON_LISTING_TIMING=1` with `--term bcon --only latency ime listing`.
+Both builds included automatic Mozc loading. The table pools 200 key
+presses per build in milliseconds.
+
+| Interval | Original median / p95 | Updated median / p95 |
+| --- | ---: | ---: |
+| fcitx5 call | 0.488 / 0.614 | 0.495 / 0.641 |
+| PTY write to output detection | 2.36 / 3.07 | 0.22 / 0.27 |
+| Output detection to draw start | 1.52 / 2.31 | 0.00 / 0.00 |
+| Guest input to page flip | 10.52 / 11.95 | 4.72 / 6.57 |
+| QMP input to visible color | 17.69 / 19.65 | 12.70 / 16.64 |
+
+The wait rounded to zero at 0.01 ms precision. Guest and host timers
+have different endpoints. Neither measures physical display latency.
+The final frame for a 10,000-entry listing took 53.69 and 53.31 ms
+respectively over 22 samples per build. Preedit and conversion screenshots
+matched across the four boots.
+
+We reversed the order for a second series, enabled frame timestamps
+and included `typing` and `click` during continuous scrolling. Each
+original boot presented 200 frames for 100 ordinary keys. Both updated
+boots presented 100. Over 200 samples per build the median key response
+during scrolling fell from 19.48 to 13.86 ms (p95 from 25.43 to 20.01 ms).
+Click medians were 14.31 and 13.98 ms. Click results varied between
+boots and do not establish a speedup. The QEMU profile suite checks
+the frame count independently of wall-clock performance.
+
+### Private IME scheduling experiment
+
+A private launcher can report success before fcitx5 owns its D-Bus
+name. Two early trials recorded just 53 and 54 calls per 100 presses
+during a connection retry. We discarded those trials. The background
+connector now waits for registration within its existing timeout.
+
+On December 13 we tested placing the private fcitx5, D-Bus daemon and
+bcon IME worker on one logical CPU in a prototype. Fresh QEMU/KVM
+guests with llvmpipe ran two series with early Mozc loading. We reversed
+the order of the settings in the second series. Each setting had 400
+warm key presses, 44 listings and 200 keys and clicks during scrolling.
+Times are pooled medians in milliseconds. Send includes the fcitx5 call.
+
+| Scheduling | fcitx5 | Send | Visible | Visible p95 | Key during scroll | Click during scroll | ls visible |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Normal | 0.478 | 0.66 | 13.80 | 19.11 | 19.13 | 14.68 | 53.97 |
+| Same CPU | 0.304 | 0.50 | 17.89 | 19.13 | 19.42 | 13.97 | 54.45 |
+
+The guest page flip stage had medians of 0.12 and 3.40 ms respectively.
+Visible times also include host frame polling. Faster dispatch did not
+translate into a faster visible response, so we dropped CPU pinning.
+Existing session daemons and commands keep their normal scheduling.
+
+## PTY reads and ls output
+
+The December 13 follow-up compared bcon with and without 24 KiB
+read-ahead in its existing 64 KiB buffer. The normal text parser still
+checks its deadline every 4 KiB. No additional wait is needed for a short
+read. The Kitty decoder can still request a full buffer. The design was
+informed by [foot 1.21.0](https://deb.debian.org/debian/pool/main/f/foot/foot_1.21.0.orig.tar.gz)
+(`terminal.c` and `config.c`). Its 24 KiB read size, loop limit and render
+timers are separate decisions. Only the read size carried over.
+
+Run the following on an otherwise idle host. The listing tests use
+10,000 filenames and check both the visible rows and scrollback.
+
+```sh
+tests/automation/qemu/compare --term bcon foot --only listing syncls buffered bdir burst typing click scroll --repeat 2 --reverse-even
+```
+
+This first comparison isolated read size before tuning scroll batching.
+Each row below used a fresh KVM guest. Durations are medians of 11
+samples in milliseconds. The drain test reads ls output in Python from a
+second PTY without rendering. The command interval ends when ls exits.
+The visible interval starts at key injection and ends at the observed
+final screen. Sync wraps the same ls in DEC mode 2026, leaving its
+stdout buffering alone. All sync runs had zero observed partial listings.
+
+| Read size | Drain | ls command | ls visible | Sync command | Sync visible | ASCII burst visible | Burst read calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 39.24 | 46.39 | 59.69 | 45.69 | 56.74 | 19.24 | 2623 |
+| 24 KiB | 39.26 | 51.01 | 68.41 | 44.69 | 57.89 | 19.26 | 1721 |
+| 24 KiB | 39.58 | 48.66 | 63.82 | 44.55 | 55.96 | 19.21 | 1773 |
+| 4 KiB | 39.65 | 49.40 | 64.99 | 44.95 | 59.13 | 23.30 | 2636 |
+
+The final column counts terminal process read-like syscalls across
+11 ASCII bursts. Read-ahead removed about a third of them. Loaded key
+p95 was 20.57 / 24.49 / 20.31 / 24.76 ms in the same order, click p95
+20.01 / 20.16 / 19.30 / 19.61 ms. All runs observed 120 of 120 paced
+updates. The results do not establish faster plain ls. Its writes are
+small enough that increasing the read ceiling rarely helps. The host
+GNU ls 9.7 trace for the same filenames counted 10,000 writes of 21 bytes
+on a PTY and four writes with `stdbuf -o64K`. The guest measurements
+include scheduling and PTY backpressure. The Python reader is a control
+with its own cost. The difference between the two medians cannot measure
+GPU time or the remaining optimization headroom.
+
+An initial experiment tried a ten-read limit and sub-millisecond waits
+using ppoll. The earlier 300 µs setting in the scroll experiment below
+had rounded up to 1 ms in poll. Neither a 500 µs settle interval with
+an 8.3 ms cap nor sleeping after small reads produced a consistent win.
+The poll timeout, maximum deadline and input priority remain unchanged.
+
+### Separating buffering from display updates
+
+Before the final batching change, a sequential six-terminal run yielded the following medians
+under QEMU/KVM with software rendering. bcon and foot both ran at
+100×37. Each case used 11 samples. All times are milliseconds.
+
+| Condition | bcon command | foot command | bcon visible | foot visible |
+| --- | ---: | ---: | ---: | ---: |
+| Separate PTY, Python reader | 38.66 | 39.40 | — | — |
+| Plain ls | 50.46 | 41.04 | 65.20 | 62.62 |
+| Same ls, synchronized updates | 44.02 | 42.85 | 58.47 | 61.60 |
+| 64 KiB buffering only | 14.70 | 13.33 | 25.99 | 33.78 |
+
+Both terminals showed intermediate rows in all 11 plain runs and none
+in the synchronized runs. With plain ls, bcon recorded 21,710 read-like
+calls and foot 22,583 over the 11 runs. A lower syscall count alone does
+not explain the faster producer on foot. Deferring presentation narrowed
+the guest command gap from 9.42 to 1.17 ms. This is consistent with
+rendering or presentation competing with the producer and PTY drain.
+It does not identify the exact stall. Changing the producer's write
+pattern had a larger effect than suppressing intermediate renders.
+Keep normal ls semantics and profile time away from PTY reads during
+frame submission to identify the source of backpressure.
+
+### Reading during scroll rendering
+
+The comparison worker starts ls directly from Python. On an interactive
+shell the shell launches ls after the shell's own exec has replaced the
+terminal's address space. Neither case copies bcon's heap on each ls.
+In a diagnostic KVM run, time to return from Popen was 0.52 ms on bcon
+and 0.58 ms on foot. Linux schedstat reported median runnable queue waits
+of 0.03 and 0.05 ms, respectively. Those samples give little reason to
+optimize fork for this workload.
+
+During single-pane text scrolling, make one nonblocking PTY read before
+drawing, one after pane rendering and one before swap, space permitting.
+Append to the existing 64 KiB buffer. Leave parsing and synchronized
+frame boundaries to the next event loop pass. Skip this path for input,
+expected echo, synchronized frames and images. Extending the batching
+deadline to 24–64 ms in separate trials reduced intermediate updates
+without a consistent advantage. Keep the existing deadline.
+
+Four fresh KVM guests ran `--only listing burst flood scroll` in the
+order shown below. Each timing is a median in milliseconds. Child CPU
+is the median of per-run user plus system time. Switches are voluntary
+context switches per child. Each guest ran 11 listings, 11 ASCII bursts
+and three parser reply probes.
+
+| Reads during rendering | ls command | Child CPU | Switches | ls visible | Burst visible | Parser reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 49.53 | 45.70 | 3 | 63.23 | 21.64 | 2.77 |
+| On | 45.79 | 43.53 | 2 | 58.26 | 19.08 | 2.66 |
+| On | 45.74 | 43.78 | 2 | 58.29 | 23.84 | 2.72 |
+| Off | 48.04 | 44.40 | 3 | 62.30 | 23.07 | 2.49 |
+
+Pooling 22 runs per build gave 48.54 → 45.79 ms to exit and
+62.39 → 58.28 ms to the final screen. All runs showed intermediate
+output. All four guests displayed 120 of 120 paced updates. The final
+listing and history screenshots matched byte for byte. Burst and parser
+results varied across guests. The switch counts are consistent with less
+backpressure but cannot show where or how long a write blocked.
+
+A separate sequential `--bench` run used QEMU/KVM with software
+rendering and Weston for desktop clients. Each terminal passed the
+listing and history checks, with partial listings observed in 11/11 runs.
+The following are medians in milliseconds. Different presentation paths
+and screen sampling affect visible times. These are guest results only.
+
+| Terminal | ls command | ls visible |
+| --- | ---: | ---: |
+| bcon | 46.12 | 58.23 |
+| foot | 42.33 | 65.57 |
+| WezTerm | 38.60 | 66.39 |
+| Alacritty | 44.03 | 66.95 |
+| Ghostty | 43.00 | 87.46 |
+| kitty | 45.12 | 91.73 |
+
+bcon displayed the final rows first but still had the longest command
+interval. Median child CPU was 43.62 ms on bcon and 41.37 ms on foot.
+Direct tracing of PTY write stalls remains open.
+
+### Where listing time goes
+
+The comparison uses the same Python worker on each PTY. A guest Linux
+trace with syscall entry and exit, process creation and exec events
+showed the following for one bcon run.
+
+```text
+bcon 824  →  /usr/bin/python3.13 853  →  vfork  →  exec /usr/bin/ls 926
+```
+
+Before the workload, bcon's RSS was 130,888 KiB and the worker's RSS
+was 15,540 KiB. The worker had no mapping of the bcon executable.
+The interval from vfork entry to the ls exec event was 0.40 ms.
+The corresponding foot and WezTerm samples took 0.42 and 0.51 ms.
+Each final traced ls made 10,000 writes of 21 bytes. Summing syscall
+entry-to-exit intervals gave 39.03 ms on bcon, 37.70 ms on foot and
+33.78 ms on WezTerm. These are individual traced runs with instrumentation
+overhead. They include CPU work and scheduling inside writes. Isolating
+time asleep on a full PTY still requires scheduler events.
+
+A second trace paired write entry and return with sched_switch and
+sched_wakeup. All 11 samples per terminal contained 10,000 writes.
+The table shows independent medians of per-command sums within writes.
+Scheduled time includes interrupts and tracing overhead. A sleeping
+task is counted until wakeup, then as runnable until switched back in.
+
+| Terminal | In write ms | Asleep ms | Runnable off CPU ms | Scheduled ms |
+| --- | ---: | ---: | ---: | ---: |
+| bcon | 37.343 | 1.605 | 0.012 | 35.279 |
+| foot | 37.385 | 0.000 | 0.021 | 36.957 |
+| WezTerm | 30.921 | 2.269 | 0.071 | 28.208 |
+
+Most time in write was spent scheduled. The order varied between runs
+and tracing adds overhead, so these figures cannot establish the cause
+of the entire command gap.
+
+To estimate the separate intervals on an otherwise idle host, run
+
+```sh
+BCON_LISTING_TIMING=1 tests/automation/qemu/compare --term bcon foot wezterm --only listing
+```
+
+The clocks are sampled over SSH outside the key timers. For each trial,
+align the command start to the host clock, add its elapsed time and
+compare the resulting end time with the first observed final rows.
+The command includes launch, PTY writes and waiting for exit. The final
+interval includes worker activity, presentation and QMP sampling. Each
+column below is a separate median of 11 paired observations from an
+initial diagnostic run. Column medians need not add up to the total.
+
+| Terminal | Key to command ms | Command ms | End to screen ms | Key to screen ms |
+| --- | ---: | ---: | ---: | ---: |
+| bcon | 1.96 | 46.10 | 12.07 | 59.93 |
+| foot | 1.30 | 44.13 | 20.16 | 68.84 |
+| WezTerm | 1.32 | 44.58 | 28.13 | 71.99 |
+
+The measured clock offset half ranges were under 0.5 ms. A shorter
+post-command interval outweighed bcon's longer command interval here.
+The comparison cannot attribute the difference to any one component
+of the display path. Retrying short PTY reads with spins, yields or
+brief polls did not reliably improve both intervals. Pinning the
+producer and reader to the same guest CPU raised command time to
+75.60 ms. Leave affinity and the scheduler policy unchanged.
+
+### Keeping the scroll deadline across short reads
+
+Read-ahead alone increased slow replies in the `flood` case. For the
+final build, start batching after three scrolled lines in a single pass
+or when more data is queued. A short trailing scroll keeps the original
+deadline. Unqueued single lines and pairs on an idle terminal take the
+immediate path. Input, expected echo, synchronized frames and images
+retain their previous handling. A quiet interval still ends the batch.
+
+The guest wrote 10,000 ASCII lines per sample and timed the cursor
+position reply. The earlier builds each ran nine cycles in one fresh
+guest and twelve in each of two others. The final build ran twelve
+cycles in each of three fresh guests. Each cycle contains three samples.
+Use `tests/automation/qemu/compare --term bcon --only flood --cycles 12`.
+
+| Build | Samples | Median ms | p95 ms | Over 5 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original 4 KiB | 99 | 2.67 | 4.22 | 3 |
+| Read-ahead only | 99 | 2.61 | 8.63 | 10 |
+| Read-ahead and scroll batching | 108 | 2.63 | 3.81 | 0 |
+
+These are short guest trials and measure processing through a reply.
+A final bcon-only `--bench` run measured plain ls at 47.90 ms to exit
+and 61.30 ms to visible completion, synchronized ls at 43.72 / 57.66 ms,
+and buffered ls at 14.53 / 27.92 ms. The separate PTY reader took
+39.59 ms. Visible ASCII, Japanese and emoji burst medians were 23.38,
+24.09 and 24.00 ms. The ASCII case counted 1,651 read-like calls.
+Loaded key and click p95 were 25.12 and 20.00 ms, and the host saw
+120/120 scroll updates. Plain ls remains within the previous range.
+The foot results above were collected in the earlier run.
+
+## Small scrolls and large bursts
+
+These December 13 follow-up runs over 3783edb supersede the earlier
+experimental default. bcon now allocates a spare RGBA8 framebuffer on the
+first eligible scroll when it costs at most 8 MiB (3 MiB at 1024×768).
+The renderer enforces this limit automatically. Once
+either the shift or the repaint exceeds a quarter of the rows, draw the
+whole screen. A rapid burst can cross that threshold before the first
+copy. The spare retains its margins across compatible frames. Changes to
+the layout or background invalidate them.
+
+The offscreen benchmark now compares 12 and 98 characters per row at
+three step sizes, including the final framebuffer blit and GL completion.
+It verifies the last frame against full redraw. These are host timings,
+independent of QEMU and physical scanout.
+
+| Renderer, 98 characters | Rows | Redraw p50 ms | Copy p50 ms | Circular texture p50 ms |
+| --- | ---: | ---: | ---: | ---: |
+| llvmpipe | 1 | 4.815 | 2.688 | 3.096 |
+| D3D12 RTX 4070 Ti | 1 | 0.422 | 0.368 | 0.315 |
+| D3D12 RTX 4070 Ti | 30 | 0.483 | 0.511 | 0.484 |
+
+For 12 characters, a one-row copy took 2.293 vs 2.323 ms on llvmpipe
+and 0.418 vs 0.404 ms on D3D12. A concurrent retest with several guests
+running measured 0.419 vs 0.467 ms for dense redraw vs copy on D3D12,
+and 2.486 vs 2.722 ms for sparse redraw vs copy on llvmpipe. The GPU
+advantage varies with load.
+The circular texture needs only one source image but splits presentation
+at the wrap point. Its results varied by backend, so it stays in the
+benchmark. The forced 30-row copy demonstrates why the live cutoff matters.
+
+Four QEMU runs alternated the setting to check the cost of enabling it.
+Times are milliseconds. All four observed 120 of 120 paced scroll updates.
+
+| Reuse | Key to 10k lines visible | ls -1 | Key p95 under load | Click p95 under load |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 24.62 | 70.32 | 26.85 | 28.09 |
+| On | 23.95 | 70.53 | 26.08 | 20.53 |
+| On | 25.48 | 67.38 | 26.13 | 21.59 |
+| Off | 25.12 | 69.73 | 25.64 | 21.62 |
+
+Three additional traced cycles recorded 120 guest retirements and 120
+observations each. The longest host poll gaps were 6.4–8.0 ms and the
+longest guest frame gaps were 20.2–21.9 ms. The earlier 101/120 sample
+remains unexplained. A guest retirement cannot establish photon latency.
+
+### Equal grid comparison
+
+Run the four-terminal command in the [automation guide](../tests/automation/README.md)
+with `--repeat 2 --reverse-even`. Both rounds used the same 1024×768
+virtual display, primary font and 100×37 grid. The virtual mode reports
+75 Hz. Weston runs outside the client startup and memory measurements.
+Rio uses software Vulkan. Each cell gives the two observations in run
+order. All durations are milliseconds. See the earlier trial below for
+the timing boundaries. Two runs cannot establish a reliable ranking for
+close results.
+
+| Metric | bcon | foot | Alacritty | Rio |
+| --- | ---: | ---: | ---: | ---: |
+| First marker | 602 / 614 | 229 / 232 | 303 / 330 | 425 / 466 |
+| Terminal PSS KiB | 124681 / 124594 | 6712 / 6733 | 94896 / 95010 | 85995 / 86232 |
+| ls -1 | 65.56 / 66.30 | 72.30 / 61.45 | 66.55 / 66.24 | 78.25 / 85.22 |
+| Key to 10k lines visible | 23.77 / 20.05 | 25.88 / 24.10 | 41.98 / 40.46 | 42.08 / 41.39 |
+| ANSI to cursor reply | 4.76 / 4.24 | 6.03 / 5.17 | 17.90 / 15.34 | 18.18 / 18.85 |
+| CJK to cursor reply | 11.94 / 4.23 | 12.76 / 11.99 | 14.92 / 18.07 | 25.83 / 30.98 |
+| Emoji to cursor reply | 6.77 / 5.53 | 8.49 / 9.10 | 19.31 / 17.76 | 24.66 / 29.29 |
+| Key p95 under load | 25.86 / 25.76 | 34.99 / 26.50 | 36.95 / 33.62 | 56.24 / 53.60 |
+| Click p95 under load | 27.79 / 20.87 | 29.75 / 32.30 | 36.71 / 36.92 | 55.64 / 59.24 |
+
+Separate 30 Hz Sixel preview trials measured input p95 of 23.89 / 24.03
+for bcon and 24.77 / 27.08 for foot. Other build and test work overlapped
+some trials. A traced bcon launch reached the main font at 5.98 ms and PTY
+at 7.08 ms. Input, fallback fonts and GBM completed concurrently at 213,
+217 and 223 ms. EGL was ready at 312 ms, the first pane at 455 ms, the
+screen blit at 483 ms and retirement at 520 ms. Device and graphics setup
+dominate this sample. A fast child launch alone cannot close the startup gap.
+
+### Six-terminal regression run
+
+A subsequent sequential `tests/automation/qemu/compare --bench` run used
+the same virtual display. The last ASCII capture now checks all 70 digits
+on every interior row. The harness parks the pointer outside the text
+before timing and omits the relative time label when a workload fails
+its display check. This run used the default terminal settings of the
+fixture. The first guest boot overlapped the tail of an application test.
+Durations below are milliseconds. Burst columns are key to visible marker,
+with 11 samples per median. Input columns are p95 during continuous output.
+
+| Terminal | Grid | ls -1 | bdir | ASCII | Japanese | Emoji | Key | Click | Observed / 120 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bcon | 100×37 | 63.72 | 29.40 | 20.01 | 24.11 | 24.69 | 25.77 | 25.89 | 120 |
+| foot | 100×37 | 64.45 | 35.58 | 24.43 | 40.71 | 30.15 | 31.38 | 31.46 | 120 |
+| Alacritty | 100×37 | 66.69 | 41.28 | 42.59 | 36.95 | difference | 32.30 | 33.69 | 120 |
+| kitty | 102×40 | 92.08 | 62.22 | 35.90 | 35.37 | difference | 56.46 | 56.51 | 81 |
+| Ghostty | 102×40 | 87.01 | 53.02 | 56.19 | 77.85 | 89.98 | 84.16 | 84.26 | 112 |
+| WezTerm | 100×39 | 70.29 | 43.37 | 73.01 | 71.03 | difference | 48.14 | 47.64 | 105 |
+
+For bcon, QMP observed partial output in all 11 plain listings, two of
+11 buffered listings and zero of 11 bdir listings. The final trial of
+each checked the filenames again after scrolling back. Marker observation
+counts can include host sampling effects. Results here describe the
+whole guest path and cannot establish bare-metal performance. The
+tightest race was plain ls. The order-reversed trial above shows why
+one run is insufficient for that comparison.
+
+### Processing and memory
+
+Thirty release processes per version measured 10,000 lines after the
+circular row change. Median ANSI time fell from 3.316 to 1.218 ms with
+shortcuts for complete common SGR sequences. CJK fell from 1.011 to
+0.731 ms with runtime SSSE3 dispatch on long ordinary wide runs.
+Short inputs, other CPUs and exceptional scalars retain scalar handling.
+Emoji mix went from 1.784 to 1.711 ms after narrowing variation checks.
+ASCII was 0.470 vs 0.468 ms. These isolate parsing and grid updates.
+
+Run `cargo test --release --locked --bin bcon bench_history_memory -- --ignored --nocapture`
+to search 20,000 history rows and shrink 100 columns to 80 without new
+wraps. Reading compact spans directly reduced search from 88.44 to 7.28 ms
+and preserving fitting rows reduced resize from 197.25 to 0.74 ms. RSS
+before search, after search, after resize and after clearing history went
+from 13336 / 111200 / 277720 / 277720 to 12928 / 16748 / 15280 / 15280 KiB.
+This process excludes GPU resources. Full reflow still expands logical
+lines. Defer page allocation changes until that case is profiled separately.
+
+A bounded eight-buffer PTY reader thread increased median time for 30,000
+mixed lines from 31.31 to 33.05 ms in eight alternating trials. A separate
+guest trial changed the read quantum from 4 to 16 KiB, the deadline from
+1 to 0.75 ms and the scroll wait cap from 12 to 8 ms. Plain ls fell from
+71.06 to 66.31 ms but visible burst time rose from 21.95 to 24.61 ms.
+Key p95 moved from 26.63 to 26.29 ms. Both observed 120 updates. Retain
+the existing scheduling policy pending a repeatable joint improvement.
+
+### Short playback retest
+
+The virgl guest used the RTX 4070 Ti through D3D12. These observations
+cover the four-second measured section at 60 fps. The strict check also
+requires clean Kitty transfers and zero mpv drops including the margins.
+
+| Kitty transfer | Observed | Gap p95 ms | mpv drops | Transfer errors | Strict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Stock direct, terminal width | 232/240 | 19.44 | 10 | 0 | fail |
+| Stock direct, 640×360 | 240/240 | 18.89 | 0 | 0 | pass |
+| Stock shared, terminal width | 240/240 | 18.49 | 0 | 1 | fail |
+| Patched shared, terminal width | 240/240 | 18.47 | 0 | 0 | pass |
+| Patched shared, 720p | 240/240 | 19.06 | 0 | 0 | pass |
+| Patched shared, 1080p | 240/240 | 19.40 | 1 | 0 | fail |
+
+The stock runs were isolated. The shared error was a failed shm_open.
+The patched rows use the test-only mpv ownership change in `check motion`.
+The stereo HDA check passed. With other QEMU tasks active, stock direct
+playback reached only 220/240 at terminal width and 229/240 at 640×360.
+A single successful run gives no sustained playback guarantee.
+
+## Circular screen rows and Wayland references
+
+On December 13, 2026 we tested local changes over 3783edb. The
+[development checklist](roadmap.ja.md) tracks follow-up work. Reproduce
+the guest comparison with the following command.
+
+```sh
+tests/automation/qemu/compare --term bcon foot alacritty --only listing buffered bdir mixed typing click scroll
+```
+
+Guests ran sequentially under QEMU/KVM with software rendering and a
+1024×768 display. bcon ran directly on DRM (100×37). Both Wayland clients
+ran under Weston (102×40). Desktop startup and compositor RSS are excluded.
+The first visible marker and terminal RSS are single observations per
+guest. RSS includes shared mappings and can include software GL overhead.
+
+| Metric | bcon 1.7.1 + changes | foot 1.21.0 | Alacritty 0.15.1 |
+| --- | ---: | ---: | ---: |
+| Launch to PTY worker, guest clock (ms) | 75.39 | 79.78 | 192.27 |
+| First marker, host clock including signaling and polling (ms) | 549.95 | 209.63 | 326.88 |
+| Terminal RSS (KiB) | 129872 | 12868 | 132972 |
+| ls -1 (ms) | 63.39 | 68.90 | 70.36 |
+| ls with 64 KiB buffering (ms) | 28.46 | 34.84 | 46.44 |
+| bdir -1 (ms) | 29.62 | 34.40 | 40.38 |
+| ANSI (ms) | 8.03 | 5.98 | 15.89 |
+| CJK (ms) | 3.98 | 12.28 | 18.30 |
+| Emoji mix (ms) | 11.21 | 10.23 | 17.64 |
+| Key to display p95 (ms) | 24.55 | 24.66 | 36.96 |
+| Click to display p95 (ms) | 20.29 | 25.56 | 37.19 |
+| Paced scroll updates observed | 120/120 | 120/120 | 120/120 |
+
+Listing times are medians of 11 runs to visible completion for 10,000
+files. All terminals showed intermediate rows on all 11 plain ls runs
+and none on the bdir runs. ANSI, CJK and emoji timings are medians of
+five 10,000-line writes through a cursor-position reply. These measure
+producer and terminal processing, excluding the wait for visible output.
+Input tests ran during about 3,700 lines/s of output. Refresh phase and
+host scheduling affect the results. These comparisons cannot isolate the
+cost of a compositor or predict physical display latency.
+
+### Isolating the row storage change
+
+The release-mode `bench_terminal_scroll` test feeds 4 KiB chunks into a
+100×37 terminal on the host without rendering. We alternated binary order
+across 40 pairs, pinned to CPU 8 with SHELL=/bin/true. Each value is the
+median time for the third batch of 10,000 lines in a fresh process.
+
+| Input | Contiguous rows (ms) | Circular rows (ms) |
+| --- | ---: | ---: |
+| Blank | 0.5983 | 0.3779 |
+| ASCII | 0.6921 | 0.4675 |
+| Japanese and ASCII | 1.3286 | 1.0320 |
+| Emoji mix | 2.5015 | 2.6497 |
+
+The emoji case regressed by 5.9% despite faster scrolling for the other
+three inputs. Profile short runs and per-cell row access before attributing
+the difference to a particular operation.
+
+### Mixed runs after circular storage
+
+The follow-up keeps one compact row borrowed while alternating between
+ordinary wide text, short emoji and printable ASCII. It updates the grid
+cursor and damage once for the group. Styled wide text, hyperlinks, insert
+mode, image placements and unsupported sequences retain the fallback.
+A fresh 40-pair comparison against the original contiguous version used
+the same host benchmark protocol.
+
+| Input | Original (ms) | Circular rows with mixed runs (ms) |
+| --- | ---: | ---: |
+| Blank | 0.5923 | 0.3638 |
+| ASCII | 0.6684 | 0.4569 |
+| Japanese and ASCII | 1.3081 | 0.9911 |
+| Emoji mix | 2.4755 | 1.7653 |
+
+This reverses the emoji regression in the parser benchmark. The comparison
+changes both storage and run handling, so it cannot isolate the cost of
+indexing the row deque.
+
+A five-sample QEMU run of the emoji mix had a 4.00 ms median and a
+single 80.54 ms outlier. In another guest, seven consecutive sets of
+five writes in the same terminal gave medians of 12.83, 4.56, 4.43,
+4.45, 4.30, 4.24 and 4.67 ms. The pooled median was 4.45 ms. The
+recheck overlapped an application test and build activity. The previous
+11.21 ms result is a separate run. Do not infer a display speedup or a
+new ranking from these cursor replies.
+
+### Startup stages
+
+Run `BCON_STARTUP_TIMING=1 tests/automation/qemu/compare --term bcon --only probe --repeat 3`.
+Add `--warm` to launch a second process in each guest. The table shows
+cumulative medians over three guests per condition. Guest timestamps
+come from one monotonic clock starting in main. The last row uses a
+separate host clock and includes signaling and sampling. The warm runs
+overlapped other work and followed the addition of the disabled scroll
+experiment. Use these observations to prioritize profiling.
+
+| Stage (ms) | First launch | Relaunch |
+| --- | ---: | ---: |
+| Main font ready | 6.79 | 5.90 |
+| PTY created | 7.90 | 7.39 |
+| GBM, input and fallback font workers joined | 231.36 | 79.06 |
+| EGL ready | 330.96 | 99.04 |
+| Initial modeset | 334.79 | 101.69 |
+| First content frame begins | 390.22 | 121.66 |
+| Rendering commands issued | 538.07 | 183.48 |
+| Frame retired | 540.32 | 189.59 |
+| Worker marker visible (host) | 576.21 | 223.32 |
+
+Measure the overlapping workers individually before changing their
+scheduling. The initial modeset accounts for little of the observed wait.
+
+### Initial scroll buffer experiment (historical)
+
+The first prototype enabled a second RGBA8 framebuffer allocated on
+demand (3 MiB at 1024×768, excluding driver overhead). Upward scrolling
+moves damage with rows, including edits between scrolls. Copying requires
+a single unrotated live pane, no tab bar, images, selection, copy mode or
+search, and no more than a quarter of the screen to repaint. Repaint
+color symbols at their new location to avoid changes in bitmap sampling.
+That prototype defaulted to one framebuffer.
+
+The offscreen benchmark uses 37 rows of 99 ASCII characters. It compares
+the last RGBA frame after 120 steps and times 100 frames after warmup,
+including a full destination clear, row copy, exposed region clear,
+glyph submission and GL completion. No DRM flip or host screen polling
+is included. The large step deliberately bypasses the live cutoff.
+Other guest tests were active during these measurements.
+
+| Renderer | Rows per step | Full p50 (ms) | Reuse p50 (ms) | Full p95 (ms) | Reuse p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 1 | 3.509 | 2.069 | 3.902 | 2.362 |
+| llvmpipe | 8 | 3.406 | 2.742 | 3.933 | 3.051 |
+| llvmpipe | 30 | 3.660 | 4.555 | 4.142 | 4.946 |
+| D3D12 RTX 4070 Ti | 1 | 0.540 | 0.488 | 0.668 | 0.590 |
+| D3D12 RTX 4070 Ti | 8 | 0.523 | 0.515 | 0.686 | 0.615 |
+| D3D12 RTX 4070 Ti | 30 | 0.534 | 0.603 | 0.663 | 0.770 |
+
+Both renderers matched the reference pixels at all three step sizes.
+An earlier prototype without the full destination clear saved more time
+on llvmpipe. Keep margin correctness in the benchmark when optimizing
+that clear. The first QEMU trial observed 101/120 paced updates with
+reuse and 120/120 without it. Three subsequent cycles per configuration
+observed 120/120 each. QMP polling alone cannot distinguish coalesced
+frames from missed samples. The follow-up above adds guest measurements.
+
+After repainting emoji rows, the QEMU application suite passed all 38
+operations with reuse enabled. The ucs-detect screen matched the default
+capture exactly, with zero width mismatches in 1,529 cases. Dynamic app
+screens can vary with the clock, cursor, process list and capture timing.
+The dedicated `tests/automation/qemu/check scroll` comparison matched all
+five checked frames and observed 120/120 updates in each mode. Three more
+cycles on the revised path also observed 120/120 each.
+
+### Display checks
+
+All 38 bcon guest operations passed, including composing hiragana at
+column 99, converting to kanji and checking the committed text. All 33
+common cases passed for bcon on both software rendering and virgl. The
+six-terminal functional comparison uses bcon fixture expectations, so
+differences on other clients require individual interpretation.
+
+Against the previous virgl run, 48 captures matched exactly, eight varied
+only in known dynamic areas and two live btop views were reviewed manually.
+The strict pixel check flagged one change in the Mozc conversion area.
+Visual review showed the caret at the start of the selected segment
+instead of a trailing block. The text was intact. Keep this area unmasked.
+
 ## December 12, 2026 experiment
 
 The before and after builds include local changes on top of 9f910b8.
@@ -637,8 +1837,9 @@ The [mpv 0.40.0 Kitty output](https://github.com/mpv-player/mpv/blob/v0.40.0/vid
 reuses one shared-memory name. An unclaimed object can be overwritten
 before the terminal opens it. The receiver cannot reconstruct those
 pixels later. The optional test build uses exclusive creation with a
-bounded wait for the previous name to disappear. bcon opens and unlinks
-the name before reading from the pinned descriptor. The test build
+bounded wait for the previous name to disappear. The receiver in these
+early trials unlinked the name before reading. The current implementation
+[unlinks after reading](#who-removes-the-shared-memory-name). The test build
 keeps zimg enabled for video conversion. It is a separate source build
 and has a different feature set from the distro binary.
 
@@ -650,10 +1851,10 @@ visible interval was 32.02 ms. Both failed the strict check. These two
 runs demonstrate the remaining risk in the stock path. They are not
 a controlled estimate of the performance effect of the patch alone.
 
-For exact-size uncompressed RGB, bcon reads 48 KiB blocks into a scratch
+For exact-size uncompressed RGB, bcon reads 192 KiB blocks into a scratch
 buffer and expands them into the final RGBA storage. Short reads fail.
-Range requests, compression and mismatched sizes follow the general
-decoder. One replaced buffer up to 8 MiB per pane can be retained for
+Nonzero offsets and compression use the general decoder. For raw images,
+the selected pixel count must match the declared layout. One replaced buffer up to 8 MiB per pane can be retained for
 reuse. A delete, registry reset or the next data transfer releases or
 consumes it. When the previous page flip is pending, a complete
 single-image frame can update an equal-size texture from a removed image.
@@ -677,7 +1878,1200 @@ right pulses started together at sample frames 24000, 72000, 120000 and
 168000. The observed offsets were +15.38, +11.56, +15.40 and +13.97 ms,
 within the ±50 ms guest test budget.
 
+### Shaping, interaction and short regression checks
+
+The renderer now consumes an indexed row of glyph IDs and cell spans. The
+cache key still includes every scalar and cell width. Packing each key
+element into a u32 allows a bulk hash. The shaper writes the segment
+directly to rustybuzz and resolves duplicate clusters in output order.
+A main-font atlas hit needs one lookup. The single-segment IME path
+borrows the preedit and the renderer maintains the texture byte total on
+insert and removal. A matching-size preupload that transfers ownership
+between image IDs leaves the total unchanged.
+
+In a local release comparison, both shapers processed the same 600 mixed
+100-column rows with the QEMU font. The old path included indexing its
+output by column, as the renderer previously did. All glyph IDs, spans
+and empty slots agreed. Four samples per implementation gave these ranges.
+
+| Working set | Before per row | After per row |
+| --- | ---: | ---: |
+| 32 repeating rows | 738–759 ns | 196–199 ns |
+| 600 rows cycling past both cache generations | 31.29–32.07 µs | 28.85–29.24 µs |
+
+These numbers exclude atlas lookup, GL, scanout and PTY time. Run
+`BCON_FONT=work/qemu/mono.ttf cargo test --release --locked --bin bcon bench_shaped_rows -- --ignored --nocapture`
+for a continuing check of the current implementation. It includes a
+300-row working set to exercise promotion between generations.
+
+A press reported to an application now waits for its output to trigger a
+redraw. Local selection still repaints on press and clears on release,
+including when the press and release straddle a frame. History scrolling
+at a boundary skips a redundant redraw. The QEMU test holds a single
+cell, checks its pixels and releases it with the PTY silent.
+
+The Rust suite passed 209 tests, plus a separate shaping run. The Python
+suite passed 24. KVM and llvmpipe passed the 43 interactive cases and
+two additional cases for tmux panes and a pre-encoded fastfetch Sixel logo.
+Unicode 18 width checks matched all 1,529 samples. In the 33-case
+functional run, 49 of 59 frames were identical to the previous baseline.
+Eight differed only in masked dynamic labels. Visual review of the two
+live btop frames found continuous panel edges and a clean filtered list.
+The rotation check compared 19 frames for each of three rotations against
+the upright guest. A rerun caught a partial prediction list during Mozc
+composition. The harness now checks for the complete inline reading and an aligned
+prediction window. Prior conversions can produce two or three suggestions.
+Both layouts are accepted. The rotation comparison still checks every
+pixel in the split-pane frames.
+
+The offscreen tests passed with llvmpipe and D3D12 on a GeForce RTX 4070 Ti.
+The virtio GPU provided no overlay or VRR-capable connector. VKMS passed
+four writeback checks. Both guests exercised atomic commits, explicit
+fences and PRIME. Physical trackpad response, VRR latency, panel scanout
+and direct video import still require appropriate hardware and a producer.
+
+#### Memory trial
+
+The first baseline guest reported 129,696 KiB RSS and 124,237 KiB PSS.
+RSS included 56,788 KiB of LLVM mappings, 13,224 KiB of graphics libraries,
+28,152 KiB of main heap and 1,116 KiB of font mappings. The heap includes
+driver allocations. A separate build tried one glibc malloc_trim call
+after first submission. RSS was 127,716 versus 130,112 KiB in a fresh
+control guest. The call occupied the main thread for 6.63 ms. The trial
+was dropped. It did not establish a sustained memory saving.
+
+#### Sequential guest checks
+
+After the functional runs, two fresh-guest pairs ran in opposite orders on
+KVM and llvmpipe. The first ran the full set of 11 workloads, candidate
+first. The second repeated startup, listing, idle typing and clicks during
+output, baseline first. The two values per cell follow pair order. Both
+binaries used the same startup and key tracing. An earlier exploratory
+run during development gave 60.52 and 63.36 ms for ls respectively and
+was excluded from these sequential pairs because a build overlapped.
+
+| Metric | Baseline | Candidate |
+| --- | ---: | ---: |
+| GNU ls, key to final listing (ms) | 56.26 / 55.63 | 54.61 / 54.12 |
+| GNU ls, guest process (ms) | 38.64 / 39.08 | 37.88 / 37.92 |
+| Idle key p50 (ms) | 12.71 / 12.55 | 12.77 / 12.66 |
+| Idle key p95 (ms) | 13.47 / 13.23 | 13.57 / 13.78 |
+| Click during output p50 (ms) | 13.83 / 13.66 | 13.61 / 13.73 |
+| Click during output p95 (ms) | 14.97 / 19.76 | 19.50 / 14.86 |
+| Startup to visible marker (ms) | 540.78 / 554.58 | 607.05 / 577.50 |
+| Startup RSS (KiB) | 129580 / 130112 | 129856 / 130148 |
+
+All 11 listings in each guest showed intermediate output. In the full
+pair the baseline and candidate respectively took 19.12 and 18.92 ms for
+the ASCII burst, 19.58 and 19.47 ms for Japanese and 19.16 and 19.31 ms
+for emoji. Both showed 120 scroll updates matching a full redraw. The
+candidate's key p95 during Kitty transfers rose from 14.49 to 18.82 ms.
+During Sixel previews it went from 13.67 to 13.59 ms. A separate pair
+repeated only the image loads in the opposite order. Kitty key p95 went
+from 18.82 to 14.24 ms, Sixel from 14.03 to 13.77 ms. Both guests sent
+59 Kitty images and 30 Sixel previews per second. The Kitty p95 change
+reversed direction, so neither a gain nor a regression is established.
+Startup was slower in both pairs. The measured reduction in CPU shaping
+cost does not establish a startup, input or resident memory improvement.
+
+The extra startup time was already present before the first frame began.
+Device and font initialization completed at 224.36 / 217.23 ms on the
+baseline and 281.14 / 239.90 ms on the candidate. From first frame start
+to retirement, the baseline took 149.11 / 150.57 ms and the candidate
+141.25 / 143.57 ms. Investigate device initialization separately before
+drawing conclusions about cold launch performance. In the 1000-pixel
+virgl playback guest, startup RSS was 92,224 KiB including 40,660 KiB of
+LLVM mappings. This excludes the host renderer.
+
+#### Stock mpv after the cache changes
+
+The player was unchanged. KVM used virgl on D3D12. Each transfer group
+ran in a fresh guest with video counters enabled. Strict success requires
+ordered display, timing within budget, no Kitty errors and no player
+drops including padding. These short samples do not establish a sustainable
+frame rate.
+
+| Transfer | Width | fps | Counters | Longest gap (ms) | Failed shm opens | Output drops | Strict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Direct | 640 | 60 | 240/240 | 19.51 | 0 | 0 | Pass |
+| Direct | 1000 | 30 | 120/120 | 37.02 | 0 | 0 | Pass |
+| Direct | 1000 | 60 | 238/240 | 24.00 | 0 | 2 | Fail |
+| Shared | 1000 | 30 | 120/120 | 35.95 | 0 | 0 | Pass |
+| Shared | 1000 | 60 | 240/240 | 19.05 | 1 | 0 | Fail |
+| Shared | 1280 | 60 | 240/240 | 26.04 | 2 | 0 | Fail |
+| Shared | 1920 | 60 | 197/240 | 622.55 | 40 | 1 | Fail |
+
+At 1920 pixels the observer itself went 622.54 ms between polls.
+The longest gap was between consecutive counters 35 and 36. The logs
+also show failed shared-memory opens, so the run had real transfer errors.
+A fresh 1080p-only guest without video timing counters showed 232/240,
+12 failed opens and one output drop. Its p95 visible interval was 20.63 ms
+and the longest observer interval was 119.96 ms. Stock 1080p60 remains
+unreliable in these trials. The receiver cannot recover a shared object
+already overwritten or removed by the producer.
+
+#### Who removes the shared-memory name?
+
+A guest-only diagnostic traced libc shm_open and shm_unlink in stock mpv
+0.40.0 and bcon, and mpv's Kitty notification writes to stdout. It recorded
+monotonic timestamps, return codes, errno and fstat inode numbers for the
+mpv Kitty name. Neither executable was rebuilt for this trace. Use these
+samples for event ordering only, since instrumentation can change timing.
+
+| Output at 60 fps | Notifications | Distinct inodes | Successful bcon unlinks | Successful mpv unlinks | bcon ENOENT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 pixels | 300 | 298 | 298 | 0 | 2 |
+| 1920 pixels | 299 | 296 | 296 | 0 | 3 |
+| 1920 pixels, repeat | 300 | 294 | 294 | 0 | 6 |
+
+Counts include padding. In the repeat run the last collision was isolated.
+mpv notified bcon about inode 186 and reopened it at +6.21 ms. bcon
+opened it at +7.69 ms, unlinked it at +7.71 ms and reached close at
++9.73 ms. mpv sent the next notification at +16.67 ms. bcon got ENOENT
+at +22.51 ms. The next mpv open created inode 187.
+
+In the first 1920-pixel run mpv published notification
+6 on inode 8. After 4.85 ms mpv reopened inode 8 for the next frame.
+After 6.95 ms bcon opened inode 8 for notification 6 and removed the name
+at 6.98 ms. At 8.53 ms mpv published notification 7 for the now unlinked
+object. bcon subsequently opened inode 9 for notification 7. With three
+reuses in total, the failures surfaced on notifications 14 through 16.
+This was a backlog of notifications for fewer objects. The trace does
+not establish which pixels had already been overwritten.
+
+The [Kitty transfer specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+requires the receiver to read, unlink and close the object. In the traces
+above bcon released the name immediately after validating the descriptor.
+A diagnostic variant deferred bcon's unlink until just before close, after
+reading the pixels. It still reproduced the collision. For example, mpv
+reopened inode 68 at +5.04 ms while bcon held it. bcon removed the name at
++5.16 ms, mpv sent the next notification at +16.65 ms and bcon got ENOENT
+at +16.81 ms. The delayed variant had nine reused objects and nine failed
+opens at 1920 pixels and four of each at 1000 pixels. Changing unlink
+order alone did not prevent the collision. These samples are too small
+to compare failure rates.
+
+bcon now follows the specified order for both the packed RGB path and
+general range reads. Validation failures leave the name alone. A failed
+read after validation still triggers cleanup. A producer can move the
+original to another name without reducing its link count to zero.
+After the read, bcon checks the link count and reopens the name to
+compare device and inode with the original descriptor. It skips cleanup
+if the name is missing, cannot be checked or now refers to another
+object. Replacement between this check and unlink remains possible.
+Reusing the same inode also remains indistinguishable from the original
+transfer. The traces below predate the extra identity check.
+
+A follow-up trace of the updated release build checked the read byte
+count and the order of reads, unlink and close for each successful open.
+All 142 transfers at 1000×562 and all 289 at 1920×1080 followed that
+order, including padding. In these instrumented runs, mpv reused the
+same inode eight and ten times respectively. The corresponding opens
+failed with ENOENT eight and ten times. Per-read logging affects timing.
+
+Without the diagnostic library, stock mpv at 1000 pixels showed 114/120
+counters at 30 fps and 235/240 at 60 fps. There were eight and six failed
+opens respectively. Both failed the strict check. The earlier 30 fps
+pass did not reproduce with the revised order.
+
+An unconditional retry can consume another frame under the same name.
+Reliable transfer needs a distinct
+object for each outstanding notification or producer-side synchronization.
+
+### Direct drawing and input under load
+
+A single pane can draw its first frame straight to the back buffer. The
+renderer allocates a retained RGBA buffer on demand. A short prompt
+with at most four occupied rows can keep using direct drawing. Expanded
+rows count as occupied even when they look blank. A transition back to
+partial updates repaints the entire cached frame first. Split panes
+continue to share the retained frame. At 1024×768 this defers a 3 MiB
+color buffer. The allocation can still occur later in a busy session.
+
+Compact ASCII rows with no selection or search highlight use shaped
+glyphs with a shared color calculation. Missing glyphs resume the usual
+fallback path at the first unresolved column. Keyboard repeats use
+inline storage for short strings. IME replies go directly through the
+channel iterator, and decimal mouse reports use a stack buffer.
+
+Two attempts to reduce PTY reads added a pause in the scroll reader.
+Waiting after a batch took 58.70 ms for the visible listing. Waiting
+after each short read cut the read count from 16,946 to 4,227 across
+11 listings, but the command median rose from 40.40 to 55.38 ms and
+the visible median from 55.60 to 67.59 ms. Neither wait is enabled.
+
+A separate trial used a 400 µs quiet interval with ppoll and switched to
+direct drawing when over three quarters of the rows were dirty. The
+visible listing took 53.46 ms against 53.01 ms in the preceding trial.
+Click p95 rose from 19.48 to 20.68 ms. The trial was dropped.
+
+In the exploratory full run, all 120 scroll updates were observed and
+the last screen matched a full redraw. Comparing before and after at
+1024×768 gave identical screenshots for the final listing, its history,
+ASCII and Japanese bursts, both preview colors for each image protocol,
+Mozc preedit and conversion. The emoji burst differed in 24 pixels by
+at most one level per RGB channel. No test tolerance was changed.
+
+#### Repeated short runs
+
+Use release builds, KVM and fresh guests. Run the following once per
+build in each order. Add `--virgl` for the separate accelerated pair.
+
+```sh
+BCON_STARTUP_TIMING=1 BCON_LATENCY=1 BCON_LISTING_TIMING=1 \
+  tests/automation/qemu/compare --term bcon --only listing latency click kittyload preview
+BCON_LISTING_TIMING=1 tests/automation/qemu/compare --term foot --only listing
+```
+
+Each listing value is the median of 11 line-buffered GNU ls commands in a
+directory with 10,000 files. Each input case has 100 samples. The host
+times input through the first QMP capture showing the response. These
+numbers include capture overhead. The render, swap and flip measurements
+come from the guest. Each stage has its own median. A faster draw can
+leave more time waiting for the next flip.
+
+The llvmpipe pairs ran candidate then baseline, followed by baseline then
+candidate. The two values in each cell follow pair order. The virgl
+pair ran baseline first. Compare builds within a renderer. The host
+capture and flip costs differ substantially between the two setups.
+
+| Metric | llvmpipe before | llvmpipe after | virgl before | virgl after |
+| --- | ---: | ---: | ---: | ---: |
+| Launch to marker (ms) | 629.98 / 568.59 | 466.18 / 502.52 | 498.81 | 420.72 |
+| First frame start to retirement (ms) | 155.78 / 154.3 | 88.32 / 84.23 | 109.9 | 60.27 |
+| Initial RSS (KiB) | 130084 / 129744 | 125944 / 125772 | 91900 | 91708 |
+| Initial PSS (KiB) | 124564 / 124218 | 120459 / 120223 | 86153 | 86242 |
+| Key to visible ls (ms) | 53.69 / 53.58 | 54.25 / 53.2 | 84.17 | 84.93 |
+| Guest ls duration (ms) | 37.61 / 37.73 | 38.95 / 38.16 | 55.59 | 57.19 |
+| Idle key p50 (ms) | 12.55 / 12.09 | 12.49 / 12.53 | 20.66 | 20.45 |
+| Idle key p95 (ms) | 13.3 / 12.69 | 13.77 / 13.29 | 23.48 | 22.9 |
+| Click under output p50 (ms) | 13.56 / 13.64 | 13.59 / 13.5 | 37.19 | 37.28 |
+| Click under output p95 (ms) | 19.46 / 19.07 | 19.16 / 19.54 | 41.24 | 39.53 |
+| Key during Kitty p95 (ms) | 18.14 / 14.4 | 18.4 / 13.83 | 41.95 | 42.51 |
+| Key during Sixel p95 (ms) | 13.79 / 13.51 | 17.25 / 13.52 | 32.73 | 34.04 |
+| Guest key to PTY (ms) | 0.69 / 0.635 | 0.66 / 0.67 | 0.775 | 0.805 |
+| Guest key render (ms) | 0.53 / 0.53 | 0.21 / 0.2 | 0.13 | 0.12 |
+| Guest key swap (ms) | 2.02 / 2.02 | 1.465 / 1.46 | 0.17 | 0.17 |
+| Guest key flip wait (ms) | 1.05 / 0.91 | 1.92 / 2.0 | 11.39 | 11.085 |
+| Guest key total (ms) | 4.725 / 4.48 | 4.67 / 4.71 | 12.995 | 12.685 |
+
+The first frame retired 67–70 ms sooner after drawing started on
+llvmpipe. The startup marker includes device initialization, which varied
+between runs. The llvmpipe heap and driver together still account for
+substantial memory. LLVM mappings alone contributed 56,788 KiB RSS.
+The historical `fbo` startup marker now precedes any retained frame
+allocation.
+
+A separate Weston/foot guest took 44.65 ms for the command and 69.26 ms
+through the final QMP listing. All guests showed intermediate results
+in 11/11 trials. Both llvmpipe builds beat that foot sample, with no
+repeatable improvement over the baseline or result below 50 ms.
+
+In both llvmpipe pairs faster rendering and swap left a longer wait for
+the flip. Idle key and click latency showed no consistent gain. Clicks
+over 16.67 ms fell from 10 and 19 to 9 and 14 per 100 during scrolling,
+but p95 moved in opposite directions. For each build, 6 and 2 keys per
+100 exceeded that interval during Kitty transfer. During Sixel previews
+the counts rose from 1 and 0 to 11 and 2. Preview rates were 30/s and
+Kitty rates were 59/s in all four runs. The counts describe host
+observations including screen capture. They do not measure missed
+hardware refreshes. Keep testing the tail during image transfer.
+
+The virgl guest spent about 11 ms in flip wait for idle keys in both
+builds. Initial RSS differed by 192 KiB and PSS increased by 89 KiB.
+Only the startup timing showed a substantial gain in this pair.
+The GPU allocations on the host are outside the guest memory figures.
+
+An extra llvmpipe pair ran just idle keys and Sixel. Sixel p95 came to
+13.78 ms before and 14.03 ms after. The candidate took 631.18 ms to
+reach the marker, against 576.93 ms before. Its GBM setup finished
+at 338.34 ms against 206.15 ms. Drawing the first frame still took
+94.92 ms against 146.34 ms. Startup to a visible marker can regress
+even when the first frame itself costs less.
+
+#### Color glyph check
+
+The paired figures above precede a rendering correction. The strict
+application comparison found one changed pixel in the Unicode screen.
+The green component at (13, 80) dropped from 209 to 208 on a scaled
+emoji. Text screens with color symbols now keep using the retained
+target. This reuses the scroll renderer's check for both compact and
+expanded rows.
+
+After the correction the llvmpipe run passed all 45 interaction cases,
+33 functional cases and the rotation checks. Of 59 application captures,
+49 matched exactly and eight changed only inside the existing dynamic
+regions. Visual review of the two btop captures found intact borders
+and no stale process rows after filtering. The emoji burst now matched
+the original pixel for pixel, as did the other two bursts, listing,
+history, Mozc preedit and conversion, scroll and full redraw. All 120
+paced scroll updates were visible. Rust passed 212 tests with eight
+ignored and Python passed 24. The llvmpipe, D3D12 and seat checks ran
+before the color glyph correction.
+
+The final single guest took 478.28 ms to the startup marker and
+83.31 ms from first draw to retirement. RSS was 125,648 KiB and PSS
+120,131 KiB. The visible listing took 54.22 ms including 38.93 ms for
+the command, with intermediate output in all 11 trials. The 10,000-line
+ASCII, Japanese and emoji bursts took 17.69, 18.82 and 18.80 ms.
+Idle key p50/p95 was 12.64/13.30 ms and the guest key total was 4.67 ms.
+Click p50/p95 under output was 13.83/14.87 ms. Key p95 was 19.49 ms
+while scrolling, 18.09 ms during Kitty transfer and 13.30 ms during
+Sixel previews. A single lower click p95 cannot establish a lasting
+reduction in jitter.
+
+### Image transfers, application interaction and virtual planes
+
+The December 13 follow-up exercised a KVM guest with a 100×37 grid.
+Use `tests/automation/qemu/test` for the 46 standard interactions and
+`tests/automation/qemu/test --only kitty-shm` for the separate named
+transfer test. Only the latter needs the guest's remote Kitty permission.
+The harness creates and discards its own disk overlay.
+
+The application checks cover the last entry and return to the top in a
+61-entry Yazi directory, staging and unstaging in lazygit, filtering and
+restoring the btop process list, and commands in both Zellij and tmux
+panes. Continuous divider checks and empty regions catch broken lines
+and stale content. The media checks exercise scaled color bars, image
+order, margins, navigation and cleanup. Mozc selects two flags on the
+second candidate page and commits the two regional indicators of the
+Japanese flag. Run this case after the split tests because Mozc can
+add the flag to later predictions.
+
+All 46 standard interactions and 33 release functional cases passed.
+Of 59 functional captures, 49 matched exactly and eight changed inside
+existing dynamic regions. The two btop captures showed intact borders
+and the old process list cleared after filtering. A changed line number
+in rg exposed a new import above the function used by the fixture.
+Moving the import into the case restored the original line number.
+The application comparison masks are unchanged. The rotation suite
+matched 24 captures per orientation at 90, 180 and 270 degrees against
+the upright guest. As for the existing apple glyphs, individual flag
+bitmaps allow one level of rounding per channel. Candidate labels and
+all three video captures require exact pixels. A negative test checks
+that changes between flags or outside the glyphs fail. Rust passed 212
+tests with eight ignored. Python passed 30.
+
+#### Packed RGB conversion
+
+On x86-64 with AVX2, each pair of 12-byte RGB groups is expanded by a
+single lane-local shuffle and alpha fill. The unaligned load starts four
+bytes before the pair to place the group boundary at byte 16. One or
+two SSSE3 groups handle the prefix and scalar code handles the end.
+Other CPUs retain the earlier paths. Release size increased by 456 bytes.
+
+A local Rust harness at size optimization level `s` alternated the two
+converters over the same 1920×1080 frame. Each of three runs used four
+warmups and 120 measured frames per implementation. With 3 KiB input
+chunks the median went from 278–281 to 178–182 µs. With 192 KiB blocks
+it went from 224–225 to 140–143 µs. This isolates conversion with the
+output already allocated.
+
+Four fresh virgl guests ran stock mpv with `BCON_VIDEO_TIMING=1` and
+`--only play60 shm60`, in baseline, candidate, candidate, baseline order.
+Each clip contained 240 numbered frames at a width of 1000 pixels.
+The conversion stage includes reads from the shared object for SHM.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Direct conversion median (µs) | 195 / 191 | 173 / 180 |
+| Direct PTY read median (µs) | 12536 / 12498 | 12615 / 12504 |
+| Direct frames observed | 235 / 234 | 233 / 234 |
+| SHM conversion median (µs) | 387 / 367 | 379 / 364 |
+| SHM frames observed | 234 / 235 | 238 / 232 |
+| SHM open errors including padding | 10 / 7 | 5 / 10 |
+
+The local speedup did not translate into a repeatable increase in
+presented frames. In the separate recovery check the sender removed
+one object before sending its name. The guest logged the expected open
+failure, displayed the next image with reversed colors, unlinked both
+successfully read objects and cleared the image on exit.
+
+#### Strict playback and DRM readback
+
+Two `tests/automation/qemu/check motion` runs bracketed the change. Both
+passed the 640×360 direct cases with and without stereo audio. The
+1000-pixel direct case showed 232 then 236 frames. The test-only mpv
+ownership fix passed shared playback at 1000 pixels and 720p. At 1080p
+both runs showed 240/240 frames with one player drop including padding.
+The strict check failed both times. The production player was unchanged.
+
+With stock mpv and shared memory, a separate pair at 720p showed
+227 then 230 frames with 23 then 15 open failures including padding.
+At 1080p it showed 238 then 232 with five then nine open failures.
+All four clips exited normally. None passed the strict test.
+
+The final llvmpipe guest reached the startup marker in 467.31 ms at
+126,692 KiB RSS. The visible listing took 54.62 ms and all 11 samples
+showed intermediate output. Idle key p50/p95 was 12.79/13.67 ms,
+and click p50/p95 during scrolling was 13.89/19.62 ms. Key p95 was
+14.28 ms during Kitty transfers and 13.67 ms during Sixel previews.
+ASCII, Japanese and emoji bursts took 18.46, 18.08 and 18.79 ms.
+All 120 paced scroll updates were observed and the final screen matched
+a full redraw. These are single-guest regression checks.
+
+Two fresh VKMS guests each passed the four original layer captures and
+11 more full-frame checks with a separate producer and two PRIME buffers.
+The probe cycles through direct display, video over a background, video
+under a foreground strip and removal. It verifies a CPU-composed,
+half-width, 180-degree fallback after a rejected scaling request. Leaving
+the writeback connector active across captures produced intermittent
+fence timeouts. Restoring the virtual output after each writeback resolved
+the failures in both reruns. These checks validate the probe and virtual
+driver. They do not enable overlay promotion in bcon or provide a
+DMA-BUF transport for Kitty clients.
+
+Both virtio and VKMS accepted a VRR test commit without advertising a
+VRR-capable connector. Physical refresh behavior, power, input-to-light
+latency, actual hardware planes and end-to-end DMA-BUF video remain
+unverified.
+
+### Automatic KMS image presentation
+
+bcon checks the active CRTC, connector and planes after modesetting. The
+ordinary fixed-refresh text path keeps its page flip. A native-size image
+covering at least a quarter of the display can use one of three layouts.
+
+- On an empty black canvas bcon writes the image and black margins to
+  the primary plane and skips GL rendering and the EGL swap.
+- For a foreground image on a text screen the terminal stays on the
+  primary plane. A free XRGB overlay carries the image.
+- For a background image the primary plane carries the video. An ARGB
+  overlay carries the terminal with a transparent window over the picture.
+  This path requires blank rows across the image and its adjacent rows.
+
+Rotation, cropping, scaling, transparent pixels, multiple placements,
+a visible text cursor, selection, IME, notifications, screenshots and
+split panes keep GPU composition. A changed assignment goes through
+`TEST_ONLY` before a nonblocking atomic commit. Failed promotion keeps
+the previous frame visible until the complete composition is ready.
+Invalid layouts are cached in a bounded list until eviction or display reset.
+When supported, a sync file exported from the EGL buffer provides the input
+fence and KMS returns a release fence. Normal retirement uses the flip
+event. After a timeout a signaled release fence confirms completion.
+Otherwise the image buffers stay locked until a recovery modeset.
+
+The two reusable buffers belong to bcon. Each is a linear DRM buffer
+exported as a DMA-BUF and mapped with CPU write synchronization. At
+1024×768 the pair takes 6 MiB with a 4096-byte stride. The allocation
+limit per buffer is 4096×2160 pixels, with a separate stride bound.
+The CPU still copies RGBA pixels to the scanout buffer and exchanges red
+and blue channels. The AVX2 implementation checks opacity in the same pass.
+Stock mpv continues to use Kitty PTY or shared memory. The terminal does
+not accept client-provided DMA-BUF descriptors.
+
+VRR requires both an advertised capable connector and a writable CRTC
+property accepted by the driver. bcon restores the previous property on
+display reset, VT release and normal shutdown. The virtual devices have
+no capable connector. The VKMS unit test injects the CRTC property after
+checking this guard, then reads it back after enabling and restoring it.
+Physical refresh, input-to-light latency and flicker still need a real
+panel. Plane bandwidth and the combined EGL and hardware overlay result
+also need hardware checks.
+
+The QEMU `planes` case verifies two direct frames, text above the picture,
+alpha fallback and deletion. The logs must show both direct scanout and
+a return to GL. The VKMS run exercises bcon's actual buffer allocation,
+atomic plane assignments, rejection of an invalid source rectangle,
+fences and cleanup. The separate C readback probe checks composited
+pixels across plane changes and a second process sharing PRIME buffers.
+
+In a host microbenchmark (1000×562 opaque pixels, 4096-byte destination
+stride, 300 copies per round), the scalar channel exchange took 314–316 µs
+per frame and the AVX2 pass took 40–42 µs. This excludes DRM and video
+decoding. The release binary grew by about 34 KiB.
+
+A KVM guest with virgl on the RTX 4070 Ti ran stock mpv 0.40.0 with
+1000×562 Kitty output. Two fresh guests per build sampled numbered frames
+at SDL swap time. Each clip contained 240 measured frames at 60 fps.
+
+| Transfer | Previous GL counts | Direct scanout counts | Previous gap p95 (ms) | Direct gap p95 (ms) |
+| --- | --- | --- | --- | --- |
+| Kitty PTY | 235, 237 | 235, 230 | 19.47, 19.01 | 19.47, 20.50 |
+| Kitty shared memory | 230, 237 | 234, 236 | 20.05, 18.15 | 20.01, 19.04 |
+
+A separate instrumented run measured median render plus submission
+time of 386 → 340 µs for PTY and 388 → 301 µs for shared memory.
+Median time from submission to processing the virtual flip event fell
+from 11.72 to 0.18 ms and from 11.09 to 0.16 ms respectively. Virtual
+flip events do not measure physical scanout. The PTY samples show
+slightly fewer visible frames despite the shorter submission time.
+Shared memory still saw missing names in both builds. Playback continued.
+These observations do not establish smoother playback or sustained 60 fps.
+
+Repeating the instrumented comparison on llvmpipe in reverse order
+showed a larger saving in render plus submission time. The median fell
+from 4045 to 412 µs for PTY and from 3174.5 to 303.5 µs for shared
+memory. Display polling saw 238 → 239 and 224 → 225 frames respectively.
+The shared-memory runs logged 22 and 21 missing objects. These are single
+runs. The guest uses a different capture method from virgl, so compare
+only within each renderer.
+
+The interaction suite passed 47 cases. The focused `planes` rerun also
+checked a subtitle in front of and behind the image and its reappearance
+after deletion. Corrupting each of the eight screenshots caused the
+corresponding check to fail. All four rotations passed. The 33 functional
+cases passed. Against the earlier image set, 46 screenshots matched
+exactly, eight differed only in allowed areas and two showed live btop
+data. The strict comparator flagged three Doom Emacs screenshots. Visual
+inspection found changes to the presence or order of the WK indicator
+on the mode lines. The comparison masks were left unchanged.
+
+### AArch64 NEON
+
+On AArch64, bcon checks NEON availability before entering the vector
+helpers. RGB expansion and DRM channel exchange process 16 pixels per
+block. The latter checks every alpha byte before accepting a frame.
+The grid skips blocks of 16 printable ASCII bytes and decodes groups
+of eight ordinary double-width characters. A group containing malformed
+UTF-8 or a scalar requiring special treatment stays untouched for the
+existing decoder. Short tails use the same fallback. The existing
+`base64-simd` dependency already dispatches to NEON for Kitty payloads.
+
+The AArch64 Linux test build passed `cargo check`. A standalone test
+binary under QEMU user emulation (Cortex-A53) checked unaligned and
+truncated image buffers, channel order, alpha lanes, printable prefixes,
+Japanese text, invalid UTF-8 and combining marks. This validates the
+kernels. Full display integration and speed on ARM Linux remain to be
+measured. See the [native ARM checks](../tests/automation/README.md#native-aarch64-linux).
+
+### Reusing DRM state and scanning terminal payloads
+
+[Gamescope's layout rejection cache](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/Backends/DRMBackend.cpp#L3119-L3129)
+distinguishes invalid layouts from temporary commit failures. bcon now
+remembers up to eight distinct regions rejected with `EINVAL` by
+`TEST_ONLY`. A modeset or VT reset discards the cache. Allocation and
+submission failures have a 100 ms retry delay for the same region.
+The previous implementation could disable an otherwise valid layout
+until the next modeset after one busy commit.
+
+[Smithay's framebuffer cache](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L396-L445)
+and [partial plane updates](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L764-L805)
+suggested two changes. Keep a lazy ARGB registration on the same GBM
+object as its XRGB view. On an unchanged overlay or underlay layout,
+send the framebuffer ID and applicable fences without the nine geometry
+and CRTC properties. The guest checked 100 repeated requests for the
+same ARGB ID, removal of both registrations on BO destruction, and
+successive VKMS framebuffer changes at fixed geometry. These checks
+establish reuse and correctness. They do not measure physical GPU speed.
+
+[Smithay skips undamaged primary planes](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/drm/compositor/mod.rs#L2302-L2332)
+and [Gamescope separates layers for partial composition](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/Backends/DRMBackend.cpp#L4033-L4069).
+For a single eligible opaque image above or below the terminal, bcon
+tracks image and terminal damage separately. If the pane, placement
+and layout are unchanged and the previous flip has completed, an
+image-only update keeps the terminal GBM buffer locked and submits
+only the video framebuffer ID and the release fence request. This
+skips the terminal draw and EGL swap. Text damage survives subsequent
+image updates. Selection, IME, visible text cursors and notifications
+disable promotion. A rejected update falls back to GL in the same frame.
+
+The release VKMS test alternates redraw and reuse in blocks of eight
+(16 samples per path and layout). It times a solid terminal clear,
+optional transparent cutout, EGL swap, GBM lock and atomic submission
+against the video-only submission. Both paths exclude video upload
+and waiting for the flip. These are CPU-side timings in QEMU with
+software rendering. At 1024×768 the median fell from 1744.5 to 60.5 µs
+with video above the terminal and from 1896 to 58 µs with video below.
+Physical GPU latency and playback FPS remain open.
+
+Four video-only updates passed full pixel comparison via VKMS writeback.
+A separate Kitty client drove the release binary on VKMS. In both
+layouts, only the video framebuffer ID changed for image updates and
+both IDs changed when the client also updated text. Showing the text
+cursor restored single-plane composition. The pre-change binary failed
+the first video-only ID check.
+
+[kitty's terminator scan](https://github.com/kovidgoyal/kitty/blob/226b6156ed73479ea1eee03b1416101138062515/kitty/vt-parser.c#L420-L449)
+motivated reusing bcon's printable ASCII scanner for OSC payloads.
+Controls still pass through the existing state machine. OSC 52 consumes
+only the requested fields. Clipboard replies encode directly into the
+response buffer. OSC 52 and 99 use SIMD Base64 with the previous decoder
+as fallback for accepted noncanonical data. In an optimized host test
+alternating the two decoders, a 1 MiB Base64 input took 1272–1302 µs
+before and 97–98 µs after. This measures decoding alone.
+
+[foot's dedicated single-column Sixel path](https://codeberg.org/dnkl/foot/src/commit/9666f1ae41d897a7010664d1cd2993d088c32457/sixel.c#L1731-L1758)
+suggested separating literal columns from repeated fills. bcon iterates
+set bits in the literal case. Two interleaved runs of the optimized
+`bench_sixel_decode` fixture with 1920×1080 undeclared raster dimensions
+gave medians of 10.13–10.33 ms before and 8.87–9.05 ms after. A shared
+loop for both cases took 10.42–10.62 ms and was discarded. The regression
+test compares all 64 masks at three repetition counts.
+
+### Independent terminal updates and text damage
+
+[Smithay checks both content and plane compatibility](https://github.com/Smithay/smithay/blob/master/src/backend/drm/compositor/mod.rs#L4023-L4037).
+bcon now keeps the video buffer on scanout when only the foreground
+changes. The image revision and animation frame must match as well as
+the pane and placement. Replacing a Kitty ID or modifying pixels in place
+invalidates the revision. The old frame retains the video buffer until
+the atomic commit succeeds. If both planes are unchanged, retire the PTY
+frame boundary without swapping. This matters for Yazi, where an empty
+synchronized update immediately after a 360×680 Sixel preview previously
+triggered another texture upload and a transition to GL composition.
+On VKMS the preview stayed on the overlay until navigating away and
+returned on navigating back. The small 96×48 preview in the normal suite
+still uses GL.
+
+[Gamescope separates foreground composition from the base layer](https://github.com/ValveSoftware/gamescope/blob/master/src/Backends/DRMBackend.cpp#L4058-L4070).
+bcon clears the video rectangle before drawing foreground glyphs. The
+LCD shader already resolves RGB against the cell background, so its
+covered fragments are opaque on this path. Emoji use source-over alpha.
+This preserves the result of the normal GL path for independent text
+above an opaque image. It cannot separate subtitles encoded in the video.
+Visible text cursors, IME, selection, notifications, deep negative z-order
+and unsupported layouts remain on the composited path.
+
+The release VKMS test alternates eight-frame blocks with 16 samples per
+path per layout. With text-only changes it measures the time after the
+common foreground draw and lock through atomic submission. The baseline
+prepares a new image buffer. Reuse keeps the current image and submits
+only the terminal framebuffer and applicable fences. Both exclude flip
+completion. At 1024×768 on QEMU/KVM with VKMS and llvmpipe, the median
+fell from 349.5 to 55 µs for an image above text and from 378.5 to
+63.5 µs for an image below text. A second run during virgl validation
+measured 401.5 to 87.5 µs and 403 to 79 µs respectively. This measures
+one stage of a text edit over a static image. Physical scanout and video frame rate remain separate.
+
+A separate Kitty client replaces pixels using the same ID,
+edits text, adds a Japanese and emoji subtitle, shows the cursor to force
+GL, then removes the subtitle. In the 1000×500 video area the reconstructed
+KMS result and GL reference matched exactly on llvmpipe. The automated
+check allows one level of rounding per channel. The standalone VKMS
+probe also verifies four full writebacks with a translucent foreground.
+
+#### Editing and scrolling
+
+[Smithay tracks the damage since each buffer was last used](https://github.com/Smithay/smithay/blob/master/src/backend/renderer/damage/mod.rs#L742-L758)
+and [groups nearby changes](https://github.com/Smithay/smithay/blob/master/src/backend/renderer/damage/shaper.rs).
+For a retained text pane bcon records four recent row masks. Each mask
+includes the cursor and divides the grid into at most 64 horizontal
+bands. The final texture copy covers up to four runs with extra space
+for glyph bearings. The buffer age selects previous masks, including
+the old cursor. Missing history, complex overlays, software pointers,
+scroll copies and rotation use full copies. No additional framebuffer
+is allocated. The row-damage regression compares cursor jumps and edits
+to a complete repaint. A control build using only the latest mask
+failed this test. The retained bands also passed the row-damage,
+scrollback, Unicode and Yazi cases on virgl over D3D12 (RTX 4070 Ti).
+
+The [rows benchmark](../tests/automation/qemu/rows.py) used six fresh
+1024×768 QEMU/KVM guests with virtio and llvmpipe. It ran the clip
+prototype, retained bands and full copy, then reversed that order.
+The full-copy control already had the independent plane changes. Each
+worker accepted 80 keys per case. Output images matched for every
+case. The table pools recorded guest key-to-flip times from two runs
+per build. The edit case logged 152–154 timings per build including
+warmup. Other cases logged all 160. The endpoint is a virtual flip.
+
+| Operation | Full copy p50 / p95 ms | Retained bands p50 / p95 ms |
+| --- | ---: | ---: |
+| Edit one Japanese text row | 3.65 / 4.26 | 1.88 / 2.48 |
+| Edit row 3 and status on row 33 | 3.80 / 4.33 | 2.20 / 2.69 |
+| Scroll one row | 3.81 / 5.08 | 3.85 / 4.39 |
+| Scroll four rows | 5.26 / 5.82 | 5.22 / 5.85 |
+
+Scrolls invalidate the full area. Their median changes were within
+0.05 ms in either direction. A second experiment replaced the final textured quad with a fullscreen
+triangle and integer texel fetch. Four QEMU runs in alternating order
+gave 3.82–3.83 ms vs 3.76–3.80 ms for one-row scrolls and 5.12–5.19 ms
+vs 5.05–5.17 ms for four rows. The original shader stays in use.
+
+#### Driver experiments
+
+[Gamescope sets the source and destination separately](https://github.com/ValveSoftware/gamescope/blob/master/src/Backends/DRMBackend.cpp#L2946-L2973).
+VKMS accepted a 512×384 crop from (32,16) placed at (80,60) with zero
+mismatched pixels. It rejected half-width scaling. The fallback writeback
+passed. This demonstrates crop correctness on a virtual plane. There
+is no evidence that uploading a larger source for a crop beats the
+existing GL texture path, and the scaler's filtering quality remains
+untested. Both remain probe-only.
+
+[Smithay can supply damage clips to KMS](https://github.com/Smithay/smithay/blob/master/src/backend/drm/compositor/mod.rs#L3986-L4004).
+The virtio primary exposed FB_DAMAGE_CLIPS. The tested VKMS planes did
+not. The standalone test alternates two buffers differing only in
+a 10×20 rectangle. A separate bcon prototype also included the cost of
+switching from page flips to atomic submissions and constructing a
+bounding rectangle over the rows of the retained text copy.
+The prototype's edit p50 / p95 was 1.89 / 2.41 ms. For the status
+case it was 2.22 / 2.74 ms. The kernel accepted the clips on both runs.
+There was no consistent improvement over the retained bands alone,
+so normal text continues to use page flips on fixed-refresh displays.
+
+### Text uploads and scroll cache lifetime
+
+The second source review covered seven implementations. The links identify
+the revisions reviewed. Only the changes described below were prototyped.
+
+| Source | What applies to bcon |
+| --- | --- |
+| [Gamescope texture pool](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/rendervulkan.cpp#L3829-L3868) and [cursor scheduling](https://github.com/ValveSoftware/gamescope/blob/b8aaf17081a060613f561f3ad76e214592e5b86f/src/steamcompmgr.cpp#L11510-L11522) | Reuse compatible idle resources. Share the scroll blit program and VAO across both targets. The hardware cursor already skips intermediate moves in a consecutive burst while preserving application events. Waiting for a content frame would add a dependency to that path. |
+| [Smithay swapchain](https://github.com/Smithay/smithay/blob/385347e83565e46de0379283e0e8209a4b6bcd55/src/backend/allocator/swapchain.rs#L156-L222) | Allocate on demand and distinguish live buffers from reclaimable ones. bcon keeps one retained target and at most one spare. Existing buffer age tracking covers partial screen copies. Keep the pending flip bound and avoid a CPU wait for GPU completion in the render loop. |
+| [foot scroll decisions](https://codeberg.org/dnkl/foot/src/commit/9666f1ae41d897a7010664d1cd2993d088c32457/render.c#L1345) | Include repair cost when choosing a copy. bcon already counts rows needing redraw, including color symbols, and abandons copying above a quarter of the grid. A Wayland SHM buffer rotation would require a different backing store. |
+| [Ghostty row updates](https://github.com/ghostty-org/ghostty/blob/90c60853de95b1131cb560f443e429b22950bf1f/src/renderer/generic.zig#L2732) | Reuse shaping and skip clean rows. bcon already tracks changed rows and shaped runs. A second row cache would need invalidation on atlas eviction, font changes and IME edits. |
+| [Windows Terminal AtlasEngine](https://github.com/microsoft/terminal/blob/8ca70c978e5d08341afb62843bb20520cf04c900/src/renderer/atlas/BackendD3D.h#L84-L102) | Pack the atlas coordinates in the glyph cache and instance stream. Keep fractional screen geometry, linear color inputs and the LCD switch at their original precision. |
+| [Zutty 0.18.21 source](https://deb.debian.org/debian/pool/main/z/zutty/zutty_0.18.21.20261119+dfsg1.orig.tar.xz), `src/shader/compute.glsl` and `src/frame.cc` | Compact cell data and skip unchanged work. A full compute renderer would require GLES 3.1 and separate handling for shaped runs, color emoji and overlays. Keep the GLES 3.0 path. |
+| [Zed GPUI scene replay](https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/scene.rs#L286) and [input-driven presentation](https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/window.rs#L2381) | Separate rebuilding content from presenting it. bcon already retains the rendered text and can move the hardware cursor independently. Avoid extra presents for input with no visual change. Preserve draw order for overlapping glyphs and IME decorations. |
+
+The LCD atlas stores origins and extents in half texels. Integer boundaries
+and the center of the solid texel are exact. The vertex shader normalizes
+against the current texture dimensions, so growing the GPU texture leaves
+cached glyphs valid. Each instance takes 56 bytes instead of 64, saving
+28,800 bytes for 3,600 glyphs or 256 KiB per full 32,768-instance upload.
+
+After 30 seconds without a scroll copy, the next idle iteration with no
+pending flip releases the spare RGBA8 target and invalidates its margins.
+The timeout is a bcon policy. It avoids allocating a new target between
+short bursts of scrolling. This frees a 3 MiB allocation at 1024×768
+(8 MiB cap). The driver may retain pages, so RSS can change by less.
+
+Run `tests/automation/qemu/test --only scroll-cache` to exercise the idle
+interval separately. The test checks the visible frame across eviction,
+counts allocations on the next scroll and compares the resumed frame
+against a full redraw. The surfaceless test also exercises either owner
+surviving deletion of the other. On WSL D3D12 the benchmark must let the
+render thread exit before terminating EGL to prevent a crash in thread
+cleanup. This ordering change is local to the benchmark.
+
+Run `cargo test --release --locked --bin bcon bench_gpu_text -- --ignored --nocapture`
+with `GALLIUM_DRIVER=d3d12` or `GALLIUM_DRIVER=llvmpipe` on the WSL host.
+Both builds used the same teardown fix. The table shows the two observed
+run medians in microseconds, rounded, in a before/after/after/before
+comparison after the QEMU runs finished. Text timings include glFinish
+after each draw, with 20 warmups and 200 samples per run.
+
+| Workload | D3D12 RTX 4070 Ti before | After | llvmpipe before | After |
+| --- | --- | --- | --- | --- |
+| 100 glyphs | 331, 307 | 367, 309 | 954, 972 | 974, 972 |
+| 3,600 glyphs | 422, 438 | 417, 423 | 3,373, 3,394 | 3,408, 3,408 |
+| Copy one row shift, 98 columns | 401, 370 | 408, 339 | 2,353, 2,381 | 2,389, 2,394 |
+
+For 3,600 glyphs D3D12 p95 fell from 480 and 483 µs to 460 and 461 µs.
+Software rendering was slightly slower at the median. Keep the smaller
+uploads for their deterministic size savings. These measurements do
+not establish a general latency win or measure physical KMS scanout.
+
+The default QEMU suite passed 48 cases. Eleven captures matched the
+previous build pixel for pixel, covering geometry, row edits, three
+history positions, Unicode, the wide cursor, two IME preedits, Kitty and
+Sixel. The virgl guest passed row damage, history, Unicode and Yazi.
+
+### Eight GLES rendering experiments
+
+The trials used the existing GLES 3.0 renderer. The release pbuffer
+prototype drew into a 1024×768 target, warmed up six frames, measured
+60 with glFinish, and compared the last two alternating frames with a
+full redraw. The host used Mesa D3D12 on an RTX 4070 Ti and llvmpipe.
+Times below are medians. There are no runtime tuning switches.
+
+| Trial | Measurement and decision |
+| --- | --- |
+| S · Damaged columns | Replace one character in a 90-character ASCII line. Compare repainting the row, scissoring the same draw, and submitting five glyphs under the scissor. D3D12 took 342/366/360 µs in one pass and 383/355/359 µs in another. Software saved 22–28 µs with the five-glyph path. This assumes known damage and simple shaping. Keep whole-row shaping and damage to protect ligatures and overhangs. |
+| S · Atlas rectangles | Add glyph IDs 32 through 400 one at a time. Time upload and completion, excluding rasterization. llvmpipe p50/p95 fell from 43.5/56.1 to 1.1/2.3 µs. D3D12 went from 322/389 to 320/362 µs. Adopt the bounding rectangle for both LCD and emoji. |
+| A · Smaller GPU instances | Packing colors and the LCD mix into normalized bytes reduced the stride from 56 to 32 bytes. In the 3,600-glyph benchmark D3D12 rose from 0.43 to 2.92 ms, llvmpipe from 3.45 to 3.48 ms. Keep the original precision. |
+| A · Retain static rows on the GPU | Redraw 32 rows and a changing line, reuse a resident instance buffer for the static rows, or preserve their pixels in the existing FBO. D3D12 took 400/361/361 µs and llvmpipe 2,751/2,743/872 µs. Reuse pixels and avoid a second cache of GPU commands. |
+| A · Independent text and image updates | With a static 384×600 image, llvmpipe went from 2.02 to 0.87 ms and D3D12 from 379 to 333 µs. Reuse the EGL back buffer for a single isolated placement. See guest measurements below. |
+| A · CPU/GPU overlap | Split 32 dense rows into two submissions. Explicitly flushing the first half before preparing the second took 690 µs versus 393 µs for a single draw on D3D12, and 3.65 versus 2.78 ms on llvmpipe. Splitting without flushing also failed to improve consistently. Keep batching. |
+| B · Buffer transfer | Repeated glBufferSubData into the same preallocated VBO versus streaming fresh storage gave 386 versus 393 µs on D3D12 and 3.35 versus 2.78 ms on llvmpipe. The small differences changed on repetition. Keep glBufferData. |
+| B · Font cache memory | Two 20-byte GlyphInfo prototypes derived geometry from stored extents. Both increased loaded typing p95. Retain the original 28-byte entry. |
+
+Rectangle uploads use GL_UNPACK_ROW_LENGTH for the CPU atlas stride and
+reset it to zero after the call. A single 20×20 RGB glyph in allocated
+storage needs 1,200 bytes of pixel data instead of 122,880. Multiple
+additions share a bounding box, which can span the full width at a shelf
+boundary. Texture growth and invalidation restore all occupied shelves.
+The GPU test compares partial uploads with a full restore, checks emoji
+colors at a nonzero column and verifies the pixel store reset.
+
+The first FBO prototype took 27.3 ms on the first preview edit although
+its median was 2.32 ms. Seeding a separate FBO by copying the screen
+made that first sample 52 ms. Both versions were dropped.
+
+The selected path uses the current EGL back buffer directly. It requires
+one visible, nonvirtual placement and one dirty row containing the cursor.
+The placement, image revision, animation frame, pane, geometry, background
+and edit row must have been identical on consecutive successful swaps
+covering the reported buffer age. Scissor both the clear and the text draw
+to that row. Unknown age, overlapping edits including a one-row guard,
+dirty image data, overlays, splits, rotation, scrollback and KMS promotion
+all bypass reuse. Dropping or skipping a swap breaks the history.
+
+Run `tests/automation/qemu/test rows path/to/candidate path/to/baseline`.
+The initial direct reuse prototype still used the smaller CPU glyph records.
+The table shows its guest key-to-flip p50 / p95 in ms with llvmpipe on
+a 1024×768 QEMU guest. Each case sends 80 keys. Seven final captures
+matched the baseline pixel for pixel. These are guest timings, excluding
+physical display latency.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Edit | 2.06 / 2.85 | 2.00 / 2.48 |
+| Edit and status | 2.21 / 2.69 | 2.21 / 2.74 |
+| Scroll one row | 3.81 / 4.92 | 3.76 / 4.33 |
+| Scroll four rows | 5.14 / 5.74 | 5.13 / 5.58 |
+| Edit below preview | 7.05 / 8.55 | 1.58 / 2.09 |
+| Edit through preview rows | 7.06 / 8.73 | 7.10 / 8.56 |
+| Edit after deletion | 1.83 / 2.65 | 1.97 / 3.40 |
+
+For the preview case, all 80 timings were captured in both runs. The
+first edit took 7.53 ms before and 7.71 ms after. The third edit in the
+candidate took 11.29 ms, the maximum, against a baseline maximum of
+9.30 ms. With only 80 samples the nearest-rank p99 is the maximum.
+Startup noise was larger on the initial text fixture, where the first
+sample was 143.72 / 200.71 ms and only 77 / 76 timings were recorded.
+The worker verified all input bytes separately. The main reproducible
+gain is repeated editing on one row outside the preview.
+
+A second release build added a conservative integer-margin guard and
+factored the age check into a tested helper. With other tests competing
+for the host, its preview p50/p95 was 2.30/6.75 ms versus 8.29/10.81 ms
+before. All seven images matched again. The regular QEMU suite passed
+48 cases. A separate negative control disabled the unpack stride in a
+throwaway build. The partial LCD upload comparison failed as intended.
+
+On virgl backed by D3D12 the four captures for edit, preview, overlap
+and removal matched in both orders. A concurrent run had a preview p95
+of 43.31 ms versus 15.21 ms before. Repeating with no competing guests,
+candidate first, gave 12.16/14.77 ms versus 12.67/15.16 ms before.
+Median render time was 0.15 ms versus 0.43 ms. The large software
+renderer improvement does not translate into a similar reduction in
+end-to-end GPU latency.
+
+A fresh-guest run with that 20-byte prototype measured
+53.67 to 53.96 ms for the visible listing and 30.68 to 30.53 ms for
+buffered output. Flood time was 2.75 ms on both. Initial RSS changed
+from 126,172 to 126,148 KiB and post-flood RSS from 150,704 to 136,620
+KiB. Allocator and driver residency vary between guests. These figures do not establish a process memory saving.
+
+The 120 Hz scroll fixture exposed a regression that a static render
+benchmark missed. Using the compact record, typing p95 increased from
+21.01 to 27.24 ms, then from 20.25 to 26.14 ms in the opposite order.
+Storing whole-texel sizes to avoid division still gave 25.45 ms.
+The rectangle-only and preview-only builds gave 21.42 and 19.98 ms.
+Keep both rendering changes and drop the smaller record. The table
+shows 100 key presses and clicks per workload with the original record
+size restored. The worker delivered 3,764–3,773 lines/s. These host
+screenshot timings include guest scheduling and capture overhead.
+
+| Loaded input, ms | Baseline p50 / p95 / p99 | Selected p50 / p95 / p99 |
+| --- | --- | --- |
+| Typing | 13.96 / 20.25 / 22.02 | 14.06 / 20.46 / 21.38 |
+| Click | 13.95 / 16.42 / 19.90 | 13.65 / 19.55 / 20.06 |
+
+The click p95 remains higher in this comparison. The click median and
+p99 were close. Track this separately from the isolated preview edit.
+
+**Final release build with 28-byte records.** The release binary matched
+the selected comparison executable by SHA-256. The QEMU row suite ran
+baseline first alongside application checks. All seven end states matched
+pixel for pixel. Treat small differences as provisional given the shared
+host. The isolated row also retained all 80 timings in both guests.
+
+| Guest key-to-flip, ms | Before p50 / p95 | Final p50 / p95 |
+| --- | ---: | ---: |
+| Edit | 2.40 / 5.53 | 2.33 / 2.97 |
+| Edit and status | 2.63 / 3.62 | 2.62 / 3.00 |
+| Scroll one row | 4.24 / 9.31 | 4.26 / 4.68 |
+| Scroll four rows | 5.37 / 5.81 | 5.74 / 6.35 |
+| Edit below preview | 7.33 / 8.91 | 1.97 / 4.10 |
+| Edit through preview rows | 7.39 / 8.79 | 7.78 / 9.40 |
+| Edit after deletion | 1.98 / 3.11 | 2.16 / 4.12 |
+
+The first preview edit took 7.31 / 7.42 ms and the maximum took
+9.61 / 11.11 ms. The final virgl run also matched all four reference
+captures. Its preview render median was 0.19 ms and the full guest
+key-to-flip median was 12.77 ms.
+
+In the final run with no other guests, click p50/p95/p99 changed from
+13.69/15.05/19.99 to 13.63/20.03/21.09 ms during output. The p95
+increase repeated and remains unresolved. The preview path is ineligible
+without an image. These comparisons cannot identify the underlying cause.
+The visible listing changed from 53.64 to 48.89 ms, the ls process from
+39.84 to 38.13 ms and buffered output from 30.13 to 29.56 ms. Flood
+time rose from 2.56 to 2.75 ms. Initial RSS was 125,888 versus 126,364
+KiB, post-flood 134,960 versus 148,324 KiB. In a concurrent run,
+listing time went from 57.28 to 67.38 ms, flood from 3.22 to 3.50 ms
+and post-flood RSS from 133,040 to 132,952 KiB. Do not infer a general
+listing or memory win. Repeat the loaded click and flood measurements
+when evaluating further work.
+
+### Profiling the text and presentation paths
+
+A KVM guest ran mixed ASCII, CJK, ANSI and emoji scrolls, partial edits,
+a Kitty preview, 20 injected keys and a 50,000-line burst. Linux perf
+recorded 11,899 user-cycle samples without loss. Weighted by event period,
+74.71% was in generated code on llvmpipe, 11.70% in Gallium, 5.14% in LLVM
+and 2.41% in the bcon executable including statically linked libraries.
+The 585 samples in the executable are a small basis for layout decisions.
+These percentages measure CPU work across threads, not input latency or
+physical GPU time.
+
+After the first frame settled, smaps showed 125,732 KiB RSS, including
+56,792 KiB of LLVM, 11,936 KiB of Gallium, 27,388 KiB of heap and 9,608 KiB
+of unnamed mappings. The heap includes driver allocations. RSS reached
+180,552 KiB after the mixed workload. An isolated glibc trim after the
+first flip saved about 2.6 MiB at startup but showed no input benefit.
+Keep it off the presentation path.
+
+#### Replaying the shaping profile
+
+Run `tests/automation/perf-text` on a Linux host with perf and user-mode
+hardware counters. Use the same font and CPU for both sides. The script
+retains the symbolized test executable, benchmark logs, counters, cycle
+samples and reports in the printed directory.
+
+The first host profile attributed 16.1% to font language lookup and 9.7%
+to building shaping plans. Reuse up to eight plans per shaper, keyed by
+script and direction. The face and features are fixed and no language is
+set. Preserve the absent script for punctuation. Cache ASCII coverage per
+face and iterate compact bytes or expanded cells directly on row misses.
+The regression compares glyph IDs and clusters with fresh rustybuzz plans
+across cache hits, script changes and eviction.
+
+With the QEMU mono font on the host, 15 alternating runs pinned to one
+logical CPU gave these medians per 100-column mixed-language row.
+
+| Distinct rows | Before | After |
+| --- | ---: | ---: |
+| 32, mostly hits | 191 ns | 204 ns |
+| 300, including promotions | 5.066 µs | 1.776 µs |
+| 600, mostly misses | 28.409 µs | 8.033 µs |
+
+Splitting miss handling out of the lookup path reduced the small-set
+penalty from about 28 to 13 ns per row. Keep the tradeoff for the larger
+working sets. Across all three sets, five-run perf stat means for the
+test process fell from 1.303 to 0.599 billion cycles, 4.393 to 2.015
+billion instructions, 1.85 to 0.67 million mispredicted branches and
+4.79 to 0.21 million L1 instruction cache misses. The host and guest
+measure different workloads. These are not frame-rate multipliers.
+
+#### Other short trials
+
+- Checking evdev again just before drawing, indexing low glyph IDs directly
+  and suppressing duplicate LCD uniform uploads did not establish a latency
+  win. These screening runs overlapped some builds. Use isolated repeats
+  before attributing any slowdown to a particular change.
+- Marking rarely used CLI and drawing functions cold and preventing inlining
+  reduced main from 213,680 to 198,324 bytes but raised its stack reservation
+  from 66,328 to 71,256 bytes. Moving the ASCII atlas table onto the heap
+  saved about one stack page while adding a heap allocation.
+- A guest-trained Rust PGO build shrank the stripped executable from
+  6,565,296 to 6,386,320 bytes. BOLT with sampled cycles, ext-tsp, hfsort+
+  and cold splitting produced 12,996,472 bytes. First flip completion
+  was 403, 511 and 642 ms for control, PGO and BOLT in one cold run each.
+  Loaded typing p95 was 20.25, 22.71 and 32.77 ms. PGO improved buffered
+  output from 29.68 to 26.65 ms but ordinary listings went from 53.88 to
+  55.58 ms. These profiles do not justify changing the release process.
+- Reserving one span when a long full-width run first appears reduced RSS
+  growth for 10,000 Japanese lines from 3,508 to 2,408 KiB. Across 25
+  alternating trials, first-batch CJK parsing improved from 2.06 to 1.53 ms.
+  The same binaries took 3.75 and 4.40 ms for the mixed emoji workload and
+  0.75 and 0.81 ms for the second CJK batch. Even limiting the change to
+  runs of eight wide characters did not give consistent wins. Keep the
+  existing allocation policy.
+
+#### Final guest checks
+
+Two pairs used fresh KVM guests with llvmpipe. The first ran the control
+first and the second ran it last. Values in each cell follow pair order.
+QMP latency includes scheduling and capture overhead. Treat the pairs as
+regression checks, not a prediction of hardware latency.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| First flip, ms | 455.32 / 481.85 | 491.81 / 511.75 |
+| Typing during output p50, ms | 14.32 / 14.04 | 14.34 / 14.07 |
+| Typing during output p95, ms | 20.36 / 20.58 | 21.04 / 20.6 |
+| Click during output p50, ms | 14.18 / 14.03 | 14.23 / 13.91 |
+| Click during output p95, ms | 15.59 / 14.84 | 18.99 / 15.02 |
+| Listing, ms | 54.68 / 55.21 | 54.7 / 54.67 |
+| Buffered output, ms | 30.52 / 30.86 | 25.23 / 25.83 |
+| 10,000 lines to cursor reply, ms | 3.02 / 3.28 | 3.0 / 3.12 |
+| Initial RSS, KiB | 126304 / 126164 | 125976 / 126416 |
+| RSS after flood, KiB | 135796 / 147532 | 150936 / 146192 |
+
+Buffered output finished 16–17% sooner in both pairs. The first flip
+took 30–37 ms longer in both pairs. Median key latency barely moved.
+Click p95 rose 3.40 ms in the first pair and 0.18 ms in the second.
+Post-flood RSS changed in opposite directions. Keep the shaping savings
+and track startup and input tails separately.
+
+All 48 guest scenarios passed and all 1,529 Unicode width checks matched.
+Of 232 paired PNGs, 204 matched exactly, including geometry, edited rows,
+history, Unicode, bottom-edge preedit, Kitty, Sixel and editor scenes.
+Differences included live btop data, timestamps, session names, Git state
+and a different intermediate scroll position during the virtual touchpad
+gesture. Both runs returned to the same bottom view. Physical touchpad
+and GPU latency remain unmeasured.
+
+### Reusing shaped text and static previews
+
+Use `tests/automation/perf-text` with the QEMU mono font. The baseline
+already cached rustybuzz plans. The first trial used foldhash for bounded
+maps with full key equality, stored shaped rows separately and moved
+promoted rows between generations. The second also cached the output of
+isolated, supported, single-width runs up to 32 cells long. The cache
+holds at most 256 runs per shaper. A different column only shifts the
+cluster offset. Font and feature changes require a new shaper.
+
+Host medians per mixed 100-column row from 15 alternating runs on one
+logical CPU follow. The last two rows are process-wide means over seven
+separate perf stat runs including all three working sets.
+
+| Workload | Control | Row lookup and ownership | Plus segment reuse |
+| --- | ---: | ---: | ---: |
+| 32 rows | 205 ns | 139 ns | 135 ns |
+| 300 rows | 1.769 µs | 1.487 µs | 0.534 µs |
+| 600 rows | 8.139 µs | 7.895 µs | 2.098 µs |
+| Instructions | 2.015 billion | 1.642 billion | 1.116 billion |
+| Branch misses | 661,891 | 618,368 | 509,441 |
+
+These rows contain repeated words. Unique, long segments do not get
+the same benefit. With three fonts, the cached output matched fresh
+shaping across 650 changing rows per font, including hits, eviction,
+ligatures, wide fallback and right-to-left text.
+
+#### Screening results
+
+The trials below used separate binaries. Some screenings overlapped
+compilation or functional tests. Use the numbers to select candidates,
+not to rank drivers or attribute a slowdown.
+
+- Moving LCD brightness adjustment to the vertex shader gave 3.47 versus
+  3.40 ms for a full text grid on llvmpipe and 446 versus 422 µs on
+  D3D12. Comparing a shadow copy of instance bytes to skip identical
+  uploads helped one D3D12 run but increased llvmpipe time and memory.
+  Keep the existing shader and streaming uploads.
+- Checking four SSSE3 lanes together helped some warm CJK batches but
+  added work for mixed runs. Swapping rows in place and rotating a full
+  history queue did not improve all workloads. Keep the existing decoder
+  and eviction policy. The new row cache does reuse map and vector
+  capacity when generations rotate.
+- Starting the PTY relay after two short reads with smaller chunks gave
+  58.77 ms for a 10,000-file listing. A 6 ms batching deadline gave
+  55.87 ms. Both showed intermediate frames on all 11 repetitions.
+  Neither reached the 50 ms target. A 350 µs PTY budget did not reliably
+  reduce key or click latency. Replacing the IME wake socket with an
+  eventfd gave a median key send of 0.84 versus 0.79 ms.
+- Starting GBM earlier and delaying curly underline resources did not
+  establish a faster first flip. Size optimization reduced the stripped
+  binary from 6,567,184 to 5,769,384 bytes. PGO trained on typing, clicks,
+  listings, output bursts and Neovim produced 6,373,552 bytes. Neither
+  demonstrated an overall latency win. The selected binary was 6,567,152
+  bytes. No performance settings or release changes were added.
+- VKMS passed both Rust tests, independent text and image updates,
+  subtitles, cursor fallback and the Yazi preview check. WSL exposed
+  vgem, so the D3D12 renderer measurements do not include physical DRM
+  scanout. VRR, native plane filtering, physical input latency and
+  end-to-end DMA-BUF video remain hardware or producer dependent.
+
+#### Multiple static previews
+
+The EGL reuse key now includes up to 16 ordered placements, each with
+its revision, animation frame and screen row. The first entry stays
+inline. Any dirty image, changed placement, edit in an image or guard
+row, or unreliable back-buffer history prevents reuse of stale pixels.
+Larger sets use the full repaint path.
+
+`tests/automation/qemu/test rows` injected 80 keys per case on KVM
+with llvmpipe. Both binaries consumed all keys. Every final frame was
+pixel-identical to the control. The added scene checks both images
+before deletion and the underlying display after deleting them.
+Times below run from guest input to page flip, in ms.
+
+| Edit | Control p50 / p95 | Updated p50 / p95 |
+| --- | ---: | ---: |
+| One line | 1.90 / 2.54 | 1.83 / 2.53 |
+| Distant status | 2.21 / 2.75 | 2.26 / 2.80 |
+| Scroll one line | 3.76 / 4.45 | 3.74 / 4.34 |
+| Scroll four lines | 5.20 / 5.73 | 5.12 / 5.73 |
+| Below one preview | 1.82 / 2.53 | 1.54 / 2.02 |
+| Overlap | 7.15 / 8.58 | 7.16 / 8.65 |
+| Below two previews | 7.16 / 8.93 | 1.55 / 2.01 |
+| After deletion | 1.84 / 2.23 | 1.81 / 3.63 |
+
+The improvement applies to repeated edits below the previews. A first
+edit still needs to populate buffer history. The first single-preview
+edit took 7.98 ms on the updated build. Post-deletion p95 rose in this
+pair even though both medians were similar.
+
+The full guest run passed 48 scenarios and 1,529 Unicode width checks.
+Of 232 screenshots, 203 matched the preceding build exactly. Differences
+included clocks, Git state, changing activity in btop, editor notifications,
+cursor phase, multiplexer session names and the intermediate position of
+a simulated touchpad gesture.
+
+#### Four-terminal goal check
+
+Sequential KVM screenings used 100 columns by 37 rows, 1024×768 pixels
+and the same primary font. The updated binary ran before the control.
+Times are milliseconds. Reply tests stop at the cursor report. Visible
+bursts include the final displayed marker. Both use 10,000 lines. The
+listing contains 10,000 files. A dash indicates missing or incorrect
+output. Compare only complete rows against the fastest peer. A negative
+percentage means bcon finished sooner. These samples are preliminary.
+
+| Metric | Control | Updated | foot | Alacritty | Rio | Change vs fastest peer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First visible frame | 483.71 | 499.28 | 198.15 | 335.07 | 659.85 | +152.0% |
+| Key during output p95 | 20.55 | 20.56 | 30.48 | 27.95 | 60.77 | -26.4% |
+| Click during output p95 | 14.91 | 15.24 | 35.98 | 33.14 | 63.09 | -54.0% |
+| Listing | 49.86 | 54.93 | 62.1 | 68.05 | 89.76 | -11.5% |
+| Buffered listing | 30.59 | 25.27 | 35.62 | 47.69 | — | — |
+| ASCII reply | 2.78 | 3.07 | 5.41 | 14.75 | 11.45 | -43.3% |
+| ANSI reply | 4.23 | 3.79 | 5.51 | 17.8 | 17.89 | -31.2% |
+| CJK reply | 3.97 | 3.4 | 12.38 | 18.08 | 23.04 | -72.5% |
+| Emoji reply | 3.99 | 3.63 | 9.95 | 17.43 | 29.76 | -63.5% |
+| ASCII visible | 19.89 | 19.53 | 24.44 | 43.2 | 38.03 | -20.1% |
+| CJK visible | 20.16 | 20.05 | 42.0 | 37.86 | — | — |
+| Emoji visible | 19.78 | 19.89 | 30.64 | — | — | — |
+| Initial RSS (KiB) | 126252 | 126196 | 12924 | 132960 | 119824 | — |
+| Initial PSS (KiB) | 120710 | 120624 | 6845 | 95015 | 85880 | — |
+
+The 30% target was reached in this sweep for click p95 and the four
+cursor-reply workloads. Click p95, CJK and emoji replies also cleared
+50%. The key p95 and visible ASCII targets remain open. The normal
+listing still exceeded 50 ms. The guest RSS figures omit separate
+compositor processes. The control and updated runs used llvmpipe.
+Rio used software Vulkan. Rio's buffered listing did not reach the
+prompt, so burst tests used a separate guest. Rio's CJK and emoji
+visible frames and Alacritty's emoji frames failed image validation.
+A cursor reply alone does not establish correct output. The supplementary
+Rio Kitty input run was interrupted and is excluded. The first control
+run ended during measurement, so the table uses a fresh complete run.
+
+A separate listing-only run in reverse order took 55.06 ms on the
+control and 53.72 ms on the updated binary. Intermediate frames were
+visible on 11/11 and 11/11 runs respectively. In the main pair,
+key p95 during Sixel transfer rose from 14.62 to 18.46 ms and during
+Kitty transfer changed from 14.55 to 14.52 ms. Post-flood RSS was
+151,016 versus 150,608 KiB. Keep tracking Sixel tail latency and cold
+startup. The faster shaper did not speed up every whole-screen test.
+
+### Pre-merge review
+
+A regression test reproduced a producer renaming a still-linked shared
+memory object and publishing its next frame at the previous name. The
+old cleanup deleted the replacement. The identity check now preserves
+it. A second lookup has a cost and cannot close the final race between
+checking and unlinking. The earlier playback benchmarks predate this fix.
+
+After the fix, 223 Rust tests, two additional font-cache tests and
+48 Python tests passed. KVM passed all 48 default scenarios plus the
+Kitty shared memory recovery and scroll-cache checks. All 1,529 Unicode
+width probes matched. Of 232 frames compared with the preceding build,
+202 matched exactly, including Kitty, Sixel, Yazi, history and the
+bottom-edge preedit. The AArch64 build was checked without execution.
+
 ### Ongoing checks and deferred work
+
+- Repeat first-frame, normal listing and tail-latency measurements in
+  alternating order. Investigate Sixel input and the first edits after
+  removing previews. Keep the 50 ms listing and 30% relative targets
+  separate. Compare private memory on the same backend.
+- Repeat stock mpv shared-memory tests after the cleanup identity check.
+  Track same-inode reuse, missing objects and producer timing separately.
 
 - Keep key and click p95, throughput, visible updates and RSS together
   when running `tests/automation/qemu/check` after changes.
