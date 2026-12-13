@@ -22,6 +22,12 @@ sudo apt install bcon fonts-noto-color-emoji
 sudo apt install fonts-noto-cjk
 ```
 
+**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+
+```bash
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+```
+
 <details>
 <summary><strong>配布版の選択と旧版からの更新</strong></summary>
 
@@ -75,6 +81,12 @@ yay -S bcon noto-fonts-emoji
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
+**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+
+```bash
+sudo pacman -S --needed fcitx5 fcitx5-mozc
+```
+
 <details>
 <summary><strong>yay がない場合</strong></summary>
 
@@ -106,6 +118,12 @@ sudo dnf install bcon google-noto-color-emoji-fonts
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
+**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+
+```bash
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+```
+
 QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
 
 </details>
@@ -129,13 +147,27 @@ sudo zypper install bcon google-noto-coloremoji-fonts
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
+**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+
+お使いのバージョンのコマンドだけを実行してください。
+
+```bash
+# Leap 16.0
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+```
+
+```bash
+# Tumbleweed
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+```
+
 QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
 
 </details>
 
 <a name="nerd-font"></a>
 
-<details>
+<details open>
 <summary><strong>Nerd Font のアイコン（全 OS 共通・推奨）</strong></summary>
 
 上記の全ディストリビューションで共通です。一般ユーザーで Bash または `sh` を開き、下のブロックを丸ごと貼り付けて実行してください。`sudo` で DejaVuSansM Nerd Font Mono を全ユーザー向けに導入し、フォントキャッシュを更新します。
@@ -154,20 +186,10 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 
 </details>
 
-## bcon を起動
+<a name="japanese-input"></a>
 
 <details>
-<summary><strong>日本語入力（任意）</strong></summary>
-
-日本語が表示されない場合は、先に各 OS のインストール欄にある CJK フォントを導入します。次に、OS に合わせて Fcitx5 と変換エンジンを導入します。
-
-| OS | コマンド |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install --no-install-recommends fcitx5 fcitx5-mozc` |
-| Arch Linux | `sudo pacman -S --needed fcitx5 fcitx5-mozc` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc` |
-| openSUSE Leap 16.0 | `sudo zypper install --no-recommends fcitx5 fcitx5-anthy` |
-| openSUSE Tumbleweed | `sudo zypper install --no-recommends fcitx5 fcitx5-mozc` |
+<summary><strong>日本語入力の設定（任意・全 OS 共通）</strong></summary>
 
 Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
 
@@ -210,6 +232,8 @@ EOF
 ```
 
 </details>
+
+## bcon を起動
 
 フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
 

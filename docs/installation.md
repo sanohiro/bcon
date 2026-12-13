@@ -22,6 +22,12 @@ Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons
 sudo apt install fonts-noto-cjk
 ```
 
+**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+
+```bash
+sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
+```
+
 <details>
 <summary><strong>Build selection and older installations</strong></summary>
 
@@ -75,6 +81,12 @@ Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
+**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+
+```bash
+sudo pacman -S --needed fcitx5 fcitx5-mozc
+```
+
 <details>
 <summary><strong>Installing yay</strong></summary>
 
@@ -106,6 +118,12 @@ Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
+**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+
+```bash
+sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc
+```
+
 Tested on Fedora Cloud Base 45 x86_64 in QEMU with SELinux enforcing. The standard Noto COLRv1 font works.
 
 </details>
@@ -129,13 +147,27 @@ Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
+**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+
+Run only the command for your version.
+
+```bash
+# Leap 16.0
+sudo zypper install --no-recommends fcitx5 fcitx5-anthy
+```
+
+```bash
+# Tumbleweed
+sudo zypper install --no-recommends fcitx5 fcitx5-mozc
+```
+
 Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. If img2sixel produces no output, try `chafa -f sixels image.png`.
 
 </details>
 
 <a name="nerd-font"></a>
 
-<details>
+<details open>
 <summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
 Use the same steps on all distributions listed above. Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to install DejaVuSansM Nerd Font Mono for all users and refresh the font cache.
@@ -154,20 +186,10 @@ Use the same steps on all distributions listed above. Paste the entire block int
 
 </details>
 
-## Start bcon
+<a name="japanese-input"></a>
 
 <details>
-<summary><strong>Japanese input (optional)</strong></summary>
-
-Install the CJK font listed for your distribution if Japanese text is missing. Then install Fcitx5 and the input engine for your distribution.
-
-| Distribution | Command |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install --no-install-recommends fcitx5 fcitx5-mozc` |
-| Arch Linux | `sudo pacman -S --needed fcitx5 fcitx5-mozc` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc` |
-| openSUSE Leap 16.0 | `sudo zypper install --no-recommends fcitx5 fcitx5-anthy` |
-| openSUSE Tumbleweed | `sudo zypper install --no-recommends fcitx5 fcitx5-mozc` |
+<summary><strong>Configure Japanese input (optional, all distributions)</strong></summary>
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
@@ -210,6 +232,8 @@ EOF
 ```
 
 </details>
+
+## Start bcon
 
 Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Add `,jp` for Japanese input. Skip configuration generation if you already have a config.
 
