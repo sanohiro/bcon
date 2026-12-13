@@ -18,4 +18,4 @@ fi
 
 # Execute bcon
 # bcon must be built with --features seatd for this to work
-exec /usr/local/bin/bcon
+exec "$(dirname -- "$0")/bcon"

@@ -38,6 +38,41 @@ For the isolated COLRv1 test, point `BCON_COLRV1_FONT` at Noto-COLRv1.ttf and
 run `cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored`.
 CI tests a pinned font. Fedora exercises the distribution font.
 
+## Arch Linux and AUR
+
+Run `tests/automation/qemu/test arch` on an x86_64 host with the QEMU
+prerequisites below, Python 3.11+, Pillow, genisoimage and the bcon build
+dependencies. This test uses the external [bcon AUR package](https://aur.archlinux.org/packages/bcon).
+It never publishes packages or runs makepkg on the host.
+
+The first run downloads the Arch cloud image, verifies its checksum, and
+builds the reviewed AUR revision as an ordinary user inside a networked VM.
+It checks for Mesa and fc-cache before installing the optional fonts, IME
+and test tools. Each run boots two independent offline overlays.
+
+- `work/arch/aur/` tests the installed package with its original system
+  configuration, then enables Japanese input in that file. The 1.7.1-1
+  desktop wrapper still names /usr/local/bin/bcon. The test reports this
+  known issue and uses the installed bcon directly for the getty login.
+  Three reproduced rendering failures are reported as `XFAIL` only when
+  the observed frame matches the pinned version's known behavior. These
+  are a 32×24 Kitty image stretched to 40×40, clipped IME composition at
+  column 99 and missing Chafa output after a successful Sixel decode.
+  Deletion, committed text and the rest of each test still run. Unexpected
+  failures stop that variant and make the command fail.
+- `work/arch/checkout/` tests the current release build and session files
+  with the AUR install paths. The getty test invokes bcon-session to check
+  that it launches the sibling binary. This exercises the wrapper on a VT.
+  GDM and SDDM are outside the scope of this test. All rendering checks
+  are mandatory on the checkout.
+
+Both runs exercise service login, logout, reauthentication, Japanese
+conversion and the application screen checks. Inspect the screenshots and
+service journal in each directory. To update the AUR revision, review the
+PKGBUILD and update the commit and checksums in `qemu/arch_guest.py`.
+To refresh the rolling OS image, remove the cached cloud image and
+`work/arch/cache-<revision>` before running the test again.
+
 ## Native AArch64 Linux
 
 In an ARM64 Linux guest, including Parallels on Apple silicon, install

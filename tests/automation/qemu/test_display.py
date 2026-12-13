@@ -7,6 +7,15 @@ from run import browser_page, divider, flag_candidates, image_bars, player_frame
 
 
 class DisplayTest(unittest.TestCase):
+    def test_kitty_native_and_legacy_extents_are_distinct(self):
+        for w, h in ((32, 24), (32, 25), (40, 40)):
+            image = Image.new("RGB", (128, 128))
+            image.paste("red", (8, 8, 8 + w // 2, 8 + h))
+            image.paste("blue", (8 + w // 2, 8, 8 + w, 8 + h))
+            self.assertEqual(image_bars(image, "kitty"), (w, h) == (32, 24))
+            self.assertEqual(image_bars(image, "kitty", kitty_size=(40, 40)), (w, h) == (40, 40))
+
+
     def test_scaled_logo_detects_missing_scanline_and_shift(self):
         image = Image.new("RGB", (1024, 768))
         image.paste("red", (8, 8, 108, 108))

@@ -809,15 +809,20 @@ def player_frame(image, reverse=False):
     return image.getbbox() == (8, 108, 1008, 608) and bars(image, reverse=reverse, large=True)
 
 
-def image_bars(image, name):
+def image_bars(image, name, *, kitty_size=(32, 24)):
     # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
     # 200x100 logo. Timg dithers two extra columns in its first band.
-    sizes = {"sixel": (96, 48), "kitty": (32, 24), "fetch-logo": (200, 100),
+    sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100),
              "chafa": (192, 96), "timg": (98, 48)}
     # Chafa 1.18 fills the requested 20-column width.
     if name == "chafa" and image.getpixel((207, 8))[2] > 200:
         sizes[name] = (200, 100)
     w, h = sizes[name]
+    if name == "kitty":
+        # Bound the colored pixels even when the gray caret sits below them.
+        red, _, blue = image.crop((8, 8, 108, 108)).split()
+        if ImageChops.difference(red, blue).getbbox() != (0, 0, w, h):
+            return False
     frame = image.crop((8, 8, 8 + w, 8 + h))
     if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
         return False
@@ -864,7 +869,7 @@ def virgl_environment(tmp, display):
 
 
 @contextmanager
-def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False):
+def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False, guest_cls=Guest):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -890,7 +895,7 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
             cmd.extend(["-audiodev", f"wav,id=av,path={artifacts}/audio.wav,out.frequency=48000",
                         "-device", "intel-hda", "-device", "hda-output,audiodev=av"])
         with (artifacts / "qemu.log").open("w") as log, subprocess.Popen(cmd, stderr=log, env=env) as vm:
-            guest = Guest(tmp, artifacts)
+            guest = guest_cls(tmp, artifacts)
             guest.virgl = virgl
             guest.vm = vm
             guest.display = display
