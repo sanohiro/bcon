@@ -54,6 +54,7 @@ def prepare(cache):
 def check_package(guest):
     print(guest.shell("""set -e
 pacman -Q bcon mesa fontconfig
+test "$(pacman -Q bcon)" = "bcon 1.7.1-1"
 pacman -Qk bcon
 command -v fc-cache
 grep -Fx 'ExecStart=/usr/bin/bcon' /usr/lib/systemd/system/bcon@.service
@@ -95,7 +96,8 @@ def check():
                     check_package(guest)
                 else:
                     install_checkout(guest)
-                check_console(guest, "arch", session_wrapper=variant == "checkout")
+                check_console(guest, "arch", session_wrapper=variant == "checkout",
+                              legacy_kitty=variant == "aur")
         except Exception as exc:
             exc.add_note(f"Arch {variant} artifacts: {artifacts}")
             failures.append(exc)

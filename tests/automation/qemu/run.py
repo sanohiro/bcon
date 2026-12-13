@@ -328,7 +328,7 @@ class Guest:
         for chord in TUI[name][1]:
             self.key(*chord.split("+"))
 
-    def case(self, name):
+    def case(self, name, *, kitty_size=(32, 24)):
         self.health()
         if name == "vt":
             for attempt in range(3):
@@ -500,7 +500,7 @@ class Guest:
                         reverse=True, minimum=350))
             self.shell("grep -q 'shm_open failed:' bcon.log")
         elif name in ("sixel", "kitty"):
-            self.expect(name, lambda im: image_bars(im, name))
+            self.expect(name, lambda im: image_bars(im, name, kitty_size=kitty_size))
         elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)
@@ -809,15 +809,20 @@ def player_frame(image, reverse=False):
     return image.getbbox() == (8, 108, 1008, 608) and bars(image, reverse=reverse, large=True)
 
 
-def image_bars(image, name):
+def image_bars(image, name, *, kitty_size=(32, 24)):
     # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
     # 200x100 logo. Timg dithers two extra columns in its first band.
-    sizes = {"sixel": (96, 48), "kitty": (32, 24), "fetch-logo": (200, 100),
+    sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100),
              "chafa": (192, 96), "timg": (98, 48)}
     # Chafa 1.18 fills the requested 20-column width.
     if name == "chafa" and image.getpixel((207, 8))[2] > 200:
         sizes[name] = (200, 100)
     w, h = sizes[name]
+    if name == "kitty":
+        # Bound the colored pixels even when the gray caret sits below them.
+        red, _, blue = image.crop((8, 8, 108, 108)).split()
+        if ImageChops.difference(red, blue).getbbox() != (0, 0, w, h):
+            return False
     frame = image.crop((8, 8, 8 + w, 8 + h))
     if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
         return False

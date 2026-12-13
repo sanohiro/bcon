@@ -133,7 +133,7 @@ sudo chvt 2 && sudo systemctl restart getty@tty2""")
     print("PASS login and candidate selection", flush=True)
 
 
-def check_console(guest, distro, *, session_wrapper=False):
+def check_console(guest, distro, *, session_wrapper=False, legacy_kitty=False):
     print(guest.shell("""set -e
 sudo fc-cache -f
 bcon --init-config=user,jp
@@ -150,5 +150,11 @@ mkdir -p .config/fcitx5"""))
 
     for case in ("input", "kitty", "eza", "ime-edge", "unicode",
                  "chafa" if distro in ("arch", "tumbleweed") else "sixel"):
+        if case == "kitty" and legacy_kitty:
+            # AUR 1.7.1 fills 4x2 cells. Check its seam and deletion, but
+            # never accept this geometry for a build of the current tree.
+            guest.case(case, kitty_size=(40, 40))
+            print("KNOWN ISSUE AUR 1.7.1-1 scales 32x24 Kitty pixels to 40x40", flush=True)
+            continue
         guest.case(case)
         print("PASS", distro, case, flush=True)
