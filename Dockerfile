@@ -1,9 +1,9 @@
-# bcon開発用Dockerfile
-# DRM/KMS対応のLinux環境でビルド・テスト
+# bcon development image
+# Build and test on Linux with DRM/KMS support
 
 FROM rust:1.82-bookworm
 
-# 必要なシステムライブラリをインストール
+# Install system libraries
 RUN apt-get update && apt-get install -y \
     # DRM/KMS/GBM
     libdrm-dev \
@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y \
     # EGL/OpenGL ES
     libegl1-mesa-dev \
     libgles2-mesa-dev \
-    # Wayland（gbm依存）
+    # Wayland dependency for GBM
     libwayland-dev \
     wayland-protocols \
     # Input
@@ -20,20 +20,20 @@ RUN apt-get update && apt-get install -y \
     libudev-dev \
     # D-Bus (fcitx5 IME)
     libdbus-1-dev \
-    # ビルドツール
+    # Build tools
     pkg-config \
     cmake \
     clang \
-    # CJKフォント（日本語等）
+    # CJK fonts
     fonts-noto-cjk \
-    # リガチャテスト用
+    # Ligature tests
     wget unzip fontconfig \
-    # デバッグ用
+    # Debugging tools
     gdb \
     strace \
     && rm -rf /var/lib/apt/lists/*
 
-# Fira Code フォントをインストール（リガチャテスト用）
+# Install Fira Code for ligature tests
 RUN mkdir -p /usr/share/fonts/truetype/firacode && \
     wget -q "https://github.com/tonsky/FiraCode/releases/download/6.2/Fira_Code_v6.2.zip" -O /tmp/firacode.zip && \
     unzip -q /tmp/firacode.zip -d /tmp/firacode && \
@@ -41,22 +41,22 @@ RUN mkdir -p /usr/share/fonts/truetype/firacode && \
     fc-cache -f && \
     rm -rf /tmp/firacode /tmp/firacode.zip
 
-# 作業ディレクトリ
+# Working directory
 WORKDIR /app
 
-# 依存関係のキャッシュのために先にCargo.tomlをコピー
+# Copy the Cargo manifest first to cache dependencies
 COPY Cargo.toml Cargo.lock* ./
 
-# ダミーのsrc/main.rsを作成して依存関係だけビルド（キャッシュ効率化）
+# Build a stub binary so source changes can reuse compiled dependencies
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs
 RUN cargo build --release 2>/dev/null || true
 RUN rm -rf src
 
-# 実際のソースをコピー
+# Copy the project source
 COPY . .
 
-# ビルド
+# Build bcon
 RUN cargo build --release
 
-# デフォルトコマンド
+# Default command
 CMD ["cargo", "run", "--release"]

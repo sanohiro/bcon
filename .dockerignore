@@ -1,7 +1,7 @@
-# ビルド成果物
+# Build artifacts
 target/
 
-# IDEファイル
+# IDE files
 .idea/
 .vscode/
 *.swp
@@ -14,10 +14,10 @@ target/
 # macOS
 .DS_Store
 
-# ドキュメント（ビルド不要）
+# Documentation excluded from builds
 docs/
 *.md
 !README.md
 
-# その他
+# Other files
 *.log

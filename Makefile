@@ -1,31 +1,31 @@
 .PHONY: build run shell test clean
 
-# Dockerイメージをビルド
+# Build the Docker image
 build:
 	docker compose build
 
-# コンテナ内でビルド
+# Build inside the container
 build-docker:
 	docker compose run --rm bcon cargo build --release
 
-# コンテナ内で実行
+# Run inside the container
 run:
 	docker compose run --rm bcon cargo run --release
 
-# コンテナ内でシェルを起動
+# Open a shell in the container
 shell:
 	docker compose run --rm bcon bash
 
-# テストモードで実行
+# Run in test mode
 test:
 	docker compose run --rm bcon cargo run --release -- --test
 
-# クリーンアップ
+# Clean up
 clean:
 	docker compose down -v
 	docker rmi bcon-bcon 2>/dev/null || true
 
-# ウォッチモード（ファイル変更時に自動ビルド）
+# Rebuild when files change
 watch:
 	docker compose run --rm bcon cargo watch -x 'build --release'
 
@@ -33,6 +33,6 @@ watch:
 lint:
 	docker compose run --rm bcon cargo clippy --release
 
-# フォーマット
+# Format the source
 fmt:
 	docker compose run --rm bcon cargo fmt

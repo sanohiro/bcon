@@ -4,14 +4,14 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: bcon-dev
-    # DRMデバイスへのアクセス（Linuxホストで実行時のみ有効）
+    # Access DRM devices on Linux hosts
     # devices:
     #   - /dev/dri:/dev/dri
     # privileged: true
     volumes:
-      # ソースコードのマウント（開発時）
+      # Mount the source tree for development
       - .:/app
-      # cargoキャッシュの永続化
+      # Persist the Cargo cache
       - cargo-cache:/usr/local/cargo/registry
       - cargo-git:/usr/local/cargo/git
       - target-cache:/app/target

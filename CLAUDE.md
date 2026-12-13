@@ -25,19 +25,33 @@ Think "Ghostty for the console" - bringing modern terminal features (True Color,
 
 ## Design Philosophy
 
-**bcon = GPU レンダリング基盤 + 内蔵ペイン分割・タブ**
-
-- 画面分割・タブは内蔵（tmux/zellij は Kitty graphics パススルーを壊すため）
-- セッション永続化が必要な場合は tmux / screen を併用可能
-- bcon が提供するのは：美しく、ヌルヌル動く、モダンなターミナル体験
+bcon combines GPU rendering with built-in panes and tabs. Use the built-in
+layout for Kitty graphics because tmux and zellij can interfere with graphics
+passthrough. Users who need persistent sessions can run tmux or screen.
 
 ```
 ┌─────────────────────────────────┐
-│  bcon                          │  ← GPU レンダリング + ペイン/タブ
+│  bcon                          │  ← GPU rendering, panes and tabs
 ├─────────────────────────────────┤
-│  DRM/KMS + OpenGL ES           │  ← ハードウェア
+│  DRM/KMS + OpenGL ES           │  ← Hardware access
 └─────────────────────────────────┘
 ```
+
+### Features and performance
+
+- Give users control over features they may want to enable or disable.
+- Make normal startup fast without tuning. Choose optimizations automatically
+  based on the environment. Do not add CLI flags, environment variables or
+  configuration keys for users to tune performance.
+- Measure everyday input latency, rendering correctness, bulk output and
+  memory use before adopting an optimization. Drop unsuccessful experiments.
+  Keep benchmark controls in the test harness where possible.
+
+### Repository language
+
+Use English for code comments, messages, scripts and documentation by default.
+Preserve localized documents and translations, and keep language-specific
+samples where the exact text matters for rendering or input tests.
 
 ## Technical Architecture
 
@@ -147,28 +161,31 @@ src/
 
 ## Rendering Philosophy
 
-**美しく、見やすく、速く。** これが bcon のレンダリングの最優先原則。
+Prioritize sharp, readable text and fast, smooth rendering.
 
-### 鮮明さ（ぼやけ防止）
-- グリフの頂点座標は必ず **整数ピクセルに丸める** (`.round()`)
-- 小数ピクセル座標はテクスチャの LINEAR 補間でにじみの原因になる
-- `push_char`, `push_glyph`, `push_text` すべてで適用すること
+### Pixel alignment
 
-### テクスチャアトラス
-- R8 シングルチャネル。フラグメントシェーダーで `alpha = texture.r` として使用
-- アトラス左上 (0,0)-(1,1) に **2x2 の白ピクセル (R=255)** を予約配置
-- `push_rect` は `atlas.solid_uv()` でこの白ピクセルを参照し、不透明な矩形を描画する
-- グリフの中心ピクセルを矩形描画に使ってはならない（ストロークの隙間で alpha≈0 になる）
+Round glyph vertex coordinates to whole pixels with `.round()` in
+`push_char`, `push_glyph` and `push_text`. Linear texture filtering blurs
+glyphs at fractional coordinates.
 
-### フォント選択
-- 主フォントは **等幅フォント** を使うこと（DejaVu Sans Mono, FiraCode 等）
-- CJK フォント (Noto Sans CJK) はフォールバック専用。主フォントに指定すると文字間隔が崩れる
-- セル幅は主フォントの 'M' advance width で決定される
+### Texture atlas
 
-### 視認性
-- テキストの読みやすさを最優先にする
-- 背景色・前景色のコントラスト比を十分に確保する
-- プリエディット等のオーバーレイは確定テキストと明確に区別できるスタイルにする
+- Use a single R8 channel and read `alpha = texture.r` in the fragment shader.
+- Reserve a solid 2×2 white block (R=255) from (0,0) through (1,1).
+- Use `atlas.solid_uv()` in `push_rect` for opaque rectangles. Sampling the
+  center of a glyph can produce near-zero alpha between strokes.
+
+### Font selection
+
+Use a monospaced primary font such as DejaVu Sans Mono or Fira Code.
+The advance width of its `M` sets the cell width. Keep CJK fonts such as
+Noto Sans CJK as fallbacks to prevent spacing errors.
+
+### Readability
+
+Maintain enough contrast between text and background. Give preedit text
+and other overlays a style that clearly distinguishes them from committed text.
 
 ## Key Technical Notes
 
