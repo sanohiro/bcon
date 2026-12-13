@@ -238,7 +238,7 @@ EOF
 ## Start bcon
 
 <details open>
-<summary><strong>Run bcon at the login prompt (systemd, recommended on Debian / Ubuntu)</strong></summary>
+<summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
 Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. For Japanese input, install `dbus-daemon` and use `--init-config=system,jp`.
 

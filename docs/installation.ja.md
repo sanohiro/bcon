@@ -238,7 +238,7 @@ EOF
 ## bcon を起動
 
 <details open>
-<summary><strong>ログイン画面から bcon を使う（systemd・Debian / Ubuntu で推奨）</strong></summary>
+<summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
 ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力を使う場合は `dbus-daemon` を導入し、`--init-config=system,jp` を指定します。
 
