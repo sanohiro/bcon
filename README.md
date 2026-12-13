@@ -145,6 +145,7 @@ Run mpv on the same machine as bcon. Set `allow_kitty_remote = true`
 under `[security]` in `/etc/bcon/config.toml` for the login console or
 `~/.config/bcon/config.toml` for a regular user session. Terminal output
 can then request reads and removal of the signed-in user's shared objects.
+Regular user sessions also allow other local file requests.
 Enable this only in [trusted sessions](docs/configuration.md#clipboard-and-image-permissions).
 
 ```bash

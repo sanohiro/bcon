@@ -3,12 +3,12 @@
 import base64
 import os
 from pathlib import Path
+import select
 import sys
 import tempfile
 import termios
-import tty
-import select
 import time
+import tty
 
 
 def transmit(path, *, width=1):
@@ -16,12 +16,17 @@ def transmit(path, *, width=1):
     request = f"\033_Ga=t,t=s,f=24,s={width},v=1,i=1073741823;{name}\033\\"
     sys.stdout.write(request)
     sys.stdout.flush()
+    fd = sys.stdin.fileno()
     end = time.monotonic() + 3
     reply = bytearray()
     while not reply.endswith(b"\033\\"):
-        if not select.select([sys.stdin], [], [], max(0, end - time.monotonic()))[0]:
+        remaining = end - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
             raise TimeoutError(f"no Kitty reply for {path.name}")
-        reply.extend(os.read(sys.stdin.fileno(), 1024))
+        chunk = os.read(fd, 1024)
+        if not chunk:
+            raise EOFError("terminal closed before the Kitty reply")
+        reply.extend(chunk)
     if b"i=1073741823;" not in reply:
         raise RuntimeError(f"unexpected reply {reply!r}")
     return b";OK" in reply
@@ -53,9 +58,9 @@ def main():
             if transmit(foreign) or not foreign.exists():
                 raise RuntimeError("foreign object was accepted or removed")
     finally:
+        termios.tcsetattr(fd, termios.TCSANOW, settings)
         sys.stdout.write("\033_Ga=d,d=I,i=1073741823,q=2;\033\\")
         sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSANOW, settings)
     print("Kitty shared memory checks passed")
 
 

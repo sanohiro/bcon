@@ -138,7 +138,8 @@ casty https://example.com
 mpv は bcon と同じマシンで実行します。ログインコンソールでは `/etc/bcon/config.toml`、
 一般ユーザーで起動した場合は `~/.config/bcon/config.toml` の `[security]` に
 `allow_kitty_remote = true` を設定します。端末出力からログインユーザーの共有メモリの
-読み取りと削除を要求できるため、[信頼できる環境](docs/configuration.ja.md#クリップボードと画像転送の権限)でのみ有効にしてください。
+読み取りと削除を要求できます。一般ユーザーで bcon を起動した場合は、ほかのローカルファイルの
+読み取りも許可するため、[信頼できる環境](docs/configuration.ja.md#クリップボードと画像転送の権限)でのみ有効にしてください。
 
 ```bash
 mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
