@@ -115,7 +115,7 @@ Open the [installation guide](docs/installation.md) for Ubuntu/Debian, Arch Linu
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon fonts-noto-color-emoji
 bcon --init-config=user
 bcon
 ```

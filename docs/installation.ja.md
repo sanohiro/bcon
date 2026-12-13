@@ -4,14 +4,22 @@
 
 ## 対応システム
 
-お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じパッケージを使えます。設定済みのフォントや入力環境はそのまま使ってください。
+お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。標準の手順では Noto Color Emoji も導入します。絵文字がすでに表示できる場合は、絵文字パッケージを省けます。
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon fonts-noto-color-emoji
+```
+
+[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+
+**任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
+
+```bash
+sudo apt install fonts-noto-cjk
 ```
 
 <details>
@@ -56,7 +64,15 @@ Ubuntu 20.04 と Debian 11 (bullseye) は glibc 2.31 のため非対応です。
 一般ユーザーで [kay-ws さんが管理する AUR パッケージ](https://aur.archlinux.org/packages/bcon) を導入します。セッションファイルも含まれています。
 
 ```bash
-yay -S bcon
+yay -S bcon noto-fonts-emoji
+```
+
+[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+
+**任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
+
+```bash
+sudo pacman -S --needed noto-fonts-cjk
 ```
 
 <details>
@@ -79,7 +95,15 @@ cd yay && makepkg -si
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon
+sudo dnf install bcon google-noto-color-emoji-fonts
+```
+
+[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+
+**任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
+
+```bash
+sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
 QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
@@ -94,31 +118,25 @@ QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しまし�
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon
+sudo zypper install bcon google-noto-coloremoji-fonts
+```
+
+[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+
+**任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
+
+```bash
+sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
 QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
 
 </details>
 
-## フォント（任意）
-
-設定ファイルを生成する前に、必要なフォントだけを導入します。どれも `bcon --init-config=user` で検出でき、日本語入力の設定は不要です。
+<a name="nerd-font"></a>
 
 <details>
-<summary><strong>カラー絵文字</strong></summary>
-
-| OS | コマンド |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-color-emoji` |
-| Arch Linux | `sudo pacman -S --needed noto-fonts-emoji` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-color-emoji-fonts` |
-| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-coloremoji-fonts` |
-
-</details>
-
-<details>
-<summary><strong>Nerd Font のアイコン</strong></summary>
+<summary><strong>Nerd Font のアイコン（全 OS 共通・推奨）</strong></summary>
 
 上記の全ディストリビューションで共通です。一般ユーザーで Bash または `sh` を開き、下のブロックを丸ごと貼り付けて実行してください。`sudo` で DejaVuSansM Nerd Font Mono を全ユーザー向けに導入し、フォントキャッシュを更新します。
 
@@ -136,24 +154,12 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 
 </details>
 
-<details>
-<summary><strong>日本語・中国語・韓国語の表示（CJK フォント）</strong></summary>
-
-| OS | コマンド |
-| ---|--- |
-| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-cjk` |
-| Arch Linux | `sudo pacman -S --needed noto-fonts-cjk` |
-| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts` |
-| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-sans-cjk-fonts` |
-
-</details>
-
 ## bcon を起動
 
 <details>
 <summary><strong>日本語入力（任意）</strong></summary>
 
-日本語が表示されない場合は、先に上の CJK フォントを導入します。次に、OS に合わせて Fcitx5 と変換エンジンを導入します。
+日本語が表示されない場合は、先に各 OS のインストール欄にある CJK フォントを導入します。次に、OS に合わせて Fcitx5 と変換エンジンを導入します。
 
 | OS | コマンド |
 | ---|--- |
@@ -205,7 +211,7 @@ EOF
 
 </details>
 
-空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
+フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。日本語入力を使う場合は `,jp` を付けます。既存の設定がある場合は生成を省いてください。
 
 ```bash
 bcon --init-config=user      # 日本語入力ありなら --init-config=user,jp

@@ -113,7 +113,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon
+sudo apt install bcon fonts-noto-color-emoji
 bcon --init-config=user
 bcon
 ```
