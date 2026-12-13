@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "bcon"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64-simd",

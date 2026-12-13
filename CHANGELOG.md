@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-14
+
+bcon 1.8.0 adds signed RPMs for Fedora and openSUSE, improves scrolling and input response, and fixes image sizing and Japanese text composition at the edge of the screen.
+
+For a minimal system or Japanese input, see the [installation guide](https://github.com/sanohiro/bcon/blob/v1.8.0/docs/installation.md) or the [Japanese guide](https://github.com/sanohiro/bcon/blob/v1.8.0/docs/installation.ja.md).
+
+### Known issue
+
+- [Issue #19](https://github.com/sanohiro/bcon/issues/19) remains open. A user reported a system hang after several minutes in rootless mode. The cause and whether it affects this version are unconfirmed.
+
 ### Added
 
 - Render COLRv1 emoji, including flags and ZWJ sequences, with the existing glyph atlas.
 - Build signed x86_64 and aarch64 RPMs and publish DNF and Zypper metadata alongside APT.
 - Include a dedicated SELinux policy for the systemd login console and its user IME in Fedora and openSUSE RPMs.
 - Test RPM upgrades, service login, logout, reauthentication, Japanese input, Nerd Font icons and graphics with SELinux enforcing.
-
+- Test the external Arch Linux AUR package and the current build in separate QEMU guests.
 - The systemd login console supports Kitty shared memory after a non-root login when `security.allow_kitty_remote` is enabled. The session helper opens and removes objects as the logged-in user.
 - Log startup stages with `BCON_STARTUP_TIMING=1` and frame completions with `BCON_FRAME_TIMING=1`.
 - Bind `previous_prompt` and `next_prompt` to navigate OSC 133 shell prompts in scrollback.
@@ -31,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Debian and Ubuntu packages now depend on Mesa DRI drivers and the fontconfig tools.
 - Read only the requested Kitty file or shared memory range. Check file type, size and raw pixel dimensions before decoding. Only accept shared objects owned by the session user.
 - Read packed RGB from shared memory in 192 KiB blocks before uploading RGBA textures.
 - Read Kitty shared memory before unlinking and closing it. Check the object identity before cleanup to avoid deleting a replacement frame.
@@ -59,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Resolve the desktop session binary next to the launcher on both `/usr/bin` and `/usr/local/bin` installations.
+- Show the distribution name and align lines in Fedora and Arch Linux console login banners.
 - Draw color emoji in inline IME preedit and candidate lists using the same grapheme atlas as committed text.
 - Align glyphs to whole pixels so text stays in place when switching between the grid and IME preedit on rotated displays.
 - Keep inline IME composition and the caret within the active pane near its right edge.
