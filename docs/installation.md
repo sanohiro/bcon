@@ -14,7 +14,9 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon fonts-noto-color-emoji
 ```
 
-Terminal text requires a **monospace font**. The bcon package pulls in DejaVu Sans Mono as a dependency. To display emoji, you also need an **emoji font**. You can use your preferred fonts for both. Omit the emoji package if you already have a working emoji font.
+This example uses two common choices, DejaVu Sans Mono for **monospaced text** and Noto Color Emoji for **emoji**. You can choose your own fonts for both.
+
+The bcon package installs the monospace font required for terminal text. If emoji already display correctly, you can omit the emoji package from the command above.
 
 Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
 
@@ -76,7 +78,9 @@ yay -S bcon
 sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
 ```
 
-Terminal text requires a **monospace font**. The command above installs DejaVu Sans Mono. To display emoji, you also need an **emoji font**. You can use your preferred fonts for both. Omit the emoji package if you already have a working emoji font.
+This example uses two common choices, DejaVu Sans Mono for **monospaced text** and Noto Color Emoji for **emoji**. You can choose your own fonts for both.
+
+The bcon package installs the monospace font required for terminal text. If emoji already display correctly, you can omit the emoji package from the command above.
 
 **Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
 
@@ -126,7 +130,9 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo dnf install bcon google-noto-color-emoji-fonts
 ```
 
-Terminal text requires a **monospace font**. The bcon package pulls in DejaVu Sans Mono as a dependency. To display emoji, you also need an **emoji font**. You can use your preferred fonts for both. Omit the emoji package if you already have a working emoji font.
+This example uses two common choices, DejaVu Sans Mono for **monospaced text** and Noto Color Emoji for **emoji**. You can choose your own fonts for both.
+
+The bcon package installs the monospace font required for terminal text. If emoji already display correctly, you can omit the emoji package from the command above.
 
 Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
 
@@ -157,7 +163,9 @@ sudo zypper refresh bcon
 sudo zypper install bcon google-noto-coloremoji-fonts
 ```
 
-Terminal text requires a **monospace font**. The bcon package pulls in DejaVu Sans Mono as a dependency. To display emoji, you also need an **emoji font**. You can use your preferred fonts for both. Omit the emoji package if you already have a working emoji font.
+This example uses two common choices, DejaVu Sans Mono for **monospaced text** and Noto Color Emoji for **emoji**. You can choose your own fonts for both.
+
+The bcon package installs the monospace font required for terminal text. If emoji already display correctly, you can omit the emoji package from the command above.
 
 Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
 
