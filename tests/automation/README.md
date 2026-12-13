@@ -18,7 +18,7 @@ Remove the corresponding `work/rpm/<distro>/cache` to provision again after a
 dependency change. Tumbleweed snapshots change. Remove the cached cloud image
 as well to download a new snapshot.
 
-The harness packages the checkout twice with test versions and a disposable
+The harness builds a prerelease and two stable RPMs with a disposable
 signing key. The guest runs the repository installer against a local copy of
 the signed repository, installs, upgrades, removes and reinstalls bcon. The
 test then logs in through the distribution's getty, selects an IME candidate

@@ -111,12 +111,6 @@ sudo zypper refresh bcon
 sudo zypper install bcon
 ```
 
-最小構成では logind によるセッションの有効化に polkit が必要な場合があります。
-
-```bash
-sudo zypper install polkit
-```
-
 **日本語入力と絵文字（任意）**
 
 ```bash

@@ -9,7 +9,7 @@ Summary: GPU-accelerated terminal for the Linux console
 License: MIT
 URL: https://github.com/sanohiro/bcon
 Source0: bcon-linux-%{_target_cpu}.tar.gz
-Requires: systemd, fontconfig, xkeyboard-config
+Requires: systemd, polkit, fontconfig, xkeyboard-config
 Requires: libEGL.so.1()(64bit), libGLESv2.so.2()(64bit), libdrm.so.2()(64bit)
 Requires: libdbus-1.so.3()(64bit)
 Requires: (dejavu-sans-mono-fonts or dejavu-fonts)

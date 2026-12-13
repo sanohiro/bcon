@@ -19,11 +19,13 @@ cd "$tmp"
 mkdir release
 tar czf release/bcon-linux-x86_64.tar.gz -C "$root/target/release" bcon \
     -C "$root" bcon-session bcon@.service bcon.desktop README.md LICENSE
-for version in 0.0.1 0.0.2; do
+for version in v0.0.1-rc.1 0.0.1 0.0.2; do
     "$root/packaging/rpm.sh" "$version" x86_64
     gpg --verify apt-repo/rpm/x86_64/repodata/repomd.xml.asc
     mv apt-repo/rpm "$version"
 done
+test -f release/bcon-0.0.1~rc.1-1.x86_64.rpm
+rpm --nosignature -qpR release/bcon-0.0.2-1.x86_64.rpm | grep -Fx polkit
 sed 's|https://sanohiro.github.io/bcon/rpm|file:///var/tmp/bcon-test/rpm|' \
     "$root/.github/install.sh" > install.sh
 tar czf "$root/work/rpm/packages.tar.gz" install.sh 0.0.1 0.0.2

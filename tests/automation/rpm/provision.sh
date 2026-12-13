@@ -10,7 +10,7 @@ case "$ID" in
     opensuse-leap|opensuse-tumbleweed)
         engine=fcitx5-mozc
         if [[ $ID == opensuse-leap ]]; then engine=fcitx5-anthy; fi
-        zypper -n install --no-recommends "${common[@]}" "$engine" polkit chafa \
+        zypper -n install --no-recommends "${common[@]}" "$engine" chafa \
             google-noto-sans-cjk-fonts google-noto-coloremoji-fonts ;;
     *) exit 1 ;;
 esac

@@ -111,12 +111,6 @@ sudo zypper refresh bcon
 sudo zypper install bcon
 ```
 
-If you started from a minimal image, install polkit for logind session activation.
-
-```bash
-sudo zypper install polkit
-```
-
 **Optional Japanese input and emoji**
 
 ```bash
