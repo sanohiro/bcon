@@ -11,12 +11,18 @@
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
+sudo apt install bcon
 ```
 
-等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo apt install fonts-noto-color-emoji
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -73,10 +79,16 @@ Ubuntu 20.04 と Debian 11 (bullseye) は glibc 2.31 のため非対応です。
 
 ```bash
 yay -S bcon
-sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
+sudo pacman -S --needed ttf-dejavu
 ```
 
-等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。すでに使いたいフォントが入っている場合は、該当するパッケージを省いてください。両方とも入っていれば、上の `pacman` コマンドは不要です。
+本文には等幅フォントが必要です。ここでは DejaVu Sans Mono を例にしています。お好みの等幅フォントがすでに入っていれば、上の `pacman` コマンドは不要です。
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo pacman -S --needed noto-fonts-emoji
+```
 
 **推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、Nerd Font を導入します。フォントは bcon が起動時に自動検出します。
 
@@ -123,12 +135,18 @@ cd yay && makepkg -si
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon google-noto-color-emoji-fonts
+sudo dnf install bcon
 ```
 
-等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo dnf install google-noto-color-emoji-fonts
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 
@@ -154,12 +172,18 @@ QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しまし�
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon google-noto-coloremoji-fonts
+sudo zypper install bcon
 ```
 
-等幅フォントの DejaVu Sans Mono と絵文字フォントの Noto Color Emoji は一般的な例です。お好みのフォントに変更できます。等幅フォントは bcon と一緒にインストールされます。絵文字フォントがすでに入っていれば、上のコマンドから絵文字パッケージを省けます。
+本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
 
-[Nerd Font](#nerd-font) の導入を**推奨**します。Yazi や `eza --icons` のファイル・フォルダーのアイコン、Starship のプロンプトの記号などに使われます。
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```bash
+sudo zypper install google-noto-coloremoji-fonts
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、[Nerd Font](#nerd-font) を導入します。
 
 **任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
 

@@ -11,12 +11,18 @@ Open your distribution below. These examples start with a minimal installation a
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon fonts-noto-color-emoji
+sudo apt install bcon
 ```
 
-DejaVu Sans Mono and Noto Color Emoji are common examples. You can use any suitable monospace and emoji fonts you prefer. The bcon package installs a monospace font. If you already have an emoji font, omit the emoji package from the command above.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo apt install fonts-noto-color-emoji
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -73,10 +79,16 @@ Install the [AUR package maintained by kay-ws](https://aur.archlinux.org/package
 
 ```bash
 yay -S bcon
-sudo pacman -S --needed ttf-dejavu noto-fonts-emoji
+sudo pacman -S --needed ttf-dejavu
 ```
 
-DejaVu Sans Mono and Noto Color Emoji are common examples. You can use any suitable monospace and emoji fonts you prefer. Omit the package for any font you already have. If you have both, skip the `pacman` command above.
+Terminal text requires a monospace font. DejaVu Sans Mono is one example. Skip the `pacman` command above if you already have a monospace font you like.
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo pacman -S --needed noto-fonts-emoji
+```
 
 **Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
 
@@ -123,12 +135,18 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo dnf install bcon google-noto-color-emoji-fonts
+sudo dnf install bcon
 ```
 
-DejaVu Sans Mono and Noto Color Emoji are common examples. You can use any suitable monospace and emoji fonts you prefer. The bcon package installs a monospace font. If you already have an emoji font, omit the emoji package from the command above.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo dnf install google-noto-color-emoji-fonts
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
@@ -154,12 +172,18 @@ Available from the first [release with RPM assets](https://github.com/sanohiro/b
 ```bash
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo zypper refresh bcon
-sudo zypper install bcon google-noto-coloremoji-fonts
+sudo zypper install bcon
 ```
 
-DejaVu Sans Mono and Noto Color Emoji are common examples. You can use any suitable monospace and emoji fonts you prefer. The bcon package installs a monospace font. If you already have an emoji font, omit the emoji package from the command above.
+The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.
 
-Install a [Nerd Font](#nerd-font) (recommended) to display file and folder icons in Yazi and `eza --icons`, as well as symbols in Starship prompts.
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```bash
+sudo zypper install google-noto-coloremoji-fonts
+```
+
+**Recommended** · Install a [Nerd Font](#nerd-font) for icons and symbols in Yazi, `eza --icons` and Starship.
 
 **Optional** · CJK fonts for Chinese, Japanese and Korean text
 
