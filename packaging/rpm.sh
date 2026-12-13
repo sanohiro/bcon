@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run on Ubuntu with rpm and createrepo-c. Use an isolated signing keyring.
+set -euo pipefail
+spec=$(realpath "$(dirname "$0")/bcon.spec")
+version=${1#v}
+shift
+[[ $version =~ ^[0-9]+(\.[0-9]+)+$ && $# -gt 0 ]]
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" && !seen++ {print $10}')
+test -n "$key"
+mkdir -p apt-repo/rpm
+gpg --armor --export "$key" > apt-repo/rpm/bcon.asc
+for arch in "$@"; do
+    case $arch in x86_64|aarch64) ;; *) exit 1 ;; esac
+    rpmbuild -bb --target "$arch" --define "_topdir $root" \
+        --define "_sourcedir $PWD/release" --define "bcon_version $version" "$spec"
+    rpm="$root/RPMS/$arch/bcon-$version-1.$arch.rpm"
+    rpm -qpR "$rpm" | grep 'libseat.so.1()(64bit)'
+    rpmsign --define "_gpg_name $key" --define "__gpg /usr/bin/gpg" \
+        --define "_gpg_digest_algo sha256" --addsign "$rpm"
+    cp "$rpm" release/
+    repo=apt-repo/rpm/$arch
+    mkdir -p "$repo"
+    cp "$rpm" "$repo/"
+    createrepo_c --checksum sha256 "$repo"
+    meta=$repo/repodata/repomd.xml
+    gpg --batch --yes --local-user "$key" --armor --detach-sign "$meta"
+    cp apt-repo/rpm/bcon.asc "$meta.key"
+done
