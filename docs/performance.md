@@ -2449,10 +2449,30 @@ Stock mpv 0.37.0 played a five-second 640×360, 15 fps clip via
 shell. The renderer was virgl with KMS overlays disabled. This run
 did not measure frame drops, 60 fps playback or physical GPU scanout.
 
-In a separate run of `bench_terminal_scroll`, the second and third
-10,000-line batches took 0.572 and 0.576 ms for ASCII and 0.871 and
-0.831 ms for Japanese. These timings cover terminal processing only.
-We did not run a scalar baseline to quantify the NEON speedup.
+#### Scroll processing with and without NEON
+
+We compared the release test binary with a temporary build of the
+same revision that returned `false` from `neon::available()`. This
+disables bcon's explicit NEON helpers. Both builds retain compiler
+optimizations and SIMD in dependencies.
+
+Each of two runs paired 24 invocations of `bench_terminal_scroll` per
+build, alternating which build ran first. For each invocation we averaged
+the second and third batches of 10,000 lines on a 100×37 grid. The table
+shows median milliseconds per batch. The benchmark excludes rendering.
+
+| Input | Run 1 off | Run 1 on | Run 2 off | Run 2 on |
+|---|---:|---:|---:|---:|
+| Japanese | 0.971 | 0.743 | 0.986 | 0.763 |
+| ASCII | 0.469 | 0.456 | 0.483 | 0.464 |
+| ANSI | 1.488 | 1.533 | 1.469 | 1.500 |
+| Mixed emoji | 1.789 | 1.859 | 1.767 | 1.891 |
+| Blank | 0.372 | 0.367 | 0.374 | 0.366 |
+
+Japanese took about 23% less time with NEON and finished faster in
+47 of 48 pairs. ASCII took 3–4% less time. ANSI took 2–3% longer and
+mixed emoji took 4–7% longer. These smaller differences warrant
+follow-up before drawing conclusions about interactive use.
 
 ### Reusing DRM state and scanning terminal payloads
 
