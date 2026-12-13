@@ -14,13 +14,6 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo apt install bcon
 ```
 
-**日本語入力と絵文字（任意）**
-
-```bash
-sudo apt install fonts-noto-cjk fonts-noto-color-emoji
-sudo apt install --no-install-recommends fcitx5 fcitx5-mozc
-```
-
 <details>
 <summary><strong>配布版の選択と旧版からの更新</strong></summary>
 
@@ -89,13 +82,6 @@ curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
 sudo dnf install bcon
 ```
 
-**日本語入力と絵文字（任意）**
-
-```bash
-sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc \
-    google-noto-sans-cjk-jp-fonts google-noto-color-emoji-fonts
-```
-
 QEMU の Fedora Cloud Base 45（x86_64、SELinux Enforcing）で確認しました。標準の Noto COLRv1 をそのまま使えます。
 
 </details>
@@ -111,30 +97,30 @@ sudo zypper refresh bcon
 sudo zypper install bcon
 ```
 
-**日本語入力と絵文字（任意）**
-
-```bash
-# Leap 16.0
-sudo zypper install --no-recommends fcitx5 fcitx5-anthy \
-    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
-```
-
-```bash
-# Tumbleweed
-sudo zypper install --no-recommends fcitx5 fcitx5-mozc \
-    google-noto-sans-cjk-fonts google-noto-coloremoji-fonts
-```
-
 QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を確認しました。img2sixel の出力が空になるときは `chafa -f sixels image.png` が使えます。
 
 </details>
 
-## bcon を起動
+## フォント（任意）
+
+設定ファイルを生成する前に、必要なフォントだけを導入します。どれも `bcon --init-config=user` で検出でき、日本語入力の設定は不要です。
 
 <details>
-<summary><strong>Nerd Font のアイコン（任意）</strong></summary>
+<summary><strong>カラー絵文字</strong></summary>
 
-設定ファイルを生成する前に導入します。すでにアイコンを表示できていればこの手順は不要です。
+| OS | コマンド |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-color-emoji` |
+| Arch Linux | `sudo pacman -S --needed noto-fonts-emoji` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-color-emoji-fonts` |
+| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-coloremoji-fonts` |
+
+</details>
+
+<details>
+<summary><strong>Nerd Font のアイコン</strong></summary>
+
+上記の全ディストリビューションで共通です。一般ユーザーで Bash または `sh` を開き、下のブロックを丸ごと貼り付けて実行してください。`sudo` で DejaVuSansM Nerd Font Mono を全ユーザー向けに導入し、フォントキャッシュを更新します。
 
 ```sh
 (
@@ -151,7 +137,31 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 </details>
 
 <details>
-<summary><strong>日本語環境セットアップ</strong></summary>
+<summary><strong>日本語・中国語・韓国語の表示（CJK フォント）</strong></summary>
+
+| OS | コマンド |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install fonts-noto-cjk` |
+| Arch Linux | `sudo pacman -S --needed noto-fonts-cjk` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts` |
+| openSUSE Leap / Tumbleweed | `sudo zypper install --no-recommends google-noto-sans-cjk-fonts` |
+
+</details>
+
+## bcon を起動
+
+<details>
+<summary><strong>日本語入力（任意）</strong></summary>
+
+日本語が表示されない場合は、先に上の CJK フォントを導入します。次に、OS に合わせて Fcitx5 と変換エンジンを導入します。
+
+| OS | コマンド |
+| ---|--- |
+| Ubuntu / Debian / Raspberry Pi OS | `sudo apt install --no-install-recommends fcitx5 fcitx5-mozc` |
+| Arch Linux | `sudo pacman -S --needed fcitx5 fcitx5-mozc` |
+| Fedora | `sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc` |
+| openSUSE Leap 16.0 | `sudo zypper install --no-recommends fcitx5 fcitx5-anthy` |
+| openSUSE Tumbleweed | `sudo zypper install --no-recommends fcitx5 fcitx5-mozc` |
 
 Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
 

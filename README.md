@@ -108,7 +108,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## Quick Start
 
-Open the [installation guide](docs/installation.md) for Ubuntu/Debian, Arch Linux, Fedora or openSUSE. It covers automatic startup after login, Japanese input and Nerd Fonts.
+Open the [installation guide](docs/installation.md) for Ubuntu/Debian, Arch Linux, Fedora or openSUSE. It covers automatic startup after login, color emoji, Nerd Font icons, CJK fonts and Japanese input.
 
 <details>
 <summary><strong>Ubuntu / Debian</strong></summary>
