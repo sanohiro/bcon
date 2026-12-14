@@ -13,8 +13,9 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct Clipboard {
     text: Rc<RefCell<String>>,
     path: Option<PathBuf>,
-    /// The last write to `path` failed, so the file is older than `text`
-    file_stale: Rc<std::cell::Cell<bool>>,
+    /// When the last write to `path` failed. Until the file changes after
+    /// that, it is older than `text`.
+    write_failed: Rc<std::cell::Cell<Option<std::time::SystemTime>>>,
     paste_key: Option<PasteKeys>,
 }
 
@@ -31,7 +32,7 @@ impl Clone for Clipboard {
         Self {
             text: self.text.clone(),
             path: self.path.clone(),
-            file_stale: self.file_stale.clone(),
+            write_failed: self.write_failed.clone(),
             paste_key: None,
         }
     }
@@ -89,6 +90,7 @@ impl Clipboard {
     pub fn set_path(&mut self, path: &str) {
         self.path = (!path.is_empty() && !nix::unistd::Uid::effective().is_root())
             .then(|| PathBuf::from(path));
+        self.write_failed.set(None);
     }
 
     pub fn set(&self, text: String) -> Result<()> {
@@ -104,20 +106,23 @@ impl Clipboard {
                 file.persist(path)?;
                 Ok(())
             });
-            self.file_stale.set(written.is_err());
+            self.write_failed.set(written.is_err().then(std::time::SystemTime::now));
             written?;
         }
         Ok(())
     }
 
     pub fn read(&self) -> Result<String> {
-        if let Some(path) = self.path.as_ref().filter(|_| !self.file_stale.get()) {
+        if let Some(path) = &self.path {
             let file = match std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
                 .open(path)
             {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let failed = self.write_failed.get().is_some();
+                    return Ok(if failed { self.text.borrow().clone() } else { String::new() });
+                }
                 other => other?,
             };
             let meta = file.metadata()?;
@@ -127,6 +132,9 @@ impl Clipboard {
                     && meta.mode() & 0o077 == 0,
                 "clipboard file must be private and owned by this user"
             );
+            if self.write_failed.get().is_some_and(|at| meta.modified().is_ok_and(|m| m <= at)) {
+                return Ok(self.text.borrow().clone());
+            }
             ensure!(
                 meta.len() <= MAX_BYTES as u64,
                 "clipboard file exceeds size limit"
@@ -165,6 +173,25 @@ mod tests {
         pane.paste_key.as_mut().unwrap().deadline = Instant::now();
         assert!(!pane.can_reply_to_read(false, foreground));
         assert!(pane.can_reply_to_read(true, foreground));
+    }
+
+    #[test]
+    fn failed_file_write_keeps_pastes_current() {
+        if nix::unistd::Uid::effective().is_root() {
+            return; // The clipboard file is not used as root.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut clipboard = Clipboard::default();
+        clipboard.set_path(dir.path().join("missing/clip").to_str().unwrap());
+        assert!(clipboard.set("copied".into()).is_err());
+        assert_eq!(clipboard.read().unwrap(), "copied");
+        // A file written later by someone else wins again.
+        let path = dir.path().join("clip");
+        clipboard.set_path(path.to_str().unwrap());
+        let mut other = Clipboard::default();
+        other.set_path(path.to_str().unwrap());
+        other.set("other".into()).unwrap();
+        assert_eq!(clipboard.read().unwrap(), "other");
     }
 
     #[test]
