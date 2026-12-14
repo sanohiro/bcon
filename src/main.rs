@@ -3531,6 +3531,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Key input processing in search mode
                     if term.search.is_some() {
+                        let mut query_edited = false;
                         if let Some(ref mut search) = term.search {
                             let has_matches = !search.matches.is_empty();
 
@@ -3555,7 +3556,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 xkbcommon::xkb::keysyms::KEY_BackSpace => {
                                     search.query.pop();
                                     // Clear matches when query changes
-                                    search.matches.clear();
+                                    search.clear_matches();
+                                    query_edited = true;
                                 }
                                 // n / N: Move between matches (only after search executed)
                                 xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
@@ -3573,10 +3575,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     if !raw.utf8.is_empty() && !ctrl {
                                         search.query.push_str(&raw.utf8);
                                         // Clear matches when query changes
-                                        search.matches.clear();
+                                        search.clear_matches();
+                                        query_edited = true;
                                     }
                                 }
                             }
+                        }
+                        if query_edited {
+                            term.grid.mark_all_dirty();
                         }
                         needs_redraw = true;
                         continue;

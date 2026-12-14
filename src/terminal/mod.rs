@@ -148,6 +148,13 @@ impl SearchState {
         }
     }
 
+    /// Forget the matches of the previous query while it is being edited.
+    pub fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.row_matches.clear();
+        self.current_match = 0;
+    }
+
     /// Build row_matches index from matches
     fn build_row_index(&mut self) {
         self.row_matches.clear();
