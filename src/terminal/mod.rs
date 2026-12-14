@@ -1438,6 +1438,7 @@ impl Terminal {
                     self.abort_kitty_chunk();
                 }
                 self.clear_control_buffer();
+                self.vt_parser = vte::Parser::new();
                 self.dcs_handler = None;
                 self.apc_state = ApcState::Normal;
                 continue;
@@ -1451,6 +1452,12 @@ impl Terminal {
                     }
                 }
                 ApcState::Escape => {
+                    // These introducers bypass vte. Cancel any partial CSI,
+                    // UTF-8 or DCS it was parsing before the intercepted ESC.
+                    if matches!(byte, b']' | b'_' | b'P') {
+                        self.vt_parser = vte::Parser::new();
+                        self.dcs_handler = None;
+                    }
                     if byte == b']' {
                         self.apc_buffer.clear();
                         self.apc_state = ApcState::Osc;
@@ -1523,7 +1530,10 @@ impl Terminal {
                     }
                 }
                 ApcState::DcsParams => {
-                    if (0x40..=0x7E).contains(&byte) {
+                    if byte == 0x1b {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                    } else if (0x40..=0x7E).contains(&byte) {
                         if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
                             let params = SixelDecoder::params_from_text(&self.apc_buffer);
@@ -4194,6 +4204,16 @@ mod review_regression_tests {
         term.pending_output = 0..bytes.len();
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    #[test]
+    fn intercepted_controls_cancel_partial_csi() {
+        for control in [b"\x1b]2;title\x07".as_slice(), b"\x1b_X\x1b\\", b"\x1b\x18"] {
+            let mut t = term(10, 5, b"\x1b[31");
+            for byte in control { feed(&mut t, &[*byte]); }
+            feed(&mut t, b"m");
+            assert_eq!(t.grid.cell(0, 0).ch(), 'm');
         }
     }
 

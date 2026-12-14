@@ -890,7 +890,8 @@ async fn ime_async_main(
                 // connection so keys go to the terminal and bcon reconnects.
                 let reply = tokio::time::timeout(IME_REPLY_TIMEOUT, ic.process_key_event(
                     key_event.keysym,
-                    key_event.keycode,
+                    // The D-Bus frontend expects an XKB hardware keycode.
+                    key_event.keycode + 8,
                     key_event.xkb_state,
                     !key_event.is_press,
                     0, // time

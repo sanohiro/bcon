@@ -1251,6 +1251,18 @@ pub fn keysym_to_bytes_with_mods(
     }
     if release { return Vec::new(); }
 
+    // Consult the keysym before legacy Ctrl/Alt translation loses the
+    // printable character. Level one preserves standard control bindings.
+    if config.modify_other_keys != 0 && has_mods && config.kitty_flags == 0 {
+        let code = xkb::keysym_to_utf32(sym);
+        let special = matches!(code, 8 | 9 | 13 | 27 | 127);
+        if (config.modify_other_keys >= 2 && (code >= 32 || special))
+            || (ctrl && (special || (shift && code >= 32) || code == 32))
+        {
+            return format!("\x1b[27;{mod_code};{code}~").into_bytes();
+        }
+    }
+
     // Shift+Tab is back-tab (CBT) in xterm.
     if raw == keysyms::KEY_Tab && shift && !ctrl {
         return if alt { b"\x1b\x1b[Z".to_vec() } else { b"\x1b[Z".to_vec() };
@@ -1275,26 +1287,6 @@ pub fn keysym_to_bytes_with_mods(
             let mut result = vec![0x1b];
             result.extend(base);
             return result;
-        }
-    }
-
-    // modifyOtherKeys: send modified characters as CSI 27;{mod};{code}~ format
-    // Level 1: only for keys that would otherwise be ambiguous
-    // Level 2: for all modified keys
-    if config.modify_other_keys >= 1 && has_mods {
-        let ch = utf8.chars().next().unwrap_or('\0');
-        if ch.is_ascii_graphic() {
-            // Level 1: only Ctrl+letter and a few special cases
-            // Level 2: all modified printable characters
-            let should_encode = if config.modify_other_keys >= 2 {
-                true
-            } else {
-                // Level 1: Ctrl+letter (excluding Ctrl+C, Ctrl+Z, etc. that have standard meanings)
-                ctrl && !alt && ch.is_ascii_alphabetic()
-            };
-            if should_encode {
-                return format!("\x1b[27;{};{}~", mod_code, ch as u32).into_bytes();
-            }
         }
     }
 
@@ -1579,6 +1571,16 @@ mod kitty_encoding_tests {
             kitty_flags: 1, // disambiguate escape codes
             ..KeyboardConfig::default()
         }
+    }
+
+    #[test]
+    fn modify_other_keys_precedes_legacy_translation() {
+        let cfg = KeyboardConfig { modify_other_keys: 2, ..Default::default() };
+        let a = xkb::Keysym::new(keysyms::KEY_a);
+        assert_eq!(keysym_to_bytes_with_mods(a, "\x01", true, false, false, &cfg), b"\x1b[27;5;97~");
+        assert_eq!(keysym_to_bytes_with_mods(a, "a", false, true, false, &cfg), b"\x1b[27;3;97~");
+        let level1 = KeyboardConfig { modify_other_keys: 1, ..cfg };
+        assert_eq!(keysym_to_bytes_with_mods(a, "\x01", true, false, false, &level1), b"\x01");
     }
 
     #[test]
