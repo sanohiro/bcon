@@ -13,6 +13,8 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct Clipboard {
     text: Rc<RefCell<String>>,
     path: Option<PathBuf>,
+    /// The last write to `path` failed, so the file is older than `text`
+    file_stale: Rc<std::cell::Cell<bool>>,
     paste_key: Option<PasteKeys>,
 }
 
@@ -29,6 +31,7 @@ impl Clone for Clipboard {
         Self {
             text: self.text.clone(),
             path: self.path.clone(),
+            file_stale: self.file_stale.clone(),
             paste_key: None,
         }
     }
@@ -96,15 +99,19 @@ impl Clipboard {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(self.text.borrow().as_bytes())?;
-            file.persist(path)?;
+            let written = tempfile::NamedTempFile::new_in(parent).map_err(anyhow::Error::from).and_then(|mut file| {
+                file.write_all(self.text.borrow().as_bytes())?;
+                file.persist(path)?;
+                Ok(())
+            });
+            self.file_stale.set(written.is_err());
+            written?;
         }
         Ok(())
     }
 
     pub fn read(&self) -> Result<String> {
-        if let Some(path) = &self.path {
+        if let Some(path) = self.path.as_ref().filter(|_| !self.file_stale.get()) {
             let file = match std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
