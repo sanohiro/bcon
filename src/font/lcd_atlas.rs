@@ -82,6 +82,9 @@ pub struct LcdGlyphAtlas {
     font_main: FtFont,
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
+    /// Symbols and CJK fonts that could not take the current size. They
+    /// are retried on the next size change.
+    parked_fonts: [Option<FtFont>; 2],
     /// Dynamically loaded fallback fonts (from fontconfig, keyed by file path)
     font_fallbacks: Vec<((std::path::PathBuf, u32), FtFont)>,
     font_size: u32,
@@ -208,7 +211,9 @@ impl LcdGlyphAtlas {
         // ASCII preload
         for ch in (0x20u8..=0x7Eu8).map(|c| c as char) {
             if let Some(ft_glyph) = font_main.rasterize(ch) {
-                if ft_glyph.width == 0 || ft_glyph.height == 0 {
+                if ft_glyph.width == 0 || ft_glyph.height == 0
+                    || ft_glyph.width > atlas_width || ft_glyph.height > atlas_height
+                {
                     continue;
                 }
 
@@ -264,7 +269,8 @@ impl LcdGlyphAtlas {
             }
         }
 
-        let rows = (cursor_y + row_height).max(2);
+        // A failed shelf wrap can leave the cursor beyond the last populated row.
+        let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
         let texture_rows = super::texture_rows(rows, atlas_height);
 
         // Create OpenGL texture (RGB8)
@@ -350,6 +356,7 @@ impl LcdGlyphAtlas {
             font_main,
             font_symbols,
             font_cjk,
+            parked_fonts: [None, None],
             font_fallbacks: Vec::new(),
             font_size,
             lcd_mode,
@@ -662,7 +669,11 @@ impl LcdGlyphAtlas {
         // Non-phased glyph: check if already cached
         let has_base = self.styled_maps(style).0.contains_key(&ch);
         if !has_base {
-            let ft_glyph = self.rasterize_styled_from_chain(ch, style);
+            let ft_glyph = self.rasterize_styled_from_chain(ch, style).or_else(|| {
+                // A styled glyph may be the first use of a new fallback face.
+                self.load_fontconfig_fallback(ch)?;
+                self.rasterize_styled_from_chain(ch, style)
+            });
             if let Some(g) = ft_glyph {
                 if let Some(info) = self.pack_glyph(&g, &format!("U+{:04X}/{:?}", ch as u32, style))
                 {
@@ -763,32 +774,30 @@ impl LcdGlyphAtlas {
     }
 
     /// Rasterize styled glyph from font chain (main → symbols → CJK → fallbacks)
-    fn rasterize_styled_from_chain(&self, ch: char, style: FontStyle) -> Option<FtGlyph> {
-        let rasterize = |font: &FtFont| -> Option<FtGlyph> {
+    fn rasterize_styled_from_chain(&mut self, ch: char, style: FontStyle) -> Option<FtGlyph> {
+        let rasterize = |font: &mut FtFont| -> Option<FtGlyph> {
             match style {
                 FontStyle::Regular => font.rasterize(ch),
                 FontStyle::Bold => font.rasterize_bold(ch),
-                // Italic/BoldItalic need &self for transform, but rasterize_styled uses &self
-                // since it resets the transform. Use rasterize_styled on the font.
                 FontStyle::Italic => font.rasterize_styled(ch, false, true),
                 FontStyle::BoldItalic => font.rasterize_styled(ch, true, true),
             }
         };
 
-        if let Some(g) = rasterize(&self.font_main) {
+        if let Some(g) = rasterize(&mut self.font_main) {
             return Some(g);
         }
-        if let Some(ref symbols) = self.font_symbols {
+        if let Some(ref mut symbols) = self.font_symbols {
             if let Some(g) = rasterize(symbols) {
                 return Some(g);
             }
         }
-        if let Some(ref cjk) = self.font_cjk {
+        if let Some(ref mut cjk) = self.font_cjk {
             if let Some(g) = rasterize(cjk) {
                 return Some(g);
             }
         }
-        for (_path, font) in &self.font_fallbacks {
+        for (_path, font) in &mut self.font_fallbacks {
             if let Some(g) = rasterize(font) {
                 return Some(g);
             }
@@ -948,11 +957,20 @@ impl LcdGlyphAtlas {
             warn!("FreeType size change failed");
             return (self.cell_width, self.cell_height);
         }
-        if let Some(ref mut symbols) = self.font_symbols {
-            let _ = symbols.set_size(new_size_u32);
-        }
-        if let Some(ref mut cjk) = self.font_cjk {
-            let _ = cjk.set_size(new_size_u32);
+        // A font stuck at the old size would no longer fit the cells. Park
+        // it until a size it supports comes back.
+        let [parked_symbols, parked_cjk] = &mut self.parked_fonts;
+        for (name, slot, parked) in [
+            ("symbols", &mut self.font_symbols, parked_symbols),
+            ("CJK", &mut self.font_cjk, parked_cjk),
+        ] {
+            let Some(mut font) = slot.take().or_else(|| parked.take()) else { continue };
+            if font.set_size(new_size_u32).is_ok() {
+                *slot = Some(font);
+            } else {
+                warn!("Not using the {name} font: size {new_size_u32} not available");
+                *parked = Some(font);
+            }
         }
 
         self.font_fallbacks

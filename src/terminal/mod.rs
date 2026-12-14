@@ -67,8 +67,10 @@ pub struct CopyModeState {
     pub cursor_col: usize,
     /// Selection active flag
     pub selecting: bool,
-    /// Selection start position (when selecting=true)
-    pub anchor_row: usize,
+    /// Selection start (when selecting=true). The row is absolute
+    /// (`scrollback_total - scroll_offset + display row`), so it stays on
+    /// its line while copy mode scrolls.
+    pub anchor_row: u64,
     pub anchor_col: usize,
 }
 
@@ -83,30 +85,39 @@ impl CopyModeState {
         }
     }
 
-    /// Start/toggle selection
-    pub fn toggle_selection(&mut self) {
+    /// Start/toggle selection. `view_top` is the absolute row shown on
+    /// display row 0.
+    pub fn toggle_selection(&mut self, view_top: u64) {
         if self.selecting {
             self.selecting = false;
         } else {
             self.selecting = true;
-            self.anchor_row = self.cursor_row;
+            self.anchor_row = view_top + self.cursor_row as u64;
             self.anchor_col = self.cursor_col;
         }
     }
 
-    /// Return current selection range as Selection
-    pub fn get_selection(&self) -> Option<Selection> {
-        if self.selecting {
-            Some(Selection {
-                anchor_row: self.anchor_row,
-                anchor_col: self.anchor_col,
-                end_row: self.cursor_row,
-                end_col: self.cursor_col,
-            })
-        } else {
-            None
+    /// Return current selection range in display coordinates. An anchor
+    /// scrolled out of view is clamped to the nearest visible corner.
+    pub fn get_selection(&self, grid: &Grid, scroll_offset: usize) -> Option<Selection> {
+        if !self.selecting {
+            return None;
         }
+        let (view_top, rows, cols) = (copy_view_top(grid, scroll_offset), grid.rows(), grid.cols());
+        let (anchor_row, anchor_col) = if self.anchor_row < view_top {
+            (0, 0)
+        } else if self.anchor_row - view_top >= rows as u64 {
+            (rows.saturating_sub(1), cols.saturating_sub(1))
+        } else {
+            ((self.anchor_row - view_top) as usize, self.anchor_col)
+        };
+        Some(Selection { anchor_row, anchor_col, end_row: self.cursor_row, end_col: self.cursor_col })
     }
+}
+
+/// Absolute row shown on display row 0 (see `CopyModeState::anchor_row`)
+fn copy_view_top(grid: &Grid, scroll_offset: usize) -> u64 {
+    grid.scrollback_total().saturating_sub(scroll_offset as u64)
 }
 
 /// Search state
@@ -114,8 +125,14 @@ pub struct SearchState {
     /// Search query
     pub query: String,
     /// Match position list: (row, start_col, end_col)
-    /// row is absolute row including scrollback (0 = start of scrollback)
-    pub matches: Vec<(usize, usize, usize)>,
+    /// row is absolute row including scrollback (0 = start of scrollback
+    /// when the search ran; see `first_line`)
+    pub matches: VecDeque<(usize, usize, usize)>,
+    /// Row highlights retain their original indices as old matches expire.
+    removed_matches: usize,
+    /// `scrollback_total - scrollback_len` when the search ran. Rows evicted
+    /// from history since then shift every line index down.
+    first_line: u64,
     /// Current match index
     pub current_match: usize,
     /// Matches grouped by row for fast lookup (row -> [(start_col, end_col, match_index)])
@@ -126,20 +143,42 @@ impl SearchState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            matches: Vec::new(),
+            matches: VecDeque::new(),
+            removed_matches: 0,
             current_match: 0,
             row_matches: HashMap::new(),
+            first_line: 0,
         }
+    }
+
+    /// Forget the matches of the previous query while it is being edited.
+    pub fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.removed_matches = 0;
+        self.row_matches.clear();
+        self.current_match = 0;
     }
 
     /// Build row_matches index from matches
     fn build_row_index(&mut self) {
+        self.removed_matches = 0;
         self.row_matches.clear();
         for (idx, &(row, start, end)) in self.matches.iter().enumerate() {
             self.row_matches
                 .entry(row)
                 .or_insert_with(|| Vec::with_capacity(4))
                 .push((start, end, idx));
+        }
+    }
+
+    fn expire_before(&mut self, oldest: u64) {
+        let evicted = oldest.saturating_sub(self.first_line);
+        while let Some(&(row, _, _)) = self.matches.front() {
+            if row as u64 >= evicted { break; }
+            self.row_matches.remove(&row);
+            self.matches.pop_front();
+            self.removed_matches += 1;
+            self.current_match = self.current_match.saturating_sub(1);
         }
     }
 
@@ -410,6 +449,8 @@ impl TerminalImage {
             && (self.loop_count <= 1 || self.current_loop < self.loop_count - 1)
             && !(self.animation_state == AnimationState::Loading
                 && self.current_frame + 1 >= self.total_frames())
+            // With every frame gapless each tick would land on the same frame.
+            && (self.root_gap > 0 || self.frames.iter().any(|frame| frame.gap > 0))
     }
 
     #[cfg(test)]
@@ -460,6 +501,9 @@ impl TerminalImage {
 /// Maximum total image memory (512MB)
 const MAX_TOTAL_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 
+/// Unnamed images take IDs from here up, apart from the IDs clients pick.
+const UNNAMED_IDS_START: u32 = 0xF000_0000;
+
 /// Maximum number of images in registry
 const MAX_IMAGE_COUNT: usize = 256;
 
@@ -467,8 +511,11 @@ const MAX_IMAGE_COUNT: usize = 256;
 pub struct ImageRegistry {
     /// Image map (ID -> TerminalImage)
     images: HashMap<u32, TerminalImage>,
-    /// Next ID to assign
+    /// Next ID to assign to an image created with only a number (I=)
     pub next_id: u32,
+    /// Next ID for an unnamed image, counting down from the top of the ID
+    /// space so that clients choosing their own small IDs never hit one.
+    next_unnamed: u32,
     /// Total tracked image memory in bytes
     total_bytes: usize,
     /// Images no client can name again (Sixel, Kitty without i=/I=).
@@ -478,16 +525,23 @@ pub struct ImageRegistry {
     video_spare: Vec<u8>,
     /// Insertion counter, to find the newest image with a given number
     seq: u64,
+    /// The grid needs to forget placements before an evicted ID can be reused.
+    evicted: bool,
     /// Images that had a placement at the end of the last output batch.
     /// Eviction prefers the others, as the spec asks.
     placed: std::collections::HashSet<u32>,
 }
 
-/// Calculate memory usage of a TerminalImage
+/// The row a placement stores for `screen_row`: overlays (C=1) keep
+/// screen-relative rows, others absolute ones.
+fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: u64) -> u64 {
+    if placement.overlay { screen_row } else { screen_row + scrollback }
+}
+
 fn image_byte_size(image: &TerminalImage) -> usize {
-    image.data.len()
-        + image.frames.iter().map(|f| f.data.len()).sum::<usize>()
-        + image.indexed.as_ref().map_or(0, |p| p.data.len())
+    image.data.capacity()
+        + image.frames.iter().map(|f| f.data.capacity()).sum::<usize>()
+        + image.indexed.as_ref().map_or(0, |p| p.data.capacity())
 }
 
 impl ImageRegistry {
@@ -496,10 +550,12 @@ impl ImageRegistry {
         Self {
             images: HashMap::new(),
             next_id: 1,
+            next_unnamed: u32::MAX,
             total_bytes: 0,
             unnamed: Default::default(),
             video_spare: Vec::new(),
             seq: 0,
+            evicted: false,
             placed: Default::default(),
         }
     }
@@ -538,13 +594,26 @@ impl ImageRegistry {
 
         self.total_bytes += new_size;
         self.images.insert(id, image);
-        if id >= self.next_id {
-            self.next_id = id.wrapping_add(1).max(1);
+        // Numbered images take IDs below the unnamed range, wrapping to 1.
+        let step = |id: u32| if id.saturating_add(1) >= UNNAMED_IDS_START { 1 } else { id + 1 };
+        if id >= self.next_id && id < UNNAMED_IDS_START {
+            self.next_id = step(id);
             while self.images.contains_key(&self.next_id) {
-                self.next_id = self.next_id.wrapping_add(1).max(1);
+                self.next_id = step(self.next_id);
             }
         }
         id
+    }
+
+    /// A free ID for an image no client names (Sixel, Kitty without i=/I=).
+    pub fn unnamed_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_unnamed;
+            self.next_unnamed = if id <= UNNAMED_IDS_START { u32::MAX } else { id - 1 };
+            if !self.images.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Register an image the client cannot refer to by ID.
@@ -604,6 +673,7 @@ impl ImageRegistry {
             return false;
         };
         if let Some(removed) = self.remove(id) {
+            self.evicted = true;
             log::trace!(
                 "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
                 id,
@@ -611,6 +681,12 @@ impl ImageRegistry {
             );
         }
         true
+    }
+
+    fn prune_evicted(&mut self, grid: &mut Grid) {
+        if std::mem::take(&mut self.evicted) && grid.retain_image_placements(|id| self.contains(id)) {
+            grid.mark_images_dirty();
+        }
     }
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
@@ -713,6 +789,8 @@ impl ImageRegistry {
         self.images.clear();
         self.video_spare = Vec::new();
         self.unnamed.clear();
+        self.placed.clear();
+        self.evicted = false;
         self.total_bytes = 0;
     }
 
@@ -721,9 +799,10 @@ impl ImageRegistry {
         self.images.contains_key(&id)
     }
 
-    /// Mutable iterator over all images
+    /// Next frame time of an animation that is placed somewhere. Unplaced
+    /// images keep their data but need no timer.
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
-        self.images.values().filter(|i| i.is_animating())
+        self.images.values().filter(|i| i.is_animating() && self.placed.contains(&i.id))
             .map(|i| i.last_frame_time + std::time::Duration::from_millis(u64::from(i.current_gap().max(1)))).min()
     }
 
@@ -752,6 +831,7 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
+    DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
     /// the SixelDecoder without touching vte, avoiding vte state bugs that
     /// cause sixel data to leak as printed text under streaming load.
@@ -1071,8 +1151,16 @@ impl Terminal {
         // Reset scroll offset
         self.scroll_offset = 0;
 
-        // Clear selection
-        self.selection = None;
+        // Clear selection. Reflow renumbers history lines, so a copy-mode
+        // anchor no longer names its line.
+        self.clear_selection();
+        if let Some(search) = &mut self.search {
+            search.clear_matches();
+        }
+        if let Some(cm) = &mut self.copy_mode {
+            cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
+            cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+        }
 
         // Resize PTY last — sends SIGWINCH to child, which may
         // immediately send a new Kitty image at the new dimensions
@@ -1153,13 +1241,17 @@ impl Terminal {
                 self.scroll_offset = anchored.min(self.grid.scrollback_len());
                 if self.scroll_offset < anchored {
                     // The oldest row on screen was evicted.
-                    self.selection = None;
+                    self.clear_selection();
                     self.grid.mark_all_dirty();
                 } else if self.scroll_offset < self.grid.rows() && self.grid.has_dirty_rows() {
                     // Live rows at the bottom of a history view have different display indices.
                     self.grid.mark_all_dirty();
                 }
             }
+        }
+        let oldest = self.oldest_history_line();
+        if let Some(search) = &mut self.search {
+            search.expire_before(oldest);
         }
         self.refresh_indexed_images();
         // Spec: a relative placement lives as long as its parent.
@@ -1236,6 +1328,8 @@ impl Terminal {
         while next < range.end {
             let byte = self.read_buf[next];
             performer.printed = false;
+            // vte calls unhook before executing CAN/SUB.
+            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
@@ -1360,7 +1454,11 @@ impl Terminal {
             i += 1;
 
             if matches!(byte, 0x18 | 0x1a) && !matches!(self.apc_state, ApcState::Normal) {
-                self.apc_buffer.clear();
+                if matches!(self.apc_state, ApcState::InApc | ApcState::ApcEscape) {
+                    self.abort_kitty_chunk();
+                }
+                self.clear_control_buffer();
+                self.vt_parser = vte::Parser::new();
                 self.dcs_handler = None;
                 self.apc_state = ApcState::Normal;
                 continue;
@@ -1374,6 +1472,12 @@ impl Terminal {
                     }
                 }
                 ApcState::Escape => {
+                    // These introducers bypass vte. Cancel any partial CSI,
+                    // UTF-8 or DCS it was parsing before the intercepted ESC.
+                    if matches!(byte, b']' | b'_' | b'P') {
+                        self.vt_parser = vte::Parser::new();
+                        self.dcs_handler = None;
+                    }
                     if byte == b']' {
                         self.apc_buffer.clear();
                         self.apc_state = ApcState::Osc;
@@ -1383,6 +1487,10 @@ impl Terminal {
                     } else if byte == b'P' {
                         self.apc_state = ApcState::DcsParams;
                         self.apc_buffer.clear();
+                    } else if byte == 0x1B {
+                        // A second ESC restarts the escape sequence. Keep it
+                        // here so `ESC ESC ]` reaches the OSC handling below
+                        // instead of vte, which truncates OSC at 1 KiB.
                     } else {
                         self.apc_state = ApcState::Normal;
                         self.process_byte_with_vte(0x1B);
@@ -1428,21 +1536,18 @@ impl Terminal {
                         self.process_apc();
                         self.apc_state = ApcState::Normal;
                     } else {
-                        if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
-                            self.apc_buffer.push(0x1B);
-                        }
-                        if byte == 0x1B {
-                            self.apc_state = ApcState::ApcEscape;
-                        } else {
-                            if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
-                                self.apc_buffer.push(byte);
-                            }
-                            self.apc_state = ApcState::InApc;
-                        }
+                        // ESC starts a new sequence. Reprocess its final or introducer.
+                        self.abort_kitty_chunk();
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
                     }
                 }
                 ApcState::DcsParams => {
-                    if (0x40..=0x7E).contains(&byte) {
+                    if byte == 0x1b {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                    } else if (0x40..=0x7E).contains(&byte) {
                         if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
                             let params = SixelDecoder::params_from_text(&self.apc_buffer);
@@ -1459,8 +1564,18 @@ impl Terminal {
                             self.process_byte_with_vte(byte);
                             self.apc_state = ApcState::Normal;
                         }
-                    } else if self.apc_buffer.len() < 64 {
+                    } else if self.apc_buffer.len() < 4096 {
                         self.apc_buffer.push(byte);
+                    } else {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::DiscardDcs;
+                    }
+                }
+                ApcState::DiscardDcs => {
+                    if byte == 0x1b {
+                        self.apc_state = ApcState::Escape;
+                    } else if byte == 0x9c {
+                        self.apc_state = ApcState::Normal;
                     }
                 }
                 ApcState::DcsData => {
@@ -1471,16 +1586,12 @@ impl Terminal {
                     if byte == b'\\' {
                         self.finish_dcs_sixel();
                         self.apc_state = ApcState::Normal;
-                    } else if byte == 0x1B {
-                        if let Some(DcsHandler::Sixel(ref mut dec)) = self.dcs_handler {
-                            dec.push(0x1B);
-                        }
                     } else {
-                        if let Some(DcsHandler::Sixel(ref mut dec)) = self.dcs_handler {
-                            dec.push(0x1B);
-                            dec.push(byte);
-                        }
-                        self.apc_state = ApcState::DcsData;
+                        // ESC starts a new sequence. Reprocess its final or introducer.
+                        self.dcs_handler = None;
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
                     }
                 }
             }
@@ -1554,6 +1665,12 @@ impl Terminal {
             performer.osc_dispatch(&params, bell);
         }
         if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
+        self.clear_control_buffer();
+    }
+
+    // Reuse the common small buffer without pinning megabytes after a
+    // large clipboard copy, image command or cancelled control string.
+    fn clear_control_buffer(&mut self) {
         self.apc_buffer.clear();
         if self.apc_buffer.capacity() > 65536 { self.apc_buffer = Vec::new(); }
     }
@@ -1564,7 +1681,7 @@ impl Terminal {
         self.grid.output_changed = true;
         // SixelDecoder is already imported at module level (use sixel::SixelDecoder)
         if let Some(DcsHandler::Sixel(decoder)) = self.dcs_handler.take() {
-            let id = self.images.next_id;
+            let id = self.images.unnamed_id();
             if let Some(sixel_img) = decoder.finish(id) {
                 info!(
                     "Sixel image decode complete: {}x{} (id={})",
@@ -1572,6 +1689,7 @@ impl Terminal {
                 );
                 let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                 let img_id = self.images.insert_unnamed(term_img);
+                self.images.prune_evicted(&mut self.grid);
                 self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_sixel(
@@ -1582,6 +1700,7 @@ impl Terminal {
                         self.cell_height,
                     );
                     for old_id in superseded {
+                        if !self.images.unnamed.contains(&old_id) { continue; }
                         self.images.remove(old_id);
                         self.dirty_image_ids.insert(old_id);
                     }
@@ -1590,11 +1709,33 @@ impl Terminal {
         }
     }
 
-    /// Process APC sequence
+    fn abort_kitty_chunk(&mut self) {
+        // A cancelled standalone command does not interrupt another transfer.
+        let Some(payload) = self.apc_buffer.strip_prefix(b"G") else { return };
+        if self.kitty_decoder.is_some() && kitty::standalone_action(payload).is_none() {
+            self.kitty_decoder = None;
+        }
+    }
+
     fn process_apc(&mut self) {
+        self.process_kitty_apc();
+        self.images.prune_evicted(&mut self.grid);
+        self.clear_control_buffer();
+    }
+
+    fn process_kitty_apc(&mut self) {
         self.finish_reset();
         // Kitty graphics: ESC _ G ... ST
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
+            return;
+        }
+        // Bytes past the cap were dropped; a cut payload would decode as a
+        // padded image or a damaged command.
+        if self.apc_buffer.len() >= MAX_APC_BUFFER_SIZE {
+            // A discarded continuation leaves a hole in the transfer.
+            // Do not consume the next image as another chunk of this one.
+            self.abort_kitty_chunk();
+            log::warn!("Kitty APC exceeds {} bytes, ignoring", MAX_APC_BUFFER_SIZE);
             return;
         }
 
@@ -1669,9 +1810,8 @@ impl Terminal {
 
         // A feature query reports what bcon understands and changes nothing.
         if action == KittyAction::Query && params.feature.is_some() {
-            let keys = kitty::supported_feature_keys(params);
             let reply = ReplyKeys { id: params.id, ..Default::default() };
-            self.maybe_send_kitty_response(params.id != 0, quiet, reply, Ok(&keys));
+            self.maybe_send_kitty_response(params.id != 0, quiet, reply, Ok(&params.feature_keys));
             return;
         }
 
@@ -1699,8 +1839,10 @@ impl Terminal {
                     return;
                 }
             }
-        } else {
+        } else if number != 0 {
             self.images.next_id
+        } else {
+            self.images.unnamed_id()
         };
         if number != 0 && action != KittyAction::Query {
             reply.id = id;
@@ -1743,9 +1885,11 @@ impl Terminal {
                     }
                     'c' | 'C' => {
                         // Delete at cursor position (convert to absolute)
-                        let abs_row = self.grid.cursor_row as u64 + self.grid.scrollback_total();
+                        let screen_row = self.grid.cursor_row as u64;
+                        let sb = self.grid.scrollback_total();
                         let col = self.grid.cursor_col;
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1753,8 +1897,10 @@ impl Terminal {
                     'p' | 'P' => {
                         // Delete at specific cell (x=col, y=row, 1-based, convert to absolute)
                         let col = params.x.saturating_sub(1) as usize;
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1768,8 +1914,10 @@ impl Terminal {
                     }
                     'y' | 'Y' => {
                         // Delete at row (1-based, convert to absolute)
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                         });
                     }
@@ -1781,9 +1929,11 @@ impl Terminal {
                     'q' | 'Q' => {
                         // Delete at specific cell + z-index
                         let col = params.x.saturating_sub(1) as usize;
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         let z = params.z_index;
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells
                               && p.z == z)
@@ -1978,7 +2128,7 @@ impl Terminal {
             placement.cells(self.cell_width, self.cell_height);
         let new = (placement.row, placement.col);
         self.grid.remove_placement(id, spec.placement_id);
-        self.grid.image_placements.push(placement);
+        self.grid.push_placement(placement);
         if let Some(old) = old {
             self.grid.move_relative_children(id, spec.placement_id, old, new);
         }
@@ -2018,7 +2168,7 @@ impl Terminal {
             rel_h: 0,
             rel_v: 0,
         };
-        self.grid.image_placements.push(placement);
+        self.grid.push_placement(placement);
         self.grid.mark_images_dirty();
     }
 
@@ -2115,9 +2265,7 @@ impl Terminal {
                 self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
-                    let count = self.grid.image_placements.len();
-                    self.grid.image_placements.retain(|p| p.id != img_id);
-                    if self.grid.image_placements.len() != count {
+                    if self.grid.retain_image_placements(|id| id != img_id) {
                         // Transmit-only places nothing in their stead.
                         self.grid.mark_images_dirty();
                     }
@@ -2131,11 +2279,11 @@ impl Terminal {
                 let mut result = Ok("");
                 if action == KittyAction::TransmitAndDisplay {
                     match self.place_kitty_image(img_id, spec) {
-                        // Drop images that were fully covered by this placement so
-                        // their memory and cached GPU textures are reclaimed every
-                        // frame (critical under `mpv --vo=kitty`-style streaming).
+                        // Reclaim covered anonymous video frames immediately.
+                        // A client can still place a named image again.
                         Ok(superseded) => {
                             for old_id in superseded {
+                                if !self.images.unnamed.contains(&old_id) { continue; }
                                 if let Some(old) = self.images.remove(old_id) {
                                     if recycle.is_some() && old.data.capacity() <= 8 * 1024 * 1024 {
                                         self.images.video_spare = old.data;
@@ -2500,12 +2648,35 @@ impl Terminal {
 
     // ========== Text selection & clipboard ==========
 
+    /// The visible selection and the off-screen copy anchor have one lifetime.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        if let Some(cm) = &mut self.copy_mode {
+            cm.selecting = false;
+        }
+    }
+
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
-        let sel = match &self.selection {
-            Some(s) => s,
-            None => return String::new(),
-        };
+        let Some(sel) = &self.selection else { return String::new() };
+        self.selection_text(sel, self.grid.scrollback_len() - self.scroll_offset)
+    }
+
+    /// Cell on `line`, counted from the oldest history row through the
+    /// live screen.
+    fn line_cell(&self, line: usize, col: usize) -> &Cell {
+        let history = self.grid.scrollback_len();
+        if line < history {
+            self.grid.history_cell(line, col).unwrap_or_else(|| Cell::empty_ref())
+        } else if line - history < self.grid.rows() {
+            self.grid.cell(line - history, col)
+        } else {
+            Cell::empty_ref()
+        }
+    }
+
+    /// Text of `sel`, whose rows count from line `first_line`.
+    fn selection_text(&self, sel: &Selection, first_line: usize) -> String {
         let (sr, sc, er, ec) = sel.normalized();
         let mut result = String::new();
         let cols = self.grid.cols();
@@ -2514,7 +2685,7 @@ impl Terminal {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
             for col in col_start..col_end {
-                let cell = self.display_cell(row, col);
+                let cell = self.line_cell(first_line + row, col);
                 if cell.width == 0 {
                     continue; // Wide character continuation cell
                 }
@@ -2556,24 +2727,24 @@ impl Terminal {
 
         // Get cell at click position
         let mut click_col = col;
-        let cell = self.grid.cell(row, col);
+        let cell = self.display_cell(row, col);
 
         // If clicked on continuation cell (width=0), find the original cell
         if cell.width == 0 {
             while click_col > 0 {
                 click_col -= 1;
-                let prev = self.grid.cell(row, click_col);
+                let prev = self.display_cell(row, click_col);
                 if prev.width != 0 {
                     break;
                 }
             }
         }
 
-        let base_cell = self.grid.cell(row, click_col);
+        let base_cell = self.display_cell(row, click_col);
 
         // Don't select if whitespace/empty cell
         if base_cell.grapheme.is_empty() || base_cell.grapheme == " " {
-            self.selection = None;
+            self.clear_selection();
             return;
         }
 
@@ -2587,7 +2758,7 @@ impl Terminal {
 
         // Search left
         while start_col > 0 {
-            let prev = self.grid.cell(row, start_col - 1);
+            let prev = self.display_cell(row, start_col - 1);
             if prev.width == 0 {
                 start_col -= 1;
                 continue;
@@ -2600,7 +2771,7 @@ impl Terminal {
 
         // Search right
         while end_col < cols - 1 {
-            let next = self.grid.cell(row, end_col + 1);
+            let next = self.display_cell(row, end_col + 1);
             if next.width == 0 {
                 end_col += 1;
                 continue;
@@ -2848,22 +3019,34 @@ impl Terminal {
             return Some(link.url.clone());
         }
 
-        // Get entire line text
+        // Text of the whole logical line: a URL can wrap across rows.
+        const MAX_ROWS: usize = 32;
         let cols = self.grid.cols();
+        let clicked = (self.grid.scrollback_len() - self.scroll_offset) + row;
+        let mut first = clicked;
+        while first > 0 && clicked - first < MAX_ROWS && self.grid.line_wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = clicked;
+        while last - clicked < MAX_ROWS && self.grid.line_wrapped(last) {
+            last += 1;
+        }
         let mut line_text = String::new();
-        let mut col_to_byte: Vec<usize> = Vec::with_capacity(cols);
-
-        for c in 0..cols {
-            let cell = self.display_cell(row, c);
-            if cell.width == 0 {
-                col_to_byte.push(line_text.len());
-                continue;
-            }
-            col_to_byte.push(line_text.len());
-            if !cell.grapheme.is_empty() {
-                line_text.push_str(&cell.grapheme);
-            } else {
-                line_text.push(' ');
+        let mut click_byte = 0;
+        for line in first..=last {
+            for c in 0..cols {
+                if line == clicked && c == col {
+                    click_byte = line_text.len();
+                }
+                let cell = self.line_cell(line, c);
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
+                    continue;
+                }
+                if !cell.grapheme.is_empty() {
+                    line_text.push_str(&cell.grapheme);
+                } else {
+                    line_text.push(' ');
+                }
             }
         }
 
@@ -2871,8 +3054,6 @@ impl Terminal {
         let url_starts = ["http://", "https://", "file://"];
         let url_chars =
             |c: char| -> bool { c.is_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c) };
-
-        let click_byte = col_to_byte.get(col).copied().unwrap_or(line_text.len());
 
         for prefix in &url_starts {
             let mut search_start = 0;
@@ -2939,7 +3120,7 @@ impl Terminal {
             }
             self.rendered_selection = self.selection;
         }
-        let current = self.search.as_ref().filter(|_| active).map(|search| search.current_match);
+        let current = if active { self.current_search_match() } else { None };
         if current != self.rendered_match {
             self.grid.mark_all_dirty();
             self.rendered_match = current;
@@ -3012,9 +3193,7 @@ impl Terminal {
         self.grid.mark_all_dirty();
         if let Some(search) = &mut self.search {
             if search.query.is_empty() {
-                search.matches.clear();
-                search.row_matches.clear();
-                search.current_match = 0;
+                search.clear_matches();
                 return;
             }
         }
@@ -3023,7 +3202,7 @@ impl Terminal {
             _ => return,
         };
 
-        let mut matches = Vec::new();
+        let mut matches = VecDeque::new();
         let scrollback = self.grid.scrollback_len();
         let mut line = String::new();
         let mut columns = Vec::new();
@@ -3033,29 +3212,40 @@ impl Terminal {
             while let Some(index) = line[offset..].find(&query) {
                 let start = offset + index;
                 let last = start + query.len() - 1;
-                matches.push((row, columns[start].0, columns[last].1));
+                matches.push_back((row, columns[start].0, columns[last].1));
                 offset = start + query.chars().next().unwrap().len_utf8();
             }
         }
 
+        let first_line = self.oldest_history_line();
         if let Some(ref mut s) = self.search {
             s.matches = matches;
             s.current_match = 0;
+            s.first_line = first_line;
             s.build_row_index();
         }
 
 
     }
 
+    /// Absolute row of the oldest history line
+    fn oldest_history_line(&self) -> u64 {
+        self.grid.scrollback_total().saturating_sub(self.grid.scrollback_len() as u64)
+    }
+
+    /// Current match as (line from the oldest history row, start col),
+    /// or None when its row has left history since the search.
+    fn current_match_line(&self) -> Option<(usize, usize)> {
+        let s = self.search.as_ref()?;
+        let &(row, col, _) = s.matches.get(s.current_match)?;
+        let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
+        Some((row.checked_sub(evicted)?, col))
+    }
+
     /// Scroll to current match position
     pub fn scroll_to_current_match(&mut self) {
-        let (match_row, scrollback_len, grid_rows) = match &self.search {
-            Some(s) if !s.matches.is_empty() => {
-                let (row, _, _) = s.matches[s.current_match];
-                (row, self.grid.scrollback_len(), self.grid.rows())
-            }
-            _ => return,
-        };
+        let Some((match_row, _)) = self.current_match_line() else { return };
+        let (scrollback_len, grid_rows) = (self.grid.scrollback_len(), self.grid.rows());
 
         // Calculate scroll_offset to display match_row
         if match_row < scrollback_len {
@@ -3103,16 +3293,17 @@ impl Terminal {
         };
 
         // O(1) lookup instead of O(n) linear scan
+        let evicted = self.oldest_history_line().saturating_sub(search.first_line) as usize;
         search
             .row_matches
-            .get(&abs_row)
+            .get(&(abs_row + evicted))
             .map(|v| v.as_slice())
             .unwrap_or(&EMPTY)
     }
 
-    /// Get current match index (for is_current check)
+    /// Original index used by row highlights, independent of the live count.
     pub fn current_search_match(&self) -> Option<usize> {
-        self.search.as_ref().map(|s| s.current_match)
+        self.search.as_ref().filter(|s| !s.matches.is_empty()).map(|s| s.removed_matches + s.current_match)
     }
 
     // ========== Copy mode ==========
@@ -3162,7 +3353,22 @@ impl Terminal {
 
             // Update selection if selecting
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+            }
+        }
+    }
+
+    /// Copy mode: put the cursor on the current search match, which
+    /// `scroll_to_current_match` has scrolled into view.
+    pub fn copy_mode_goto_current_match(&mut self) {
+        let Some((line, col)) = self.current_match_line() else { return };
+        let view_top = self.grid.scrollback_len() - self.scroll_offset;
+        let Some(row) = line.checked_sub(view_top).filter(|&row| row < self.grid.rows()) else { return };
+        if let Some(cm) = &mut self.copy_mode {
+            cm.cursor_row = row;
+            cm.cursor_col = col.min(self.grid.cols() - 1);
+            if cm.selecting {
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3178,7 +3384,7 @@ impl Terminal {
             cm.cursor_row = 0;
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3193,7 +3399,7 @@ impl Terminal {
             cm.cursor_row = self.grid.rows() - 1;
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3217,9 +3423,9 @@ impl Terminal {
     /// Copy mode: toggle selection
     pub fn copy_mode_toggle_selection(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
-            cm.toggle_selection();
+            cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset));
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             } else {
                 self.selection = None;
             }
@@ -3231,7 +3437,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3241,7 +3447,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = self.grid.cols() - 1;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3289,7 +3495,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = col;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3337,14 +3543,33 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = col;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
 
     /// Copy mode: yank selection and exit
     pub fn copy_mode_yank(&mut self) {
-        self.copy_selection();
+        // Copy from the absolute anchor: the visible selection is clamped to
+        // the screen when the anchor has scrolled out of view.
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting && self.selection.is_some()) {
+            let history = self.grid.scrollback_len();
+            let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
+            let (anchor_row, anchor_col) = match cm.anchor_row.checked_sub(oldest) {
+                Some(line) => (line as usize, cm.anchor_col),
+                None => (0, 0),
+            };
+            let sel = Selection {
+                anchor_row,
+                anchor_col,
+                end_row: history - self.scroll_offset + cm.cursor_row,
+                end_col: cm.cursor_col,
+            };
+            let text = self.selection_text(&sel, 0);
+            if !text.is_empty() {
+                self.set_clipboard(&text);
+            }
+        }
         self.exit_copy_mode();
     }
 
@@ -3396,7 +3621,13 @@ impl Terminal {
         );
 
         for &byte in data {
+            // vte calls unhook before executing CAN/SUB.
+            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
+        }
+        let oldest = self.oldest_history_line();
+        if let Some(search) = &mut self.search {
+            search.expire_before(oldest);
         }
     }
 }
@@ -3488,9 +3719,20 @@ mod animation_tests {
         // A gapless root (the default) is skipped too.
         let mut image = animated(&[0, 10, 10], 0, AnimationState::Running);
         assert_eq!(run(&mut image, 3), [1, 2, 1]);
-        // All gapless: still terminates.
+        // All gapless: nothing to animate, so no timer and no redraws.
         let mut image = animated(&[0, 0], 0, AnimationState::Running);
-        run(&mut image, 3);
+        assert!(run(&mut image, 3).is_empty());
+        assert!(!image.is_animating());
+    }
+
+    #[test]
+    fn unplaced_animations_set_no_deadline() {
+        let mut images = ImageRegistry::new();
+        images.insert(animated(&[10, 10], 0, AnimationState::Running));
+        let id = images.values_mut().next().unwrap().id;
+        assert!(images.animation_deadline().is_none());
+        images.sync_placements([id].into());
+        assert!(images.animation_deadline().is_some());
     }
 
     fn feed_output(term: &mut Terminal, bytes: &[u8]) {
@@ -3923,7 +4165,8 @@ mod animation_tests {
         let after = rss();
         term.end_search();
         let start = std::time::Instant::now();
-        term.resize(80, 37);
+        // Force reflow, not just a change to the trailing padding.
+        term.resize(20, 37);
         let resize = start.elapsed();
         let resized = rss();
         feed_output(&mut term, b"\x1b[3J");
@@ -3941,6 +4184,18 @@ mod animation_tests {
         term.search.as_mut().unwrap().query.clear();
         term.execute_search();
         assert!(term.search.as_ref().unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn registry_counts_allocated_capacity() {
+        let mut images = ImageRegistry::new();
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.resize(4, 0);
+        let allocated = bytes.capacity();
+        images.insert(TerminalImage::new(1, 1, 1, bytes));
+        assert_eq!(images.total_bytes, allocated);
+        images.remove(1);
+        assert_eq!(images.total_bytes, 0);
     }
 
     #[test]
@@ -3984,6 +4239,77 @@ mod review_regression_tests {
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
         }
+    }
+
+    #[test]
+    fn interrupted_graphics_resume_in_escape_state() {
+        for start in [b"\x1bPq~~".as_slice(), b"\x1b_Ga=T,s=1,v=1;AA"] {
+            let mut t = term(10, 5, start);
+            feed(&mut t, b"\x1b");
+            feed(&mut t, b"cOK");
+            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
+            assert!(t.images.images.is_empty());
+        }
+        for cancel in [0x18, 0x1a] {
+            let mut t = term(10, 5, b"\x1bP+q544e");
+            feed(&mut t, &[cancel]);
+            assert!(replies(&t).is_empty());
+        }
+    }
+
+    #[test]
+    fn long_dcs_headers_are_never_dispatched_as_truncated_sixel() {
+        for n in [80, 4097] {
+            let mut t = term(10, 5, b"");
+            let bytes = format!("\x1bP{}+q544e\x1b\\OK", "0".repeat(n));
+            feed(&mut t, bytes.as_bytes());
+            assert!(t.images.images.is_empty());
+            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
+        }
+    }
+
+    #[test]
+    fn image_replacement_and_deletion_balance_quota() {
+        let mut t = term(10, 5, b"");
+        for size in [1, 64, 1] {
+            feed(&mut t, format!("\x1b_Ga=t,i=7,f=32,s={size},v=1,q=2;/wAAAA==\x1b\\").as_bytes());
+            assert_eq!(t.images.total_bytes, image_byte_size(t.images.get(7).unwrap()));
+        }
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\");
+        assert_eq!(t.images.total_bytes, 0);
+        assert!(!t.images.contains(7));
+    }
+
+    #[test]
+    fn covered_named_image_can_be_placed_again() {
+        let mut t = term(10, 5, b"");
+        for id in [1, 2] {
+            feed(&mut t, format!("\x1b_Ga=T,i={id},C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\").as_bytes());
+        }
+        assert!(t.images.images.contains_key(&1));
+        feed(&mut t, b"\x1b[3;1H\x1b_Ga=p,i=1,C=1,q=2\x1b\\");
+        assert!(t.grid.references_image(1));
+    }
+
+    #[test]
+    fn intercepted_controls_cancel_partial_csi() {
+        for control in [b"\x1b]2;title\x07".as_slice(), b"\x1b_X\x1b\\", b"\x1b\x18"] {
+            let mut t = term(10, 5, b"\x1b[31");
+            for byte in control { feed(&mut t, &[*byte]); }
+            feed(&mut t, b"m");
+            assert_eq!(t.grid.cell(0, 0).ch(), 'm');
+        }
+    }
+
+    #[test]
+    fn xtgettcap_rejects_malformed_names() {
+        let mut t = term(10, 5, b"");
+        for query in [b"54\r4e".as_slice(), b"544", b"GG", b"544e;XX"] {
+            t.process_output(&[b"\x1bP+q".as_slice(), query, b"\x1b\\"].concat());
+            assert!(t.pty_response.is_empty());
+        }
+        t.process_output(b"\x1bP+q544e;ffff\x1b\\");
+        assert!(t.pty_response.ends_with(b"\x1bP0+rffff\x1b\\"));
     }
 
     fn term(cols: usize, rows: usize, bytes: &[u8]) -> Terminal {
@@ -4123,6 +4449,222 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn replaced_or_resized_images_leave_no_main_screen_placements() {
+        let place = b"\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+        let mut t = term(20, 5, place);
+        feed(&mut t, b"\x1b[?1049h\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        assert!(t.grid.image_placements.is_empty(), "replacing an image removes all its placements");
+        feed(&mut t, place);
+        feed(&mut t, b"\x1b[?1049h");
+        t.resize(30, 6);
+        feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        assert!(t.grid.image_placements.is_empty(), "resize drops saved placements");
+    }
+
+    #[test]
+    fn cancelled_continuations_and_large_control_strings_release_storage() {
+        for cancel in [0x18, 0x1a] {
+            let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+            feed(&mut t, b"\x1b_Gm=0;AA");
+            feed(&mut t, &[cancel]);
+            assert!(t.kitty_decoder.is_none());
+            feed(&mut t, b"\x1b]52;c;");
+            for _ in 0..20 { feed(&mut t, &[b'A'; 4096]); }
+            feed(&mut t, &[cancel]);
+            assert!(t.apc_buffer.capacity() <= 65536);
+        }
+    }
+
+    #[test]
+    fn oversized_continuation_aborts_the_transfer() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Gm=0;");
+        for _ in 0..=MAX_APC_BUFFER_SIZE / 4096 {
+            feed(&mut t, &[b'A'; 4096]);
+        }
+        feed(&mut t, b"\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=7,f=24,s=1,v=1,q=2;AP8A\x1b\\");
+        assert!(!t.images.contains(4));
+        assert_eq!(t.images.get(7).unwrap().data, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn oversized_apc_is_dropped_not_truncated() {
+        let mut t = term(20, 5, b"\x1b_Ga=T,i=3,f=32,s=1024,v=1024,q=2;");
+        for _ in 0..(5 << 20) / 60000 {
+            feed(&mut t, &[b'A'; 60000]);
+        }
+        feed(&mut t, b"\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.images.get(3).is_none());
+        assert!(t.apc_buffer.capacity() <= 65536);
+    }
+
+    #[test]
+    fn evicted_images_cannot_reappear_when_their_id_is_reused() {
+        let mut t = term(20, 5, b"");
+        // A single batch can evict an image before placement sync runs.
+        let mut batch = String::from("\x1b_Ga=T,i=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b[?1049h");
+        for id in 2..=MAX_IMAGE_COUNT + 1 {
+            batch.push_str(&format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\"));
+        }
+        batch.push_str("\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        feed(&mut t, batch.as_bytes());
+        assert!(t.images.contains(1));
+        assert!(!t.grid.references_image(1));
+    }
+
+    #[test]
+    fn image_placements_are_capped() {
+        let mut t = term(20, 5, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=6000,C=1,q=2;\x1b\\\x1b[?1049h");
+        for chunk in (1..=5000).collect::<Vec<_>>().chunks(1000) {
+            let stream: String = chunk.iter().map(|p| format!("\x1b_Ga=p,i=1,p={p},U=1,q=2;\x1b\\")).collect();
+            feed(&mut t, stream.as_bytes());
+        }
+        assert_eq!(t.grid.image_placements.len(), 4096);
+        assert_eq!(t.grid.image_placements.last().unwrap().placement_id, 5000);
+        feed(&mut t, b"\x1b[?1049l");
+        assert_eq!(t.grid.image_placements.len(), 4096);
+        assert!(t.grid.image_placements.iter().any(|p| p.placement_id == 5000));
+    }
+
+    #[test]
+    fn double_click_selects_the_word_shown_in_history() {
+        let mut t = term(10, 2, b"abc defgh\r\nx\r\nlongword");
+        t.scroll_offset = 1;
+        t.select_word(0, 5);
+        let sel = t.selection.unwrap();
+        assert_eq!((sel.anchor_col, sel.end_col), (4, 8));
+    }
+
+    #[test]
+    fn copy_mode_anchor_stays_on_its_line_while_scrolling() {
+        let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        t.enter_copy_mode();
+        t.copy_mode_move(-2, 0);
+        t.copy_mode_toggle_selection();
+        // One move reaches the top row, two more scroll the view.
+        for _ in 0..3 {
+            t.copy_mode_move(-1, 0);
+        }
+        assert_eq!(t.scroll_offset, 2);
+        let sel = t.selection.unwrap();
+        assert_eq!((sel.anchor_row, sel.end_row), (3, 0));
+        assert_eq!(t.display_cell(sel.anchor_row, 0).ch(), '5');
+        for _ in 0..4 {
+            t.copy_mode_move(-1, 0);
+        }
+        assert_eq!(t.selection.unwrap().anchor_row, 3, "anchor clamps to the last visible row");
+        t.copy_mode_yank();
+        // From column 1 of line "0" (the cursor) to the anchor on line "5".
+        assert_eq!(t.clipboard.read().unwrap(), "\n1\n2\n3\n4\n5");
+    }
+
+    #[test]
+    fn copy_mode_search_moves_the_cursor_to_a_history_match() {
+        let mut t = term(10, 3, b"abc\r\nfind me\r\nx\r\ny\r\nz");
+        t.enter_copy_mode();
+        t.start_search();
+        t.search.as_mut().unwrap().query = "me".into();
+        t.execute_search();
+        t.scroll_to_current_match();
+        t.copy_mode_goto_current_match();
+        let cm = t.copy_mode.as_ref().unwrap();
+        assert_eq!((cm.cursor_row, cm.cursor_col), (0, 5));
+        assert_eq!(t.display_cell(0, 5).ch(), 'm');
+    }
+
+    #[test]
+    fn cleared_copy_selection_cannot_yank_replacement_text() {
+        let mut t = term(10, 3, b"OLD\r");
+        t.set_clipboard("keep");
+        t.enter_copy_mode();
+        t.copy_mode_toggle_selection();
+        t.copy_mode_move(0, 2);
+        assert_eq!(t.get_selection_text(), "OLD");
+        feed(&mut t, b"NEW");
+        t.clear_selection();
+        t.copy_mode_move(0, 1);
+        assert!(t.selection.is_none());
+        t.copy_mode_yank();
+        assert_eq!(t.clipboard.read().unwrap(), "keep");
+    }
+
+    #[test]
+    fn search_navigation_skips_expired_rows_and_keeps_highlight_indices() {
+        let mut t = Terminal::with_scrollback(10, 2, 2, "xterm-256color").unwrap();
+        feed(&mut t, b"hit hit\r\nhit\r\nhit\r\nend");
+        t.start_search();
+        t.search.as_mut().unwrap().query = "hit".into();
+        t.execute_search();
+        t.search.as_mut().unwrap().prev_match();
+        feed(&mut t, b"\r\nnext");
+        let s = t.search.as_mut().unwrap();
+        assert_eq!((s.matches.len(), s.current_match), (2, 1));
+        s.next_match();
+        t.scroll_to_current_match();
+        assert_eq!(t.current_match_line(), Some((0, 0)));
+        assert_eq!(t.current_search_match(), Some(t.get_search_matches_for_display_row(0)[0].2));
+        t.search.as_mut().unwrap().prev_match();
+        assert_eq!(t.current_match_line(), Some((1, 0)));
+        feed(&mut t, b"\r\nlast\r\nmore");
+        assert!(t.search.as_ref().unwrap().matches.is_empty());
+        assert_eq!(t.current_search_match(), None);
+    }
+
+    #[test]
+    fn search_matches_follow_lines_when_history_evicts() {
+        let mut t = Terminal::with_scrollback(10, 2, 3, "xterm-256color").unwrap();
+        feed(&mut t, b"a\r\nneedle\r\nb\r\nc");
+        t.start_search();
+        t.search.as_mut().unwrap().query = "needle".into();
+        t.execute_search();
+        feed(&mut t, b"\r\nd\r\ne");
+        t.scroll_to_current_match();
+        assert_eq!(t.display_cell(0, 0).ch(), 'n');
+        assert_eq!(t.get_search_matches_for_display_row(0).len(), 1);
+        feed(&mut t, b"\r\nf\r\ng");
+        t.scroll_offset = 0;
+        t.scroll_to_current_match();
+        assert_eq!(t.scroll_offset, 0, "an evicted match is not scrolled to");
+    }
+
+    #[test]
+    fn resize_ends_a_copy_mode_selection() {
+        let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3");
+        t.enter_copy_mode();
+        t.copy_mode_toggle_selection();
+        t.resize(10, 2);
+        let cm = t.copy_mode.as_ref().unwrap();
+        assert!(!cm.selecting);
+        assert_eq!(cm.cursor_row, 1);
+    }
+
+    #[test]
+    fn doubled_escape_osc_uses_bcon_osc_parser() {
+        let mut t = term(20, 3, b"\x1b\x1b]2;");
+        feed(&mut t, &[b'x'; 2000]);
+        feed(&mut t, b"\x07ok");
+        assert_eq!(t.grid.window_title.as_ref().map(String::len), Some(2000));
+        assert_eq!(row_text(&t, 0).trim_end(), "ok");
+    }
+
+    #[test]
+    fn position_deletes_find_overlays_after_scrolling() {
+        let mut t = term(40, 5, &b"\n".repeat(10));
+        assert!(t.grid.scrollback_total() > 0);
+        let place = b"\x1b[2;3H\x1b_Ga=T,i=5,C=1,c=4,r=2,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+        for delete in [&b"\x1b[3;4H\x1b_Ga=d,d=c;\x1b\\"[..], b"\x1b_Ga=d,d=p,x=4,y=3;\x1b\\",
+                       b"\x1b_Ga=d,d=y,y=2;\x1b\\", b"\x1b_Ga=d,d=q,x=3,y=2,z=0;\x1b\\"] {
+            feed(&mut t, place);
+            assert_eq!(t.grid.image_placements.len(), 1);
+            feed(&mut t, delete);
+            assert!(t.grid.image_placements.is_empty(), "{}", String::from_utf8_lossy(delete));
+        }
     }
 
     #[test]
@@ -4545,6 +5087,94 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn numbered_images_get_distinct_ids_near_the_unnamed_range() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=4026531839,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=5,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=6,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        let five = t.images.newest_with_number(5).unwrap();
+        let six = t.images.newest_with_number(6).unwrap();
+        assert_ne!(five, six);
+        assert!(five < UNNAMED_IDS_START && six < UNNAMED_IDS_START);
+        // Unnamed images do not move the counter back.
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=d,d=I,i=1\x1b\\");
+        feed(&mut t, b"\x1b_Ga=T,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=7,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!(t.images.newest_with_number(7), Some(3));
+    }
+
+    #[test]
+    fn client_ids_do_not_reach_anonymous_images() {
+        let mut t = term(20, 10, b"\x1b_Ga=T,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        feed(&mut t, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=2,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+    }
+
+    #[test]
+    fn relative_placements_without_q_do_not_anchor_each_other() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=2,P=1,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=2,H=3,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 3);
+        // Without the root, i=2 would resolve its parent to i=1 p=2 and
+        // that one back to i=2.
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        // With the root still there, a loop through Q=0 does not orphan the
+        // chain, whatever order the placements are stored in.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=2,P=1,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=2,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b[3;3H\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 3);
+    }
+
+    #[test]
+    fn rootless_relative_graphs_are_removed_quickly() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        for image in 2..=17 {
+            let mut seq = format!("\x1b_Ga=t,i={image},f=24,s=1,v=1,q=2;/wAA\x1b\\").into_bytes();
+            for _ in 0..4 {
+                seq.extend(format!("\x1b_Ga=p,i={image},P={},q=2\x1b\\", image - 1).bytes());
+            }
+            feed(&mut t, &seq);
+        }
+        assert_eq!(t.grid.image_placements.len(), 65);
+        let started = std::time::Instant::now();
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn long_relative_chains_stored_child_first_stay_anchored() {
+        let n = 200;
+        // Distinct cells, so no placement covers (and replaces) another.
+        let mut t = term(250, 10, b"");
+        let mut seq = Vec::new();
+        for k in 1..=n {
+            seq.extend(format!("\x1b[1;{k}H\x1b_Ga=t,i={k},f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i={k},p=1,C=1,q=2\x1b\\").bytes());
+        }
+        for k in (2..=n).rev() {
+            seq.extend(format!("\x1b_Ga=p,i={k},p=2,P={},V=1,q=2\x1b\\", k - 1).bytes());
+        }
+        for k in 2..=n {
+            seq.extend(format!("\x1b_Ga=d,d=i,i={k},p=1,q=2\x1b\\").bytes());
+        }
+        let started = std::time::Instant::now();
+        for chunk in seq.chunks(32 * 1024) {
+            feed(&mut t, chunk);
+        }
+        assert_eq!(t.grid.image_placements.len(), n);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn relative_chains_have_a_depth_limit() {
         let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
         // 16 links are allowed, the 17th is refused.
@@ -4653,6 +5283,15 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn oversized_link_id_is_not_retained() {
+        let link = format!("\x1b]8;id={};https://example.com\x07x", "y".repeat(8192));
+        let t = term(10, 3, link.as_bytes());
+        let link = t.grid.cell(0, 0).hyperlink.as_ref().unwrap();
+        assert_eq!(link.url, "https://example.com");
+        assert!(link.id.is_none());
+    }
+
+    #[test]
     fn osc_values_may_contain_semicolons() {
         let t = term(10, 3, b"\x1b]2;vim; main.rs\x07");
         assert_eq!(t.grid.window_title.as_deref(), Some("vim; main.rs"));
@@ -4663,6 +5302,24 @@ mod review_regression_tests {
         assert_eq!((link.url.as_str(), link.id.as_deref()), ("http://h/?a=1;b=2", Some("x")));
         let t = term(10, 3, b"\x1b]8;id=x;http://h\x1b\\\x1b]8;;\x1b\\");
         assert!(t.grid.current_hyperlink.is_none());
+        // A URL wrapped across rows is detected whole from either row.
+        let t = term(10, 3, b"see https://example.com/abc x");
+        assert_eq!(t.detect_url_at(0, 6).as_deref(), Some("https://example.com/abc"));
+        assert_eq!(t.detect_url_at(2, 1).as_deref(), Some("https://example.com/abc"));
+        // Once the top row no longer continues history, a URL there ends.
+        let wrapped = b"aaaaaaaaaahttps://x.y\r\nq\r\nr";
+        let mut t = term(10, 3, wrapped);
+        assert_eq!(t.detect_url_at(0, 0).as_deref(), Some("https://x.y"));
+        feed(&mut t, b"\x1b[H\x1b[2Jzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
+        let mut t = term(10, 3, wrapped);
+        feed(&mut t, b"\x1b[?1049hzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
+        let mut t = term(10, 3, wrapped);
+        feed(&mut t, b"\x1b[H\x1bMzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
+        let long = format!("\x1b]8;;http://h/{}\x1b\\", "a".repeat(3000));
+        assert!(term(10, 3, long.as_bytes()).grid.current_hyperlink.is_none());
         let t = term(10, 3, b"\x1b]7;file://host/my%20dir;x\x07");
         assert_eq!(t.current_directory.as_deref(), Some("/my dir;x"));
     }

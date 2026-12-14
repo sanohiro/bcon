@@ -66,8 +66,19 @@ bus=
 ime=
 cleanup() {
     trap - EXIT HUP INT TERM
-    if [ -n "$ime" ]; then kill "$ime" 2>/dev/null || :; fi
-    if [ -n "$bus" ]; then kill "$bus" 2>/dev/null || :; fi
+    for pid in $ime $bus; do
+        kill -TERM "$pid" 2>/dev/null || :
+        kill -CONT "$pid" 2>/dev/null || :
+    done
+    # EOF can also mean bcon died, so bound cleanup in the launcher itself.
+    # Signal only processes that are still children of this shell.
+    sleep 0.2
+    children=$(cat "/proc/$$/task/$$/children" 2>/dev/null || :)
+    for pid in $ime $bus; do
+        case " $children " in
+            *" $pid "*) kill -KILL "$pid" 2>/dev/null || : ;;
+        esac
+    done
     wait || :
 }
 trap cleanup EXIT

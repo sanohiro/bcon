@@ -538,20 +538,9 @@ impl Default for AppearanceConfig {
 }
 
 impl AppearanceConfig {
-    /// Parse hex color string (RRGGBB) to normalized RGB tuple (0.0-1.0)
+    /// Parse hex color string (RGB or RRGGBB) to normalized RGB tuple (0.0-1.0)
     pub fn parse_hex_color(hex: &str) -> (f32, f32, f32) {
-        let hex = hex.trim_start_matches('#');
-        if hex.get(..6).is_some_and(str::is_ascii) {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
-            }
-        }
-        // Fallback to black
-        (0.0, 0.0, 0.0)
+        crate::utils::color::parse_hex_color_to_f32(color_digits(hex))
     }
 
     /// Get background color as normalized RGB
@@ -603,20 +592,16 @@ impl Default for ColorsConfig {
     }
 }
 
+// Preserve the existing RGB prefix when a longer color includes alpha.
+fn color_digits(hex: &str) -> &str {
+    let digits = hex.trim_start_matches('#');
+    digits.get(..6).unwrap_or(digits)
+}
+
 impl ColorsConfig {
     /// Parse hex color string to [f32; 4] RGBA
     fn parse_color(hex: &str) -> [f32; 4] {
-        let hex = hex.trim_start_matches('#');
-        if hex.get(..6).is_some_and(str::is_ascii) {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
-            }
-        }
-        [1.0, 1.0, 1.0, 1.0] // Fallback: white
+        crate::utils::color::parse_hex_color_to_rgba(color_digits(hex))
     }
 
     /// Get ANSI 16 colors as array of [f32; 4] for shader use
@@ -849,7 +834,7 @@ impl KeybindConfig {
             select_down: vec!["shift+down".to_string()],
             select_home: vec!["shift+home".to_string()],
             select_end: vec!["shift+end".to_string()],
-            ime_toggle: vec!["ctrl+shift+j".to_string()],
+            ime_toggle: vec!["ctrl+shift+i".to_string()],
             reset_terminal: vec!["ctrl+shift+escape".to_string()],
             notification_panel: vec!["ctrl+shift+n".to_string()],
             notification_mute: vec!["ctrl+shift+m".to_string()],
@@ -971,6 +956,9 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
 /// not a target token, the destination defaults to `User` so that the
 /// legacy form `--init-config=vim,jp` keeps writing to
 /// `~/.config/bcon/config.toml`.
+/// Preset names accepted by `--init-config`
+pub const INIT_PRESETS: &[&str] = &["default", "vim", "emacs", "japanese", "jp"];
+
 pub fn parse_init_config_arg(arg: &str) -> (WriteTarget, Vec<String>) {
     let tokens: Vec<&str> = arg
         .split(',')
@@ -1149,6 +1137,10 @@ impl Config {
                 system_dir.join("config.toml")
             }
             WriteTarget::User => {
+                if nix::unistd::Uid::effective().is_root()
+                    && std::env::var("SUDO_UID").is_ok_and(|uid| uid != "0") {
+                    anyhow::bail!("Run --init-config=user without sudo to keep user ownership");
+                }
                 let config_dir = dirs::config_dir()
                     .ok_or_else(|| anyhow::anyhow!("Config directory not found"))?;
                 let bcon_dir = config_dir.join("bcon");
@@ -1255,18 +1247,17 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # Config path: {config_path_display}
 # Keybind preset: {preset_name}
 #
-# Font settings are commented out by default.
-# bcon will automatically find system fonts via fontconfig.
+# Detected fonts are listed below. Edit their values in the font section.
 # You can specify fonts by family name (e.g. "FiraCode") or file path.
 
 [keybinds]
 {keybinds_toml}
-{font_section}{terminal_section}
+{font_section}
 # =============================================================================
 # Font Configuration (Optional)
 # =============================================================================
 # By default, bcon automatically finds fonts via fontconfig.
-# Uncomment and customize if you want to use specific fonts.
+# Edit the font names above or uncomment missing entries there.
 #
 # You can specify fonts by family name OR file path:
 #   main = "FiraCode"                    # by name (resolved via fontconfig)
@@ -1278,12 +1269,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #   3. Hack - clean and readable
 #   4. DejaVu Sans Mono - widely available
 #
-# [font]
 # size = 16.0
-# main = "FiraCode"
-# cjk = "Noto Sans CJK JP"
-# emoji = "Noto Color Emoji"
-# symbols = "Hack Nerd Font Mono"
 #
 # Install on Ubuntu/Debian:
 #   sudo apt install fonts-firacode fonts-noto-color-emoji fonts-noto-cjk
@@ -1294,7 +1280,6 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # Default settings are optimized for iTerm2-like sharp rendering.
 # These are the built-in defaults - only uncomment if you need to change them.
 #
-# [font]
 # render_mode = "lcd"           # "lcd" (high quality) or "grayscale"
 # lcd_filter = "default"        # Sharp (less blurry than light)
 # lcd_subpixel = "rgb"          # Adjust to match your panel
@@ -1310,6 +1295,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #   Blurry text          -> lcd_gamma = 1.2
 #   Text too thick       -> lcd_gamma = 1.15
 #   Vertical monitor     -> lcd_subpixel = "vrgb" or "vbgr"
+{terminal_section}
 
 # =============================================================================
 # Appearance (Optional)
@@ -1497,19 +1483,10 @@ fn fix_float_precision(content: &str) -> String {
     result
 }
 
-/// Convert color string (RRGGBB) to [f32; 4]
+/// Convert color string (RGB or RRGGBB) to [f32; 4]
 #[allow(dead_code)]
 pub fn parse_color(hex: &str) -> [f32; 4] {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() != 6 || !hex.is_ascii() {
-        return [1.0, 1.0, 1.0, 1.0]; // Default: white
-    }
-
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(255);
-
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    crate::utils::color::parse_hex_color_to_rgba(color_digits(hex))
 }
 
 /// Parse multiple keybindings
@@ -2050,7 +2027,19 @@ lcd_weights = [10, 20, 30, 40, 50]
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
         Config::write_config_with_preset(&target, &[], true).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
-        assert!(std::fs::read_to_string(path).unwrap().parse::<toml::Table>().is_ok());
+        for presets in [&[][..], &["jp"][..]] {
+            Config::write_config_with_preset(&target, presets, true).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("[font]").count(), 1);
+            let enabled = text.replace("# size = 16.0", "size = 19.0")
+                .replace("# lcd_gamma =", "lcd_gamma =");
+            let cfg: Config = toml::from_str(&enabled).unwrap();
+            assert_eq!(cfg.font.size, 19.0);
+            assert_eq!(cfg.font.lcd_gamma, 1.15);
+            assert!(cfg.terminal.ime || presets.is_empty());
+        }
+        assert_eq!(AppearanceConfig::parse_hex_color("#fff"), (1.0, 1.0, 1.0));
+        assert_eq!(ColorsConfig::parse_color("#abc"), ColorsConfig::parse_color("aabbcc"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use glow::HasContext;
 use log::info;
 
@@ -33,26 +33,18 @@ impl TextRenderer {
     /// Create text renderer
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = TextShader::new(gl)?;
+        let (vao, vbo, ebo) = super::indexed_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
 
         unsafe {
             // VAO
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create VAO: {}", e))?;
             gl.bind_vertex_array(Some(vao));
 
             // VBO
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create VBO: {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let vbo_size = MAX_TEXT_QUADS * VERTICES_PER_QUAD * VERTEX_FLOATS * 4;
             gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             // EBO (index buffer)
-            let ebo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create EBO: {}", e))?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
             // Pre-generate index data
@@ -394,23 +386,15 @@ pub struct CurlyRenderer {
 impl CurlyRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = CurlyShader::new(gl)?;
+        let (vao, vbo, ebo) = super::indexed_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
 
         unsafe {
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create VAO (Curly): {}", e))?;
             gl.bind_vertex_array(Some(vao));
 
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create VBO (Curly): {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let vbo_size = CURLY_MAX_RUNS * 4 * CURLY_VERTEX_FLOATS * 4;
             gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
-            let ebo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create EBO (Curly): {}", e))?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
             let mut indices: Vec<u16> = Vec::with_capacity(CURLY_MAX_RUNS * 6);
@@ -493,10 +477,6 @@ impl CurlyRenderer {
         thickness: f32,
         base_y: f32,
     ) {
-        if self.run_count >= CURLY_MAX_RUNS {
-            return;
-        }
-
         let [r, g, b, a] = color;
 
         // 4 vertices in one extend (reduces function call overhead)
@@ -534,16 +514,12 @@ impl CurlyRenderer {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            let vertex_bytes: &[u8] = bytemuck_cast_slice(&self.vertices);
-            // Fresh storage each upload: the previous draw may still read the old one.
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
-
-            gl.draw_elements(
-                glow::TRIANGLES,
-                (self.run_count * 6) as i32,
-                glow::UNSIGNED_SHORT,
-                0,
-            );
+            let stride = 4 * CURLY_VERTEX_FLOATS;
+            for batch in self.vertices.chunks(CURLY_MAX_RUNS * stride) {
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
+                gl.draw_elements(glow::TRIANGLES, (batch.len() / stride * 6) as i32,
+                    glow::UNSIGNED_SHORT, 0);
+            }
 
             gl.bind_vertex_array(None);
             gl.disable(glow::BLEND);

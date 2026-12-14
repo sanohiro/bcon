@@ -259,8 +259,46 @@ pub fn load_emoji_font_fc() -> Option<FontData> {
     None
 }
 
+/// Union of character sets advertised by installed fonts. Build lazily on
+/// the first fallback and avoid a full match for each unsupported scalar.
+struct Coverage(std::ptr::NonNull<fontconfig_sys::FcCharSet>);
+
+impl Coverage {
+    fn load() -> Option<Self> {
+        use fontconfig_sys as fc;
+        use std::ptr;
+        let _fc = Fontconfig::new()?;
+        // SAFETY: FcFontSort gives the caller an independently owned charset
+        // and font set. No borrowed font patterns escape the call.
+        unsafe {
+            let pattern = fc::FcPatternCreate();
+            if pattern.is_null() { return None; }
+            fc::FcConfigSubstitute(ptr::null_mut(), pattern, fc::FcMatchPattern);
+            fc::FcDefaultSubstitute(pattern);
+            let mut result = fc::FcResultNoMatch;
+            let mut charset = ptr::null_mut();
+            let set = fc::FcFontSort(ptr::null_mut(), pattern, 0, &mut charset, &mut result);
+            fc::FcPatternDestroy(pattern);
+            if !set.is_null() { fc::FcFontSetDestroy(set); }
+            ptr::NonNull::new(charset).map(Self)
+        }
+    }
+}
+
+impl Drop for Coverage {
+    fn drop(&mut self) {
+        // SAFETY: this is the owned charset returned by FcFontSort.
+        unsafe { fontconfig_sys::FcCharSetDestroy(self.0.as_ptr()); }
+    }
+}
+
 /// Find a font that supports a specific Unicode codepoint using fontconfig.
 pub fn find_font_for_char(ch: char) -> Option<FontMatch> {
+    thread_local! { static COVERAGE: Option<Coverage> = Coverage::load(); }
+    if COVERAGE.with(|set| set.as_ref().is_some_and(|set| {
+        // SAFETY: the charset is live for this thread-local borrow.
+        unsafe { fontconfig_sys::FcCharSetHasChar(set.0.as_ptr(), ch as u32) == 0 }
+    })) { return None; }
     let _fc = Fontconfig::new()?;
     let query = std::ffi::CString::new(format!(":charset={:X}", ch as u32)).ok()?;
     unsafe { match_pattern(fontconfig_sys::FcNameParse(query.as_ptr().cast()), None) }

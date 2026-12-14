@@ -8,6 +8,7 @@
 
 use drm::control::crtc;
 use drm::Device as DrmDevice;
+use std::os::fd::AsRawFd;
 use log::{info, warn};
 use super::device::Device;
 
@@ -103,7 +104,7 @@ const DEFAULT_CURSOR_SIZE: u32 = 64;
 pub struct HardwareCursor {
     handle: u32,
     size: u32,
-    device_fd: i32,
+    device_fd: std::fs::File,
     crtc_id: u32,
     /// Hotspot offset (center of crosshair cursor)
     hotspot: i32,
@@ -120,7 +121,8 @@ impl HardwareCursor {
                 .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_CURSOR_SIZE))
             .min().unwrap_or(DEFAULT_CURSOR_SIZE).min(256);
 
-        let fd = device.as_raw_fd();
+        let device_fd = device.dup_fd().ok()?;
+        let fd = device_fd.as_raw_fd();
         let crtc_id: u32 = From::from(crtc_handle);
 
         // Create dumb buffer for cursor (ARGB8888)
@@ -139,6 +141,18 @@ impl HardwareCursor {
                 "Failed to create cursor dumb buffer: {}",
                 std::io::Error::last_os_error()
             );
+            return None;
+        }
+
+        // CURSOR2 has no pitch field. Use the software cursor if the
+        // driver's allocation cannot be addressed as packed ARGB8888.
+        let stride = (create.pitch / 4) as usize;
+        if create.pitch % 4 != 0 || stride != size as usize
+            || u64::from(create.pitch) * u64::from(size) > create.size
+            || create.size > isize::MAX as u64
+        {
+            warn!("Invalid cursor buffer pitch or size");
+            destroy_dumb(fd, create.handle);
             return None;
         }
 
@@ -179,10 +193,11 @@ impl HardwareCursor {
             return None;
         }
 
-        // Render crosshair cursor into the buffer
+        // SAFETY: mmap provides aligned writable storage. The pitch and
+        // mapping size checked above cover all rows, including padding.
         let pixels =
-            unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, (size * size) as usize) };
-        render_crosshair(pixels, size);
+            unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
+        render_crosshair(pixels, size, stride);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
@@ -220,7 +235,7 @@ impl HardwareCursor {
         Some(Self {
             handle: create.handle,
             size,
-            device_fd: fd,
+            device_fd,
             crtc_id,
             hotspot,
         })
@@ -245,7 +260,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR,
                 &mut cursor as *mut _,
             );
@@ -265,7 +280,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR,
                 &mut cursor as *mut _,
             );
@@ -288,7 +303,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR2,
                 &mut cursor2 as *mut _,
             );
@@ -300,7 +315,7 @@ impl Drop for HardwareCursor {
     fn drop(&mut self) {
         // Hide cursor before destroying the buffer
         self.hide();
-        destroy_dumb(self.device_fd, self.handle);
+        destroy_dumb(self.device_fd.as_raw_fd(), self.handle);
     }
 }
 
@@ -321,7 +336,7 @@ fn destroy_dumb(fd: i32, handle: u32) {
 /// The crosshair has:
 /// - Black outline (1px border) for visibility on light backgrounds
 /// - White fill for visibility on dark backgrounds
-fn render_crosshair(pixels: &mut [u32], size: u32) {
+fn render_crosshair(pixels: &mut [u32], size: u32, stride: usize) {
     let s = size as i32;
     let center = s / 2;
     let arm_len = 5; // pixels from center
@@ -334,7 +349,7 @@ fn render_crosshair(pixels: &mut [u32], size: u32) {
 
     let set = |pixels: &mut [u32], x: i32, y: i32, argb: u32| {
         if x >= 0 && x < s && y >= 0 && y < s {
-            pixels[(y * s + x) as usize] = argb;
+            pixels[y as usize * stride + x as usize] = argb;
         }
     };
 
@@ -370,4 +385,17 @@ fn render_crosshair(pixels: &mut [u32], size: u32) {
     set(pixels, center + arm_len + 1, center, black);
     set(pixels, center, center - arm_len - 1, black);
     set(pixels, center, center + arm_len + 1, black);
+}
+
+#[test]
+fn cursor_respects_padded_scanlines() {
+    let mut tight = [0; 16 * 16];
+    let mut padded = [0; 24 * 16];
+    render_crosshair(&mut tight, 16, 16);
+    render_crosshair(&mut padded, 16, 24);
+    assert_eq!(padded[8 * 24 + 8], 0xFFFFFFFF);
+    for (row, reference) in padded.chunks_exact(24).zip(tight.chunks_exact(16)) {
+        assert_eq!(&row[..16], reference);
+        assert_eq!(&row[16..], &[0; 8]);
+    }
 }

@@ -194,12 +194,7 @@ fn parse_hdr_static_metadata(data: &[u8], caps: &mut HdrCapabilities) {
         caps.hlg
     );
 
-    // Byte 1: Static metadata descriptor support
-    if data.len() > 1 {
-        let descriptors = data[1];
-        // Bit 0: Static Metadata Type 1
-        caps.hdr10_plus = (descriptors & 0x02) != 0 || (descriptors & 0x04) != 0;
-    }
+    // The static descriptor flags do not advertise HDR10+ support.
 
     // Bytes 2+: Luminance data (if present)
     if data.len() > 2 {
@@ -312,6 +307,13 @@ impl HdrOutputMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_static_bits_do_not_imply_dynamic_hdr() {
+        let mut caps = HdrCapabilities::default();
+        parse_hdr_static_metadata(&[4, 6], &mut caps);
+        assert!(caps.hdr10 && !caps.hdr10_plus);
+    }
 
     #[test]
     fn test_empty_edid() {

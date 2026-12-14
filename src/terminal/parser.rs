@@ -700,6 +700,8 @@ impl<'a> Perform for Performer<'a> {
             Some(DcsHandler::XtGetTcap(ref mut buffer)) => {
                 if buffer.len() < MAX_XTGETTCAP_BUFFER {
                     buffer.push(byte);
+                } else {
+                    *self.dcs_handler = None;
                 }
             }
             Some(DcsHandler::Decrqss(ref mut buffer)) => {
@@ -725,7 +727,7 @@ impl<'a> Perform for Performer<'a> {
                     self.handle_decrqss(&buffer);
                 }
                 DcsHandler::Sixel(decoder) => {
-                    let id = self.images.next_id;
+                    let id = self.images.unnamed_id();
                     if let Some(sixel_img) = decoder.finish(id) {
                         info!(
                             "Sixel image decode complete: {}x{} (id={})",
@@ -734,6 +736,7 @@ impl<'a> Perform for Performer<'a> {
                         // Convert SixelImage to TerminalImage
                         let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                         let img_id = self.images.insert_unnamed(term_img);
+                        self.images.prune_evicted(self.grid);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the
                         // placement renders as a solid black rectangle.
@@ -754,6 +757,7 @@ impl<'a> Perform for Performer<'a> {
                             // superseded so neither the image registry nor
                             // the texture cache grows unbounded.
                             for old_id in superseded {
+                                if !self.images.unnamed.contains(&old_id) { continue; }
                                 self.images.remove(old_id);
                                 self.dirty_image_ids.insert(old_id);
                             }
@@ -1178,14 +1182,24 @@ impl<'a> Performer<'a> {
     /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
     /// an empty URI ends the link.
     fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        // Each cell keeps its link through the scrollback, so bound it as
+        // VTE does (2083 bytes); a longer link is not a link.
+        const MAX_URI: usize = 2083;
         let uri = String::from_utf8_lossy(&osc_rest(params, 2)).into_owned();
-        if uri.is_empty() {
+        if uri.is_empty() || uri.len() > MAX_URI {
             self.grid.current_hyperlink = None;
             return;
         }
         let id = params.get(1).and_then(|p| {
-            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id=")).map(str::to_owned)
+            // Keep the URL usable without retaining a large optional ID
+            // in each distinct scrollback link.
+            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id="))
+                .filter(|id| id.len() <= MAX_URI).map(str::to_owned)
         });
+        // Reuse the link when a program repeats it for every span.
+        if self.grid.current_hyperlink.as_ref().is_some_and(|link| link.id == id && link.url == uri) {
+            return;
+        }
         self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
     }
 
@@ -1502,6 +1516,12 @@ impl<'a> Performer<'a> {
     /// Query: DCS + q Pt ST (Pt is hex-encoded capability name, ; separated)
     /// Response: DCS 1 + r Pt = Pv ST (capability exists) or DCS 0 + r Pt ST (not found)
     fn handle_xtgettcap(&mut self, buffer: &[u8]) {
+        // Only validated capability names may be echoed to the PTY.
+        if !buffer.split(|&b| b == b';').all(|name| {
+            name.len() % 2 == 0 && name.iter().all(u8::is_ascii_hexdigit)
+        }) {
+            return;
+        }
         let query_str = String::from_utf8_lossy(buffer);
         trace!("XTGETTCAP: query={}", query_str);
 

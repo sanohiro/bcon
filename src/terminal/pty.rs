@@ -147,9 +147,11 @@ pub struct Pty {
     master: ManuallyDrop<OwnedFd>,
     relay: Option<std::os::unix::net::UnixStream>,
     short_reads: u8,
+    reader: Option<std::thread::JoinHandle<()>>,
     /// Child process PID
     child_pid: Pid,
     reaped: std::cell::Cell<bool>,
+    hung_up: std::cell::Cell<bool>,
     /// Process and UID the login user was last found in. While that process
     /// keeps that UID one status read confirms it, instead of the /proc walk
     /// for every input batch.
@@ -308,8 +310,10 @@ impl Pty {
             master: ManuallyDrop::new(pty.master),
             relay: None,
             short_reads: 0,
+            reader: None,
             child_pid,
             reaped: std::cell::Cell::new(false),
+            hung_up: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
             pending_input: Default::default(),
         })
@@ -328,12 +332,15 @@ impl Pty {
             let master = self.master.try_clone()?;
             let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
             rx.set_nonblocking(true)?;
-            std::thread::Builder::new().name("pty-scroll".into())
+            let reader = std::thread::Builder::new().name("pty-scroll".into())
                 .spawn(move || relay_scroll(master, tx))?;
-            Ok(rx)
+            Ok((rx, reader))
         };
         match start() {
-            Ok(rx) => self.relay = Some(rx),
+            Ok((rx, reader)) => {
+                self.reader = Some(reader);
+                self.relay = Some(rx);
+            }
             Err(err) => log::debug!("Using direct PTY reads: {err}"),
         }
     }
@@ -456,8 +463,27 @@ impl Pty {
 
     /// Send SIGHUP to child process group (for pre-shutdown)
     pub fn send_sighup(&self) {
-        if !self.is_alive() {
+        if self.hung_up.replace(true) || !self.is_alive() {
             return;
+        }
+        // Job-control shells put foreground commands in a separate group.
+        // Signal it while its controlling terminal still identifies the job.
+        if let Some(group) = self.foreground_group().filter(|&g| g > 1 && g != self.child_pid.as_raw()) {
+            #[cfg(target_os = "linux")]
+            if let Some(tx) = reaper() {
+                // login may have started a new session for the user's shell.
+                // SAFETY: query the controlling session on our live PTY master.
+                let session = unsafe { libc::tcgetsid(self.master_fd()) };
+                let _ = for_group_member(group, |pid| {
+                    if let Some(job) = ForegroundJob::open(pid, group, session) {
+                        let _ = tx.send(Reap::Foreground(job));
+                    }
+                    true
+                });
+            }
+            let pgid = Pid::from_raw(group);
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGHUP);
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGCONT);
         }
         let pgid = Pid::from_raw(-self.child_pid.as_raw());
         let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGHUP);
@@ -558,7 +584,13 @@ impl Pty {
             return false;
         }
         let Some(group) = self.foreground_group() else { return false };
-        Self::process_uids(group) == Some((owner, owner))
+        // A pipeline can have different credentials in each process.
+        // The group leader alone does not identify the terminal reader.
+        let mut leader = false;
+        for_group_member(group, |pid| {
+            leader |= pid == group;
+            Self::process_uids(pid) == Some((owner, owner))
+        }) && leader && self.foreground_group() == Some(group)
     }
 
     /// Read fresh credentials for each check. Linux puts Uid near the
@@ -613,7 +645,76 @@ fn child_running(pid: Pid) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
+    // Read fresh membership for each check. Avoid allocating an OsString
+    // for every PID on the system on the keyboard input path.
+    let Ok(procfs) = std::fs::File::open("/proc") else { return false };
+    let mut buf = [std::mem::MaybeUninit::uninit(); 8192];
+    let mut entries = rustix::fs::RawDir::new(procfs, &mut buf);
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { return false };
+        let Ok(name) = entry.file_name().to_str() else { continue };
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        // SAFETY: getpgid takes a numeric PID and returns no pointers.
+        if unsafe { libc::getpgid(pid) } == group && !visit(pid) { return false; }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
+        // SAFETY: getpgid takes a numeric PID and returns no pointers.
+        if unsafe { libc::getpgid(pid) } == group && !visit(pid) { return false; }
+    }
+    true
+}
+
+// A shell may exit before its foreground pipeline does. Never signal a
+// recycled process group after the grace period. Pin each original member.
+#[cfg(target_os = "linux")]
+struct ForegroundJob {
+    fd: OwnedFd,
+    pid: i32,
+    group: i32,
+    session: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl ForegroundJob {
+    fn open(pid: i32, group: i32, session: i32) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        if session <= 0 { return None; }
+        // SAFETY: pidfd_open returns a fresh owned descriptor on success.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 { return None; }
+        let job = Self { fd: unsafe { OwnedFd::from_raw_fd(fd as RawFd) }, pid, group, session };
+        job.attached().then_some(job)
+    }
+
+    fn attached(&self) -> bool {
+        // SAFETY: both calls query numeric process identifiers.
+        unsafe { libc::getsid(self.pid) == self.session && libc::getpgid(self.pid) == self.group }
+    }
+
+    fn expire(&self) {
+        if self.attached() {
+            // SAFETY: the pidfd pins the original task. No siginfo is supplied.
+            unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, self.fd.as_raw_fd(), libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(), 0);
+            }
+        }
+    }
+}
+
 enum Reap {
+    #[cfg(target_os = "linux")]
+    Foreground(ForegroundJob),
     Child(Pid),
     Finish(std::sync::mpsc::Sender<()>),
 }
@@ -629,9 +730,14 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
             .name("bcon-reap".into())
             .spawn(move || {
                 let mut children: Vec<(Pid, Option<Instant>)> = Vec::new();
-                let mut finishing = None;
+                #[cfg(target_os = "linux")]
+                let mut jobs: Vec<(ForegroundJob, Instant)> = Vec::new();
+                let mut finishing = Vec::new();
                 loop {
-                    let msg = if children.is_empty() {
+                    let idle = children.is_empty();
+                    #[cfg(target_os = "linux")]
+                    let idle = idle && jobs.is_empty();
+                    let msg = if idle {
                         rx.recv().ok()
                     } else {
                         match rx.recv_timeout(Duration::from_millis(10)) {
@@ -644,8 +750,12 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         Some(Reap::Child(pid)) => {
                             children.push((pid, Some(Instant::now() + Duration::from_millis(500))))
                         }
-                        Some(Reap::Finish(done)) => finishing = Some(done),
-                        None if children.is_empty() => break,
+                        #[cfg(target_os = "linux")]
+                        Some(Reap::Foreground(job)) => {
+                            jobs.push((job, Instant::now() + Duration::from_millis(500)));
+                        }
+                        Some(Reap::Finish(done)) => finishing.push(done),
+                        None if idle => break,
                         None => {}
                     }
                     children.retain_mut(|(pid, deadline)| {
@@ -665,8 +775,23 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         }
                         true
                     });
+                    #[cfg(target_os = "linux")]
+                    {
+                        jobs.retain(|(job, deadline)| {
+                            if Instant::now() >= *deadline {
+                                job.expire();
+                                return false;
+                            }
+                            let mut fd = libc::pollfd {
+                                fd: job.fd.as_raw_fd(), events: libc::POLLIN, revents: 0,
+                            };
+                            // SAFETY: a single live pidfd becomes readable on exit.
+                            unsafe { libc::poll(&mut fd, 1, 0) <= 0 }
+                        });
+                        if !jobs.is_empty() { continue; }
+                    }
                     if children.is_empty() {
-                        if let Some(done) = finishing.take() {
+                        for done in finishing.drain(..) {
                             let _ = done.send(());
                         }
                     }
@@ -687,6 +812,13 @@ pub fn finish_reaping() {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.send_sighup();
+        // Wake the scroll reader before releasing our copy of the master.
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
         // Closing the controlling PTY also hangs up its foreground job.
         unsafe { ManuallyDrop::drop(&mut self.master) };
         if self.reaped.get() {
@@ -697,7 +829,7 @@ impl Drop for Pty {
             .is_some_and(|tx| tx.send(Reap::Child(self.child_pid)).is_ok())
         {
             let _ = nix::sys::signal::kill(self.child_pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = waitpid(self.child_pid, None);
+            while waitpid(self.child_pid, None) == Err(nix::errno::Errno::EINTR) {}
         }
     }
 }
@@ -896,6 +1028,46 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn reaper_keeps_foreground_identity_after_shell_exit() -> Result<()> {
+        let mut child = Command::new("sleep").arg("5").process_group(0).spawn()?;
+        let pid = child.id() as i32;
+        let session = nix::unistd::getsid(None)?.as_raw();
+        assert!(ForegroundJob::open(pid, pid, session + 1).is_none());
+        if let Some(job) = ForegroundJob::open(pid, pid, session) {
+            reaper().as_ref().unwrap().send(Reap::Foreground(job)).unwrap();
+            finish_reaping();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(child.wait()?.signal(), Some(libc::SIGKILL));
+        } else {
+            // Older kernels do not implement pidfd_open.
+            child.kill()?;
+            child.wait()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_scroll_reader_unblocks_a_full_relay() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec head -c 1048576 /dev/zero"]);
+        unsafe { cmd.pre_exec(prepare_child_tty); }
+        let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        let pid = pty.child_pid;
+        pty.short_reads = 4;
+        pty.start_scroll_reader();
+        assert!(pty.reader.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(pty);
+        finish_reaping();
+        assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(nix::errno::Errno::ECHILD));
+        Ok(())
+    }
+
+    #[test]
     fn scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
@@ -1086,5 +1258,31 @@ mod tests {
             writer.gid(user.gid.as_raw()).uid(user.uid.as_raw());
         }
         assert!(writer.status().unwrap().success());
+
+        #[cfg(target_os = "linux")]
+        if Uid::effective().is_root() {
+            let mut pty = pty;
+            pty.write_all(b"sh -c 'trap \"\" HUP; echo READY-$$; exec sleep 15'\n").unwrap();
+            let mut text = String::new();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let pid = loop {
+                let mut buf = [0; 4096];
+                let n = pty.read(&mut buf).unwrap();
+                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(pid) = text.lines().find_map(|l| l.trim_end().rsplit_once("READY-")?.1.parse::<i32>().ok()) {
+                    if pty.foreground_group() == Some(pid) { break pid; }
+                }
+                assert!(std::time::Instant::now() < until, "foreground job did not start: {text}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            // SAFETY: the slave is still attached to this live PTY master.
+            let sid = unsafe { libc::tcgetsid(pty.master_fd()) };
+            let job = ForegroundJob::open(pid, pid, sid).expect("foreground pidfd");
+            drop(pty);
+            finish_reaping();
+            let mut fd = libc::pollfd { fd: job.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll one live pidfd for exit after the reaper deadline.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+        }
     }
 }

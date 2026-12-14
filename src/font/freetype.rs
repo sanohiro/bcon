@@ -495,7 +495,7 @@ impl FtFont {
 
     /// Rasterize directly from glyph ID
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
-        let load_flags = LoadFlag::DEFAULT | LoadFlag::TARGET_LCD;
+        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
 
         if self.face.load_glyph(glyph_id, load_flags).is_err() {
             return None;
@@ -517,7 +517,7 @@ impl FtFont {
     }
 
     /// Rasterize with synthetic bold (FT_GlyphSlot_Embolden)
-    pub fn rasterize_bold(&self, ch: char) -> Option<FtGlyph> {
+    pub fn rasterize_bold(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, true, false)
     }
 
@@ -554,12 +554,12 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, true)
     }
 
-    pub fn rasterize_styled(&self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
+    pub fn rasterize_styled(&mut self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
         self.rasterize_styled_with_phase(ch, SubpixelPhase::Phase0, bold, italic)
     }
 
     fn rasterize_styled_with_phase(
-        &self,
+        &mut self,
         ch: char,
         phase: SubpixelPhase,
         bold: bool,
@@ -582,7 +582,7 @@ impl FtFont {
         self.face.set_transform(&mut matrix, &mut delta);
         let flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
         let loaded = self.face.load_char(ch as usize, flags);
-        let face = self.face.raw() as *const _ as freetype::ffi::FT_Face;
+        let face = self.face.raw_mut() as freetype::ffi::FT_Face;
         // FreeType applies the transform during load. Restore it even on failure.
         unsafe { FT_Set_Transform(face, std::ptr::null(), std::ptr::null()); }
         loaded.ok()?;
@@ -596,13 +596,7 @@ impl FtFont {
         };
         let glyph = self.face.glyph();
         glyph.render_glyph(mode).ok()?;
-        let mut result = self.extract_glyph_data(glyph)?;
-        if italic {
-            // The rendered bitmap includes the transform; the outline metrics do not.
-            result.bearing_x = glyph.bitmap_left();
-            result.bearing_y = glyph.bitmap_top();
-        }
-        Some(result)
+        self.extract_glyph_data(glyph)
     }
 
     /// Extract bitmap data from a rendered glyph slot
@@ -616,8 +610,9 @@ impl FtFont {
             bitmap: data,
             width,
             height,
-            bearing_x: (metrics.horiBearingX >> 6) as i32,
-            bearing_y: (metrics.horiBearingY >> 6) as i32,
+            // Bitmap offsets include LCD filter padding and transforms.
+            bearing_x: glyph.bitmap_left(),
+            bearing_y: glyph.bitmap_top(),
             advance: (metrics.horiAdvance >> 6) as f32,
         })
     }
@@ -653,6 +648,24 @@ impl FtFont {
 #[cfg(test)]
 mod bitmap_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed monospace font"]
+    fn lcd_positions_match_rendered_bitmap() {
+        let face = crate::font::fontconfig::FontFinder::new().unwrap().find_monospace().unwrap();
+        let font = FtFont::load(FaceSource::File(face), 16, LcdMode::LcdHorizontal,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        let mut changed = 0;
+        for ch in '!'..='~' {
+            let Some(glyph) = font.rasterize(ch) else { continue };
+            let slot = font.face.glyph();
+            assert_eq!((glyph.bearing_x, glyph.bearing_y), (slot.bitmap_left(), slot.bitmap_top()));
+            if glyph.bearing_x != (slot.metrics().horiBearingX >> 6) as i32 { changed += 1; }
+        }
+        eprintln!("LCD bitmap and outline X differ for {changed} printable ASCII glyphs");
+        assert!(crate::font::fontconfig::find_font_for_char('A').is_some());
+        assert!(crate::font::fontconfig::find_font_for_char('\u{10ffff}').is_none());
+    }
 
     #[test]
     fn packed_mono_glyph_expands_to_lcd_pixels() {

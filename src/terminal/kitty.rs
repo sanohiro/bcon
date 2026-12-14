@@ -294,8 +294,8 @@ pub struct KittyParams {
     pub data_offset: u32,
     /// Feature query target action (e)
     pub feature: Option<char>,
-    /// Keys of the first chunk in the order sent, for feature query replies
-    pub raw_keys: Vec<(String, String)>,
+    /// Supported keys in request order, only for feature queries.
+    pub feature_keys: String,
 
     // Animation parameters
     /// Frame number (r) - 1-based frame index
@@ -405,6 +405,7 @@ impl KittyDecoder {
             && now.duration_since(self.last_chunk) >= std::time::Duration::from_secs(60)
         {
             self.discard = true;
+            self.params.feature_keys = String::new();
             self.payload_buffer = Vec::new();
             self.rgb = None;
         }
@@ -555,7 +556,6 @@ impl KittyDecoder {
     fn parse_params(&mut self, params_str: &str) {
         for part in params_str.split(',') {
             if let Some((key, value)) = part.split_once('=') {
-                self.params.raw_keys.push((key.to_string(), value.to_string()));
                 match key {
                     "a" => {
                         self.params.action = match value {
@@ -611,7 +611,7 @@ impl KittyDecoder {
                         // s = width for images, animation_state for a=a
                         let v = value.parse().unwrap_or(0);
                         self.params.width = v;
-                        self.params.animation_state = v as u8;
+                        self.params.animation_state = u8::try_from(v).unwrap_or_default();
                     }
                     "v" => {
                         // v = height for images, loop_count for animation
@@ -629,7 +629,7 @@ impl KittyDecoder {
                         self.params.more = value == "1";
                     }
                     "o" => {
-                        self.params.compression = value.chars().next();
+                        self.params.compression = Some(if value == "z" { 'z' } else { '?' });
                     }
                     "q" => {
                         self.params.quiet = value.parse().unwrap_or(0);
@@ -700,6 +700,12 @@ impl KittyDecoder {
                 }
             }
         }
+        // Ordinary image transfers never need a copy of their header.
+        if self.params.action == KittyAction::Query {
+            if let Some(action) = self.params.feature {
+                self.params.feature_keys = supported_feature_keys(action, params_str);
+            }
+        }
     }
 
     /// Decode complete, generate result based on action.
@@ -716,6 +722,12 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let mut params = self.params;
+        if params.format == KittyFormat::Unsupported {
+            return Err("EINVAL:unsupported format".into());
+        }
+        if !matches!(params.compression, None | Some('z')) {
+            return Err("EINVAL:unsupported compression".into());
+        }
 
         // payload_buffer already contains decoded bytes (chunks are decoded
         // on arrival in process_with_spare()).
@@ -777,7 +789,12 @@ impl KittyDecoder {
 
         // zlib decompression
         if params.compression == Some('z') {
-            data = decompress_zlib(&data)?;
+            let limit = if params.format == KittyFormat::Rgba {
+                rgba_size(params.width, params.height)?
+            } else {
+                MAX_IMAGE_DATA_SIZE
+            };
+            data = decompress_zlib(&data, limit)?;
             if !direct {
                 validate_pixel_size(&params, data.len()).map_err(|_| FILE_READ_ERROR.to_string())?;
             }
@@ -1063,6 +1080,9 @@ fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, V
                 return Err("missing width/height for RGBA".to_string());
             }
             let expected_size = rgba_size(w, h)?;
+            if data.len() > expected_size {
+                return Err("RGBA data exceeds pixel layout".into());
+            }
             let mut data = data;
             if data.len() != expected_size {
                 trace!(
@@ -1305,7 +1325,7 @@ fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> 
 }
 
 /// zlib decompression (with output size limit)
-fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+fn decompress_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut decoder = flate2::read::ZlibDecoder::new(data);
     let mut output = Vec::new();
@@ -1316,13 +1336,10 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         match decoder.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                output.extend_from_slice(&buf[..n]);
-                if output.len() > MAX_IMAGE_DATA_SIZE {
-                    return Err(format!(
-                        "decompressed data too large (max {} bytes)",
-                        MAX_IMAGE_DATA_SIZE
-                    ));
+                if n > limit - output.len() {
+                    return Err(format!("decompressed data too large (max {limit} bytes)"));
                 }
+                output.extend_from_slice(&buf[..n]);
             }
             Err(e) => return Err(format!("zlib decompress error: {}", e)),
         }
@@ -1502,13 +1519,13 @@ pub fn standalone_action(data: &[u8]) -> Option<char> {
 /// Keys of a feature query (`a=q,e=<action>`) that bcon supports with that
 /// action, in the order they were sent, led by `e` itself. Empty when the
 /// action is unknown, which tells the client it is unsupported.
-pub fn supported_feature_keys(params: &KittyParams) -> String {
+fn supported_feature_keys(action: char, header: &str) -> String {
     use std::fmt::Write;
-    let Some(action) = params.feature.filter(|a| "tTqpdfac".contains(*a)) else {
+    if !"tTqpdfac".contains(action) {
         return String::new();
-    };
+    }
     let mut out = format!("e={action}");
-    for (key, value) in &params.raw_keys {
+    for (key, value) in header.split(',').filter_map(|part| part.split_once('=')) {
         if feature_supported(action, key, value) {
             let _ = write!(out, ",{key}={value}");
         }
@@ -1728,6 +1745,30 @@ mod tests {
     }
 
     #[test]
+    fn compressed_rgba_respects_the_declared_layout() {
+        use std::io::Write;
+        for size in [4, 5] {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            z.write_all(&vec![0; size]).unwrap();
+            let data = b64_encode(&z.finish().unwrap());
+            let mut decoder = KittyDecoder::new();
+            decoder.process(format!("a=t,f=32,s=1,v=1,o=z;{data}").as_bytes());
+            let result = decoder.finish(1, false, Vec::new(), |_, _, _| unreachable!());
+            assert_eq!(result.is_ok(), size == 4);
+        }
+    }
+
+    #[test]
+    fn reject_unknown_compression_and_excess_rgba() {
+        for body in ["o=x", "o=zz", "o=", "q=0"] {
+            let mut decoder = KittyDecoder::new();
+            let pixels = if body == "q=0" { "AAAAAAAA" } else { "AAAAAA==" };
+            decoder.process(format!("a=t,f=32,s=1,v=1,{body};{pixels}").as_bytes());
+            assert!(decoder.finish(1, false, Vec::new(), |_, _, _| unreachable!()).is_err());
+        }
+    }
+
+    #[test]
     fn mpv_shared_memory_name_is_complete_even_with_more_flag() {
         let mut decoder = KittyDecoder::new();
         let name = b"mpv-kitty-0x1234";
@@ -1839,6 +1880,23 @@ mod tests {
         assert_eq!(standalone_action(b"a=q,i=3;AAAA"), None);
         assert_eq!(standalone_action(b"m=1;AAAA"), None);
         assert_eq!(standalone_action(b"a=f,m=1;AAAA"), None);
+    }
+
+    #[test]
+    fn oversized_animation_and_cursor_values_do_not_wrap_to_one() {
+        let mut decoder = KittyDecoder::new();
+        decoder.parse_params("s=257,C=257");
+        assert_eq!(decoder.params.width, 257);
+        assert_eq!(decoder.params.animation_state, 0);
+        assert!(!decoder.params.do_not_move_cursor);
+    }
+
+    #[test]
+    fn invalid_format_does_not_open_external_payload() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=t,t=f,f=99,s=1,v=1;L3RtcC94");
+        let err = decoder.finish(1, false, Vec::new(), |_, _, _| panic!("unexpected read")).unwrap_err();
+        assert!(err.starts_with("EINVAL"));
     }
 
     #[test]

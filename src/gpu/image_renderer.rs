@@ -86,7 +86,8 @@ struct ImageShader {
 
 impl ImageShader {
     fn new(gl: &glow::Context) -> Result<Self> {
-        let program = compile_program(gl, IMAGE_VERTEX_SHADER, IMAGE_FRAGMENT_SHADER)?;
+        let program = super::shader::compile_program(gl, IMAGE_VERTEX_SHADER, IMAGE_FRAGMENT_SHADER)?;
+        let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
             gl.get_uniform_location(program, "u_projection")
@@ -97,6 +98,7 @@ impl ImageShader {
                 .ok_or_else(|| anyhow!("u_image uniform not found"))?
         };
 
+        cleanup.disarm();
         Ok(Self {
             program,
             u_projection,
@@ -166,9 +168,12 @@ pub struct ImageRenderer {
     retired: Option<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
+    frame_start: u64,
     /// Draw queue
     draw_queue: Vec<DrawCall>,
     rotation: u32,
+    /// GL_MAX_TEXTURE_SIZE: larger images cannot be uploaded
+    max_texture_size: u32,
 }
 
 /// Generate a unique texture key from pane ID and image ID.
@@ -181,26 +186,18 @@ impl ImageRenderer {
     /// Create ImageRenderer
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = ImageShader::new(gl)?;
+        let (vao, vbo, ebo) = super::indexed_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
 
         unsafe {
             // VAO
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create VAO (image): {}", e))?;
             gl.bind_vertex_array(Some(vao));
 
             // VBO
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create VBO (image): {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let vbo_size = MAX_IMAGES * VERTICES_PER_QUAD * VERTEX_FLOATS * 4;
             gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             // EBO
-            let ebo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create EBO (image): {}", e))?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
             // Pre-generate index data
@@ -230,7 +227,8 @@ impl ImageRenderer {
 
             gl.bind_vertex_array(None);
 
-            info!("ImageRenderer initialized");
+            let max_texture_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+            info!("ImageRenderer initialized (max texture {max_texture_size})");
 
             Ok(Self {
                 shader,
@@ -241,8 +239,10 @@ impl ImageRenderer {
                 texture_bytes: 0,
                 retired: None,
                 generation: 0,
+                frame_start: 0,
                 draw_queue: Vec::new(),
                 rotation: 0,
+                max_texture_size,
             })
         }
     }
@@ -258,13 +258,25 @@ impl ImageRenderer {
         if bytes > MAX_TEXTURE_BYTES {
             return;
         }
+        if image.width.max(image.height) > self.max_texture_size {
+            log::debug!("Image {}x{} exceeds the GPU texture limit {}, not drawn",
+                image.width, image.height, self.max_texture_size);
+            return;
+        }
         while self.textures.len() >= MAX_CACHED_TEXTURES
             || self.texture_bytes + bytes > MAX_TEXTURE_BYTES
         {
             let Some((&oldest, _)) = self
                 .textures
                 .iter()
-                .min_by_key(|(_, entry)| entry.generation)
+                // Once all remaining textures have been drawn this frame,
+                // recycle the most recent slot for overflow. Evicting the
+                // oldest would force a full re-upload on every ordered pass.
+                .min_by_key(|(_, entry)| if entry.generation > self.frame_start {
+                    (true, u64::MAX - entry.generation)
+                } else {
+                    (false, entry.generation)
+                })
             else {
                 break;
             };
@@ -470,6 +482,7 @@ impl ImageRenderer {
             self.texture_bytes,
             self.textures.values().map(|entry| entry.bytes).sum::<usize>()
         );
+        self.frame_start = self.generation;
         self.discard_retired(gl);
         self.textures.retain(|&key, entry| {
             if let Some(changed) = state((key >> 32) as u32, key as u32) {
@@ -519,68 +532,6 @@ impl ImageRenderer {
             gl.delete_buffer(self.ebo);
         }
         self.shader.destroy(gl);
-    }
-}
-
-/// Compile shader and link program
-fn compile_program(
-    gl: &glow::Context,
-    vertex_src: &str,
-    fragment_src: &str,
-) -> Result<glow::Program> {
-    unsafe {
-        let vs = compile_shader(gl, glow::VERTEX_SHADER, vertex_src)?;
-        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_src)?;
-
-        let program = gl
-            .create_program()
-            .map_err(|e| anyhow!("Failed to create program (image): {}", e))?;
-
-        gl.attach_shader(program, vs);
-        gl.attach_shader(program, fs);
-        gl.link_program(program);
-
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
-            gl.delete_program(program);
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
-            return Err(anyhow!("Shader link failed (image): {}", log));
-        }
-
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-
-        Ok(program)
-    }
-}
-
-/// Compile individual shader
-fn compile_shader(gl: &glow::Context, shader_type: u32, source: &str) -> Result<glow::Shader> {
-    unsafe {
-        let shader = gl
-            .create_shader(shader_type)
-            .map_err(|e| anyhow!("Failed to create shader (image): {}", e))?;
-
-        gl.shader_source(shader, source);
-        gl.compile_shader(shader);
-
-        if !gl.get_shader_compile_status(shader) {
-            let log = gl.get_shader_info_log(shader);
-            gl.delete_shader(shader);
-            let type_name = match shader_type {
-                glow::VERTEX_SHADER => "vertex",
-                glow::FRAGMENT_SHADER => "fragment",
-                _ => "unknown",
-            };
-            return Err(anyhow!(
-                "{} shader compile failed (image): {}",
-                type_name,
-                log
-            ));
-        }
-
-        Ok(shader)
     }
 }
 

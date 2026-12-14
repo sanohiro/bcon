@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
+CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
          "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -164,7 +164,12 @@ class Guest:
         path = self.artifacts / "input-bcon.png"
         path.write_bytes(data)
         with Image.open(path) as image:
-            if not has_color(image.convert("RGB"), (17, 153, 221), 1000):
+            if image.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+                raise AssertionError("Non-opaque pixels in bcon screenshot")
+            logical = self.display[::-1] if self.rotation in (90, 270) else self.display
+            if image.size != logical:
+                raise AssertionError(f"Screenshot dimensions {image.size} differ from {logical}")
+            if not has_color(image.convert("RGB").crop((8, 8, 208, 28)), (17, 153, 221), 1000):
                 raise AssertionError("Missing blue strip in bcon screenshot")
 
     def health(self):
@@ -383,6 +388,10 @@ class Guest:
             expected = "bcon"
         elif name == "events":
             self.words(name, "events")
+            self.keys("ctrl+shift+n")
+            self.expect("panel-open", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is not None)
+            self.keys("ctrl+shift+n")
+            self.expect("panel-closed", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is None)
             self.pointer(103, 98, "right")
             self.pointer(103, 98, "right", False)
             self.pointer(103, 98, "wheel-up")
@@ -391,6 +400,49 @@ class Guest:
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
             expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A")
+        elif name == "ime-timeout":
+            # Stop the guest daemon only after both input contexts are ready.
+            before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
+            self.keys("ctrl+shift+ret")
+            self.shell(f"timeout 10 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
+                       f"-gt {before}; do sleep .1; done'")
+            self.shell("pkill -STOP -x fcitx5")
+            try:
+                self.keys("ctrl+shift+left")
+                time.sleep(.4)
+                self.keys("a b c ret")
+                self.shell("timeout 5 sh -c 'until test -f ime-timeout.received; do sleep .1; done'")
+                self.shell("grep -q 'IME focus update timed out' bcon.log")
+            finally:
+                self.shell("pkill -CONT -x fcitx5")
+            self.keys("ctrl+shift+right ctrl+d")
+            self.expect("timeout-restored", lambda im: im.crop((512, 100, 513, 600)).getbbox() is None)
+            expected = "abc"
+        elif name == "split-drag":
+            self.keys("ctrl+shift+ret")
+            self.expect("drag-shell", lambda im: im.crop((530, 8, 760, 28)).convert("L")
+                        .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
+            self.keys("p y t h o n 3 spc w o r k e r dot p y spc r e c e i v e r ret")
+            self.shell("timeout 10 sh -c 'until test -e receiver.ready; do sleep .1; done'")
+            self.keys("ctrl+shift+left a")
+            self.shell("timeout 10 sh -c 'until test -e split-drag.focused; do sleep .1; done'")
+            self.pointer(103, 98)
+            self.pointer(103, 98, "left")
+            self.keys("ctrl+shift+right b")
+            self.shell("timeout 10 sh -c 'until test -e receiver.focused; do sleep .1; done'")
+            self.pointer(103, 98, "left", False)
+            # Scroll over the left receiver without changing keyboard focus.
+            self.pointer(103, 98, "wheel-up")
+            self.pointer(103, 98, "wheel-up", False)
+            self.keys("x ret")
+            self.shell("timeout 10 sh -c 'until test -e receiver.received; do sleep .1; done'")
+            received = self.shell("cat receiver.received")
+            self.key("ctrl", "d")
+            self.expect("drag-restored", lambda im: self.font.find(im, "events")
+                        and im.crop((512, 100, 513, 600)).getbbox() is None)
+            if received != "bx":
+                raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
+            expected = "a\033[<0;10;5M\033[<0;1;1m\033[<64;10;5M"
         elif name == "geometry":
             self.expect(name, geometry)
         elif name == "scroll-cache":
@@ -702,7 +754,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-removed", lambda im: self.font.find(im, "retained")
@@ -811,9 +863,10 @@ def player_frame(image, reverse=False):
 
 def image_bars(image, name, *, kitty_size=(32, 24)):
     # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
-    # 200x100 logo. Timg dithers two extra columns in its first band.
+    # 200x100 logo. Timg emits ESC P q twice. The second DCS restarts
+    # the image and its introducer must not paint two extra pixels.
     sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100),
-             "chafa": (192, 96), "timg": (98, 48)}
+             "chafa": (192, 96), "timg": (96, 48)}
     # Chafa 1.18 fills the requested 20-column width.
     if name == "chafa" and image.getpixel((207, 8))[2] > 200:
         sizes[name] = (200, 100)
@@ -826,11 +879,10 @@ def image_bars(image, name, *, kitty_size=(32, 24)):
     frame = image.crop((8, 8, 8 + w, 8 + h))
     if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
         return False
-    if name != "timg":
-        # Reject even a single missing scanline or gap at the color seam.
-        red, _, blue = frame.split()
-        if ImageChops.add(red, blue).getextrema()[0] < 225:
-            return False
+    # Reject even a single missing scanline or gap at the color seam.
+    red, _, blue = frame.split()
+    if ImageChops.add(red, blue).getextrema()[0] < 225:
+        return False
     if name in ("chafa", "timg", "sixel"):
         return image.crop((8 + w, 8, 1008, 8 + h)).getbbox() is None
     return True
@@ -967,7 +1019,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "kitty-shm", "scroll-cache"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "kitty-shm", "scroll-cache", "ime-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():

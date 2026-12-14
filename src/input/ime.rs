@@ -34,15 +34,25 @@ fn start_fcitx5(address: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
-    if let Err(e) = cmd.status() {
-        warn!("Could not start fcitx5: {e}");
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        Err(e) => warn!("Could not start fcitx5: {e}"),
     }
 }
 
-/// Closing this pipe tells the unprivileged supervisor to stop its private daemons.
+/// Dropping the sender closes the private launcher pipe on the supervisor thread.
 pub struct UserBus {
     pub address: String,
-    _lifetime: std::process::ChildStdin,
+    _lifetime: mpsc::Sender<()>,
 }
 
 fn wait_for_launcher(
@@ -165,18 +175,38 @@ pub fn start_user_bus(uid: u32) -> Result<UserBus> {
         let _ = child.wait();
         return Err(anyhow!("User IME startup: {e}"));
     }
+    let (shutdown, stopped) = mpsc::channel();
     if let Err(e) = std::thread::Builder::new()
         .name("bcon-ime-supervisor".into())
-        .spawn(move || { let _ = child.wait(); })
+        .spawn(move || {
+            while matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Timeout))
+            {
+                if matches!(child.try_wait(), Ok(Some(_))) { return; }
+            }
+            drop(lifetime);
+            // The launcher owns a private session. Only signal its group
+            // while we still own an unreaped child with that PID.
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            let _ = child.wait();
+        })
     {
-        drop(lifetime);
         let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-        let _ = nix::sys::wait::waitpid(pid, None);
+        while nix::sys::wait::waitpid(pid, None) == Err(nix::errno::Errno::EINTR) {}
         return Err(e.into());
     }
     Ok(UserBus {
         address,
-        _lifetime: lifetime,
+        _lifetime: shutdown,
     })
 }
 
@@ -778,12 +808,26 @@ async fn ime_async_main(
     let trace_latency = std::env::var_os("BCON_LATENCY").is_some_and(|v| v != "0");
     let mut unhandled_keys = std::collections::HashSet::new();
     loop {
+        // Do not let a slow but responsive daemon grow the input backlog
+        // indefinitely. The disconnect path returns queued keys in order.
+        if key_rx.len() == key_rx.max_capacity() {
+            warn!("IME key queue saturated, returning pending keys");
+            break;
+        }
         tokio::select! {
             changed = focused.changed() => {
                 if changed.is_err() { break; }
                 let active = *focused.borrow_and_update();
-                let result = if active { ic.focus_in().await } else { ic.focus_out().await };
-                if let Err(e) = result { warn!("IME focus update failed: {e}"); }
+                // Focus calls share the key dispatch loop. A stalled reply
+                // must not prevent the key timeout from ever starting.
+                let result = tokio::time::timeout(IME_REPLY_TIMEOUT, async {
+                    if active { ic.focus_in().await } else { ic.focus_out().await }
+                }).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { warn!("IME focus update failed: {e}"); break; }
+                    Err(_) => { warn!("IME focus update timed out"); break; }
+                }
             }
             // CommitString signal
             Some(signal) = async { commit_stream.next().await } => {
@@ -877,13 +921,18 @@ async fn ime_async_main(
 
                 let start = (trace_latency && key_event.action == KeyAction::Press)
                     .then(std::time::Instant::now);
-                match ic.process_key_event(
+                // A hung fcitx5 would otherwise fill the key queue and stall
+                // all input, VT switching included. Treat it as a lost
+                // connection so keys go to the terminal and bcon reconnects.
+                let reply = tokio::time::timeout(IME_REPLY_TIMEOUT, ic.process_key_event(
                     key_event.keysym,
-                    key_event.keycode,
+                    // The D-Bus frontend expects an XKB hardware keycode.
+                    key_event.keycode + 8,
                     key_event.xkb_state,
                     !key_event.is_press,
                     0, // time
-                ).await {
+                )).await.unwrap_or_else(|_| Err(zbus::Error::Failure("fcitx5 did not answer".into())));
+                match reply {
                     Ok(handled) => {
                         let elapsed = start.map(|at| at.elapsed());
                         if forward_unhandled(&mut unhandled_keys, &key_event, handled) {
@@ -895,13 +944,8 @@ async fn ime_async_main(
                     }
                     Err(e) => {
                         warn!("ProcessKeyEvent error: {e}");
-                        key_rx.close();
-                        let mut pending = Some(key_event);
-                        while let Some(key) = pending {
-                            if forward_unhandled(&mut unhandled_keys, &key, false) {
-                                let _ = event_tx.send(ImeEvent::UnhandledKey(key));
-                            }
-                            pending = key_rx.recv().await;
+                        if forward_unhandled(&mut unhandled_keys, &key_event, false) {
+                            let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
                         }
                         break;
                     }
@@ -916,8 +960,18 @@ async fn ime_async_main(
         }
     }
 
+    // Return queued physical keys in order on both focus and key failures.
+    key_rx.close();
+    while let Some(key) = key_rx.recv().await {
+        if forward_unhandled(&mut unhandled_keys, &key, false) {
+            let _ = event_tx.send(ImeEvent::UnhandledKey(key));
+        }
+    }
     Ok(())
 }
+
+/// Longest wait for a focus or key reply from fcitx5.
+const IME_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Required to use next() on zbus SignalStream
 use futures_util::StreamExt;
@@ -928,6 +982,75 @@ mod launcher_tests {
     use std::io::{ErrorKind, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn private_launcher_reaps_unresponsive_daemons() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::create_dir_all(dir.join(".config/fcitx5"))?;
+        std::fs::write(dir.join(".config/fcitx5/profile"), "")?;
+        let _socket = UnixListener::bind(dir.join("bus"))?;
+        for name in ["fcitx5", "dbus-daemon"] {
+            let script = dir.join(name);
+            std::fs::write(&script, "#!/bin/sh\ntrap '' TERM\necho $$ > \"$0.pid\"\nexec sleep 5\n")?;
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", include_str!("start-user-ime.sh"), "test"])
+            .arg(dir).arg(nix::unistd::Uid::effective().to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("HOME", dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", dir.display()))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        wait_for_launcher(child.stdout.take().unwrap(), Duration::from_secs(2))?;
+        for _ in 0..100 {
+            if dir.join("fcitx5.pid").exists() && dir.join("dbus-daemon.pid").exists() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = std::time::Instant::now();
+        drop(child.stdin.take());
+        child.wait()?;
+        assert!(now.elapsed() < Duration::from_secs(2));
+        for name in ["fcitx5", "dbus-daemon"] {
+            let pid = std::fs::read_to_string(dir.join(format!("{name}.pid")))?;
+            assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (wake, _signal) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let client = ImeClient {
+            event_rx,
+            wake,
+            focus: tokio::sync::watch::channel(false).0,
+            key_tx: tokio::sync::mpsc::channel(1).0,
+            _cancel: cancel,
+            thread: std::thread::spawn(move || { let _ = cancelled.blocking_recv(); }),
+        };
+        let mut state = PaneIme { client: Some(client), ..Default::default() };
+        let mut term = crate::terminal::Terminal::new(10, 3)?;
+        // A root session without a logged-in owner cannot accept generated text.
+        event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
+            keysym: b'a' as u32, keycode: 30, xkb_state: 0, utf8: "a".into(),
+            is_press: true, action: KeyAction::Press, time_usec: 0,
+            mods_shift: false, mods_ctrl: false, mods_alt: false,
+        })).unwrap();
+        event_tx.send(ImeEvent::Commit("generated".into())).unwrap();
+        let (_, wrote_commit) = crate::apply_ime_events(&mut term, &mut state, true, true);
+        assert!(!wrote_commit);
+        assert!(state.client.is_none());
+        Ok(())
+    }
 
     #[test]
     fn launcher_requires_a_complete_readiness_message_before_deadline() {

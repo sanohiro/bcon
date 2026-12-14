@@ -87,6 +87,12 @@ pub struct SixelDecoder {
     /// unset bits and `?` sixels do not grow the image.
     painted_w: u32,
     painted_h: u32,
+    /// Widest width requested from `ensure_size`. The buffer may be padded
+    /// beyond it, but never narrowed below it.
+    used_w: u32,
+    /// Buffer reallocations that copied existing pixels
+    #[cfg(test)]
+    reallocs: u32,
     /// Current drawing X coordinate
     x: u32,
     /// Current drawing Y coordinate (row in 6-pixel units)
@@ -106,6 +112,10 @@ pub struct SixelDecoder {
     transparent_background: bool,
     /// Whether sixel data has started (the background is laid then)
     started: bool,
+}
+
+fn decimal(text: &str) -> u32 {
+    text.bytes().fold(0u32, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as u32))
 }
 
 impl SixelDecoder {
@@ -148,6 +158,9 @@ impl SixelDecoder {
             height: 0,
             painted_w: 0,
             painted_h: 0,
+            used_w: 0,
+            #[cfg(test)]
+            reallocs: 0,
             x: 0,
             y: 0,
             rle_count: None,
@@ -247,7 +260,7 @@ impl SixelDecoder {
             }
             _ => {
                 // Count finalized; zero or omitted counts as 1
-                let count: u32 = self.param_buf.parse().unwrap_or(1);
+                let count: u32 = decimal(&self.param_buf);
                 self.rle_count = Some(count.clamp(1, MAX_IMAGE_DIMENSION));
                 self.state = State::Normal;
                 // Draw immediately if terminator is Sixel data
@@ -279,7 +292,7 @@ impl SixelDecoder {
 
     /// Parse color command
     fn parse_color_command(&mut self) {
-        let parts: Vec<u32> = self.param_buf.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+        let parts: Vec<u32> = self.param_buf.split(';').map(decimal).collect();
         let Some(&register) = parts.first() else {
             return;
         };
@@ -303,7 +316,7 @@ impl SixelDecoder {
 
     /// Parse raster attributes; omitted or zero aspect values count as 1.
     fn parse_raster_attr(&mut self) {
-        let mut parts = self.param_buf.split(';').map(|p| p.parse::<u32>().unwrap_or(0));
+        let mut parts = self.param_buf.split(';').map(decimal);
         let mut next = || parts.next().unwrap_or(0);
         let (pan, pad, ph, pv) = (next().max(1), next().max(1), next(), next());
         self.aspect = reduce_aspect(pan, pad);
@@ -391,33 +404,36 @@ impl SixelDecoder {
     /// Ensure image size
     #[inline(always)]
     fn ensure_size(&mut self, new_w: u32, new_h: u32) {
-        let need_resize = new_w > self.width || new_h > self.height;
-        if !need_resize {
+        self.ensure_size_with_limit(new_w, new_h, MAX_PIXEL_BUFFER_SIZE / 4);
+    }
+
+    fn ensure_size_with_limit(&mut self, new_w: u32, new_h: u32, max_pixels: usize) {
+        let needed_w = self.used_w.max(new_w).min(MAX_IMAGE_DIMENSION);
+        if new_w <= self.width && new_h <= self.height {
+            self.used_w = needed_w;
             return;
         }
 
-        // With no raster header a single band can grow one pixel at a time.
-        // Pad the stride only while it fits even at maximum height. Padding
-        // must never make a later, otherwise valid band exceed the byte cap.
-        let safe_stride = (MAX_PIXEL_BUFFER_SIZE / 4 / MAX_IMAGE_DIMENSION as usize) as u32;
-        let target_w = if new_w > self.width && self.width > 0 {
-            new_w.max((self.width * 2).min(safe_stride)).min(MAX_IMAGE_DIMENSION)
-        } else {
-            new_w.max(self.width).min(MAX_IMAGE_DIMENSION)
-        };
+        // With no raster header a single band can grow one pixel at a time,
+        // so pad the stride geometrically. Padding is limited to what fits
+        // the byte cap at the current height, and is dropped again when the
+        // height grows, so it never makes an otherwise valid image too big.
         let target_h = new_h.max(self.height).min(MAX_IMAGE_DIMENSION);
-
-        // Check total buffer size (use checked_mul to prevent overflow)
-        match (target_w as usize).checked_mul(target_h as usize) {
-            Some(size) if size <= MAX_PIXEL_BUFFER_SIZE / 4 => {}
-            _ => {
-                warn!(
-                    "Sixel: image size {}x{} exceeds buffer limit, ignoring",
-                    target_w, target_h
-                );
-                return;
-            }
+        let max_w = (max_pixels / target_h.max(1) as usize)
+            .min(MAX_IMAGE_DIMENSION as usize) as u32;
+        if needed_w > max_w {
+            warn!(
+                "Sixel: image size {}x{} exceeds buffer limit, ignoring",
+                needed_w, target_h
+            );
+            return;
         }
+        let padded = if new_w > self.width { self.width.saturating_mul(2) } else { self.width };
+        // Once height exhausts the budget, shed all padding at once.
+        // Clamping the old stride to max_w would copy the entire image
+        // again for every subsequent six-pixel band.
+        let target_w = if self.width > max_w { needed_w } else { padded.max(needed_w).min(max_w) };
+        self.used_w = needed_w;
 
         if self.width == target_w {
             self.pixels.resize((target_w * target_h) as usize, HOLE);
@@ -428,17 +444,17 @@ impl SixelDecoder {
             self.height = target_h;
             self.pixels = vec![HOLE; (target_w * target_h) as usize];
         } else {
-            // Resize while preserving existing data
+            // Restride, preserving the used columns
+            #[cfg(test)]
+            {
+                self.reallocs += 1;
+            }
+            let copy_w = self.width.min(target_w) as usize;
             let mut new_pixels = vec![HOLE; (target_w * target_h) as usize];
-            for row in 0..self.height {
-                let src_start = (row * self.width) as usize;
-                let src_end = src_start + self.width as usize;
-                let dst_start = (row * target_w) as usize;
-                let dst_end = dst_start + self.width as usize;
-                if src_end <= self.pixels.len() && dst_end <= new_pixels.len() {
-                    new_pixels[dst_start..dst_end]
-                        .copy_from_slice(&self.pixels[src_start..src_end]);
-                }
+            for row in 0..self.height as usize {
+                let src = row * self.width as usize;
+                let dst = row * target_w as usize;
+                new_pixels[dst..dst + copy_w].copy_from_slice(&self.pixels[src..src + copy_w]);
             }
             self.pixels = new_pixels;
             self.width = target_w;
@@ -517,8 +533,8 @@ fn reduce_aspect(vertical: u32, horizontal: u32) -> (u32, u32) {
     }
     let g = gcd(vertical, horizontal).max(1);
     let (mut v, mut h) = (vertical / g, horizontal / g);
-    v = v.min(10 * h);
-    h = h.min(10 * v);
+    v = v.min(h.saturating_mul(10));
+    h = h.min(v.saturating_mul(10));
     while v >= 10 && h >= 10 {
         v /= 10;
         h /= 10;
@@ -625,6 +641,16 @@ mod tests {
     }
 
     #[test]
+    fn oversized_parameters_saturate() {
+        let mut decoder = SixelDecoder::new();
+        for &byte in b"#99999999999999999999;2;99999999999999999999;0;0!99999999999999999999~" {
+            decoder.push(byte);
+        }
+        assert_eq!(decoder.x, MAX_IMAGE_DIMENSION);
+        assert_eq!(decoder.palette[COLOR_REGISTERS - 1], (255, 0, 0));
+    }
+
+    #[test]
     fn test_rle() {
         let mut decoder = SixelDecoder::new();
         // Repeat 3 times
@@ -649,6 +675,44 @@ mod tests {
         assert_eq!(&img.data[0..4], &[255, 0, 0, 255]);
         // Second column is blue
         assert_eq!(&img.data[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn tall_image_drops_stride_padding_once() {
+        let mut d = SixelDecoder::new();
+        // Use a small pixel budget to cross the stride limit in a few bands.
+        d.ensure_size_with_limit(32, 6, 4096);
+        d.ensure_size_with_limit(33, 6, 4096);
+        assert_eq!(d.width, 64);
+        d.pixels[5 * 64 + 32] = 7;
+        let before = d.reallocs;
+        for height in (12..=120).step_by(6) {
+            d.ensure_size_with_limit(33, height, 4096);
+        }
+        assert_eq!(d.reallocs - before, 1);
+        assert_eq!(d.height, 120);
+        assert_eq!(d.pixels[5 * d.width as usize + 32], 7);
+    }
+
+    #[test]
+    fn wide_band_after_many_rows_grows_geometrically() {
+        let mut decoder = SixelDecoder::new();
+        let mut data = b"#1;2;100;0;0".to_vec();
+        data.extend(std::iter::repeat_n(b'-', 100));
+        data.extend(std::iter::repeat_n(b'~', 6000));
+        data.iter().for_each(|&b| decoder.push(b));
+        assert!(decoder.reallocs < 32, "{} reallocations", decoder.reallocs);
+        let image = decoder.finish(1).unwrap();
+        assert_eq!((image.width, image.height), (6000, 606));
+        let last_row = 605 * 6000 * 4;
+        assert_eq!(&image.data[last_row..last_row + 4], &[255, 0, 0, 255]);
+        assert_eq!(&image.data[image.data.len() - 4..], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn huge_raster_aspect_does_not_overflow() {
+        assert_eq!(reduce_aspect(u32::MAX, 1), (10, 1));
+        assert_eq!(reduce_aspect(1, u32::MAX), (1, 10));
     }
 
     fn decode(params: &[u16], data: &[u8]) -> SixelImage {

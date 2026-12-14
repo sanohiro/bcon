@@ -344,6 +344,10 @@ impl Device {
         result
     }
 
+    pub fn disable_crtc(&self, handle: crtc::Handle) -> Result<()> {
+        self.set_crtc(handle, None, (0, 0), &[], None).context("disable CRTC")
+    }
+
     /// Find CRTC for connector
     pub fn find_crtc_for_connector(
         &self,
@@ -351,10 +355,8 @@ impl Device {
     ) -> Result<(crtc::Handle, crtc::Info)> {
         // First check current encoder
         if let Some(encoder_handle) = connector.current_encoder() {
-            let encoder = self.get_encoder(encoder_handle)?;
-            if let Some(crtc_handle) = encoder.crtc() {
-                let crtc = self.get_crtc(crtc_handle)?;
-                return Ok((crtc_handle, crtc));
+            if let Some(handle) = self.get_encoder(encoder_handle).ok().and_then(|e| e.crtc()) {
+                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
             }
         }
 
@@ -367,15 +369,14 @@ impl Device {
             .filter_map(|info| info.current_encoder())
             .filter_map(|handle| self.get_encoder(handle).ok()?.crtc()).collect();
         for &encoder_handle in connector.encoders() {
-            let encoder = self.get_encoder(encoder_handle)?;
+            let Ok(encoder) = self.get_encoder(encoder_handle) else { continue };
 
             // Check CRTCs supported by encoder
             let possible = encoder.possible_crtcs();
             let filtered = resources.filter_crtcs(possible);
 
-            if let Some(crtc_handle) = filtered.into_iter().find(|handle| !occupied.contains(handle)) {
-                let crtc = self.get_crtc(crtc_handle)?;
-                return Ok((crtc_handle, crtc));
+            for handle in filtered.into_iter().filter(|handle| !occupied.contains(handle)) {
+                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
             }
         }
 
@@ -583,6 +584,8 @@ impl VtSwitcher {
             libc::ioctl(tty_fd, 0x4B3B as libc::c_ulong, &mut original_kd_mode);
         }
 
+        // A killed graphics session cannot restore its VT before restart.
+        if original_kd_mode == KD_GRAPHICS { original_kd_mode = KD_TEXT; }
         let ret = unsafe { libc::ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) };
         if ret < 0 {
             warn!(
@@ -636,6 +639,8 @@ impl VtSwitcher {
         if unsafe { libc::ioctl(self.tty_fd, KDGKBMODE, &mut previous) } < 0 {
             return Err(std::io::Error::last_os_error()).context("KDGKBMODE failed");
         }
+        const K_UNICODE: libc::c_int = 3;
+        if previous == K_OFF { previous = K_UNICODE; }
         ORIGINAL_KEYBOARD_MODE.store(previous, Ordering::Relaxed);
         PANIC_RECOVERY_TTY_FD.store(self.tty_fd, Ordering::Relaxed);
         if self.active {

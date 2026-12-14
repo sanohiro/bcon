@@ -5,6 +5,8 @@
 //! - EGL context creation (GBM platform)
 //! - OpenGL ES rendering
 
+use glow::HasContext;
+
 pub mod context;
 pub mod emoji_renderer;
 pub mod fbo;
@@ -47,4 +49,73 @@ pub fn bytemuck_cast_slice<T>(slice: &[T]) -> &[u8] {
             slice.len() * std::mem::size_of::<T>(),
         )
     }
+}
+
+/// Release GPU resources while their context is still current.
+/// Disarm once the owner can take over normal destruction.
+struct Cleanup<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Cleanup<F> {
+    fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl<F: FnOnce()> Drop for Cleanup<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
+fn program_cleanup(gl: &glow::Context, program: glow::Program) -> Cleanup<impl FnOnce() + '_> {
+    // SAFETY: held only during setup, before the linked program changes owners.
+    Cleanup::new(move || unsafe { gl.delete_program(program) })
+}
+
+fn vertex_buffers(gl: &glow::Context) -> anyhow::Result<(glow::VertexArray, glow::Buffer)> {
+    // SAFETY: renderer setup runs on the thread with the current GL context.
+    unsafe {
+        let vao = gl.create_vertex_array().map_err(|e| anyhow::anyhow!("VAO creation failed: {e}"))?;
+        let cleanup = Cleanup::new(|| gl.delete_vertex_array(vao));
+        let vbo = gl.create_buffer().map_err(|e| anyhow::anyhow!("VBO creation failed: {e}"))?;
+        cleanup.disarm();
+        Ok((vao, vbo))
+    }
+}
+
+fn indexed_buffers(gl: &glow::Context) -> anyhow::Result<(glow::VertexArray, glow::Buffer, glow::Buffer)> {
+    let (vao, vbo) = vertex_buffers(gl)?;
+    // SAFETY: these names belong to the same current context.
+    unsafe {
+        let ebo = gl.create_buffer().map_err(|e| {
+            gl.delete_buffer(vbo);
+            gl.delete_vertex_array(vao);
+            anyhow::anyhow!("EBO creation failed: {e}")
+        })?;
+        Ok((vao, vbo, ebo))
+    }
+}
+
+#[test]
+fn partial_setup_rolls_back_in_reverse_order() {
+    use std::cell::RefCell;
+    let freed = RefCell::new(Vec::new());
+    let setup = |fail| -> Result<(), ()> {
+        let first = Cleanup::new(|| freed.borrow_mut().push(1));
+        let second = Cleanup::new(|| freed.borrow_mut().push(2));
+        if fail { return Err(()); }
+        second.disarm();
+        first.disarm();
+        Ok(())
+    };
+    setup(false).unwrap();
+    assert!(freed.borrow().is_empty());
+    assert!(setup(true).is_err());
+    assert_eq!(*freed.borrow(), [2, 1]);
 }

@@ -80,7 +80,8 @@ pub fn parse_osc_color(data: &[u8]) -> Option<(u8, u8, u8)> {
         })
     } else if let Some(digits) = s.strip_prefix('#') {
         let n = digits.len() / 3;
-        if digits.len() % 3 != 0 || !(1..=4).contains(&n) {
+        // Check ASCII first: the components are cut at byte offsets.
+        if !digits.is_ascii() || digits.len() % 3 != 0 || !(1..=4).contains(&n) {
             return None;
         }
         let c = |k: usize| hex(&digits[k * n..(k + 1) * n]).map(|v| ((v << (16 - 4 * n)) >> 8) as u8);
@@ -98,6 +99,9 @@ mod osc_color_tests {
     fn x11_color_specs() {
         let p = |s: &str| parse_osc_color(s.as_bytes());
         assert_eq!(p("rgb:ff/00/80"), Some((255, 0, 128)));
+        // Multi-byte text in place of digits is rejected, not sliced.
+        assert_eq!(p("#a\u{e9}"), None);
+        assert_eq!(p("#\u{e9}\u{e9}\u{e9}"), None);
         assert_eq!(p("rgb:f/0/8"), Some((255, 0, 136)));
         assert_eq!(p("rgb:fff/000/800"), Some((255, 0, 128)));
         assert_eq!(p("rgb:ffff/0000/8080"), Some((255, 0, 128)));

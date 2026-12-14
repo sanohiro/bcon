@@ -42,6 +42,8 @@ pub struct SeatSession {
     event_rx: mpsc::Receiver<SessionEvent>,
     // A consumer owns the duplicate. Keep the original live for libseat's release.
     devices: HashMap<RawFd, libseat::Device>,
+    close_tx: mpsc::Sender<OwnedFd>,
+    close_rx: mpsc::Receiver<OwnedFd>,
 }
 
 impl SeatSession {
@@ -82,7 +84,10 @@ impl SeatSession {
 
         info!("libseat: opened seat '{}'", seat.name());
 
+        let (close_tx, close_rx) = mpsc::channel();
         Ok(Self {
+            close_tx,
+            close_rx,
             seat,
             state,
             event_rx,
@@ -123,6 +128,7 @@ impl SeatSession {
     ///
     /// Returns true if events were processed
     pub fn dispatch(&mut self) -> Result<bool> {
+        self.drain_closes();
         let count = self
             .seat
             .dispatch(0)
@@ -149,8 +155,20 @@ impl SeatSession {
                 return Err(err.into());
             }
         };
-        self.devices.insert(fd.as_raw_fd(), device);
+        if let Some(stale) = self.devices.insert(fd.as_raw_fd(), device) {
+            Self::release(&mut self.seat, stale);
+        }
         Ok(fd)
+    }
+
+    pub fn close_queue(&self) -> mpsc::Sender<OwnedFd> {
+        self.close_tx.clone()
+    }
+
+    fn drain_closes(&mut self) {
+        while let Ok(fd) = self.close_rx.try_recv() {
+            self.close_device(fd);
+        }
     }
 
     pub fn close_device(&mut self, fd: OwnedFd) {
@@ -181,6 +199,7 @@ impl SeatSession {
 
 impl Drop for SeatSession {
     fn drop(&mut self) {
+        self.drain_closes();
         info!("libseat: closing session");
         for (_, device) in self.devices.drain() {
             Self::release(&mut self.seat, device);
