@@ -2348,6 +2348,7 @@ impl Grid {
             }
             3 => self.clear_scrollback(),
             2 => {
+                self.cancel_pending_wrap();
                 // Reset prompt marks too. Filling through DerefMut would
                 // expand compact rows just to overwrite every cell.
                 for row in &mut self.cells {
@@ -2407,6 +2408,8 @@ impl Grid {
                 for col in self.cursor_col..self.cols {
                     *self.cell_mut(row, col) = blank.clone();
                 }
+                // The line no longer runs on into the next one (xterm).
+                self.wrapped_lines[row] = false;
                 // Delete images overlapping this row
                 self.remove_images_at_row(row);
             }
@@ -2424,6 +2427,7 @@ impl Grid {
             }
             2 => {
                 self.clear_row_with_bg(row);
+                self.wrapped_lines[row] = false;
                 // Delete images overlapping this row
                 self.remove_images_at_row(row);
             }
@@ -3416,6 +3420,9 @@ impl Grid {
             // Mark all rows dirty for FBO cache invalidation
             self.resize(cols, rows);
             self.mark_all_dirty();
+        } else {
+            // xterm restores the cursor even when already on the main screen.
+            self.restore_dec_cursor();
         }
     }
 
@@ -4740,6 +4747,32 @@ mod tests {
         assert_eq!(grid.scrollback_total(), total);
         assert_eq!(grid.scrollback_len(), 1);
         assert_eq!(grid.scrollback_row(0).unwrap()[0].ch(), 'a');
+    }
+
+    #[test]
+    fn erasing_and_clearing_follow_xterm_wrap_and_cursor_state() {
+        // EL ends a soft wrap, so reflow keeps the rewritten line apart.
+        for mode in [0, 2] {
+            let mut grid = Grid::new(10, 4);
+            put_str(&mut grid, "abcdefghijKLMNO");
+            assert!(grid.is_line_wrapped(0));
+            (grid.cursor_row, grid.cursor_col) = (0, 2);
+            grid.erase_in_line(mode);
+            assert!(!grid.is_line_wrapped(0));
+        }
+        // ED 2 leaves no pending wrap behind.
+        let mut grid = Grid::new(10, 4);
+        put_str(&mut grid, "0123456789");
+        grid.erase_in_display(2);
+        put_str(&mut grid, "X");
+        assert_eq!((grid.cursor_row, rows_text(&grid)[0].trim_end()), (0, "         X"));
+        // ?1049l on the main screen still restores the saved cursor.
+        let mut grid = Grid::new(10, 4);
+        (grid.cursor_row, grid.cursor_col) = (2, 4);
+        grid.save_dec_cursor();
+        (grid.cursor_row, grid.cursor_col) = (0, 0);
+        grid.leave_alternate_screen();
+        assert_eq!((grid.cursor_row, grid.cursor_col), (2, 4));
     }
 
     fn put_str(grid: &mut Grid, text: &str) {
