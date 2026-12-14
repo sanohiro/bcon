@@ -6090,7 +6090,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let (u0, v0, u1, v1) = placement.uv();
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
+        // Keep images inside their pane: anything drawn over a neighbour
+        // would stay there, as that pane is not redrawn.
+        if !reuse_image {
+            let r = pane.rect;
+            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
+                display_config.width, display_config.height);
+        }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
+        if !reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
@@ -6137,7 +6145,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let (u0, v0, u1, v1) = placement.uv();
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
+        // Keep images inside their pane: anything drawn over a neighbour
+        // would stay there, as that pane is not redrawn.
+        if !reuse_image {
+            let r = pane.rect;
+            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
+                display_config.width, display_config.height);
+        }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
+        if !reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 

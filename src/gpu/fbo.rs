@@ -63,6 +63,26 @@ struct Blitter {
     u_texture: glow::UniformLocation,
 }
 
+/// Enable a scissor for a logical (rotated screen) rectangle, rounded out to
+/// whole pixels, on a physical framebuffer of `width` x `height`.
+pub fn scissor_logical(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
+                       rotation: u32, width: u32, height: u32) {
+    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+    let (x1, y1) = ((x+w).ceil() as i32, (y+h).ceil() as i32);
+    let (w, h) = (x1-x0, y1-y0);
+    let (fw, fh) = (width as i32, height as i32);
+    let (sx, sy, sw, sh) = match rotation {
+        90 => (fw - y1, fh - x1, h, w),
+        180 => (fw - x1, y0, w, h),
+        270 => (y0, x0, h, w),
+        _ => (x0, fh - y1, w, h),
+    };
+    unsafe {
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(sx, sy, sw, sh);
+    }
+}
+
 impl Fbo {
     /// Create FBO with specified size
     pub fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
@@ -175,19 +195,8 @@ impl Fbo {
     /// Clear a logical pane rectangle in physical framebuffer coordinates.
     pub fn clear_region(&self, gl: &glow::Context, x: f32, y: f32, w: f32, h: f32,
                         rotation: u32, color: (f32, f32, f32)) {
-        let (x0, y0) = (x.floor() as i32, y.floor() as i32);
-        let (x1, y1) = ((x+w).ceil() as i32, (y+h).ceil() as i32);
-        let (w, h) = (x1-x0, y1-y0);
-        let (fw, fh) = (self.width as i32, self.height as i32);
-        let (sx, sy, sw, sh) = match rotation {
-            90 => (fw - y1, fh - x1, h, w),
-            180 => (fw - x1, y0, w, h),
-            270 => (y0, x0, h, w),
-            _ => (x0, fh - y1, w, h),
-        };
+        scissor_logical(gl, (x, y, w, h), rotation, self.width, self.height);
         unsafe {
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(sx, sy, sw, sh);
             gl.clear_color(color.0, color.1, color.2, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.disable(glow::SCISSOR_TEST);
