@@ -2585,20 +2585,20 @@ impl Terminal {
 
         // Get cell at click position
         let mut click_col = col;
-        let cell = self.grid.cell(row, col);
+        let cell = self.display_cell(row, col);
 
         // If clicked on continuation cell (width=0), find the original cell
         if cell.width == 0 {
             while click_col > 0 {
                 click_col -= 1;
-                let prev = self.grid.cell(row, click_col);
+                let prev = self.display_cell(row, click_col);
                 if prev.width != 0 {
                     break;
                 }
             }
         }
 
-        let base_cell = self.grid.cell(row, click_col);
+        let base_cell = self.display_cell(row, click_col);
 
         // Don't select if whitespace/empty cell
         if base_cell.grapheme.is_empty() || base_cell.grapheme == " " {
@@ -2616,7 +2616,7 @@ impl Terminal {
 
         // Search left
         while start_col > 0 {
-            let prev = self.grid.cell(row, start_col - 1);
+            let prev = self.display_cell(row, start_col - 1);
             if prev.width == 0 {
                 start_col -= 1;
                 continue;
@@ -2629,7 +2629,7 @@ impl Terminal {
 
         // Search right
         while end_col < cols - 1 {
-            let next = self.grid.cell(row, end_col + 1);
+            let next = self.display_cell(row, end_col + 1);
             if next.width == 0 {
                 end_col += 1;
                 continue;
@@ -4152,6 +4152,15 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn double_click_selects_the_word_shown_in_history() {
+        let mut t = term(10, 2, b"abc defgh\r\nx\r\nlongword");
+        t.scroll_offset = 1;
+        t.select_word(0, 5);
+        let sel = t.selection.unwrap();
+        assert_eq!((sel.anchor_col, sel.end_col), (4, 8));
     }
 
     #[test]
