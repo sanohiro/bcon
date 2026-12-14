@@ -1668,6 +1668,9 @@ impl Terminal {
         // Bytes past the cap were dropped; a cut payload would decode as a
         // padded image or a damaged command.
         if self.apc_buffer.len() >= MAX_APC_BUFFER_SIZE {
+            // A discarded continuation leaves a hole in the transfer.
+            // Do not consume the next image as another chunk of this one.
+            self.kitty_decoder = None;
             log::warn!("Kitty APC exceeds {} bytes, ignoring", MAX_APC_BUFFER_SIZE);
             return;
         }
@@ -4300,6 +4303,19 @@ mod review_regression_tests {
         t.resize(30, 6);
         feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
         assert!(t.grid.image_placements.is_empty(), "resize drops saved placements");
+    }
+
+    #[test]
+    fn oversized_continuation_aborts_the_transfer() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Gm=0;");
+        for _ in 0..=MAX_APC_BUFFER_SIZE / 4096 {
+            feed(&mut t, &[b'A'; 4096]);
+        }
+        feed(&mut t, b"\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=7,f=24,s=1,v=1,q=2;AP8A\x1b\\");
+        assert!(!t.images.contains(4));
+        assert_eq!(t.images.get(7).unwrap().data, [0, 255, 0, 255]);
     }
 
     #[test]
