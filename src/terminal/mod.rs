@@ -576,10 +576,12 @@ impl ImageRegistry {
 
         self.total_bytes += new_size;
         self.images.insert(id, image);
-        if id >= self.next_id && id < UNNAMED_IDS_START {
-            self.next_id = id.wrapping_add(1).max(1);
+        // Numbered images take IDs below the unnamed range, wrapping to 1.
+        let step = |id: u32| if id.saturating_add(1) >= UNNAMED_IDS_START { 1 } else { id + 1 };
+        if id >= self.next_id {
+            self.next_id = step(id);
             while self.images.contains_key(&self.next_id) {
-                self.next_id = self.next_id.wrapping_add(1).max(1);
+                self.next_id = step(self.next_id);
             }
         }
         id
@@ -4826,6 +4828,17 @@ mod review_regression_tests {
         // Deleting the parent deletes the chain.
         feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
         assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
+    fn numbered_images_get_distinct_ids_near_the_unnamed_range() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=4026531839,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=5,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=6,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        let five = t.images.newest_with_number(5).unwrap();
+        let six = t.images.newest_with_number(6).unwrap();
+        assert_ne!(five, six);
+        assert!(five < UNNAMED_IDS_START && six < UNNAMED_IDS_START);
     }
 
     #[test]
