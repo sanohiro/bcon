@@ -509,12 +509,13 @@ pub struct ImageRegistry {
     video_spare: Vec<u8>,
     /// Insertion counter, to find the newest image with a given number
     seq: u64,
+    /// The grid needs to forget placements before an evicted ID can be reused.
+    evicted: bool,
     /// Images that had a placement at the end of the last output batch.
     /// Eviction prefers the others, as the spec asks.
     placed: std::collections::HashSet<u32>,
 }
 
-/// Calculate memory usage of a TerminalImage
 /// The row a placement stores for `screen_row`: overlays (C=1) keep
 /// screen-relative rows, others absolute ones.
 fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: u64) -> u64 {
@@ -538,6 +539,7 @@ impl ImageRegistry {
             unnamed: Default::default(),
             video_spare: Vec::new(),
             seq: 0,
+            evicted: false,
             placed: Default::default(),
         }
     }
@@ -655,6 +657,7 @@ impl ImageRegistry {
             return false;
         };
         if let Some(removed) = self.remove(id) {
+            self.evicted = true;
             log::trace!(
                 "ImageRegistry: evicted image {} ({} bytes) to stay within limits",
                 id,
@@ -662,6 +665,12 @@ impl ImageRegistry {
             );
         }
         true
+    }
+
+    fn prune_evicted(&mut self, grid: &mut Grid) {
+        if std::mem::take(&mut self.evicted) && grid.retain_image_placements(|id| self.contains(id)) {
+            grid.mark_images_dirty();
+        }
     }
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
@@ -764,6 +773,8 @@ impl ImageRegistry {
         self.images.clear();
         self.video_spare = Vec::new();
         self.unnamed.clear();
+        self.placed.clear();
+        self.evicted = false;
         self.total_bytes = 0;
     }
 
@@ -772,7 +783,6 @@ impl ImageRegistry {
         self.images.contains_key(&id)
     }
 
-    /// Mutable iterator over all images
     /// Next frame time of an animation that is placed somewhere. Unplaced
     /// images keep their data but need no timer.
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
@@ -1649,6 +1659,7 @@ impl Terminal {
                 );
                 let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                 let img_id = self.images.insert_unnamed(term_img);
+                self.images.prune_evicted(&mut self.grid);
                 self.dirty_image_ids.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_sixel(
@@ -1677,6 +1688,7 @@ impl Terminal {
 
     fn process_apc(&mut self) {
         self.process_kitty_apc();
+        self.images.prune_evicted(&mut self.grid);
         self.clear_control_buffer();
     }
 
@@ -2222,7 +2234,7 @@ impl Terminal {
                 self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
-                    if self.grid.remove_image_placements(img_id) {
+                    if self.grid.retain_image_placements(|id| id != img_id) {
                         // Transmit-only places nothing in their stead.
                         self.grid.mark_images_dirty();
                     }
@@ -4365,14 +4377,32 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn evicted_images_cannot_reappear_when_their_id_is_reused() {
+        let mut t = term(20, 5, b"");
+        // A single batch can evict an image before placement sync runs.
+        let mut batch = String::from("\x1b_Ga=T,i=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b[?1049h");
+        for id in 2..=MAX_IMAGE_COUNT + 1 {
+            batch.push_str(&format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\"));
+        }
+        batch.push_str("\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        feed(&mut t, batch.as_bytes());
+        assert!(t.images.contains(1));
+        assert!(!t.grid.references_image(1));
+    }
+
+    #[test]
     fn image_placements_are_capped() {
         let mut t = term(20, 5, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=6000,C=1,q=2;\x1b\\\x1b[?1049h");
         for chunk in (1..=5000).collect::<Vec<_>>().chunks(1000) {
             let stream: String = chunk.iter().map(|p| format!("\x1b_Ga=p,i=1,p={p},U=1,q=2;\x1b\\")).collect();
             feed(&mut t, stream.as_bytes());
         }
         assert_eq!(t.grid.image_placements.len(), 4096);
         assert_eq!(t.grid.image_placements.last().unwrap().placement_id, 5000);
+        feed(&mut t, b"\x1b[?1049l");
+        assert_eq!(t.grid.image_placements.len(), 4096);
+        assert!(t.grid.image_placements.iter().any(|p| p.placement_id == 5000));
     }
 
     #[test]

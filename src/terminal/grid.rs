@@ -3371,6 +3371,10 @@ impl Grid {
     /// Drop the alternate screen's placements and bring back the main ones.
     fn restore_screen_placements(&mut self, main: Vec<ImagePlacement>) {
         self.image_placements.retain(|p| p.is_virtual);
+        // Virtual definitions created on the alternate screen share the
+        // placement budget with the restored main screen.
+        let excess = (main.len() + self.image_placements.len()).saturating_sub(MAX_IMAGE_PLACEMENTS);
+        self.image_placements.drain(..excess);
         self.image_placements.extend(main);
     }
 
@@ -3918,14 +3922,13 @@ impl Grid {
         superseded
     }
 
-    /// Remove every placement of image `id` on both screens. Returns
-    /// whether the visible screen changed.
-    pub fn remove_image_placements(&mut self, id: u32) -> bool {
+    /// Filter both screens. Returns whether the visible screen changed.
+    pub fn retain_image_placements(&mut self, keep: impl Fn(u32) -> bool) -> bool {
         if let Some(alt) = &mut self.alternate_screen {
-            alt.image_placements.retain(|p| p.id != id);
+            alt.image_placements.retain(|p| keep(p.id));
         }
         let count = self.image_placements.len();
-        self.image_placements.retain(|p| p.id != id);
+        self.image_placements.retain(|p| keep(p.id));
         self.image_placements.len() != count
     }
 
