@@ -578,7 +578,7 @@ impl ImageRegistry {
         self.images.insert(id, image);
         // Numbered images take IDs below the unnamed range, wrapping to 1.
         let step = |id: u32| if id.saturating_add(1) >= UNNAMED_IDS_START { 1 } else { id + 1 };
-        if id >= self.next_id {
+        if id >= self.next_id && id < UNNAMED_IDS_START {
             self.next_id = step(id);
             while self.images.contains_key(&self.next_id) {
                 self.next_id = step(self.next_id);
@@ -4839,6 +4839,12 @@ mod review_regression_tests {
         let six = t.images.newest_with_number(6).unwrap();
         assert_ne!(five, six);
         assert!(five < UNNAMED_IDS_START && six < UNNAMED_IDS_START);
+        // Unnamed images do not move the counter back.
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=d,d=I,i=1\x1b\\");
+        feed(&mut t, b"\x1b_Ga=T,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,I=7,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!(t.images.newest_with_number(7), Some(3));
     }
 
     #[test]
