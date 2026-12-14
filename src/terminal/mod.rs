@@ -125,8 +125,12 @@ pub struct SearchState {
     /// Search query
     pub query: String,
     /// Match position list: (row, start_col, end_col)
-    /// row is absolute row including scrollback (0 = start of scrollback)
+    /// row is absolute row including scrollback (0 = start of scrollback
+    /// when the search ran; see `first_line`)
     pub matches: Vec<(usize, usize, usize)>,
+    /// `scrollback_total - scrollback_len` when the search ran. Rows evicted
+    /// from history since then shift every line index down.
+    first_line: u64,
     /// Current match index
     pub current_match: usize,
     /// Matches grouped by row for fast lookup (row -> [(start_col, end_col, match_index)])
@@ -140,6 +144,7 @@ impl SearchState {
             matches: Vec::new(),
             current_match: 0,
             row_matches: HashMap::new(),
+            first_line: 0,
         }
     }
 
@@ -1091,6 +1096,11 @@ impl Terminal {
         // Clear selection. Reflow renumbers history lines, so a copy-mode
         // anchor no longer names its line.
         self.selection = None;
+        if let Some(search) = &mut self.search {
+            search.matches.clear();
+            search.row_matches.clear();
+            search.current_match = 0;
+        }
         if let Some(cm) = &mut self.copy_mode {
             cm.selecting = false;
             cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
@@ -3092,24 +3102,35 @@ impl Terminal {
             }
         }
 
+        let first_line = self.oldest_history_line();
         if let Some(ref mut s) = self.search {
             s.matches = matches;
             s.current_match = 0;
+            s.first_line = first_line;
             s.build_row_index();
         }
 
 
     }
 
+    /// Absolute row of the oldest history line
+    fn oldest_history_line(&self) -> u64 {
+        self.grid.scrollback_total() - self.grid.scrollback_len() as u64
+    }
+
+    /// Current match as (line from the oldest history row, start col),
+    /// or None when its row has left history since the search.
+    fn current_match_line(&self) -> Option<(usize, usize)> {
+        let s = self.search.as_ref()?;
+        let &(row, col, _) = s.matches.get(s.current_match)?;
+        let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
+        Some((row.checked_sub(evicted)?, col))
+    }
+
     /// Scroll to current match position
     pub fn scroll_to_current_match(&mut self) {
-        let (match_row, scrollback_len, grid_rows) = match &self.search {
-            Some(s) if !s.matches.is_empty() => {
-                let (row, _, _) = s.matches[s.current_match];
-                (row, self.grid.scrollback_len(), self.grid.rows())
-            }
-            _ => return,
-        };
+        let Some((match_row, _)) = self.current_match_line() else { return };
+        let (scrollback_len, grid_rows) = (self.grid.scrollback_len(), self.grid.rows());
 
         // Calculate scroll_offset to display match_row
         if match_row < scrollback_len {
@@ -3157,9 +3178,10 @@ impl Terminal {
         };
 
         // O(1) lookup instead of O(n) linear scan
+        let evicted = self.oldest_history_line().saturating_sub(search.first_line) as usize;
         search
             .row_matches
-            .get(&abs_row)
+            .get(&(abs_row + evicted))
             .map(|v| v.as_slice())
             .unwrap_or(&EMPTY)
     }
@@ -3224,9 +3246,7 @@ impl Terminal {
     /// Copy mode: put the cursor on the current search match, which
     /// `scroll_to_current_match` has scrolled into view.
     pub fn copy_mode_goto_current_match(&mut self) {
-        let Some(&(line, col, _)) = self.search.as_ref().and_then(|s| s.matches.get(s.current_match)) else {
-            return;
-        };
+        let Some((line, col)) = self.current_match_line() else { return };
         let view_top = self.grid.scrollback_len() - self.scroll_offset;
         let Some(row) = line.checked_sub(view_top).filter(|&row| row < self.grid.rows()) else { return };
         if let Some(cm) = &mut self.copy_mode {
@@ -4294,6 +4314,23 @@ mod review_regression_tests {
         let cm = t.copy_mode.as_ref().unwrap();
         assert_eq!((cm.cursor_row, cm.cursor_col), (0, 5));
         assert_eq!(t.display_cell(0, 5).ch(), 'm');
+    }
+
+    #[test]
+    fn search_matches_follow_lines_when_history_evicts() {
+        let mut t = Terminal::with_scrollback(10, 2, 3, "xterm-256color").unwrap();
+        feed(&mut t, b"a\r\nneedle\r\nb\r\nc");
+        t.start_search();
+        t.search.as_mut().unwrap().query = "needle".into();
+        t.execute_search();
+        feed(&mut t, b"\r\nd\r\ne");
+        t.scroll_to_current_match();
+        assert_eq!(t.display_cell(0, 0).ch(), 'n');
+        assert_eq!(t.get_search_matches_for_display_row(0).len(), 1);
+        feed(&mut t, b"\r\nf\r\ng");
+        t.scroll_offset = 0;
+        t.scroll_to_current_match();
+        assert_eq!(t.scroll_offset, 0, "an evicted match is not scrolled to");
     }
 
     #[test]
