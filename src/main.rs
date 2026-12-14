@@ -6225,7 +6225,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let width = glyph.width as f32 * cell_w;
                 text_renderer.push_rect(x, pe_y, width, cell_h, bg, &glyph_atlas);
                 if !glyph.highlighted {
-                    text_renderer.push_rect(x, pe_y + cell_h - 2.0, width, 2.0, [1.0; 4], &glyph_atlas);
+                    text_renderer.push_rect(x, pe_y + cell_h - 2.0, width, 2.0, default_fg, &glyph_atlas);
                 }
                 x += width;
             }
@@ -6240,7 +6240,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let (fg, bg, lcd_off) = if glyph.highlighted {
                     ([0.0, 0.0, 0.0, 1.0], [0.7; 3], 1.0)
                 } else {
-                    ([1.0; 4], [bg_color.0, bg_color.1, bg_color.2], 0.0)
+                    (default_fg, [bg_color.0, bg_color.1, bg_color.2], 0.0)
                 };
                 for ch in glyph.text.nfc() {
                     glyph_atlas.ensure_glyph(ch);
