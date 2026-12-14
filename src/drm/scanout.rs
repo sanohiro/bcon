@@ -145,6 +145,18 @@ impl Scanout {
         self.require_modeset();
     }
 
+    /// A synchronous disable retires even a pending flip on the old CRTC.
+    /// On error retain every lock until the next successful modeset.
+    pub fn disable_output(&mut self, device: &Device, config: &DisplayConfig) -> Result<()> {
+        self.reset(device);
+        device.disable_crtc(config.crtc_handle)?;
+        self.pending = None;
+        self.stranded = None;
+        self.current = None;
+        discard_events(device);
+        Ok(())
+    }
+
     pub fn prepare(
         &mut self,
         device: &Device,
@@ -333,7 +345,7 @@ impl Scanout {
                     }
                     // The GL surface omits the promoted image. Leave the old
                     // frame visible and ask the caller for full composition.
-                    Err(e) if layer.is_some() => return Err(e.into()),
+                    Err(e) if layer.is_some() || e.raw_os_error() == Some(libc::EBUSY) => return Err(e.into()),
                     Err(e) => {
                         warn!("Atomic presentation unavailable ({e}), restoring page flips");
                         atomic.restore(device)?;
@@ -380,6 +392,10 @@ impl Scanout {
         set_crtc(device, config, frame.fb)?;
         self.stranded = None;
         if self.modeset {
+            // Synchronous modeset has completed and no flip is pending here.
+            // Events queued before the VT or connector change cannot retire
+            // a new buffer, even when the same CRTC is reused.
+            discard_events(device);
             self.atomic = Atomic::discover(device, config);
         }
         self.spare = None;
@@ -540,11 +556,22 @@ fn vkms_video_reuse() -> Result<()> {
     let owner = PaneId(1);
     let mut scanout = Scanout::new();
     scanout.present(&device, &config, surface(None)?)?;
+    // Simulate a queued completion from the previous VT on the same CRTC.
+    let fb = scanout.current.as_ref().unwrap().fb;
+    device.page_flip(config.crtc_handle, fb, PageFlipFlags::EVENT, None)?;
+    let mut poll = libc::pollfd { fd: device.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd backed by the open VKMS device.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
     scanout.legacy = true;
     scanout.reset(&device);
     assert!(scanout.modeset && !scanout.legacy && scanout.atomic.is_none());
     scanout.present(&device, &config, surface(None)?)?;
     assert!(scanout.atomic.is_some());
+    // SAFETY: the device is still open, and no new flip has been queued.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 0) }, 0);
+    scanout.disable_output(&device, &config)?;
+    assert!(device.get_crtc(config.crtc_handle)?.framebuffer().is_none());
+    scanout.present(&device, &config, surface(None)?)?;
     let mut pixels = vec![255; (config.width - 64) as usize * (config.height - 64) as usize * 4];
     for layout in [Layout::Above, Layout::Below] {
         let region = Region {

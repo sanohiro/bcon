@@ -21,6 +21,7 @@ pub fn capture(
     gl: &glow::Context,
     width: u32,
     height: u32,
+    rotation: u32,
     directory: &str,
     login_uid: Option<u32>,
 ) -> Result<JoinHandle<Result<()>>> {
@@ -60,11 +61,12 @@ pub fn capture(
                 Ok(rest) => user.dir.join(rest),
                 Err(_) => PathBuf::from(directory),
             };
+            let (out_w, out_h) = if matches!(rotation, 90 | 270) { (height, width) } else { (width, height) };
             let mut cmd = Command::new("/proc/self/exe");
             cmd.arg("--write-screenshot")
                 .arg(&path)
-                .arg(width.to_string())
-                .arg(height.to_string())
+                .arg(out_w.to_string())
+                .arg(out_h.to_string())
                 .env_clear()
                 .env("HOME", &user.dir)
                 .stdin(Stdio::piped())
@@ -86,17 +88,44 @@ pub fn capture(
             }
             let mut child = cmd.spawn()?;
             let mut stdin = child.stdin.take().context("missing screenshot pipe")?;
-            // OpenGL delivers the bottom row first. Stream rows in PNG order.
-            let sent = pixels
-                .chunks_exact(width as usize * 4)
-                .rev()
-                .try_for_each(|row| stdin.write_all(row));
+            let sent = write_logical_rows(&mut stdin, &pixels, width, height, rotation);
             drop(stdin);
             let status = child.wait()?;
             ensure!(status.success(), "screenshot writer exited with {status}");
             sent?;
             Ok(())
         })?)
+}
+
+// Convert bottom-up physical GL pixels to top-down logical rows without
+// allocating a second framebuffer.
+fn write_logical_rows(out: &mut impl Write, pixels: &[u8], w: u32, h: u32, rotation: u32) -> std::io::Result<()> {
+    if rotation == 0 {
+        return pixels.chunks_exact(w as usize * 4).rev().try_for_each(|row| out.write_all(row));
+    }
+    let (cols, rows) = if rotation == 180 { (w, h) } else { (h, w) };
+    let mut line = Vec::with_capacity(cols as usize * 4);
+    for y in 0..rows {
+        line.clear();
+        for x in 0..cols {
+            let (px, py) = crate::drm::display::logical_to_physical_cursor(x as f64, y as f64, w, h, rotation);
+            let index = ((h - 1 - py as u32) * w + px as u32) as usize * 4;
+            line.extend_from_slice(&pixels[index..index+4]);
+        }
+        out.write_all(&line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn asymmetric_capture_is_upright() {
+    let pixels: Vec<_> = (1..=6u8).flat_map(|v| [v; 4]).collect();
+    for (rotation, expected) in [(0, [4,5,6,1,2,3]), (90, [6,3,5,2,4,1]),
+        (180, [3,2,1,6,5,4]), (270, [1,4,2,5,3,6])] {
+        let mut output = Vec::new();
+        write_logical_rows(&mut output, &pixels, 3, 2, rotation).unwrap();
+        assert_eq!(output, expected.into_iter().flat_map(|v| [v; 4]).collect::<Vec<_>>());
+    }
 }
 
 pub fn write_png(args: &[String]) -> Result<()> {

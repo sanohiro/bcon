@@ -2927,7 +2927,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // DRM hotplug detection (Linux only)
         #[cfg(target_os = "linux")]
         if let Some(ref mut monitor) = hotplug_monitor {
-            if monitor.poll().is_some() {
+            if restore.master && monitor.poll().is_some() {
                 // Hotplug event detected - re-enumerate connectors
                 if let Ok(new_snapshot) = drm::hotplug::snapshot_connectors(&drm_device) {
                     let changes =
@@ -2978,14 +2978,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                                         }
                                                     }
                                                 }
+                                                // Stop the previous CRTC before the next modeset
+                                                // can release its front buffer back to GBM.
+                                                if let Err(e) = scanout.disable_output(&drm_device, &display_config) {
+                                                    warn!("Keeping current display: cannot disable old CRTC: {e}");
+                                                    needs_redraw = true;
+                                                    continue 'main_loop;
+                                                }
                                                 drop(hw_cursor.take());
                                                 hw_cursor = drm::HardwareCursor::new(&drm_device, new_config.crtc_handle);
                                                 if let Some(cursor) = &hw_cursor {
                                                     let (x, y) = new_config.cursor_position(mouse_x, mouse_y);
                                                     cursor.move_to(x, y);
                                                 }
+                                            } else {
+                                                scanout.reset(&drm_device);
                                             }
-                                            if restore.master { scanout.reset(&drm_device); }
                                             display_config = new_config;
                                             scanout.require_modeset();
                                             info!("Display switch scheduled (will apply on next frame)");
@@ -4363,7 +4371,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             #[cfg(target_os = "linux")]
             {
                 idle_fds.extend(config_watchers.iter().map(|watcher| read_pollfd(watcher.fd())));
-                if let Some(monitor) = &hotplug_monitor { idle_fds.push(read_pollfd(monitor.as_raw_fd())); }
+                if restore.master {
+                    if let Some(monitor) = &hotplug_monitor { idle_fds.push(read_pollfd(monitor.as_raw_fd())); }
+                }
             }
             #[cfg(all(target_os = "linux", feature = "seatd"))]
             if let Some(seat) = &seat_session {
@@ -7577,7 +7587,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     && tab_mgr.tabs.iter().flat_map(|t| t.panes.values()).all(|p| p.terminal.logged_in_uid() == uid)
                     && toast_notifications.iter().all(|toast| toast.owner == uid));
                 if same_account {
-                    match screenshot::capture(gl, display_config.width, display_config.height,
+                    match screenshot::capture(gl, display_config.width, display_config.height, display_config.rotation,
                         &cfg.paths.screenshot_dir, uid) {
                         Ok(job) => screenshot_job = Some(job),
                         Err(e) => warn!("Screenshot capture failed: {e}"),

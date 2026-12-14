@@ -144,9 +144,10 @@ impl HardwareCursor {
             return None;
         }
 
-        // Dumb buffers may have padding at the end of each scanline.
+        // CURSOR2 has no pitch field. Use the software cursor if the
+        // driver's allocation cannot be addressed as packed ARGB8888.
         let stride = (create.pitch / 4) as usize;
-        if create.pitch % 4 != 0 || stride < size as usize
+        if create.pitch % 4 != 0 || stride != size as usize
             || u64::from(create.pitch) * u64::from(size) > create.size
             || create.size > isize::MAX as u64
         {

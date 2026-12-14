@@ -52,7 +52,7 @@ def main():
             guest.shell(f"printf '\\n[display]\\nrotation = {degrees}\\n' >>.config/bcon/config.toml")
             guest.upload()
             # Committing the flag can change later Mozc predictions for Japanese. Run it last.
-            for case in ("geometry", "unicode", "wide-cursor", "sixel", "kitty", "ime", "video", "mouse", "split-load", "ime-flag"):
+            for case in ("input", "geometry", "unicode", "wide-cursor", "sixel", "kitty", "ime", "video", "mouse", "split-load", "ime-flag"):
                 guest.case(case)
                 print("PASS", degrees, case, flush=True)
         if degrees:

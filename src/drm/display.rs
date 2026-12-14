@@ -315,12 +315,18 @@ impl SavedCrtc {
         let info = device.get_crtc(config.crtc_handle)?;
         let mut connectors = Vec::new();
         for &handle in device.resource_handles()?.connectors() {
-            if let Some(encoder) = device.get_connector(handle)?.current_encoder() {
-                if device.get_encoder(encoder)?.crtc() == Some(config.crtc_handle) {
-                    connectors.push(handle);
-                }
+            let route = device.get_connector(handle).and_then(|connector| {
+                connector.current_encoder().map(|id| device.get_encoder(id)).transpose()
+            });
+            match route {
+                Ok(Some(encoder)) if encoder.crtc() == Some(config.crtc_handle) => connectors.push(handle),
+                Err(e) if handle == config.connector_handle => return Err(e),
+                Err(e) => log::warn!("Skipping unavailable connector {handle:?}: {e}"),
+                _ => {}
             }
         }
+        anyhow::ensure!(info.mode().is_none() || !connectors.is_empty(),
+            "Cannot save active CRTC without any connected outputs");
         Ok(Self { info, connectors })
     }
 

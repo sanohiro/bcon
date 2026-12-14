@@ -166,7 +166,10 @@ class Guest:
         with Image.open(path) as image:
             if image.convert("RGBA").getchannel("A").getextrema() != (255, 255):
                 raise AssertionError("Non-opaque pixels in bcon screenshot")
-            if not has_color(image.convert("RGB"), (17, 153, 221), 1000):
+            logical = self.display[::-1] if self.rotation in (90, 270) else self.display
+            if image.size != logical:
+                raise AssertionError(f"Screenshot dimensions {image.size} differ from {logical}")
+            if not has_color(image.convert("RGB").crop((8, 8, 208, 28)), (17, 153, 221), 1000):
                 raise AssertionError("Missing blue strip in bcon screenshot")
 
     def health(self):
