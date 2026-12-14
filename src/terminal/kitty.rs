@@ -611,7 +611,7 @@ impl KittyDecoder {
                         // s = width for images, animation_state for a=a
                         let v = value.parse().unwrap_or(0);
                         self.params.width = v;
-                        self.params.animation_state = v as u8;
+                        self.params.animation_state = u8::try_from(v).unwrap_or_default();
                     }
                     "v" => {
                         // v = height for images, loop_count for animation
@@ -722,6 +722,9 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let mut params = self.params;
+        if params.format == KittyFormat::Unsupported {
+            return Err("EINVAL:unsupported format".into());
+        }
         if !matches!(params.compression, None | Some('z')) {
             return Err("EINVAL:unsupported compression".into());
         }
@@ -1877,6 +1880,23 @@ mod tests {
         assert_eq!(standalone_action(b"a=q,i=3;AAAA"), None);
         assert_eq!(standalone_action(b"m=1;AAAA"), None);
         assert_eq!(standalone_action(b"a=f,m=1;AAAA"), None);
+    }
+
+    #[test]
+    fn oversized_animation_and_cursor_values_do_not_wrap_to_one() {
+        let mut decoder = KittyDecoder::new();
+        decoder.parse_params("s=257,C=257");
+        assert_eq!(decoder.params.width, 257);
+        assert_eq!(decoder.params.animation_state, 0);
+        assert!(!decoder.params.do_not_move_cursor);
+    }
+
+    #[test]
+    fn invalid_format_does_not_open_external_payload() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=t,t=f,f=99,s=1,v=1;L3RtcC94");
+        let err = decoder.finish(1, false, Vec::new(), |_, _, _| panic!("unexpected read")).unwrap_err();
+        assert!(err.starts_with("EINVAL"));
     }
 
     #[test]

@@ -757,6 +757,7 @@ impl<'a> Perform for Performer<'a> {
                             // superseded so neither the image registry nor
                             // the texture cache grows unbounded.
                             for old_id in superseded {
+                                if !self.images.unnamed.contains(&old_id) { continue; }
                                 self.images.remove(old_id);
                                 self.dirty_image_ids.insert(old_id);
                             }

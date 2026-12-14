@@ -114,6 +114,10 @@ pub struct SixelDecoder {
     started: bool,
 }
 
+fn decimal(text: &str) -> u32 {
+    text.bytes().fold(0u32, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as u32))
+}
+
 impl SixelDecoder {
     /// Create new decoder with default parameters (P2 = 0)
     #[allow(dead_code)]
@@ -256,7 +260,7 @@ impl SixelDecoder {
             }
             _ => {
                 // Count finalized; zero or omitted counts as 1
-                let count: u32 = self.param_buf.parse().unwrap_or(1);
+                let count: u32 = decimal(&self.param_buf);
                 self.rle_count = Some(count.clamp(1, MAX_IMAGE_DIMENSION));
                 self.state = State::Normal;
                 // Draw immediately if terminator is Sixel data
@@ -288,7 +292,7 @@ impl SixelDecoder {
 
     /// Parse color command
     fn parse_color_command(&mut self) {
-        let parts: Vec<u32> = self.param_buf.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+        let parts: Vec<u32> = self.param_buf.split(';').map(decimal).collect();
         let Some(&register) = parts.first() else {
             return;
         };
@@ -312,7 +316,7 @@ impl SixelDecoder {
 
     /// Parse raster attributes; omitted or zero aspect values count as 1.
     fn parse_raster_attr(&mut self) {
-        let mut parts = self.param_buf.split(';').map(|p| p.parse::<u32>().unwrap_or(0));
+        let mut parts = self.param_buf.split(';').map(decimal);
         let mut next = || parts.next().unwrap_or(0);
         let (pan, pad, ph, pv) = (next().max(1), next().max(1), next(), next());
         self.aspect = reduce_aspect(pan, pad);
@@ -634,6 +638,16 @@ mod tests {
                 assert_eq!(a.data, b.data, "pattern={pattern} count={count}");
             }
         }
+    }
+
+    #[test]
+    fn oversized_parameters_saturate() {
+        let mut decoder = SixelDecoder::new();
+        for &byte in b"#99999999999999999999;2;99999999999999999999;0;0!99999999999999999999~" {
+            decoder.push(byte);
+        }
+        assert_eq!(decoder.x, MAX_IMAGE_DIMENSION);
+        assert_eq!(decoder.palette[COLOR_REGISTERS - 1], (255, 0, 0));
     }
 
     #[test]

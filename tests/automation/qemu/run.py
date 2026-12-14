@@ -853,9 +853,10 @@ def player_frame(image, reverse=False):
 
 def image_bars(image, name, *, kitty_size=(32, 24)):
     # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
-    # 200x100 logo. Timg dithers two extra columns in its first band.
+    # 200x100 logo. Timg emits ESC P q twice. The second DCS restarts
+    # the image and its introducer must not paint two extra pixels.
     sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100),
-             "chafa": (192, 96), "timg": (98, 48)}
+             "chafa": (192, 96), "timg": (96, 48)}
     # Chafa 1.18 fills the requested 20-column width.
     if name == "chafa" and image.getpixel((207, 8))[2] > 200:
         sizes[name] = (200, 100)
@@ -868,11 +869,10 @@ def image_bars(image, name, *, kitty_size=(32, 24)):
     frame = image.crop((8, 8, 8 + w, 8 + h))
     if frame.getbbox() != (0, 0, w, h) or not bars(frame, minimum=w * h * 0.42):
         return False
-    if name != "timg":
-        # Reject even a single missing scanline or gap at the color seam.
-        red, _, blue = frame.split()
-        if ImageChops.add(red, blue).getextrema()[0] < 225:
-            return False
+    # Reject even a single missing scanline or gap at the color seam.
+    red, _, blue = frame.split()
+    if ImageChops.add(red, blue).getextrema()[0] < 225:
+        return False
     if name in ("chafa", "timg", "sixel"):
         return image.crop((8 + w, 8, 1008, 8 + h)).getbbox() is None
     return True

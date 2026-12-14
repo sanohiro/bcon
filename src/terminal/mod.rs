@@ -831,6 +831,7 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
+    DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
     /// the SixelDecoder without touching vte, avoiding vte state bugs that
     /// cause sixel data to leak as printed text under streaming load.
@@ -1327,6 +1328,8 @@ impl Terminal {
         while next < range.end {
             let byte = self.read_buf[next];
             performer.printed = false;
+            // vte calls unhook before executing CAN/SUB.
+            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
@@ -1533,17 +1536,11 @@ impl Terminal {
                         self.process_apc();
                         self.apc_state = ApcState::Normal;
                     } else {
-                        if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
-                            self.apc_buffer.push(0x1B);
-                        }
-                        if byte == 0x1B {
-                            self.apc_state = ApcState::ApcEscape;
-                        } else {
-                            if self.apc_buffer.len() < MAX_APC_BUFFER_SIZE {
-                                self.apc_buffer.push(byte);
-                            }
-                            self.apc_state = ApcState::InApc;
-                        }
+                        // ESC starts a new sequence. Reprocess its final or introducer.
+                        self.abort_kitty_chunk();
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
                     }
                 }
                 ApcState::DcsParams => {
@@ -1567,8 +1564,18 @@ impl Terminal {
                             self.process_byte_with_vte(byte);
                             self.apc_state = ApcState::Normal;
                         }
-                    } else if self.apc_buffer.len() < 64 {
+                    } else if self.apc_buffer.len() < 4096 {
                         self.apc_buffer.push(byte);
+                    } else {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::DiscardDcs;
+                    }
+                }
+                ApcState::DiscardDcs => {
+                    if byte == 0x1b {
+                        self.apc_state = ApcState::Escape;
+                    } else if byte == 0x9c {
+                        self.apc_state = ApcState::Normal;
                     }
                 }
                 ApcState::DcsData => {
@@ -1579,16 +1586,12 @@ impl Terminal {
                     if byte == b'\\' {
                         self.finish_dcs_sixel();
                         self.apc_state = ApcState::Normal;
-                    } else if byte == 0x1B {
-                        if let Some(DcsHandler::Sixel(ref mut dec)) = self.dcs_handler {
-                            dec.push(0x1B);
-                        }
                     } else {
-                        if let Some(DcsHandler::Sixel(ref mut dec)) = self.dcs_handler {
-                            dec.push(0x1B);
-                            dec.push(byte);
-                        }
-                        self.apc_state = ApcState::DcsData;
+                        // ESC starts a new sequence. Reprocess its final or introducer.
+                        self.dcs_handler = None;
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
                     }
                 }
             }
@@ -1697,6 +1700,7 @@ impl Terminal {
                         self.cell_height,
                     );
                     for old_id in superseded {
+                        if !self.images.unnamed.contains(&old_id) { continue; }
                         self.images.remove(old_id);
                         self.dirty_image_ids.insert(old_id);
                     }
@@ -2275,11 +2279,11 @@ impl Terminal {
                 let mut result = Ok("");
                 if action == KittyAction::TransmitAndDisplay {
                     match self.place_kitty_image(img_id, spec) {
-                        // Drop images that were fully covered by this placement so
-                        // their memory and cached GPU textures are reclaimed every
-                        // frame (critical under `mpv --vo=kitty`-style streaming).
+                        // Reclaim covered anonymous video frames immediately.
+                        // A client can still place a named image again.
                         Ok(superseded) => {
                             for old_id in superseded {
+                                if !self.images.unnamed.contains(&old_id) { continue; }
                                 if let Some(old) = self.images.remove(old_id) {
                                     if recycle.is_some() && old.data.capacity() <= 8 * 1024 * 1024 {
                                         self.images.video_spare = old.data;
@@ -3617,6 +3621,8 @@ impl Terminal {
         );
 
         for &byte in data {
+            // vte calls unhook before executing CAN/SUB.
+            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
         }
         let oldest = self.oldest_history_line();
@@ -4233,6 +4239,56 @@ mod review_regression_tests {
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
         }
+    }
+
+    #[test]
+    fn interrupted_graphics_resume_in_escape_state() {
+        for start in [b"\x1bPq~~".as_slice(), b"\x1b_Ga=T,s=1,v=1;AA"] {
+            let mut t = term(10, 5, start);
+            feed(&mut t, b"\x1b");
+            feed(&mut t, b"cOK");
+            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
+            assert!(t.images.images.is_empty());
+        }
+        for cancel in [0x18, 0x1a] {
+            let mut t = term(10, 5, b"\x1bP+q544e");
+            feed(&mut t, &[cancel]);
+            assert!(replies(&t).is_empty());
+        }
+    }
+
+    #[test]
+    fn long_dcs_headers_are_never_dispatched_as_truncated_sixel() {
+        for n in [80, 4097] {
+            let mut t = term(10, 5, b"");
+            let bytes = format!("\x1bP{}+q544e\x1b\\OK", "0".repeat(n));
+            feed(&mut t, bytes.as_bytes());
+            assert!(t.images.images.is_empty());
+            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
+        }
+    }
+
+    #[test]
+    fn image_replacement_and_deletion_balance_quota() {
+        let mut t = term(10, 5, b"");
+        for size in [1, 64, 1] {
+            feed(&mut t, format!("\x1b_Ga=t,i=7,f=32,s={size},v=1,q=2;/wAAAA==\x1b\\").as_bytes());
+            assert_eq!(t.images.total_bytes, image_byte_size(t.images.get(7).unwrap()));
+        }
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\");
+        assert_eq!(t.images.total_bytes, 0);
+        assert!(!t.images.contains(7));
+    }
+
+    #[test]
+    fn covered_named_image_can_be_placed_again() {
+        let mut t = term(10, 5, b"");
+        for id in [1, 2] {
+            feed(&mut t, format!("\x1b_Ga=T,i={id},C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\").as_bytes());
+        }
+        assert!(t.images.images.contains_key(&1));
+        feed(&mut t, b"\x1b[3;1H\x1b_Ga=p,i=1,C=1,q=2\x1b\\");
+        assert!(t.grid.references_image(1));
     }
 
     #[test]
