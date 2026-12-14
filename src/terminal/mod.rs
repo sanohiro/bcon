@@ -1389,6 +1389,10 @@ impl Terminal {
                     } else if byte == b'P' {
                         self.apc_state = ApcState::DcsParams;
                         self.apc_buffer.clear();
+                    } else if byte == 0x1B {
+                        // A second ESC restarts the escape sequence. Keep it
+                        // here so `ESC ESC ]` reaches the OSC handling below
+                        // instead of vte, which truncates OSC at 1 KiB.
                     } else {
                         self.apc_state = ApcState::Normal;
                         self.process_byte_with_vte(0x1B);
@@ -4137,6 +4141,15 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn doubled_escape_osc_uses_bcon_osc_parser() {
+        let mut t = term(20, 3, b"\x1b\x1b]2;");
+        feed(&mut t, &[b'x'; 2000]);
+        feed(&mut t, b"\x07ok");
+        assert_eq!(t.grid.window_title.as_ref().map(String::len), Some(2000));
+        assert_eq!(row_text(&t, 0).trim_end(), "ok");
     }
 
     #[test]
