@@ -6017,8 +6017,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let pane_num = render_pane_id.0;
         // === Z-order pass 1: Images with z < 0 (below text) ===
+        // Kitty stacks placements by z; equal z keeps the order they came in.
+        let mut by_z: Vec<&terminal::grid::ImagePlacement> = grid.image_placements.iter().collect();
+        by_z.sort_by_key(|p| p.z);
         image_renderer.begin();
-        for placement in &grid.image_placements {
+        for &placement in &by_z {
             if reuse_image || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
                 continue;
             }
@@ -6065,7 +6068,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
             image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
-        for placement in &grid.image_placements {
+        for &placement in &by_z {
             if reuse_image || promoted.is_some() || placement.is_virtual || placement.z < 0 {
                 continue;
             }
