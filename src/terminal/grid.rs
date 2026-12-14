@@ -3007,18 +3007,11 @@ impl Grid {
             *self.cell_mut(row, col - 1) = self.blank_cell();
         }
 
-        // Handle wide character at end position
-        // If end position is on a head cell of wide char, the continuation cell will be orphaned
+        // A continuation cell just past the range loses its head (the last
+        // erased cell); clear it so no orphan is left behind.
         let end_col = col + n;
         if end_col < self.cols && self.cell(row, end_col).width == 0 {
-            // Cell at end_col is continuation, its head is inside erase range - OK
-        } else if end_col > 0 && end_col <= self.cols {
-            // Check if the cell just before end is a wide char head
-            let last_erased = end_col - 1;
-            if self.cell(row, last_erased).width == 2 && end_col < self.cols {
-                // Wide char head at end of erase range, continuation cell outside - clear it
-                *self.cell_mut(row, end_col) = self.blank_cell();
-            }
+            *self.cell_mut(row, end_col) = self.blank_cell();
         }
 
         let blank = self.blank_cell();
@@ -4704,6 +4697,17 @@ mod tests {
         assert_eq!(grid.scrollback_total(), total);
         assert_eq!(grid.scrollback_len(), 1);
         assert_eq!(grid.scrollback_row(0).unwrap()[0].ch(), 'a');
+    }
+
+    #[test]
+    fn erase_chars_leaves_no_orphaned_continuation() {
+        let mut grid = Grid::new(8, 1);
+        grid.put_char('あ');
+        grid.put_char('い');
+        grid.carriage_return();
+        grid.erase_chars(1);
+        assert_eq!(grid.cell(0, 1).width, 1);
+        assert_eq!(grid.cell(0, 2).ch(), 'い');
     }
 
     #[test]
