@@ -3913,6 +3913,15 @@ impl Grid {
             self.reflow_resize(new_cols, new_rows);
         } else {
             // === Column count unchanged or alternate screen: simple resize ===
+            // Keep the cursor row on screen when the main screen gets shorter:
+            // rows above it go to history, only rows below it are dropped.
+            let pushed = (self.cursor_row + 1).saturating_sub(new_rows);
+            if pushed > 0 && self.alternate_screen.is_none() {
+                self.scroll_top = 0;
+                self.scroll_bottom = self.rows - 1;
+                self.scroll_up(pushed);
+                self.cursor_row -= pushed;
+            }
             self.cells.resize_with(new_rows, Row::default);
             for row in &mut self.cells {
                 // A cut through a span needs the original dense representation.
@@ -4607,9 +4616,10 @@ mod tests {
         grid.leave_alternate_screen_1047();
         assert_eq!(rows_text(&grid), ["d  ", "e  ", "f  ", "   "]);
         fill(&mut grid, b'g', 1);
-        // Same width: rows below the new height are cut.
+        // Same width: the cursor row stays on screen, the top goes to history.
         grid.resize(3, 3);
-        assert_eq!(rows_text(&grid), ["e  ", "f  ", "g  "]);
+        assert_eq!(rows_text(&grid), ["f  ", "g  ", "   "]);
+        assert_eq!(grid.cursor_row, 2);
         fill(&mut grid, b'h', 2);
         grid.resize(5, 3);
         assert_eq!(rows_text(&grid), ["h    ", "i    ", "     "]);
@@ -4660,6 +4670,24 @@ mod tests {
         assert_eq!(grid.scrollback_total(), total);
         assert_eq!(grid.scrollback_len(), 1);
         assert_eq!(grid.scrollback_row(0).unwrap()[0].ch(), 'a');
+    }
+
+    #[test]
+    fn shrinking_rows_keeps_the_cursor_line_and_moves_the_top_to_history() {
+        let mut grid = Grid::with_scrollback(4, 6, 100);
+        for (i, ch) in "ABCDEF".chars().enumerate() {
+            if i > 0 {
+                grid.carriage_return();
+                grid.linefeed();
+            }
+            grid.put_char(ch);
+        }
+        grid.resize(4, 3);
+        let first = |row: &[Cell]| row[0].ch();
+        assert_eq!(rows_text(&grid).iter().map(|r| r.chars().next().unwrap()).collect::<String>(), "DEF");
+        assert_eq!((0..3).map(|i| first(grid.scrollback_row(i).unwrap())).collect::<String>(), "ABC");
+        assert_eq!(grid.cursor_row, 2);
+        assert_eq!(grid.scrollback_total(), 3);
     }
 
     #[test]
