@@ -6887,7 +6887,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 };
                 let pad = cell_w;
                 let max_chars = ((tab_w - pad * 2.0) / cell_w).floor().max(0.0) as usize;
-                let display_title: String = label.chars().take(max_chars).collect();
+                // Cut by display width: wide (CJK) glyphs advance two cells.
+                let mut used = 0;
+                let display_title: String = label.chars().take_while(|&ch| {
+                    used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    used <= max_chars
+                }).collect();
                 let text_x = x_start + pad;
                 for ch in display_title.chars() {
                     glyph_atlas.ensure_glyph(ch);
