@@ -142,6 +142,17 @@ impl HardwareCursor {
             return None;
         }
 
+        // Dumb buffers may have padding at the end of each scanline.
+        let stride = (create.pitch / 4) as usize;
+        if create.pitch % 4 != 0 || stride < size as usize
+            || u64::from(create.pitch) * u64::from(size) > create.size
+            || create.size > isize::MAX as u64
+        {
+            warn!("Invalid cursor buffer pitch or size");
+            destroy_dumb(fd, create.handle);
+            return None;
+        }
+
         // Map the buffer to write pixel data
         let mut map = DrmModeMapDumb {
             handle: create.handle,
@@ -179,10 +190,11 @@ impl HardwareCursor {
             return None;
         }
 
-        // Render crosshair cursor into the buffer
+        // SAFETY: mmap provides aligned writable storage. The pitch and
+        // mapping size checked above cover all rows, including padding.
         let pixels =
-            unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, (size * size) as usize) };
-        render_crosshair(pixels, size);
+            unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
+        render_crosshair(pixels, size, stride);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
@@ -321,7 +333,7 @@ fn destroy_dumb(fd: i32, handle: u32) {
 /// The crosshair has:
 /// - Black outline (1px border) for visibility on light backgrounds
 /// - White fill for visibility on dark backgrounds
-fn render_crosshair(pixels: &mut [u32], size: u32) {
+fn render_crosshair(pixels: &mut [u32], size: u32, stride: usize) {
     let s = size as i32;
     let center = s / 2;
     let arm_len = 5; // pixels from center
@@ -334,7 +346,7 @@ fn render_crosshair(pixels: &mut [u32], size: u32) {
 
     let set = |pixels: &mut [u32], x: i32, y: i32, argb: u32| {
         if x >= 0 && x < s && y >= 0 && y < s {
-            pixels[(y * s + x) as usize] = argb;
+            pixels[y as usize * stride + x as usize] = argb;
         }
     };
 
@@ -370,4 +382,17 @@ fn render_crosshair(pixels: &mut [u32], size: u32) {
     set(pixels, center + arm_len + 1, center, black);
     set(pixels, center, center - arm_len - 1, black);
     set(pixels, center, center + arm_len + 1, black);
+}
+
+#[test]
+fn cursor_respects_padded_scanlines() {
+    let mut tight = [0; 16 * 16];
+    let mut padded = [0; 24 * 16];
+    render_crosshair(&mut tight, 16, 16);
+    render_crosshair(&mut padded, 16, 24);
+    assert_eq!(padded[8 * 24 + 8], 0xFFFFFFFF);
+    for (row, reference) in padded.chunks_exact(24).zip(tight.chunks_exact(16)) {
+        assert_eq!(&row[..16], reference);
+        assert_eq!(&row[16..], &[0; 8]);
+    }
 }
