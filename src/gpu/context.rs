@@ -134,6 +134,9 @@ impl EglContext {
             .initialize(display)
             .context("Failed to initialize EGL")?;
 
+        // EglContext::drop only runs after construction succeeds.
+        let cleanup_display = super::Cleanup::new(|| { let _ = instance.terminate(display); });
+
         // Get version info
         if let Ok(version_str) = instance.query_string(Some(display), egl::VERSION) {
             info!("EGL version: {}", version_str.to_string_lossy());
@@ -157,6 +160,8 @@ impl EglContext {
             .or_else(|_| instance.create_context(display, config, None, &context_attribs_es2))
             .context("Failed to create EGL context")?;
 
+        let cleanup_context = super::Cleanup::new(|| { let _ = instance.destroy_context(display, context); });
+
         // Create window surface (wrap GBM surface)
         // Try create_platform_window_surface, fallback to create_window_surface
         let surface = unsafe {
@@ -178,11 +183,16 @@ impl EglContext {
                 .context("Failed to create EGL surface")?
         };
 
+        let cleanup_surface = super::Cleanup::new(|| { let _ = instance.destroy_surface(display, surface); });
+
         // Make context current
         instance
             .make_current(display, Some(surface), Some(surface), Some(context))
             .context("Failed to make EGL context current")?;
 
+        cleanup_surface.disarm();
+        cleanup_context.disarm();
+        cleanup_display.disarm();
         let buffer_age = instance.query_string(Some(display), egl::EXTENSIONS)
             .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_EXT_buffer_age"));
         info!("EGL context created, buffer age={buffer_age}");

@@ -99,6 +99,7 @@ impl Fbo {
             let texture = gl
                 .create_texture()
                 .map_err(|e| anyhow!("Failed to create FBO texture: {}", e))?;
+            let cleanup_texture = super::Cleanup::new(|| gl.delete_texture(texture));
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
@@ -127,6 +128,7 @@ impl Fbo {
             let framebuffer = gl
                 .create_framebuffer()
                 .map_err(|e| anyhow!("Failed to create FBO: {}", e))?;
+            let cleanup_fbo = super::Cleanup::new(|| gl.delete_framebuffer(framebuffer));
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -139,8 +141,6 @@ impl Fbo {
             // Check framebuffer status
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if status != glow::FRAMEBUFFER_COMPLETE {
-                gl.delete_framebuffer(framebuffer);
-                gl.delete_texture(texture);
                 return Err(anyhow!("FBO incomplete: status={}", status));
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -148,14 +148,18 @@ impl Fbo {
             let blit = if let Some(blit) = shared {
                 blit
             } else {
-                let blit_program = compile_program(gl, BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+                let blit_program = super::shader::compile_program(gl, BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+                let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
                 let u_texture = gl.get_uniform_location(blit_program, "u_texture")
                     .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
                 let blit_vao = gl.create_vertex_array()
                     .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
+                cleanup.disarm();
                 Rc::new(Blitter { blit_program, blit_vao, u_texture })
             };
 
+            cleanup_fbo.disarm();
+            cleanup_texture.disarm();
             info!("FBO created: {}x{}", width, height);
 
             Ok(Self {
@@ -314,68 +318,6 @@ impl Fbo {
                 gl.delete_vertex_array(blit.blit_vao);
             }
         }
-    }
-}
-
-/// Compile shader program
-fn compile_program(
-    gl: &glow::Context,
-    vertex_src: &str,
-    fragment_src: &str,
-) -> Result<glow::Program> {
-    unsafe {
-        let vs = compile_shader(gl, glow::VERTEX_SHADER, vertex_src)?;
-        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_src)?;
-
-        let program = gl
-            .create_program()
-            .map_err(|e| anyhow!("Failed to create program (fbo): {}", e))?;
-
-        gl.attach_shader(program, vs);
-        gl.attach_shader(program, fs);
-        gl.link_program(program);
-
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
-            gl.delete_program(program);
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
-            return Err(anyhow!("Shader link failed (fbo): {}", log));
-        }
-
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-
-        Ok(program)
-    }
-}
-
-/// Compile individual shader
-fn compile_shader(gl: &glow::Context, shader_type: u32, source: &str) -> Result<glow::Shader> {
-    unsafe {
-        let shader = gl
-            .create_shader(shader_type)
-            .map_err(|e| anyhow!("Failed to create shader (fbo): {}", e))?;
-
-        gl.shader_source(shader, source);
-        gl.compile_shader(shader);
-
-        if !gl.get_shader_compile_status(shader) {
-            let log = gl.get_shader_info_log(shader);
-            gl.delete_shader(shader);
-            let type_name = match shader_type {
-                glow::VERTEX_SHADER => "vertex",
-                glow::FRAGMENT_SHADER => "fragment",
-                _ => "unknown",
-            };
-            return Err(anyhow!(
-                "{} shader compile failed (fbo): {}",
-                type_name,
-                log
-            ));
-        }
-
-        Ok(shader)
     }
 }
 

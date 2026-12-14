@@ -3,7 +3,7 @@
 //! Draw UI elements like candidate windows
 //! using SDF rounded rectangle shader
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use glow::HasContext;
 use log::info;
 
@@ -33,26 +33,18 @@ impl UiRenderer {
     /// Create UI renderer
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = UiShader::new(gl)?;
+        let (vao, vbo, ebo) = super::indexed_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
 
         unsafe {
             // VAO
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create UI VAO: {}", e))?;
             gl.bind_vertex_array(Some(vao));
 
             // VBO
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create UI VBO: {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let vbo_size = MAX_RECTS * VERTICES_PER_QUAD * VERTEX_FLOATS * 4;
             gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             // EBO (index buffer)
-            let ebo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create UI EBO: {}", e))?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
             // Pre-generate index data

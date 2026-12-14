@@ -148,7 +148,8 @@ pub struct LcdShaderInstanced {
 
 impl LcdShaderInstanced {
     pub fn new(gl: &glow::Context) -> Result<Self> {
-        let program = compile_program(gl, LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)?;
+        let program = super::shader::compile_program(gl, LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)?;
+        let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
             gl.get_uniform_location(program, "u_projection")
@@ -179,7 +180,10 @@ impl LcdShaderInstanced {
                 .ok_or_else(|| anyhow!("u_subpixel_bgr uniform not found"))?
         };
 
+        let u_over_video = unsafe { gl.get_uniform_location(program, "u_over_video") }
+            .ok_or_else(|| anyhow!("u_over_video uniform not found"))?;
         info!("LCD instanced shader compiled");
+        cleanup.disarm();
         Ok(Self {
             program,
             u_projection,
@@ -188,8 +192,7 @@ impl LcdShaderInstanced {
             u_stem_darkening,
             u_contrast,
             u_fringe_reduction,
-            u_over_video: unsafe { gl.get_uniform_location(program, "u_over_video") }
-                .ok_or_else(|| anyhow!("u_over_video uniform not found"))?,
+            u_over_video,
             u_subpixel_bgr,
         })
     }
@@ -281,16 +284,11 @@ pub struct LcdTextRendererInstanced {
 impl LcdTextRendererInstanced {
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = LcdShaderInstanced::new(gl)?;
+        let (vao, vbo) = super::vertex_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
 
         unsafe {
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("Failed to create VAO: {}", e))?;
             gl.bind_vertex_array(Some(vao));
 
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("Failed to create VBO: {}", e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             // flush() supplies the full buffer with glBufferData on every draw.
 
@@ -702,62 +700,6 @@ impl LcdTextRendererInstanced {
             gl.delete_buffer(self.vbo);
         }
         self.shader.destroy(gl);
-    }
-}
-
-fn compile_program(
-    gl: &glow::Context,
-    vertex_src: &str,
-    fragment_src: &str,
-) -> Result<glow::Program> {
-    unsafe {
-        let vs = compile_shader(gl, glow::VERTEX_SHADER, vertex_src)?;
-        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_src)?;
-
-        let program = gl
-            .create_program()
-            .map_err(|e| anyhow!("Failed to create program: {}", e))?;
-
-        gl.attach_shader(program, vs);
-        gl.attach_shader(program, fs);
-        gl.link_program(program);
-
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
-            gl.delete_program(program);
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
-            return Err(anyhow!("Shader link failed: {}", log));
-        }
-
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-
-        Ok(program)
-    }
-}
-
-fn compile_shader(gl: &glow::Context, shader_type: u32, source: &str) -> Result<glow::Shader> {
-    unsafe {
-        let shader = gl
-            .create_shader(shader_type)
-            .map_err(|e| anyhow!("Failed to create shader: {}", e))?;
-
-        gl.shader_source(shader, source);
-        gl.compile_shader(shader);
-
-        if !gl.get_shader_compile_status(shader) {
-            let log = gl.get_shader_info_log(shader);
-            gl.delete_shader(shader);
-            let type_name = match shader_type {
-                glow::VERTEX_SHADER => "vertex",
-                glow::FRAGMENT_SHADER => "fragment",
-                _ => "unknown",
-            };
-            return Err(anyhow!("{} shader compile failed: {}", type_name, log));
-        }
-
-        Ok(shader)
     }
 }
 
