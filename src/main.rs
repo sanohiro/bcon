@@ -1181,6 +1181,20 @@ fn dispatch_key(
     true
 }
 
+/// Drop a pane's IME session when its foreground may no longer use it.
+/// Keys fcitx5 already returned unhandled are the user's own keystrokes and
+/// still go to the terminal; text produced by the input method does not.
+fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme) {
+    if let Some(client) = &state.client {
+        for event in client.poll_events() {
+            if let input::ime::ImeEvent::UnhandledKey(raw) = event {
+                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+            }
+        }
+    }
+    *state = input::ime::PaneIme::default();
+}
+
 /// Deliver delayed IME results to the pane that owns the input context.
 /// Returns whether to redraw, and whether committed text was sent to the
 /// program (its echo is then worth waiting for).
@@ -1189,13 +1203,18 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     client.set_focus(focused);
     let disconnected = client.disconnected();
     let mut events = client.poll_events().peekable();
-    let active = events.peek().is_some() || !state.preedit.is_empty() || state.candidates.is_some();
+    let first = events.next();
+    let active = first.is_some() || !state.preedit.is_empty() || state.candidates.is_some();
     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
     if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
         || !term.ime_foreground_allowed(owner)) {
-        *state = input::ime::PaneIme::default();
+        if let Some(input::ime::ImeEvent::UnhandledKey(raw)) = &first {
+            write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+        }
+        reset_pane_ime(term, state);
         return (true, false);
     }
+    let events = first.into_iter().chain(events);
     let mut redraw = false;
     let mut wrote = false;
     let previous_offset = term.scroll_offset;
@@ -2990,7 +3009,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let Some(state) = ime_states.get_mut(&current_active_pid) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
                     if state.client.is_some() && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
-                        *state = input::ime::PaneIme::default();
+                        reset_pane_ime(term, state);
                         term.grid.mark_all_dirty();
                         needs_redraw = true;
                     }
