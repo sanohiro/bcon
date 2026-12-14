@@ -3945,6 +3945,12 @@ impl Grid {
                 self.scroll_bottom = self.rows - 1;
                 self.scroll_up(pushed);
                 self.cursor_row -= pushed;
+                if let Some(saved) = &mut self.saved_dec_cursor {
+                    saved.row = saved.row.saturating_sub(pushed);
+                }
+                if let Some((row, _)) = &mut self.saved_cursor {
+                    *row = row.saturating_sub(pushed);
+                }
             }
             self.cells.resize_with(new_rows, Row::default);
             for row in &mut self.cells {
@@ -4710,12 +4716,17 @@ mod tests {
             }
             grid.put_char(ch);
         }
+        grid.cursor_row = 4;
+        grid.save_dec_cursor();
+        grid.cursor_row = 5;
         grid.resize(4, 3);
         let first = |row: &[Cell]| row[0].ch();
         assert_eq!(rows_text(&grid).iter().map(|r| r.chars().next().unwrap()).collect::<String>(), "DEF");
         assert_eq!((0..3).map(|i| first(grid.scrollback_row(i).unwrap())).collect::<String>(), "ABC");
         assert_eq!(grid.cursor_row, 2);
         assert_eq!(grid.scrollback_total(), 3);
+        grid.restore_dec_cursor();
+        assert_eq!(grid.cursor_row, 1, "the saved cursor stays on line E");
     }
 
     #[test]
