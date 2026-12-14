@@ -4930,16 +4930,37 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if start_col >= clamped_end {
                         continue;
                     }
-                    let x = margin_x + start_col as f32 * cell_w;
                     let y = margin_y + row as f32 * cell_h;
-                    let w = (clamped_end - start_col) as f32 * cell_w;
-                    let is_current = current_match == Some(match_idx);
-                    let color = if is_current {
+                    let hl = if current_match == Some(match_idx) {
                         [1.0, 0.6, 0.0, 0.5] // Current match: orange
                     } else {
                         [1.0, 1.0, 0.0, 0.3] // Others: yellow
                     };
-                    text_renderer.push_rect(x, y, w, cell_h, color, &glyph_atlas);
+                    let row_selection = term.selection.as_ref()
+                        .and_then(|sel| sel.cols_for_row(row, grid.cols()));
+                    // Text quads are drawn opaque over their own background,
+                    // so paint each cell with the same blend Pass 2 uses.
+                    for col in start_col..clamped_end {
+                        let cell = if term.scroll_offset > 0 { term.display_cell(row, col) } else { grid.cell(row, col) };
+                        if cell.width == 0 { continue; }
+                        let mut bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                            effective_fg(&cell.fg)
+                        } else {
+                            effective_bg(&cell.bg)
+                        };
+                        if row_selection.is_some_and(|(s, e)| col >= s && col < e) {
+                            for i in 0..3 {
+                                bg[i] = selection_color[i] * selection_alpha + bg[i] * (1.0 - selection_alpha);
+                            }
+                        }
+                        for i in 0..3 {
+                            bg[i] = hl[i] * hl[3] + bg[i] * (1.0 - hl[3]);
+                        }
+                        bg[3] = 1.0;
+                        let x = margin_x + col as f32 * cell_w;
+                        let w = cell.width.max(1) as f32 * cell_w;
+                        text_renderer.push_rect(x, y, w, cell_h, bg, &glyph_atlas);
+                    }
                 }
             }
         }
