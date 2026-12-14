@@ -1565,6 +1565,16 @@ impl Grid {
     pub fn cursor_visible(&self) -> bool {
         self.modes.cursor_visible
     }
+    /// Whether `line`, counted from the oldest history row through the
+    /// screen, soft-wraps into the next one.
+    pub fn line_wrapped(&self, line: usize) -> bool {
+        let history = self.scrollback_wrapped.len();
+        if line < history {
+            self.scrollback_wrapped[line]
+        } else {
+            self.wrapped_lines.get(line - history).copied().unwrap_or(false)
+        }
+    }
     #[cfg(test)]
     pub fn is_line_wrapped(&self, row: usize) -> bool {
         self.wrapped_lines[row]

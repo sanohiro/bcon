@@ -2945,22 +2945,34 @@ impl Terminal {
             return Some(link.url.clone());
         }
 
-        // Get entire line text
+        // Text of the whole logical line: a URL can wrap across rows.
+        const MAX_ROWS: usize = 32;
         let cols = self.grid.cols();
+        let clicked = (self.grid.scrollback_len() - self.scroll_offset) + row;
+        let mut first = clicked;
+        while first > 0 && clicked - first < MAX_ROWS && self.grid.line_wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = clicked;
+        while last - clicked < MAX_ROWS && self.grid.line_wrapped(last) {
+            last += 1;
+        }
         let mut line_text = String::new();
-        let mut col_to_byte: Vec<usize> = Vec::with_capacity(cols);
-
-        for c in 0..cols {
-            let cell = self.display_cell(row, c);
-            if cell.width == 0 {
-                col_to_byte.push(line_text.len());
-                continue;
-            }
-            col_to_byte.push(line_text.len());
-            if !cell.grapheme.is_empty() {
-                line_text.push_str(&cell.grapheme);
-            } else {
-                line_text.push(' ');
+        let mut click_byte = 0;
+        for line in first..=last {
+            for c in 0..cols {
+                if line == clicked && c == col {
+                    click_byte = line_text.len();
+                }
+                let cell = self.line_cell(line, c);
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
+                    continue;
+                }
+                if !cell.grapheme.is_empty() {
+                    line_text.push_str(&cell.grapheme);
+                } else {
+                    line_text.push(' ');
+                }
             }
         }
 
@@ -2968,8 +2980,6 @@ impl Terminal {
         let url_starts = ["http://", "https://", "file://"];
         let url_chars =
             |c: char| -> bool { c.is_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c) };
-
-        let click_byte = col_to_byte.get(col).copied().unwrap_or(line_text.len());
 
         for prefix in &url_starts {
             let mut search_start = 0;
@@ -5014,6 +5024,12 @@ mod review_regression_tests {
         assert_eq!((link.url.as_str(), link.id.as_deref()), ("http://h/?a=1;b=2", Some("x")));
         let t = term(10, 3, b"\x1b]8;id=x;http://h\x1b\\\x1b]8;;\x1b\\");
         assert!(t.grid.current_hyperlink.is_none());
+        // A URL wrapped across rows is detected whole from either row.
+        let t = term(10, 3, b"see https://example.com/abc x");
+        assert_eq!(t.detect_url_at(0, 6).as_deref(), Some("https://example.com/abc"));
+        assert_eq!(t.detect_url_at(2, 1).as_deref(), Some("https://example.com/abc"));
+        let long = format!("\x1b]8;;http://h/{}\x1b\\", "a".repeat(3000));
+        assert!(term(10, 3, long.as_bytes()).grid.current_hyperlink.is_none());
         let t = term(10, 3, b"\x1b]7;file://host/my%20dir;x\x07");
         assert_eq!(t.current_directory.as_deref(), Some("/my dir;x"));
     }

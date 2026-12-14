@@ -1178,14 +1178,21 @@ impl<'a> Performer<'a> {
     /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
     /// an empty URI ends the link.
     fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        // Each cell keeps its link through the scrollback, so bound it as
+        // VTE does (2083 bytes); a longer link is not a link.
+        const MAX_URI: usize = 2083;
         let uri = String::from_utf8_lossy(&osc_rest(params, 2)).into_owned();
-        if uri.is_empty() {
+        if uri.is_empty() || uri.len() > MAX_URI {
             self.grid.current_hyperlink = None;
             return;
         }
         let id = params.get(1).and_then(|p| {
             String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id=")).map(str::to_owned)
         });
+        // Reuse the link when a program repeats it for every span.
+        if self.grid.current_hyperlink.as_ref().is_some_and(|link| link.id == id && link.url == uri) {
+            return;
+        }
         self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
     }
 
