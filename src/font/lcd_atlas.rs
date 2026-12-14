@@ -211,7 +211,9 @@ impl LcdGlyphAtlas {
         // ASCII preload
         for ch in (0x20u8..=0x7Eu8).map(|c| c as char) {
             if let Some(ft_glyph) = font_main.rasterize(ch) {
-                if ft_glyph.width == 0 || ft_glyph.height == 0 {
+                if ft_glyph.width == 0 || ft_glyph.height == 0
+                    || ft_glyph.width > atlas_width || ft_glyph.height > atlas_height
+                {
                     continue;
                 }
 
@@ -267,7 +269,8 @@ impl LcdGlyphAtlas {
             }
         }
 
-        let rows = (cursor_y + row_height).max(2);
+        // A failed shelf wrap can leave the cursor beyond the last populated row.
+        let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
         let texture_rows = super::texture_rows(rows, atlas_height);
 
         // Create OpenGL texture (RGB8)
@@ -767,32 +770,30 @@ impl LcdGlyphAtlas {
     }
 
     /// Rasterize styled glyph from font chain (main → symbols → CJK → fallbacks)
-    fn rasterize_styled_from_chain(&self, ch: char, style: FontStyle) -> Option<FtGlyph> {
-        let rasterize = |font: &FtFont| -> Option<FtGlyph> {
+    fn rasterize_styled_from_chain(&mut self, ch: char, style: FontStyle) -> Option<FtGlyph> {
+        let rasterize = |font: &mut FtFont| -> Option<FtGlyph> {
             match style {
                 FontStyle::Regular => font.rasterize(ch),
                 FontStyle::Bold => font.rasterize_bold(ch),
-                // Italic/BoldItalic need &self for transform, but rasterize_styled uses &self
-                // since it resets the transform. Use rasterize_styled on the font.
                 FontStyle::Italic => font.rasterize_styled(ch, false, true),
                 FontStyle::BoldItalic => font.rasterize_styled(ch, true, true),
             }
         };
 
-        if let Some(g) = rasterize(&self.font_main) {
+        if let Some(g) = rasterize(&mut self.font_main) {
             return Some(g);
         }
-        if let Some(ref symbols) = self.font_symbols {
+        if let Some(ref mut symbols) = self.font_symbols {
             if let Some(g) = rasterize(symbols) {
                 return Some(g);
             }
         }
-        if let Some(ref cjk) = self.font_cjk {
+        if let Some(ref mut cjk) = self.font_cjk {
             if let Some(g) = rasterize(cjk) {
                 return Some(g);
             }
         }
-        for (_path, font) in &self.font_fallbacks {
+        for (_path, font) in &mut self.font_fallbacks {
             if let Some(g) = rasterize(font) {
                 return Some(g);
             }

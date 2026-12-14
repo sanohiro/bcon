@@ -1509,8 +1509,12 @@ impl EmojiAtlas {
 
         // 2x supersampling: rasterize at 2x logical size
         const EMOJI_RENDER_SCALE: u32 = 2;
-        let render_h = cell_height * EMOJI_RENDER_SCALE;
-        let render_w = cell_height * EMOJI_RENDER_SCALE; // Keep square aspect ratio
+        let render_h = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
+        if render_h == 0 || render_h > self.width.min(self.height)
+            || glyph.width == 0 || glyph.height == 0 {
+            return None;
+        }
+        let render_w = render_h; // Keep square aspect ratio
 
         let (w, h) = (render_w, render_h);
         // Check if atlas has space
@@ -1728,6 +1732,16 @@ mod tests {
             assert_eq!((hit.uv_x, hit.uv_y), (first.uv_x, first.uv_y));
             assert_eq!(atlas.glyphs.len(), 1);
         }
+    }
+
+    #[test]
+    fn invalid_emoji_dimensions_do_not_consume_a_shelf() {
+        let mut atlas = EmojiAtlas::new(None);
+        for size in [0, 1025, u32::MAX] {
+            let glyph = EmojiGlyph { width: 1, height: 1, data: vec![0; 4] };
+            assert!(atlas.add_glyph(1, glyph, size).is_none());
+        }
+        assert!(atlas.data.is_empty() && !atlas.full);
     }
 
     #[test]

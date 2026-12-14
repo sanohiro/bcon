@@ -50,6 +50,11 @@ pub fn capture(
     Ok(std::thread::Builder::new()
         .name("bcon-screenshot".into())
         .spawn(move || {
+            // Primary scanout ignores alpha. LCD glyphs store coverage there,
+            // but their RGB already contains the composited background.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
             let user = User::from_uid(uid)?.context("unknown screenshot user")?;
             let path = match Path::new(&directory).strip_prefix("~") {
                 Ok(rest) => user.dir.join(rest),

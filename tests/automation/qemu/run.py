@@ -164,6 +164,8 @@ class Guest:
         path = self.artifacts / "input-bcon.png"
         path.write_bytes(data)
         with Image.open(path) as image:
+            if image.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+                raise AssertionError("Non-opaque pixels in bcon screenshot")
             if not has_color(image.convert("RGB"), (17, 153, 221), 1000):
                 raise AssertionError("Missing blue strip in bcon screenshot")
 

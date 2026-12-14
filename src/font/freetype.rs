@@ -517,7 +517,7 @@ impl FtFont {
     }
 
     /// Rasterize with synthetic bold (FT_GlyphSlot_Embolden)
-    pub fn rasterize_bold(&self, ch: char) -> Option<FtGlyph> {
+    pub fn rasterize_bold(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, true, false)
     }
 
@@ -554,12 +554,12 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, true)
     }
 
-    pub fn rasterize_styled(&self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
+    pub fn rasterize_styled(&mut self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
         self.rasterize_styled_with_phase(ch, SubpixelPhase::Phase0, bold, italic)
     }
 
     fn rasterize_styled_with_phase(
-        &self,
+        &mut self,
         ch: char,
         phase: SubpixelPhase,
         bold: bool,
@@ -582,7 +582,7 @@ impl FtFont {
         self.face.set_transform(&mut matrix, &mut delta);
         let flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
         let loaded = self.face.load_char(ch as usize, flags);
-        let face = self.face.raw() as *const _ as freetype::ffi::FT_Face;
+        let face = self.face.raw_mut() as freetype::ffi::FT_Face;
         // FreeType applies the transform during load. Restore it even on failure.
         unsafe { FT_Set_Transform(face, std::ptr::null(), std::ptr::null()); }
         loaded.ok()?;
