@@ -869,6 +869,11 @@ impl EvdevKeyboard {
                     }
                     DeviceEvent::Removed(ev) => {
                         debug!("Input device removed: {:?}", ev.device().name());
+                        // A mouse or touchpad going away (Bluetooth sleep)
+                        // must not drop the modifiers held on the keyboard.
+                        if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
+                            continue;
+                        }
                         // Simple cleanup: clear all held keys and modifier
                         // state. If the removed device was a keyboard with
                         // keys held down, its Released events never arrive,
