@@ -3115,7 +3115,7 @@ impl Terminal {
 
     /// Absolute row of the oldest history line
     fn oldest_history_line(&self) -> u64 {
-        self.grid.scrollback_total() - self.grid.scrollback_len() as u64
+        self.grid.scrollback_total().saturating_sub(self.grid.scrollback_len() as u64)
     }
 
     /// Current match as (line from the oldest history row, start col),
@@ -3439,7 +3439,7 @@ impl Terminal {
         // the screen when the anchor has scrolled out of view.
         if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
             let history = self.grid.scrollback_len();
-            let oldest = self.grid.scrollback_total() - history as u64;
+            let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
             let (anchor_row, anchor_col) = match cm.anchor_row.checked_sub(oldest) {
                 Some(line) => (line as usize, cm.anchor_col),
                 None => (0, 0),

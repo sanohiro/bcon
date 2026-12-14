@@ -466,6 +466,9 @@ bitflags! {
         const STRIKE    = 0b0000_1000_0000;
         const OVERLINE  = 0b0001_0000_0000;  // Overline (CSI 53 m)
         const IS_EMOJI  = 0b0010_0000_0000;  // Contains emoji (cached for rendering)
+        /// Blank padding before a wide character that wrapped to the next
+        /// row. It is not text: reflow drops it.
+        const WIDE_SPACER = 0b0100_0000_0000;
     }
 }
 
@@ -508,6 +511,11 @@ impl Cell {
             underline_style: UnderlineStyle::None,
             underline_color: None,
         }
+    }
+
+    /// Padding left at the right edge when a wide character wraps
+    pub fn wide_spacer() -> Cell {
+        Cell { attrs: CellAttrs::WIDE_SPACER, ..Cell::empty() }
     }
 
     /// Static reference to empty cell
@@ -2166,7 +2174,7 @@ impl Grid {
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
-            *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::default();
+            *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
             self.soft_wrap();
         }
 
@@ -3925,7 +3933,8 @@ impl Grid {
 
         let old_cols = self.cols;
 
-        if new_cols != old_cols && self.alternate_screen.is_none() {
+        let reflowed = new_cols != old_cols && self.alternate_screen.is_none();
+        if reflowed {
             // === Reflow needed ===
             self.reflow_resize(new_cols, new_rows);
         } else {
@@ -3961,9 +3970,13 @@ impl Grid {
             self.wrapped_lines.resize(new_rows, false);
         }
 
-        // Keep cursor position within new size
+        // Keep cursor position within new size. Column `cols` is a pending
+        // wrap: reflow maps it deliberately, and an unchanged width keeps it.
         self.cursor_row = self.cursor_row.min(new_rows.saturating_sub(1));
-        self.cursor_col = self.cursor_col.min(new_cols.saturating_sub(1));
+        let pending_wrap = self.cursor_col == new_cols && (reflowed || new_cols == old_cols);
+        if !pending_wrap {
+            self.cursor_col = self.cursor_col.min(new_cols.saturating_sub(1));
+        }
 
         // Update scroll region
         self.scroll_top = 0;
@@ -4021,56 +4034,42 @@ impl Grid {
         // 1. Collect all logical lines (scrollback + screen)
         //    A logical line = sequence of physical rows joined by wrapped flags
         let logical_lines = self.collect_logical_lines();
+        let history_len = self.scrollback.len();
+        let oldest_line = self.scrollback_total.saturating_sub(history_len as u64);
 
-        // Track cursor position through reflow
-        // Convert cursor to absolute row index (scrollback_len + screen_row)
-        let abs_cursor_row = self.scrollback.len() + self.cursor_row;
-        let cursor_col = self.cursor_col;
+        // Positions to carry through the reflow, as (absolute row, column):
+        // the cursor and both saved cursors.
+        let mut marks = [
+            Some((history_len + self.cursor_row, self.cursor_col)),
+            self.saved_dec_cursor.as_ref().map(|c| (history_len + c.row, c.col)),
+            self.saved_cursor.map(|(row, col)| (history_len + row, col)),
+        ];
+        let mut new_marks = [None; 3];
 
         // 2. Re-wrap each logical line to new_cols
         let mut reflowed_rows: Vec<Vec<Cell>> = Vec::new();
         let mut reflowed_wrapped: Vec<bool> = Vec::new();
         let mut prompts = VecDeque::new();
-        let mut new_cursor_row = 0usize;
-        let mut new_cursor_col = cursor_col;
 
-        // Track which absolute row index we're processing for cursor mapping
         for logical in &logical_lines {
-            let marked = if logical.start_row < self.scrollback.len() {
+            let marked = if logical.start_row < history_len {
                 self.scrollback[logical.start_row].prompt
             } else {
-                self.cells[logical.start_row - self.scrollback.len()].prompt
+                self.cells[logical.start_row - history_len].prompt
             };
             if marked { prompts.push_back(reflowed_rows.len()); }
-            let chunks = reflow_line(&logical.cells, new_cols);
+            let (chunks, starts) = reflow_line(&logical.cells, new_cols);
             let n_chunks = chunks.len();
 
-            // Map cursor position
-            if abs_cursor_row >= logical.start_row
-                && abs_cursor_row < logical.start_row + logical.row_count
-            {
-                // Cursor is in this logical line
-                // Calculate cursor's absolute column offset within the logical line
-                let row_offset_in_logical = abs_cursor_row - logical.start_row;
-                let abs_col = row_offset_in_logical * self.cols + cursor_col;
-                // Find which reflowed chunk this falls in
-                let mut remaining = abs_col;
-                let mut found = false;
-                for (i, chunk) in chunks.iter().enumerate() {
-                    let chunk_content_len = row_content_len(chunk);
-                    // Cursor could be at end of content (one past last char)
-                    if remaining <= chunk_content_len || i == n_chunks - 1 {
-                        new_cursor_row = reflowed_rows.len() + i;
-                        new_cursor_col = remaining.min(new_cols.saturating_sub(1));
-                        found = true;
-                        break;
-                    }
-                    remaining -= chunk_content_len;
-                }
-                if !found {
-                    new_cursor_row = reflowed_rows.len() + n_chunks.saturating_sub(1);
-                    new_cursor_col = 0;
-                }
+            // A position maps to the output row holding its source cell.
+            // The cursor may stay just past a full row (pending wrap).
+            for (i, (mark, new_mark)) in marks.iter_mut().zip(&mut new_marks).enumerate() {
+                let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
+                let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
+                let col = index - starts[chunk];
+                let col = if i == 0 && col == new_cols { col } else { col.min(new_cols.saturating_sub(1)) };
+                *new_mark = Some((reflowed_rows.len() + chunk, col));
+                *mark = None;
             }
 
             for (i, chunk) in chunks.into_iter().enumerate() {
@@ -4078,6 +4077,15 @@ impl Grid {
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
         }
+        let [new_cursor, new_saved_dec, new_saved] = new_marks;
+        let (new_cursor_row, new_cursor_col) = new_cursor.unwrap_or((0, 0));
+
+        // Blank rows below the cursor carry nothing. Dropping them keeps a
+        // narrower screen from pushing the text above into history.
+        let keep = reflowed_rows.iter().rposition(|row| row_content_len(row) > 0)
+            .map_or(0, |last| last + 1).max(new_cursor_row + 1);
+        reflowed_rows.truncate(keep);
+        reflowed_wrapped.truncate(keep);
 
         // 3. Distribute reflowed rows into scrollback + screen
         let total = reflowed_rows.len();
@@ -4110,74 +4118,57 @@ impl Grid {
         }
         self.cells.resize_with(new_rows, || Row::blank(new_cols));
         self.wrapped_lines.resize(new_rows, false);
+        // Keep `scrollback_total - scrollback_len` (the oldest line's
+        // absolute row) unchanged.
+        self.scrollback_total = oldest_line + self.scrollback.len() as u64;
 
         self.cols = new_cols;
         self.rows = new_rows;
 
-        // Adjust cursor to screen-relative position
-        if new_cursor_row >= screen_start {
-            self.cursor_row = (new_cursor_row - screen_start).min(new_rows.saturating_sub(1));
-        } else {
-            self.cursor_row = 0;
+        // Convert to screen-relative positions
+        let screen_pos = |(row, col): (usize, usize)| {
+            (row.saturating_sub(screen_start).min(new_rows.saturating_sub(1)), col)
+        };
+        (self.cursor_row, self.cursor_col) = screen_pos((new_cursor_row, new_cursor_col));
+        if let (Some(saved), Some(pos)) = (&mut self.saved_dec_cursor, new_saved_dec) {
+            (saved.row, saved.col) = screen_pos(pos);
         }
-        self.cursor_col = new_cursor_col.min(new_cols.saturating_sub(1));
+        if let (Some(saved), Some(pos)) = (&mut self.saved_cursor, new_saved) {
+            *saved = screen_pos(pos);
+        }
     }
 
     /// Collect all lines (scrollback + screen) into logical lines.
     /// Consecutive rows with wrapped=true are merged into one logical line.
     fn collect_logical_lines(&self) -> Vec<LogicalLine> {
         let mut result = Vec::new();
-        let mut current_cells: Vec<Cell> = Vec::new();
-        let mut start_row = 0usize;
-        let mut row_count = 0usize;
-
-        let scrollback_len = self.scrollback.len();
-
-        // Process scrollback rows
-        for i in 0..scrollback_len {
-            let row = &self.scrollback[i];
-            current_cells.extend_from_slice(row);
-            row_count += 1;
-            let wrapped = self.scrollback_wrapped.get(i).copied().unwrap_or(false);
+        let mut current = LogicalLine { cells: Vec::new(), start_row: 0, row_offsets: Vec::new() };
+        let history = self.scrollback.iter().zip(&self.scrollback_wrapped)
+            .map(|(row, &wrapped)| (&row[..], wrapped));
+        let screen = (0..self.rows).map(|row| {
+            (self.screen_row(row), self.wrapped_lines.get(row).copied().unwrap_or(false))
+        });
+        for (abs_row, (row, wrapped)) in history.chain(screen).enumerate() {
+            current.row_offsets.push(current.cells.len());
+            extend_logical(&mut current.cells, row, wrapped);
             if !wrapped {
-                result.push(LogicalLine {
-                    cells: std::mem::take(&mut current_cells),
-                    start_row,
-                    row_count,
-                });
-                start_row = i + 1;
-                row_count = 0;
+                let next = LogicalLine { cells: Vec::new(), start_row: abs_row + 1, row_offsets: Vec::new() };
+                result.push(std::mem::replace(&mut current, next));
             }
         }
-
-        // Process screen rows
-        for screen_row in 0..self.rows {
-            let abs_row = scrollback_len + screen_row;
-            current_cells.extend_from_slice(self.screen_row(screen_row));
-            row_count += 1;
-            let wrapped = self.wrapped_lines.get(screen_row).copied().unwrap_or(false);
-            if !wrapped {
-                result.push(LogicalLine {
-                    cells: std::mem::take(&mut current_cells),
-                    start_row,
-                    row_count,
-                });
-                start_row = abs_row + 1;
-                row_count = 0;
-            }
+        // The last line may end in a soft wrap
+        if !current.row_offsets.is_empty() {
+            result.push(current);
         }
-
-        // Flush remaining (last line may be wrapped with no terminator)
-        if !current_cells.is_empty() {
-            result.push(LogicalLine {
-                cells: current_cells,
-                start_row,
-                row_count,
-            });
-        }
-
         result
     }
+}
+
+/// Append a physical row to a logical line. The padding before a wide
+/// character that wrapped is dropped, so reflow can place it afresh.
+fn extend_logical(line: &mut Vec<Cell>, row: &[Cell], wrapped: bool) {
+    let padded = wrapped && row.last().is_some_and(|c| c.attrs.contains(CellAttrs::WIDE_SPACER));
+    line.extend_from_slice(&row[..row.len() - usize::from(padded)]);
 }
 
 /// A logical line: one or more physical rows joined by soft wraps
@@ -4186,22 +4177,33 @@ struct LogicalLine {
     cells: Vec<Cell>,
     /// Absolute row index where this logical line starts (scrollback + screen)
     start_row: usize,
-    /// Number of physical rows in this logical line
-    row_count: usize,
+    /// Index in `cells` where each physical row starts
+    row_offsets: Vec<usize>,
+}
+
+impl LogicalLine {
+    /// Index in `cells` of `col` on absolute row `row`, if the row is part
+    /// of this line.
+    fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
+        let offset = *self.row_offsets.get(row.checked_sub(self.start_row)?)?;
+        Some(offset + col)
+    }
 }
 
 /// Re-wrap a logical line's cells to fit within `new_cols` columns.
 /// Returns a Vec of rows, each row is a Vec<Cell> of exactly `new_cols` length.
-fn reflow_line(cells: &[Cell], new_cols: usize) -> Vec<Vec<Cell>> {
+fn reflow_line(cells: &[Cell], new_cols: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
     // Trim trailing empty cells from the logical line
     let content_len = row_content_len(cells);
 
     if content_len == 0 {
         // Empty line -> single empty row
-        return vec![vec![Cell::default(); new_cols]];
+        return (vec![vec![Cell::default(); new_cols]], vec![0]);
     }
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
+    // Index in `cells` of the first cell on each output row
+    let mut starts = vec![0];
     let mut col = 0usize;
     let mut current_row = vec![Cell::default(); new_cols];
     let mut i = 0usize;
@@ -4225,9 +4227,10 @@ fn reflow_line(cells: &[Cell], new_cols: usize) -> Vec<Vec<Cell>> {
             }
             // Fill remaining with space and wrap
             if col < new_cols {
-                current_row[col] = Cell::default();
+                current_row[col] = Cell::wide_spacer();
             }
             rows.push(current_row);
+            starts.push(i);
             current_row = vec![Cell::default(); new_cols];
             col = 0;
         }
@@ -4235,6 +4238,7 @@ fn reflow_line(cells: &[Cell], new_cols: usize) -> Vec<Vec<Cell>> {
         // Check if we need to wrap
         if col >= new_cols {
             rows.push(current_row);
+            starts.push(i);
             current_row = vec![Cell::default(); new_cols];
             col = 0;
         }
@@ -4260,7 +4264,7 @@ fn reflow_line(cells: &[Cell], new_cols: usize) -> Vec<Vec<Cell>> {
 
     // Push the last row
     rows.push(current_row);
-    rows
+    (rows, starts)
 }
 
 /// Count the number of meaningful (non-empty) cells from the start of a row.
@@ -4269,7 +4273,7 @@ fn row_content_len(cells: &[Cell]) -> usize {
     let mut last_non_empty = 0;
     for (i, cell) in cells.iter().enumerate() {
         if cell.grapheme.as_str() != " " || cell.bg != Color::Default || cell.fg != Color::Default
-            || !cell.attrs.is_empty() || cell.width != 1 || cell.hyperlink.is_some()
+            || !cell.attrs.difference(CellAttrs::WIDE_SPACER).is_empty() || cell.width != 1 || cell.hyperlink.is_some()
             || cell.underline_style != UnderlineStyle::None || cell.underline_color.is_some() {
             last_non_empty = i + 1;
         }
@@ -4697,6 +4701,55 @@ mod tests {
         assert_eq!(grid.scrollback_total(), total);
         assert_eq!(grid.scrollback_len(), 1);
         assert_eq!(grid.scrollback_row(0).unwrap()[0].ch(), 'a');
+    }
+
+    fn put_str(grid: &mut Grid, text: &str) {
+        text.chars().for_each(|ch| grid.put_char(ch));
+    }
+
+    #[test]
+    fn wide_char_wrap_padding_is_not_text_after_reflow() {
+        let mut grid = Grid::with_scrollback(4, 3, 100);
+        put_str(&mut grid, "abc日");
+        assert_eq!(grid.cursor_row, 1);
+        grid.resize(5, 3);
+        grid.resize(10, 3);
+        assert_eq!(rows_text(&grid)[0].trim_end(), "abc日");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (0, 5));
+        assert_eq!(grid.scrollback_total(), grid.scrollback_len() as u64);
+    }
+
+    #[test]
+    fn reflow_keeps_the_cursor_on_its_cell() {
+        // Cursor on 'f', the first cell of the second row of "abcdefgh".
+        let mut grid = Grid::with_scrollback(5, 3, 100);
+        put_str(&mut grid, "abcdefgh");
+        grid.cursor_row = 1;
+        grid.cursor_col = 0;
+        grid.save_dec_cursor();
+        grid.resize(4, 3);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 1));
+        assert_eq!(grid.cell(1, 1).ch(), 'f');
+        grid.cursor_row = 0;
+        grid.cursor_col = 0;
+        grid.restore_dec_cursor();
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 1), "the saved cursor moves too");
+        // A space inside the line counts toward the cursor column.
+        let mut grid = Grid::with_scrollback(10, 3, 100);
+        put_str(&mut grid, "$ echo ab def");
+        grid.resize(6, 3);
+        assert_eq!(grid.cell(grid.cursor_row, grid.cursor_col - 1).ch(), 'f');
+    }
+
+    #[test]
+    fn narrowing_does_not_count_blank_rows_below_the_cursor() {
+        let mut grid = Grid::with_scrollback(8, 10, 100);
+        for line in ["12345678", "abcdefgh", "ABCDEFGH"] {
+            put_str(&mut grid, line);
+        }
+        grid.resize(4, 10);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(rows_text(&grid)[0], "1234");
     }
 
     #[test]
