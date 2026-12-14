@@ -122,7 +122,14 @@ impl Clipboard {
         let Some(path) = &self.path else { return Ok(self.text.borrow().clone()) };
         let failed = self.write_failed.borrow().get(path).copied();
         match self.read_file(path, failed) {
-            Ok(Some(text)) => Ok(text),
+            Ok(Some(text)) => {
+                // Once a newer file wins, deleting it must not resurrect
+                // the failed write in any clone sharing this path.
+                if failed.is_some() {
+                    self.write_failed.borrow_mut().remove(path);
+                }
+                Ok(text)
+            }
             // After a failed write the in-memory copy is the newest, also
             // when the file that blocked the write cannot be read.
             Ok(None) | Err(_) if failed.is_some() => Ok(self.text.borrow().clone()),
@@ -221,6 +228,26 @@ mod tests {
         other.set_path(path.to_str().unwrap());
         other.set("other".into()).unwrap();
         assert_eq!(clipboard.read().unwrap(), "other");
+    }
+
+    #[test]
+    fn newer_external_file_retires_failed_write_for_all_clones() {
+        if nix::unistd::Uid::effective().is_root() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/clip");
+        let mut c = Clipboard::default();
+        c.set_path(path.to_str().unwrap());
+        assert!(c.set("old".into()).is_err());
+        let split = c.clone();
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let mut other = Clipboard::default();
+        other.set_path(path.to_str().unwrap());
+        other.set("new".into()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(2)).unwrap();
+        assert_eq!(split.read().unwrap(), "new");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.read().unwrap(), "");
     }
 
     #[test]
