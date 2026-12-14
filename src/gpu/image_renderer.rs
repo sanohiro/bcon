@@ -169,6 +169,8 @@ pub struct ImageRenderer {
     /// Draw queue
     draw_queue: Vec<DrawCall>,
     rotation: u32,
+    /// GL_MAX_TEXTURE_SIZE: larger images cannot be uploaded
+    max_texture_size: u32,
 }
 
 /// Generate a unique texture key from pane ID and image ID.
@@ -230,7 +232,8 @@ impl ImageRenderer {
 
             gl.bind_vertex_array(None);
 
-            info!("ImageRenderer initialized");
+            let max_texture_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+            info!("ImageRenderer initialized (max texture {max_texture_size})");
 
             Ok(Self {
                 shader,
@@ -243,6 +246,7 @@ impl ImageRenderer {
                 generation: 0,
                 draw_queue: Vec::new(),
                 rotation: 0,
+                max_texture_size,
             })
         }
     }
@@ -256,6 +260,11 @@ impl ImageRenderer {
     fn upload_image(&mut self, gl: &glow::Context, key: u64, image: &TerminalImage) {
         let bytes = image.current_frame_data().len();
         if bytes > MAX_TEXTURE_BYTES {
+            return;
+        }
+        if image.width.max(image.height) > self.max_texture_size {
+            log::debug!("Image {}x{} exceeds the GPU texture limit {}, not drawn",
+                image.width, image.height, self.max_texture_size);
             return;
         }
         while self.textures.len() >= MAX_CACHED_TEXTURES
