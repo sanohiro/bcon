@@ -13,9 +13,10 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct Clipboard {
     text: Rc<RefCell<String>>,
     path: Option<PathBuf>,
-    /// When the last write to `path` failed. Until the file changes after
-    /// that, it is older than `text`.
-    write_failed: Rc<std::cell::RefCell<Option<(PathBuf, std::time::SystemTime)>>>,
+    /// When the last write to each path failed, shared by clones that may
+    /// use other paths. Until a file changes after that, it is older than
+    /// `text`.
+    write_failed: Rc<std::cell::RefCell<std::collections::HashMap<PathBuf, std::time::SystemTime>>>,
     paste_key: Option<PasteKeys>,
 }
 
@@ -90,8 +91,7 @@ impl Clipboard {
     pub fn set_path(&mut self, path: &str) {
         let path = (!path.is_empty() && !nix::unistd::Uid::effective().is_root())
             .then(|| PathBuf::from(path));
-        // Clones share the failure record, which names its path, so panes
-        // configured with another path never clear or apply it.
+        // Failures are recorded per path, so a new path needs no reset.
         self.path = path;
     }
 
@@ -108,13 +108,11 @@ impl Clipboard {
                 file.persist(path)?;
                 Ok(())
             });
-            let mut failed = self.write_failed.borrow_mut();
             if written.is_err() {
-                *failed = Some((path.clone(), std::time::SystemTime::now()));
-            } else if failed.as_ref().is_some_and(|(failed_path, _)| failed_path == path) {
-                *failed = None;
+                self.write_failed.borrow_mut().insert(path.clone(), std::time::SystemTime::now());
+            } else {
+                self.write_failed.borrow_mut().remove(path);
             }
-            drop(failed);
             written?;
         }
         Ok(())
@@ -122,8 +120,7 @@ impl Clipboard {
 
     pub fn read(&self) -> Result<String> {
         let Some(path) = &self.path else { return Ok(self.text.borrow().clone()) };
-        let failed = self.write_failed.borrow().as_ref()
-            .filter(|(failed_path, _)| failed_path == path).map(|&(_, at)| at);
+        let failed = self.write_failed.borrow().get(path).copied();
         match self.read_file(path, failed) {
             Ok(Some(text)) => Ok(text),
             // After a failed write the in-memory copy is the newest, also
@@ -206,10 +203,11 @@ mod tests {
         let mut split = clipboard.clone();
         split.set_path(dir.path().join("missing/clip").to_str().unwrap());
         assert_eq!(clipboard.read().unwrap(), "copied");
-        // Nor does a clone given another path, even after it writes there.
+        // Nor does a clone with another path that fails too.
         let mut other_path = clipboard.clone();
-        other_path.set_path(dir.path().join("elsewhere").to_str().unwrap());
-        assert_eq!(clipboard.read().unwrap(), "copied");
+        other_path.set_path(dir.path().join("missing/other").to_str().unwrap());
+        assert!(other_path.set("newer".into()).is_err());
+        assert_eq!(clipboard.read().unwrap(), "newer");
         // A file that blocked the write and cannot be read is skipped.
         let blocked = dir.path().join("dir");
         std::fs::create_dir(&blocked).unwrap();
