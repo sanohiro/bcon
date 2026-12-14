@@ -4554,6 +4554,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if let Some(buffer) = retained.as_deref().filter(|_| full_clear) {
             buffer.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
         }
+        // A pane inside a synchronized update is not drawn now. Its rows
+        // were just cleared, so draw all of them when the update ends.
+        if full_clear {
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                if pane.terminal.is_synchronized_update() {
+                    pane.terminal.grid.mark_all_dirty();
+                }
+            }
+        }
 
         // Reuse only a stable, unrotated live text pane.
         // Both frames must qualify. A declined copy retains full damage.
