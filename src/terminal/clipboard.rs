@@ -88,9 +88,14 @@ impl Clipboard {
     }
 
     pub fn set_path(&mut self, path: &str) {
-        self.path = (!path.is_empty() && !nix::unistd::Uid::effective().is_root())
+        let path = (!path.is_empty() && !nix::unistd::Uid::effective().is_root())
             .then(|| PathBuf::from(path));
-        self.write_failed.set(None);
+        // Clones share the failure record; reconfiguring with the same path
+        // must not make another pane forget its unwritten copy.
+        if path != self.path {
+            self.write_failed.set(None);
+        }
+        self.path = path;
     }
 
     pub fn set(&self, text: String) -> Result<()> {
@@ -113,38 +118,46 @@ impl Clipboard {
     }
 
     pub fn read(&self) -> Result<String> {
-        if let Some(path) = &self.path {
-            let file = match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(path)
-            {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let failed = self.write_failed.get().is_some();
-                    return Ok(if failed { self.text.borrow().clone() } else { String::new() });
-                }
-                other => other?,
-            };
-            let meta = file.metadata()?;
-            ensure!(
-                meta.is_file()
-                    && meta.uid() == nix::unistd::Uid::effective().as_raw()
-                    && meta.mode() & 0o077 == 0,
-                "clipboard file must be private and owned by this user"
-            );
-            if self.write_failed.get().is_some_and(|at| meta.modified().is_ok_and(|m| m <= at)) {
-                return Ok(self.text.borrow().clone());
-            }
-            ensure!(
-                meta.len() <= MAX_BYTES as u64,
-                "clipboard file exceeds size limit"
-            );
-            let mut text = String::new();
-            file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
-            ensure!(text.len() <= MAX_BYTES, "clipboard file exceeds size limit");
-            return Ok(text);
+        let Some(path) = &self.path else { return Ok(self.text.borrow().clone()) };
+        let failed = self.write_failed.get();
+        match self.read_file(path, failed) {
+            Ok(Some(text)) => Ok(text),
+            // After a failed write the in-memory copy is the newest, also
+            // when the file that blocked the write cannot be read.
+            Ok(None) | Err(_) if failed.is_some() => Ok(self.text.borrow().clone()),
+            Ok(None) => Ok(String::new()),
+            Err(e) => Err(e),
         }
-        Ok(self.text.borrow().clone())
+    }
+
+    /// The file's text, or None if it is missing or not newer than `failed`.
+    fn read_file(&self, path: &Path, failed: Option<std::time::SystemTime>) -> Result<Option<String>> {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == nix::unistd::Uid::effective().as_raw()
+                && meta.mode() & 0o077 == 0,
+            "clipboard file must be private and owned by this user"
+        );
+        if failed.is_some_and(|at| meta.modified().is_ok_and(|m| m <= at)) {
+            return Ok(None);
+        }
+        ensure!(
+            meta.len() <= MAX_BYTES as u64,
+            "clipboard file exceeds size limit"
+        );
+        let mut text = String::new();
+        file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
+        ensure!(text.len() <= MAX_BYTES, "clipboard file exceeds size limit");
+        Ok(Some(text))
     }
 }
 
@@ -185,6 +198,16 @@ mod tests {
         clipboard.set_path(dir.path().join("missing/clip").to_str().unwrap());
         assert!(clipboard.set("copied".into()).is_err());
         assert_eq!(clipboard.read().unwrap(), "copied");
+        // Reconfiguring a clone with the same path keeps the failure.
+        let mut split = clipboard.clone();
+        split.set_path(dir.path().join("missing/clip").to_str().unwrap());
+        assert_eq!(clipboard.read().unwrap(), "copied");
+        // A file that blocked the write and cannot be read is skipped.
+        let blocked = dir.path().join("dir");
+        std::fs::create_dir(&blocked).unwrap();
+        clipboard.set_path(blocked.to_str().unwrap());
+        assert!(clipboard.set("mine".into()).is_err());
+        assert_eq!(clipboard.read().unwrap(), "mine");
         // A file written later by someone else wins again.
         let path = dir.path().join("clip");
         clipboard.set_path(path.to_str().unwrap());
