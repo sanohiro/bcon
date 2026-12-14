@@ -67,8 +67,10 @@ pub struct CopyModeState {
     pub cursor_col: usize,
     /// Selection active flag
     pub selecting: bool,
-    /// Selection start position (when selecting=true)
-    pub anchor_row: usize,
+    /// Selection start (when selecting=true). The row is absolute
+    /// (`scrollback_total - scroll_offset + display row`), so it stays on
+    /// its line while copy mode scrolls.
+    pub anchor_row: u64,
     pub anchor_col: usize,
 }
 
@@ -83,30 +85,39 @@ impl CopyModeState {
         }
     }
 
-    /// Start/toggle selection
-    pub fn toggle_selection(&mut self) {
+    /// Start/toggle selection. `view_top` is the absolute row shown on
+    /// display row 0.
+    pub fn toggle_selection(&mut self, view_top: u64) {
         if self.selecting {
             self.selecting = false;
         } else {
             self.selecting = true;
-            self.anchor_row = self.cursor_row;
+            self.anchor_row = view_top + self.cursor_row as u64;
             self.anchor_col = self.cursor_col;
         }
     }
 
-    /// Return current selection range as Selection
-    pub fn get_selection(&self) -> Option<Selection> {
-        if self.selecting {
-            Some(Selection {
-                anchor_row: self.anchor_row,
-                anchor_col: self.anchor_col,
-                end_row: self.cursor_row,
-                end_col: self.cursor_col,
-            })
-        } else {
-            None
+    /// Return current selection range in display coordinates. An anchor
+    /// scrolled out of view is clamped to the nearest visible corner.
+    pub fn get_selection(&self, grid: &Grid, scroll_offset: usize) -> Option<Selection> {
+        if !self.selecting {
+            return None;
         }
+        let (view_top, rows, cols) = (copy_view_top(grid, scroll_offset), grid.rows(), grid.cols());
+        let (anchor_row, anchor_col) = if self.anchor_row < view_top {
+            (0, 0)
+        } else if self.anchor_row - view_top >= rows as u64 {
+            (rows.saturating_sub(1), cols.saturating_sub(1))
+        } else {
+            ((self.anchor_row - view_top) as usize, self.anchor_col)
+        };
+        Some(Selection { anchor_row, anchor_col, end_row: self.cursor_row, end_col: self.cursor_col })
     }
+}
+
+/// Absolute row shown on display row 0 (see `CopyModeState::anchor_row`)
+fn copy_view_top(grid: &Grid, scroll_offset: usize) -> u64 {
+    grid.scrollback_total().saturating_sub(scroll_offset as u64)
 }
 
 /// Search state
@@ -3180,7 +3191,7 @@ impl Terminal {
 
             // Update selection if selecting
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3196,7 +3207,7 @@ impl Terminal {
             cm.cursor_row = 0;
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3211,7 +3222,7 @@ impl Terminal {
             cm.cursor_row = self.grid.rows() - 1;
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3235,9 +3246,9 @@ impl Terminal {
     /// Copy mode: toggle selection
     pub fn copy_mode_toggle_selection(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
-            cm.toggle_selection();
+            cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset));
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             } else {
                 self.selection = None;
             }
@@ -3249,7 +3260,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = 0;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3259,7 +3270,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = self.grid.cols() - 1;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3307,7 +3318,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = col;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -3355,7 +3366,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             cm.cursor_col = col;
             if cm.selecting {
-                self.selection = cm.get_selection();
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             }
         }
     }
@@ -4141,6 +4152,26 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn copy_mode_anchor_stays_on_its_line_while_scrolling() {
+        let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        t.enter_copy_mode();
+        t.copy_mode_move(-2, 0);
+        t.copy_mode_toggle_selection();
+        // One move reaches the top row, two more scroll the view.
+        for _ in 0..3 {
+            t.copy_mode_move(-1, 0);
+        }
+        assert_eq!(t.scroll_offset, 2);
+        let sel = t.selection.unwrap();
+        assert_eq!((sel.anchor_row, sel.end_row), (3, 0));
+        assert_eq!(t.display_cell(sel.anchor_row, 0).ch(), '5');
+        for _ in 0..4 {
+            t.copy_mode_move(-1, 0);
+        }
+        assert_eq!(t.selection.unwrap().anchor_row, 3, "anchor clamps to the last visible row");
     }
 
     #[test]
