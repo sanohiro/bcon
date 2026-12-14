@@ -4159,7 +4159,8 @@ mod animation_tests {
         let after = rss();
         term.end_search();
         let start = std::time::Instant::now();
-        term.resize(80, 37);
+        // Force reflow, not just a change to the trailing padding.
+        term.resize(20, 37);
         let resize = start.elapsed();
         let resized = rss();
         feed_output(&mut term, b"\x1b[3J");

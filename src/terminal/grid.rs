@@ -676,6 +676,44 @@ impl Row {
         Self { ascii: vec![b' '; cols], ..Self::default() }
     }
 
+    // Reflow works in cells, but keeping that representation in history
+    // would permanently expand every line after a single width change.
+    fn from_reflow(cells: Vec<Cell>) -> Self {
+        let mut row = Self::blank(cells.len());
+        let mut col = 0;
+        while col < cells.len() {
+            let c = &cells[col];
+            if c.hyperlink.is_some() || !matches!(c.width, 1 | 2) {
+                return Self::dense(cells);
+            }
+            if c.width == 1 && c.grapheme.len() == 1 && c.grapheme.is_ascii() {
+                let pen = Pen { fg: c.fg, bg: c.bg, attrs: c.attrs,
+                    underline_style: c.underline_style, underline_color: c.underline_color };
+                row.write_ascii(col, c.grapheme.as_bytes(), &pen);
+            } else {
+                let plain = |cell: &Cell| cell.fg == Color::Default && cell.bg == Color::Default
+                    && cell.underline_style == UnderlineStyle::None && cell.underline_color.is_none()
+                    && cell.hyperlink.is_none() && (cell.attrs - CellAttrs::IS_EMOJI).is_empty();
+                let tail = cells.get(col + 1).filter(|_| c.width == 2);
+                if !plain(c) || (c.width == 2 && !tail.is_some_and(|t|
+                    t.width == 0 && t.grapheme.is_empty() && plain(t))) {
+                    return Self::dense(cells);
+                }
+                if c.width == 2 && c.attrs.is_empty() && tail.is_some_and(|t| t.attrs.is_empty())
+                    && c.grapheme.chars().count() == 1 && (c.ch() as u32) <= 0xffff {
+                    row.ascii[col..col+2].copy_from_slice(&(c.ch() as u16).to_le_bytes());
+                    row.mark_wide(col, col+2);
+                } else {
+                    row.spans.push(Span::Symbol { start: col, text: c.grapheme.clone(), width: c.width,
+                        emoji: c.attrs.contains(CellAttrs::IS_EMOJI),
+                        tail_emoji: tail.is_some_and(|t| t.attrs.contains(CellAttrs::IS_EMOJI)) });
+                }
+            }
+            col += c.width as usize;
+        }
+        row
+    }
+
     fn dense(cells: Vec<Cell>) -> Self {
         Self { prompt: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
     }
@@ -2099,8 +2137,8 @@ impl Grid {
         // Combining Enclosing Keycap: combines with previous cell to form keycap emoji
         // Keycap sequence: digit/# + VS16 + U+20E3
         if ch == '\u{20E3}' {
-            self.combine_grapheme(ch);
             self.zwj_cursor = None;
+            if !self.combine_grapheme(ch) { return; }
             // Force IS_EMOJI on the combined cell and widen to 2 cells
             let Some((row, col)) = self.previous_cell() else {
                 return;
@@ -2197,6 +2235,7 @@ impl Grid {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
             *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
+            self.mark_dirty(self.cursor_row);
             self.soft_wrap();
         }
 
@@ -2553,6 +2592,7 @@ impl Grid {
 
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
+        if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
         if to_scrollback {
             // The history limit can be reduced after the grid is created.
             while self.scrollback.len() > self.max_scrollback {
@@ -2791,6 +2831,7 @@ impl Grid {
     /// Screen alignment pattern (DECALN, ESC # 8): fill the screen with
     /// 'E', reset the margins and home the cursor
     pub fn screen_alignment(&mut self) {
+        self.break_history_wrap();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.modes.origin_mode = false;
@@ -3574,13 +3615,9 @@ impl Grid {
     /// Calculates occupied cell count and moves cursor below image.
     /// Place an image onto the grid.
     ///
-    /// Returns the ids of any placements this call superseded. Currently that
-    /// happens for overlay-mode (`C=1`) placements that are fully covered by
-    /// the new one at the same z-index — `mpv --vo=kitty` streams identically
-    /// sized frames at the same cell position, so without this dedupe each
-    /// frame would leak a placement and its backing image, overwhelming the
-    /// registry and stalling PTY reads within seconds. Callers should drop
-    /// the returned ids from the image registry to free their texture data.
+    /// Return IDs whose last placement was covered at the same z-index.
+    /// Reclaim anonymous frames immediately, but keep named images available
+    /// for later placement until explicitly deleted or evicted.
     pub fn place_image(
         &mut self,
         id: u32,
@@ -4034,6 +4071,9 @@ impl Grid {
                     row.ascii.resize(new_cols, b' ');
                 } else {
                     row.resize(new_cols, Cell::default());
+                    if let Some(last) = row.last_mut().filter(|c| c.width == 2) {
+                        *last = Cell::empty();
+                    }
                 }
             }
             self.cols = new_cols;
@@ -4108,7 +4148,6 @@ impl Grid {
         }
         // 1. Collect all logical lines (scrollback + screen)
         //    A logical line = sequence of physical rows joined by wrapped flags
-        let logical_lines = self.collect_logical_lines();
         let history_len = self.scrollback.len();
         let oldest_line = self.scrollback_total.saturating_sub(history_len as u64);
 
@@ -4124,11 +4163,12 @@ impl Grid {
         let mut new_marks = [None; 4];
 
         // 2. Re-wrap each logical line to new_cols
-        let mut reflowed_rows: Vec<Vec<Cell>> = Vec::new();
+        let mut reflowed_rows = Vec::new();
+        let mut content_end = 0;
         let mut reflowed_wrapped: Vec<bool> = Vec::new();
         let mut prompts = VecDeque::new();
 
-        for logical in &logical_lines {
+        for logical in self.logical_lines() {
             let marked = if logical.start_row < history_len {
                 self.scrollback[logical.start_row].prompt
             } else {
@@ -4154,7 +4194,8 @@ impl Grid {
             }
 
             for (i, chunk) in chunks.into_iter().enumerate() {
-                reflowed_rows.push(chunk);
+                if row_content_len(&chunk) != 0 { content_end = reflowed_rows.len() + 1; }
+                reflowed_rows.push(Row::from_reflow(chunk));
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
         }
@@ -4166,8 +4207,7 @@ impl Grid {
         // narrower screen from pushing the text above into history, but
         // keep enough that history is not pulled back onto the screen (a
         // prompt at the top after `clear` stays there).
-        let keep = reflowed_rows.iter().rposition(|row| row_content_len(row) > 0)
-            .map_or(0, |last| last + 1)
+        let keep = content_end
             .max(new_cursor_row + 1)
             .max((old_top + new_rows).min(reflowed_rows.len()));
         reflowed_rows.truncate(keep);
@@ -4188,8 +4228,7 @@ impl Grid {
         self.scrollback_wrapped.clear();
         self.cells.clear();
         self.wrapped_lines.clear();
-        for (i, (row, wrapped)) in reflowed_rows.into_iter().zip(reflowed_wrapped).enumerate() {
-            let mut row = Row::dense(row);
+        for (i, (mut row, wrapped)) in reflowed_rows.into_iter().zip(reflowed_wrapped).enumerate() {
             if prompts.front() == Some(&i) {
                 row.prompt = true;
                 prompts.pop_front();
@@ -4225,29 +4264,27 @@ impl Grid {
         true
     }
 
-    /// Collect all lines (scrollback + screen) into logical lines.
+    /// Expand scrollback and screen one logical line at a time.
     /// Consecutive rows with wrapped=true are merged into one logical line.
-    fn collect_logical_lines(&self) -> Vec<LogicalLine> {
-        let mut result = Vec::new();
-        let mut current = LogicalLine { cells: Vec::new(), start_row: 0, row_offsets: Vec::new() };
-        let history = self.scrollback.iter().zip(&self.scrollback_wrapped)
-            .map(|(row, &wrapped)| (&row[..], wrapped));
-        let screen = (0..self.rows).map(|row| {
-            (self.screen_row(row), self.wrapped_lines.get(row).copied().unwrap_or(false))
-        });
-        for (abs_row, (row, wrapped)) in history.chain(screen).enumerate() {
-            current.row_offsets.push(current.cells.len());
-            extend_logical(&mut current.cells, row, wrapped);
-            if !wrapped {
-                let next = LogicalLine { cells: Vec::new(), start_row: abs_row + 1, row_offsets: Vec::new() };
-                result.push(std::mem::replace(&mut current, next));
+    fn logical_lines(&self) -> impl Iterator<Item = LogicalLine> + '_ {
+        let mut rows = self.scrollback.iter().zip(&self.scrollback_wrapped)
+            .chain(self.cells.iter().zip(&self.wrapped_lines)).enumerate().peekable();
+        std::iter::from_fn(move || {
+            let start_row = rows.peek()?.0;
+            let mut line = LogicalLine { cells: Vec::new(), start_row, row_offsets: Vec::new() };
+            for (_, (row, &wrapped)) in rows.by_ref() {
+                line.row_offsets.push(line.cells.len());
+                // A temporary expansion avoids populating the source OnceCell
+                // for every row while the new history is being built.
+                if let Some(cells) = row.cells.get() {
+                    extend_logical(&mut line.cells, cells, wrapped);
+                } else {
+                    extend_logical(&mut line.cells, &row.expand(), wrapped);
+                }
+                if !wrapped { break; }
             }
-        }
-        // The last line may end in a soft wrap
-        if !current.row_offsets.is_empty() {
-            result.push(current);
-        }
-        result
+            Some(line)
+        })
     }
 }
 
@@ -4336,6 +4373,7 @@ fn reflow_line(cells: &[Cell], new_cols: usize) -> (Vec<Vec<Cell>>, Vec<usize>) 
             // Write continuation cell
             let mut cont = Cell::default();
             cont.width = 0;
+            cont.grapheme = SmolStr::new_inline("");
             cont.fg = cell.fg;
             cont.bg = cell.bg;
             cont.attrs = cell.attrs;
@@ -4603,6 +4641,51 @@ mod tests {
                     format!("{:?}", dense.screen_row(i)), "screen at column {col}");
             }
         }
+    }
+
+    #[test]
+    fn resize_recompacts_history_and_clears_split_wide_cells() {
+        let mut g = Grid::new(10, 3);
+        for _ in 0..100 {
+            for ch in "12345日本".chars() { g.put_char(ch); }
+            g.carriage_return();
+            g.linefeed();
+        }
+        g.resize(7, 3);
+        assert!(g.scrollback.len() > 100);
+        assert!(g.scrollback.iter().all(|r| r.cells.get().is_none()));
+        g.enter_alternate_screen();
+        g.put_char('日');
+        g.resize(1, 3);
+        assert_eq!(g.cell(0, 0).width, 1);
+    }
+
+    #[test]
+    fn replacing_screen_top_breaks_history_continuation() {
+        for align in [true, false] {
+            let mut grid = Grid::new(3, 3);
+            for ch in "abcdefghij".chars() { grid.put_char(ch); }
+            assert!(grid.line_wrapped(0));
+            if align {
+                grid.screen_alignment();
+            } else {
+                grid.scroll_bottom = 1;
+                grid.scroll_up(1);
+            }
+            assert!(!grid.line_wrapped(0));
+        }
+    }
+
+    #[test]
+    fn wide_wrap_damages_source_and_failed_keycap_does_not_widen_space() {
+        let mut g = Grid::new(4, 3);
+        g.cursor_col = 1;
+        g.put_char('\u{20e3}');
+        assert_eq!(g.cell(0, 0).width, 1);
+        g.cursor_col = 3;
+        g.clear_dirty();
+        g.put_char('日');
+        assert!(g.is_row_dirty(0));
     }
 
     #[test]
