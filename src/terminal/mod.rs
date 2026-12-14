@@ -4849,6 +4849,13 @@ mod review_regression_tests {
         // that one back to i=2.
         feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
         assert!(t.grid.image_placements.is_empty());
+        // With the root still there, a loop through Q=0 does not orphan the
+        // chain, whatever order the placements are stored in.
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=2,P=1,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=2,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b[3;3H\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 3);
     }
 
     #[test]

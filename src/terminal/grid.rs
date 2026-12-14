@@ -3806,25 +3806,32 @@ impl Grid {
     /// is not relative. With Q=0 the parent is any placement of the image,
     /// so a chain may otherwise resolve to itself once its root is gone.
     fn anchored(&self, index: usize) -> bool {
-        // Chains are refused past depth 16 when placed; the visited path
-        // stops loops, the bound only caps the work.
-        let mut path = vec![index];
-        while path.len() <= 64 {
-            let p = &self.image_placements[*path.last().unwrap()];
+        // Depth-first over every placement that can be the parent. Chains
+        // are refused past depth 16 when placed; the path stops loops and
+        // the bound only caps the work.
+        fn walk(grid: &Grid, path: &mut Vec<usize>) -> bool {
+            let p = &grid.image_placements[*path.last().unwrap()];
             if p.parent_id == 0 {
                 return true;
             }
-            let (id, placement_id) = (p.parent_id, p.parent_placement_id);
-            let next = self.image_placements.iter().enumerate().position(|(i, q)| {
-                !path.contains(&i) && q.id == id && !q.is_virtual
-                    && (placement_id == 0 || q.placement_id == placement_id)
-            });
-            match next {
-                Some(i) => path.push(i),
-                None => return false,
+            if path.len() > 64 {
+                return false;
             }
+            let (id, placement_id) = (p.parent_id, p.parent_placement_id);
+            for (i, q) in grid.image_placements.iter().enumerate() {
+                if q.id == id && !q.is_virtual && (placement_id == 0 || q.placement_id == placement_id)
+                    && !path.contains(&i)
+                {
+                    path.push(i);
+                    if walk(grid, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+            }
+            false
         }
-        false
+        walk(self, &mut vec![index])
     }
 
     /// Remove relative placements whose parent is gone, and theirs.
