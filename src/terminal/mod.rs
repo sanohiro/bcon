@@ -2150,9 +2150,7 @@ impl Terminal {
                 self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
-                    let count = self.grid.image_placements.len();
-                    self.grid.image_placements.retain(|p| p.id != img_id);
-                    if self.grid.image_placements.len() != count {
+                    if self.grid.remove_image_placements(img_id) {
                         // Transmit-only places nothing in their stead.
                         self.grid.mark_images_dirty();
                     }
@@ -4158,6 +4156,19 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn replaced_or_resized_images_leave_no_main_screen_placements() {
+        let place = b"\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+        let mut t = term(20, 5, place);
+        feed(&mut t, b"\x1b[?1049h\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        assert!(t.grid.image_placements.is_empty(), "replacing an image removes all its placements");
+        feed(&mut t, place);
+        feed(&mut t, b"\x1b[?1049h");
+        t.resize(30, 6);
+        feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
+        assert!(t.grid.image_placements.is_empty(), "resize drops saved placements");
     }
 
     #[test]

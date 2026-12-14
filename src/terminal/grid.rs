@@ -3853,6 +3853,17 @@ impl Grid {
         superseded
     }
 
+    /// Remove every placement of image `id` on both screens. Returns
+    /// whether the visible screen changed.
+    pub fn remove_image_placements(&mut self, id: u32) -> bool {
+        if let Some(alt) = &mut self.alternate_screen {
+            alt.image_placements.retain(|p| p.id != id);
+        }
+        let count = self.image_placements.len();
+        self.image_placements.retain(|p| p.id != id);
+        self.image_placements.len() != count
+    }
+
     /// Add a placement, dropping the oldest beyond `MAX_IMAGE_PLACEMENTS`.
     pub fn push_placement(&mut self, placement: ImagePlacement) {
         if self.image_placements.len() >= MAX_IMAGE_PLACEMENTS {
@@ -3959,8 +3970,12 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bottom = new_rows.saturating_sub(1);
 
-        // Clear image placements
+        // Clear image placements, including the saved main screen's: the
+        // terminal drops its images on resize.
         self.image_placements.clear();
+        if let Some(alt) = &mut self.alternate_screen {
+            alt.image_placements.clear();
+        }
 
         // Clear row pool if column count changed (old rows have wrong size)
         if new_cols != old_cols {
