@@ -3821,31 +3821,32 @@ impl Grid {
 
     /// Which placements lead to a placement that is not relative. With Q=0
     /// the parent is any placement of the image, so a chain may otherwise
-    /// resolve to itself once its root is gone. Grows the anchored set from
-    /// the roots, so each pass is linear in the parent candidates.
+    /// resolve to itself once its root is gone. A breadth-first walk down
+    /// from the roots visits each placement once.
     fn anchored_placements(&self) -> Vec<bool> {
         let placements = &self.image_placements;
-        let mut anchored: Vec<bool> = placements.iter().map(|p| p.parent_id == 0).collect();
-        loop {
-            let mut grew = false;
-            for i in 0..placements.len() {
-                if anchored[i] {
-                    continue;
-                }
-                let p = &placements[i];
-                let has_anchored_parent = placements.iter().enumerate().any(|(j, q)| {
-                    anchored[j] && j != i && q.id == p.parent_id && !q.is_virtual
-                        && (p.parent_placement_id == 0 || q.placement_id == p.parent_placement_id)
-                });
-                if has_anchored_parent {
-                    anchored[i] = true;
-                    grew = true;
-                }
-            }
-            if !grew {
-                return anchored;
+        let mut children: std::collections::HashMap<u32, Vec<usize>> = Default::default();
+        for (i, p) in placements.iter().enumerate() {
+            if p.parent_id != 0 {
+                children.entry(p.parent_id).or_default().push(i);
             }
         }
+        let mut anchored: Vec<bool> = placements.iter().map(|p| p.parent_id == 0).collect();
+        let mut queue: std::collections::VecDeque<usize> = (0..placements.len()).filter(|&i| anchored[i]).collect();
+        while let Some(i) = queue.pop_front() {
+            let parent = &placements[i];
+            if parent.is_virtual {
+                continue;
+            }
+            for &c in children.get(&parent.id).map_or(&[][..], Vec::as_slice) {
+                let ppid = placements[c].parent_placement_id;
+                if !anchored[c] && (ppid == 0 || ppid == parent.placement_id) {
+                    anchored[c] = true;
+                    queue.push_back(c);
+                }
+            }
+        }
+        anchored
     }
 
     /// Remove relative placements whose parent is gone, and theirs.

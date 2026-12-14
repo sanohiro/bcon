@@ -4906,6 +4906,29 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn long_relative_chains_stored_child_first_stay_anchored() {
+        let n = 200;
+        // Distinct cells, so no placement covers (and replaces) another.
+        let mut t = term(250, 10, b"");
+        let mut seq = Vec::new();
+        for k in 1..=n {
+            seq.extend(format!("\x1b[1;{k}H\x1b_Ga=t,i={k},f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i={k},p=1,C=1,q=2\x1b\\").bytes());
+        }
+        for k in (2..=n).rev() {
+            seq.extend(format!("\x1b_Ga=p,i={k},p=2,P={},V=1,q=2\x1b\\", k - 1).bytes());
+        }
+        for k in 2..=n {
+            seq.extend(format!("\x1b_Ga=d,d=i,i={k},p=1,q=2\x1b\\").bytes());
+        }
+        let started = std::time::Instant::now();
+        for chunk in seq.chunks(32 * 1024) {
+            feed(&mut t, chunk);
+        }
+        assert_eq!(t.grid.image_placements.len(), n);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn relative_chains_have_a_depth_limit() {
         let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
         // 16 links are allowed, the 17th is refused.
