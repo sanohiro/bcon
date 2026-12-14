@@ -400,6 +400,10 @@ impl SixelDecoder {
     /// Ensure image size
     #[inline(always)]
     fn ensure_size(&mut self, new_w: u32, new_h: u32) {
+        self.ensure_size_with_limit(new_w, new_h, MAX_PIXEL_BUFFER_SIZE / 4);
+    }
+
+    fn ensure_size_with_limit(&mut self, new_w: u32, new_h: u32, max_pixels: usize) {
         let needed_w = self.used_w.max(new_w).min(MAX_IMAGE_DIMENSION);
         if new_w <= self.width && new_h <= self.height {
             self.used_w = needed_w;
@@ -411,7 +415,7 @@ impl SixelDecoder {
         // the byte cap at the current height, and is dropped again when the
         // height grows, so it never makes an otherwise valid image too big.
         let target_h = new_h.max(self.height).min(MAX_IMAGE_DIMENSION);
-        let max_w = (MAX_PIXEL_BUFFER_SIZE / 4 / target_h.max(1) as usize)
+        let max_w = (max_pixels / target_h.max(1) as usize)
             .min(MAX_IMAGE_DIMENSION as usize) as u32;
         if needed_w > max_w {
             warn!(
@@ -421,7 +425,10 @@ impl SixelDecoder {
             return;
         }
         let padded = if new_w > self.width { self.width.saturating_mul(2) } else { self.width };
-        let target_w = padded.max(needed_w).min(max_w);
+        // Once height exhausts the budget, shed all padding at once.
+        // Clamping the old stride to max_w would copy the entire image
+        // again for every subsequent six-pixel band.
+        let target_w = if self.width > max_w { needed_w } else { padded.max(needed_w).min(max_w) };
         self.used_w = needed_w;
 
         if self.width == target_w {
@@ -654,6 +661,23 @@ mod tests {
         assert_eq!(&img.data[0..4], &[255, 0, 0, 255]);
         // Second column is blue
         assert_eq!(&img.data[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn tall_image_drops_stride_padding_once() {
+        let mut d = SixelDecoder::new();
+        // Use a small pixel budget to cross the stride limit in a few bands.
+        d.ensure_size_with_limit(32, 6, 4096);
+        d.ensure_size_with_limit(33, 6, 4096);
+        assert_eq!(d.width, 64);
+        d.pixels[5 * 64 + 32] = 7;
+        let before = d.reallocs;
+        for height in (12..=120).step_by(6) {
+            d.ensure_size_with_limit(33, height, 4096);
+        }
+        assert_eq!(d.reallocs - before, 1);
+        assert_eq!(d.height, 120);
+        assert_eq!(d.pixels[5 * d.width as usize + 32], 7);
     }
 
     #[test]
