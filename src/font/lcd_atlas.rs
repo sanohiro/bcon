@@ -948,11 +948,13 @@ impl LcdGlyphAtlas {
             warn!("FreeType size change failed");
             return (self.cell_width, self.cell_height);
         }
-        if let Some(ref mut symbols) = self.font_symbols {
-            let _ = symbols.set_size(new_size_u32);
-        }
-        if let Some(ref mut cjk) = self.font_cjk {
-            let _ = cjk.set_size(new_size_u32);
+        // A font stuck at the old size would no longer fit the cells; drop it
+        // as with the fallbacks below.
+        for (name, font) in [("symbols", &mut self.font_symbols), ("CJK", &mut self.font_cjk)] {
+            if font.as_mut().is_some_and(|f| f.set_size(new_size_u32).is_err()) {
+                warn!("Dropping {name} font: size {new_size_u32} not available");
+                *font = None;
+            }
         }
 
         self.font_fallbacks
