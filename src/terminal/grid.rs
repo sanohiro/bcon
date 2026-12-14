@@ -3809,54 +3809,49 @@ impl Grid {
         self.mark_all_dirty();
     }
 
-    /// Whether the relative placement at `index` leads to a placement that
-    /// is not relative. With Q=0 the parent is any placement of the image,
-    /// so a chain may otherwise resolve to itself once its root is gone.
-    fn anchored(&self, index: usize) -> bool {
-        // Depth-first over every placement that can be the parent. Chains
-        // are refused past depth 16 when placed; the path stops loops and
-        // the bound only caps the work.
-        fn walk(grid: &Grid, path: &mut Vec<usize>) -> bool {
-            let p = &grid.image_placements[*path.last().unwrap()];
-            if p.parent_id == 0 {
-                return true;
-            }
-            if path.len() > 64 {
-                return false;
-            }
-            let (id, placement_id) = (p.parent_id, p.parent_placement_id);
-            for (i, q) in grid.image_placements.iter().enumerate() {
-                if q.id == id && !q.is_virtual && (placement_id == 0 || q.placement_id == placement_id)
-                    && !path.contains(&i)
-                {
-                    path.push(i);
-                    if walk(grid, path) {
-                        return true;
-                    }
-                    path.pop();
+    /// Which placements lead to a placement that is not relative. With Q=0
+    /// the parent is any placement of the image, so a chain may otherwise
+    /// resolve to itself once its root is gone. Grows the anchored set from
+    /// the roots, so each pass is linear in the parent candidates.
+    fn anchored_placements(&self) -> Vec<bool> {
+        let placements = &self.image_placements;
+        let mut anchored: Vec<bool> = placements.iter().map(|p| p.parent_id == 0).collect();
+        loop {
+            let mut grew = false;
+            for i in 0..placements.len() {
+                if anchored[i] {
+                    continue;
+                }
+                let p = &placements[i];
+                let has_anchored_parent = placements.iter().enumerate().any(|(j, q)| {
+                    anchored[j] && j != i && q.id == p.parent_id && !q.is_virtual
+                        && (p.parent_placement_id == 0 || q.placement_id == p.parent_placement_id)
+                });
+                if has_anchored_parent {
+                    anchored[i] = true;
+                    grew = true;
                 }
             }
-            false
+            if !grew {
+                return anchored;
+            }
         }
-        walk(self, &mut vec![index])
     }
 
     /// Remove relative placements whose parent is gone, and theirs.
     /// Returns whether any were removed.
     pub fn remove_orphaned_placements(&mut self) -> bool {
-        let mut removed_any = false;
-        loop {
-            let orphans: Vec<usize> = (0..self.image_placements.len())
-                .filter(|&i| self.image_placements[i].parent_id != 0 && !self.anchored(i))
-                .collect();
-            if orphans.is_empty() {
-                return removed_any;
-            }
-            removed_any = true;
-            for i in orphans.into_iter().rev() {
-                self.image_placements.remove(i);
-            }
+        if self.image_placements.iter().all(|p| p.parent_id == 0) {
+            return false;
         }
+        let anchored = self.anchored_placements();
+        let mut index = 0;
+        let before = self.image_placements.len();
+        self.image_placements.retain(|_| {
+            index += 1;
+            anchored[index - 1]
+        });
+        self.image_placements.len() != before
     }
 
     /// Place a decoded sixel image. With DECSDM (?80) it goes to the

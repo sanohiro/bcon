@@ -4872,6 +4872,24 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn rootless_relative_graphs_are_removed_quickly() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        for image in 2..=17 {
+            let mut seq = format!("\x1b_Ga=t,i={image},f=24,s=1,v=1,q=2;/wAA\x1b\\").into_bytes();
+            for _ in 0..4 {
+                seq.extend(format!("\x1b_Ga=p,i={image},P={},q=2\x1b\\", image - 1).bytes());
+            }
+            feed(&mut t, &seq);
+        }
+        assert_eq!(t.grid.image_placements.len(), 65);
+        let started = std::time::Instant::now();
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
     fn relative_chains_have_a_depth_limit() {
         let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
         // 16 links are allowed, the 17th is refused.
