@@ -426,6 +426,8 @@ impl TerminalImage {
             && (self.loop_count <= 1 || self.current_loop < self.loop_count - 1)
             && !(self.animation_state == AnimationState::Loading
                 && self.current_frame + 1 >= self.total_frames())
+            // With every frame gapless each tick would land on the same frame.
+            && (self.root_gap > 0 || self.frames.iter().any(|frame| frame.gap > 0))
     }
 
     #[cfg(test)]
@@ -744,8 +746,10 @@ impl ImageRegistry {
     }
 
     /// Mutable iterator over all images
+    /// Next frame time of an animation that is placed somewhere. Unplaced
+    /// images keep their data but need no timer.
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
-        self.images.values().filter(|i| i.is_animating())
+        self.images.values().filter(|i| i.is_animating() && self.placed.contains(&i.id))
             .map(|i| i.last_frame_time + std::time::Duration::from_millis(u64::from(i.current_gap().max(1)))).min()
     }
 
@@ -3598,9 +3602,20 @@ mod animation_tests {
         // A gapless root (the default) is skipped too.
         let mut image = animated(&[0, 10, 10], 0, AnimationState::Running);
         assert_eq!(run(&mut image, 3), [1, 2, 1]);
-        // All gapless: still terminates.
+        // All gapless: nothing to animate, so no timer and no redraws.
         let mut image = animated(&[0, 0], 0, AnimationState::Running);
-        run(&mut image, 3);
+        assert!(run(&mut image, 3).is_empty());
+        assert!(!image.is_animating());
+    }
+
+    #[test]
+    fn unplaced_animations_set_no_deadline() {
+        let mut images = ImageRegistry::new();
+        images.insert(animated(&[10, 10], 0, AnimationState::Running));
+        let id = images.values_mut().next().unwrap().id;
+        assert!(images.animation_deadline().is_none());
+        images.sync_placements([id].into());
+        assert!(images.animation_deadline().is_some());
     }
 
     fn feed_output(term: &mut Terminal, bytes: &[u8]) {
