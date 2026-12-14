@@ -6,6 +6,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use drm::control::{connector, crtc, framebuffer, Device as ControlDevice, Mode};
+use std::os::fd::AsRawFd;
 use log::{debug, info};
 
 use super::device::Device;
@@ -195,20 +196,20 @@ fn get_connector_edid(device: &Device, connector: connector::Handle) -> Result<V
 
 /// DRM framebuffer management
 pub struct DrmFramebuffer {
-    device_fd: std::os::unix::io::RawFd,
+    device_fd: std::fs::File,
     fb: framebuffer::Handle,
     alpha: std::cell::Cell<Option<framebuffer::Handle>>,
 }
 
 impl DrmFramebuffer {
     pub(super) fn from_dumb(device: &Device, buffer: &drm::control::dumbbuffer::DumbBuffer) -> Result<Self> {
-        Ok(Self { device_fd: device.as_raw_fd(), fb: device.add_framebuffer(buffer, 24, 32)?, alpha: std::cell::Cell::new(None) })
+        Ok(Self { device_fd: device.dup_fd()?, fb: device.add_framebuffer(buffer, 24, 32)?, alpha: std::cell::Cell::new(None) })
     }
 
     /// Create framebuffer from GBM BO
     pub fn from_bo<T>(device: &Device, bo: &gbm::BufferObject<T>) -> Result<Self> {
         Ok(Self {
-            device_fd: device.as_raw_fd(),
+            device_fd: device.dup_fd()?,
             fb: Self::register(device, bo, 24)?,
             alpha: std::cell::Cell::new(None),
         })
@@ -283,7 +284,7 @@ impl Drop for DrmFramebuffer {
             let mut fb_id = u32::from(handle);
             // SAFETY: RMFB reads one live framebuffer ID during the ioctl.
             unsafe {
-                libc::ioctl(self.device_fd, DRM_IOCTL_MODE_RMFB, &mut fb_id as *mut _);
+                libc::ioctl(self.device_fd.as_raw_fd(), DRM_IOCTL_MODE_RMFB, &mut fb_id as *mut _);
             }
         }
     }

@@ -8,6 +8,7 @@
 
 use drm::control::crtc;
 use drm::Device as DrmDevice;
+use std::os::fd::AsRawFd;
 use log::{info, warn};
 use super::device::Device;
 
@@ -103,7 +104,7 @@ const DEFAULT_CURSOR_SIZE: u32 = 64;
 pub struct HardwareCursor {
     handle: u32,
     size: u32,
-    device_fd: i32,
+    device_fd: std::fs::File,
     crtc_id: u32,
     /// Hotspot offset (center of crosshair cursor)
     hotspot: i32,
@@ -120,7 +121,8 @@ impl HardwareCursor {
                 .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_CURSOR_SIZE))
             .min().unwrap_or(DEFAULT_CURSOR_SIZE).min(256);
 
-        let fd = device.as_raw_fd();
+        let device_fd = device.dup_fd().ok()?;
+        let fd = device_fd.as_raw_fd();
         let crtc_id: u32 = From::from(crtc_handle);
 
         // Create dumb buffer for cursor (ARGB8888)
@@ -232,7 +234,7 @@ impl HardwareCursor {
         Some(Self {
             handle: create.handle,
             size,
-            device_fd: fd,
+            device_fd,
             crtc_id,
             hotspot,
         })
@@ -257,7 +259,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR,
                 &mut cursor as *mut _,
             );
@@ -277,7 +279,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR,
                 &mut cursor as *mut _,
             );
@@ -300,7 +302,7 @@ impl HardwareCursor {
         };
         unsafe {
             libc::ioctl(
-                self.device_fd,
+                self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR2,
                 &mut cursor2 as *mut _,
             );
@@ -312,7 +314,7 @@ impl Drop for HardwareCursor {
     fn drop(&mut self) {
         // Hide cursor before destroying the buffer
         self.hide();
-        destroy_dumb(self.device_fd, self.handle);
+        destroy_dumb(self.device_fd.as_raw_fd(), self.handle);
     }
 }
 

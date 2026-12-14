@@ -1811,6 +1811,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         info!("Config hot-reload enabled");
     }
 
+    // Initialize DRM hotplug monitor (Linux only)
+    #[cfg(target_os = "linux")]
+    let mut hotplug_monitor = match drm::HotplugMonitor::new() {
+        Ok(m) => Some(m),
+        Err(e) => {
+            info!("Hotplug monitor unavailable: {}", e);
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let mut last_connector_snapshot =
+        drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
+
     // Detect display configuration (prefer external monitors if configured)
     let mut display_config =
         drm::DisplayConfig::detect_with_preference(&drm_device, cfg.display.prefer_external)
@@ -1824,19 +1837,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         display_config.is_external(&drm_device),
         display_config.rotation,
     );
-
-    // Initialize DRM hotplug monitor (Linux only)
-    #[cfg(target_os = "linux")]
-    let mut hotplug_monitor = match drm::HotplugMonitor::new() {
-        Ok(m) => Some(m),
-        Err(e) => {
-            info!("Hotplug monitor unavailable: {}", e);
-            None
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let mut last_connector_snapshot =
-        drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
 
     startup.mark("display");
     // Load font (supports both file paths and font family names via fontconfig)
@@ -2139,11 +2139,33 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Save original CRTC settings (restore on exit)
     // Note: This may fail if we don't have DRM master, but that's OK
-    let mut saved_crtcs: Vec<_> = drm::SavedCrtc::save(&drm_device, &display_config).into_iter().collect();
+    struct DisplayRestore<'a> {
+        device: &'a drm::Device,
+        saved: Vec<drm::SavedCrtc>,
+        scanout: drm::scanout::Scanout,
+        master: bool,
+    }
+    impl Drop for DisplayRestore<'_> {
+        fn drop(&mut self) {
+            if self.master {
+                self.scanout.reset(self.device);
+                for crtc in self.saved.iter().rev() {
+                    if let Err(e) = crtc.restore(self.device) { warn!("{e}"); }
+                }
+            }
+        }
+    }
+    let mut restore = DisplayRestore {
+        device: &drm_device,
+        saved: drm::SavedCrtc::save(&drm_device, &display_config).into_iter().collect(),
+        scanout: drm::scanout::Scanout::new(),
+        master: false,
+    };
+    let saved_crtcs = &mut restore.saved;
 
     startup.mark("egl");
     // Render first frame and set mode (only if we have DRM master).
-    let mut scanout = drm::scanout::Scanout::new();
+    let scanout = &mut restore.scanout;
 
     // With libseat, DRM master is managed by the seat daemon - skip set_master()/drop_master().
     let seatd_manages_drm = use_seatd;
@@ -2164,6 +2186,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             let bo = gbm_surface.lock_front_buffer()?;
             let frame = drm::scanout::Frame::new(&drm_device, bo)?;
+            restore.master = true;
             scanout.present(&drm_device, &display_config, frame)?;
             info!("Phase 1 initialization complete");
             info!("Phase 1 complete (display active)");
@@ -2424,7 +2447,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut pending_ime: Option<(pane::PaneId, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
 
     // DRM master state (for VT switching)
-    let mut drm_master_held = initial_drm_master;
     let mut next_master_retry = Instant::now();
     let mut cursor_restore_pending = !initial_drm_master;
     let mut present_retry = None;
@@ -2522,6 +2544,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            // Enable can precede the kernel VT update. The seat need not
+            // generate another event when the target VT becomes visible.
+            if seat_events.is_empty() && !restore.master && Instant::now() >= next_master_retry
+                && seat_session.borrow().is_active() && target_vt.is_none_or(drm::is_vt_active)
+            {
+                seat_events.push(session::SessionEvent::Enable);
+            }
             for event in seat_events {
                 match event {
                     session::SessionEvent::Disable { needs_ack } => {
@@ -2548,13 +2577,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         // Drop DRM master on Disable so other VTs (e.g., getty@tty1) can render.
                         // With libseat, master is managed by the seat daemon automatically.
-                        if drm_master_held { scanout.reset(&drm_device); }
-                        if drm_master_held && !seatd_manages_drm {
+                        if restore.master { scanout.reset(&drm_device); }
+                        if restore.master && !seatd_manages_drm {
                             if let Err(e) = drm_device.drop_master() {
                                 log::warn!("Failed to drop DRM master: {}", e);
                             }
                         }
-                        drm_master_held = false;
+                        restore.master = false;
                         if needs_ack { seat_session.borrow_mut().ack_disable(); }
                     }
                     session::SessionEvent::Enable => {
@@ -2581,7 +2610,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if !vt_active {
                             // Keep input suspended until we're actually active.
                             // Do not hold DRM master or modeset while inactive.
-                            drm_master_held = false;
+                            restore.master = false;
                             if !seatd_manages_drm {
                                 if let Err(e) = drm_device.drop_master() {
                                     log::debug!("Failed to drop DRM master: {}", e);
@@ -2595,7 +2624,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             evdev.resume();
                         }
 
-                        if !drm_master_held {
+                        if !restore.master {
                             if seatd_manages_drm {
                                 // libseat manages DRM master - just mark as held.
                                 info!("libseat: session active, DRM master assumed");
@@ -2603,12 +2632,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Acquire DRM master only when VT is foreground.
                                 if let Err(e) = drm_device.set_master() {
                                     log::warn!("Failed to acquire DRM master: {}", e);
-                                    drm_master_held = false;
+                                    restore.master = false;
                                     continue;
                                 }
                             }
                         }
-                        drm_master_held = true;
+                        restore.master = true;
                         cursor_restore_pending = true;
                         needs_redraw = true;
 
@@ -2656,8 +2685,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             evdev.suspend();
                         }
 
-                        if drm_master_held { scanout.reset(&drm_device); }
-                        if drm_master_held {
+                        if restore.master { scanout.reset(&drm_device); }
+                        if restore.master {
                             if let Err(e) = drm_device.drop_master() {
                                 warn!("Cannot release DRM master: {e}");
                                 vt_switcher.refuse_release();
@@ -2665,7 +2694,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let _ = term.send_focus_event(true);
                                 continue;
                             }
-                            drm_master_held = false;
+                            restore.master = false;
                         }
                         // Acknowledge release - this allows the VT switch to proceed.
                         if let Err(e) = vt_switcher.ack_release() {
@@ -2681,11 +2710,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             evdev.resume();
                         }
 
-                        if !drm_master_held {
+                        if !restore.master {
                             if let Err(e) = drm_device.set_master() {
                                 log::warn!("Failed to acquire DRM master: {}", e);
                             } else {
-                                drm_master_held = true;
+                                restore.master = true;
                                 cursor_restore_pending = true;
                                 needs_redraw = true;
                                 // Restore hardware cursor after VT switch
@@ -2752,12 +2781,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             continue 'main_loop;
         }
         // Skip most processing if we don't have DRM master (VT switched away)
-        if !drm_master_held {
+        if !restore.master {
             if Instant::now() >= next_master_retry {
                 next_master_retry = Instant::now() + Duration::from_millis(250);
                 if vt_switcher.as_ref().is_some_and(|vt| vt.is_focused()) {
                     if drm_device.set_master().is_ok() {
-                        drm_master_held = true;
+                        restore.master = true;
                         scanout.require_modeset();
                         cursor_restore_pending = true;
                         if let Some(evdev) = &mut evdev_keyboard { evdev.resume(); }
@@ -2949,7 +2978,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                                     cursor.move_to(x, y);
                                                 }
                                             }
-                                            if drm_master_held { scanout.reset(&drm_device); }
+                                            if restore.master { scanout.reset(&drm_device); }
                                             display_config = new_config;
                                             scanout.require_modeset();
                                             info!("Display switch scheduled (will apply on next frame)");
@@ -4276,7 +4305,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Overlap a large image upload with the previous flip. Only a
         // complete, single-image frame is stable until the next draw.
-        if scanout.deadline().is_some() && drm_master_held && visible_changed
+        if scanout.deadline().is_some() && restore.master && visible_changed
             && !had_input && present_retry.is_none() && tab_mgr.active_tab().pane_count() == 1
         {
             let pane = tab_mgr.active_tab_mut().active_pane_mut();
@@ -4391,7 +4420,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut reuse_video = None;
         let mut video = if tab_mgr.active_tab().pane_count() == 1 && tab_mgr.tab_count() == 1
             && hw_cursor.is_some() && !notification_panel_open
-            && drm_master_held && screenshot_request.is_none() && preedit.is_empty()
+            && restore.master && screenshot_request.is_none() && preedit.is_empty()
             && candidate_state.is_none() && toast_notifications.is_empty() && bell_flash_until.is_none()
         {
             drm::video::candidate(term, &display_config, (margin_x, margin_y), (cell_w, cell_h))
@@ -4464,7 +4493,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // (including its cursor) is the sole changing part of the scene.
         // Every buffer in the age interval must have this same signature.
         let preview = if direct_frame && promoted.is_none() && display_config.rotation == 0
-            && !grid.image_placements.is_empty() && hw_cursor.is_some() && drm_master_held
+            && !grid.image_placements.is_empty() && hw_cursor.is_some() && restore.master
             && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
@@ -7507,7 +7536,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Buffer swap (skip during Synchronized Update mode or when VT switched away)
         // CSI ? 2026 h starts buffering, CSI ? 2026 l displays all at once
-        if (multi_pane || !term.is_synchronized_update()) && drm_master_held {
+        if (multi_pane || !term.is_synchronized_update()) && restore.master {
             // Safety: avoid modesetting when our VT isn't actually active.
             // This prevents stealing the visible console (e.g., tty1 getty).
             if let Some(switcher) = &vt_switcher {
@@ -7614,19 +7643,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Restore previous mode
     drop(hw_cursor);
-    if drm_master_held {
+    if restore.master {
         if let Some(deadline) = scanout.deadline() {
             wait_for_activity(&mut [read_pollfd(drm_device.as_raw_fd())], deadline);
             scanout.dispatch(&drm_device, &display_config, || false);
         }
-        scanout.reset(&drm_device);
-        for crtc in saved_crtcs.iter().rev() {
-            if let Err(e) = crtc.restore(&drm_device) { warn!("{e}"); }
-        }
     }
-
-
-    drop(scanout);
+    drop(restore);
     info!("bcon terminated");
     Ok(())
 }

@@ -59,6 +59,7 @@ impl LibinputInterface for InputInterface {
 /// LibinputInterface implementation using libseat for device access
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 struct SeatInputInterface {
+    closes: std::sync::mpsc::Sender<OwnedFd>,
     session: Rc<RefCell<SeatSession>>,
 }
 
@@ -84,7 +85,12 @@ impl LibinputInterface for SeatInputInterface {
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
-        self.session.borrow_mut().close_device(fd);
+        if let Ok(mut session) = self.session.try_borrow_mut() {
+            session.close_device(fd);
+        } else {
+            // Keep the consumer FD alive until dispatch can release it.
+            let _ = self.closes.send(fd);
+        }
     }
 }
 
@@ -473,6 +479,7 @@ impl EvdevKeyboard {
         // automatically after startup. Device enumeration happens via
         // DeviceEvent::Added in process_raw_events.
         let interface = SeatInputInterface {
+            closes: session.borrow().close_queue(),
             session: session.clone(),
         };
         let mut input = Libinput::new_with_udev(interface);

@@ -454,7 +454,8 @@ impl Scanout {
             }
             if set_crtc(device, config, pending.frame.fb).is_ok() {
                 self.retire();
-                self.modeset = false;
+                // A timeout may retire a pre-reset flip. Keep any outstanding
+                // modeset request so present() rediscovers atomic planes.
             }
         }
     }

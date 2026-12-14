@@ -101,7 +101,7 @@ pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<Con
 
     let mut snapshots = Vec::new();
     for &handle in resources.connectors() {
-        if let Ok(info) = device.get_connector(handle, false) {
+        if let Ok(info) = device.get_connector(handle, true) {
             snapshots.push(ConnectorSnapshot::from_info(handle, &info));
         }
     }
