@@ -1088,8 +1088,14 @@ impl Terminal {
         // Reset scroll offset
         self.scroll_offset = 0;
 
-        // Clear selection
+        // Clear selection. Reflow renumbers history lines, so a copy-mode
+        // anchor no longer names its line.
         self.selection = None;
+        if let Some(cm) = &mut self.copy_mode {
+            cm.selecting = false;
+            cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
+            cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+        }
 
         // Resize PTY last — sends SIGWINCH to child, which may
         // immediately send a new Kitty image at the new dimensions
@@ -2535,10 +2541,25 @@ impl Terminal {
 
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
-        let sel = match &self.selection {
-            Some(s) => s,
-            None => return String::new(),
-        };
+        let Some(sel) = &self.selection else { return String::new() };
+        self.selection_text(sel, self.grid.scrollback_len() - self.scroll_offset)
+    }
+
+    /// Cell on `line`, counted from the oldest history row through the
+    /// live screen.
+    fn line_cell(&self, line: usize, col: usize) -> &Cell {
+        let history = self.grid.scrollback_len();
+        if line < history {
+            self.grid.history_cell(line, col).unwrap_or_else(|| Cell::empty_ref())
+        } else if line - history < self.grid.rows() {
+            self.grid.cell(line - history, col)
+        } else {
+            Cell::empty_ref()
+        }
+    }
+
+    /// Text of `sel`, whose rows count from line `first_line`.
+    fn selection_text(&self, sel: &Selection, first_line: usize) -> String {
         let (sr, sc, er, ec) = sel.normalized();
         let mut result = String::new();
         let cols = self.grid.cols();
@@ -2547,7 +2568,7 @@ impl Terminal {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
             for col in col_start..col_end {
-                let cell = self.display_cell(row, col);
+                let cell = self.line_cell(first_line + row, col);
                 if cell.width == 0 {
                     continue; // Wide character continuation cell
                 }
@@ -3377,7 +3398,26 @@ impl Terminal {
 
     /// Copy mode: yank selection and exit
     pub fn copy_mode_yank(&mut self) {
-        self.copy_selection();
+        // Copy from the absolute anchor: the visible selection is clamped to
+        // the screen when the anchor has scrolled out of view.
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
+            let history = self.grid.scrollback_len();
+            let oldest = self.grid.scrollback_total() - history as u64;
+            let (anchor_row, anchor_col) = match cm.anchor_row.checked_sub(oldest) {
+                Some(line) => (line as usize, cm.anchor_col),
+                None => (0, 0),
+            };
+            let sel = Selection {
+                anchor_row,
+                anchor_col,
+                end_row: history - self.scroll_offset + cm.cursor_row,
+                end_col: cm.cursor_col,
+            };
+            let text = self.selection_text(&sel, 0);
+            if !text.is_empty() {
+                self.set_clipboard(&text);
+            }
+        }
         self.exit_copy_mode();
     }
 
@@ -4220,6 +4260,20 @@ mod review_regression_tests {
             t.copy_mode_move(-1, 0);
         }
         assert_eq!(t.selection.unwrap().anchor_row, 3, "anchor clamps to the last visible row");
+        t.copy_mode_yank();
+        // From column 1 of line "0" (the cursor) to the anchor on line "5".
+        assert_eq!(t.clipboard.read().unwrap(), "\n1\n2\n3\n4\n5");
+    }
+
+    #[test]
+    fn resize_ends_a_copy_mode_selection() {
+        let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3");
+        t.enter_copy_mode();
+        t.copy_mode_toggle_selection();
+        t.resize(10, 2);
+        let cm = t.copy_mode.as_ref().unwrap();
+        assert!(!cm.selecting);
+        assert_eq!(cm.cursor_row, 1);
     }
 
     #[test]
