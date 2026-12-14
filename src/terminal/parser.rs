@@ -725,7 +725,7 @@ impl<'a> Perform for Performer<'a> {
                     self.handle_decrqss(&buffer);
                 }
                 DcsHandler::Sixel(decoder) => {
-                    let id = self.images.next_id;
+                    let id = self.images.unnamed_id();
                     if let Some(sixel_img) = decoder.finish(id) {
                         info!(
                             "Sixel image decode complete: {}x{} (id={})",

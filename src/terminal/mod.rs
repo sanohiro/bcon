@@ -478,6 +478,9 @@ impl TerminalImage {
 /// Maximum total image memory (512MB)
 const MAX_TOTAL_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 
+/// Unnamed images take IDs from here up, apart from the IDs clients pick.
+const UNNAMED_IDS_START: u32 = 0xF000_0000;
+
 /// Maximum number of images in registry
 const MAX_IMAGE_COUNT: usize = 256;
 
@@ -485,8 +488,11 @@ const MAX_IMAGE_COUNT: usize = 256;
 pub struct ImageRegistry {
     /// Image map (ID -> TerminalImage)
     images: HashMap<u32, TerminalImage>,
-    /// Next ID to assign
+    /// Next ID to assign to an image created with only a number (I=)
     pub next_id: u32,
+    /// Next ID for an unnamed image, counting down from the top of the ID
+    /// space so that clients choosing their own small IDs never hit one.
+    next_unnamed: u32,
     /// Total tracked image memory in bytes
     total_bytes: usize,
     /// Images no client can name again (Sixel, Kitty without i=/I=).
@@ -520,6 +526,7 @@ impl ImageRegistry {
         Self {
             images: HashMap::new(),
             next_id: 1,
+            next_unnamed: u32::MAX,
             total_bytes: 0,
             unnamed: Default::default(),
             video_spare: Vec::new(),
@@ -562,13 +569,24 @@ impl ImageRegistry {
 
         self.total_bytes += new_size;
         self.images.insert(id, image);
-        if id >= self.next_id {
+        if id >= self.next_id && id < UNNAMED_IDS_START {
             self.next_id = id.wrapping_add(1).max(1);
             while self.images.contains_key(&self.next_id) {
                 self.next_id = self.next_id.wrapping_add(1).max(1);
             }
         }
         id
+    }
+
+    /// A free ID for an image no client names (Sixel, Kitty without i=/I=).
+    pub fn unnamed_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_unnamed;
+            self.next_unnamed = if id <= UNNAMED_IDS_START { u32::MAX } else { id - 1 };
+            if !self.images.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Register an image the client cannot refer to by ID.
@@ -1605,7 +1623,7 @@ impl Terminal {
         self.grid.output_changed = true;
         // SixelDecoder is already imported at module level (use sixel::SixelDecoder)
         if let Some(DcsHandler::Sixel(decoder)) = self.dcs_handler.take() {
-            let id = self.images.next_id;
+            let id = self.images.unnamed_id();
             if let Some(sixel_img) = decoder.finish(id) {
                 info!(
                     "Sixel image decode complete: {}x{} (id={})",
@@ -1746,8 +1764,10 @@ impl Terminal {
                     return;
                 }
             }
-        } else {
+        } else if number != 0 {
             self.images.next_id
+        } else {
+            self.images.unnamed_id()
         };
         if number != 0 && action != KittyAction::Query {
             reply.id = id;
@@ -4799,6 +4819,15 @@ mod review_regression_tests {
         // Deleting the parent deletes the chain.
         feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
         assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
+    fn client_ids_do_not_reach_anonymous_images() {
+        let mut t = term(20, 10, b"\x1b_Ga=T,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        feed(&mut t, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=2,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
     }
 
     #[test]
