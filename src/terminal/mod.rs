@@ -1618,6 +1618,12 @@ impl Terminal {
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
             return;
         }
+        // Bytes past the cap were dropped; a cut payload would decode as a
+        // padded image or a damaged command.
+        if self.apc_buffer.len() >= MAX_APC_BUFFER_SIZE {
+            log::warn!("Kitty APC exceeds {} bytes, ignoring", MAX_APC_BUFFER_SIZE);
+            return;
+        }
 
         let payload = &self.apc_buffer[1..];
         log::trace!("Kitty APC received: {} bytes payload", payload.len());
@@ -4152,6 +4158,17 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn oversized_apc_is_dropped_not_truncated() {
+        let mut t = term(20, 5, b"\x1b_Ga=T,i=3,f=32,s=1024,v=1024,q=2;");
+        for _ in 0..(5 << 20) / 60000 {
+            feed(&mut t, &[b'A'; 60000]);
+        }
+        feed(&mut t, b"\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.images.get(3).is_none());
     }
 
     #[test]
