@@ -32,7 +32,7 @@ input = "0.8"
 
 # IME (Japanese input)
 zbus = { version = "4.0", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
 futures-util = "0.3"
 
 # Terminal

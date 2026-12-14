@@ -877,13 +877,17 @@ async fn ime_async_main(
 
                 let start = (trace_latency && key_event.action == KeyAction::Press)
                     .then(std::time::Instant::now);
-                match ic.process_key_event(
+                // A hung fcitx5 would otherwise fill the key queue and stall
+                // all input, VT switching included. Treat it as a lost
+                // connection so keys go to the terminal and bcon reconnects.
+                let reply = tokio::time::timeout(IME_KEY_TIMEOUT, ic.process_key_event(
                     key_event.keysym,
                     key_event.keycode,
                     key_event.xkb_state,
                     !key_event.is_press,
                     0, // time
-                ).await {
+                )).await.unwrap_or_else(|_| Err(zbus::Error::Failure("fcitx5 did not answer".into())));
+                match reply {
                     Ok(handled) => {
                         let elapsed = start.map(|at| at.elapsed());
                         if forward_unhandled(&mut unhandled_keys, &key_event, handled) {
@@ -918,6 +922,9 @@ async fn ime_async_main(
 
     Ok(())
 }
+
+/// Longest wait for fcitx5 to answer one key event
+const IME_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Required to use next() on zbus SignalStream
 use futures_util::StreamExt;
