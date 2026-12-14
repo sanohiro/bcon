@@ -3029,14 +3029,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Process evdev input (keyboard + mouse)
         if let Some(ref mut evdev_kb) = evdev_keyboard {
-            if pending_input.is_empty() {
-                evdev_kb.process_raw_events(&mut pending_input);
+            // Drain libinput and advance repeat deadlines even when the IME
+            // queue is full. VT switches must bypass stalled text input.
+            let queued = pending_input.len();
+            evdev_kb.process_raw_events(&mut pending_input);
+            if queued != 0 {
+                if let Some(index) = pending_input.iter().enumerate()
+                    .find_map(|(i, event)| match event {
+                        input::evdev::InputEvent::Key(raw)
+                            if input::evdev::check_vt_switch(raw).is_some() => Some(i),
+                        _ => None,
+                    })
+                {
+                    if let Some(event) = pending_input.remove(index) {
+                        pending_input.push_front(event);
+                    }
+                }
             }
             if !pending_input.is_empty() {
                 had_input = true;
                 if let Some(state) = ime_states.get_mut(&current_active_pid) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
-                    if state.client.is_some() && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
+                    if state.client.is_some() && pending_input.iter().any(|e| matches!(e, input::evdev::InputEvent::Key(_)))
+                        && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
                         reset_pane_ime(term, state);
                         term.grid.mark_all_dirty();
                         needs_redraw = true;

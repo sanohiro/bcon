@@ -34,15 +34,25 @@ fn start_fcitx5(address: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
-    if let Err(e) = cmd.status() {
-        warn!("Could not start fcitx5: {e}");
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        Err(e) => warn!("Could not start fcitx5: {e}"),
     }
 }
 
-/// Closing this pipe tells the unprivileged supervisor to stop its private daemons.
+/// Dropping the sender closes the private launcher pipe on the supervisor thread.
 pub struct UserBus {
     pub address: String,
-    _lifetime: std::process::ChildStdin,
+    _lifetime: mpsc::Sender<()>,
 }
 
 fn wait_for_launcher(
@@ -165,18 +175,38 @@ pub fn start_user_bus(uid: u32) -> Result<UserBus> {
         let _ = child.wait();
         return Err(anyhow!("User IME startup: {e}"));
     }
+    let (shutdown, stopped) = mpsc::channel();
     if let Err(e) = std::thread::Builder::new()
         .name("bcon-ime-supervisor".into())
-        .spawn(move || { let _ = child.wait(); })
+        .spawn(move || {
+            while matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Timeout))
+            {
+                if matches!(child.try_wait(), Ok(Some(_))) { return; }
+            }
+            drop(lifetime);
+            // The launcher owns a private session. Only signal its group
+            // while we still own an unreaped child with that PID.
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            let _ = child.wait();
+        })
     {
-        drop(lifetime);
         let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-        let _ = nix::sys::wait::waitpid(pid, None);
+        while nix::sys::wait::waitpid(pid, None) == Err(nix::errno::Errno::EINTR) {}
         return Err(e.into());
     }
     Ok(UserBus {
         address,
-        _lifetime: lifetime,
+        _lifetime: shutdown,
     })
 }
 
@@ -778,6 +808,12 @@ async fn ime_async_main(
     let trace_latency = std::env::var_os("BCON_LATENCY").is_some_and(|v| v != "0");
     let mut unhandled_keys = std::collections::HashSet::new();
     loop {
+        // Do not let a slow but responsive daemon grow the input backlog
+        // indefinitely. The disconnect path returns queued keys in order.
+        if key_rx.len() == key_rx.max_capacity() {
+            warn!("IME key queue saturated, returning pending keys");
+            break;
+        }
         tokio::select! {
             changed = focused.changed() => {
                 if changed.is_err() { break; }
@@ -946,6 +982,46 @@ mod launcher_tests {
     use std::io::{ErrorKind, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn private_launcher_reaps_unresponsive_daemons() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::create_dir_all(dir.join(".config/fcitx5"))?;
+        std::fs::write(dir.join(".config/fcitx5/profile"), "")?;
+        let _socket = UnixListener::bind(dir.join("bus"))?;
+        for name in ["fcitx5", "dbus-daemon"] {
+            let script = dir.join(name);
+            std::fs::write(&script, "#!/bin/sh\ntrap '' TERM\necho $$ > \"$0.pid\"\nexec sleep 5\n")?;
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", include_str!("start-user-ime.sh"), "test"])
+            .arg(dir).arg(nix::unistd::Uid::effective().to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("HOME", dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", dir.display()))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        wait_for_launcher(child.stdout.take().unwrap(), Duration::from_secs(2))?;
+        for _ in 0..100 {
+            if dir.join("fcitx5.pid").exists() && dir.join("dbus-daemon.pid").exists() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = std::time::Instant::now();
+        drop(child.stdin.take());
+        child.wait()?;
+        assert!(now.elapsed() < Duration::from_secs(2));
+        for name in ["fcitx5", "dbus-daemon"] {
+            let pid = std::fs::read_to_string(dir.join(format!("{name}.pid")))?;
+            assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn launcher_requires_a_complete_readiness_message_before_deadline() {
