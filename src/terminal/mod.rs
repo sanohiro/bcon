@@ -4802,6 +4802,20 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn relative_placements_without_q_do_not_anchor_each_other() {
+        let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=2,P=1,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=2,P=2,H=3,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 3);
+        // Without the root, i=2 would resolve its parent to i=1 p=2 and
+        // that one back to i=2.
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
     fn relative_chains_have_a_depth_limit() {
         let mut t = term(40, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,q=2\x1b\\");
         // 16 links are allowed, the 17th is refused.
