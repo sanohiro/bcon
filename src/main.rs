@@ -2326,6 +2326,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // One bit per button (see `forced_local_bit`), so another button's press
     // cannot cancel a forced drag that is still in progress.
     let mut mouse_forced_local: u8 = 0;
+    // Pane that owns the mouse state above. A drag ends where it started.
+    let mut mouse_pane: Option<pane::PaneId> = None;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     let mut hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
@@ -2444,6 +2446,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pane_hit_rects.extend(tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)));
         }
         let current_active_pid = tab_mgr.active_pane_id();
+        if mouse_pane != Some(current_active_pid) {
+            // Focus moved during a drag (keybind, swipe, pane exit). Give the
+            // old pane's app the releases it is waiting for and start fresh,
+            // so the new pane neither extends a selection nor gets a release.
+            let old = mouse_pane.and_then(|id| {
+                tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).find(|pane| pane.id == id)
+            });
+            if let Some(old) = old.filter(|pane| pane.terminal.mouse_mode_enabled()) {
+                for &button in &held_mouse_buttons {
+                    if mouse_forced_local & forced_local_bit(button) == 0 {
+                        let _ = old.terminal.send_mouse_release(button as u8, 0, 0, None);
+                    }
+                }
+            }
+            mouse_selecting = false;
+            held_mouse_buttons.clear();
+            mouse_forced_local = 0;
+            mouse_pane = Some(current_active_pid);
+        }
         tab_hit_rects.clear();
         if tab_bar_visible {
             let mut x = 0.0;
