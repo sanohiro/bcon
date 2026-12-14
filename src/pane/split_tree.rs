@@ -22,7 +22,7 @@ pub enum Node {
 }
 
 /// Arena-based binary tree for pane splits
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SplitTree {
     nodes: Vec<Option<Node>>,
     pub root: Option<NodeId>,

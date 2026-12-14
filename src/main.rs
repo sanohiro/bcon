@@ -3167,6 +3167,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let logged_uid = term.logged_in_uid();
                         let _ = term;
+                        if !tab_mgr.active_tab().can_split(pane::Direction::Horizontal, available_rect, cell_w, cell_h) {
+                            continue 'main_loop;
+                        }
                         let new_term = if let Some(uid) = logged_uid {
                             terminal::Terminal::with_scrollback_as_user(
                                 grid_cols, grid_rows,
@@ -3191,6 +3194,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let logged_uid = term.logged_in_uid();
                         let _ = term;
+                        if !tab_mgr.active_tab().can_split(pane::Direction::Vertical, available_rect, cell_w, cell_h) {
+                            continue 'main_loop;
+                        }
                         let new_term = if let Some(uid) = logged_uid {
                             terminal::Terminal::with_scrollback_as_user(
                                 grid_cols, grid_rows,
@@ -3259,7 +3265,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     if kb_resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect);
+                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3269,7 +3275,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     if kb_resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect);
+                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3279,7 +3285,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     if kb_resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect);
+                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3289,7 +3295,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     if kb_resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect);
+                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();

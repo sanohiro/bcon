@@ -125,7 +125,7 @@ fn collect_dividers(
 fn split_rect(rect: PaneRect, direction: Direction, ratio: f32) -> (PaneRect, PaneRect) {
     match direction {
         Direction::Horizontal => {
-            let total = rect.width - BORDER_WIDTH;
+            let total = (rect.width - BORDER_WIDTH).max(0.0);
             let first_w = (total * ratio).round();
             let second_w = total - first_w;
             (
@@ -139,7 +139,7 @@ fn split_rect(rect: PaneRect, direction: Direction, ratio: f32) -> (PaneRect, Pa
             )
         }
         Direction::Vertical => {
-            let total = rect.height - BORDER_WIDTH;
+            let total = (rect.height - BORDER_WIDTH).max(0.0);
             let first_h = (total * ratio).round();
             let second_h = total - first_h;
             (
@@ -172,6 +172,15 @@ mod tests {
         assert_eq!(r.y, 0.0);
         assert_eq!(r.width, 800.0);
         assert_eq!(r.height, 600.0);
+    }
+
+    #[test]
+    fn split_narrower_than_divider_has_no_negative_size() {
+        let mut tree = SplitTree::new(PaneId(0));
+        tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
+        tree.split(PaneId(1), PaneId(2), Direction::Vertical, 0.5);
+        let layout = calculate_layout(&tree, PaneRect::new(0.0, 0.0, 6.0, 4.0));
+        assert!(layout.values().all(|r| r.width >= 0.0 && r.height >= 0.0));
     }
 
     #[test]

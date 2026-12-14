@@ -113,14 +113,42 @@ impl Tab {
         }
     }
 
-    /// Resize the active pane's split ratio in the given direction
-    pub fn resize_active(&mut self, delta: f32, direction: super::Direction, available: PaneRect) -> bool {
-        if self.tree.resize_ratio(self.active_pane, delta, direction) {
-            self.relayout(available);
-            true
-        } else {
-            false
+    /// Whether splitting the active pane leaves both halves at least
+    /// `min_w` x `min_h` pixels.
+    pub fn can_split(&self, direction: Direction, available: PaneRect, min_w: f32, min_h: f32) -> bool {
+        let mut tree = self.tree.clone();
+        tree.split(self.active_pane, PaneId(u32::MAX), direction, 0.5);
+        layout::calculate_layout(&tree, available)
+            .values()
+            .all(|r| r.width >= min_w && r.height >= min_h)
+    }
+
+    /// Resize the active pane's split ratio in the given direction. A resize
+    /// that would shrink any pane below `min_w` x `min_h` pixels is refused.
+    pub fn resize_active(
+        &mut self,
+        delta: f32,
+        direction: super::Direction,
+        available: PaneRect,
+        min_w: f32,
+        min_h: f32,
+    ) -> bool {
+        let before_tree = self.tree.clone();
+        if !self.tree.resize_ratio(self.active_pane, delta, direction) {
+            return false;
         }
+        let before = layout::calculate_layout(&before_tree, available);
+        let too_small = layout::calculate_layout(&self.tree, available).iter().any(|(id, r)| {
+            let old = before.get(id);
+            (r.width < min_w && old.is_some_and(|o| r.width < o.width))
+                || (r.height < min_h && old.is_some_and(|o| r.height < o.height))
+        });
+        if too_small {
+            self.tree = before_tree;
+            return false;
+        }
+        self.relayout(available);
+        true
     }
 
     /// Toggle zoom for the active pane
