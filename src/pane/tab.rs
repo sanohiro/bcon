@@ -416,7 +416,7 @@ impl TabManager {
             // As for the focused pane (main loop): output can move the text
             // under a viewport-relative selection. No drag is in progress here.
             if changed && pane.terminal.scroll_offset == 0 {
-                pane.terminal.selection = None;
+                pane.terminal.clear_selection();
             }
             visible_output |= changed
                 && visible

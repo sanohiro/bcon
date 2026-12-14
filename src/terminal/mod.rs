@@ -127,7 +127,9 @@ pub struct SearchState {
     /// Match position list: (row, start_col, end_col)
     /// row is absolute row including scrollback (0 = start of scrollback
     /// when the search ran; see `first_line`)
-    pub matches: Vec<(usize, usize, usize)>,
+    pub matches: VecDeque<(usize, usize, usize)>,
+    /// Row highlights retain their original indices as old matches expire.
+    removed_matches: usize,
     /// `scrollback_total - scrollback_len` when the search ran. Rows evicted
     /// from history since then shift every line index down.
     first_line: u64,
@@ -141,7 +143,8 @@ impl SearchState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            matches: Vec::new(),
+            matches: VecDeque::new(),
+            removed_matches: 0,
             current_match: 0,
             row_matches: HashMap::new(),
             first_line: 0,
@@ -151,18 +154,31 @@ impl SearchState {
     /// Forget the matches of the previous query while it is being edited.
     pub fn clear_matches(&mut self) {
         self.matches.clear();
+        self.removed_matches = 0;
         self.row_matches.clear();
         self.current_match = 0;
     }
 
     /// Build row_matches index from matches
     fn build_row_index(&mut self) {
+        self.removed_matches = 0;
         self.row_matches.clear();
         for (idx, &(row, start, end)) in self.matches.iter().enumerate() {
             self.row_matches
                 .entry(row)
                 .or_insert_with(|| Vec::with_capacity(4))
                 .push((start, end, idx));
+        }
+    }
+
+    fn expire_before(&mut self, oldest: u64) {
+        let evicted = oldest.saturating_sub(self.first_line);
+        while let Some(&(row, _, _)) = self.matches.front() {
+            if row as u64 >= evicted { break; }
+            self.row_matches.remove(&row);
+            self.matches.pop_front();
+            self.removed_matches += 1;
+            self.current_match = self.current_match.saturating_sub(1);
         }
     }
 
@@ -1136,14 +1152,11 @@ impl Terminal {
 
         // Clear selection. Reflow renumbers history lines, so a copy-mode
         // anchor no longer names its line.
-        self.selection = None;
+        self.clear_selection();
         if let Some(search) = &mut self.search {
-            search.matches.clear();
-            search.row_matches.clear();
-            search.current_match = 0;
+            search.clear_matches();
         }
         if let Some(cm) = &mut self.copy_mode {
-            cm.selecting = false;
             cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
             cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
         }
@@ -1227,13 +1240,17 @@ impl Terminal {
                 self.scroll_offset = anchored.min(self.grid.scrollback_len());
                 if self.scroll_offset < anchored {
                     // The oldest row on screen was evicted.
-                    self.selection = None;
+                    self.clear_selection();
                     self.grid.mark_all_dirty();
                 } else if self.scroll_offset < self.grid.rows() && self.grid.has_dirty_rows() {
                     // Live rows at the bottom of a history view have different display indices.
                     self.grid.mark_all_dirty();
                 }
             }
+        }
+        let oldest = self.oldest_history_line();
+        if let Some(search) = &mut self.search {
+            search.expire_before(oldest);
         }
         self.refresh_indexed_images();
         // Spec: a relative placement lives as long as its parent.
@@ -2627,6 +2644,14 @@ impl Terminal {
 
     // ========== Text selection & clipboard ==========
 
+    /// The visible selection and the off-screen copy anchor have one lifetime.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        if let Some(cm) = &mut self.copy_mode {
+            cm.selecting = false;
+        }
+    }
+
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
         let Some(sel) = &self.selection else { return String::new() };
@@ -2715,7 +2740,7 @@ impl Terminal {
 
         // Don't select if whitespace/empty cell
         if base_cell.grapheme.is_empty() || base_cell.grapheme == " " {
-            self.selection = None;
+            self.clear_selection();
             return;
         }
 
@@ -3091,7 +3116,7 @@ impl Terminal {
             }
             self.rendered_selection = self.selection;
         }
-        let current = self.search.as_ref().filter(|_| active).map(|search| search.current_match);
+        let current = if active { self.current_search_match() } else { None };
         if current != self.rendered_match {
             self.grid.mark_all_dirty();
             self.rendered_match = current;
@@ -3164,9 +3189,7 @@ impl Terminal {
         self.grid.mark_all_dirty();
         if let Some(search) = &mut self.search {
             if search.query.is_empty() {
-                search.matches.clear();
-                search.row_matches.clear();
-                search.current_match = 0;
+                search.clear_matches();
                 return;
             }
         }
@@ -3175,7 +3198,7 @@ impl Terminal {
             _ => return,
         };
 
-        let mut matches = Vec::new();
+        let mut matches = VecDeque::new();
         let scrollback = self.grid.scrollback_len();
         let mut line = String::new();
         let mut columns = Vec::new();
@@ -3185,7 +3208,7 @@ impl Terminal {
             while let Some(index) = line[offset..].find(&query) {
                 let start = offset + index;
                 let last = start + query.len() - 1;
-                matches.push((row, columns[start].0, columns[last].1));
+                matches.push_back((row, columns[start].0, columns[last].1));
                 offset = start + query.chars().next().unwrap().len_utf8();
             }
         }
@@ -3274,9 +3297,9 @@ impl Terminal {
             .unwrap_or(&EMPTY)
     }
 
-    /// Get current match index (for is_current check)
+    /// Original index used by row highlights, independent of the live count.
     pub fn current_search_match(&self) -> Option<usize> {
-        self.search.as_ref().map(|s| s.current_match)
+        self.search.as_ref().filter(|s| !s.matches.is_empty()).map(|s| s.removed_matches + s.current_match)
     }
 
     // ========== Copy mode ==========
@@ -3525,7 +3548,7 @@ impl Terminal {
     pub fn copy_mode_yank(&mut self) {
         // Copy from the absolute anchor: the visible selection is clamped to
         // the screen when the anchor has scrolled out of view.
-        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting && self.selection.is_some()) {
             let history = self.grid.scrollback_len();
             let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
             let (anchor_row, anchor_col) = match cm.anchor_row.checked_sub(oldest) {
@@ -3595,6 +3618,10 @@ impl Terminal {
 
         for &byte in data {
             self.vt_parser.advance(&mut performer, byte);
+        }
+        let oldest = self.oldest_history_line();
+        if let Some(search) = &mut self.search {
+            search.expire_before(oldest);
         }
     }
 }
@@ -4492,6 +4519,44 @@ mod review_regression_tests {
         let cm = t.copy_mode.as_ref().unwrap();
         assert_eq!((cm.cursor_row, cm.cursor_col), (0, 5));
         assert_eq!(t.display_cell(0, 5).ch(), 'm');
+    }
+
+    #[test]
+    fn cleared_copy_selection_cannot_yank_replacement_text() {
+        let mut t = term(10, 3, b"OLD\r");
+        t.set_clipboard("keep");
+        t.enter_copy_mode();
+        t.copy_mode_toggle_selection();
+        t.copy_mode_move(0, 2);
+        assert_eq!(t.get_selection_text(), "OLD");
+        feed(&mut t, b"NEW");
+        t.clear_selection();
+        t.copy_mode_move(0, 1);
+        assert!(t.selection.is_none());
+        t.copy_mode_yank();
+        assert_eq!(t.clipboard.read().unwrap(), "keep");
+    }
+
+    #[test]
+    fn search_navigation_skips_expired_rows_and_keeps_highlight_indices() {
+        let mut t = Terminal::with_scrollback(10, 2, 2, "xterm-256color").unwrap();
+        feed(&mut t, b"hit hit\r\nhit\r\nhit\r\nend");
+        t.start_search();
+        t.search.as_mut().unwrap().query = "hit".into();
+        t.execute_search();
+        t.search.as_mut().unwrap().prev_match();
+        feed(&mut t, b"\r\nnext");
+        let s = t.search.as_mut().unwrap();
+        assert_eq!((s.matches.len(), s.current_match), (2, 1));
+        s.next_match();
+        t.scroll_to_current_match();
+        assert_eq!(t.current_match_line(), Some((0, 0)));
+        assert_eq!(t.current_search_match(), Some(t.get_search_matches_for_display_row(0)[0].2));
+        t.search.as_mut().unwrap().prev_match();
+        assert_eq!(t.current_match_line(), Some((1, 0)));
+        feed(&mut t, b"\r\nlast\r\nmore");
+        assert!(t.search.as_ref().unwrap().matches.is_empty());
+        assert_eq!(t.current_search_match(), None);
     }
 
     #[test]

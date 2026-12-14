@@ -3134,7 +3134,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
                             term.scroll_offset = offset;
-                            term.selection = None;
+                            term.clear_selection();
                             term.mark_all_dirty();
                             needs_redraw = true;
                         }
@@ -3699,7 +3699,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // pressed alone (e.g. Ctrl before Shift when typing the copy
                     // chord) is not input and must keep the selection.
                     if term.selection.is_some() && !shift && !input::is_modifier_keysym(keysym) {
-                        term.selection = None;
+                        term.clear_selection();
                         echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
 
@@ -3895,6 +3895,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let clamped_row = row.min(last_row);
                             let clamped_col = col.min(last_col);
 
+                            term.clear_selection();
                             match click_count {
                                 2 => {
                                     // Double click: Word selection
@@ -3993,7 +3994,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if let Some(sel) = &term.selection {
                                 if sel.anchor_row == sel.end_row && sel.anchor_col == sel.end_col {
                                     // Clear even if the press was already displayed.
-                                    term.selection = None;
+                                    term.clear_selection();
                                     needs_redraw = true;
                                 } else {
                                     term.copy_selection();
@@ -4169,7 +4170,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // scroll, which would move the text under the viewport-relative
             // selection, so it is still cleared there.
             if term.scroll_offset == 0 && !(mouse_selecting && term.grid.is_alternate_screen()) {
-                term.selection = None;
+                term.clear_selection();
             }
 
             // Start flash if bell notification
