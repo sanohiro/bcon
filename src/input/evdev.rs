@@ -1024,7 +1024,21 @@ fn normalize_keypad_navigation(raw: u32) -> u32 {
         keysyms::KEY_KP_Next => keysyms::KEY_Page_Down,
         keysyms::KEY_KP_Insert => keysyms::KEY_Insert,
         keysyms::KEY_KP_Delete => keysyms::KEY_Delete,
+        // Shift+Tab: the Shift that selects this keysym is still reported.
+        keysyms::KEY_ISO_Left_Tab => keysyms::KEY_Tab,
         _ => raw,
+    }
+}
+
+/// C0 control byte for Ctrl+`ch`, as xterm sends it.
+fn ctrl_byte(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' | 'A'..='Z' => Some(ch.to_ascii_uppercase() as u8 - b'@'),
+        '@' | '[' | '\\' | ']' | '^' | '_' => Some(ch as u8 - b'@'),
+        ' ' | '2' => Some(0),
+        '/' => Some(0x1f),
+        '?' => Some(0x7f),
+        _ => None,
     }
 }
 
@@ -1035,6 +1049,7 @@ pub fn keysym_to_bytes(sym: xkb::Keysym, utf8: &str) -> Vec<u8> {
         // Control keys
         _ if raw == keysyms::KEY_Return || raw == keysyms::KEY_KP_Enter => vec![b'\r'],
         _ if raw == keysyms::KEY_BackSpace => vec![0x7f],
+        _ if sym.raw() == keysyms::KEY_ISO_Left_Tab => b"\x1b[Z".to_vec(),
         _ if raw == keysyms::KEY_Tab => vec![b'\t'],
         _ if raw == keysyms::KEY_Escape => vec![0x1b],
 
@@ -1203,13 +1218,19 @@ pub fn keysym_to_bytes_with_mods(
     }
     if release { return Vec::new(); }
 
-    // Ctrl + alphabet (A-Z, a-z)
-    if ctrl && !alt && !shift {
-        // ASCII control character (Ctrl+A = 0x01, Ctrl+Z = 0x1A)
-        let ch = utf8.chars().next().unwrap_or('\0');
-        if ch.is_ascii_alphabetic() {
-            let ctrl_code = (ch.to_ascii_uppercase() as u8) - b'A' + 1;
-            return vec![ctrl_code];
+    // Shift+Tab is back-tab (CBT) in xterm.
+    if raw == keysyms::KEY_Tab && shift && !ctrl {
+        return if alt { b"\x1b\x1b[Z".to_vec() } else { b"\x1b[Z".to_vec() };
+    }
+
+    // Ctrl + letter or symbol gives a C0 control byte, ESC-prefixed with Alt.
+    // Use the keysym: xkb's text is already a control byte (or, on the IME
+    // ForwardKey path, the bare character).
+    if ctrl {
+        let ch = char::from_u32(raw).filter(char::is_ascii).or_else(|| utf8.chars().next());
+        let code = ch.filter(|ch| !shift || !ch.is_ascii_alphabetic()).and_then(ctrl_byte);
+        if let Some(code) = code {
+            return if alt { vec![0x1b, code] } else { vec![code] };
         }
     }
 
@@ -1556,6 +1577,26 @@ mod kitty_encoding_tests {
             keysym_to_bytes_with_mods(at, "\u{0}", true, false, true, &cfg),
             b"\x1b[64;6u".to_vec()
         );
+    }
+
+    #[test]
+    fn legacy_shift_tab_and_ctrl_alt_keys() {
+        let cfg = KeyboardConfig::default();
+        let left_tab = xkb::Keysym::new(keysyms::KEY_ISO_Left_Tab);
+        assert_eq!(keysym_to_bytes_with_mods(left_tab, "", false, false, true, &cfg), b"\x1b[Z");
+        assert_eq!(keysym_to_bytes(left_tab, ""), b"\x1b[Z");
+        let a = xkb::Keysym::new(0x61);
+        // Real keymap text and the IME ForwardKey text give the same bytes.
+        for text in ["\u{1}", "a"] {
+            assert_eq!(keysym_to_bytes_with_mods(a, text, true, true, false, &cfg), b"\x1b\x01");
+            assert_eq!(keysym_to_bytes_with_mods(a, text, true, false, false, &cfg), b"\x01");
+        }
+        let bracket = xkb::Keysym::new(0x5b);
+        assert_eq!(keysym_to_bytes_with_mods(bracket, "[", true, false, false, &cfg), b"\x1b");
+        let space = xkb::Keysym::new(0x20);
+        assert_eq!(keysym_to_bytes_with_mods(space, " ", true, false, false, &cfg), b"\x00");
+        let kitty = KeyboardConfig { kitty_flags: 1, ..KeyboardConfig::default() };
+        assert_eq!(keysym_to_bytes_with_mods(left_tab, "", false, false, true, &kitty), b"\x1b[9;2u");
     }
 
     #[test]
