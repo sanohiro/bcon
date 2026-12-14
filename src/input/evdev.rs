@@ -730,9 +730,12 @@ impl EvdevKeyboard {
                 Event::Pointer(ptr_event) => {
                     match ptr_event {
                         PointerEvent::Motion(m) => {
-                            // Accumulate relative movement with speed multiplier
-                            self.mouse_x += m.dx() * self.mouse_speed;
-                            self.mouse_y += m.dy() * self.mouse_speed;
+                            // Accumulate relative movement with speed multiplier.
+                            // The motion is in screen terms; the position is
+                            // kept in panel (physical) coordinates.
+                            let (dx, dy) = logical_to_physical_delta(m.dx(), m.dy(), self.rotation);
+                            self.mouse_x += dx * self.mouse_speed;
+                            self.mouse_y += dy * self.mouse_speed;
                             // Clamp to screen bounds
                             self.mouse_x = self.mouse_x.clamp(0.0, self.screen_width - 1.0);
                             self.mouse_y = self.mouse_y.clamp(0.0, self.screen_height - 1.0);
@@ -954,6 +957,31 @@ pub(crate) fn physical_to_logical_point(
         180 => (width - 1.0 - px, height - 1.0 - py),
         270 => (height - 1.0 - py, px),
         _ => (px, py),
+    }
+}
+
+/// Rotate a relative motion seen on screen into panel coordinates: the
+/// inverse of the rotation in `physical_to_logical_point`.
+fn logical_to_physical_delta(dx: f64, dy: f64, rotation: u32) -> (f64, f64) {
+    match rotation {
+        90 => (-dy, dx),
+        180 => (-dx, -dy),
+        270 => (dy, -dx),
+        _ => (dx, dy),
+    }
+}
+
+#[test]
+fn relative_motion_follows_the_rotated_screen() {
+    let (w, h) = (800.0, 600.0);
+    for rotation in [0, 90, 180, 270] {
+        let start = (300.0, 200.0);
+        for (dx, dy) in [(10.0, 0.0), (0.0, 10.0)] {
+            let (px, py) = logical_to_physical_delta(dx, dy, rotation);
+            let a = physical_to_logical_point(start.0, start.1, w, h, rotation);
+            let b = physical_to_logical_point(start.0 + px, start.1 + py, w, h, rotation);
+            assert_eq!((b.0 - a.0, b.1 - a.1), (dx, dy), "rotation {rotation}");
+        }
     }
 }
 
