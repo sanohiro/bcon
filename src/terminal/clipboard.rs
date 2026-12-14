@@ -15,7 +15,7 @@ pub struct Clipboard {
     path: Option<PathBuf>,
     /// When the last write to `path` failed. Until the file changes after
     /// that, it is older than `text`.
-    write_failed: Rc<std::cell::Cell<Option<std::time::SystemTime>>>,
+    write_failed: Rc<std::cell::RefCell<Option<(PathBuf, std::time::SystemTime)>>>,
     paste_key: Option<PasteKeys>,
 }
 
@@ -90,11 +90,8 @@ impl Clipboard {
     pub fn set_path(&mut self, path: &str) {
         let path = (!path.is_empty() && !nix::unistd::Uid::effective().is_root())
             .then(|| PathBuf::from(path));
-        // Clones share the failure record; reconfiguring with the same path
-        // must not make another pane forget its unwritten copy.
-        if path != self.path {
-            self.write_failed.set(None);
-        }
+        // Clones share the failure record, which names its path, so panes
+        // configured with another path never clear or apply it.
         self.path = path;
     }
 
@@ -111,7 +108,13 @@ impl Clipboard {
                 file.persist(path)?;
                 Ok(())
             });
-            self.write_failed.set(written.is_err().then(std::time::SystemTime::now));
+            let mut failed = self.write_failed.borrow_mut();
+            if written.is_err() {
+                *failed = Some((path.clone(), std::time::SystemTime::now()));
+            } else if failed.as_ref().is_some_and(|(failed_path, _)| failed_path == path) {
+                *failed = None;
+            }
+            drop(failed);
             written?;
         }
         Ok(())
@@ -119,7 +122,8 @@ impl Clipboard {
 
     pub fn read(&self) -> Result<String> {
         let Some(path) = &self.path else { return Ok(self.text.borrow().clone()) };
-        let failed = self.write_failed.get();
+        let failed = self.write_failed.borrow().as_ref()
+            .filter(|(failed_path, _)| failed_path == path).map(|&(_, at)| at);
         match self.read_file(path, failed) {
             Ok(Some(text)) => Ok(text),
             // After a failed write the in-memory copy is the newest, also
@@ -201,6 +205,10 @@ mod tests {
         // Reconfiguring a clone with the same path keeps the failure.
         let mut split = clipboard.clone();
         split.set_path(dir.path().join("missing/clip").to_str().unwrap());
+        assert_eq!(clipboard.read().unwrap(), "copied");
+        // Nor does a clone given another path, even after it writes there.
+        let mut other_path = clipboard.clone();
+        other_path.set_path(dir.path().join("elsewhere").to_str().unwrap());
         assert_eq!(clipboard.read().unwrap(), "copied");
         // A file that blocked the write and cannot be read is skipped.
         let blocked = dir.path().join("dir");
