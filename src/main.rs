@@ -7289,7 +7289,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Draw character under cursor in inverted color
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
-                            let emoji_info = (preedit_caret.is_none()
+                            // Hidden text stays hidden under the cursor too.
+                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                            let emoji_info = (preedit_caret.is_none() && !hidden
                                 && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
                                 && emoji_atlas.is_available())
                             .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
@@ -7305,7 +7307,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     info.uv_x, info.uv_y, info.uv_w, info.uv_h,
                                 );
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-                            } else if preedit_caret.is_none() {
+                            } else if preedit_caret.is_none() && !hidden {
                                 let ch = cell.grapheme.chars().next().unwrap_or(' ');
                                 if ch != ' ' {
                                     // Choose text color based on cursor luminance (black for light cursor, white for dark)
