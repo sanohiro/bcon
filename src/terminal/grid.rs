@@ -1565,11 +1565,23 @@ impl Grid {
     pub fn cursor_visible(&self) -> bool {
         self.modes.cursor_visible
     }
+    /// The first screen row no longer continues the newest history line.
+    fn break_history_wrap(&mut self) {
+        if self.alternate_screen.is_none() {
+            if let Some(wrapped) = self.scrollback_wrapped.back_mut() {
+                *wrapped = false;
+            }
+        }
+    }
+
     /// Whether `line`, counted from the oldest history row through the
-    /// screen, soft-wraps into the next one.
+    /// screen, soft-wraps into the next one. The alternate screen never
+    /// continues the history.
     pub fn line_wrapped(&self, line: usize) -> bool {
         let history = self.scrollback_wrapped.len();
-        if line < history {
+        if line + 1 == history && self.alternate_screen.is_some() {
+            false
+        } else if line < history {
             self.scrollback_wrapped[line]
         } else {
             self.wrapped_lines.get(line - history).copied().unwrap_or(false)
@@ -2366,6 +2378,7 @@ impl Grid {
                 }
                 // Clear all wrapped flags
                 self.wrapped_lines.make_contiguous().fill(false);
+                self.break_history_wrap();
                 // Like kitty, clear every image on screen, C=1 ones included,
                 // so `clear` works. Virtual placements and images already in
                 // the scrollback stay (overlays are screen-relative).
@@ -2908,6 +2921,9 @@ impl Grid {
         self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
         let start = self.cursor_row;
+        if start == 0 {
+            self.break_history_wrap();
+        }
 
         // Move rows from start+n to bottom to start
         self.rotate_rows(start, bottom, n);
@@ -3053,6 +3069,9 @@ impl Grid {
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;
         let n = n.min(region_height);
+        if top == 0 {
+            self.break_history_wrap();
+        }
 
         // Shift rows down within scroll region
         self.rotate_rows(top, bottom, bottom + 1 - top - n);
@@ -3519,6 +3538,9 @@ impl Grid {
         // The cursor moves to the left margin (VT510, xterm)
         self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
+        if self.cursor_row == 0 {
+            self.break_history_wrap();
+        }
 
         // Shift down
         self.rotate_rows(self.cursor_row, bottom, bottom + 1 - self.cursor_row - n);

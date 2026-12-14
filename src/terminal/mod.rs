@@ -5051,6 +5051,18 @@ mod review_regression_tests {
         let t = term(10, 3, b"see https://example.com/abc x");
         assert_eq!(t.detect_url_at(0, 6).as_deref(), Some("https://example.com/abc"));
         assert_eq!(t.detect_url_at(2, 1).as_deref(), Some("https://example.com/abc"));
+        // Once the top row no longer continues history, a URL there ends.
+        let wrapped = b"aaaaaaaaaahttps://x.y\r\nq\r\nr";
+        let mut t = term(10, 3, wrapped);
+        assert_eq!(t.detect_url_at(0, 0).as_deref(), Some("https://x.y"));
+        feed(&mut t, b"\x1b[H\x1b[2Jzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
+        let mut t = term(10, 3, wrapped);
+        feed(&mut t, b"\x1b[?1049hzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
+        let mut t = term(10, 3, wrapped);
+        feed(&mut t, b"\x1b[H\x1bMzz");
+        assert_eq!(t.detect_url_at(0, 0), None);
         let long = format!("\x1b]8;;http://h/{}\x1b\\", "a".repeat(3000));
         assert!(term(10, 3, long.as_bytes()).grid.current_hyperlink.is_none());
         let t = term(10, 3, b"\x1b]7;file://host/my%20dir;x\x07");
