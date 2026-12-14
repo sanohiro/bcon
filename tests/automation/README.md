@@ -188,6 +188,8 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. |
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
 | `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
+| `split-drag` | Change pane focus during a held left click. Check that only the original pane receives the press and release. |
+| `ime-timeout` (separate) | Suspend fcitx5 in the guest during a focus change and verify that queued keys reach the terminal in order before resuming the daemon. |
 | `split-load` | Type in one pane while the other prints continuously. Change focus by mouse, interrupt the writer, find and clear a match in the left pane, compose Japanese in the right pane and close the split. |
 | `ime-flag` | Type kokki in Mozc, page through conversions, check the British and Japanese flag glyphs in the inline selection and candidate list, then verify the committed pair of regional indicators. |
 | `ime-bottom` | Check the candidate window above the last row and commit Japanese at the right edge. |

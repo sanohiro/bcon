@@ -21,7 +21,7 @@ def run(case, *, check_removal=False):
     if case == "input":
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
-    elif case in ("events", "split-drag", "receiver"):
+    elif case in ("events", "split-drag", "receiver", "ime-timeout"):
         display("Input events > ")
         previous = termios.tcgetattr(0)
         try:
@@ -31,7 +31,7 @@ def run(case, *, check_removal=False):
             data = bytearray()
             while not data.endswith(b"\r"):
                 data.extend(os.read(0, 256))
-                if case != "events" and data.endswith((b"a", b"b")):
+                if case in ("split-drag", "receiver") and data.endswith((b"a", b"b")):
                     Path(case + ".focused").touch()
             Path(case + ".received").write_bytes(data[:-1])
         finally:

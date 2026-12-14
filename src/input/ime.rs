@@ -782,8 +782,16 @@ async fn ime_async_main(
             changed = focused.changed() => {
                 if changed.is_err() { break; }
                 let active = *focused.borrow_and_update();
-                let result = if active { ic.focus_in().await } else { ic.focus_out().await };
-                if let Err(e) = result { warn!("IME focus update failed: {e}"); }
+                // Focus calls share the key dispatch loop. A stalled reply
+                // must not prevent the key timeout from ever starting.
+                let result = tokio::time::timeout(IME_REPLY_TIMEOUT, async {
+                    if active { ic.focus_in().await } else { ic.focus_out().await }
+                }).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { warn!("IME focus update failed: {e}"); break; }
+                    Err(_) => { warn!("IME focus update timed out"); break; }
+                }
             }
             // CommitString signal
             Some(signal) = async { commit_stream.next().await } => {
@@ -880,7 +888,7 @@ async fn ime_async_main(
                 // A hung fcitx5 would otherwise fill the key queue and stall
                 // all input, VT switching included. Treat it as a lost
                 // connection so keys go to the terminal and bcon reconnects.
-                let reply = tokio::time::timeout(IME_KEY_TIMEOUT, ic.process_key_event(
+                let reply = tokio::time::timeout(IME_REPLY_TIMEOUT, ic.process_key_event(
                     key_event.keysym,
                     key_event.keycode,
                     key_event.xkb_state,
@@ -899,13 +907,8 @@ async fn ime_async_main(
                     }
                     Err(e) => {
                         warn!("ProcessKeyEvent error: {e}");
-                        key_rx.close();
-                        let mut pending = Some(key_event);
-                        while let Some(key) = pending {
-                            if forward_unhandled(&mut unhandled_keys, &key, false) {
-                                let _ = event_tx.send(ImeEvent::UnhandledKey(key));
-                            }
-                            pending = key_rx.recv().await;
+                        if forward_unhandled(&mut unhandled_keys, &key_event, false) {
+                            let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
                         }
                         break;
                     }
@@ -920,11 +923,18 @@ async fn ime_async_main(
         }
     }
 
+    // Return queued physical keys in order on both focus and key failures.
+    key_rx.close();
+    while let Some(key) = key_rx.recv().await {
+        if forward_unhandled(&mut unhandled_keys, &key, false) {
+            let _ = event_tx.send(ImeEvent::UnhandledKey(key));
+        }
+    }
     Ok(())
 }
 
-/// Longest wait for fcitx5 to answer one key event
-const IME_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Longest wait for a focus or key reply from fcitx5.
+const IME_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Required to use next() on zbus SignalStream
 use futures_util::StreamExt;
