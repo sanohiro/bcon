@@ -82,6 +82,9 @@ pub struct LcdGlyphAtlas {
     font_main: FtFont,
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
+    /// Symbols and CJK fonts that could not take the current size. They
+    /// are retried on the next size change.
+    parked_fonts: [Option<FtFont>; 2],
     /// Dynamically loaded fallback fonts (from fontconfig, keyed by file path)
     font_fallbacks: Vec<((std::path::PathBuf, u32), FtFont)>,
     font_size: u32,
@@ -350,6 +353,7 @@ impl LcdGlyphAtlas {
             font_main,
             font_symbols,
             font_cjk,
+            parked_fonts: [None, None],
             font_fallbacks: Vec::new(),
             font_size,
             lcd_mode,
@@ -948,12 +952,19 @@ impl LcdGlyphAtlas {
             warn!("FreeType size change failed");
             return (self.cell_width, self.cell_height);
         }
-        // A font stuck at the old size would no longer fit the cells; drop it
-        // as with the fallbacks below.
-        for (name, font) in [("symbols", &mut self.font_symbols), ("CJK", &mut self.font_cjk)] {
-            if font.as_mut().is_some_and(|f| f.set_size(new_size_u32).is_err()) {
-                warn!("Dropping {name} font: size {new_size_u32} not available");
-                *font = None;
+        // A font stuck at the old size would no longer fit the cells. Park
+        // it until a size it supports comes back.
+        let [parked_symbols, parked_cjk] = &mut self.parked_fonts;
+        for (name, slot, parked) in [
+            ("symbols", &mut self.font_symbols, parked_symbols),
+            ("CJK", &mut self.font_cjk, parked_cjk),
+        ] {
+            let Some(mut font) = slot.take().or_else(|| parked.take()) else { continue };
+            if font.set_size(new_size_u32).is_ok() {
+                *slot = Some(font);
+            } else {
+                warn!("Not using the {name} font: size {new_size_u32} not available");
+                *parked = Some(font);
             }
         }
 
