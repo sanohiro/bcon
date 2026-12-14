@@ -3933,10 +3933,10 @@ impl Grid {
 
         let old_cols = self.cols;
 
-        let reflowed = new_cols != old_cols && self.alternate_screen.is_none();
-        if reflowed {
+        let mut reflowed = false;
+        if new_cols != old_cols && self.alternate_screen.is_none() {
             // === Reflow needed ===
-            self.reflow_resize(new_cols, new_rows);
+            reflowed = self.reflow_resize(new_cols, new_rows);
         } else {
             // === Column count unchanged or alternate screen: simple resize ===
             // Keep the cursor row on screen when the main screen gets shorter:
@@ -4007,7 +4007,9 @@ impl Grid {
     }
 
     /// Perform reflow resize: re-wrap all lines to new column width
-    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize) {
+    /// Returns whether the cursor was mapped through the reflow (the
+    /// padding-only fast path leaves it in place).
+    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize) -> bool {
         // A width change that touches only blank padding needs no line
         // reconstruction. Reject cuts through wide cells or styled spans.
         if new_cols > 0 && new_rows == self.rows && self.scrollback.len() <= self.max_scrollback
@@ -4029,7 +4031,7 @@ impl Grid {
                 }
             }
             self.cols = new_cols;
-            return;
+            return false;
         }
         // 1. Collect all logical lines (scrollback + screen)
         //    A logical line = sequence of physical rows joined by wrapped flags
@@ -4039,12 +4041,14 @@ impl Grid {
 
         // Positions to carry through the reflow, as (absolute row, column):
         // the cursor and both saved cursors.
+        // The cursor, both saved cursors and the old top of the screen.
         let mut marks = [
             Some((history_len + self.cursor_row, self.cursor_col)),
             self.saved_dec_cursor.as_ref().map(|c| (history_len + c.row, c.col)),
             self.saved_cursor.map(|(row, col)| (history_len + row, col)),
+            Some((history_len, 0)),
         ];
-        let mut new_marks = [None; 3];
+        let mut new_marks = [None; 4];
 
         // 2. Re-wrap each logical line to new_cols
         let mut reflowed_rows: Vec<Vec<Cell>> = Vec::new();
@@ -4077,13 +4081,18 @@ impl Grid {
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
         }
-        let [new_cursor, new_saved_dec, new_saved] = new_marks;
+        let [new_cursor, new_saved_dec, new_saved, old_top] = new_marks;
         let (new_cursor_row, new_cursor_col) = new_cursor.unwrap_or((0, 0));
+        let old_top = old_top.map_or(0, |(row, _)| row);
 
         // Blank rows below the cursor carry nothing. Dropping them keeps a
-        // narrower screen from pushing the text above into history.
+        // narrower screen from pushing the text above into history, but
+        // keep enough that history is not pulled back onto the screen (a
+        // prompt at the top after `clear` stays there).
         let keep = reflowed_rows.iter().rposition(|row| row_content_len(row) > 0)
-            .map_or(0, |last| last + 1).max(new_cursor_row + 1);
+            .map_or(0, |last| last + 1)
+            .max(new_cursor_row + 1)
+            .max((old_top + new_rows).min(reflowed_rows.len()));
         reflowed_rows.truncate(keep);
         reflowed_wrapped.truncate(keep);
 
@@ -4136,6 +4145,7 @@ impl Grid {
         if let (Some(saved), Some(pos)) = (&mut self.saved_cursor, new_saved) {
             *saved = screen_pos(pos);
         }
+        true
     }
 
     /// Collect all lines (scrollback + screen) into logical lines.
@@ -4739,6 +4749,35 @@ mod tests {
         put_str(&mut grid, "$ echo ab def");
         grid.resize(6, 3);
         assert_eq!(grid.cell(grid.cursor_row, grid.cursor_col - 1).ch(), 'f');
+    }
+
+    #[test]
+    fn reflow_keeps_a_prompt_at_the_top_after_clear() {
+        let mut grid = Grid::with_scrollback(8, 5, 100);
+        for _ in 0..8 {
+            put_str(&mut grid, "abcdefg");
+            grid.carriage_return();
+            grid.linefeed();
+        }
+        // `clear`: scroll the screen into history, prompt on row 0.
+        let history = grid.scrollback_len();
+        grid.erase_in_display(2);
+        grid.cursor_row = 0;
+        grid.cursor_col = 0;
+        put_str(&mut grid, "$ ");
+        grid.resize(6, 5);
+        assert_eq!(grid.cursor_row, 0);
+        assert_eq!(rows_text(&grid)[0].trim_end(), "$");
+        assert!(grid.scrollback_len() >= history);
+    }
+
+    #[test]
+    fn fast_path_resize_clamps_the_cursor() {
+        let mut grid = Grid::with_scrollback(16, 3, 100);
+        put_str(&mut grid, "user@host:~$ ");
+        assert_eq!(grid.cursor_col, 13);
+        grid.resize(13, 3);
+        assert_eq!(grid.cursor_col, 12);
     }
 
     #[test]
