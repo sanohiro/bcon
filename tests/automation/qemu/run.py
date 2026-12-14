@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
+CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
          "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -391,6 +391,27 @@ class Guest:
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
             expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A")
+        elif name == "split-drag":
+            self.keys("ctrl+shift+ret")
+            self.expect("drag-shell", lambda im: im.crop((530, 8, 760, 28)).convert("L")
+                        .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
+            self.keys("p y t h o n 3 spc w o r k e r dot p y spc r e c e i v e r ret")
+            self.shell("timeout 10 sh -c 'until test -e receiver.ready; do sleep .1; done'")
+            self.keys("ctrl+shift+left a")
+            self.shell("timeout 10 sh -c 'until test -e split-drag.focused; do sleep .1; done'")
+            self.pointer(103, 98)
+            self.pointer(103, 98, "left")
+            self.keys("ctrl+shift+right b")
+            self.shell("timeout 10 sh -c 'until test -e receiver.focused; do sleep .1; done'")
+            self.pointer(103, 98, "left", False)
+            self.keys("x ret")
+            self.shell("timeout 10 sh -c 'until test -e receiver.received; do sleep .1; done'")
+            received = self.shell("cat receiver.received")
+            self.key("ctrl", "d")
+            self.words("drag-restored", "events")
+            if received != "bx":
+                raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
+            expected = "a\033[<0;10;5M\033[<0;1;1m"
         elif name == "geometry":
             self.expect(name, geometry)
         elif name == "scroll-cache":

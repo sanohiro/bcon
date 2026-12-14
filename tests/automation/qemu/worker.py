@@ -21,17 +21,19 @@ def run(case, *, check_removal=False):
     if case == "input":
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
-    elif case == "events":
+    elif case in ("events", "split-drag", "receiver"):
         display("Input events > ")
         previous = termios.tcgetattr(0)
         try:
             tty.setraw(0)
             display("\033[?1000h\033[?1006h")
-            Path("events.ready").touch()
+            Path(case + ".ready").touch()
             data = bytearray()
             while not data.endswith(b"\r"):
                 data.extend(os.read(0, 256))
-            Path("events.received").write_bytes(data[:-1])
+                if case != "events" and data.endswith((b"a", b"b")):
+                    Path(case + ".focused").touch()
+            Path(case + ".received").write_bytes(data[:-1])
         finally:
             display("\033[?1006l\033[?1000l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
@@ -264,6 +266,9 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
 if __name__ == "__main__":
     if os.environ.get("TERM_PROGRAM") != "bcon" or not sys.stdin.isatty():
         sys.exit("Expected a bcon PTY")
+    if sys.argv[1:] == ["receiver"]:
+        run("receiver")
+        sys.exit(0)
     if Path("split-active").exists():
         Path("split-active").unlink()
         try:

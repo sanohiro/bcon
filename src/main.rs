@@ -2346,8 +2346,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mouse_y: f64 = (screen_h / 2) as f64;
 
     let mut held_mouse_buttons = Vec::with_capacity(5);
-    // Shift+click while the app has mouse reporting on: bcon handles this
-    // press/drag/release itself instead of reporting it (as xterm/kitty do).
+    // Local presses, including Shift+click when the app reports mouse input.
     // One bit per button (see `forced_local_bit`), so another button's press
     // cannot cancel a forced drag that is still in progress.
     let mut mouse_forced_local: u8 = 0;
@@ -3812,7 +3811,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // so text can still be selected and pasted.
                         let mouse_mode = term.mouse_mode_enabled();
                         let bit = forced_local_bit(*button);
-                        if mouse_mode && shift_pressed && bit != 0 {
+                        if !mouse_mode || shift_pressed {
                             mouse_forced_local |= bit;
                         } else {
                             mouse_forced_local &= !bit;
@@ -3931,7 +3930,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let bit = forced_local_bit(*button);
                         let forced_local = mouse_forced_local & bit != 0;
                         mouse_forced_local &= !bit;
-                        if term.mouse_mode_enabled() && !forced_local {
+                        // Focus changes already released the old pane's buttons.
+                        // Ignore unmatched releases, including clicks consumed by the UI.
+                        if !forced_local && !held_mouse_buttons.contains(button) {
+                            continue;
+                        }
+                        if !forced_local {
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let _ = term.send_mouse_release(
                                 *button as u8,
