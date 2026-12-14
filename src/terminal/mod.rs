@@ -3221,6 +3221,23 @@ impl Terminal {
         }
     }
 
+    /// Copy mode: put the cursor on the current search match, which
+    /// `scroll_to_current_match` has scrolled into view.
+    pub fn copy_mode_goto_current_match(&mut self) {
+        let Some(&(line, col, _)) = self.search.as_ref().and_then(|s| s.matches.get(s.current_match)) else {
+            return;
+        };
+        let view_top = self.grid.scrollback_len() - self.scroll_offset;
+        let Some(row) = line.checked_sub(view_top).filter(|&row| row < self.grid.rows()) else { return };
+        if let Some(cm) = &mut self.copy_mode {
+            cm.cursor_row = row;
+            cm.cursor_col = col.min(self.grid.cols() - 1);
+            if cm.selecting {
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+            }
+        }
+    }
+
     /// Copy mode: go to beginning
     pub fn copy_mode_goto_top(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
@@ -4263,6 +4280,20 @@ mod review_regression_tests {
         t.copy_mode_yank();
         // From column 1 of line "0" (the cursor) to the anchor on line "5".
         assert_eq!(t.clipboard.read().unwrap(), "\n1\n2\n3\n4\n5");
+    }
+
+    #[test]
+    fn copy_mode_search_moves_the_cursor_to_a_history_match() {
+        let mut t = term(10, 3, b"abc\r\nfind me\r\nx\r\ny\r\nz");
+        t.enter_copy_mode();
+        t.start_search();
+        t.search.as_mut().unwrap().query = "me".into();
+        t.execute_search();
+        t.scroll_to_current_match();
+        t.copy_mode_goto_current_match();
+        let cm = t.copy_mode.as_ref().unwrap();
+        assert_eq!((cm.cursor_row, cm.cursor_col), (0, 5));
+        assert_eq!(t.display_cell(0, 5).ch(), 'm');
     }
 
     #[test]

@@ -3501,21 +3501,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     term.scroll_to_current_match();
                                     // If in copy mode, end search and move cursor to match position
                                     if term.copy_mode.is_some() {
-                                        if let Some(ref s) = term.search {
-                                            if !s.matches.is_empty() {
-                                                let (abs_row, start_col, _) =
-                                                    s.matches[s.current_match];
-                                                let scrollback_len = term.grid.scrollback_len();
-                                                // Convert to display coordinates
-                                                if abs_row >= scrollback_len {
-                                                    let display_row = abs_row - scrollback_len;
-                                                    if let Some(ref mut cm) = term.copy_mode {
-                                                        cm.cursor_row = display_row;
-                                                        cm.cursor_col = start_col;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        term.copy_mode_goto_current_match();
                                         term.end_search();
                                     }
                                 }
