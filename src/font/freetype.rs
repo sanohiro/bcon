@@ -495,7 +495,7 @@ impl FtFont {
 
     /// Rasterize directly from glyph ID
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
-        let load_flags = LoadFlag::DEFAULT | LoadFlag::TARGET_LCD;
+        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
 
         if self.face.load_glyph(glyph_id, load_flags).is_err() {
             return None;
