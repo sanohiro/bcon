@@ -700,6 +700,8 @@ impl<'a> Perform for Performer<'a> {
             Some(DcsHandler::XtGetTcap(ref mut buffer)) => {
                 if buffer.len() < MAX_XTGETTCAP_BUFFER {
                     buffer.push(byte);
+                } else {
+                    *self.dcs_handler = None;
                 }
             }
             Some(DcsHandler::Decrqss(ref mut buffer)) => {
@@ -1513,6 +1515,12 @@ impl<'a> Performer<'a> {
     /// Query: DCS + q Pt ST (Pt is hex-encoded capability name, ; separated)
     /// Response: DCS 1 + r Pt = Pv ST (capability exists) or DCS 0 + r Pt ST (not found)
     fn handle_xtgettcap(&mut self, buffer: &[u8]) {
+        // Only validated capability names may be echoed to the PTY.
+        if !buffer.split(|&b| b == b';').all(|name| {
+            name.len() % 2 == 0 && name.iter().all(u8::is_ascii_hexdigit)
+        }) {
+            return;
+        }
         let query_str = String::from_utf8_lossy(buffer);
         trace!("XTGETTCAP: query={}", query_str);
 

@@ -523,9 +523,9 @@ fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: 
 }
 
 fn image_byte_size(image: &TerminalImage) -> usize {
-    image.data.len()
-        + image.frames.iter().map(|f| f.data.len()).sum::<usize>()
-        + image.indexed.as_ref().map_or(0, |p| p.data.len())
+    image.data.capacity()
+        + image.frames.iter().map(|f| f.data.capacity()).sum::<usize>()
+        + image.indexed.as_ref().map_or(0, |p| p.data.capacity())
 }
 
 impl ImageRegistry {
@@ -4143,6 +4143,18 @@ mod animation_tests {
     }
 
     #[test]
+    fn registry_counts_allocated_capacity() {
+        let mut images = ImageRegistry::new();
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.resize(4, 0);
+        let allocated = bytes.capacity();
+        images.insert(TerminalImage::new(1, 1, 1, bytes));
+        assert_eq!(images.total_bytes, allocated);
+        images.remove(1);
+        assert_eq!(images.total_bytes, 0);
+    }
+
+    #[test]
     fn partial_frame_preserves_base_and_compose_updates_root() {
         let root = TerminalImage::new(42, 2, 2, [10, 20, 30, 255].repeat(4));
         let mut images = ImageRegistry::new();
@@ -4183,6 +4195,17 @@ mod review_regression_tests {
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
         }
+    }
+
+    #[test]
+    fn xtgettcap_rejects_malformed_names() {
+        let mut t = term(10, 5, b"");
+        for query in [b"54\r4e".as_slice(), b"544", b"GG", b"544e;XX"] {
+            t.process_output(&[b"\x1bP+q".as_slice(), query, b"\x1b\\"].concat());
+            assert!(t.pty_response.is_empty());
+        }
+        t.process_output(b"\x1bP+q544e;ffff\x1b\\");
+        assert!(t.pty_response.ends_with(b"\x1bP0+rffff\x1b\\"));
     }
 
     fn term(cols: usize, rows: usize, bytes: &[u8]) -> Terminal {

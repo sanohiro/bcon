@@ -629,7 +629,7 @@ impl KittyDecoder {
                         self.params.more = value == "1";
                     }
                     "o" => {
-                        self.params.compression = value.chars().next();
+                        self.params.compression = Some(if value == "z" { 'z' } else { '?' });
                     }
                     "q" => {
                         self.params.quiet = value.parse().unwrap_or(0);
@@ -722,6 +722,9 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let mut params = self.params;
+        if !matches!(params.compression, None | Some('z')) {
+            return Err("EINVAL:unsupported compression".into());
+        }
 
         // payload_buffer already contains decoded bytes (chunks are decoded
         // on arrival in process_with_spare()).
@@ -1069,6 +1072,9 @@ fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, V
                 return Err("missing width/height for RGBA".to_string());
             }
             let expected_size = rgba_size(w, h)?;
+            if data.len() > expected_size {
+                return Err("RGBA data exceeds pixel layout".into());
+            }
             let mut data = data;
             if data.len() != expected_size {
                 trace!(
@@ -1730,6 +1736,16 @@ mod tests {
                     assert_eq!(img.data, rgb_to_rgba(&bytes, 3, 1).unwrap());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reject_unknown_compression_and_excess_rgba() {
+        for body in ["o=x", "o=zz", "o=", "q=0"] {
+            let mut decoder = KittyDecoder::new();
+            let pixels = if body == "q=0" { "AAAAAAAA" } else { "AAAAAA==" };
+            decoder.process(format!("a=t,f=32,s=1,v=1,{body};{pixels}").as_bytes());
+            assert!(decoder.finish(1, false, Vec::new(), |_, _, _| unreachable!()).is_err());
         }
     }
 

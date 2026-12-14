@@ -3430,6 +3430,9 @@ impl Grid {
         if let Some(saved) = self.alternate_screen.take() {
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
+            // Damage and pending scroll copies belong to the alternate screen.
+            self.dirty_rows.resize(saved.rows, true);
+            self.mark_all_dirty();
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
@@ -3506,6 +3509,9 @@ impl Grid {
         if let Some(saved) = self.alternate_screen.take() {
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
+            // Damage and pending scroll copies belong to the alternate screen.
+            self.dirty_rows.resize(saved.rows, true);
+            self.mark_all_dirty();
             self.cols = saved.cols;
             self.rows = saved.rows;
             self.cells = saved.cells;
@@ -4866,6 +4872,22 @@ mod tests {
         assert_eq!(grid.cursor_row, 0);
         assert_eq!(rows_text(&grid)[0].trim_end(), "$");
         assert!(grid.scrollback_len() >= history);
+    }
+
+    #[test]
+    fn restoring_shorter_screen_discards_alternate_damage() {
+        for save_cursor in [false, true] {
+            let mut g = Grid::new(80, 24);
+            g.move_cursor_to(22, 1);
+            if save_cursor { g.enter_alternate_screen(); } else { g.enter_alternate_screen_1047(); }
+            g.resize(80, 20);
+            g.clear_dirty();
+            g.track_scroll();
+            if save_cursor { g.leave_alternate_screen(); } else { g.leave_alternate_screen_1047(); }
+            assert_eq!(g.dirty_rows.len(), 20);
+            assert_eq!(g.cursor_row, 19);
+            assert!(g.pending_scroll.is_none() && g.all_dirty);
+        }
     }
 
     #[test]
