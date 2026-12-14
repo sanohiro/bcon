@@ -971,6 +971,9 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
 /// not a target token, the destination defaults to `User` so that the
 /// legacy form `--init-config=vim,jp` keeps writing to
 /// `~/.config/bcon/config.toml`.
+/// Preset names accepted by `--init-config`
+pub const INIT_PRESETS: &[&str] = &["default", "vim", "emacs", "japanese", "jp"];
+
 pub fn parse_init_config_arg(arg: &str) -> (WriteTarget, Vec<String>) {
     let tokens: Vec<&str> = arg
         .split(',')

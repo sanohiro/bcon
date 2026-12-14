@@ -1466,6 +1466,12 @@ fn main() -> Result<()> {
 
         let (target, preset_owned) = config::parse_init_config_arg(arg_value);
         let preset_strs: Vec<&str> = preset_owned.iter().map(|s| s.as_str()).collect();
+        // A mistyped target (e.g. a relative path) would otherwise be taken
+        // for an unknown preset and the user config overwritten.
+        if let Some(unknown) = preset_strs.iter().find(|p| !config::INIT_PRESETS.contains(p)) {
+            anyhow::bail!("Unknown --init-config preset or target `{unknown}`. Presets: {}; \
+                targets: user, system, or a path starting with / or ~/", config::INIT_PRESETS.join(", "));
+        }
 
         let target_display = match &target {
             config::WriteTarget::User => "user (~/.config/bcon/config.toml)".to_string(),
