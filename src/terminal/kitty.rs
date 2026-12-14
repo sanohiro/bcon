@@ -294,8 +294,8 @@ pub struct KittyParams {
     pub data_offset: u32,
     /// Feature query target action (e)
     pub feature: Option<char>,
-    /// Keys of the first chunk in the order sent, for feature query replies
-    pub raw_keys: Vec<(String, String)>,
+    /// Supported keys in request order, only for feature queries.
+    pub feature_keys: String,
 
     // Animation parameters
     /// Frame number (r) - 1-based frame index
@@ -405,6 +405,7 @@ impl KittyDecoder {
             && now.duration_since(self.last_chunk) >= std::time::Duration::from_secs(60)
         {
             self.discard = true;
+            self.params.feature_keys = String::new();
             self.payload_buffer = Vec::new();
             self.rgb = None;
         }
@@ -555,7 +556,6 @@ impl KittyDecoder {
     fn parse_params(&mut self, params_str: &str) {
         for part in params_str.split(',') {
             if let Some((key, value)) = part.split_once('=') {
-                self.params.raw_keys.push((key.to_string(), value.to_string()));
                 match key {
                     "a" => {
                         self.params.action = match value {
@@ -698,6 +698,12 @@ impl KittyDecoder {
                     }
                     _ => trace!("Kitty: unknown param {}={}", key, value),
                 }
+            }
+        }
+        // Ordinary image transfers never need a copy of their header.
+        if self.params.action == KittyAction::Query {
+            if let Some(action) = self.params.feature {
+                self.params.feature_keys = supported_feature_keys(action, params_str);
             }
         }
     }
@@ -1502,13 +1508,13 @@ pub fn standalone_action(data: &[u8]) -> Option<char> {
 /// Keys of a feature query (`a=q,e=<action>`) that bcon supports with that
 /// action, in the order they were sent, led by `e` itself. Empty when the
 /// action is unknown, which tells the client it is unsupported.
-pub fn supported_feature_keys(params: &KittyParams) -> String {
+fn supported_feature_keys(action: char, header: &str) -> String {
     use std::fmt::Write;
-    let Some(action) = params.feature.filter(|a| "tTqpdfac".contains(*a)) else {
+    if !"tTqpdfac".contains(action) {
         return String::new();
-    };
+    }
     let mut out = format!("e={action}");
-    for (key, value) in &params.raw_keys {
+    for (key, value) in header.split(',').filter_map(|part| part.split_once('=')) {
         if feature_supported(action, key, value) {
             let _ = write!(out, ",{key}={value}");
         }

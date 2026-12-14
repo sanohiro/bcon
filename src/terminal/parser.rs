@@ -1187,7 +1187,10 @@ impl<'a> Performer<'a> {
             return;
         }
         let id = params.get(1).and_then(|p| {
-            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id=")).map(str::to_owned)
+            // Keep the URL usable without retaining a large optional ID
+            // in each distinct scrollback link.
+            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id="))
+                .filter(|id| id.len() <= MAX_URI).map(str::to_owned)
         });
         // Reuse the link when a program repeats it for every span.
         if self.grid.current_hyperlink.as_ref().is_some_and(|link| link.id == id && link.url == uri) {

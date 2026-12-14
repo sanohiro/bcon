@@ -1746,9 +1746,8 @@ impl Terminal {
 
         // A feature query reports what bcon understands and changes nothing.
         if action == KittyAction::Query && params.feature.is_some() {
-            let keys = kitty::supported_feature_keys(params);
             let reply = ReplyKeys { id: params.id, ..Default::default() };
-            self.maybe_send_kitty_response(params.id != 0, quiet, reply, Ok(&keys));
+            self.maybe_send_kitty_response(params.id != 0, quiet, reply, Ok(&params.feature_keys));
             return;
         }
 
@@ -5050,6 +5049,15 @@ mod review_regression_tests {
         let t = term(10, 3, b"\x1b]4;1;?\x1b");
         assert!(t.pty_response.starts_with(b"\x1b]4;1;rgb:"));
         assert!(t.pty_response.ends_with(b"\x1b\\"));
+    }
+
+    #[test]
+    fn oversized_link_id_is_not_retained() {
+        let link = format!("\x1b]8;id={};https://example.com\x07x", "y".repeat(8192));
+        let t = term(10, 3, link.as_bytes());
+        let link = t.grid.cell(0, 0).hyperlink.as_ref().unwrap();
+        assert_eq!(link.url, "https://example.com");
+        assert!(link.id.is_none());
     }
 
     #[test]
