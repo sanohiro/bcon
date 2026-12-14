@@ -484,6 +484,12 @@ pub struct ImageRegistry {
 }
 
 /// Calculate memory usage of a TerminalImage
+/// The row a placement stores for `screen_row`: overlays (C=1) keep
+/// screen-relative rows, others absolute ones.
+fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: u64) -> u64 {
+    if placement.overlay { screen_row } else { screen_row + scrollback }
+}
+
 fn image_byte_size(image: &TerminalImage) -> usize {
     image.data.len()
         + image.frames.iter().map(|f| f.data.len()).sum::<usize>()
@@ -1743,9 +1749,11 @@ impl Terminal {
                     }
                     'c' | 'C' => {
                         // Delete at cursor position (convert to absolute)
-                        let abs_row = self.grid.cursor_row as u64 + self.grid.scrollback_total();
+                        let screen_row = self.grid.cursor_row as u64;
+                        let sb = self.grid.scrollback_total();
                         let col = self.grid.cursor_col;
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1753,8 +1761,10 @@ impl Terminal {
                     'p' | 'P' => {
                         // Delete at specific cell (x=col, y=row, 1-based, convert to absolute)
                         let col = params.x.saturating_sub(1) as usize;
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1768,8 +1778,10 @@ impl Terminal {
                     }
                     'y' | 'Y' => {
                         // Delete at row (1-based, convert to absolute)
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                         });
                     }
@@ -1781,9 +1793,11 @@ impl Terminal {
                     'q' | 'Q' => {
                         // Delete at specific cell + z-index
                         let col = params.x.saturating_sub(1) as usize;
-                        let abs_row = params.y.saturating_sub(1) as u64 + self.grid.scrollback_total();
+                        let screen_row = params.y.saturating_sub(1) as u64;
+                        let sb = self.grid.scrollback_total();
                         let z = params.z_index;
                         self.grid.image_placements.retain(|p| {
+                            let abs_row = placement_row(p, screen_row, sb);
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells
                               && p.z == z)
@@ -4123,6 +4137,20 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn position_deletes_find_overlays_after_scrolling() {
+        let mut t = term(40, 5, &b"\n".repeat(10));
+        assert!(t.grid.scrollback_total() > 0);
+        let place = b"\x1b[2;3H\x1b_Ga=T,i=5,C=1,c=4,r=2,f=24,s=1,v=1,q=2;/wAA\x1b\\";
+        for delete in [&b"\x1b[3;4H\x1b_Ga=d,d=c;\x1b\\"[..], b"\x1b_Ga=d,d=p,x=4,y=3;\x1b\\",
+                       b"\x1b_Ga=d,d=y,y=2;\x1b\\", b"\x1b_Ga=d,d=q,x=3,y=2,z=0;\x1b\\"] {
+            feed(&mut t, place);
+            assert_eq!(t.grid.image_placements.len(), 1);
+            feed(&mut t, delete);
+            assert!(t.grid.image_placements.is_empty(), "{}", String::from_utf8_lossy(delete));
+        }
     }
 
     #[test]
