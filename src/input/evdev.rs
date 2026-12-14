@@ -1225,9 +1225,10 @@ pub fn keysym_to_bytes_with_mods(
 
     // Ctrl + letter or symbol gives a C0 control byte, ESC-prefixed with Alt.
     // Use the keysym: xkb's text is already a control byte (or, on the IME
-    // ForwardKey path, the bare character).
+    // ForwardKey path, the bare character). Keypad keysyms are not ASCII and
+    // keep their digits.
     if ctrl {
-        let ch = char::from_u32(raw).filter(char::is_ascii).or_else(|| utf8.chars().next());
+        let ch = char::from_u32(raw).filter(char::is_ascii);
         let code = ch.filter(|ch| !shift || !ch.is_ascii_alphabetic()).and_then(ctrl_byte);
         if let Some(code) = code {
             return if alt { vec![0x1b, code] } else { vec![code] };
@@ -1595,6 +1596,8 @@ mod kitty_encoding_tests {
         assert_eq!(keysym_to_bytes_with_mods(bracket, "[", true, false, false, &cfg), b"\x1b");
         let space = xkb::Keysym::new(0x20);
         assert_eq!(keysym_to_bytes_with_mods(space, " ", true, false, false, &cfg), b"\x00");
+        let kp2 = xkb::Keysym::new(keysyms::KEY_KP_2);
+        assert_eq!(keysym_to_bytes_with_mods(kp2, "2", true, false, false, &cfg), b"2");
         let kitty = KeyboardConfig { kitty_flags: 1, ..KeyboardConfig::default() };
         assert_eq!(keysym_to_bytes_with_mods(left_tab, "", false, false, true, &kitty), b"\x1b[9;2u");
     }
