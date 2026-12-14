@@ -4943,6 +4943,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     for col in start_col..clamped_end {
                         let cell = if term.scroll_offset > 0 { term.display_cell(row, col) } else { grid.cell(row, col) };
                         if cell.width == 0 { continue; }
+                        let x = margin_x + col as f32 * cell_w;
+                        let w = cell.width.max(1) as f32 * cell_w;
+                        // Over an image below the text keep a translucent
+                        // tint, as Pass 1 keeps those cells see-through.
+                        if has_z_neg_images && z_neg_placements.iter()
+                            .any(|&(r0, c0, r1, c1, _)| row >= r0 && row < r1 && col >= c0 && col < c1)
+                        {
+                            text_renderer.push_rect(x, y, w, cell_h, hl, &glyph_atlas);
+                            continue;
+                        }
                         let mut bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
                             effective_fg(&cell.fg)
                         } else {
@@ -4957,8 +4967,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             bg[i] = hl[i] * hl[3] + bg[i] * (1.0 - hl[3]);
                         }
                         bg[3] = 1.0;
-                        let x = margin_x + col as f32 * cell_w;
-                        let w = cell.width.max(1) as f32 * cell_w;
                         text_renderer.push_rect(x, y, w, cell_h, bg, &glyph_atlas);
                     }
                 }
