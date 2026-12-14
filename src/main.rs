@@ -1319,10 +1319,11 @@ fn forced_local_bit(button: input::MouseButton) -> u8 {
 }
 
 /// Update text selection range for a configured selection keybind.
-fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, cols: usize) {
-    let cur_row = term.grid.cursor_row;
-    let cur_col = term.grid.cursor_col;
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) {
+    let cols = term.grid.cols();
     let rows = term.grid.rows();
+    let cur_row = term.grid.cursor_row.saturating_add(term.scroll_offset).min(rows - 1);
+    let cur_col = term.grid.cursor_col.min(cols - 1);
 
     // Start selection with cursor position as anchor if no selection exists
     let sel = term.selection.get_or_insert(terminal::Selection {
@@ -1367,6 +1368,8 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove, 
 /// Truncate a string to fit within `max_cols` display columns.
 /// CJK characters count as 2 columns. Appends "…" if truncated.
 fn truncate_to_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 { return String::new(); }
+    if unicode_width::UnicodeWidthStr::width(s) <= max_cols { return s.to_owned(); }
     let mut result = String::new();
     let mut cols = 0;
     for ch in s.chars() {
@@ -1380,6 +1383,18 @@ fn truncate_to_width(s: &str, max_cols: usize) -> String {
         cols += w;
     }
     result
+}
+
+#[test]
+fn selection_and_titles_use_visible_columns() {
+    assert_eq!(truncate_to_width("ab日", 4), "ab日");
+    assert_eq!(truncate_to_width("ab日", 3), "ab…");
+    assert_eq!(truncate_to_width("abc", 0), "");
+    let mut term = terminal::Terminal::new(6, 5).unwrap();
+    term.scroll_offset = 2;
+    handle_selection_key(&mut term, SelectionMove::End);
+    let sel = term.selection.unwrap();
+    assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
 }
 
 /// Consecutive successful swaps with the same preview and edit row.
@@ -1597,6 +1612,7 @@ fn main() -> Result<()> {
     let mut kb_select_home = config::ParsedKeybinds::parse(&cfg.keybinds.select_home);
     let mut kb_select_end = config::ParsedKeybinds::parse(&cfg.keybinds.select_end);
     let mut kb_reset_terminal = config::ParsedKeybinds::parse(&cfg.keybinds.reset_terminal);
+    let mut kb_ime_toggle = config::ParsedKeybinds::parse(&cfg.keybinds.ime_toggle);
     let mut kb_notification_panel = config::ParsedKeybinds::parse(&cfg.keybinds.notification_panel);
     let mut kb_notification_mute = config::ParsedKeybinds::parse(&cfg.keybinds.notification_mute);
     // Pane/tab keybinds
@@ -2848,7 +2864,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        let term = tab_mgr.active_terminal_mut();
+        let mut term = tab_mgr.active_terminal_mut();
         // Config hot-reload (Linux only)
         #[cfg(target_os = "linux")]
         {
@@ -2877,6 +2893,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 kb_select_home = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_home);
                 kb_select_end = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_end);
                 kb_reset_terminal = config::ParsedKeybinds::parse(&new_cfg.keybinds.reset_terminal);
+                kb_ime_toggle = config::ParsedKeybinds::parse(&new_cfg.keybinds.ime_toggle);
                 kb_notification_panel =
                     config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_panel);
                 kb_notification_mute =
@@ -3124,8 +3141,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     shift_pressed = raw.mods_shift;
 
                     if !raw.is_press {
-                        if key_owners.get(&raw.keycode) == Some(&current_active_pid)
-                            && !dispatch_key(term, pane_ime, raw) {
+                        if let Some(&owner) = key_owners.get(&raw.keycode).filter(|&&id| id != current_active_pid) {
+                            if let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&owner)) {
+                                // Never route a background release through the focused IME.
+                                dispatch_key(&mut pane.terminal, None, raw);
+                            }
+                            key_owners.remove(&raw.keycode);
+                            term = tab_mgr.active_terminal_mut();
+                            continue;
+                        }
+                        if key_owners.contains_key(&raw.keycode) && !dispatch_key(term, pane_ime, raw) {
                             pending_input.push_front(event);
                             break;
                         }
@@ -3157,13 +3182,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     // Scroll up (configurable)
                     if kb_scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        term.scroll_back(grid_rows / 2);
+                        term.scroll_back((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
                     // Scroll down (configurable)
                     if kb_scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        term.scroll_forward(grid_rows / 2);
+                        term.scroll_forward((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
@@ -3216,6 +3241,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Notification panel toggle (configurable)
                     // Modal overlay — opens even during copy mode (higher z-order)
                     if kb_notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         notification_panel_open = !notification_panel_open;
                         notification_panel_scroll = 0;
                         needs_redraw = true;
@@ -3262,6 +3288,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 true
                             }
                             _ => {
+                                if input::is_modifier_keysym(keysym) { continue; }
                                 // Unrecognized key: close panel and fall through
                                 notification_panel_open = false;
                                 false
@@ -3496,6 +3523,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Copy mode start (configurable)
+                    // Pane bindings take priority (Vim uses Ctrl+Shift+J for down).
+                    if kb_ime_toggle.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Press {
+                            cfg.terminal.ime = !cfg.terminal.ime;
+                            needs_redraw = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if kb_copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if term.copy_mode.is_none() {
                             term.enter_copy_mode();
@@ -3705,7 +3741,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     };
 
                     if let Some(movement) = selection_move {
-                        handle_selection_key(term, movement, grid_cols);
+                        handle_selection_key(term, movement);
                         needs_redraw = true;
                         continue;
                     }
@@ -4023,6 +4059,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         held_mouse_buttons.retain(|held| held != button);
                     }
                     input::MouseEvent::Scroll { axis, lines, notches, x, y } => {
+                        let (mouse_offset_x, mouse_offset_y) = if multi_pane_mouse {
+                            let Some((pid, rect)) = pane_hit_rects.iter()
+                                .find(|(_, r)| r.contains(*x as f32, *y as f32)) else { continue };
+                            term = &mut tab_mgr.active_tab_mut().panes.get_mut(pid).unwrap().terminal;
+                            (rect.x as f64, rect.y as f64)
+                        } else { (mouse_offset_x, mouse_offset_y) };
+                        let last_col = term.grid.cols().saturating_sub(1);
+                        let last_row = term.grid.rows().saturating_sub(1);
                         // Account for terminal margin when converting to cell coordinates
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
@@ -4033,8 +4077,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         let amount = if use_mouse_wheel { *notches } else { *lines };
                         let steps = term.wheel_remainder.steps(*axis, amount, use_mouse_wheel);
-                        if steps == 0 { continue; }
-                        if use_mouse_wheel {
+                        if steps != 0 && use_mouse_wheel {
                             let pixel = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let button = match (axis, steps > 0) {
                                 (input::ScrollAxis::Vertical, false) => 64,
@@ -4045,12 +4088,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             for _ in 0..steps.unsigned_abs() {
                                 let _ = term.send_mouse_press(button, col.min(last_col), row.min(last_row), pixel);
                             }
-                        } else {
+                        } else if steps != 0 {
                             let previous = term.scroll_offset;
                             if steps > 0 { term.scroll_forward(steps as usize); }
                             else { term.scroll_back(steps.unsigned_abs() as usize); }
                             needs_redraw |= term.scroll_offset != previous;
                         }
+                        term = tab_mgr.active_terminal_mut();
                     }
                     input::MouseEvent::Gesture(action) => {
                         match action {
@@ -4139,7 +4183,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let _ = term;
         ime_states.retain(|id, state| {
             let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
-            if !cfg.terminal.ime { return false; }
+            if !cfg.terminal.ime {
+                reset_pane_ime(&mut pane.terminal, state);
+                return false;
+            }
             let focused = *id == current_active_pid;
             match apply_ime_events(&mut pane.terminal, state, focused, is_root) {
                 (true, true) if focused => {
@@ -4166,10 +4213,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let previous_scroll = tab_mgr.active_terminal().grid.scrollback_total();
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none());
         // Update tab title from active pane's window title (OSC 0/2)
-        let tab = tab_mgr.active_tab_mut();
-        if let Some(title) = tab.active_pane().terminal.grid.window_title.as_ref() {
-            if tab.title != *title {
-                tab.title = title.clone();
+        for tab in &mut tab_mgr.tabs {
+            let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
+            if tab.title != title {
+                tab.title = title.to_owned();
+                needs_redraw |= tab_bar_visible;
             }
         }
         let term = tab_mgr.active_terminal_mut();
@@ -4187,10 +4235,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if term.scroll_offset == 0 && !(mouse_selecting && term.grid.is_alternate_screen()) {
                 term.clear_selection();
             }
+        }
 
-            // Start flash if bell notification
-            if term.grid.bell_triggered {
-                term.grid.bell_triggered = false;
+        for pane in tab_mgr.tabs.iter_mut().flat_map(|tab| tab.panes.values_mut()) {
+            let term = &mut pane.terminal;
+            if std::mem::take(&mut term.grid.bell_triggered) && cfg.terminal.bell == "visual" {
                 needs_redraw = true;
                 bell_flash_until =
                     Some(std::time::Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
@@ -4224,6 +4273,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             term.last_notification_seq = current_seq;
         }
+        let term = tab_mgr.active_terminal_mut();
 
         if let Some(job) = screenshot_job.take_if(|job| job.is_finished()) {
             match job.join() {

@@ -388,6 +388,10 @@ class Guest:
             expected = "bcon"
         elif name == "events":
             self.words(name, "events")
+            self.keys("ctrl+shift+n")
+            self.expect("panel-open", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is not None)
+            self.keys("ctrl+shift+n")
+            self.expect("panel-closed", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is None)
             self.pointer(103, 98, "right")
             self.pointer(103, 98, "right", False)
             self.pointer(103, 98, "wheel-up")
@@ -427,6 +431,9 @@ class Guest:
             self.keys("ctrl+shift+right b")
             self.shell("timeout 10 sh -c 'until test -e receiver.focused; do sleep .1; done'")
             self.pointer(103, 98, "left", False)
+            # Scroll over the left receiver without changing keyboard focus.
+            self.pointer(103, 98, "wheel-up")
+            self.pointer(103, 98, "wheel-up", False)
             self.keys("x ret")
             self.shell("timeout 10 sh -c 'until test -e receiver.received; do sleep .1; done'")
             received = self.shell("cat receiver.received")
@@ -435,7 +442,7 @@ class Guest:
                         and im.crop((512, 100, 513, 600)).getbbox() is None)
             if received != "bx":
                 raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
-            expected = "a\033[<0;10;5M\033[<0;1;1m"
+            expected = "a\033[<0;10;5M\033[<0;1;1m\033[<64;10;5M"
         elif name == "geometry":
             self.expect(name, geometry)
         elif name == "scroll-cache":

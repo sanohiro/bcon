@@ -16,7 +16,6 @@ use input::event::gesture::{
 use input::event::{Event, EventTrait, GestureEvent, PointerEvent};
 use input::{Device as LibinputDevice, Libinput, LibinputInterface};
 use log::{debug, info, warn};
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd};
@@ -328,8 +327,8 @@ pub struct EvdevKeyboard {
     mouse_speed: f64,
     /// Scroll accumulator (accumulate until reaching line units)
 
-    /// Held keys: keycode -> (press time, next repeat time, RawKeyEvent)
-    held_keys: HashMap<u32, (Instant, Instant, RawKeyEvent)>,
+    /// Only the most recently pressed repeatable key can repeat.
+    repeating: Option<(Instant, RawKeyEvent)>,
     /// Key repeat delay (ms)
     repeat_delay_ms: u64,
     /// Key repeat rate (ms)
@@ -451,7 +450,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
-            held_keys: HashMap::new(),
+            repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             gesture_swipe_dx: 0.0,
@@ -562,7 +561,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
-            held_keys: HashMap::new(),
+            repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             mouse_config: mouse_config.clone(),
@@ -724,11 +723,10 @@ impl EvdevKeyboard {
                                 let now = Instant::now();
                                 let first_repeat =
                                     now + Duration::from_millis(self.repeat_delay_ms);
-                                self.held_keys
-                                    .insert(evdev_code, (now, first_repeat, raw_event.clone()));
+                                self.repeating = Some((first_repeat, raw_event.clone()));
                             }
-                        } else {
-                            self.held_keys.remove(&evdev_code);
+                        } else if self.repeating.as_ref().is_some_and(|(_, e)| e.keycode == evdev_code) {
+                            self.repeating = None;
                         }
 
                         events.push_back(InputEvent::Key(raw_event));
@@ -881,14 +879,9 @@ impl EvdevKeyboard {
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
                             continue;
                         }
-                        // Simple cleanup: clear all held keys and modifier
-                        // state. If the removed device was a keyboard with
-                        // keys held down, its Released events never arrive,
-                        // which would otherwise stick keys in self.held_keys
-                        // and generate phantom key repeats. Suspending bcon
-                        // does the same thing, so users are already used to
-                        // this behavior on transient state loss.
-                        self.held_keys.clear();
+                        // A disconnected keyboard can no longer send the
+                        // release that would normally stop key repeat.
+                        self.repeating = None;
                         // XKB state can also be stuck if a modifier was held
                         // on the removed device; rebuild it from the keymap.
                         self.mods.reset();
@@ -902,7 +895,7 @@ impl EvdevKeyboard {
         // Generate key repeats
         let now = Instant::now();
         let repeat_interval = Duration::from_millis(self.repeat_rate_ms.max(1));
-        for (_keycode, (_, next_repeat, event)) in self.held_keys.iter_mut() {
+        if let Some((next_repeat, event)) = &mut self.repeating {
             if now >= *next_repeat {
                 // Generate repeat event, rebuilt from the current XKB state:
                 // a modifier may have been pressed or released since the
@@ -922,7 +915,7 @@ impl EvdevKeyboard {
     }
 
     pub fn next_repeat(&self) -> Option<Instant> {
-        self.held_keys.values().map(|(_, at, _)| *at).min()
+        self.repeating.as_ref().map(|(at, _)| *at)
     }
 
     /// Get current mouse position
@@ -938,7 +931,7 @@ impl EvdevKeyboard {
         info!("Suspending libinput");
         self.input.suspend();
         // Clear held keys to avoid stuck keys after resume
-        self.held_keys.clear();
+        self.repeating = None;
         self.mods.reset();
     }
 
