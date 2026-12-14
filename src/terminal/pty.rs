@@ -643,6 +643,24 @@ fn child_running(pid: Pid) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
+    // Read fresh membership for each check. Avoid allocating an OsString
+    // for every PID on the system on the keyboard input path.
+    let Ok(procfs) = std::fs::File::open("/proc") else { return false };
+    let mut buf = [std::mem::MaybeUninit::uninit(); 8192];
+    let mut entries = rustix::fs::RawDir::new(procfs, &mut buf);
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { return false };
+        let Ok(name) = entry.file_name().to_str() else { continue };
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        // SAFETY: getpgid takes a numeric PID and returns no pointers.
+        if unsafe { libc::getpgid(pid) } == group && !visit(pid) { return false; }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
 fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else { return false };
     for entry in entries {

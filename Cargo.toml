@@ -76,6 +76,8 @@ sd-notify = "0.4"
 
 # Linux-only dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
+# Allocation-free procfs directory iteration
+rustix = { version = "1.1", features = ["fs"] }
 # File watching for hot reload
 notify = "6.1"
 # Session management (optional - enables running without root)

@@ -1024,6 +1024,35 @@ mod launcher_tests {
     }
 
     #[test]
+    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (wake, _signal) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let client = ImeClient {
+            event_rx,
+            wake,
+            focus: tokio::sync::watch::channel(false).0,
+            key_tx: tokio::sync::mpsc::channel(1).0,
+            _cancel: cancel,
+            thread: std::thread::spawn(move || { let _ = cancelled.blocking_recv(); }),
+        };
+        let mut state = PaneIme { client: Some(client), ..Default::default() };
+        let mut term = crate::terminal::Terminal::new(10, 3)?;
+        // A root session without a logged-in owner cannot accept generated text.
+        event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
+            keysym: b'a' as u32, keycode: 30, xkb_state: 0, utf8: "a".into(),
+            is_press: true, action: KeyAction::Press, time_usec: 0,
+            mods_shift: false, mods_ctrl: false, mods_alt: false,
+        })).unwrap();
+        event_tx.send(ImeEvent::Commit("generated".into())).unwrap();
+        let (_, wrote_commit) = crate::apply_ime_events(&mut term, &mut state, true, true);
+        assert!(!wrote_commit);
+        assert!(state.client.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn launcher_requires_a_complete_readiness_message_before_deadline() {
         let (rx, mut tx) = UnixStream::pair().unwrap();
         tx.write_all(b"rea").unwrap();

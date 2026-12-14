@@ -1202,23 +1202,30 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
-    let mut events = client.poll_events().peekable();
-    let first = events.next();
-    let active = first.is_some() || !state.preedit.is_empty() || state.candidates.is_some();
     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
-    if active && ((is_root && (state.uid.is_none() || state.uid != term.logged_in_uid()))
-        || !term.ime_foreground_allowed(owner)) {
-        if let Some(input::ime::ImeEvent::UnhandledKey(raw)) = &first {
-            write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
-        }
+    let allowed = |term: &terminal::Terminal| {
+        (!is_root || state.uid.is_some() && state.uid == term.logged_in_uid())
+            && term.ime_foreground_allowed(owner)
+    };
+    let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
+    if checked && !allowed(term) {
         reset_pane_ime(term, state);
         return (true, false);
     }
-    let events = first.into_iter().chain(events);
     let mut redraw = false;
     let mut wrote = false;
     let previous_offset = term.scroll_offset;
-    for event in events {
+    for event in client.poll_events() {
+        // UnhandledKey contains the physical event we checked before dispatch.
+        // Even a reset forwards it. Recheck the entire foreground group before
+        // accepting the first IME-generated event, including ForwardKey.
+        if !checked && !matches!(event, input::ime::ImeEvent::UnhandledKey(_)) {
+            if !allowed(term) {
+                reset_pane_ime(term, state);
+                return (true, false);
+            }
+            checked = true;
+        }
         match event {
             input::ime::ImeEvent::Commit(text) => {
                 trace!("IME commit received");
