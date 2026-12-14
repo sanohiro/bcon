@@ -786,7 +786,12 @@ impl KittyDecoder {
 
         // zlib decompression
         if params.compression == Some('z') {
-            data = decompress_zlib(&data)?;
+            let limit = if params.format == KittyFormat::Rgba {
+                rgba_size(params.width, params.height)?
+            } else {
+                MAX_IMAGE_DATA_SIZE
+            };
+            data = decompress_zlib(&data, limit)?;
             if !direct {
                 validate_pixel_size(&params, data.len()).map_err(|_| FILE_READ_ERROR.to_string())?;
             }
@@ -1317,7 +1322,7 @@ fn rgb_to_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> 
 }
 
 /// zlib decompression (with output size limit)
-fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+fn decompress_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut decoder = flate2::read::ZlibDecoder::new(data);
     let mut output = Vec::new();
@@ -1328,13 +1333,10 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         match decoder.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                output.extend_from_slice(&buf[..n]);
-                if output.len() > MAX_IMAGE_DATA_SIZE {
-                    return Err(format!(
-                        "decompressed data too large (max {} bytes)",
-                        MAX_IMAGE_DATA_SIZE
-                    ));
+                if n > limit - output.len() {
+                    return Err(format!("decompressed data too large (max {limit} bytes)"));
                 }
+                output.extend_from_slice(&buf[..n]);
             }
             Err(e) => return Err(format!("zlib decompress error: {}", e)),
         }
@@ -1736,6 +1738,20 @@ mod tests {
                     assert_eq!(img.data, rgb_to_rgba(&bytes, 3, 1).unwrap());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compressed_rgba_respects_the_declared_layout() {
+        use std::io::Write;
+        for size in [4, 5] {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            z.write_all(&vec![0; size]).unwrap();
+            let data = b64_encode(&z.finish().unwrap());
+            let mut decoder = KittyDecoder::new();
+            decoder.process(format!("a=t,f=32,s=1,v=1,o=z;{data}").as_bytes());
+            let result = decoder.finish(1, false, Vec::new(), |_, _, _| unreachable!());
+            assert_eq!(result.is_ok(), size == 4);
         }
     }
 
