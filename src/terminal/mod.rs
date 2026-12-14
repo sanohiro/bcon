@@ -1424,7 +1424,10 @@ impl Terminal {
             i += 1;
 
             if matches!(byte, 0x18 | 0x1a) && !matches!(self.apc_state, ApcState::Normal) {
-                self.apc_buffer.clear();
+                if matches!(self.apc_state, ApcState::InApc | ApcState::ApcEscape) {
+                    self.abort_kitty_chunk();
+                }
+                self.clear_control_buffer();
                 self.dcs_handler = None;
                 self.apc_state = ApcState::Normal;
                 continue;
@@ -1622,6 +1625,12 @@ impl Terminal {
             performer.osc_dispatch(&params, bell);
         }
         if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
+        self.clear_control_buffer();
+    }
+
+    // Reuse the common small buffer without pinning megabytes after a
+    // large clipboard copy, image command or cancelled control string.
+    fn clear_control_buffer(&mut self) {
         self.apc_buffer.clear();
         if self.apc_buffer.capacity() > 65536 { self.apc_buffer = Vec::new(); }
     }
@@ -1658,8 +1667,20 @@ impl Terminal {
         }
     }
 
-    /// Process APC sequence
+    fn abort_kitty_chunk(&mut self) {
+        // A cancelled standalone command does not interrupt another transfer.
+        let Some(payload) = self.apc_buffer.strip_prefix(b"G") else { return };
+        if self.kitty_decoder.is_some() && kitty::standalone_action(payload).is_none() {
+            self.kitty_decoder = None;
+        }
+    }
+
     fn process_apc(&mut self) {
+        self.process_kitty_apc();
+        self.clear_control_buffer();
+    }
+
+    fn process_kitty_apc(&mut self) {
         self.finish_reset();
         // Kitty graphics: ESC _ G ... ST
         if self.apc_buffer.is_empty() || self.apc_buffer[0] != b'G' {
@@ -1670,7 +1691,7 @@ impl Terminal {
         if self.apc_buffer.len() >= MAX_APC_BUFFER_SIZE {
             // A discarded continuation leaves a hole in the transfer.
             // Do not consume the next image as another chunk of this one.
-            self.kitty_decoder = None;
+            self.abort_kitty_chunk();
             log::warn!("Kitty APC exceeds {} bytes, ignoring", MAX_APC_BUFFER_SIZE);
             return;
         }
@@ -4305,6 +4326,20 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn cancelled_continuations_and_large_control_strings_release_storage() {
+        for cancel in [0x18, 0x1a] {
+            let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
+            feed(&mut t, b"\x1b_Gm=0;AA");
+            feed(&mut t, &[cancel]);
+            assert!(t.kitty_decoder.is_none());
+            feed(&mut t, b"\x1b]52;c;");
+            for _ in 0..20 { feed(&mut t, &[b'A'; 4096]); }
+            feed(&mut t, &[cancel]);
+            assert!(t.apc_buffer.capacity() <= 65536);
+        }
+    }
+
+    #[test]
     fn oversized_continuation_aborts_the_transfer() {
         let mut t = term(8, 4, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,q=2,m=1;/wAA\x1b\\");
         feed(&mut t, b"\x1b_Gm=0;");
@@ -4326,6 +4361,7 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b\\");
         assert!(t.grid.image_placements.is_empty());
         assert!(t.images.get(3).is_none());
+        assert!(t.apc_buffer.capacity() <= 65536);
     }
 
     #[test]
