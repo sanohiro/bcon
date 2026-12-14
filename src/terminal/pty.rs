@@ -471,7 +471,9 @@ impl Pty {
         if let Some(group) = self.foreground_group().filter(|&g| g > 1 && g != self.child_pid.as_raw()) {
             #[cfg(target_os = "linux")]
             if let Some(tx) = reaper() {
-                let session = self.child_pid.as_raw();
+                // login may have started a new session for the user's shell.
+                // SAFETY: query the controlling session on our live PTY master.
+                let session = unsafe { libc::tcgetsid(self.master_fd()) };
                 let _ = for_group_member(group, |pid| {
                     if let Some(job) = ForegroundJob::open(pid, group, session) {
                         let _ = tx.send(Reap::Foreground(job));
@@ -686,6 +688,7 @@ struct ForegroundJob {
 impl ForegroundJob {
     fn open(pid: i32, group: i32, session: i32) -> Option<Self> {
         use std::os::fd::FromRawFd;
+        if session <= 0 { return None; }
         // SAFETY: pidfd_open returns a fresh owned descriptor on success.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd < 0 { return None; }
@@ -1255,5 +1258,31 @@ mod tests {
             writer.gid(user.gid.as_raw()).uid(user.uid.as_raw());
         }
         assert!(writer.status().unwrap().success());
+
+        #[cfg(target_os = "linux")]
+        if Uid::effective().is_root() {
+            let mut pty = pty;
+            pty.write_all(b"sh -c 'trap \"\" HUP; echo READY-$$; exec sleep 15'\n").unwrap();
+            let mut text = String::new();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let pid = loop {
+                let mut buf = [0; 4096];
+                let n = pty.read(&mut buf).unwrap();
+                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(pid) = text.lines().find_map(|l| l.trim_end().rsplit_once("READY-")?.1.parse::<i32>().ok()) {
+                    if pty.foreground_group() == Some(pid) { break pid; }
+                }
+                assert!(std::time::Instant::now() < until, "foreground job did not start: {text}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            // SAFETY: the slave is still attached to this live PTY master.
+            let sid = unsafe { libc::tcgetsid(pty.master_fd()) };
+            let job = ForegroundJob::open(pid, pid, sid).expect("foreground pidfd");
+            drop(pty);
+            finish_reaping();
+            let mut fd = libc::pollfd { fd: job.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll one live pidfd for exit after the reaper deadline.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+        }
     }
 }
