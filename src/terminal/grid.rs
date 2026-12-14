@@ -83,6 +83,9 @@ pub struct Hyperlink {
 /// Maximum scrollback lines
 const MAX_SCROLLBACK: usize = 10000;
 const MAX_GRAPHEME_BYTES: usize = 256;
+/// Most image placements one screen keeps. Each new placement scans the
+/// list, so an unbounded list lets output stall the pane.
+const MAX_IMAGE_PLACEMENTS: usize = 4096;
 
 /// Image placement information
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3629,7 +3632,7 @@ impl Grid {
 
             placement.row = new_row;
             placement.col = new_col;
-            self.image_placements.push(placement);
+            self.push_placement(placement);
         } else {
             // Place the image at the current cursor position (absolute row =
             // screen row + scrollback), then advance the cursor onto the row
@@ -3699,7 +3702,7 @@ impl Grid {
 
             placement.row = new_row;
             placement.col = new_col;
-            self.image_placements.push(placement);
+            self.push_placement(placement);
 
             let target_cursor_row = self.cursor_row + height_cells;
             if target_cursor_row >= self.rows {
@@ -3848,6 +3851,16 @@ impl Grid {
             }
         }
         superseded
+    }
+
+    /// Add a placement, dropping the oldest beyond `MAX_IMAGE_PLACEMENTS`.
+    pub fn push_placement(&mut self, placement: ImagePlacement) {
+        if self.image_placements.len() >= MAX_IMAGE_PLACEMENTS {
+            let excess = self.image_placements.len() + 1 - MAX_IMAGE_PLACEMENTS;
+            self.image_placements.drain(..excess);
+            self.mark_images_dirty();
+        }
+        self.image_placements.push(placement);
     }
 
     /// Remove the placement `placement_id` of image `id` (none for id 0).

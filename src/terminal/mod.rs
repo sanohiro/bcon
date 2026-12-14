@@ -2007,7 +2007,7 @@ impl Terminal {
             placement.cells(self.cell_width, self.cell_height);
         let new = (placement.row, placement.col);
         self.grid.remove_placement(id, spec.placement_id);
-        self.grid.image_placements.push(placement);
+        self.grid.push_placement(placement);
         if let Some(old) = old {
             self.grid.move_relative_children(id, spec.placement_id, old, new);
         }
@@ -2047,7 +2047,7 @@ impl Terminal {
             rel_h: 0,
             rel_v: 0,
         };
-        self.grid.image_placements.push(placement);
+        self.grid.push_placement(placement);
         self.grid.mark_images_dirty();
     }
 
@@ -4152,6 +4152,17 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn image_placements_are_capped() {
+        let mut t = term(20, 5, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        for chunk in (1..=5000).collect::<Vec<_>>().chunks(1000) {
+            let stream: String = chunk.iter().map(|p| format!("\x1b_Ga=p,i=1,p={p},U=1,q=2;\x1b\\")).collect();
+            feed(&mut t, stream.as_bytes());
+        }
+        assert_eq!(t.grid.image_placements.len(), 4096);
+        assert_eq!(t.grid.image_placements.last().unwrap().placement_id, 5000);
     }
 
     #[test]
