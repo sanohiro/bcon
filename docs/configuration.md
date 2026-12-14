@@ -178,6 +178,7 @@ speed = 1.0                  # Cursor speed multiplier (default: 1.0)
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal
 auto_switch = true           # Auto-switch on hotplug connect/disconnect
+resolution = "auto"          # Physical mode before rotation
 rotation = 0                 # Clockwise degrees: 0, 90, 180, or 270; restart to apply
 
 [drm]
@@ -195,6 +196,22 @@ clipboard_file = ""          # Use memory for the clipboard (default)
 Splits and tabs opened from a logged-in pane share its clipboard. A fresh login starts with an empty clipboard. Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.
 
 Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
+
+### Display resolution
+
+Set `resolution` in the existing `[display]` section and restart bcon. Use the physical width and height before applying `rotation`.
+
+| Value | Mode selection |
+| --- | --- |
+| `"auto"` (default) | Compare the active DRM mode on the selected connector with its preferred mode by pixel count (width × height). Keep the active mode on a tie. |
+| `"current"` | Keep the active mode, even at a lower resolution. Use the preferred mode if the output is inactive. |
+| `"preferred"` | Use the first mode marked preferred by DRM, as in previous versions. |
+| `"1920x1080"` | Match the size, trying the active mode, the preferred mode, then the remaining modes in DRM order. |
+| `"1920x1080@60"` | Also require an exact match for the integer refresh rate in Hz reported by DRM. |
+
+For example, if a KVM reports 1280×800 as preferred and Linux has already applied `video=1920x1080`, `auto` keeps 1920×1080. If the console starts at 1024×768, it switches to 1280×800. Larger modes elsewhere in the list do not affect this choice.
+
+If only one of the two modes exists, `auto` uses it. If neither exists, or if `preferred` has no preferred mode, bcon uses the first listed mode. Invalid or unavailable explicit requests log a warning and fall back to `auto`. Hotplug uses the same selection rules. Switching to a different framebuffer size requires a restart.
 
 ### DRM Device Selection
 

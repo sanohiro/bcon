@@ -12,12 +12,74 @@ use log::{debug, info};
 use super::device::Device;
 use super::hdr::{self, HdrCapabilities};
 
+fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
+    fn number(s: &str) -> Option<u32> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok().filter(|&n| n > 0)
+    }
+
+    let (size, rate) = match value.split_once('@') {
+        Some((size, hz)) => (size, Some(number(hz)?)),
+        None => (value, None),
+    };
+    let (w, h) = size.split_once('x')?;
+    let size = (number(w)?.try_into().ok()?, number(h)?.try_into().ok()?);
+    Some((size, rate))
+}
+
+fn select_mode(request: &str, current: Option<Mode>, modes: &[Mode]) -> Option<Mode> {
+    let preferred = modes.iter().copied().find(|m| {
+        m.mode_type()
+            .contains(drm::control::ModeTypeFlags::PREFERRED)
+    });
+    let first = modes.first().copied();
+    let area = |mode: Mode| {
+        let (w, h) = mode.size();
+        u32::from(w) * u32::from(h)
+    };
+    let auto = match (current, preferred) {
+        (Some(c), Some(p)) if area(p) > area(c) => Some(p),
+        _ => current.or(preferred).or(first),
+    };
+    info!(
+        "Resolution request {:?}, current {:?}, preferred {:?}",
+        request,
+        current.map(|m| m.size()),
+        preferred.map(|m| m.size())
+    );
+    match request {
+        "auto" => auto,
+        "current" => current.or(preferred).or(first),
+        "preferred" => preferred.or(first).or(current),
+        _ => {
+            // Kernel-forced modes can be absent from the connector's EDID list.
+            if let Some((size, rate)) = parse_resolution(request) {
+                if let Some(mode) = current
+                    .into_iter()
+                    .chain(preferred)
+                    .chain(modes.iter().copied())
+                    .find(|m| m.size() == size && rate.is_none_or(|hz| m.vrefresh() == hz))
+                {
+                    return Some(mode);
+                }
+            }
+            log::warn!(
+                "Invalid or unavailable display.resolution {:?}, using auto",
+                request
+            );
+            auto
+        }
+    }
+}
+
 /// Display configuration
 pub struct DisplayConfig {
     pub connector_handle: connector::Handle,
     pub crtc_handle: crtc::Handle,
     pub mode: Mode,
-    /// Physical framebuffer dimensions (always panel native, never swapped).
+    /// Physical framebuffer dimensions (selected mode before rotation).
     pub width: u32,
     pub height: u32,
     /// HDR capabilities detected from display EDID
@@ -73,14 +135,18 @@ pub(crate) fn logical_to_physical_cursor(
 impl DisplayConfig {
     /// Auto-detect connected display and get configuration
     pub fn auto_detect(device: &Device) -> Result<Self> {
-        Self::detect_with_preference(device, false)
+        Self::detect_with_preference(device, false, "auto")
     }
 
     /// Detect display with external monitor preference
     ///
     /// When prefer_external is true, external connectors (HDMI, DP, etc.)
     /// are prioritized over internal displays (eDP, LVDS).
-    pub fn detect_with_preference(device: &Device, prefer_external: bool) -> Result<Self> {
+    pub fn detect_with_preference(
+        device: &Device,
+        prefer_external: bool,
+        resolution: &str,
+    ) -> Result<Self> {
         let (connector_handle, connector_info) =
             device.find_preferred_connector(prefer_external)?;
 
@@ -90,7 +156,7 @@ impl DisplayConfig {
             connector_info.interface()
         );
 
-        Self::from_connector(device, connector_handle, &connector_info)
+        Self::from_connector(device, connector_handle, &connector_info, resolution)
     }
 
     /// Create DisplayConfig from a specific connector
@@ -98,24 +164,13 @@ impl DisplayConfig {
         device: &Device,
         connector_handle: connector::Handle,
         connector_info: &connector::Info,
+        resolution: &str,
     ) -> Result<Self> {
-        let (crtc_handle, _crtc_info) = device.find_crtc_for_connector(connector_info)?;
+        let (crtc_handle, current) = device.find_crtc_for_connector(connector_info)?;
         info!("CRTC: {:?}", crtc_handle);
 
-        let modes = connector_info.modes();
-        if modes.is_empty() {
-            bail!("No available display modes");
-        }
-
-        let mode = modes
-            .iter()
-            .find(|m| {
-                m.mode_type()
-                    .contains(drm::control::ModeTypeFlags::PREFERRED)
-            })
-            .or_else(|| modes.first())
-            .cloned()
-            .ok_or_else(|| anyhow!("Failed to select display mode"))?;
+        let mode = select_mode(resolution, current, connector_info.modes())
+            .context("No available display modes")?;
 
         let (width, height) = mode.size();
         info!("Display mode: {}x{} @ {}Hz", width, height, mode.vrefresh());
@@ -365,3 +420,103 @@ const DRM_IOCTL_MODE_ADDFB: libc::c_ulong =
 
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong =
     nix::request_code_readwrite!(0x64, 0xAF, std::mem::size_of::<u32>()) as libc::c_ulong;
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+    use drm::control::ModeTypeFlags;
+
+    fn mode(w: u16, h: u16, hz: u32, preferred: bool) -> Mode {
+        drm_ffi::drm_mode_modeinfo {
+            hdisplay: w,
+            vdisplay: h,
+            vrefresh: hz,
+            type_: if preferred {
+                ModeTypeFlags::PREFERRED.bits()
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn auto_compares_pixel_count_and_keeps_current_on_ties() {
+        let preferred = mode(1280, 800, 60, true);
+        let modes = [mode(3840, 2160, 60, false), preferred];
+        for (w, h, keep) in [
+            (1920, 1080, true),
+            (1024, 768, false),
+            (1600, 600, false),
+            (800, 1280, true),
+            (1280, 800, true),
+        ] {
+            let current = mode(w, h, 75, false);
+            assert_eq!(
+                select_mode("auto", Some(current), &modes),
+                Some(if keep { current } else { preferred })
+            );
+            assert_eq!(select_mode("current", Some(current), &modes), Some(current));
+            assert_eq!(
+                select_mode("preferred", Some(current), &modes),
+                Some(preferred)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_current_or_preferred() {
+        let first = mode(1024, 768, 60, false);
+        let preferred = mode(1280, 800, 60, true);
+        let current = mode(800, 600, 60, false);
+        for request in ["auto", "current", "preferred"] {
+            assert_eq!(
+                select_mode(request, None, &[first, preferred]),
+                Some(preferred)
+            );
+            assert_eq!(select_mode(request, None, &[first]), Some(first));
+            assert_eq!(select_mode(request, None, &[]), None);
+        }
+        assert_eq!(select_mode("auto", Some(current), &[first]), Some(current));
+        assert_eq!(
+            select_mode("preferred", Some(current), &[first]),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn explicit_resolution_matches_rate_and_accepts_kernel_forced_modes() {
+        let current = mode(1920, 1080, 75, false);
+        let preferred = mode(1920, 1080, 60, true);
+        let first = mode(1920, 1080, 90, false);
+        let modes = [first, preferred];
+        assert_eq!(
+            select_mode("1920x1080", Some(current), &modes),
+            Some(current)
+        );
+        assert_eq!(select_mode("1920x1080", None, &modes), Some(preferred));
+        for m in [current, preferred, first] {
+            let request = format!("1920x1080@{}", m.vrefresh());
+            assert_eq!(select_mode(&request, Some(current), &modes), Some(m));
+        }
+    }
+
+    #[test]
+    fn invalid_or_unavailable_requests_fall_back_to_auto() {
+        let current = mode(1920, 1080, 75, false);
+        let modes = [mode(1280, 800, 60, true)];
+        for request in [
+            "",
+            "max",
+            "1280x800@",
+            "1280x800@0",
+            "1280x800@+60",
+            "66816x800",
+            "1280x800@75",
+            "800x600",
+        ] {
+            assert_eq!(select_mode(request, Some(current), &modes), Some(current));
+        }
+    }
+}

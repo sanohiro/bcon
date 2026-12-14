@@ -348,15 +348,15 @@ impl Device {
         self.set_crtc(handle, None, (0, 0), &[], None).context("disable CRTC")
     }
 
-    /// Find CRTC for connector
+    /// Return a current mode only for a CRTC already driving this connector.
     pub fn find_crtc_for_connector(
         &self,
         connector: &connector::Info,
-    ) -> Result<(crtc::Handle, crtc::Info)> {
+    ) -> Result<(crtc::Handle, Option<drm::control::Mode>)> {
         // First check current encoder
         if let Some(encoder_handle) = connector.current_encoder() {
             if let Some(handle) = self.get_encoder(encoder_handle).ok().and_then(|e| e.crtc()) {
-                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
+                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc.mode())); }
             }
         }
 
@@ -376,7 +376,7 @@ impl Device {
             let filtered = resources.filter_crtcs(possible);
 
             for handle in filtered.into_iter().filter(|handle| !occupied.contains(handle)) {
-                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
+                if self.get_crtc(handle).is_ok() { return Ok((handle, None)); }
             }
         }
 

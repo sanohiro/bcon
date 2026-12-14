@@ -205,6 +205,7 @@ dependencies = [
  "chrono",
  "dirs",
  "drm 0.11.1",
+ "drm-ffi 0.7.1",
  "env_logger",
  "flate2",
  "foldhash",

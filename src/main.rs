@@ -1848,9 +1848,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
 
     // Detect display configuration (prefer external monitors if configured)
-    let mut display_config =
-        drm::DisplayConfig::detect_with_preference(&drm_device, cfg.display.prefer_external)
-            .context("Failed to detect display configuration")?;
+    let resolution = cfg.display.resolution.clone();
+    let mut display_config = drm::DisplayConfig::detect_with_preference(
+        &drm_device,
+        cfg.display.prefer_external,
+        &resolution,
+    )
+    .context("Failed to detect display configuration")?;
     display_config.rotation = cfg.display.normalized_rotation();
 
     info!(
@@ -2932,7 +2936,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
 
-                // Update IME disable app list
+                if new_cfg.display.resolution != resolution {
+                    log::warn!("display.resolution changed. Restart bcon to apply.");
+                }
+
                 cfg = new_cfg;
 
                 info!("Config reload complete");
@@ -2967,6 +2974,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             match drm::DisplayConfig::detect_with_preference(
                                 &drm_device,
                                 cfg.display.prefer_external,
+                                &resolution,
                             ) {
                                 Ok(mut new_config) => {
                                     // Rotation is fixed for this process because every
