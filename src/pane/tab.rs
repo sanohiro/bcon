@@ -413,6 +413,11 @@ impl TabManager {
             let pane = self.tabs[index].panes.get_mut(&id).unwrap();
             let visible = index == active_tab && !zoomed;
             let changed = read(pane, visible);
+            // As for the focused pane (main loop): output can move the text
+            // under a viewport-relative selection. No drag is in progress here.
+            if changed && pane.terminal.scroll_offset == 0 {
+                pane.terminal.selection = None;
+            }
             visible_output |= changed
                 && visible
                 && !pane.terminal.is_synchronized_update();
