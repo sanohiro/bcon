@@ -669,7 +669,11 @@ impl LcdGlyphAtlas {
         // Non-phased glyph: check if already cached
         let has_base = self.styled_maps(style).0.contains_key(&ch);
         if !has_base {
-            let ft_glyph = self.rasterize_styled_from_chain(ch, style);
+            let ft_glyph = self.rasterize_styled_from_chain(ch, style).or_else(|| {
+                // A styled glyph may be the first use of a new fallback face.
+                self.load_fontconfig_fallback(ch)?;
+                self.rasterize_styled_from_chain(ch, style)
+            });
             if let Some(g) = ft_glyph {
                 if let Some(info) = self.pack_glyph(&g, &format!("U+{:04X}/{:?}", ch as u32, style))
                 {

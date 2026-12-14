@@ -477,10 +477,6 @@ impl CurlyRenderer {
         thickness: f32,
         base_y: f32,
     ) {
-        if self.run_count >= CURLY_MAX_RUNS {
-            return;
-        }
-
         let [r, g, b, a] = color;
 
         // 4 vertices in one extend (reduces function call overhead)
@@ -518,16 +514,12 @@ impl CurlyRenderer {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            let vertex_bytes: &[u8] = bytemuck_cast_slice(&self.vertices);
-            // Fresh storage each upload: the previous draw may still read the old one.
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
-
-            gl.draw_elements(
-                glow::TRIANGLES,
-                (self.run_count * 6) as i32,
-                glow::UNSIGNED_SHORT,
-                0,
-            );
+            let stride = 4 * CURLY_VERTEX_FLOATS;
+            for batch in self.vertices.chunks(CURLY_MAX_RUNS * stride) {
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
+                gl.draw_elements(glow::TRIANGLES, (batch.len() / stride * 6) as i32,
+                    glow::UNSIGNED_SHORT, 0);
+            }
 
             gl.bind_vertex_array(None);
             gl.disable(glow::BLEND);

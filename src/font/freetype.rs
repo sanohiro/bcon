@@ -596,13 +596,7 @@ impl FtFont {
         };
         let glyph = self.face.glyph();
         glyph.render_glyph(mode).ok()?;
-        let mut result = self.extract_glyph_data(glyph)?;
-        if italic {
-            // The rendered bitmap includes the transform; the outline metrics do not.
-            result.bearing_x = glyph.bitmap_left();
-            result.bearing_y = glyph.bitmap_top();
-        }
-        Some(result)
+        self.extract_glyph_data(glyph)
     }
 
     /// Extract bitmap data from a rendered glyph slot
@@ -616,8 +610,9 @@ impl FtFont {
             bitmap: data,
             width,
             height,
-            bearing_x: (metrics.horiBearingX >> 6) as i32,
-            bearing_y: (metrics.horiBearingY >> 6) as i32,
+            // Bitmap offsets include LCD filter padding and transforms.
+            bearing_x: glyph.bitmap_left(),
+            bearing_y: glyph.bitmap_top(),
             advance: (metrics.horiAdvance >> 6) as f32,
         })
     }
@@ -653,6 +648,24 @@ impl FtFont {
 #[cfg(test)]
 mod bitmap_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed monospace font"]
+    fn lcd_positions_match_rendered_bitmap() {
+        let face = crate::font::fontconfig::FontFinder::new().unwrap().find_monospace().unwrap();
+        let font = FtFont::load(FaceSource::File(face), 16, LcdMode::LcdHorizontal,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        let mut changed = 0;
+        for ch in '!'..='~' {
+            let Some(glyph) = font.rasterize(ch) else { continue };
+            let slot = font.face.glyph();
+            assert_eq!((glyph.bearing_x, glyph.bearing_y), (slot.bitmap_left(), slot.bitmap_top()));
+            if glyph.bearing_x != (slot.metrics().horiBearingX >> 6) as i32 { changed += 1; }
+        }
+        eprintln!("LCD bitmap and outline X differ for {changed} printable ASCII glyphs");
+        assert!(crate::font::fontconfig::find_font_for_char('A').is_some());
+        assert!(crate::font::fontconfig::find_font_for_char('\u{10ffff}').is_none());
+    }
 
     #[test]
     fn packed_mono_glyph_expands_to_lcd_pixels() {

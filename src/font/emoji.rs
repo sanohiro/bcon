@@ -842,8 +842,8 @@ impl EmojiLoader {
         // Choose the smallest one >= target size. If none, choose the largest
         let mut best_strike_offset = 0usize;
         let mut best_ppem = 0u8;
-        let mut smallest_ppem = 255u8;
-        let mut smallest_strike_offset = 0usize;
+        let mut largest_ppem = 0u8;
+        let mut largest_strike_offset = 0usize;
 
         for i in 0..num_sizes {
             let strike_offset = cblc_offset + 8 + i * 48;
@@ -855,10 +855,10 @@ impl EmojiLoader {
             let ppem_y = data[strike_offset + 45];
             info!("CBLC: strike {} ppem={}x{}", i, ppem_x, ppem_y);
 
-            // Record the smallest strike
-            if ppem_y < smallest_ppem {
-                smallest_ppem = ppem_y;
-                smallest_strike_offset = strike_offset;
+            // Record the largest strike
+            if ppem_y > largest_ppem {
+                largest_ppem = ppem_y;
+                largest_strike_offset = strike_offset;
             }
 
             // Choose the smallest one >= target size
@@ -870,10 +870,10 @@ impl EmojiLoader {
             }
         }
 
-        // If none >= target size, use the smallest one
+        // If none >= target size, use the largest one
         if best_strike_offset == 0 {
-            best_strike_offset = smallest_strike_offset;
-            best_ppem = smallest_ppem;
+            best_strike_offset = largest_strike_offset;
+            best_ppem = largest_ppem;
         }
 
         if best_strike_offset == 0 {

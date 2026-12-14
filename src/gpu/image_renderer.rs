@@ -168,6 +168,7 @@ pub struct ImageRenderer {
     retired: Option<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
+    frame_start: u64,
     /// Draw queue
     draw_queue: Vec<DrawCall>,
     rotation: u32,
@@ -238,6 +239,7 @@ impl ImageRenderer {
                 texture_bytes: 0,
                 retired: None,
                 generation: 0,
+                frame_start: 0,
                 draw_queue: Vec::new(),
                 rotation: 0,
                 max_texture_size,
@@ -267,7 +269,14 @@ impl ImageRenderer {
             let Some((&oldest, _)) = self
                 .textures
                 .iter()
-                .min_by_key(|(_, entry)| entry.generation)
+                // Once all remaining textures have been drawn this frame,
+                // recycle the most recent slot for overflow. Evicting the
+                // oldest would force a full re-upload on every ordered pass.
+                .min_by_key(|(_, entry)| if entry.generation > self.frame_start {
+                    (true, u64::MAX - entry.generation)
+                } else {
+                    (false, entry.generation)
+                })
             else {
                 break;
             };
@@ -473,6 +482,7 @@ impl ImageRenderer {
             self.texture_bytes,
             self.textures.values().map(|entry| entry.bytes).sum::<usize>()
         );
+        self.frame_start = self.generation;
         self.discard_retired(gl);
         self.textures.retain(|&key, entry| {
             if let Some(changed) = state((key >> 32) as u32, key as u32) {
