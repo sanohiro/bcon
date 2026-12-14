@@ -4135,7 +4135,11 @@ impl Grid {
                 let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
                 let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
                 let col = index - starts[chunk];
-                let col = if i == 0 && col == new_cols { col } else { col.min(new_cols.saturating_sub(1)) };
+                // A cursor in blank padding can land exactly at the new
+                // margin. Only preserve wrap after an actual full row.
+                let wrap = i == 0 && col == new_cols
+                    && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
+                let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
                 *new_mark = Some((reflowed_rows.len() + chunk, col));
                 *mark = None;
             }
@@ -4859,6 +4863,22 @@ mod tests {
         assert_eq!(grid.cursor_row, 0);
         assert_eq!(rows_text(&grid)[0].trim_end(), "$");
         assert!(grid.scrollback_len() >= history);
+    }
+
+    #[test]
+    fn reflow_preserves_only_a_real_pending_wrap() {
+        let mut grid = Grid::new(8, 4);
+        grid.move_cursor_to_col(5);
+        grid.resize(4, 3);
+        grid.put_char('X');
+        assert_eq!(grid.cell(0, 3).ch(), 'X');
+
+        let mut grid = Grid::new(8, 4);
+        put_str(&mut grid, "abcdefgh");
+        grid.resize(4, 3);
+        grid.put_char('X');
+        assert_eq!(grid.cell(1, 3).ch(), 'h');
+        assert_eq!(grid.cell(2, 0).ch(), 'X');
     }
 
     #[test]
