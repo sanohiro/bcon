@@ -116,10 +116,13 @@ impl Tab {
     /// Whether splitting the active pane leaves both halves at least
     /// `min_w` x `min_h` pixels.
     pub fn can_split(&self, direction: Direction, available: PaneRect, min_w: f32, min_h: f32) -> bool {
+        let new_pane = PaneId(u32::MAX);
         let mut tree = self.tree.clone();
-        tree.split(self.active_pane, PaneId(u32::MAX), direction, 0.5);
-        layout::calculate_layout(&tree, available)
-            .values()
+        tree.split(self.active_pane, new_pane, direction, 0.5);
+        let rects = layout::calculate_layout(&tree, available);
+        [self.active_pane, new_pane]
+            .iter()
+            .filter_map(|id| rects.get(id))
             .all(|r| r.width >= min_w && r.height >= min_h)
     }
 
