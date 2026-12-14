@@ -136,6 +136,10 @@ impl Scanout {
             }
         }
         self.atomic = None;
+        // Re-evaluate flip support on the next seat or connector.
+        self.legacy = false;
+        self.flip_timeouts = 0;
+        self.flips_resume_at = None;
         self.spare = None;
         self.retry = None;
         self.require_modeset();
@@ -536,6 +540,11 @@ fn vkms_video_reuse() -> Result<()> {
     let owner = PaneId(1);
     let mut scanout = Scanout::new();
     scanout.present(&device, &config, surface(None)?)?;
+    scanout.legacy = true;
+    scanout.reset(&device);
+    assert!(scanout.modeset && !scanout.legacy && scanout.atomic.is_none());
+    scanout.present(&device, &config, surface(None)?)?;
+    assert!(scanout.atomic.is_some());
     let mut pixels = vec![255; (config.width - 64) as usize * (config.height - 64) as usize * 4];
     for layout in [Layout::Above, Layout::Below] {
         let region = Region {
