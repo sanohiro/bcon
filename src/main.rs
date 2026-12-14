@@ -4989,6 +4989,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            // An underline without its own color takes the drawn text color,
+            // as overline and strikethrough do. Hidden text hides it too.
+            let underline_rgba = |cell: &terminal::grid::Cell| -> Option<[f32; 4]> {
+                use terminal::grid::CellAttrs;
+                if cell.attrs.contains(CellAttrs::HIDDEN) {
+                    return None;
+                }
+                let mut color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
+                    if cell.attrs.contains(CellAttrs::INVERSE) { effective_bg(&cell.bg) } else { effective_fg(&cell.fg) }
+                });
+                if cell.attrs.contains(CellAttrs::DIM) {
+                    color = [color[0] * 0.5, color[1] * 0.5, color[2] * 0.5, color[3]];
+                }
+                Some(color)
+            };
             // Compact rows cannot have underlines.
             let mut col = if plain.is_some() { grid.cols() } else { 0 };
             while col < grid.cols() {
@@ -5007,18 +5022,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Skip if no underline
                 let has_underline = cell.underline_style != terminal::grid::UnderlineStyle::None
                     || cell.hyperlink.is_some();
-                if !has_underline {
+                let Some(run_color) = underline_rgba(cell).filter(|_| has_underline) else {
                     col += 1;
                     continue;
-                }
+                };
 
                 // Run start: group consecutive cells with same style and color
                 let run_start = col;
                 let run_style = cell.underline_style;
-                let run_color = cell
-                    .underline_color
-                    .map(|c| grid.color_to_rgba(&c, true))
-                    .unwrap_or_else(|| effective_fg(&cell.fg));
                 let run_has_hyperlink = cell.hyperlink.is_some();
 
                 // Find run end
@@ -5034,15 +5045,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     let next_style = next_cell.underline_style;
-                    let next_color = next_cell
-                        .underline_color
-                        .map(|c| grid.color_to_rgba(&c, true))
-                        .unwrap_or_else(|| effective_fg(&next_cell.fg));
+                    let next_color = underline_rgba(next_cell);
                     let next_has_hyperlink = next_cell.hyperlink.is_some();
 
                     // Continue run while style, color, and hyperlink match
                     if next_style == run_style
-                        && next_color == run_color
+                        && next_color == Some(run_color)
                         && next_has_hyperlink == run_has_hyperlink
                     {
                         col += 1;
