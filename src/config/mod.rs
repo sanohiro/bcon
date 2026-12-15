@@ -261,10 +261,22 @@ impl Default for DrmConfig {
     }
 }
 
+/// Omitted fields inherit independently from the connector or common profile.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputProfile {
+    pub resolution: Option<String>,
+    pub rotation: Option<i64>,
+}
+
 /// Display output settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayOutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub outputs: std::collections::BTreeMap<String, OutputProfile>,
     /// Prefer external monitors over internal (eDP) display
     /// When true, external monitors (HDMI, DisplayPort, DVI, VGA) take priority
     /// When false, use first connected display (default behavior)
@@ -284,6 +296,8 @@ pub struct DisplayOutputConfig {
 impl Default for DisplayOutputConfig {
     fn default() -> Self {
         Self {
+            primary: None,
+            outputs: Default::default(),
             prefer_external: true,
             auto_switch: true,
             resolution: "auto".into(),
@@ -1433,6 +1447,11 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #                           # font.lcd_subpixel = "vrgb"/"vbgr" to match.
 #                           # Changing this at runtime requires a restart.
 #
+# primary = "HDMI-A-1"  # Optional. Or use a monitor ID from bcon --list-modes.
+# Set primary inside [display]. Put these optional tables after its settings.
+# [display.outputs."HDMI-A-1"]
+# resolution = "1920x1080@60"
+# rotation = 90
 # Connector priority (when prefer_external = true):
 #   HDMI > DisplayPort > DVI > VGA > eDP (internal)
 #
@@ -1977,6 +1996,32 @@ lcd_weights = [10, 20, 30, 40, 50]
         assert_eq!(weights.len(), 5);
         assert_eq!(weights[0].as_integer(), Some(10));
         assert_eq!(weights[4].as_integer(), Some(50));
+    }
+
+    #[test]
+    fn display_profiles_merge_individual_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&system, r#"
+[display]
+primary = "DP-2"
+[display.outputs."DP-2"]
+resolution = "1920x1080"
+rotation = 90
+"#).unwrap();
+        std::fs::write(&user, r#"
+[display.outputs."DP-2"]
+rotation = 0
+[display.outputs."HDMI-A-1"]
+resolution = "auto"
+"#).unwrap();
+        let cfg = Config::load_layered_from_paths(&system, Some(&user));
+        assert_eq!(cfg.display.primary.as_deref(), Some("DP-2"));
+        let dp = &cfg.display.outputs["DP-2"];
+        assert_eq!(dp.resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(dp.rotation, Some(0));
+        assert_eq!(cfg.display.outputs["HDMI-A-1"].rotation, None);
     }
 
     #[test]

@@ -1515,7 +1515,7 @@ as soon as it owned the descriptor, before copying pixels. This narrowed the
 race with a producer that reuses the name. Across three `shm60` runs,
 open failures fell from 39 to 6, including padding. The final build showed
 239, 237 and 240 numbered frames. Current builds validate and read the object before unlinking it. See the
-[transfer settings](configuration.md#clipboard-and-image-permissions) for current defaults.
+[transfer settings](permissions.md) for current defaults.
 
 ### Glyph texture allocation and idle memory
 

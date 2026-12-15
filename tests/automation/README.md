@@ -172,6 +172,15 @@ preview on a three-output guest returns to its origin. The suite checks safe
 mode and restore history after timeout, mouse modifiers, a custom F12 binding,
 queued input during an outage and stale pixels during reconnection.
 
+Run `tests/automation/qemu/test display-profiles` to exercise all 16 pairs of
+source and destination rotations on two virtual connectors. QMP captures both
+scanouts. The suite checks startup with a preferred port, hotplug and manual
+switching, PTY dimensions before and after confirmation, mode listing,
+restoration and pointer input on both screens. Each pair checks the preview
+layout and countdown, Esc rollback, IME composition and the saved PNG. Separate
+cases cover a rotation-only change with an unavailable common mode, restoring
+features after a same-mode safe switch and hotplug without an F12 keyboard.
+
 Run `tests/automation/qemu/test display-stress` for additional boot and recovery
 tests. The suite boots the guest's own kernel with low and high console modes,
 checks resolution policies against captured frames before and after a VT switch,

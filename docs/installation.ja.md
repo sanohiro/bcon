@@ -41,8 +41,7 @@ sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 <details>
 <summary><strong>配布版の選択と旧版からの更新</strong></summary>
 
-bcon は 2 種類のバイナリを配布しています。`install.sh` が glibc のバージョンを
-判定して適切な方を選ぶため、通常はどちらか意識する必要はありません。
+インストーラーが環境に合った版を自動で選びます。どちらも機能は同じです。
 
 | ディストリビューション | glibc | apt suite |
 |---|---|---|
@@ -52,23 +51,12 @@ bcon は 2 種類のバイナリを配布しています。`install.sh` が glib
 Ubuntu 20.04 と Debian 11 (bullseye) は glibc 2.31 のため非対応です。
 `ldd --version` で確認できます。
 
-`legacy` ビルドは Ubuntu 22.04 上でビルドしたもので、機能は同一です。
-古い glibc にリンクしている点だけが異なります。
+Ubuntu 22.04 または Debian 12 で `version 'GLIBC_2.39' not found` と表示される場合や、`apt upgrade` で bcon の更新が保留される場合は、インストーラーを再実行して `legacy` 版に切り替えてください。
 
-> **Ubuntu 22.04 / Debian 12 で以前のバージョンから更新する場合**
->
-> 以前のリリースは `stable` ビルドのみだったため、起動時に
-> `version 'GLIBC_2.39' not found` で失敗します。この状態で `apt upgrade` を
-> 実行しても、必要な glibc が無いため bcon は *kept back* となり更新されません。
-> インストーラを再実行すると `legacy` に切り替わります。
->
-> ```bash
-> curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-> sudo apt install bcon
-> ```
->
-> バージョンが変わらない場合でも、インストール済みのパッケージがどの suite からも
-> 提供されなくなるため、apt は legacy 版で置き換えます。
+```bash
+curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
+sudo apt install bcon
+```
 
 </details>
 
@@ -323,7 +311,7 @@ sudo systemctl disable --now bcon@tty2
 sudo systemctl enable --now getty@tty2
 ```
 
-サービスのログインと、認証済みユーザーが開く分割ペインはシステムの login と PAM を通ります。unit の `CapabilityBoundingSet` は、そこから起動した sudo を含むプロセスにも適用されます。指定外の capability が必要な管理作業には、通常の getty または SSH ログインを使用してください。
+付属のサービスでは、`sudo` を使っても一部の管理操作が制限されます。必要な場合は通常のコンソールまたは SSH からログインしてください。
 
 </details>
 
@@ -362,21 +350,7 @@ fi
 
 Arch Linux の AUR 版 1.7.1-1 では、デスクトップ用の起動スクリプトが `/usr/local/bin/bcon` を参照します。実際のインストール先は `/usr/bin/bcon` なので、このバージョンでは systemd のログイン画面か、テキストコンソールからの直接起動を使ってください。
 
-bcon はデフォルトで libseat 対応。以下が可能:
-- root 権限なしで実行
-- セッション追跡 (`loginctl list-sessions`)
-- スクリーンロック、電源管理との連携
-- GDM/SDDM ログインセッション
-
-同じバイナリが `sudo` でもユーザーセッションでも動作します。
-
-rootless で試す場合は空いているテキスト VT（GNOME では通常
-`Ctrl+Alt+F3`）に切り替え、
-そこでログインしてから `bcon --backend=seatd` を実行します。この対話的な
-起動では getty を停止する必要はありません。ログイン後は getty から
-ログインセッションへ VT が引き継がれています。システムサービスから
-VT 上で bcon を直接起動する場合は、同じ VT の競合を避けるため
-その VT の getty を停止してください。
+一般ユーザーで試すには、空いているテキストコンソール（GNOME では通常 Ctrl+Alt+F3）でログインし、`bcon` を実行します。`sudo` や getty の停止は不要です。
 
 </details>
 

@@ -41,8 +41,7 @@ sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
 <details>
 <summary><strong>Build selection and older installations</strong></summary>
 
-bcon ships two sets of binaries. `install.sh` reads your glibc version and picks
-the matching one, so normally you do not need to care which is which.
+The installer selects the appropriate build automatically. Both have the same features.
 
 | Distribution | glibc | apt suite |
 |---|---|---|
@@ -52,23 +51,12 @@ the matching one, so normally you do not need to care which is which.
 Ubuntu 20.04 and Debian 11 (bullseye) ship glibc 2.31 and are not supported.
 Run `ldd --version` to check what you have.
 
-The `legacy` build is compiled on Ubuntu 22.04 and is identical in features — it
-is only linked against an older glibc.
+On Ubuntu 22.04 or Debian 12, if bcon reports `version 'GLIBC_2.39' not found` or `apt upgrade` keeps bcon back, rerun the installer to switch to the `legacy` build.
 
-> **Upgrading from an older install on Ubuntu 22.04 / Debian 12**
->
-> Earlier releases only shipped the `stable` build, which fails at startup with
-> `version 'GLIBC_2.39' not found`. On these systems `apt upgrade` reports bcon
-> as *kept back* and leaves the old version in place, since the newer package
-> requires a glibc you do not have. Re-run the installer to switch to `legacy`:
->
-> ```bash
-> curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-> sudo apt install bcon
-> ```
->
-> apt replaces the package even when the version is unchanged, because the
-> installed one is no longer offered by any configured suite.
+```bash
+curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
+sudo apt install bcon
+```
 
 </details>
 
@@ -323,7 +311,7 @@ sudo systemctl disable --now bcon@tty2
 sudo systemctl enable --now getty@tty2
 ```
 
-The service starts each console login through the system login program. A split opened by an authenticated user also opens a PAM session for that account. The unit’s `CapabilityBoundingSet` applies to programs launched from those sessions, including sudo. For administration requiring capabilities outside this set, use a regular getty or SSH login.
+The bundled service limits some administrative tasks even when you use `sudo`. For those tasks, log in from a standard text console or over SSH.
 
 </details>
 
@@ -362,19 +350,7 @@ If your display manager lists the packaged bcon session, select it at login.
 
 On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, use the systemd login console or launch bcon directly from a text console.
 
-bcon includes libseat support by default, enabling:
-- Running without root privileges
-- Proper session tracking (`loginctl list-sessions`)
-- Integration with screen lock, power management
-- Login session from GDM/SDDM
-
-The same binary works both with `sudo` and as a user session.
-
-For a rootless run, switch to an unused text VT (often `Ctrl+Alt+F3` on
-GNOME), log in there, and run `bcon --backend=seatd` from that login shell.
-You do not need to disable getty for this interactive setup: getty has already
-handed the VT to your login session. If a system service starts bcon directly
-on a VT instead, disable that VT's getty so the two services do not own it.
+To try bcon as a regular user, log in on a free text console (often Ctrl+Alt+F3 on GNOME) and run `bcon`. Leave getty enabled. No `sudo` is needed.
 
 </details>
 

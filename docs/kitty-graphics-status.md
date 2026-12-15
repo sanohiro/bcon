@@ -14,7 +14,15 @@ Last updated: 2026-12-12
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
 | Partial read (size/offset) | `S`, `O` | Yes | Yes | ? | ? |
 
-All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
+All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](permissions.md)
+
+Files and shared memory objects must be regular files of at most 256 MiB each. Use `O` for the offset and `S` for the byte count. Raw pixel data must match the dimensions and format after decompression.
+
+- **Files (`t=f`)** are kept. With `allow_kitty_remote = false`, the file must belong to the user and be in a private directory owned by that user under `/tmp`, `/dev/shm` or `/run/user/<uid>`.
+- **Temporary files (`t=t`)** are eligible for removal after reading only if they belong to the user, reside under one of those temporary directories and have `tty-graphics-protocol` in the path.
+- **Shared memory objects (`t=s`)** must belong to the user. bcon unlinks the name after reading.
+
+Up to eight file reads can run at once across all panes. Only the requesting pane waits, for up to five seconds.
 
 ## Actions
 

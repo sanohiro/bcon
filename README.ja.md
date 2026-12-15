@@ -11,7 +11,7 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 - **GPU レンダリング** — DRM/KMS 上の OpenGL ES でシャープ＆スムーズな描画
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
 - **内蔵ペイン分割 & タブ** — tmux 不要、グラフィックスパススルー問題なし
-- **日本語入力** — D-Bus 経由の fcitx5 統合、ベアコンソールで動作
+- **日本語入力** — Linux コンソールで Fcitx5 を利用可能
 
 ![bcon — Linux TTY 上で Claude Code、yazi（画像プレビュー付き）、vim を分割ペインで表示](demo/screenshot-split-panes.png)
 
@@ -52,8 +52,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ## 機能
 
 ### レンダリング
-- **GPU レンダリング**: DRM/KMS + EGL + GBM 経由の OpenGL ES
-- **シャープなテキスト**: ピクセルアライン済みグリフレンダリング
+- **GPU レンダリング**で文字をくっきり表示し、滑らかにスクロールできます。
 - **True Color**: 24bit フルカラーサポート
 - **リガチャ**: フォントリガチャ対応 (リガチャフォントが必要 — [推奨フォント](docs/configuration.ja.md#推奨フォント)参照)
 - **絵文字**: カラー絵文字レンダリング (Noto Color Emoji, COLRv1)
@@ -63,7 +62,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### グラフィックス
 - **Sixel グラフィックス**: ターミナル内画像表示
-- **Kitty グラフィックス**で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。[画像転送の設定](docs/configuration.ja.md#クリップボードと画像転送の権限)
+- **Kitty グラフィックス**で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。
 - **[mpv で動画を再生](#mpv-で動画を再生)** できます。ローカルでは共有メモリも利用できます。
 
 ### ターミナル
@@ -78,15 +77,14 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **通知**: OSC 9 (iTerm2) / OSC 99 (Kitty) 通知プロトコル — トーストオーバーレイ＋プログレスバー
 
 ### 入力
-- **キーボード**: evdev + xkbcommon による完全キーボードサポート
+- **キーボード**の配列や Caps Lock などのキーの動作を変更できます。
 - **Kitty キーボードプロトコル**: モダンエディタ向けプログレッシブキーボードプロトコル (CSI u)
-- **日本語入力**: D-Bus 経由の fcitx5 統合
-- **IME 自動無効化**: vim/emacs などで自動的に IME を無効化
+- **[日本語入力](docs/configuration.ja.md#日本語入力)** に Fcitx5 を使えます。
 - **キーリピート**: 設定可能な遅延/レート
 
 ### 画面分割 & タブ
-- **ペイン分割**: 二分木レイアウトによる水平・垂直分割
-- **ペインナビゲーション**: 矢印キーまたは hjkl (vim プリセット) でフォーカス移動
+- **ペイン分割**の既定キーは、右に分割が `Ctrl+Shift+Enter`、下に分割が `Ctrl+Shift+D` です。
+- **ペイン移動**は `Ctrl+Shift+矢印` です。[プリセット別のキー一覧](docs/keybinds.ja.md)
 - **ペインリサイズ**: キーボードショートカットで分割比を調整
 - **ペインズーム**: アクティブペインをフルスクリーンに拡大/復元
 - **タブ**: 複数タブ、タブバー表示
@@ -99,8 +97,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **スクリーンショット**: PNG で保存 (PrintScreen または Ctrl+Shift+S)
 - **フォント拡大縮小**: 実行時フォントサイズ変更 (Ctrl+Plus/Minus)
 - **通知パネル**: 通知履歴の閲覧 (Ctrl+Shift+N)、ミュート切替 (Ctrl+Shift+M)
-- **モニターホットプラグ**: モニター接続/切断を自動検知・切替
-- **外部モニター優先**: HDMI/DP 接続時に自動切り替え (ラップトップ向け)
+- **[モニター切替](docs/display-selection.ja.md)** — モニターごとに解像度と向きを指定でき、接続時の自動切替にも対応
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー
 
@@ -143,6 +140,7 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.m
 |-------------|------|
 | **[インストールガイド](docs/installation.ja.md)** | apt、日本語環境、ログインセッション、ソースビルド、rootless |
 | **[設定リファレンス](docs/configuration.ja.md)** | 設定ファイル詳細、プリセット、フォント、Nerd Fonts |
+| **[ディスプレイ設定](docs/display-selection.ja.md)** | モニター ID、解像度、回転、画面の切替と復旧 |
 | **[キーバインド](docs/keybinds.ja.md)** | キーバインド一覧 (Default / Vim / Emacs) + コピーモード |
 
 ## 動作要件
