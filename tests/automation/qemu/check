@@ -80,6 +80,7 @@ for group; do
         playback) run_check playback "$compare" --term bcon kitty --only play60 small60 ;;
         hd) run_check hd "$compare" --term bcon --only hd60 fullhd60 ;;
         shared)
+            run_check console-media "$dir/test" console-media
             run_check shm-recovery "$dir/test" --only kitty-shm
             run_check shm "$compare" --term bcon --only shm60
             run_check shmhd "$compare" --term bcon --only shmhd60 shmfullhd60

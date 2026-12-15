@@ -1,0 +1,95 @@
+"""Check the checkout's systemd console as an authenticated, non-root user."""
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+
+from package_guest import authenticate, image_probe
+from run import CACHE, HERE, ROOT, image_bars, machine, wait_for
+from screen import bars
+
+
+def check(guest):
+    subprocess.run(["strip", "-o", guest.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
+    guest.shell("sudo install -Dm755 /dev/stdin /usr/local/bin/bcon", (guest.tmp / "bcon").read_bytes())
+    guest.shell("sudo install -m644 /dev/stdin /etc/systemd/system/bcon@.service",
+                (ROOT / "bcon@.service").read_bytes())
+    password = secrets.token_hex(10)
+    guest.shell("sudo chpasswd", f"tester:{password}\n".encode())
+    guest.shell("""set -e
+test ! -e /etc/bcon/config.toml
+sudo systemctl daemon-reload
+sudo systemctl mask --runtime --now getty@tty2
+sudo chvt 2
+sudo systemctl start bcon@tty2""")
+    wait_for("login prompt", lambda: guest.shell(
+        'pid=$(systemctl show -p MainPID --value bcon@tty2); '
+        'pgrep -P "$pid" -x login || true').strip())
+    pid = int(guest.shell("systemctl show -p MainPID --value bcon@tty2"))
+    assert pid > 1
+    time.sleep(1)
+    guest.frame("login")
+    authenticate(guest, password)
+    wait_for("tester shell", lambda: guest.shell(
+        "ps -u tester -o tty=,comm= | grep -E '^pts/[0-9]+ +bash$' || true").strip())
+    image_probe(guest)
+    helper = int(guest.shell(f"pgrep -P {pid} -u tester -f -- --open-session-images"))
+    for name in ("worker.py", "scenarios.py"):
+        guest.shell(f"cat >{name}", (HERE / name).read_bytes())
+    guest.shell("""cat >frames <<'END'
+python3 -c 'from worker import run; run("console-media")' && touch frames.ok
+END""")
+    guest.keys("b a s h spc f r a m e s ret")
+    wait_for("paste key", lambda: guest.shell("test ! -e paste.ready || echo ok").strip(), 10)
+    guest.key("ctrl", "v")
+    guest.expect("shared", lambda im: image_bars(im, "kitty"))
+    guest.key("ret")
+    guest.expect("recovered", lambda im: bars(im.crop((8, 8, 40, 32)), reverse=True, minimum=350))
+    guest.key("ret")
+    wait_for("frame cleanup", lambda: guest.shell("test ! -O frames.ok || echo ok").strip(), 10)
+    # Exercise the real watcher. The probe must stay blocked across a
+    # malformed save, then recover once a valid configuration is written.
+    guest.shell("sudo mkdir -p /etc/bcon")
+    for index, (setting, event, allowed) in enumerate((
+        ("false", "Config reload complete", False),
+        ("[", "Keeping previous configuration", False),
+        ("true", "Config reload complete", True),
+    )):
+        def reload_count():
+            return int(guest.shell(
+                f"sudo journalctl -b -u bcon@tty2 --no-pager | grep -c '{event}' || true"))
+        before = reload_count()
+        guest.shell("sudo tee /etc/bcon/new.toml >/dev/null && "
+                    "sudo mv /etc/bcon/new.toml /etc/bcon/config.toml",
+                    f"[security]\nallow_kitty_remote = {setting}\n".encode())
+        wait_for(event, lambda: reload_count() > before, 10)
+        guest.shell(f"echo 'python3 probe.py 2>error{index}; echo $? >status{index}' >verify")
+        guest.keys("b a s h spc v e r i f y ret")
+        wait_for("probe after reload", lambda: guest.shell(
+            f"test ! -s status{index} || echo ready").strip(), 10)
+        status = int(guest.shell(f"cat status{index}"))
+        error = guest.shell(f"cat error{index}")
+        if allowed:
+            assert status == 0, error
+        else:
+            assert status == 1 and "casty PNG probe was rejected" in error, error
+    print("PASS explicit restriction, invalid reload and recovery", flush=True)
+    guest.keys("e x i t ret")
+    wait_for("image helper exit", lambda: guest.shell(f"test -d /proc/{helper} || echo gone").strip(), 10)
+    print("PASS Ctrl+V, OSC 52, shared RGB frames, recovery and helper shutdown", flush=True)
+
+
+def main():
+    subprocess.run(["cargo", "build", "--locked", "--target-dir", ROOT / "target"], cwd=ROOT, check=True)
+    folder = Path(tempfile.mkdtemp(prefix="console-media-", dir=CACHE))
+    print(folder, flush=True)
+    with machine(folder) as guest:
+        try:
+            check(guest)
+        finally:
+            guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager >bcon.log")
+
+
+if __name__ == "__main__":
+    main()

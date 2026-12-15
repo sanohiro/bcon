@@ -20,7 +20,31 @@ def cloud_seed(tmp, *, boot_commands=""):
                     "-joliet", "-rock", "user-data", "meta-data"], cwd=tmp, check=True)
 
 
-def service_login(guest, password, arch):
+def image_probe(guest):
+    # Both fixtures are valid RGB pixels. The shared object is world-readable
+    # but owned by root, and the private file must be inaccessible to tester.
+    guest.shell("cat >probe.py", (HERE.parent / "kitty-shm-login.py").read_bytes())
+    guest.shell("""set -e
+printf RGB | sudo install -m644 /dev/stdin /dev/shm/foreign
+printf RGB | sudo install -m600 /dev/stdin /tmp/private
+echo 'python3 probe.py /dev/shm/foreign /tmp/private && touch probe.ok' >probe""")
+    guest.keys("b a s h spc p r o b e ret")
+    wait_for("Kitty login probe", lambda: guest.shell("test ! -O probe.ok || echo ok").strip(), 15)
+    guest.shell("""test "$(cat /dev/shm/foreign)" = RGB && test "$(sudo cat /tmp/private)" = RGB &&
+sudo rm /dev/shm/foreign /tmp/private""")
+    guest.keys("ctrl+shift+s")
+    wait_for("screenshot saved by the login user", lambda: guest.shell(
+        'for f in ~/bcon_screenshot_*.png; do test -O "$f" && test -s "$f" && echo ok; done; true'
+    ).strip(), 10)
+    # Keep the service image separate from the subsequent desktop capture.
+    guest.shell("mv ~/bcon_screenshot_*.png service-screenshot.png")
+    screenshot = guest.shell("cat service-screenshot.png", binary=True)
+    assert screenshot.startswith(b"\x89PNG\r\n\x1a\n")
+    (guest.artifacts / "service-screenshot.png").write_bytes(screenshot)
+    print("PASS Kitty PNG probe, file access, ownership, cleanup and screenshot", flush=True)
+
+
+def service_login(guest, password, arch, *, check_media):
     # Exercise the packaged service without a login profile or an autologin.
     if arch:
         guest.shell("pacman -Qo /etc/bcon/config.toml && test -s /etc/bcon/config.toml")
@@ -62,6 +86,8 @@ ps --ppid "$pid" -o pid=,comm=,label= | grep ' login .*:local_login_t:' || true"
         wait_for("service UID", lambda: guest.shell(
             f'test -O uid{run} && test "$(cat uid{run})" = "$(id -u)" && echo ok || true').strip())
         guest.frame(f"service-shell-{run}")
+        if run == 1 and check_media:
+            image_probe(guest)
         if run == 2:
             convert(guest, "service")
         guest.keys("e x i t ret")
@@ -112,7 +138,8 @@ def login(guest, arch, session_wrapper):
     password = secrets.token_hex(10)
     guest.shell("sudo /usr/sbin/chpasswd", f"tester:{password}\n".encode())
     try:
-        service_login(guest, password, arch)
+        # The pinned Arch 1.7.1 package predates the new transfer defaults.
+        service_login(guest, password, arch, check_media=not arch or session_wrapper)
     finally:
         log = guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager")
         (guest.artifacts / "service.log").write_text(log)

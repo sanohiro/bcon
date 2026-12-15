@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Enable Kitty file, temporary file and shared memory transfers by default, including for regular users on the systemd login console. A helper opens files with the signed-in user's permissions. Existing `security.allow_kitty_remote = false` settings still apply. See [clipboard and image permissions](docs/configuration.md#clipboard-and-image-permissions) for SSH and upgrade guidance.
+
+### Fixed
+
+- Allow the RPM login service to verify foreground process groups for Japanese input under SELinux. Limit image file opens and cleanup to the unprivileged session helper.
+- Keep temporary images and shared objects when PNG, JPEG or compressed pixel decoding fails. Display decoded images even if the sender already removed the temporary file.
+- Keep other panes responsive while reading image files and preserve the last working configuration when a reload fails.
+- Restore screenshot saving and support image file symlinks on SELinux systems using the RPM login service.
+
 ## [1.8.0] - 2026-12-14
 
 bcon 1.8.0 adds signed RPMs for Fedora and openSUSE, improves scrolling and input response, and fixes image sizing and Japanese text composition at the edge of the screen.

@@ -86,7 +86,7 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
             let mut fd = read_pollfd(pane.terminal.output_fd());
             let master = pane.terminal.pty_fd();
             if fd.fd != master { fd.events |= libc::POLLRDHUP; }
-            if preserve_frames && tabs.awaiting_present(index, pane) {
+            if pane.terminal.file_pending() || (preserve_frames && tabs.awaiting_present(index, pane)) {
                 fd.events = 0;
             }
             if pane.terminal.wants_write() {
@@ -2938,9 +2938,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
             }
             poll_terminals(&mut idle_fds, &tab_mgr, false);
-            if !tab_mgr.tabs.iter().flat_map(|t| t.panes.values()).any(|p| p.terminal.has_buffered_output()) {
-                wait_for_activity(&mut idle_fds, next_master_retry);
+            let now = Instant::now();
+            let mut until = next_master_retry;
+            for pane in tab_mgr.tabs.iter().flat_map(|t| t.panes.values()) {
+                if pane.terminal.file_pending() {
+                    until = until.min(now + Duration::from_millis(4));
+                } else if pane.terminal.has_buffered_output() {
+                    until = now;
+                }
             }
+            wait_for_activity(&mut idle_fds, until);
             if drm::shutdown_requested() {
                 info!("Shutdown signal received while VT inactive, exiting...");
                 break;
@@ -2984,7 +2991,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if config_watchers.iter().any(|watcher| watcher.check_reload()) {
                 config_watchers = config::ConfigWatcher::loaded_layers();
                 info!("Config file change detected, reloading...");
-                let new_cfg = config::Config::load();
+                let Some(new_cfg) = config::Config::reload() else {
+                    warn!("Keeping previous configuration after reload failure");
+                    continue 'main_loop;
+                };
 
                 // Re-parse keybinds
                 kb_copy = config::ParsedKeybinds::parse(&new_cfg.keybinds.copy);
@@ -4718,7 +4728,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             for (index, tab) in tab_mgr.tabs.iter().enumerate() {
                 for pane in tab.panes.values() {
-                    if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
+                    if pane.terminal.file_pending() {
+                        deadline = deadline.min(now + Duration::from_millis(4));
+                    } else if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
                     if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
                     if index == tab_mgr.active_tab {
                         if let Some(at) = pane.terminal.images.animation_deadline() { deadline = deadline.min(at); }

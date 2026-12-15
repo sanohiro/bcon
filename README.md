@@ -63,7 +63,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
-- **Kitty Graphics Protocol** supports fast local file transfer in the login console and direct image transfer over SSH. [Image transfer permissions](docs/configuration.md#clipboard-and-image-permissions)
+- **Kitty Graphics Protocol** supports shared memory and files locally, and direct transfers over SSH. [Image transfer permissions](docs/configuration.md#clipboard-and-image-permissions)
 - **[Video playback with mpv](#video-playback-with-mpv)** uses Kitty graphics and optionally shared memory for local videos.
 
 ### Terminal
@@ -71,7 +71,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Mouse support** includes text selection, side buttons, and vertical and horizontal scrolling in applications that enable mouse tracking. [Mouse controls](docs/keybinds.md#mouse-controls)
 - **Touchpad Support**: Tap-to-click, natural scroll, disable-while-typing (via libinput)
 - **Touchpad Gestures**: Pinch-to-zoom font size, 3-finger swipe for tab switching
-- **OSC 52 Clipboard**: Apps can copy text. Clipboard queries require `security.allow_clipboard_read = true`.
+- **OSC 52 Clipboard** supports copying from apps and pasting with Ctrl+V in casty out of the box.
 - **Bracketed Paste**: Secure paste mode support
 - **Colored Underlines**: SGR 58/59 colored underline with 5 styles (single, double, curly, dotted, dashed)
 - **Synchronized Output**: Mode 2026 flicker-free rendering for fast-updating applications
@@ -125,37 +125,19 @@ casty https://example.com
 
 ## Video playback with mpv
 
-**For best local playback performance**, we recommend Kitty graphics with shared memory. It kept video
-pixels off the PTY and delivered the most frames in our [QEMU playback
-tests](docs/performance.md#shared-memory-with-stock-mpv). With mpv 0.40.0,
-[reuse of the same name](docs/performance.md#who-removes-the-shared-memory-name)
-can cause missing frames even at 30 fps.
+Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
 
-Run mpv on the same machine as bcon. Set `allow_kitty_remote = true`
-under `[security]` in `/etc/bcon/config.toml` for the login console or
-`~/.config/bcon/config.toml` for a regular user session. Terminal output
-can then request reads and removal of the signed-in user's shared objects.
-Regular user sessions also allow other local file requests.
-Enable this only in [trusted sessions](docs/configuration.md#clipboard-and-image-permissions).
+```bash
+mpv --vo=kitty video.mp4
+```
+
+For local playback as a regular user, you can also transfer frames through shared memory.
 
 ```bash
 mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 ```
 
-For frequent playback, add this alias to `~/.bashrc` or `~/.zshrc` and run
-`mpv-bcon video.mp4` in a new shell. The usual `mpv` command stays unchanged.
-
-```bash
-alias mpv-bcon='mpv --vo=kitty --vo-kitty-use-shm=yes'
-```
-
-**To play without extra setup**, use direct Kitty transfer. This works
-without shared memory or an alias, including with the system service above
-and over SSH. Try it if frames go missing with shared memory.
-
-```bash
-mpv --vo=kitty video.mp4
-```
+If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md#who-removes-the-shared-memory-name), use direct transfer.
 
 ## Documentation
 

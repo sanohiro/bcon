@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 mod clipboard;
+mod file_job;
 use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
@@ -929,6 +930,7 @@ pub struct Terminal {
     pub pending_notifications: HashMap<String, Notification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
+    file_job: Option<file_job::Job>,
     image_opener: Option<session_image::SessionImageOpener>,
     /// Kitty replies sent, for tests (the PTY's other end is the shell)
     #[cfg(test)]
@@ -985,7 +987,7 @@ impl Terminal {
             cell_height: 0,
             search: None,
             copy_mode: None,
-            allow_clipboard_read: false,
+            allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
             current_directory: None,
             pty_response: Vec::with_capacity(256),
             dirty_image_ids: Default::default(),
@@ -995,7 +997,8 @@ impl Terminal {
             notifications_enabled: true,
             active_progress: None,
             pending_notifications: HashMap::new(),
-            allow_kitty_remote: false,
+            allow_kitty_remote: crate::config::SecurityConfig::default().allow_kitty_remote,
+            file_job: None,
             image_opener: None,
             #[cfg(test)]
             kitty_replies: Default::default(),
@@ -1038,7 +1041,7 @@ impl Terminal {
             cell_height: 0,
             search: None,
             copy_mode: None,
-            allow_clipboard_read: false,
+            allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
             current_directory: None,
             pty_response: Vec::with_capacity(256),
             dirty_image_ids: Default::default(),
@@ -1048,7 +1051,8 @@ impl Terminal {
             notifications_enabled: true,
             active_progress: None,
             pending_notifications: HashMap::new(),
-            allow_kitty_remote: false,
+            allow_kitty_remote: crate::config::SecurityConfig::default().allow_kitty_remote,
+            file_job: None,
             image_opener: None,
             #[cfg(test)]
             kitty_replies: Default::default(),
@@ -1211,6 +1215,10 @@ impl Terminal {
     pub fn process_pty_output(&mut self, budget: usize) -> Result<usize> {
         if budget == 0 { return Ok(0); }
         self.grid.frame_complete = false;
+        if self.file_pending() {
+            self.poll_file();
+            return Ok(0);
+        }
         if self.pending_output.is_empty() {
             // Drain queued writes in one syscall, but keep the smaller parser
             // quantum for input fairness. Retain the suffix across sync frames.
@@ -1264,7 +1272,7 @@ impl Terminal {
     }
 
     pub fn has_buffered_output(&self) -> bool {
-        !self.pending_output.is_empty()
+        self.file_pending() || !self.pending_output.is_empty()
     }
 
     pub fn flush_input(&self) {
@@ -1388,7 +1396,7 @@ impl Terminal {
         let n = range.end;
         self.pty_response.clear();
         let mut i = range.start;
-        while i < n && !self.grid.frame_complete {
+        while i < n && !self.grid.frame_complete && !self.file_pending() {
             if matches!(self.apc_state, ApcState::Normal) && self.read_buf[i] != 0x1b {
                 let end = memchr::memchr(0x1b, &self.read_buf[i..n]).map_or(n, |offset| i+offset);
                 i = self.process_vte_range(i..end);
@@ -1993,53 +2001,74 @@ impl Terminal {
             | KittyAction::Frame
             | KittyAction::Compose
             | KittyAction::Animation => {
-                let pty = &self.pty;
-                let slot = &mut self.image_opener;
                 let recycle = (!client_requested_response && params.format == kitty::KittyFormat::Rgb
                     && (params.transmission == kitty::KittyTransmission::SharedMemory
                         || decoder.streaming_rgb())).then_some(params.transmission);
                 let spare = std::mem::take(&mut self.images.video_spare);
-                match decoder.finish(id, self.allow_kitty_remote, spare, |path, params, spare| {
-                    let uid = if nix::unistd::Uid::effective().is_root() {
-                        pty.logged_in_uid()
-                    } else {
-                        None
-                    };
-                    session_image::SessionImageOpener::read(slot, uid, path, params, spare)
-                        .map_err(|e| e.to_string())
-                }) {
-                    // A query needs i= (kitty ignores one without it) and
-                    // stores nothing.
-                    Ok(_) if action == KittyAction::Query => {
-                        self.maybe_send_kitty_response(reply.id != 0, quiet, reply, Ok(""));
-                    }
-                    Ok(result) => {
-                        self.handle_kitty_result(
-                            result,
-                            action,
-                            quiet,
-                            client_requested_response,
-                            reply,
-                            number,
-                            recycle,
-                            &spec,
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!("Kitty decode error: {}", e);
-                        // Decode errors with a code are passed on; file and
-                        // shared memory reads already carry one fixed reply.
-                        let has_code = e.starts_with("EINVAL:") || e == kitty::FILE_READ_ERROR;
-                        let message = if has_code { e.as_str() } else { "EINVAL:image transfer failed" };
-                        let reply = if action == KittyAction::Query {
-                            ReplyKeys { number: 0, ..reply }
-                        } else {
-                            reply
-                        };
-                        let requested = if action == KittyAction::Query { reply.id != 0 } else { client_requested_response };
-                        self.maybe_send_kitty_response(requested, quiet, reply, Err(message));
-                    }
+                let command = file_job::Command {
+                    action, quiet, client_requested_response, reply, number, recycle, spec,
+                };
+                let file = matches!(params.transmission,
+                    kitty::KittyTransmission::File | kitty::KittyTransmission::TempFile);
+                let uid = if params.transmission != kitty::KittyTransmission::Direct
+                    && nix::unistd::Uid::effective().is_root() {
+                    self.pty.logged_in_uid()
+                } else { None };
+                let allow = self.allow_kitty_remote;
+                let decode = move |slot: &mut Option<session_image::SessionImageOpener>| {
+                    decoder.finish(id, allow, spare, |source, path, params, spare| {
+                        session_image::SessionImageOpener::read(slot, uid, source, path, params, spare)
+                            .map_err(|e| e.to_string())
+                    })
+                };
+                if file {
+                    let mut slot = self.image_opener.take();
+                    self.start_file(command, move || {
+                        let result = decode(&mut slot);
+                        (slot, result)
+                    });
+                } else {
+                    let result = decode(&mut self.image_opener);
+                    self.complete_decode(command, result);
                 }
+            }
+        }
+    }
+
+    fn complete_decode(&mut self, command: file_job::Command, decoded: Result<kitty::KittyDecodeResult, String>) {
+        use kitty::{KittyAction, ReplyKeys};
+        let file_job::Command { action, quiet, client_requested_response, reply, number, recycle, spec } = command;
+        match decoded {
+            // A query needs i= (kitty ignores one without it) and
+            // stores nothing.
+            Ok(_) if action == KittyAction::Query => {
+                self.maybe_send_kitty_response(reply.id != 0, quiet, reply, Ok(""));
+            }
+            Ok(result) => {
+                self.handle_kitty_result(
+                    result,
+                    action,
+                    quiet,
+                    client_requested_response,
+                    reply,
+                    number,
+                    recycle,
+                    &spec,
+                );
+            }
+            Err(e) => {
+                log::warn!("Kitty decode error: {}", e);
+                // Decode errors with a code are passed on; file and
+                // shared memory reads already carry one fixed reply.
+                let has_code = e.starts_with("EINVAL:") || e == kitty::FILE_READ_ERROR;
+                let message = if has_code { e.as_str() } else { "EINVAL:image transfer failed" };
+                let reply = if action == KittyAction::Query {
+                    ReplyKeys { number: 0, ..reply }
+                } else {
+                    reply
+                };
+                let requested = if action == KittyAction::Query { reply.id != 0 } else { client_requested_response };
+                self.maybe_send_kitty_response(requested, quiet, reply, Err(message));
             }
         }
     }
@@ -4856,6 +4885,46 @@ mod review_regression_tests {
 
     fn replies(t: &Terminal) -> Vec<String> {
         std::mem::take(&mut *t.kitty_replies.borrow_mut())
+    }
+
+    #[test]
+    fn local_transfers_honor_policy_changes_and_only_clean_up_valid_images() {
+        if nix::unistd::Uid::effective().is_root() {
+            // The QEMU service test authenticates the non-root user via login.
+            return;
+        }
+        let mut t = term(8, 4, b"");
+        let send = |t: &mut Terminal, path: &std::path::Path, medium: char, layout: &str| {
+            let name = if medium == 's' {
+                path.file_name().unwrap()
+            } else {
+                path.as_os_str()
+            };
+            let encoded = base64_simd::STANDARD.encode_to_string(name.as_encoded_bytes());
+            let cmd = format!("\x1b_Ga=q,t={medium},i=7,{layout};{encoded}\x1b\\");
+            feed(t, cmd.as_bytes());
+            let reply = replies(t);
+            assert_eq!(reply.len(), 1);
+            reply[0] == "\x1b_Gi=7;OK\x1b\\"
+        };
+        for medium in ['f', 't', 's'] {
+            let dir = if medium == 's' { "/dev/shm" } else { "/tmp" };
+            let image = tempfile::Builder::new()
+                .prefix("tty-graphics-protocol-")
+                .tempfile_in(dir).unwrap();
+            let path = image.path();
+            std::fs::write(path, b"RGB").unwrap();
+            let rgb = "f=24,s=1,v=1";
+            t.allow_kitty_remote = false;
+            assert!(!send(&mut t, path, medium, rgb));
+            t.allow_kitty_remote = true;
+            for invalid in ["f=100", "f=24,s=1,v=1,o=z", "f=24,s=2,v=1"] {
+                assert!(!send(&mut t, path, medium, invalid));
+                assert!(path.exists());
+            }
+            assert!(send(&mut t, path, medium, rgb));
+            assert_eq!(path.exists(), medium == 'f');
+        }
     }
 
     #[test]

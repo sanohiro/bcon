@@ -6,6 +6,24 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 15, 2026 console transfers
+
+With no bcon configuration, casty 1.6.1 selected shared memory after a regular
+user signed in on the systemd console. It selected inline transfer over a
+loopback SSH connection. In both cases Ctrl+V pasted the expected text into
+a form and a local HTTP server received the submitted value. Stock mpv 0.40.0
+displayed both frames of a color reversal test over direct and shared memory
+transfers. The [console test](../tests/automation/README.md#shared-memory-after-console-login)
+exercises the same protocol requests without requiring a browser.
+
+A separate unprivileged QEMU/KVM guest used llvmpipe at 1024×768 and a
+1000-pixel-wide video at 30 fps. Direct transfer displayed 120/120 counters.
+Stock mpv shared memory displayed 114/120 with 14 failed opens including
+padding. The [test build with sender synchronization](#who-removes-the-shared-memory-name)
+showed 120/120 with no failed opens in another guest. Other VMs were running
+on the host. These short samples illustrate the name reuse issue and do not
+establish a sustained frame rate.
+
 ## December 13, 2026 short trials
 
 ### History and glyph placement
@@ -1492,12 +1510,12 @@ The main heap's resident size was 31.5, 49.4 and 53.7 MiB. This accounts
 for nearly the full increase. Check reuse and retention in the main heap
 before attributing the growth to the GPU or inferring a leak.
 
-For the separate opt-in shared-memory test, bcon releases the POSIX name
-as soon as it owns the descriptor, before copying pixels. This narrows the
+In this earlier shared-memory test, bcon released the POSIX name
+as soon as it owned the descriptor, before copying pixels. This narrowed the
 race with a producer that reuses the name. Across three `shm60` runs,
 open failures fell from 39 to 6, including padding. The final build showed
-239, 237 and 240 numbered frames. The remaining race and default remote
-transfer policy are unchanged.
+239, 237 and 240 numbered frames. Current builds validate and read the object before unlinking it. See the
+[transfer settings](configuration.md#clipboard-and-image-permissions) for current defaults.
 
 ### Glyph texture allocation and idle memory
 

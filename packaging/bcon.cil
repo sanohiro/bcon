@@ -18,7 +18,7 @@
 (rangetransition bcon_t login_exec_t process ((s0) (s0 (range c0 c1023))))
 (allow init_t bcon_exec_t (file (execute read open getattr map)))
 (allow init_t bcon_t (process (transition rlimitinh siginh)))
-(allow bcon_t bcon_exec_t (file (entrypoint execute execute_no_trans read open getattr map)))
+(allow bcon_t bcon_exec_t (file (entrypoint execute read open getattr map)))
 (allow bcon_t init_t (process (sigchld)))
 (allow bcon_t self (capability (sys_admin sys_tty_config chown fowner setuid setgid kill dac_override setpcap)))
 (allow bcon_t self (netlink_kobject_uevent_socket (read create getattr bind getopt setopt)))
@@ -47,6 +47,10 @@
 (allow bcon_t device_t (lnk_file (read getattr)))
 (allow bcon_t local_login_t (dir (getattr search)))
 (allow bcon_t local_login_t (file (getattr open read)))
+; Check the whole foreground process group before forwarding keys to the IME.
+; Enumerate PIDs and query their process groups without access to their data.
+(allow bcon_t proc_t (dir (open read)))
+(allow bcon_t domain (process (getpgid)))
 (allow bcon_t userdomain (dir (getattr search)))
 (allow bcon_t userdomain (file (getattr open read)))
 (allow bcon_t userdomain (lnk_file (read getattr)))
@@ -106,6 +110,34 @@
 (allow bcon_ime_t cache_home_t (dir (search getattr open read create write add_name remove_name)))
 (allow bcon_ime_t cache_home_t (file (open read write map getattr create setattr unlink rename lock)))
 (allow bcon_ime_t init_var_run_t (dir (search getattr)))
+
+; The service re-execs bcon only after dropping to the login user for
+; image transfers and screenshots. Keep opening and unlinking user files
+; in the helper. The display process reads the descriptors it receives.
+(type bcon_helper_t)
+(roletype system_r bcon_helper_t)
+(typeattributeset domain (bcon_helper_t))
+(typetransition bcon_t bcon_exec_t process bcon_helper_t)
+(allow bcon_t bcon_helper_t (process (transition rlimitinh signal sigkill)))
+(allow bcon_helper_t bcon_exec_t (file (entrypoint execute read open getattr map)))
+(allow bcon_helper_t bcon_t (process (sigchld)))
+(allow bcon_helper_t bcon_t (fd (use)))
+(allow bcon_helper_t bcon_t (unix_stream_socket (read write getattr ioctl)))
+(allow bcon_helper_t bcon_t (fifo_file (read getattr ioctl)))
+(allow bcon_t bcon_helper_t (fd (use)))
+(allow bcon_t user_home_t (file (read getattr)))
+(allow bcon_t user_tmp_t (file (read getattr)))
+; The screenshot writer creates a temporary PNG and persists it without clobbering.
+(typetransition bcon_helper_t user_home_dir_t file user_home_t)
+(allow bcon_helper_t user_home_dir_t (dir (search write add_name remove_name)))
+(allow bcon_helper_t user_home_t (lnk_file (read)))
+(allow bcon_helper_t user_tmp_t (lnk_file (read)))
+(allow bcon_helper_t user_home_t (dir (search write add_name remove_name)))
+(allow bcon_helper_t user_home_t (file (read open getattr create write rename link unlink)))
+(allow bcon_helper_t user_tmp_t (file (read open getattr unlink)))
+(allow bcon_helper_t user_tmp_t (dir (search read open getattr write remove_name)))
+(allow bcon_helper_t tmp_t (dir (search read open getattr write remove_name)))
+(allow bcon_helper_t tmpfs_t (dir (search read open getattr write remove_name)))
 
 ; Common process, runtime, NSS and socket access.
 (allow bcon_clients self (process (fork sigchld signal signull sigkill sigstop getcap setcap getpgid setpgid getsession getrlimit setrlimit)))

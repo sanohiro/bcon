@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "planes", "link", "eza-link",
+CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -126,16 +126,14 @@ class Guest:
         self.expect(label, lambda im: has_color(im, (53, 184, 104), 1000))
 
     def enable_kitty_shm(self):
-        # Only in the disposable overlay for cases requiring named transfers.
-        self.shell("sed -i '/^allow_kitty_remote *=/d' .config/bcon/config.toml; "
-                   r"grep -q '^\[security\]' .config/bcon/config.toml || echo '[security]' >>.config/bcon/config.toml; "
-                   r"sed -i '/^\[security\]/a allow_kitty_remote = true' .config/bcon/config.toml")
+        """Compatibility hook for casty's runner. Shared memory works by default."""
 
     def upload(self, *, installed=False):
         if not installed:
             subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
         for name in ("start.sh", "worker.py", "scenarios.py", "touchpad.py"):
             shutil.copy(HERE / name, self.tmp / name)
+        shutil.copy(HERE.parent / "kitty-shm-login.py", self.tmp)
         image = Image.new("RGB", (96, 48), "red")
         image.paste("blue", (48, 0, 96, 48))
         # The GdkPixbuf backend in some img2sixel builds only starts
@@ -144,7 +142,7 @@ class Guest:
         image.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(self.tmp / "reverse.png")
         shutil.copy(CACHE / "mono.ttf", self.tmp)
         video(self.tmp / "bars.y4m")
-        files = ["worker.py", "start.sh", "scenarios.py", "touchpad.py",
+        files = ["worker.py", "start.sh", "scenarios.py", "touchpad.py", "kitty-shm-login.py",
                  "colors.png", "reverse.png", "mono.ttf", "bars.y4m"]
         if not installed:
             files.append("bcon")
@@ -547,10 +545,11 @@ class Guest:
             self.expect(name, lambda im: has_color(im, (237, 91, 63), 1000))
         elif name == "kitty-shm":
             self.expect(name, lambda im: image_bars(im, "kitty"))
+            start = int(self.shell("wc -l < bcon.log")) + 1
             self.key("ret")
             self.expect("kitty-shm-recovered", lambda im: bars(im.crop((8, 8, 40, 32)),
                         reverse=True, minimum=350))
-            self.shell("grep -q 'shm_open failed:' bcon.log")
+            self.shell(f"tail -n +{start} bcon.log | grep -q 'shm_open failed:'")
         elif name in ("sixel", "kitty"):
             self.expect(name, lambda im: image_bars(im, name))
         elif name in ("link", "eza-link", "clipboard"):
@@ -1032,7 +1031,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "kitty-shm", "scroll-cache", "ime-timeout"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():
@@ -1052,8 +1051,6 @@ def main():
                        cwd=ROOT, check=True)
         stage = "boot"
         with machine(artifacts) as guest:
-            if "kitty-shm" in args.only:
-                guest.enable_kitty_shm()
             guest.upload()
             result["sha256"] = hashlib.sha256((guest.tmp / "bcon").read_bytes()).hexdigest()
             result["kvm"] = guest.qmp("query-kvm")["enabled"]

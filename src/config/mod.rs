@@ -668,9 +668,8 @@ impl Default for NotificationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// Allow user-owned shared memory, including after console login.
-    /// Only unprivileged bcon also enables other files and temporary-file deletion.
-    /// Direct transfers and private user-staged files work without this option.
+    /// Allow Kitty file, temporary file and shared memory transfers as the login user.
+    /// Disable to limit transfers to direct data and private staged files.
     pub allow_kitty_remote: bool,
     /// Allow OSC 52 reads without a Ctrl+V keypress in the requesting pane.
     pub allow_clipboard_read: bool,
@@ -679,7 +678,7 @@ pub struct SecurityConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            allow_kitty_remote: false,
+            allow_kitty_remote: true,
             allow_clipboard_read: false,
         }
     }
@@ -1043,52 +1042,55 @@ impl Config {
     ///    typically installed by the package manager) and then by
     ///    `~/.config/bcon/config.toml` (per-user override). Tables merge
     ///    recursively; scalars and arrays are replaced wholesale by the
-    ///    later layer. See [`Config::load_layered_from_paths`] for the
+    ///    later layer. See [`Config::load_layers`] for the
     ///    pure form used by tests.
     pub fn load() -> Self {
+        Self::load_checked().0
+    }
+
+    pub fn reload() -> Option<Self> {
+        let (cfg, valid) = Self::load_checked();
+        valid.then_some(cfg)
+    }
+
+    fn load_checked() -> (Self, bool) {
+        let mut valid = true;
         if let Ok(p) = std::env::var("BCON_CONFIG") {
             let path = std::path::Path::new(&p);
             if path.exists() {
                 match Self::load_from_file(&p) {
                     Ok(c) => {
                         info!("BCON_CONFIG override (bypassing layered merge): {}", p);
-                        return c;
+                        return (c, true);
                     }
                     Err(e) => warn!("BCON_CONFIG load failed ({}): {}", p, e),
                 }
             } else {
                 warn!("BCON_CONFIG points to non-existent path: {}", p);
             }
+            valid = false;
         }
 
         let user_path = dirs::config_dir().map(|d| d.join("bcon").join("config.toml"));
-        Self::load_layered_from_paths(
+        Self::load_layers(
             std::path::Path::new(Self::SYSTEM_CONFIG_PATH),
             user_path.as_deref(),
+            valid,
         )
     }
 
-    /// Load configuration by merging multiple layers in priority order:
-    ///
-    /// 1. Builtin defaults from [`Config::default`] (always present).
-    /// 2. System layer at `system` path (e.g. `/etc/bcon/config.toml`).
-    /// 3. User layer at `user` path (e.g. `~/.config/bcon/config.toml`).
-    ///
-    /// Each successive layer overlays its keys on top of the merged tree using
-    /// [`merge_value`]: tables merge recursively, while scalars, arrays, and
-    /// `Option` fields replace wholesale. Missing files are silently skipped
-    /// in this happy-path form; richer diagnostics (warn-on-missing system,
-    /// warn-on-malformed) are layered on in a later cycle.
-    ///
-    /// This function takes explicit paths instead of resolving them itself so
-    /// it can be unit-tested with `tempfile::tempdir()`. The production
-    /// dispatcher that wires `BCON_CONFIG` and XDG paths into this entry
-    /// point will be added in a follow-up cycle; until then, callers like
-    /// [`Config::load`] still use the first-found-exclusive path.
-    pub(crate) fn load_layered_from_paths(
+    #[cfg(test)]
+    fn load_layered_from_paths(system: &std::path::Path, user: Option<&std::path::Path>) -> Self {
+        Self::load_layers(system, user, true).0
+    }
+
+    // Keep valid lower layers on startup, but never grant additional access
+    // because a configured layer failed. Reject a failed reload as a whole.
+    fn load_layers(
         system: &std::path::Path,
         user: Option<&std::path::Path>,
-    ) -> Self {
+        mut valid: bool,
+    ) -> (Self, bool) {
         let default_cfg = Self::default();
         // Config::default() is TOML-serializable by construction; failure here
         // would be a programming error in a Default impl, not a runtime input
@@ -1098,7 +1100,7 @@ impl Config {
 
         let mut result = default_cfg;
         for path in Some(system).into_iter().chain(user) {
-            if !path.exists() { continue; }
+            if matches!(path.try_exists(), Ok(false)) { continue; }
             let layer = parse_layer(path).and_then(|value| {
                 let mut candidate = merged.clone();
                 merge_value(&mut candidate, value);
@@ -1107,10 +1109,16 @@ impl Config {
             });
             match layer {
                 Ok((value, config)) => { merged = value; result = config; }
-                Err(e) => warn!("Skipping invalid configuration {}: {e}", path.display()),
+                Err(e) => {
+                    valid = false;
+                    warn!("Skipping invalid configuration {}: {e}", path.display());
+                }
             }
         }
-        result
+        if !valid {
+            result.security.allow_kitty_remote = false;
+        }
+        (result, valid)
     }
 
     /// Serialize `Config::default()` to a TOML string suitable for installation
@@ -2082,6 +2090,8 @@ lcd_weights = [10, 20, 30, 40, 50]
 
         let cfg = Config::load_layered_from_paths(&system_path, Some(&user_path));
 
+        assert!(!cfg.security.allow_kitty_remote);
+        assert!(!Config::load_layers(&system_path, Some(&user_path), true).1);
         // System layer's font.size must win because the user layer was skipped.
         assert!(
             (cfg.font.size - 20.0).abs() < f32::EPSILON,
@@ -2150,6 +2160,20 @@ lcd_weights = [10, 20, 30, 40, 50]
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
         assert_eq!(parsed.display.resolution, "auto");
+    }
+
+    #[test]
+    fn kitty_transfers_default_on_and_respect_explicit_restrictions() {
+        for text in ["", "[security]", "[security]\nallow_clipboard_read = false", &Config::default_template()] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.security.allow_kitty_remote);
+            assert!(!config.security.allow_clipboard_read);
+        }
+        let config: Config = toml::from_str(
+            "[security]\nallow_kitty_remote = false\nallow_clipboard_read = true"
+        ).unwrap();
+        assert!(!config.security.allow_kitty_remote);
+        assert!(config.security.allow_clipboard_read);
     }
 
     #[test]
