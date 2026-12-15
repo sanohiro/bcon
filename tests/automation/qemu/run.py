@@ -936,6 +936,8 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
         env = virgl_environment(tmp, display) if virgl else None
         adapter = "virtio-vga-gl" if virgl else "virtio-vga"
         adapter = "VGA" if bochs else f"{adapter},max_outputs={outputs}"
+        if outputs > 1:
+            adapter += ",id=bcon_gpu"
         if not edid:
             adapter += ",edid=off"
         cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",

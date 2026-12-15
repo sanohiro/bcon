@@ -101,8 +101,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Screenshot**: Save terminal as PNG (PrintScreen or Ctrl+Shift+S)
 - **Font Scaling**: Runtime font size adjustment (Ctrl+Plus/Minus)
 - **Notification Panel**: Browse notification history (Ctrl+Shift+N), mute toggle (Ctrl+Shift+M)
-- **Monitor Hotplug**: Automatic detection and switching of monitors
-- **External Monitor Priority**: Auto-switch to HDMI/DP when connected (laptops)
+- **[Monitor switching](docs/display-selection.md)** — Set resolution and rotation per monitor and switch automatically on connection
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs
 
@@ -145,6 +144,7 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md
 |----------|-------------|
 | **[Installation Guide](docs/installation.md)** | All install methods: apt, Japanese setup, login session, build from source, rootless |
 | **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
+| **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
 | **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
 
 ## Requirements

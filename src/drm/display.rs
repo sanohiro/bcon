@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use drm::control::{connector, crtc, framebuffer, Device as ControlDevice, Mode};
 use std::os::fd::AsRawFd;
 use log::{debug, info};
@@ -12,7 +12,7 @@ use log::{debug, info};
 use super::device::Device;
 use super::hdr::{self, HdrCapabilities};
 
-fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
+pub(super) fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
     fn number(s: &str) -> Option<u32> {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -218,10 +218,11 @@ impl DisplayConfig {
 fn detect_hdr_capabilities(device: &Device, connector: connector::Handle) -> HdrCapabilities {
     // Try to get EDID blob from connector properties
     match get_connector_edid(device, connector) {
-        Ok(edid) => {
+        Ok(Some(edid)) => {
             debug!("EDID data: {} bytes", edid.len());
             hdr::parse_edid_hdr(&edid)
         }
+        Ok(None) => HdrCapabilities::default(),
         Err(e) => {
             debug!("Could not read EDID: {}", e);
             HdrCapabilities::default()
@@ -230,7 +231,7 @@ fn detect_hdr_capabilities(device: &Device, connector: connector::Handle) -> Hdr
 }
 
 /// Get EDID blob from connector
-pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connector::Handle) -> Result<Vec<u8>> {
+pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connector::Handle) -> Result<Option<Vec<u8>>> {
     #![allow(unused_imports)]
     use drm::control::property;
 
@@ -248,7 +249,7 @@ pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connect
         if prop_info.name().to_str() == Ok("EDID") {
             // Value is a blob ID
             if value == 0 {
-                bail!("EDID blob not available (value=0)");
+                return Ok(None);
             }
 
             // Get blob data
@@ -256,11 +257,11 @@ pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connect
                 .get_property_blob(value)
                 .context("Failed to get EDID blob")?;
 
-            return Ok(blob);
+            return Ok(Some(blob));
         }
     }
 
-    bail!("EDID property not found")
+    Ok(None)
 }
 
 /// DRM framebuffer management

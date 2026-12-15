@@ -9,6 +9,7 @@ pub mod hdr;
 pub mod hotplug;
 pub mod ioctl_helpers;
 pub mod output;
+pub mod profiles;
 pub mod scanout;
 pub mod video;
 

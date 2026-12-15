@@ -99,8 +99,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **スクリーンショット**: PNG で保存 (PrintScreen または Ctrl+Shift+S)
 - **フォント拡大縮小**: 実行時フォントサイズ変更 (Ctrl+Plus/Minus)
 - **通知パネル**: 通知履歴の閲覧 (Ctrl+Shift+N)、ミュート切替 (Ctrl+Shift+M)
-- **モニターホットプラグ**: モニター接続/切断を自動検知・切替
-- **外部モニター優先**: HDMI/DP 接続時に自動切り替え (ラップトップ向け)
+- **[モニター切替](docs/display-selection.ja.md)** — モニターごとに解像度と向きを指定でき、接続時の自動切替にも対応
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー
 
@@ -143,6 +142,7 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.m
 |-------------|------|
 | **[インストールガイド](docs/installation.ja.md)** | apt、日本語環境、ログインセッション、ソースビルド、rootless |
 | **[設定リファレンス](docs/configuration.ja.md)** | 設定ファイル詳細、プリセット、フォント、Nerd Fonts |
+| **[ディスプレイ設定](docs/display-selection.ja.md)** | モニター ID、解像度、回転、画面の切替と復旧 |
 | **[キーバインド](docs/keybinds.ja.md)** | キーバインド一覧 (Default / Vim / Emacs) + コピーモード |
 
 ## 動作要件

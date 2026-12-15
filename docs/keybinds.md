@@ -31,7 +31,7 @@ English | **[Japanese](keybinds.ja.md)**
 
 ## Monitor shortcuts
 
-Hold each shortcut for **2 seconds** to prevent accidental changes.
+Hold each shortcut for **2 seconds** to prevent accidental changes. If a [confirmation prompt](display-selection.md#switching-and-confirming-a-display) appears, release the keys and press `F12` to confirm. Press `Esc` or wait 15 seconds to try to restore the previous display.
 
 | Shortcut | Action | Setting in `[keybinds]` |
 |---|---|---|

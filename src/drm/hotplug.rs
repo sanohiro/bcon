@@ -65,12 +65,14 @@ pub struct ConnectorSnapshot {
     pub handle: connector::Handle,
     pub connected: bool,
     pub mode_count: usize,
-    modes: Vec<drm::control::Mode>,
-    edid: Option<Vec<u8>>,
+    pub(super) modes: Vec<drm::control::Mode>,
+    pub(super) edid: Option<Vec<u8>>,
+    pub port: String,
     pub interface: connector::Interface,
 }
 
 impl ConnectorSnapshot {
+    pub fn has_edid(&self) -> bool { self.edid.is_some() }
     pub fn from_info(handle: connector::Handle, info: &connector::Info) -> Self {
         Self {
             handle,
@@ -78,6 +80,7 @@ impl ConnectorSnapshot {
             mode_count: info.modes().len(),
             modes: info.modes().to_vec(),
             edid: None,
+            port: super::profiles::port(info),
             interface: info.interface(),
         }
     }
@@ -95,22 +98,59 @@ impl ConnectorSnapshot {
 
 /// Take a snapshot of all connector states
 pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<ConnectorSnapshot>> {
+    Ok(probe(device, &[])?.0)
+}
+
+// Preserve the last observation on read errors, but exclude those ports from
+// modesets until a fresh probe confirms their identity and modes.
+pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
+    -> Result<(Vec<ConnectorSnapshot>, Vec<connector::Handle>)>
+{
     let resources = device
         .resource_handles()
         .context("Failed to get DRM resources")?;
 
-    let mut snapshots = Vec::new();
-    for &handle in resources.connectors() {
-        let Ok(info) = device.get_connector(handle, true) else { continue };
-        if info.state() == connector::State::Unknown { continue; }
+    Ok(collect_probe(resources.connectors(), previous, |handle| {
+        let info = device.get_connector(handle, true).ok()?;
+        if info.state() == connector::State::Unknown { return None; }
         let mut snapshot = ConnectorSnapshot::from_info(handle, &info);
         if snapshot.connected {
-            snapshot.edid = super::display::get_connector_edid(device, handle).ok();
+            // Startup can use the port alone. During a switch, never
+            // replace an existing observation on an ioctl error.
+            snapshot.edid = match super::display::get_connector_edid(device, handle) {
+                Ok(edid) => edid,
+                Err(_) if previous.is_empty() => None,
+                Err(_) => return None,
+            };
         }
-        snapshots.push(snapshot);
-    }
+        Some(snapshot)
+    }))
+}
 
-    Ok(snapshots)
+fn collect_probe(
+    handles: &[connector::Handle],
+    previous: &[ConnectorSnapshot],
+    mut read: impl FnMut(connector::Handle) -> Option<ConnectorSnapshot>,
+) -> (Vec<ConnectorSnapshot>, Vec<connector::Handle>) {
+    let mut snapshots = Vec::new();
+    let mut uncertain = Vec::new();
+    for &handle in handles {
+        if let Some(snapshot) = read(handle) {
+            snapshots.push(snapshot);
+        } else {
+            uncertain.push(handle);
+            snapshots.extend(previous.iter().find(|old| old.handle == handle).cloned());
+        }
+    }
+    (snapshots, uncertain)
+}
+
+// Mode's derived Eq includes unused bytes after the terminating NUL in
+// the DRM name. Drivers may change those on every probe.
+pub fn same_mode(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
+    a.size() == b.size() && a.clock() == b.clock() && a.hsync() == b.hsync()
+        && a.vsync() == b.vsync() && a.hskew() == b.hskew() && a.vscan() == b.vscan()
+        && a.flags() == b.flags() && a.vrefresh() == b.vrefresh() && a.mode_type() == b.mode_type()
 }
 
 /// Detect changes between two connector snapshots
@@ -126,7 +166,9 @@ pub fn detect_changes(old: &[ConnectorSnapshot], new: &[ConnectorSnapshot]) -> C
                     changes.connected.push(new_conn.clone());
                 } else if old.connected && !new_conn.connected {
                     changes.disconnected.push(old.clone());
-                } else if old.modes != new_conn.modes || old.edid != new_conn.edid {
+                } else if old.modes.len() != new_conn.modes.len()
+                    || old.modes.iter().zip(&new_conn.modes).any(|(a,b)| !same_mode(a,b))
+                    || old.edid != new_conn.edid || old.port != new_conn.port {
                     changes.mode_changed.push(new_conn.handle);
                 }
             }
@@ -141,10 +183,8 @@ pub fn detect_changes(old: &[ConnectorSnapshot], new: &[ConnectorSnapshot]) -> C
 
     // Check for removed connectors
     for old_conn in old {
-        if !new.iter().any(|c| c.handle == old_conn.handle) {
-            if old_conn.connected {
-                changes.disconnected.push(old_conn.clone());
-            }
+        if old_conn.connected && !new.iter().any(|c| c.handle == old_conn.handle) {
+            changes.disconnected.push(old_conn.clone());
         }
     }
 
@@ -201,4 +241,26 @@ impl ConnectorChanges {
     pub fn get_connected_external(&self) -> Option<&ConnectorSnapshot> {
         self.connected.iter().find(|s| s.is_external())
     }
+}
+
+#[test]
+fn incomplete_probe_preserves_connection_but_cannot_authorize_switch() {
+    let handle = std::num::NonZeroU32::new(1).unwrap().into();
+    let old = [ConnectorSnapshot {
+        handle,
+        connected: true,
+        mode_count: 0,
+        modes: Vec::new(),
+        edid: None,
+        port: "DP-1".to_string(),
+        interface: connector::Interface::DisplayPort,
+    }];
+    let (held, uncertain) = collect_probe(&[handle], &old, |_| None);
+    assert_eq!(uncertain, [handle]);
+    assert!(!detect_changes(&old, &held).has_changes());
+    let (fresh, uncertain) = collect_probe(&[handle], &held, |_| Some(old[0].clone()));
+    assert!(uncertain.is_empty());
+    assert!(!detect_changes(&held, &fresh).has_changes());
+    let (removed, _) = collect_probe(&[], &fresh, |_| None);
+    assert_eq!(detect_changes(&fresh, &removed).disconnected.len(), 1);
 }

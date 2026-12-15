@@ -1,5 +1,6 @@
 //! Reprobe before each display change. Never reuse stale connector routing.
 use super::{
+    hotplug::same_mode,
     scanout::{Frame, Scanout},
     Device, DisplayConfig, SavedCrtc,
 };
@@ -25,9 +26,18 @@ impl FailedModes {
         );
     }
 
+    pub fn forget(&mut self, handles: &std::collections::HashSet<drm::control::connector::Handle>) {
+        self.until.retain(|(id, _, _), _| !handles.iter().any(|&h| u32::from(h) == *id));
+    }
+
     pub fn active(&mut self, now: Instant) -> bool {
         self.until.retain(|_, until| *until > now);
         !self.until.is_empty()
+    }
+
+    fn conservative(&self, request: Request, connector: u32) -> bool {
+        request == Request::Safe || (request == Request::Recover
+            && self.until.keys().any(|(port, _, _)| *port == connector))
     }
 
     pub fn contains(&self, connector: u32, mode: Mode) -> bool {
@@ -41,8 +51,9 @@ pub enum Request {
     Next,
     Restore,
     Safe,
-    Prefer,
+    Prefer(drm::control::connector::Handle),
     Recover,
+    Reconfigure,
     Resume,
     Confirm,
 }
@@ -66,7 +77,7 @@ fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool)
     low.sort_by_key(|m| safe_order(*m, max_pixels));
     let mut result = Vec::new();
     let mut push = |m| {
-        if !result.contains(&m) {
+        if !result.iter().any(|other| same_mode(other, &m)) {
             result.push(m);
         }
     };
@@ -100,6 +111,7 @@ pub struct RestoreTarget {
     connector: drm::control::connector::Handle,
     mode: Option<Mode>,
     pub safe: bool,
+    rotation: u32,
 }
 
 impl RestoreTarget {
@@ -107,8 +119,17 @@ impl RestoreTarget {
         Self {
             connector: config.connector_handle,
             mode: Some(config.mode),
+            rotation: config.rotation,
             safe,
         }
+    }
+
+    pub fn matches(&self, c: &DisplayConfig) -> bool {
+        self.connector == c.connector_handle && self.mode.is_some_and(|m| same_mode(&m, &c.mode)) && self.rotation == c.rotation
+    }
+
+    pub fn unverified(&self, uncertain: &[drm::control::connector::Handle]) -> bool {
+        uncertain.contains(&self.connector)
     }
 
     pub fn forget_mode(&mut self) {
@@ -134,11 +155,10 @@ pub fn candidates(
     active: &DisplayConfig,
     previous: Option<&RestoreTarget>,
     request: Request,
-    resolution: &str,
-    prefer_external: bool,
+    profiles: &super::profiles::Profiles,
+    failed: &FailedModes,
 ) -> Vec<DisplayConfig> {
     let mut connected = device.get_connected_connectors();
-    connected.retain(|(_, c)| !c.modes().is_empty());
     let here = active.connector_handle;
     let target = previous.map_or(here, |p| p.connector);
     match request {
@@ -149,18 +169,9 @@ pub fn candidates(
             }
         }
         Request::Restore => connected.retain(|(h, _)| *h == target),
-        Request::Prefer => {
-            connected.sort_by_key(|(_, c)| {
-                super::device::connector_priority(c.interface(), prefer_external)
-            });
-            connected.truncate(1);
-            connected.retain(|(h, _)| *h != here);
-        }
+        Request::Prefer(port) => connected.retain(|(h, _)| *h == port && *h != here),
         _ => connected.sort_by_key(|(h, c)| {
-            (
-                *h != here,
-                super::device::connector_priority(c.interface(), prefer_external),
-            )
+            (*h != here, request == Request::Recover && previous.is_some() && *h != target, profiles.priority(c))
         }),
     }
     let mut out = Vec::new();
@@ -170,13 +181,20 @@ pub fn candidates(
         };
         if request == Request::Restore && previous.is_some_and(|p| p.mode.is_none()) {
             // A reconnected port can still report the old CRTC's timing.
-            route.1 = route.1.filter(|m| conn.modes().contains(m));
+            route.1 = route.1.filter(|m| conn.modes().iter().any(|other| same_mode(other, m)));
         }
-        let current = route.1;
-        let Ok(mut config) = DisplayConfig::routed(device, handle, &conn, resolution, route) else {
+        let choice = profiles.selection(&conn);
+        let current = profiles.baseline(handle, route.1, conn.modes());
+        route.1 = current;
+        let Ok(mut config) = DisplayConfig::routed(device, handle, &conn, choice.resolution, route) else {
             continue;
         };
-        config.rotation = active.rotation;
+        config.rotation = choice.rotation;
+        if request == Request::Restore {
+            if let Some(old) = previous.filter(|p| p.mode.is_some()) {
+                config.rotation = old.rotation;
+            }
+        }
         let desired = match request {
             Request::Restore => previous.map_or(Some(active.mode), |p| p.mode),
             Request::Resume if handle == here => Some(active.mode),
@@ -186,10 +204,18 @@ pub fn candidates(
             // A forced timing may be absent from EDID. After an unplug the
             // saved mode is cleared, so the reconnected port uses config.mode.
             .filter(|m| {
-                request == Request::Restore || conn.modes().contains(m) || Some(*m) == current
+                (request == Request::Restore && previous.is_some()) || conn.modes().iter().any(|other| same_mode(other, m)) || Some(*m) == current
             })
             .unwrap_or(config.mode);
-        for mode in ordered_modes(first, current, conn.modes(), request == Request::Safe) {
+        let conservative = failed.conservative(request, handle.into());
+        let mut modes = ordered_modes(first, current, conn.modes(), conservative);
+        if !conservative {
+            if let Some(&saved) = profiles.history.get(&handle).filter(|m| !same_mode(m, &first)) {
+                modes.retain(|m| !same_mode(m, &saved));
+                modes.insert(1, saved);
+            }
+        }
+        for mode in modes {
             let (w, h) = mode.size();
             if w == 0 || h == 0 {
                 continue;
@@ -203,13 +229,6 @@ pub fn candidates(
         }
     }
     out
-}
-
-pub fn connector_exists(device: &Device, active: &DisplayConfig) -> bool {
-    use drm::control::Device as _;
-    device
-        .resource_handles()
-        .map_or(true, |r| r.connectors().contains(&active.connector_handle))
 }
 
 pub struct Output<'a> {
@@ -306,6 +325,9 @@ mod tests {
         let low = mode(1280, 720, 60, false);
         failed.record(1, high, start);
         assert!(failed.active(start));
+        assert!(failed.conservative(Request::Recover, 1));
+        assert!(!failed.conservative(Request::Recover, 2));
+        assert!(failed.conservative(Request::Safe, 2));
         assert!(failed.contains(1, mode(3840, 2160, 120, false)));
         assert!(!failed.contains(2, high));
         assert!(!failed.contains(1, mode(3840, 2160, 60, true)));

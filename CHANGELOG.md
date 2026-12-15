@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Set resolution and rotation per monitor ID or DRM connector, choose a preferred output with `display.primary`, and inspect the effective settings with `bcon --list-modes`.
+
 ### Changed
 
 - Enable Kitty file, temporary file and shared memory transfers by default, including for regular users on the systemd login console. A helper opens files with the signed-in user's permissions. Existing `security.allow_kitty_remote = false` settings still apply. See [clipboard and image permissions](docs/configuration.md#clipboard-and-image-permissions) for SSH and upgrade guidance.

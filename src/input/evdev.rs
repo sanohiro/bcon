@@ -325,6 +325,7 @@ pub struct EvdevKeyboard {
     screen_height: f64,
     /// Mouse speed multiplier
     mouse_speed: f64,
+    confirm_keyboards: usize,
     pub display_keys: super::display_keys::DisplayKeys,
     /// Only the most recently pressed repeatable key can repeat.
     repeating: Option<(Instant, RawKeyEvent)>,
@@ -453,6 +454,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            confirm_keyboards: 0,
             display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
@@ -565,6 +567,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            confirm_keyboards: 0,
             display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
@@ -600,6 +603,10 @@ impl EvdevKeyboard {
             speed.max(0.1)
         };
         self.logical_mouse()
+    }
+
+    pub fn can_confirm_display(&self) -> bool {
+        self.confirm_keyboards > 0
     }
 
     /// Update the display rotation (0/90/180/270 clockwise).
@@ -914,6 +921,10 @@ impl EvdevKeyboard {
                     DeviceEvent::Added(ev) => {
                         let mut device = ev.device();
                         debug!("Input device added: {:?}", device.name());
+                        if device.has_capability(input::DeviceCapability::Keyboard)
+                            && device.keyboard_has_key(88) == Ok(true) {
+                            self.confirm_keyboards += 1;
+                        }
                         configure_touchpad(&mut device, &self.mouse_config);
                     }
                     DeviceEvent::Removed(ev) => {
@@ -922,6 +933,9 @@ impl EvdevKeyboard {
                         // must not drop the modifiers held on the keyboard.
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
                             continue;
+                        }
+                        if ev.device().keyboard_has_key(88) == Ok(true) {
+                            self.confirm_keyboards = self.confirm_keyboards.saturating_sub(1);
                         }
                         // A disconnected keyboard can no longer send the
                         // release that would normally stop key repeat.

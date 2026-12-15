@@ -90,6 +90,7 @@ pub struct Scanout {
     retry: Option<(Region, Instant)>,
     stranded: Option<Frame>,
     pending: Option<Pending>,
+    obsolete: bool,
     modeset: bool,
     safe: bool,
     legacy: bool,
@@ -109,6 +110,7 @@ impl Scanout {
             retry: None,
             stranded: None,
             pending: None,
+            obsolete: false,
             modeset: true,
             safe: false,
             legacy: false,
@@ -132,6 +134,16 @@ impl Scanout {
             return Ok(false);
         };
         Ok(device.get_encoder(encoder)?.crtc() == Some(config.crtc_handle))
+    }
+
+    // A pending flip still owns buffers, but it no longer proves that the
+    // current connection can display the timing. Only switch() starts a new route.
+    pub fn invalidate_route(&mut self) {
+        self.obsolete = true;
+    }
+
+    pub fn normal_route(&self) -> bool {
+        !self.obsolete && !self.safe && !self.recovering()
     }
 
     pub fn safe_mode(&self) -> bool {
@@ -519,7 +531,7 @@ impl Scanout {
                 return;
             }
             let Some(pending) = &self.pending else { return };
-            if pending.frame.video.is_some() {
+            if self.obsolete || pending.frame.video.is_some() {
                 // A single legacy modeset cannot reproduce a multi-plane
                 // frame. Keep buffers locked until the next full modeset.
                 self.modeset = true;
@@ -766,4 +778,22 @@ fn vkms_video_reuse() -> Result<()> {
     assert!(scanout.current.as_ref().unwrap().video.is_none());
     scanout.reset(&device);
     Ok(())
+}
+
+#[test]
+fn late_flip_does_not_validate_a_replaced_output() {
+    let handle = std::num::NonZeroU32::new(1).unwrap();
+    let mut scanout = Scanout::new();
+    scanout.pending = Some(Pending {
+        frame: Frame { fb: handle.into(), bo: None, video: None, owner: None },
+        release: None,
+        crtc: handle.into(),
+        deadline: Instant::now(),
+    });
+    assert!(scanout.normal_route());
+    scanout.invalidate_route();
+    assert!(scanout.deadline().is_some());
+    scanout.retire();
+    assert!(scanout.deadline().is_none());
+    assert!(!scanout.normal_route());
 }

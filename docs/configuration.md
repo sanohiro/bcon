@@ -105,32 +105,6 @@ This can use CPU and memory earlier in a shared daemon. The request
 does not change the active input method or settings. If group discovery
 is unavailable, bcon leaves loading to fcitx5.
 
-## Display rotation
-
-For tablets or portrait monitors, add this to your configuration:
-
-```toml
-[display]
-rotation = 90
-
-[font]
-render_mode = "grayscale"
-```
-
-`rotation` accepts `0` (default), `90`, `180`, or `270`, clockwise. Restart
-bcon after changing it. Quarter turns swap the terminal's logical width and
-height; text, images, UI, and pointer coordinates use the same rotation.
-Invalid positive angles fall back to `0` with a warning.
-
-Grayscale avoids color fringes when the rotated content no longer matches the
-panel's subpixel layout. To retain LCD rendering, choose `lcd_subpixel` for the
-rotated layout (`rgb`, `bgr`, `vrgb`, or `vbgr`). Restart after changing the font
-rendering mode or subpixel layout as well.
-
-For `bcon@tty2.service`, edit `/etc/bcon/config.toml` and restart with
-`sudo systemctl restart bcon@tty2`, then switch to tty2 with `Ctrl+Alt+F2`.
-Rootless sessions can use `~/.config/bcon/config.toml`.
-
 ## Available Presets
 
 | Preset | Description |
@@ -177,7 +151,7 @@ speed = 1.0                  # Cursor speed multiplier (default: 1.0)
 
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal
-auto_switch = true           # Auto-switch on hotplug connect/disconnect
+auto_switch = true           # Switch when a higher-priority monitor connects
 resolution = "auto"          # Physical mode before rotation
 rotation = 0                 # Clockwise degrees: 0, 90, 180, or 270; restart to apply
 
@@ -197,29 +171,23 @@ Splits and tabs opened from a logged-in pane share its clipboard. A fresh login 
 
 Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
 
+## Display settings
+
+Settings in `[display]` apply to all monitors. To customize one screen, find its monitor ID with `bcon --list-modes`. See [per-monitor examples and priority](display-selection.md).
+
+Restart bcon after changing resolution or rotation. For `bcon@tty2.service`, edit `/etc/bcon/config.toml`, save your work and run `sudo systemctl restart bcon@tty2`.
+
 ### Display resolution
 
-Set `resolution` in the existing `[display]` section and restart bcon. Use the physical width and height before applying `rotation`.
+The default `resolution = "auto"` chooses whichever of the current and preferred resolutions has more pixels. For example, if the monitor prefers 1280×800 and Linux has already applied `video=1920x1080`, bcon keeps 1920×1080. If Linux starts at 1024×768, bcon switches to 1280×800.
 
-| Value | Mode selection |
-| --- | --- |
-| `"auto"` (default) | Compare the active DRM mode on the selected connector with its preferred mode by pixel count (width × height). Keep the active mode on a tie. |
-| `"current"` | Keep the active mode, even at a lower resolution. Use the preferred mode if the output is inactive. |
-| `"preferred"` | Use the first mode marked preferred by DRM, as in previous versions. |
-| `"1920x1080"` | Match the size, trying the active mode, the preferred mode, then the remaining modes in DRM order. |
-| `"1920x1080@60"` | Also require an exact match for the integer refresh rate in Hz reported by DRM. |
+### Display rotation
 
-For example, if a KVM reports 1280×800 as preferred and Linux has already applied `video=1920x1080`, `auto` keeps 1920×1080. If the console starts at 1024×768, it switches to 1280×800. Larger modes elsewhere in the list do not affect this choice.
-
-If only one of the two modes exists, `auto` uses it. If neither exists, or if `preferred` has no preferred mode, bcon uses the first listed mode. Invalid or unavailable explicit requests log a warning and fall back to `auto`.
+For portrait orientation, set `rotation = 90` or `270`. If you see colored edges on text, try `render_mode = "grayscale"` in `[font]` or set `lcd_subpixel` to match the rotated panel layout (`rgb`, `bgr`, `vrgb`, `vbgr`).
 
 ### Switching and recovering a display
 
-To switch to the next monitor, **hold `Ctrl+Alt+Shift+P` for 2 seconds**. The delay prevents accidental switches.
-
-If a confirmation prompt appears, press `F12` to keep the change. Press `Esc` or wait 15 seconds and bcon will try to restore the previous display.
-
-See [monitor shortcuts](keybinds.md#monitor-shortcuts) for recovery keys and `[display]` in the [configuration example](#configuration-file-example) for automatic switching.
+Hold `Ctrl+Alt+Shift+P` for 2 seconds to switch to the next monitor. If prompted, press `F12` to confirm. See [automatic switching and recovery](display-selection.md#connecting-and-disconnecting-monitors).
 
 ### DRM Device Selection
 
