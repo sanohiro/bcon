@@ -277,6 +277,14 @@ EOF
 
 以下の手順で使う設定については、[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config)、[プリセット一覧](configuration.ja.md#利用可能なプリセット)、[キーバインド一覧](keybinds.ja.md)をご覧ください。
 
+### 仮想コンソールとは
+
+仮想コンソールは、1 台のモニターで切り替えて使える Linux の作業画面です。**デスクトップを開いたまま、別の画面で bcon を使えます。**
+
+systemd の既定では、空いている `tty1`〜`tty6` に切り替えるとログイン画面が開きます。以前の X11 では `tty7` が一般的でしたが、最近の GNOME（GDM）ではログイン画面が `tty1`、デスクトップが `tty2` の場合があります。
+
+`sudo fgconsole` で今の画面の番号を確認できます。**デスクトップが `tty2` なら、以下の `tty2` は空き番号に置き換えてください。** 例えば `bcon@tty3` なら `Ctrl+Alt+F3` で bcon に移り、`Ctrl+Alt+F2` でデスクトップに戻れます。
+
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
@@ -299,7 +307,18 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-Ctrl+Alt+F2 で bcon のログイン画面に切り替えます。同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+
+### 3. bcon の画面に切り替える
+
+サービスを起動しても画面は自動で切り替わりません。`tty1` から `tty2` の bcon に移動して戻るには、次のキーかコマンドを使います。
+
+| 操作 | キーボード | コマンド |
+|---|---|---|
+| bcon を表示（tty2） | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| 元の画面に戻る（tty1 の場合） | `Ctrl+Alt+F1` | `sudo chvt 1` |
+
+別の画面に移っても bcon は終了しません。SSH から `chvt` を実行すると、接続先のマシンの画面が切り替わります。
 
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>

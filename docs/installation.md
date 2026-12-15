@@ -277,6 +277,14 @@ EOF
 
 For details on the settings used below, see the [`--init-config` options](configuration.md#generating-a-config-file---init-config), [available presets](configuration.md#available-presets), and [keybindings](keybinds.md).
 
+### What is a virtual console?
+
+A virtual console is an independent Linux workspace you can switch to on the same monitor. **You can keep your desktop open and use bcon on another console.**
+
+By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Older X11 setups commonly used `tty7`. On recent GNOME systems with GDM, the login screen may use `tty1` and the desktop `tty2`.
+
+Run `sudo fgconsole` to check your current console number. **If your desktop uses `tty2`, replace `tty2` below with a free console.** For example, with `bcon@tty3`, press `Ctrl+Alt+F3` for bcon and `Ctrl+Alt+F2` to return to your desktop.
+
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
@@ -299,7 +307,18 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-Press Ctrl+Alt+F2 to log in through bcon. Do not also start bcon from your login file on the same console.
+Do not also start bcon from your login file on the same console.
+
+### 3. Switch to bcon
+
+Starting the service leaves your current screen in view. To switch from `tty1` to bcon on `tty2` and back, use either the shortcuts or the commands below.
+
+| Action | Keyboard | Command |
+|---|---|---|
+| Show bcon on tty2 | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| Return to tty1 in this example | `Ctrl+Alt+F1` | `sudo chvt 1` |
+
+Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>

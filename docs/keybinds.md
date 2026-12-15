@@ -30,6 +30,10 @@ English | **[Japanese](keybinds.ja.md)**
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
 
+## Virtual consoles
+
+Hold `Ctrl+Alt` and press `F1` through `F12` to switch to the corresponding console. For `bcon@tty2`, press `Ctrl+Alt+F2`. [How to return to your previous screen or switch by command](installation.md#3-switch-to-bcon)
+
 ## Monitor shortcuts
 
 Hold each shortcut for **2 seconds** to prevent accidental changes. If a [confirmation prompt](display-selection.md#switching-and-confirming-a-display) appears, release the keys and press `F12` to confirm. Press `Esc` or wait 15 seconds to try to restore the previous display.

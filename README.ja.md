@@ -103,6 +103,8 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## インストール
 
+X11 や Wayland のデスクトップを開いたまま、[別の仮想コンソール](docs/installation.ja.md#仮想コンソールとは)で bcon を使えます。
+
 **[インストールガイド](docs/installation.ja.md)**
 
 Ubuntu / Debian · Arch Linux · Fedora · openSUSE

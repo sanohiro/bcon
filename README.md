@@ -105,6 +105,8 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ## Installation
 
+You can keep your X11 or Wayland desktop open and run bcon on [another virtual console](docs/installation.md#what-is-a-virtual-console).
+
 **[Installation Guide](docs/installation.md)**
 
 Ubuntu / Debian · Arch Linux · Fedora · openSUSE
