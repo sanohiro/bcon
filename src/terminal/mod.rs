@@ -1061,17 +1061,19 @@ impl Terminal {
 
     /// Set cell size (for image placement calculation)
     pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        self.resize_with_cells(self.grid.cols(), self.grid.rows(), width, height);
+    }
+
+    /// Reflow once using the final grid and pixel dimensions, then notify the PTY.
+    pub fn resize_with_cells(&mut self, cols: usize, rows: usize, width: u32, height: u32) {
+        if (cols, rows, width, height) == (self.grid.cols(), self.grid.rows(), self.cell_width, self.cell_height) {
+            return;
+        }
         self.cell_width = width;
         self.cell_height = height;
-
-        // Notify PTY of pixel size (clamp to u16::MAX for safety)
-        let cols = (self.grid.cols() as u32).min(u16::MAX as u32) as u16;
-        let rows = (self.grid.rows() as u32).min(u16::MAX as u32) as u16;
-        let xpixel = (cols as u32).saturating_mul(width).min(u16::MAX as u32) as u16;
-        let ypixel = (rows as u32).saturating_mul(height).min(u16::MAX as u32) as u16;
-        if let Err(e) = self.pty.resize_with_pixels(cols, rows, xpixel, ypixel) {
-            log::warn!("Failed to set PTY pixel size: {}", e);
-        }
+        self.grid.image_cell_size = Some((width, height));
+        self.resize(cols, rows);
+        self.grid.mark_all_dirty();
     }
 
     pub fn note_paste_key(&mut self) {
@@ -4473,6 +4475,67 @@ mod review_regression_tests {
         feed(&mut t, SIXEL);
         assert!(t.grid.is_row_dirty(1), "the image's row was not redrawn");
         assert!(!t.grid.is_row_dirty(3));
+    }
+
+    #[test]
+    fn smaller_font_keeps_text_below_pixels() {
+        let mut t = term(20, 6, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        t.resize(40, 12);
+        t.set_cell_size(4, 8);
+        let p = &t.grid.image_placements[0];
+        let bottom = p.row * 8 + p.draw_size(4., 8.).1 as u64;
+        let text_y = t.grid.cursor_row as u64 * 8;
+        assert!(bottom <= text_y, "bottom {bottom} text {text_y}");
+        assert_eq!((p.width_cells, p.height_cells), (4, 4));
+        assert!(row_text(&t, 4).starts_with("after"));
+        t.resize_with_cells(20, 6, 8, 16);
+        assert_eq!(t.grid.cursor_row, 2);
+        assert!(row_text(&t, 2).starts_with("after"));
+    }
+
+    #[test]
+    fn font_changes_reflow_both_image_formats_without_drift() {
+        let mut t = term(20, 12, b"abcdefghij\r\n\x1b_Ga=T,i=4,f=24,s=1,v=1,r=2,c=2,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        for _ in 0..3 {
+            t.resize_with_cells(8, 16, 4, 8);
+            let images = &t.grid.image_placements;
+            assert_eq!((images[0].row, images[0].height_cells), (2, 2));
+            assert_eq!((images[1].row, images[1].height_cells), (4, 4));
+            assert!(row_text(&t, 8).starts_with("after"));
+            t.resize_with_cells(20, 12, 8, 16);
+            assert_eq!(t.grid.cursor_row, 5);
+            assert!(row_text(&t, 5).starts_with("after"));
+        }
+        feed(&mut t, b"\x1b[?1049h");
+        t.resize_with_cells(20, 12, 4, 8);
+        feed(&mut t, b"\x1b[?1049l");
+        assert!(row_text(&t, 7).starts_with("after"));
+    }
+
+    #[test]
+    fn partial_eviction_keeps_visible_pixels() {
+        let mut t = term(12, 5, b"");
+        t.grid = Grid::with_scrollback(12, 5, 0);
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;48#1~\x1b\\abcdefgh");
+        assert_eq!(t.grid.image_placements[0].height_cells, 3);
+        t.resize(4, 4);
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert_eq!(t.grid.scrollback_total() - t.grid.image_placements[0].row, 1);
+        t.resize_with_cells(12, 10, 4, 8);
+        assert_eq!(t.grid.image_placements[0].height_cells, 6);
+        assert!(row_text(&t, 5).starts_with("abcdefgh"));
+    }
+
+    #[test]
+    fn inline_image_wraps_at_margin() {
+        let mut t = term(12, 6, b"abcd\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        t.resize(4, 6);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col), (1, 0));
+        t.resize(12, 6);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col), (0, 4));
     }
 
     #[test]

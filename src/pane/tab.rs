@@ -505,9 +505,7 @@ impl TabManager {
                 let rows = (pane.rect.height / cell_h).floor() as usize;
                 let cols = cols.max(1);
                 let rows = rows.max(1);
-                if cols != pane.terminal.grid.cols() || rows != pane.terminal.grid.rows() {
-                    pane.terminal.resize(cols, rows);
-                }
+                pane.terminal.resize_with_cells(cols, rows, cell_w as u32, cell_h as u32);
             }
         }
     }

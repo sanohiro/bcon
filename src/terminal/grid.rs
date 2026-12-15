@@ -1190,6 +1190,8 @@ pub struct Grid {
     pub current_hyperlink: Option<Arc<Hyperlink>>,
     /// Image placement list
     pub image_placements: Vec<ImagePlacement>,
+    /// Latest font metrics, also used when restoring a saved main screen.
+    pub(super) image_cell_size: Option<(u32, u32)>,
     /// Cumulative number of lines scrolled off the top (for absolute image positioning)
     scrollback_total: u64,
 
@@ -1333,6 +1335,7 @@ impl Grid {
             bell_triggered: false,
             current_hyperlink: None,
             image_placements: Vec::new(),
+            image_cell_size: None,
             scrollback_total: 0,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
@@ -4042,7 +4045,22 @@ impl Grid {
     /// Wrapped lines (soft wraps) are joined into logical lines and re-split.
     /// Alternate screen is not reflowed (standard behavior).
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        if new_cols == self.cols && new_rows == self.rows {
+        // Inline images consume whole rows. Keep their previous heights until
+        // reflow has accounted for the space the producer originally left.
+        let mut height_changed = false;
+        if let Some((w, h)) = self.image_cell_size {
+            for p in &mut self.image_placements {
+                if p.is_virtual { continue; }
+                let (cols, rows) = p.cells(w, h);
+                p.width_cells = cols;
+                if self.alternate_screen.is_none() && !p.overlay && p.parent_id == 0 {
+                    height_changed |= p.height_cells != rows;
+                } else {
+                    p.height_cells = rows;
+                }
+            }
+        }
+        if new_cols == self.cols && new_rows == self.rows && !height_changed {
             return;
         }
 
@@ -4050,9 +4068,9 @@ impl Grid {
         let old_rows = self.rows;
 
         let mut reflowed = false;
-        if new_cols != old_cols && self.alternate_screen.is_none() {
+        if (new_cols != old_cols || height_changed) && self.alternate_screen.is_none() {
             // === Reflow needed ===
-            reflowed = self.reflow_resize(new_cols, new_rows);
+            reflowed = self.reflow_resize(new_cols, new_rows, height_changed);
         } else {
             // === Column count unchanged or alternate screen: simple resize ===
             // Keep the cursor row on screen when the main screen gets shorter:
@@ -4131,10 +4149,11 @@ impl Grid {
     /// Perform reflow resize: re-wrap all lines to new column width
     /// Returns whether the cursor was mapped through the reflow (the
     /// padding-only fast path leaves it in place).
-    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize) -> bool {
+    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize, height_changed: bool) -> bool {
         // A width change that touches only blank padding needs no line
         // reconstruction. Reject cuts through wide cells or styled spans.
-        if new_cols > 0 && new_rows == self.rows && self.scrollback.len() <= self.max_scrollback
+        if !height_changed && new_cols > 0 && new_rows == self.rows && self.scrollback.len() <= self.max_scrollback
+            && self.image_placements.iter().all(|p| p.overlay || p.is_virtual || p.parent_id != 0 || p.col < new_cols)
             && !self.scrollback_wrapped.iter().chain(&self.wrapped_lines).any(|&v| v)
             && self.scrollback.iter().chain(&self.cells).all(|row| {
                 if let Some(cells) = row.cells.get() {
@@ -4163,12 +4182,27 @@ impl Grid {
         // Walk image anchors once in source order without changing draw order.
         // Relative children are positioned from their parents after reflow.
         let mut placements = std::mem::take(&mut self.image_placements);
-        let mut anchors: Vec<_> = placements.iter().enumerate()
-            .filter(|(_, p)| !p.overlay && !p.is_virtual && p.parent_id == 0)
-            .filter_map(|(i, p)| Some((p.row.checked_sub(oldest_line)? as usize, i)))
-            .collect();
+        let mut anchors = Vec::new();
+        // End of the current image block in source and destination rows.
+        let (mut source_end, mut dest_end) = (0usize, 0usize);
+        for (i, p) in placements.iter_mut().enumerate() {
+            if p.overlay || p.is_virtual || p.parent_id != 0 { continue; }
+            if let Some(row) = p.row.checked_sub(oldest_line) {
+                anchors.push((row as usize, i));
+            } else if let Some((w, h)) = self.image_cell_size {
+                // The origin has already scrolled out of retained history.
+                // Only the remaining tail can reserve rows in the new layout.
+                let clipped = (oldest_line - p.row) as usize;
+                source_end = source_end.max(p.height_cells.saturating_sub(clipped));
+                p.height_cells = p.cells(w, h).1;
+                dest_end = dest_end.max(p.height_cells.saturating_sub(clipped));
+            }
+        }
         anchors.sort_unstable();
-        let mut anchors = anchors.into_iter().peekable();
+        let mut anchors = anchors.as_slice();
+
+        // Bound padding even for extreme aspect ratios or many overlapping images.
+        let mut padding_budget = history_len + new_rows;
 
         // The cursor, both saved cursors and the old top of the screen.
         let mut marks = [
@@ -4185,25 +4219,60 @@ impl Grid {
         let mut reflowed_wrapped: Vec<bool> = Vec::new();
         let mut prompts = VecDeque::new();
 
-        for logical in self.logical_lines() {
+        for mut logical in self.logical_lines() {
             let marked = if logical.start_row < history_len {
                 self.scrollback[logical.start_row].prompt
             } else {
                 self.cells[logical.start_row - history_len].prompt
             };
+            let start = logical.start_row;
+            let end = start + logical.row_offsets.len();
+            let count = anchors.partition_point(|&(row, _)| row < end);
+            let (here, rest) = anchors.split_at(count);
+            anchors = rest;
+
+            // Reuse blank rows already reserved by the producer. Insert any
+            // shortfall before the next line, or release surplus blank rows
+            // without deleting text, prompt marks, other images or cursors.
+            if start >= source_end && dest_end > reflowed_rows.len() {
+                let extra = (dest_end - reflowed_rows.len()).min(padding_budget);
+                padding_budget -= extra;
+                reflowed_rows.resize_with(reflowed_rows.len() + extra, || Row::blank(new_cols));
+                reflowed_wrapped.resize(reflowed_rows.len(), false);
+            } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && here.is_empty()
+                && end == start + 1 && row_content_len(&logical.cells) == 0
+                && !marks.iter().flatten().any(|&(row, _)| row == start)
+            {
+                continue;
+            }
             if marked { prompts.push_back(reflowed_rows.len()); }
-            let (chunks, starts) = reflow_line(&logical.cells, new_cols);
+
+            // An image origin is content even when no glyph follows it.
+            // Include that cell so an origin at the margin starts a new row.
+            let anchor_end = here.iter().filter_map(|&(row, i)| {
+                logical.cell_index(row, placements[i].col).map(|index| index + 1)
+            }).max().unwrap_or(0);
+            if anchor_end > logical.cells.len() {
+                logical.cells.resize_with(anchor_end, Cell::default);
+            }
+            let (chunks, starts) = reflow_line(&logical.cells, new_cols, anchor_end);
             let n_chunks = chunks.len();
 
-            while let Some(&(row, i)) = anchors.peek() {
+            for &(row, i) in here {
                 let p = &mut placements[i];
-                let Some(index) = logical.cell_index(row, p.col) else { break };
-                anchors.next();
+                let index = logical.row_offsets[row - start] + p.col;
                 let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
                 let dest = reflowed_rows.len() + chunk;
                 p.row = oldest_line + dest as u64;
-                // Preserve the origin even when clipped by a narrower pane.
                 p.col = index - starts[chunk];
+                if let Some((w, h)) = self.image_cell_size.filter(|_| height_changed) {
+                    let old_height = p.height_cells;
+                    p.height_cells = p.cells(w, h).1;
+                    if old_height != p.height_cells {
+                        source_end = source_end.max(row + old_height);
+                        dest_end = dest_end.max(dest + p.height_cells);
+                    }
+                }
                 content_end = content_end.max(dest.saturating_add(p.covered_rows()));
             }
 
@@ -4223,7 +4292,7 @@ impl Grid {
             }
 
             for (i, chunk) in chunks.into_iter().enumerate() {
-                if row_content_len(&chunk) != 0 { content_end = reflowed_rows.len() + 1; }
+                if row_content_len(&chunk) != 0 { content_end = content_end.max(reflowed_rows.len() + 1); }
                 reflowed_rows.push(Row::from_reflow(chunk));
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
@@ -4272,20 +4341,14 @@ impl Grid {
         }
         self.cells.resize_with(new_rows, || Row::blank(new_cols));
         self.wrapped_lines.resize(new_rows, false);
-        // Keep `scrollback_total - scrollback_len` (the oldest line's
-        // absolute row) unchanged.
-        self.scrollback_total = oldest_line + self.scrollback.len() as u64;
-        // History trimming renumbers the retained rows. Do not resurrect
-        // anchors that fell outside the retained history or screen.
-        let discarded = (screen_start - self.scrollback.len()) as u64;
-        placements.retain_mut(|p| {
-            if p.is_virtual || p.overlay || p.parent_id != 0 {
-                return true;
-            }
-            let Some(row) = p.row.checked_sub(discarded) else { return false };
-            p.row = row;
-            p.row + p.covered_rows() as u64 > oldest_line
-                && p.row < self.scrollback_total + new_rows as u64
+        // Count even the rows evicted by the history limit. An image can
+        // start before the oldest retained row and still have a visible tail.
+        self.scrollback_total = oldest_line + screen_start as u64;
+        let retained_start = self.scrollback_total - self.scrollback.len() as u64;
+        placements.retain(|p| {
+            p.is_virtual || p.overlay || p.parent_id != 0
+                || (p.row + p.covered_rows() as u64 > retained_start
+                    && p.row < self.scrollback_total + new_rows as u64)
         });
         self.image_placements = placements;
 
@@ -4358,9 +4421,9 @@ impl LogicalLine {
 
 /// Re-wrap a logical line's cells to fit within `new_cols` columns.
 /// Returns a Vec of rows, each row is a Vec<Cell> of exactly `new_cols` length.
-fn reflow_line(cells: &[Cell], new_cols: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
+fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
     // Trim trailing empty cells from the logical line
-    let content_len = row_content_len(cells);
+    let content_len = row_content_len(cells).max(anchor_end);
 
     if content_len == 0 {
         // Empty line -> single empty row
