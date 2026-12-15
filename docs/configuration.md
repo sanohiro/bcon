@@ -4,23 +4,13 @@ English | **[Japanese](configuration.ja.md)**
 
 ## Config File Locations
 
-bcon loads configuration across multiple layers (XDG-style merge):
+| How you start bcon | File to edit |
+|---|---|
+| Bundled systemd service | `/etc/bcon/config.toml` (system settings) |
+| Running `bcon` yourself | `~/.config/bcon/config.toml` (user settings) |
 
-1. **Built-in defaults** compiled into the binary (always present).
-2. `/etc/bcon/config.toml` — site default, typically installed by the
-   package manager. Overlays the built-in defaults.
-3. `~/.config/bcon/config.toml` — per-user override. Overlays the site
-   default. This is the layer most users edit.
-
-The user layer belongs to the account running bcon. The packaged system service runs as root and reads root’s configuration and system fonts. Configure a shared console in `/etc/bcon/config.toml`. Starting bcon from a personal login session uses that account’s configuration and fonts.
-
-Tables merge recursively, while scalars, arrays, and `Option` fields
-are replaced wholesale by the higher-priority layer (helix/mpv-style
-semantics). Any field a user does not set falls through to the site
-default, then to the built-in default — partial user configs are valid
-and recommended.
-
-If a reload fails, bcon keeps the last working configuration. If a configuration file is invalid at startup, bcon applies `allow_kitty_remote = false` to avoid overriding an explicit restriction. With no configuration file, the normal defaults apply.
+Priority is **user settings → system settings → built-in defaults**. Only specify what you want to change.
+The bundled service uses root’s user settings.
 
 ## Generating a Config File: `--init-config`
 
@@ -90,6 +80,8 @@ allow_clipboard_read = false
 ```
 
 - Set `allow_kitty_remote` to `false` to allow only direct transfers and files staged in a private directory owned by the user under `/tmp`, `/dev/shm` or `/run/user/<uid>`. Consider this for untrusted sessions. Terminal output, even from an SSH server, can request local file reads and removal of shared memory or temporary files after transfer.
+
+  If a configuration file is unreadable or invalid at startup, bcon restricts image transfers as if `allow_kitty_remote = false`. Missing files use the normal defaults.
 - Set `allow_clipboard_read` to `true` to let apps read the clipboard via OSC 52 at any time, even over SSH. By default, apps can copy text and Ctrl+V authorizes a read for that paste in the receiving pane.
 
 Files and shared objects must be regular files of at most 256 MiB. Raw pixels must match the dimensions and format after decompression. Use `O` and `S` to select a range. Ordinary files (`t=f`) are kept. Shared objects (`t=s`) must belong to the user and are unlinked after reading. Only user-owned temporary files (`t=t`) under the directories above with `tty-graphics-protocol` in the path are eligible for removal.
