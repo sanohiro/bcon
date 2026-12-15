@@ -921,7 +921,9 @@ def virgl_environment(tmp, display):
 
 
 @contextmanager
-def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False, guest_cls=Guest):
+def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768),
+            virgl=False, audio=False, guest_cls=Guest, outputs=1, bochs=False,
+            edid=True, kernel_boot=None, ovmf=None):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -934,6 +936,9 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
                         "-b", base, disk] + (["12G"] if seed else []), check=True)
         env = virgl_environment(tmp, display) if virgl else None
         adapter = "virtio-vga-gl" if virgl else "virtio-vga"
+        adapter = "VGA" if bochs else f"{adapter},max_outputs={outputs}"
+        if not edid:
+            adapter += ",edid=off"
         cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",
                "-display", "sdl,gl=on" if virgl else "none", "-vga", "none",
                "-device", f"{adapter},xres={display[0]},yres={display[1]}",
@@ -941,6 +946,14 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
                "-nic", network + "hostfwd=tcp:127.0.0.1:0-:22",
                "-drive", f"file={disk},if=virtio,format=qcow2",
                "-qmp", f"unix:{tmp}/qmp,server=on,wait=off", "-serial", f"file:{artifacts}/serial.log"]
+        if ovmf:
+            # Never write to the shared firmware variable store.
+            shutil.copyfile(ovmf / "OVMF_VARS_4M.fd", tmp / "vars.fd")
+            cmd.extend(["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}/OVMF_CODE_4M.fd",
+                        "-drive", f"if=pflash,format=raw,file={tmp}/vars.fd"])
+        if kernel_boot:
+            kernel, initrd, cmdline = kernel_boot
+            cmd.extend(["-kernel", kernel, "-initrd", initrd, "-append", cmdline])
         if seed:
             cmd.extend(["-cdrom", str(seed)])
         if audio:

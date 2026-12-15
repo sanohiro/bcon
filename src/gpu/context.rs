@@ -96,6 +96,9 @@ pub struct EglContext {
     context: egl::Context,
     surface: egl::Surface,
     buffer_age: bool,
+    // On a failed rebind the candidate can still be current. Retain its
+    // native window until Drop unbinds and terminates EGL.
+    stranded_window: Option<GbmSurface>,
     #[allow(dead_code)]
     config: egl::Config,
 }
@@ -164,24 +167,7 @@ impl EglContext {
 
         // Create window surface (wrap GBM surface)
         // Try create_platform_window_surface, fallback to create_window_surface
-        let surface = unsafe {
-            instance
-                .create_platform_window_surface(
-                    display,
-                    config,
-                    gbm_surface.as_raw() as *mut c_void,
-                    &[egl::ATTRIB_NONE],
-                )
-                .or_else(|_| {
-                    instance.create_window_surface(
-                        display,
-                        config,
-                        gbm_surface.as_raw() as egl::NativeWindowType,
-                        None,
-                    )
-                })
-                .context("Failed to create EGL surface")?
-        };
+        let surface = Self::window(&instance, display, config, gbm_surface)?;
 
         let cleanup_surface = super::Cleanup::new(|| { let _ = instance.destroy_surface(display, surface); });
 
@@ -203,6 +189,7 @@ impl EglContext {
             context,
             surface,
             buffer_age,
+            stranded_window: None,
             config,
         })
     }
@@ -212,6 +199,73 @@ impl EglContext {
         if !self.buffer_age { return 0; }
         self.instance.query_surface(self.display, self.surface, EGL_BUFFER_AGE_EXT)
             .unwrap_or(0).max(0) as usize
+    }
+
+    fn window(
+        instance: &EglInstance,
+        display: egl::Display,
+        config: egl::Config,
+        gbm_surface: &gbm::Surface<DrmFramebuffer>,
+    ) -> Result<egl::Surface> {
+        let surface = unsafe {
+            instance
+                .create_platform_window_surface(
+                    display,
+                    config,
+                    gbm_surface.as_raw() as *mut c_void,
+                    &[egl::ATTRIB_NONE],
+                )
+                .or_else(|_| {
+                    instance.create_window_surface(
+                        display,
+                        config,
+                        gbm_surface.as_raw() as egl::NativeWindowType,
+                        None,
+                    )
+                })
+                .context("Failed to create EGL surface")?
+        };
+
+        Ok(surface)
+    }
+
+    /// Keep the old surface alive until KMS accepts the new framebuffer.
+    pub fn try_window(
+        &mut self,
+        gbm: GbmSurface,
+        submit: impl FnOnce(&Self, &GbmSurface) -> Result<()>,
+    ) -> Result<GbmSurface> {
+        let candidate = Self::window(&self.instance, self.display, self.config, gbm.surface())?;
+        let bind = |surface| {
+            self.instance.make_current(
+                self.display,
+                Some(surface),
+                Some(surface),
+                Some(self.context),
+            )
+        };
+        if let Err(e) = bind(candidate) {
+            let _ = self.instance.destroy_surface(self.display, candidate);
+            return Err(e.into());
+        }
+        let old = std::mem::replace(&mut self.surface, candidate);
+        if let Err(err) = submit(self, &gbm) {
+            if let Err(e) = bind(old) {
+                self.stranded_window = Some(gbm);
+                let _ = self.instance.destroy_surface(self.display, old);
+                return Err(e).context("Cannot restore EGL surface");
+            }
+            self.surface = old;
+            let _ = self.instance.destroy_surface(self.display, candidate);
+            return Err(err);
+        }
+        let _ = self.instance.destroy_surface(self.display, old);
+        Ok(gbm)
+    }
+
+    pub fn check_window(&self) -> Result<()> {
+        anyhow::ensure!(self.stranded_window.is_none(), "Cannot safely resume EGL after window restore failure");
+        Ok(())
     }
 
     /// Swap buffers

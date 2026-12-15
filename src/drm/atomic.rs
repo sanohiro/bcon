@@ -120,6 +120,146 @@ impl Plane {
     }
 }
 
+pub(super) fn saved_vrr(device: &Device, crtc: crtc::Handle) -> Option<(Prop, u64)> {
+    device
+        .set_client_capability(ClientCapability::Atomic, true)
+        .ok()?;
+    lookup(&properties(device, crtc).ok()?, "VRR_ENABLED")
+}
+
+pub fn bad_link(device: &Device, config: &DisplayConfig) -> bool {
+    properties(device, config.connector_handle)
+        .ok()
+        .and_then(|p| lookup(&p, "link-status"))
+        .is_some_and(|(_, value)| value == 1)
+}
+
+/// Validate and apply the identical routing, timing and plane geometry. Never
+/// switch off the old output in a separate commit before trying the new one.
+pub fn modeset(
+    device: &Device,
+    old: Option<&DisplayConfig>,
+    next: &DisplayConfig,
+    fb: Fb,
+) -> anyhow::Result<()> {
+    let crtc = next.crtc_handle;
+    let retiring = old.filter(|c| c.crtc_handle != crtc);
+    if device
+        .set_client_capability(ClientCapability::Atomic, true)
+        .is_err()
+    {
+        if let Some(prev) = retiring {
+            if device.get_crtc(prev.crtc_handle)?.mode().is_some() {
+                // Never blank a working legacy output to try another one.
+                // A disconnected CRTC can retain a mode indefinitely.
+                for &handle in device.resource_handles()?.connectors() {
+                    let conn = device.get_connector(handle)?;
+                    if let Some(id) = conn.current_encoder() {
+                        if device.get_encoder(id)?.crtc() == Some(prev.crtc_handle) {
+                            anyhow::ensure!(conn.state() == drm::control::connector::State::Disconnected,
+                                "Cannot hand off a live CRTC without atomic KMS");
+                        }
+                    }
+                }
+                device.disable_crtc(prev.crtc_handle)?;
+            }
+        }
+        return super::set_crtc(device, next, fb);
+    }
+    let resources = device.resource_handles()?;
+    let mut req = AtomicModeReq::new();
+    let mut primary = None;
+    for id in device.plane_handles()? {
+        let info = device.get_plane(id)?;
+        let props = properties(device, id)?;
+        if info
+            .crtc()
+            .is_some_and(|c| c == crtc || retiring.is_some_and(|r| r.crtc_handle == c))
+        {
+            if let Some(plane) = Plane::new(&info, &props) {
+                plane.disable(&mut req);
+            }
+        }
+        if lookup(&props, "type").is_some_and(|p| p.1 == 1)
+            && resources
+                .filter_crtcs(info.possible_crtcs())
+                .contains(&crtc)
+            && (info.crtc() == Some(crtc) || (info.crtc().is_none() && primary.is_none()))
+        {
+            primary = Plane::new(&info, &props);
+        }
+    }
+    let plane = primary.ok_or_else(|| anyhow::anyhow!("No primary plane"))?;
+    plane.place(
+        &mut req,
+        crtc,
+        fb,
+        Region {
+            layout: Layout::Direct,
+            x: 0,
+            y: 0,
+            width: next.width,
+            height: next.height,
+        },
+        true,
+    );
+    let mut set = |object: drm::control::RawResourceHandle,
+                   props: &[(String, Prop, u64)],
+                   name: &str,
+                   value|
+     -> anyhow::Result<()> {
+        let (prop, _) = lookup(props, name).ok_or_else(|| anyhow::anyhow!("Missing {name}"))?;
+        req.add_raw_property(object, prop, value);
+        Ok(())
+    };
+    // The initial console can have several cloned connectors per CRTC.
+    // Only detach routes belonging to this transaction.
+    for &handle in resources.connectors() {
+        if handle == next.connector_handle { continue; }
+        let props = properties(device, handle)?;
+        if let Some((_, route)) = lookup(&props, "CRTC_ID") {
+            if route == u64::from(u32::from(crtc))
+                || retiring.is_some_and(|prev| route == u64::from(u32::from(prev.crtc_handle))) {
+                set(handle.into(), &props, "CRTC_ID", 0)?;
+            }
+        }
+    }
+    if let Some(prev) = retiring {
+        let props = properties(device, prev.crtc_handle)?;
+        set(prev.crtc_handle.into(), &props, "ACTIVE", 0)?;
+        set(prev.crtc_handle.into(), &props, "MODE_ID", 0)?;
+    }
+    let conn = properties(device, next.connector_handle)?;
+    set(
+        next.connector_handle.into(),
+        &conn,
+        "CRTC_ID",
+        u32::from(crtc) as u64,
+    )?;
+    if lookup(&conn, "link-status").is_some_and(|v| v.1 == 1) {
+        set(next.connector_handle.into(), &conn, "link-status", 0)?;
+    }
+    let props = properties(device, crtc)?;
+    set(crtc.into(), &props, "ACTIVE", 1)?;
+    if lookup(&props, "VRR_ENABLED").is_some() {
+        set(crtc.into(), &props, "VRR_ENABLED", 0)?;
+    }
+    let property::Value::Blob(blob) = device.create_property_blob(&next.mode)? else {
+        unreachable!()
+    };
+    let mode_result = set(crtc.into(), &props, "MODE_ID", blob);
+    let result = (|| -> anyhow::Result<()> {
+        mode_result?;
+        device.atomic_commit(Flags::ALLOW_MODESET | Flags::TEST_ONLY, req.clone())?;
+        device.atomic_commit(Flags::ALLOW_MODESET, req)?;
+        Ok(())
+    })();
+    if let Err(e) = device.destroy_property_blob(blob) {
+        log::warn!("Release mode blob: {e}");
+    }
+    result
+}
+
 pub struct Atomic {
     primary: Plane,
     overlay: Option<Plane>,

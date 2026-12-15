@@ -6,6 +6,7 @@
 //! - fcitx5 D-Bus IME integration (Japanese input)
 
 pub mod evdev;
+pub mod display_keys;
 pub mod ime;
 pub mod keyboard;
 pub mod keycodes;

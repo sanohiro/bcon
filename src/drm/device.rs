@@ -304,13 +304,17 @@ impl Device {
     pub fn find_preferred_connector(
         &self,
         prefer_external: bool,
+        prefer_active: bool,
     ) -> Result<(connector::Handle, connector::Info)> {
         let mut connectors: Vec<(connector::Handle, connector::Info, i32)> = Vec::new();
 
         for &handle in self.resource_handles()?.connectors() {
             let Ok(info) = self.get_connector(handle) else { continue };
             if info.state() == connector::State::Connected && !info.modes().is_empty() {
-                let priority = connector_priority(info.interface(), prefer_external);
+                let priority = if prefer_active && self.find_crtc_for_connector(&info)
+                    .is_ok_and(|(_, mode)| mode.is_some()) {
+                    -1
+                } else { connector_priority(info.interface(), prefer_external) };
                 connectors.push((handle, info, priority));
             }
         }
@@ -324,8 +328,8 @@ impl Device {
 
         let (handle, info, _) = connectors
             .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("Internal error: no connectors after filtering"))?;
+            .find(|(_, info, _)| self.find_crtc_for_connector(info).is_ok())
+            .context("No connected monitor has an available CRTC")?;
         info!("Selected connector: {:?} ({:?})", handle, info.interface());
         Ok((handle, info))
     }
@@ -348,15 +352,23 @@ impl Device {
         self.set_crtc(handle, None, (0, 0), &[], None).context("disable CRTC")
     }
 
-    /// Find CRTC for connector
+    /// Return a current mode only for a CRTC already driving this connector.
     pub fn find_crtc_for_connector(
         &self,
         connector: &connector::Info,
-    ) -> Result<(crtc::Handle, crtc::Info)> {
+    ) -> Result<(crtc::Handle, Option<drm::control::Mode>)> {
+        self.find_output_route(connector, None)
+    }
+
+    // A single-CRTC device can reroute its own scanout in one atomic
+    // transaction. Do not offer another connector's active mode as current.
+    pub(super) fn find_output_route(
+        &self, connector: &connector::Info, reusable: Option<crtc::Handle>,
+    ) -> Result<(crtc::Handle, Option<drm::control::Mode>)> {
         // First check current encoder
         if let Some(encoder_handle) = connector.current_encoder() {
             if let Some(handle) = self.get_encoder(encoder_handle).ok().and_then(|e| e.crtc()) {
-                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
+                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc.mode())); }
             }
         }
 
@@ -368,6 +380,7 @@ impl Device {
             .filter(|info| info.state() == connector::State::Connected)
             .filter_map(|info| info.current_encoder())
             .filter_map(|handle| self.get_encoder(handle).ok()?.crtc()).collect();
+        let mut fallback = None;
         for &encoder_handle in connector.encoders() {
             let Ok(encoder) = self.get_encoder(encoder_handle) else { continue };
 
@@ -375,12 +388,15 @@ impl Device {
             let possible = encoder.possible_crtcs();
             let filtered = resources.filter_crtcs(possible);
 
+            if let Some(handle) = reusable.filter(|h| filtered.contains(h)) {
+                fallback = Some(handle);
+            }
             for handle in filtered.into_iter().filter(|handle| !occupied.contains(handle)) {
-                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc)); }
+                if self.get_crtc(handle).is_ok() { return Ok((handle, None)); }
             }
         }
 
-        Err(anyhow!("No CRTC found for connector"))
+        fallback.map(|h| (h, None)).context("No CRTC found for connector")
     }
 
     /// Drop DRM master privileges (allows VT switch)
@@ -1043,7 +1059,7 @@ pub fn wait_for_vt(target_vt: u16) -> anyhow::Result<()> {
 ///
 /// When prefer_external is true, external connectors are prioritized.
 /// Lower number = higher priority.
-fn connector_priority(interface: connector::Interface, prefer_external: bool) -> i32 {
+pub(super) fn connector_priority(interface: connector::Interface, prefer_external: bool) -> i32 {
     use connector::Interface;
 
     if prefer_external {

@@ -81,6 +81,14 @@ impl Keyboard {
     }
 }
 
+impl Keyboard {
+    pub fn discard_input(&self) {
+        // SAFETY: the keyboard owns this descriptor throughout the flush.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
+        let _ = termios::tcflush(fd, termios::FlushArg::TCIFLUSH);
+    }
+}
+
 impl Drop for Keyboard {
     fn drop(&mut self) {
         // Restore original termios settings

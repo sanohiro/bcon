@@ -6,7 +6,7 @@
 
 Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミナルエミュレータ — X11/Wayland 不要
 
-**[ドキュメント](docs/)** · **[インストール](docs/installation.md)** · **[設定](docs/configuration.md)** · **[English](README.md)**
+**[ドキュメント](#ドキュメント)** · **[インストール](docs/installation.ja.md)** · **[設定](docs/configuration.ja.md)** · **[English](README.md)**
 
 - **GPU レンダリング** — DRM/KMS 上の OpenGL ES でシャープ＆スムーズな描画
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
@@ -15,7 +15,7 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 
 ![bcon — Linux TTY 上で Claude Code、yazi（画像プレビュー付き）、vim を分割ペインで表示](demo/screenshot-split-panes.png)
 
-[開発チェックリスト](docs/roadmap.ja.md) · [性能測定](docs/performance.md)
+[開発チェックリスト](docs/roadmap.ja.md) · [性能測定（英語）](docs/performance.md)
 
 ## なぜ bcon？
 
@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **GPU レンダリング**: DRM/KMS + EGL + GBM 経由の OpenGL ES
 - **シャープなテキスト**: ピクセルアライン済みグリフレンダリング
 - **True Color**: 24bit フルカラーサポート
-- **リガチャ**: フォントリガチャ対応 (リガチャフォントが必要 — [推奨フォント](docs/configuration.md#recommended-fonts)参照)
+- **リガチャ**: フォントリガチャ対応 (リガチャフォントが必要 — [推奨フォント](docs/configuration.ja.md#推奨フォント)参照)
 - **絵文字**: カラー絵文字レンダリング (Noto Color Emoji, COLRv1)
 - **Powerline**: ピクセル精度の Powerline/Nerd Font グリフ
 - **HiDPI スケーリング**: 設定可能な表示倍率 (1.0x - 2.0x)
@@ -123,7 +123,7 @@ casty https://example.com
 
 ## mpv で動画を再生
 
-**ローカルで再生性能を重視するなら、Kitty グラフィックスと共有メモリの併用がおすすめです。** 映像データが PTY を通らないため、[初回の QEMU での再生比較](docs/performance.md#shared-memory-with-stock-mpv)では最も多くのフレームを表示できました。ただし、mpv 0.40.0 では[共有メモリ名の再利用](docs/performance.md#who-removes-the-shared-memory-name)により、30 fps でもフレームが欠けることがあります。
+**ローカルで再生性能を重視するなら、Kitty グラフィックスと共有メモリの併用がおすすめです。** 映像データが PTY を通らないため、[初回の QEMU での再生比較（英語）](docs/performance.md#shared-memory-with-stock-mpv)では最も多くのフレームを表示できました。ただし、mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)により、30 fps でもフレームが欠けることがあります。
 
 mpv は bcon と同じマシンで実行します。ログインコンソールでは `/etc/bcon/config.toml`、
 一般ユーザーで起動した場合は `~/.config/bcon/config.toml` の `[security]` に

@@ -272,6 +272,8 @@ pub struct DisplayOutputConfig {
     /// Auto-switch to external monitor when connected
     /// When true, automatically switch display on hotplug connect
     pub auto_switch: bool,
+    /// Physical DRM mode: auto, current, preferred, WIDTHxHEIGHT or WIDTHxHEIGHT@HZ.
+    pub resolution: String,
     /// Display rotation in clockwise degrees: 0, 90, 180, or 270
     /// Useful for tablets and portrait monitors where the panel reports
     /// a fixed native orientation different from how the user holds it.
@@ -284,6 +286,7 @@ impl Default for DisplayOutputConfig {
         Self {
             prefer_external: true,
             auto_switch: true,
+            resolution: "auto".into(),
             rotation: 0,
         }
     }
@@ -320,6 +323,13 @@ pub struct KeybindConfig {
     /// Screenshot (default: "ctrl+shift+s")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub screenshot: Vec<String>,
+    /// Display controls require a continuous two-second hold.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_next: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_restore: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_safe: Vec<String>,
     /// Search (default: "ctrl+shift+f")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub search: Vec<String>,
@@ -726,6 +736,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
             search: vec!["ctrl+shift+f".to_string()],
             copy_mode: vec!["ctrl+shift+space".to_string()],
@@ -773,6 +786,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+w".to_string()],
             paste: vec!["ctrl+shift+y".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["printscreen".to_string()],
             search: vec!["ctrl+shift+s".to_string()],
             copy_mode: vec!["ctrl+shift+m".to_string()],
@@ -818,6 +834,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
             search: vec!["ctrl+shift+f".to_string()],
             copy_mode: vec!["ctrl+shift+space".to_string()],
@@ -1251,6 +1270,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # You can specify fonts by family name (e.g. "FiraCode") or file path.
 
 [keybinds]
+# Hold display shortcuts for two seconds. Set a binding to [] to disable it.
 {keybinds_toml}
 {font_section}
 # =============================================================================
@@ -1391,6 +1411,9 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # [display]
 # prefer_external = true    # Prefer external monitors (HDMI/DP) over internal (eDP)
 # auto_switch = true        # Auto-switch to external monitor on hotplug connect
+# resolution = "auto"       # Keep the current mode unless the preferred mode has more pixels.
+#                           # Or "current", "preferred", "1920x1080", "1920x1080@60".
+#                           # Use physical dimensions before rotation. Restart to apply.
 # rotation = 0              # Display rotation in clockwise degrees: 0, 90, 180, 270
 #                           # For tablets / portrait monitors whose panel ships
 #                           # in a different physical orientation than expected.
@@ -1406,8 +1429,8 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #   HDMI > DisplayPort > DVI > VGA > eDP (internal)
 #
 # Use case: Laptop with external monitor
-#   - Connect external: auto-switch to external display
-#   - Disconnect: auto-fallback to internal display
+#   - Connect external: F12 keeps the new output, Esc or 15s reverts.
+#   - Disconnect: recover on another display even with auto_switch = false.
 "#
         );
 
@@ -2126,6 +2149,17 @@ lcd_weights = [10, 20, 30, 40, 50]
             default.terminal.scrollback_lines
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
+        assert_eq!(parsed.display.resolution, "auto");
+    }
+
+    #[test]
+    fn display_resolution_is_optional_and_independent_of_rotation() {
+        let old: Config = toml::from_str("[display]\nrotation = 90").unwrap();
+        assert_eq!(old.display.resolution, "auto");
+        let new: Config =
+            toml::from_str("[display]\nrotation = 90\nresolution = \"1920x1080@60\"").unwrap();
+        assert_eq!(new.display.resolution, "1920x1080@60");
+        assert_eq!(new.display.normalized_rotation(), 90);
     }
 
     #[test]

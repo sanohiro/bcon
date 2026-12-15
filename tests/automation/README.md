@@ -146,6 +146,38 @@ a conversion list. The guest waits for the full Mozc prediction window
 before capturing the preedit.
 Only the scaled joined emoji, apples and individual flag bitmaps allow one level of rounding per color channel.
 
+Run `tests/automation/qemu/test display` to exercise two-second display shortcuts.
+The login guest starts without a monitor and reconnects before login.
+The dual-output guest forces connector state in its disposable sysfs, checks
+CRTC routing in debugfs and verifies the foreground PTY size before and after
+confirmation, cancellation, timeout and reconnection. During the preview it
+unplugs and reconnects the original monitor, then checks that Esc restores
+that output and the application receives exactly one mouse release at the
+last visible pointer position. Four further guests
+check short taps, repeated recovery and restoration, VT switches, screenshots,
+geometry and tablet selection at 0°, 90°, 180° and 270°.
+
+Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
+preview on a three-output guest returns to its origin. The suite checks safe
+mode and restore history after timeout, mouse modifiers, a custom F12 binding,
+queued input during an outage and stale pixels during reconnection.
+
+Run `tests/automation/qemu/test display-stress` for additional boot and recovery
+tests. The suite boots the guest's own kernel with low and high console modes,
+checks resolution policies against captured frames before and after a VT switch,
+and exercises Bochs VGA and virtio without EDID. It also checks that short taps
+after resizing a pane and releasing Alt during a hold leave the display alone.
+At 270° it simulates unplugging the preview target, replacing the monitor on a
+different VT and switching repeatedly. Inspect `dual/resources.tsv` in the
+printed artifact directory for file descriptor counts, DRM framebuffer counts
+and resident memory in KiB. Only the first two have growth assertions.
+
+The UEFI case uses `OVMF_CODE_4M.fd` and a disposable copy of `OVMF_VARS_4M.fd`.
+Set `BCON_OVMF` to their directory to require this case. Otherwise it looks in
+`/usr/share/OVMF` and `work/qemu/firmware/usr/share/OVMF` and reports a skip
+if firmware is unavailable. Virtual connector changes exercise kernel routing
+but cannot verify physical link training or whether a monitor shows an image.
+
 The optional `--guest-unit` run builds the Rust test binary and exercises
 PTY ownership both as the tester and through login as guest root. It also
 opens a libseat session on the guest VT. No host root login is involved.
@@ -268,7 +300,8 @@ coalescing. The worker checks every input byte independently.
 
 With `--vkms`, the KMS runner executes two release-mode Rust tests on
 the disposable VKMS card. See `rust.log` for allocation, plane, fence,
-VRR restoration, invalid layout and buffer lifetime checks. The
+VRR restoration, safe mode after a simulated flip timeout, invalid layout
+and buffer lifetime checks. The
 video-only comparison excludes common video upload. The text-only
 comparison excludes common foreground rendering. Both exclude vblank.
 

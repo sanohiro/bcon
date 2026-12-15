@@ -91,6 +91,7 @@ pub struct Scanout {
     stranded: Option<Frame>,
     pending: Option<Pending>,
     modeset: bool,
+    safe: bool,
     legacy: bool,
     /// After a flip timeout, page flips resume at this time. Until then
     /// frames use modesets, and a late completion event can arrive and be
@@ -109,10 +110,32 @@ impl Scanout {
             stranded: None,
             pending: None,
             modeset: true,
+            safe: false,
             legacy: false,
             flips_resume_at: None,
             flip_timeouts: 0,
         }
+    }
+
+    /// fbcon may replace our buffer during VT handoff. Retire the old
+    /// route if it still drives our connector or scans out a locked frame.
+    fn can_retire(&self, device: &Device, config: &DisplayConfig) -> Result<bool> {
+        if self.current.is_none() && self.stranded.is_none() { return Ok(false); }
+        let fb = device.get_crtc(config.crtc_handle)?.framebuffer();
+        if self.current.iter().chain(self.stranded.iter()).any(|frame| Some(frame.fb) == fb) {
+            return Ok(true);
+        }
+        if !device.resource_handles()?.connectors().contains(&config.connector_handle) {
+            return Ok(false);
+        }
+        let Some(encoder) = device.get_connector(config.connector_handle)?.current_encoder() else {
+            return Ok(false);
+        };
+        Ok(device.get_encoder(encoder)?.crtc() == Some(config.crtc_handle))
+    }
+
+    pub fn safe_mode(&self) -> bool {
+        self.safe
     }
 
     pub fn showing_video(&self) -> bool {
@@ -147,6 +170,7 @@ impl Scanout {
 
     /// A synchronous disable retires even a pending flip on the old CRTC.
     /// On error retain every lock until the next successful modeset.
+    #[cfg(test)]
     pub fn disable_output(&mut self, device: &Device, config: &DisplayConfig) -> Result<()> {
         self.reset(device);
         device.disable_crtc(config.crtc_handle)?;
@@ -318,6 +342,34 @@ impl Scanout {
         Ok(())
     }
 
+    pub fn switch(
+        &mut self,
+        device: &Device,
+        previous: Option<&DisplayConfig>,
+        next: &DisplayConfig,
+        frame: Frame,
+        safe: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(self.pending.is_none(), "Page flip pending");
+        let previous = match previous {
+            Some(old) if old.crtc_handle != next.crtc_handle && !self.can_retire(device, old)? => None,
+            _ => previous,
+        };
+        super::atomic::modeset(device, previous, next, frame.fb)?;
+        // The blocking commit retired all old planes. Restoring the previous
+        // overlay here could accidentally modify the new output.
+        *self = Self::new();
+        discard_events(device);
+        self.current = Some(frame);
+        self.modeset = false;
+        // Keep ordinary page flips even when optional atomic planes are disabled.
+        self.safe = safe;
+        if !safe {
+            self.atomic = Atomic::discover(device, next);
+        }
+        Ok(())
+    }
+
     /// Called only when there is room to submit another frame.
     pub fn present(&mut self, device: &Device, config: &DisplayConfig, frame: Frame) -> Result<()> {
         debug_assert!(self.pending.is_none());
@@ -396,7 +448,9 @@ impl Scanout {
             // Events queued before the VT or connector change cannot retire
             // a new buffer, even when the same CRTC is reused.
             discard_events(device);
-            self.atomic = Atomic::discover(device, config);
+            if !self.safe {
+                self.atomic = Atomic::discover(device, config);
+            }
         }
         self.spare = None;
         self.retry = None;
@@ -476,6 +530,11 @@ impl Scanout {
                 self.retire();
                 // A timeout may retire a pre-reset flip. Keep any outstanding
                 // modeset request so present() rediscovers atomic planes.
+            } else {
+                // A disconnected CRTC may never complete this flip. Preserve
+                // its BO and let the next blocking commit retire both frames.
+                self.modeset = true;
+                self.stranded = self.pending.take().map(|p| p.frame);
             }
         }
     }
@@ -555,7 +614,20 @@ fn vkms_video_reuse() -> Result<()> {
     };
     let owner = PaneId(1);
     let mut scanout = Scanout::new();
+    scanout.switch(&device, None, &config, surface(None)?, true)?;
+    scanout.flip_timed_out();
+    scanout.require_modeset();
     scanout.present(&device, &config, surface(None)?)?;
+    assert!(scanout.atomic.is_none(), "timeout recovery left safe mode");
+    scanout.switch(&device, Some(&config), &config, surface(None)?, false)?;
+    assert!(scanout.atomic.is_some());
+    // Invalid source rectangles must fail TEST_ONLY without retiring the good FB.
+    let good = scanout.current.as_ref().unwrap().fb;
+    let mut bad = config.clone();
+    bad.width += 128;
+    assert!(scanout.switch(&device, Some(&config), &bad, surface(None)?, false).is_err());
+    assert_eq!(scanout.current.as_ref().unwrap().fb, good);
+    assert_eq!(device.get_crtc(config.crtc_handle)?.framebuffer(), Some(good));
     // Simulate a queued completion from the previous VT on the same CRTC.
     let fb = scanout.current.as_ref().unwrap().fb;
     device.page_flip(config.crtc_handle, fb, PageFlipFlags::EVENT, None)?;
