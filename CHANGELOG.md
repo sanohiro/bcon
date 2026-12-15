@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep Kitty and Sixel images with their text when resizing a pane, even after the program that displayed them has exited.
 - Allow the RPM login service to verify foreground process groups for Japanese input under SELinux. Limit image file opens and cleanup to the unprivileged session helper.
 - Keep temporary images and shared objects when PNG, JPEG or compressed pixel decoding fails. Display decoded images even if the sender already removed the temporary file.
 - Keep other panes responsive while reading image files and preserve the last working configuration when a reload fails.

@@ -3888,12 +3888,15 @@ impl Grid {
         self.mark_all_dirty();
     }
 
-    /// Which placements lead to a placement that is not relative. With Q=0
+    /// Drop orphaned placements and optionally recompute offsets after reflow. With Q=0
     /// the parent is any placement of the image, so a chain may otherwise
     /// resolve to itself once its root is gone. A breadth-first walk down
     /// from the roots visits each placement once.
-    fn anchored_placements(&self) -> Vec<bool> {
-        let placements = &self.image_placements;
+    fn resolve_relative_placements(&mut self, reposition: bool) -> bool {
+        let placements = &mut self.image_placements;
+        if placements.iter().all(|p| p.parent_id == 0) {
+            return false;
+        }
         let mut children: std::collections::HashMap<u32, Vec<usize>> = Default::default();
         for (i, p) in placements.iter().enumerate() {
             if p.parent_id != 0 {
@@ -3907,24 +3910,20 @@ impl Grid {
             if parent.is_virtual {
                 continue;
             }
-            for &c in children.get(&parent.id).map_or(&[][..], Vec::as_slice) {
+            let (id, pid, row, col) = (parent.id, parent.placement_id, parent.row, parent.col);
+            for &c in children.get(&id).map_or(&[][..], Vec::as_slice) {
                 let ppid = placements[c].parent_placement_id;
-                if !anchored[c] && (ppid == 0 || ppid == parent.placement_id) {
+                if !anchored[c] && (ppid == 0 || ppid == pid) {
+                    if reposition {
+                        let child = &mut placements[c];
+                        child.row = row.saturating_add_signed(child.rel_v as i64);
+                        child.col = col.saturating_add_signed(child.rel_h as isize);
+                    }
                     anchored[c] = true;
                     queue.push_back(c);
                 }
             }
         }
-        anchored
-    }
-
-    /// Remove relative placements whose parent is gone, and theirs.
-    /// Returns whether any were removed.
-    pub fn remove_orphaned_placements(&mut self) -> bool {
-        if self.image_placements.iter().all(|p| p.parent_id == 0) {
-            return false;
-        }
-        let anchored = self.anchored_placements();
         let mut index = 0;
         let before = self.image_placements.len();
         self.image_placements.retain(|_| {
@@ -3932,6 +3931,12 @@ impl Grid {
             anchored[index - 1]
         });
         self.image_placements.len() != before
+    }
+
+    /// Remove relative placements whose parent is gone, and theirs.
+    /// Returns whether any were removed.
+    pub fn remove_orphaned_placements(&mut self) -> bool {
+        self.resolve_relative_placements(false)
     }
 
     /// Place a decoded sixel image. With DECSDM (?80) it goes to the
@@ -4042,6 +4047,7 @@ impl Grid {
         }
 
         let old_cols = self.cols;
+        let old_rows = self.rows;
 
         let mut reflowed = false;
         if new_cols != old_cols && self.alternate_screen.is_none() {
@@ -4095,11 +4101,14 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bottom = new_rows.saturating_sub(1);
 
-        // Clear image placements, including the saved main screen's: the
-        // terminal drops its images on resize.
-        self.image_placements.clear();
-        if let Some(alt) = &mut self.alternate_screen {
-            alt.image_placements.clear();
+        // The saved main screen is resized on restore. Screen-relative
+        // overlays and virtual definitions do not follow text reflow.
+        if !reflowed && new_rows < old_rows {
+            self.image_placements.retain(|p| p.is_virtual || p.overlay || p.parent_id != 0
+                || p.row < self.scrollback_total + new_rows as u64);
+        }
+        if reflowed || new_rows < old_rows {
+            self.resolve_relative_placements(reflowed);
         }
 
         // Clear row pool if column count changed (old rows have wrong size)
@@ -4151,8 +4160,16 @@ impl Grid {
         let history_len = self.scrollback.len();
         let oldest_line = self.scrollback_total.saturating_sub(history_len as u64);
 
-        // Positions to carry through the reflow, as (absolute row, column):
-        // the cursor and both saved cursors.
+        // Walk image anchors once in source order without changing draw order.
+        // Relative children are positioned from their parents after reflow.
+        let mut placements = std::mem::take(&mut self.image_placements);
+        let mut anchors: Vec<_> = placements.iter().enumerate()
+            .filter(|(_, p)| !p.overlay && !p.is_virtual && p.parent_id == 0)
+            .filter_map(|(i, p)| Some((p.row.checked_sub(oldest_line)? as usize, i)))
+            .collect();
+        anchors.sort_unstable();
+        let mut anchors = anchors.into_iter().peekable();
+
         // The cursor, both saved cursors and the old top of the screen.
         let mut marks = [
             Some((history_len + self.cursor_row, self.cursor_col)),
@@ -4177,6 +4194,18 @@ impl Grid {
             if marked { prompts.push_back(reflowed_rows.len()); }
             let (chunks, starts) = reflow_line(&logical.cells, new_cols);
             let n_chunks = chunks.len();
+
+            while let Some(&(row, i)) = anchors.peek() {
+                let p = &mut placements[i];
+                let Some(index) = logical.cell_index(row, p.col) else { break };
+                anchors.next();
+                let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
+                let dest = reflowed_rows.len() + chunk;
+                p.row = oldest_line + dest as u64;
+                // Preserve the origin even when clipped by a narrower pane.
+                p.col = index - starts[chunk];
+                content_end = content_end.max(dest.saturating_add(p.covered_rows()));
+            }
 
             // A position maps to the output row holding its source cell.
             // The cursor may stay just past a full row (pending wrap).
@@ -4246,6 +4275,19 @@ impl Grid {
         // Keep `scrollback_total - scrollback_len` (the oldest line's
         // absolute row) unchanged.
         self.scrollback_total = oldest_line + self.scrollback.len() as u64;
+        // History trimming renumbers the retained rows. Do not resurrect
+        // anchors that fell outside the retained history or screen.
+        let discarded = (screen_start - self.scrollback.len()) as u64;
+        placements.retain_mut(|p| {
+            if p.is_virtual || p.overlay || p.parent_id != 0 {
+                return true;
+            }
+            let Some(row) = p.row.checked_sub(discarded) else { return false };
+            p.row = row;
+            p.row + p.covered_rows() as u64 > oldest_line
+                && p.row < self.scrollback_total + new_rows as u64
+        });
+        self.image_placements = placements;
 
         self.cols = new_cols;
         self.rows = new_rows;
