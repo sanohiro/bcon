@@ -279,11 +279,22 @@ For details on the settings used below, see the [`--init-config` options](config
 
 ### What is a virtual console?
 
-A virtual console is an independent Linux workspace you can switch to on the same monitor. **You can keep your desktop open and use bcon on another console.**
+A virtual console is an independent Linux workspace you can switch to on the same monitor.
 
-By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Older X11 setups commonly used `tty7`. On recent GNOME systems with GDM, the login screen may use `tty1` and the desktop `tty2`.
+By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Older X11 setups commonly used `tty7`.
 
-Run `sudo fgconsole` to check your current console number. **If your desktop uses `tty2`, replace `tty2` below with a free console.** For example, with `bcon@tty3`, press `Ctrl+Alt+F3` for bcon and `Ctrl+Alt+F2` to return to your desktop.
+> [!NOTE]
+> **You can use bcon alongside your desktop.**
+> Recent GNOME systems with GDM often use `tty1` for the login screen and **`tty2`** for the desktop. Run `sudo fgconsole` in a desktop terminal to check which console you’re using.
+>
+> If it prints `2` and `tty3` is free, run these commands in place of step 2 below. You can leave `bcon@.service` unchanged.
+>
+> ```bash
+> sudo systemctl disable getty@tty3
+> sudo systemctl enable --now bcon@tty3
+> ```
+>
+> Press `Ctrl+Alt+F3` to switch to bcon and `Ctrl+Alt+F2` to return to your desktop. Use `tty3` when restoring the standard login prompt as well.
 
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>

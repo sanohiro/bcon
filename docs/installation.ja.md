@@ -279,11 +279,22 @@ EOF
 
 ### 仮想コンソールとは
 
-仮想コンソールは、1 台のモニターで切り替えて使える Linux の作業画面です。**デスクトップを開いたまま、別の画面で bcon を使えます。**
+仮想コンソールは、1 台のモニターで切り替えて使える Linux の作業画面です。
 
-systemd の既定では、空いている `tty1`〜`tty6` に切り替えるとログイン画面が開きます。以前の X11 では `tty7` が一般的でしたが、最近の GNOME（GDM）ではログイン画面が `tty1`、デスクトップが `tty2` の場合があります。
+systemd の既定では、空いている `tty1`〜`tty6` に切り替えるとログイン画面が開きます。以前の X11 では、デスクトップに `tty7` を使うのが一般的でした。
 
-`sudo fgconsole` で今の画面の番号を確認できます。**デスクトップが `tty2` なら、以下の `tty2` は空き番号に置き換えてください。** 例えば `bcon@tty3` なら `Ctrl+Alt+F3` で bcon に移り、`Ctrl+Alt+F2` でデスクトップに戻れます。
+> [!NOTE]
+> **デスクトップ環境と bcon は併用できます。**
+> 最近の GNOME（GDM）では、ログイン画面に `tty1`、デスクトップに **`tty2`** を使う構成が一般的です。デスクトップの端末で `sudo fgconsole` を実行すると、使用中の番号を確認できます。
+>
+> `2` と表示され、`tty3` が空いている場合は、下の手順 2 の代わりに次の 2 行を実行します。`bcon@.service` の編集は不要です。
+>
+> ```bash
+> sudo systemctl disable getty@tty3
+> sudo systemctl enable --now bcon@tty3
+> ```
+>
+> `Ctrl+Alt+F3` で bcon に切り替え、`Ctrl+Alt+F2` でデスクトップに戻れます。標準ログインに戻すときも `tty3` を指定してください。
 
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
