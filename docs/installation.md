@@ -281,6 +281,8 @@ For details on the settings used below, see the [`--init-config` options](config
 
 A virtual console is an independent Linux workspace you can switch to on the same monitor.
 
+When started by systemd, bcon uses one virtual console. This guide uses `tty2` as an example. You can choose any available console.
+
 By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Older X11 setups commonly used `tty7`.
 
 > [!NOTE]
@@ -301,7 +303,7 @@ By default, systemd starts a login prompt when you switch to an unused console f
 
 On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bcon/config.toml`.
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
+Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
 ### 1. Generate the configuration file (except on Arch Linux)
 
