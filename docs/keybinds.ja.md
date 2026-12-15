@@ -29,6 +29,18 @@
 | 次のタブ | `Ctrl+Shift+PageDown` | 同左 | 同左 | 次のタブに切替 |
 | 前のタブ | `Ctrl+Shift+PageUp` | 同左 | 同左 | 前のタブに切替 |
 
+## モニター操作
+
+いずれも 4 つのキーを **2 秒間長押し**します。
+
+| キー | 操作 | `[keybinds]` の設定名 |
+|---|---|---|
+| `Ctrl+Alt+Shift+P` | 次のモニターに切り替える | `display_next` |
+| `Ctrl+Alt+Shift+R` | 直前のモニターと表示モードへの復帰を試みる | `display_restore` |
+| `Ctrl+Alt+Shift+S` | モニターを再検出し、負荷の低い表示モードを試す | `display_safe` |
+
+`[keybinds]` で各設定に `[]` を指定すると、その操作を無効にできます。
+
 ## テキスト選択
 
 コピーモード以外では、`Shift+矢印` と `Shift+Home/End` でカーソル位置から

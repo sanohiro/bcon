@@ -29,6 +29,18 @@ English | **[Japanese](keybinds.ja.md)**
 | Next Tab | `Ctrl+Shift+PageDown` | same | same | Switch to next tab |
 | Prev Tab | `Ctrl+Shift+PageUp` | same | same | Switch to previous tab |
 
+## Monitor shortcuts
+
+Hold each shortcut for **2 seconds** to prevent accidental changes.
+
+| Shortcut | Action | Setting in `[keybinds]` |
+|---|---|---|
+| `Ctrl+Alt+Shift+P` | Switch to the next monitor | `display_next` |
+| `Ctrl+Alt+Shift+R` | Try to restore the previous monitor and mode | `display_restore` |
+| `Ctrl+Alt+Shift+S` | Detect monitors again and try a less demanding mode | `display_safe` |
+
+Set any of these bindings to `[]` in `[keybinds]` to disable it.
+
 ## Text Selection
 
 Outside copy mode, `Shift+Arrow` and `Shift+Home/End` extend a text selection
