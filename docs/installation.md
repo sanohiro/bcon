@@ -283,7 +283,7 @@ A virtual console is an independent Linux workspace you can switch to on the sam
 
 When started by systemd, bcon uses one virtual console. This guide uses `tty2` as an example. You can choose any available console.
 
-By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Your desktop also uses a virtual console, so choose a different one for bcon.
+By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Your desktop also runs on a virtual console (tty).
 
 > [!NOTE]
 > **You can use bcon alongside your desktop.**
