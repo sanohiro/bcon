@@ -330,6 +330,8 @@ sudo systemctl enable --now bcon@tty2
 
 サービスを起動しても画面は自動で切り替わりません。`tty1` から `tty2` の bcon に移動して戻るには、次のキーかコマンドを使います。
 
+`Ctrl+Alt+F2` と `sudo chvt 2` の `2` は、どちらも切替先の仮想コンソール番号（`tty2`）を表します。
+
 | 操作 | キーボード | コマンド |
 |---|---|---|
 | bcon を表示（tty2） | `Ctrl+Alt+F2` | `sudo chvt 2` |

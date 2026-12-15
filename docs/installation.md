@@ -330,6 +330,8 @@ Do not also start bcon from your login file on the same console.
 
 Starting the service leaves your current screen in view. To switch from `tty1` to bcon on `tty2` and back, use either the shortcuts or the commands below.
 
+The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
+
 | Action | Keyboard | Command |
 |---|---|---|
 | Show bcon on tty2 | `Ctrl+Alt+F2` | `sudo chvt 2` |
