@@ -13,7 +13,7 @@ Open your distribution below. These examples start with a minimal installation a
 sudo apt update
 sudo apt install curl gpg ca-certificates
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon libgl1-mesa-dri fontconfig
+sudo apt install bcon
 ```
 
 The bcon package installs DejaVu Sans Mono for terminal text. You can use another monospace font if you prefer.

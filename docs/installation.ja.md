@@ -13,7 +13,7 @@
 sudo apt update
 sudo apt install curl gpg ca-certificates
 curl -fsSL https://sanohiro.github.io/bcon/install.sh | sudo sh
-sudo apt install bcon libgl1-mesa-dri fontconfig
+sudo apt install bcon
 ```
 
 本文用の等幅フォント（DejaVu Sans Mono）は bcon と一緒にインストールされます。ほかの等幅フォントも使えます。
