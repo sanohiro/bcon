@@ -41,39 +41,14 @@ BCON_CONFIG="$HOME/test.toml" bcon
 
 If bcon can load that file, it uses only that file. To try the built-in defaults alone, run `BCON_CONFIG=/dev/null bcon`.
 
-## Clipboard and image permissions
+<a id="clipboard-and-image-permissions"></a>
 
-**casty and mpv work with the default settings.** Even when systemd starts bcon, shared memory is available once you sign in as a regular user.
+## Copy, paste and display images
 
-### Copy and paste
+- In bcon, copy selected text with `Ctrl+Shift+C` and paste with `Ctrl+Shift+V`. In casty, paste with `Ctrl+V`.
+- casty and mpv display images without extra configuration. Shared memory works for regular users, including those who log in through the systemd service. Use direct transfer over SSH.
 
-- **In bcon**, press `Ctrl+Shift+C` to copy selected text and `Ctrl+Shift+V` to paste.
-- **In casty**, press `Ctrl+V` to paste. You can leave `allow_clipboard_read` set to `false`.
-
-Panes and tabs opened from the same login share a clipboard. A new login starts with an empty clipboard.
-
-### Kitty image transfers
-
-| Where you run the app | Transfer methods |
-|---|---|
-| Locally as a regular user | Direct, file, temporary file and shared memory |
-| On another machine over SSH | Direct transfer. Remote files and shared memory are unavailable to bcon. |
-| At the login prompt or logged in as root | Direct only |
-
-[mpv examples](../README.md#video-playback-with-mpv) · [Size limits and file handling](kitty-graphics-status.md#transfer-modes)
-
-### Changing permissions
-
-You can change these settings under `[security]` in `config.toml`.
-
-| Setting | Default | What changes |
-|---|---|---|
-| `allow_clipboard_read` | `false` | Set to `true` to let apps, including those on an SSH server, read your clipboard without a paste action. |
-| `allow_kitty_remote` | `true` | Set to `false` to allow only direct transfers and files from your private temporary directories. This disables shared memory. |
-
-**Over SSH**, remote apps can by default ask bcon to read local files as images. bcon may remove temporary files or shared memory after transfer. These operations use the local login account’s permissions.
-
-**If shared memory does not work**, check for an old `allow_kitty_remote = false` setting or a configuration error at startup.
+[mpv examples](../README.md#video-playback-with-mpv) · [Advanced settings and troubleshooting](permissions.md)
 
 ## Japanese input
 

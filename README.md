@@ -62,7 +62,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
-- **Kitty Graphics Protocol** supports shared memory and files locally, and direct transfers over SSH. [Image transfer permissions](docs/configuration.md#clipboard-and-image-permissions)
+- **Kitty Graphics Protocol** supports shared memory and files locally, and direct transfers over SSH.
 - **[Video playback with mpv](#video-playback-with-mpv)** uses Kitty graphics and optionally shared memory for local videos.
 
 ### Terminal

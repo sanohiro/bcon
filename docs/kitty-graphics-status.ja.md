@@ -13,7 +13,7 @@ bcon の [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-prot
 | 一時ファイル | `t=t` | Yes | Yes | Yes | Yes |
 | 共有メモリ | `t=s` | Yes | Yes | Yes | Yes |
 
-一般ユーザーでログインすると、systemd のログインコンソールでも上記の転送方式をすべて使えます。[画像転送の設定](configuration.ja.md#クリップボードと画像転送の権限)
+一般ユーザーでログインすると、systemd のログインコンソールでも上記の転送方式をすべて使えます。[画像転送の設定](permissions.ja.md)
 
 ファイルと共有メモリは 1 件につき 256 MiB までです。`O` で開始位置、`S` で読み取るバイト数を指定できます。生の画素データは展開後のサイズが画像の寸法と形式に一致する必要があります。
 

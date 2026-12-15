@@ -14,7 +14,7 @@ Last updated: 2026-12-12
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
 | Partial read (size/offset) | `S`, `O` | Yes | Yes | ? | ? |
 
-All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
+All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](permissions.md)
 
 Files and shared memory objects must be regular files of at most 256 MiB each. Use `O` for the offset and `S` for the byte count. Raw pixel data must match the dimensions and format after decompression.
 
