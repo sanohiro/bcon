@@ -315,6 +315,10 @@ sudo bcon --init-config=system
 
 ### 2. 自動起動の有効化
 
+> `tty1` も指定できますが、システムのログイン画面と競合する場合があるため非推奨です。
+>
+> `tty2` が使用中の場合は、以下の 2 行の `tty2` をどちらも空いているコンソール名（例：`tty3`）に置き換えてください。
+
 ```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2

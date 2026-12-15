@@ -315,6 +315,10 @@ sudo bcon --init-config=system
 
 ### 2. Enable automatic startup
 
+> You can use `tty1`, but we recommend avoiding it because it may conflict with the system login screen.
+>
+> If `tty2` is in use, replace `tty2` in both commands below with a free console such as `tty3`.
+
 ```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
