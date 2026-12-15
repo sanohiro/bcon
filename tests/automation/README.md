@@ -154,6 +154,22 @@ confirmation, cancellation, timeout and reconnection. Four further guests
 check short taps, repeated recovery and restoration, VT switches, screenshots,
 geometry and tablet selection at 0°, 90°, 180° and 270°.
 
+Run `tests/automation/qemu/test display-stress` for additional boot and recovery
+tests. The suite boots the guest's own kernel with low and high console modes,
+checks resolution policies against captured frames before and after a VT switch,
+and exercises Bochs VGA and virtio without EDID. It also checks that short taps
+after resizing a pane and releasing Alt during a hold leave the display alone.
+At 270° it simulates unplugging the preview target, replacing the monitor on a
+different VT and switching repeatedly. Inspect `dual/resources.tsv` in the
+printed artifact directory for file descriptor counts, DRM framebuffer counts
+and resident memory in KiB. Only the first two have growth assertions.
+
+The UEFI case uses `OVMF_CODE_4M.fd` and a disposable copy of `OVMF_VARS_4M.fd`.
+Set `BCON_OVMF` to their directory to require this case. Otherwise it looks in
+`/usr/share/OVMF` and `work/qemu/firmware/usr/share/OVMF` and reports a skip
+if firmware is unavailable. Virtual connector changes exercise kernel routing
+but cannot verify physical link training or whether a monitor shows an image.
+
 The optional `--guest-unit` run builds the Rust test binary and exercises
 PTY ownership both as the tester and through login as guest root. It also
 opens a libseat session on the guest VT. No host root login is involved.

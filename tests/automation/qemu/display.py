@@ -7,13 +7,18 @@ from pathlib import Path
 from run import CACHE, ROOT, machine, wait_for
 
 
+def send_keys(guest, down, *keys):
+    events = [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+              for key in keys]
+    guest.qmp("input-send-event", events=events)
+
+
 def chord(guest, letter, duration):
     codes = ("ctrl", "alt", "shift", letter)
-    for down in (True, False):
-        events = [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
-                  for key in (codes if down else reversed(codes))]
-        guest.qmp("input-send-event", events=events)
-        time.sleep(duration if down else 0.2)
+    send_keys(guest, True, *codes)
+    time.sleep(duration)
+    send_keys(guest, False, *reversed(codes))
+    time.sleep(.2)
 
 
 def terminal(guest):
@@ -58,7 +63,7 @@ def check(guest):
         print("PASS", guest.rotation, case, flush=True)
 
 
-def routing(guest):
+def connectors(guest):
     # Force connector detection only inside this disposable VM. Verify which
     # CRTC is driving a framebuffer independently of bcon's own logs.
     def cable(index, state):
@@ -77,6 +82,11 @@ def routing(guest):
     def logged(msg, n=1):
         return int(guest.shell(f"grep -c '{msg}' bcon.log || true")) >= n
 
+    return cable, active, logged
+
+
+def routing(guest):
+    cable, active, logged = connectors(guest)
     active(1)
     pid = terminal(guest)
     grid = dimensions(guest, pid)
