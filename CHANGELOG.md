@@ -7,21 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [1.9.0] - 2026-12-15
 
-- Set resolution and rotation per monitor ID or DRM connector, choose a preferred output with `display.primary`, and inspect the effective settings with `bcon --list-modes`.
+bcon 1.9.0 lets you choose a resolution and rotation for each monitor. Kitty and Sixel images now stay with their text when you split a pane or change the font size.
 
-### Changed
+### Display settings
 
-- Enable Kitty file, temporary file and shared memory transfers by default, including for regular users on the systemd login console. A helper opens files with the signed-in user's permissions. Existing `security.allow_kitty_remote = false` settings still apply. See [clipboard and image permissions](docs/permissions.md) for SSH and upgrade guidance.
+- The default `auto` mode keeps a higher current resolution instead of switching to a lower preferred mode. For example, a KVM guest already running at 1920×1080 keeps that resolution even if the display prefers 1280×800. Thanks to [@iv4nconnect](https://github.com/iv4nconnect) for the detailed KVM report in [#58](https://github.com/sanohiro/bcon/issues/58).
+- Run `bcon --list-modes` to see supported modes and monitor IDs. Set resolution and rotation per monitor ID or DRM connector, and use `display.primary` to choose the preferred screen.
+- Hold `Ctrl+Alt+Shift+P` for two seconds to switch monitors. If prompted, press `F12` to confirm or `Esc` to go back. After 15 seconds without confirmation, bcon tries to restore the previous display. See the [display guide](https://github.com/sanohiro/bcon/blob/v1.9.0/docs/display-selection.md) or [日本語ガイド](https://github.com/sanohiro/bcon/blob/v1.9.0/docs/display-selection.ja.md).
+
+### Upgrade note for Kitty graphics and SSH
+
+Kitty file, temporary file and shared memory transfers are now enabled by default for regular users, including on the systemd login console. Applications on an SSH host can ask bcon to open local images and remove temporary transfer files or shared memory objects. The helper uses the signed-in user's permissions.
+
+To restrict these transfers, set `allow_kitty_remote = false` under `[security]`. Existing explicit settings still apply. See [image permissions](https://github.com/sanohiro/bcon/blob/v1.9.0/docs/permissions.md) or [日本語ガイド](https://github.com/sanohiro/bcon/blob/v1.9.0/docs/permissions.ja.md).
 
 ### Fixed
 
-- Keep Kitty and Sixel images with their text when resizing a pane, even after the program that displayed them has exited.
+- Preserve inline images after the displaying program exits. Keep following text clear of images when shrinking the font, wrap images at the right margin and retain visible portions when scrollback fills up.
+- Keep the cursor and wide characters aligned when text wraps, and release memory held by interrupted image transfers and expired history.
+- Clean up foreground jobs when a pane closes and keep virtual console shortcuts responsive when the input method stalls.
 - Allow the RPM login service to verify foreground process groups for Japanese input under SELinux. Limit image file opens and cleanup to the unprivileged session helper.
 - Keep temporary images and shared objects when PNG, JPEG or compressed pixel decoding fails. Display decoded images even if the sender already removed the temporary file.
 - Keep other panes responsive while reading image files and preserve the last working configuration when a reload fails.
 - Restore screenshot saving and support image file symlinks on SELinux systems using the RPM login service.
+
+### Known issue
+
+- [#19](https://github.com/sanohiro/bcon/issues/19) remains open. A user reported a system hang after several minutes in rootless mode. The cause and whether it affects 1.9.0 are unconfirmed.
 
 ## [1.8.0] - 2026-12-14
 
