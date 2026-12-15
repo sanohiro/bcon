@@ -4004,12 +4004,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
                         tab_mgr.relayout_all(available_rect);
                         tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-                        // Set cell size for all panes in all tabs
-                        for tab in &mut tab_mgr.tabs {
-                            for pane in tab.panes.values_mut() {
-                                pane.terminal.set_cell_size(cell_w as u32, cell_h as u32);
-                            }
-                        }
                         emoji_atlas.resize(cell_h as u32);
                         needs_redraw = true;
                         continue 'main_loop;
@@ -4431,11 +4425,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
                                 tab_mgr.relayout_all(available_rect);
                                 tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-                                for tab in &mut tab_mgr.tabs {
-                                    for pane in tab.panes.values_mut() {
-                                        pane.terminal.set_cell_size(cell_w as u32, cell_h as u32);
-                                    }
-                                }
                                 emoji_atlas.resize(cell_h as u32);
                                 needs_redraw = true;
                                 continue 'main_loop;

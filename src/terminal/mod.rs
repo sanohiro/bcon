@@ -1061,17 +1061,19 @@ impl Terminal {
 
     /// Set cell size (for image placement calculation)
     pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        self.resize_with_cells(self.grid.cols(), self.grid.rows(), width, height);
+    }
+
+    /// Reflow once using the final grid and pixel dimensions, then notify the PTY.
+    pub fn resize_with_cells(&mut self, cols: usize, rows: usize, width: u32, height: u32) {
+        if (cols, rows, width, height) == (self.grid.cols(), self.grid.rows(), self.cell_width, self.cell_height) {
+            return;
+        }
         self.cell_width = width;
         self.cell_height = height;
-
-        // Notify PTY of pixel size (clamp to u16::MAX for safety)
-        let cols = (self.grid.cols() as u32).min(u16::MAX as u32) as u16;
-        let rows = (self.grid.rows() as u32).min(u16::MAX as u32) as u16;
-        let xpixel = (cols as u32).saturating_mul(width).min(u16::MAX as u32) as u16;
-        let ypixel = (rows as u32).saturating_mul(height).min(u16::MAX as u32) as u16;
-        if let Err(e) = self.pty.resize_with_pixels(cols, rows, xpixel, ypixel) {
-            log::warn!("Failed to set PTY pixel size: {}", e);
-        }
+        self.grid.image_cell_size = Some((width, height));
+        self.resize(cols, rows);
+        self.grid.mark_all_dirty();
     }
 
     pub fn note_paste_key(&mut self) {
@@ -1144,13 +1146,10 @@ impl Terminal {
             new_rows
         );
 
-        // Clear images/placements BEFORE SIGWINCH so child's response
-        // (new image at new size) won't be immediately cleared
-        self.images.clear();
-        self.grid.image_placements.clear();
-
-        // Resize grid
+        // Static image producers may have exited. Keep the decoded pixels
+        // and let the grid move their placements along with the text.
         self.grid.resize(new_cols, new_rows);
+        self.images.sync_placements(self.grid.placed_image_ids());
 
         // Reset scroll offset
         self.scroll_offset = 0;
@@ -2288,9 +2287,7 @@ impl Terminal {
                 }
                 let img_id = term_img.id;
 
-                // Always mark for GPU texture re-upload (handles both replacement
-                // and re-registration after resize cleared the terminal registry
-                // while GPU cache still holds the old texture)
+                // The GPU may still cache an older texture with this ID.
                 self.dirty_image_ids.insert(img_id);
                 if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
@@ -4481,7 +4478,103 @@ mod review_regression_tests {
     }
 
     #[test]
-    fn replaced_or_resized_images_leave_no_main_screen_placements() {
+    fn smaller_font_keeps_text_below_pixels() {
+        let mut t = term(20, 6, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        t.resize(40, 12);
+        t.set_cell_size(4, 8);
+        let p = &t.grid.image_placements[0];
+        let bottom = p.row * 8 + p.draw_size(4., 8.).1 as u64;
+        let text_y = t.grid.cursor_row as u64 * 8;
+        assert!(bottom <= text_y, "bottom {bottom} text {text_y}");
+        assert_eq!((p.width_cells, p.height_cells), (4, 4));
+        assert!(row_text(&t, 4).starts_with("after"));
+        t.resize_with_cells(20, 6, 8, 16);
+        assert_eq!(t.grid.cursor_row, 2);
+        assert!(row_text(&t, 2).starts_with("after"));
+    }
+
+    #[test]
+    fn font_changes_reflow_both_image_formats_without_drift() {
+        let mut t = term(20, 12, b"abcdefghij\r\n\x1b_Ga=T,i=4,f=24,s=1,v=1,r=2,c=2,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        for _ in 0..3 {
+            t.resize_with_cells(8, 16, 4, 8);
+            let images = &t.grid.image_placements;
+            assert_eq!((images[0].row, images[0].height_cells), (2, 2));
+            assert_eq!((images[1].row, images[1].height_cells), (4, 4));
+            assert!(row_text(&t, 8).starts_with("after"));
+            t.resize_with_cells(20, 12, 8, 16);
+            assert_eq!(t.grid.cursor_row, 5);
+            assert!(row_text(&t, 5).starts_with("after"));
+        }
+        feed(&mut t, b"\x1b[?1049h");
+        t.resize_with_cells(20, 12, 4, 8);
+        feed(&mut t, b"\x1b[?1049l");
+        assert!(row_text(&t, 7).starts_with("after"));
+    }
+
+    #[test]
+    fn partial_eviction_keeps_visible_pixels() {
+        let mut t = term(12, 5, b"");
+        t.grid = Grid::with_scrollback(12, 5, 0);
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;48#1~\x1b\\abcdefgh");
+        assert_eq!(t.grid.image_placements[0].height_cells, 3);
+        t.resize(4, 4);
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert_eq!(t.grid.scrollback_total() - t.grid.image_placements[0].row, 1);
+        t.resize_with_cells(12, 10, 4, 8);
+        assert_eq!(t.grid.image_placements[0].height_cells, 6);
+        assert!(row_text(&t, 5).starts_with("abcdefgh"));
+    }
+
+    #[test]
+    fn inline_image_wraps_at_margin() {
+        let mut t = term(12, 6, b"abcd\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        t.resize(4, 6);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col), (1, 0));
+        t.resize(12, 6);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.col), (0, 4));
+    }
+
+    #[test]
+    fn resize_keeps_images_with_their_lines_and_relative_children() {
+        let mut t = term(12, 8, b"abcdefghij\r\n\x1b_Ga=T,i=4,p=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=4,p=2,P=4,Q=1,H=2,V=1,q=2\x1b\\");
+        feed(&mut t, b"\x1b[4;1H\x1bP0;1q#1~\x1b\\");
+        let positions = |t: &Terminal| t.grid.image_placements.iter().map(|p| {
+            assert!(t.images.contains(p.id));
+            (p.row, p.col)
+        }).collect::<Vec<_>>();
+        assert_eq!(positions(&t), [(1, 0), (2, 2), (3, 0)]);
+        t.resize(5, 8);
+        assert_eq!(positions(&t), [(2, 0), (3, 2), (4, 0)]);
+        t.resize(12, 8);
+        assert_eq!(positions(&t), [(1, 0), (2, 2), (3, 0)]);
+        t.resize(12, 3);
+        assert_eq!(positions(&t), [(1, 0), (2, 2), (3, 0)]);
+    }
+
+    #[test]
+    fn resize_drops_evicted_sixel_but_preserves_overlay_and_named_pixels() {
+        let mut t = term(12, 4, b"");
+        t.grid = Grid::with_scrollback(12, 4, 0);
+        feed(&mut t, b"\x1bP0;1q#1~\x1b\\");
+        let sixel = t.grid.image_placements[0].id;
+        feed(&mut t, b"abcdefghij\r\n\x1b_Ga=T,i=4,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=t,i=5,f=24,s=1,v=1,q=2;AP8A\x1b\\");
+        t.resize(4, 4);
+        assert!(!t.images.contains(sixel));
+        assert_eq!(t.grid.image_placements.len(), 1);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.id, p.row, p.col), (4, 2, 0));
+        feed(&mut t, b"\x1b_Ga=p,i=5,q=2\x1b\\");
+        assert!(t.grid.references_image(5));
+    }
+
+    #[test]
+    fn resize_preserves_main_screen_images_until_replaced() {
         let place = b"\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\";
         let mut t = term(20, 5, place);
         feed(&mut t, b"\x1b[?1049h\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
@@ -4489,8 +4582,12 @@ mod review_regression_tests {
         feed(&mut t, place);
         feed(&mut t, b"\x1b[?1049h");
         t.resize(30, 6);
+        feed(&mut t, b"\x1b[?1049l");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert!(t.images.contains(4));
+        feed(&mut t, b"\x1b[?1049h");
         feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=1,v=1,q=2;AP8A\x1b\\\x1b[?1049l");
-        assert!(t.grid.image_placements.is_empty(), "resize drops saved placements");
+        assert!(t.grid.image_placements.is_empty(), "replacement drops saved placements after resize");
     }
 
     #[test]
