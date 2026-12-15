@@ -16,6 +16,28 @@ def display(text):
     print(text, end="", flush=True)
 
 
+def check_paste():
+    import select
+
+    # casty receives Ctrl+V as a normal key, then requests the clipboard.
+    previous = termios.tcgetattr(0)
+    try:
+        tty.setraw(0)
+        clipboard = "\033]52;c;" + base64.b64encode(b"paste-test").decode() + "\a"
+        query = "\033]52;c;?\a"
+        display(clipboard + query)
+        if select.select([0], [], [], .2)[0]:
+            raise AssertionError("unsolicited clipboard read")
+        Path("paste.ready").touch()
+        if os.read(0, 1) != b"\x16":
+            raise AssertionError("missing Ctrl+V")
+        display(query)
+        if not select.select([0], [], [], 3)[0] or sys.stdin.buffer.read(len(clipboard)) != clipboard.encode():
+            raise AssertionError("unexpected OSC 52 reply")
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, previous)
+
+
 def run(case, *, check_removal=False):
     display("\033[2J\033[H")
     if case == "input":
@@ -49,8 +71,14 @@ def run(case, *, check_removal=False):
         subprocess.run(["ls", "--hyperlink=auto", "link-target.txt"], check=True)
     elif case == "sixel":
         subprocess.run(["img2sixel", "colors.png"], check=True)
-    elif case == "kitty-shm":
+    elif case in ("kitty-shm", "console-media"):
         import tempfile
+
+        if case == "kitty-shm":
+            subprocess.run([sys.executable, "kitty-shm-login.py"], check=True)
+        else:
+            check_paste()
+        display("\033[2J\033[H")
 
         def send(row, missing=False):
             with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as shared:

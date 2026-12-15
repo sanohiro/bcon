@@ -854,8 +854,6 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
             if virgl:
                 g.shell("touch virgl")
                 result["virgl_capture"] = True
-            if SHARED.intersection(cases) and term == "bcon":
-                g.enable_kitty_shm()
             if "bdir" in cases:
                 g.shell("cat > bdir && chmod +x bdir", (ROOT / "scripts/bdir").read_bytes())
             layout = upload(g, term, result, warm)
@@ -1233,8 +1231,6 @@ def main():
         parser.error("--virgl requires --term bcon")
     if set(args.only).intersection(HD) and set(args.only).difference(HD):
         parser.error("run HD playback separately on the larger display")
-    if SHARED.intersection(args.only) and set(args.only).difference(SHARED):
-        parser.error("run shared-memory cases separately to isolate the guest security setting")
     if args.warm and args.term != ["bcon"]:
         parser.error("--warm requires --term bcon")
     if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload") for c in args.only):

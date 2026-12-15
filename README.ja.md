@@ -63,13 +63,13 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### グラフィックス
 - **Sixel グラフィックス**: ターミナル内画像表示
-- **Kitty グラフィックスプロトコル**で、ログインコンソールではローカルファイル経由、SSH 越しでは直接転送で画像を表示できます。[画像転送の設定](docs/configuration.ja.md#クリップボードと画像転送の権限)
+- **Kitty グラフィックス**で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。[画像転送の設定](docs/configuration.ja.md#クリップボードと画像転送の権限)
 - **[mpv で動画を再生](#mpv-で動画を再生)** できます。ローカルでは共有メモリも利用できます。
 
 ### ターミナル
 - **スクロールバック**: 設定可能なバッファ (デフォルト: 10,000 行)
 - **マウス操作**ではテキストを選択できます。マウス追跡を有効にしたアプリには、サイドボタンと縦・横スクロールも送ります。[マウス操作の詳細](docs/keybinds.ja.md#マウス操作)
-- **OSC 52 クリップボード**: アプリからテキストをコピーできます。内容の読み取りは `security.allow_clipboard_read = true` で有効になります。
+- **OSC 52 クリップボード**で、アプリからのコピーと casty での Ctrl+V が設定なしで使えます。
 - **ブラケットペースト**: セキュアなペーストモード
 - **カラーアンダーライン**: SGR 58/59 対応 — 5 種のスタイル (単線/二重線/波線/点線/破線) + カラー指定
 - **同期出力**: Mode 2026 — 高速更新アプリのちらつき防止
@@ -123,31 +123,19 @@ casty https://example.com
 
 ## mpv で動画を再生
 
-**ローカルで再生性能を重視するなら、Kitty グラフィックスと共有メモリの併用がおすすめです。** 映像データが PTY を通らないため、[初回の QEMU での再生比較（英語）](docs/performance.md#shared-memory-with-stock-mpv)では最も多くのフレームを表示できました。ただし、mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)により、30 fps でもフレームが欠けることがあります。
+systemd のログインコンソールでも bcon の追加設定は不要です。直接転送はローカルでも SSH 先でも使えます。
 
-mpv は bcon と同じマシンで実行します。ログインコンソールでは `/etc/bcon/config.toml`、
-一般ユーザーで起動した場合は `~/.config/bcon/config.toml` の `[security]` に
-`allow_kitty_remote = true` を設定します。端末出力からログインユーザーの共有メモリの
-読み取りと削除を要求できます。一般ユーザーで bcon を起動した場合は、ほかのローカルファイルの
-読み取りも許可するため、[信頼できる環境](docs/configuration.ja.md#クリップボードと画像転送の権限)でのみ有効にしてください。
+```bash
+mpv --vo=kitty video.mp4
+```
+
+同じマシンで一般ユーザーとして再生する場合は、共有メモリで画像を渡すこともできます。
 
 ```bash
 mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 ```
 
-よく動画を見る場合は、次のエイリアスを `~/.bashrc` または `~/.zshrc` に追加しておくと便利です。
-新しいシェルで `mpv-bcon video.mp4` と入力すれば、普段の `mpv` の動作を変えずに共有メモリで再生できます。
-
-```bash
-alias mpv-bcon='mpv --vo=kitty --vo-kitty-use-shm=yes'
-```
-
-**追加設定なしで再生する場合**は、Kitty の直接転送を使えます。共有メモリもエイリアスも不要です。
-上の手順で有効にした systemd サービスや SSH 接続先でも使えます。共有メモリでフレームが欠ける場合もこちらを試してください。
-
-```bash
-mpv --vo=kitty video.mp4
-```
+mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
 
 ## ドキュメント
 

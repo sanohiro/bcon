@@ -27,7 +27,8 @@ the signed repository, installs, upgrades, removes and reinstalls bcon. The
 test checks the SELinux label after installation and upgrade and verifies
 policy removal on uninstall. With SELinux enforcing, it starts the packaged
 `bcon@tty2` service, authenticates at the prompt, runs `id -u` in the shell,
-checks the UID and output file owner, then logs out. It repeats the test
+checks the UID, output file owner and Kitty image transfers, then logs out.
+It repeats the login test
 with Japanese input, commits a candidate and logs in again on the same
 service. A separate test exercises the regular getty and login profile.
 The remaining checks use the installed binary
@@ -61,7 +62,8 @@ and test tools. Each run boots two independent offline overlays.
   Deletion, committed text and the rest of each test still run. Unexpected
   failures stop that variant and make the command fail.
 - `work/arch/checkout/` tests the current release build and session files
-  with the AUR install paths. The getty test invokes bcon-session to check
+  with the AUR install paths. The first service login checks Kitty image
+  transfers. The getty test invokes bcon-session to check
   that it launches the sibling binary. This exercises the wrapper on a VT.
   GDM and SDDM are outside the scope of this test. All rendering checks
   are mandatory on the checkout.
@@ -96,12 +98,20 @@ scanout will exercise the GL fallback.
 
 ## Shared memory after console login
 
-With `security.allow_kitty_remote = true` in the system config, log in as a
-regular user on a bcon VT and run `python3 tests/automation/kitty-shm-login.py`.
-It checks invalid size rejection, successful RGB transfer, cleanup and a
-missing object. To test ownership, pass the path to a disposable, readable
-three-byte file in `/dev/shm` owned by another user. A successful test
-leaves that fixture intact. Remove it afterwards.
+Log in as a regular user on a bcon VT with the default settings and run
+`python3 tests/automation/kitty-shm-login.py`. It checks casty's PNG probe,
+invalid size rejection, successful RGB transfer, files and symlinks, temporary
+file cleanup and a missing object. To test ownership, pass the path to a
+disposable, readable three-byte file in `/dev/shm` owned by another user.
+An optional second path can point to a root-only three-byte fixture.
+A successful test leaves both files intact. Remove them afterwards.
+
+Run `tests/automation/qemu/test console-media` to test the supplied
+`bcon@tty2` service in a disposable Debian guest without a system config.
+It logs in as a regular user, checks the image transfers and ownership
+boundaries above, saves a screenshot, requests an OSC 52 paste after Ctrl+V,
+verifies the pixels of two RGB frames and checks that a malformed reload
+keeps an explicit restriction. Logout must terminate the image helper.
 
 ## Headless QEMU regression tests
 
@@ -231,7 +241,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `tmux`, `nvim52` | Set the clipboard with OSC 52 through the application and check a real paste. |
 | `link`, `rg`, `delta`, `eza-link` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
 | `tmux-panes` | Switch panes with the tmux prefix, type on each side, check the continuous divider and verify that closing the pane clears it. |
-| `kitty-shm` (separate) | Remove one named RGB image before delivery. Verify the open error, the next frame, ownership cleanup and the cleared screen. |
+| `kitty-shm` | Run the login probe, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
 | `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. |
@@ -271,10 +281,9 @@ tests/automation/qemu/test kms --vkms /path/to/vkms.ko
 tests/automation/qemu/test --only input vt geometry unicode ime kitty sixel
 ```
 
-The default interaction suite keeps remote Kitty transfers disabled.
-`tests/automation/qemu/test --only kitty-shm` enables them in a disposable
-guest. `tests/automation/qemu/check shared` runs this recovery case before
-the stock mpv playback tests.
+The default interaction suite checks shared memory with bcon's default
+permissions. Run `tests/automation/qemu/test --only kitty-shm` for this case
+alone. `tests/automation/qemu/check shared` also runs stock mpv playback tests.
 
 Run `tests/automation/qemu/test --only planes vt` for the direct scanout
 regression. The pinned virtio guest must show the expected pixels, enter
@@ -471,8 +480,8 @@ tests/automation/qemu/compare --term bcon --only av60
 tests/automation/qemu/compare --term bcon kitty --only small60 --repeat 3
 tests/automation/qemu/compare --term bcon --only kittyload play60 small60
 
-# Isolate shared memory playback in a separate disposable guest
-tests/automation/qemu/compare --term bcon --only shm60
+# Compare direct and shared memory playback in the same guest
+tests/automation/qemu/compare --term bcon --only play60 shm60
 
 # Start bcon twice in one guest and time the second launch
 tests/automation/qemu/compare --term bcon --warm --only flood
@@ -559,7 +568,7 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   Rerun without profiling for comparisons.
 - `hd60` and `fullhd60` generate 1280×720 and 1920×1080 YUV input on a
   2048×1152 virtual display. A width mismatch fails the case. Run the
-  shared-memory variants `shmhd60` and `shmfullhd60` in a separate guest.
+  shared-memory variants `shmhd60` and `shmfullhd60` on the same display size.
   Compare the QMP sampling interval with the 16.67 ms frame period before
   interpreting missing counters. Check mpv output drops as well.
 - `av60` supplies five seconds of 48 kHz PCM to mpv's null audio output.
@@ -571,8 +580,7 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   worker restores the mode on exit. The normal tests and bcon itself
   leave the setting alone.
 - `--only shm30` and `--only shm60` add `--vo-kitty-use-shm=yes` to terminal-sized
-  playback at the corresponding frame rate. It enables `security.allow_kitty_remote` only inside the disposable
-  bcon guest and must run separately. Regular tests retain the default policy.
+  playback at the corresponding frame rate with bcon's default settings.
   Compare `kitty_decodes` with the padded frame count. Inspect `kitty_errors`
   and its subset `shm_open_errors` for disappearing shared-memory names.
   mpv can report zero drops even when bcon cannot open every frame.

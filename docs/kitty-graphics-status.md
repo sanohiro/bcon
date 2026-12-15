@@ -14,7 +14,7 @@ Last updated: 2026-12-12
 | Shared memory | `t=s` | Yes | Yes | Yes | Yes |
 | Partial read (size/offset) | `S`, `O` | Yes | Yes | ? | ? |
 
-Direct transfers and private user-staged files work by default in the login console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
+All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](configuration.md#clipboard-and-image-permissions)
 
 ## Actions
 

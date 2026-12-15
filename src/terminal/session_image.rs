@@ -1,5 +1,5 @@
-//! Open a login user's staged Kitty image with that user's filesystem permissions.
-use super::kitty::{self, KittyParams, KittyTransmission};
+//! Open a login user's Kitty image with that user's filesystem permissions.
+use super::kitty::{self, KittyParams};
 use anyhow::{anyhow, ensure, Context, Result};
 use nix::fcntl::{openat, OFlag};
 use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
@@ -8,7 +8,7 @@ use nix::unistd::{Uid, User};
 use std::fs::File;
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
@@ -16,11 +16,88 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const MAX_PATH: usize = 4096;
-// The high bit of the length tags a POSIX shared object. Only those
-// requests have a second phase authorizing cleanup after the read.
-const SHM: u16 = 1 << 15;
+// Two high bits of the request length select the opener. Only temporary
+// files and shared memory need an acknowledgement after the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub(super) enum Source {
+    Staged = 0,
+    File = 1,
+    Temporary = 2,
+    Shared = 3,
+}
 
-fn open_staged(path: &Path) -> Result<File> {
+enum Cleanup {
+    None,
+    Temporary { dir: File, name: std::ffi::OsString },
+    Shared(std::ffi::CString),
+}
+
+impl Cleanup {
+    fn after_read(self, file: &File) -> Result<()> {
+        match self {
+            Self::None => {}
+            Self::Shared(name) => kitty::unlink_if_same(file, &name),
+            Self::Temporary { dir, name } => {
+                use nix::unistd::{unlinkat, UnlinkatFlags};
+                let opened = file.metadata()?;
+                let current = match nix::sys::stat::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_os_str(),
+                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(current) => current,
+                    Err(nix::errno::Errno::ENOENT) => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                };
+                if current.st_dev == opened.dev() && current.st_ino == opened.ino() {
+                    match unlinkat(
+                        Some(dir.as_raw_fd()),
+                        name.as_os_str(),
+                        UnlinkatFlags::NoRemoveDir,
+                    ) {
+                        Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Source {
+    fn open(self, name: &str) -> Result<(File, Cleanup)> {
+        ensure!(
+            !Uid::effective().is_root(),
+            "image opener requires a login user"
+        );
+        match self {
+            Self::Shared => {
+                let (file, key) = kitty::open_owned_shm(name).map_err(anyhow::Error::msg)?;
+                Ok((file, Cleanup::Shared(key)))
+            }
+            Self::File => {
+                // Inspect the inode without opening a device or FIFO. Reopening
+                // the pinned file checks read permission as the session user.
+                let pinned = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_PATH)
+                    .open(name)?;
+                ensure!(
+                    pinned.metadata()?.is_file(),
+                    "expected a regular image file"
+                );
+                let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+                Ok((file, Cleanup::None))
+            }
+            Self::Staged | Self::Temporary => open_staged(Path::new(name), self == Self::Temporary),
+        }
+    }
+}
+
+// Anchor every lookup and the eventual unlink to the approved tree.
+fn open_staged(path: &Path, temporary: bool) -> Result<(File, Cleanup)> {
     let uid = Uid::effective();
     ensure!(!uid.is_root(), "image opener requires a login user");
     let runtime_dir = format!("/run/user/{uid}");
@@ -42,10 +119,12 @@ fn open_staged(path: &Path) -> Result<File> {
             dir = unsafe { File::from_raw_fd(fd) };
         } else {
             let parent = dir.metadata()?;
-            ensure!(
-                parent.uid() == uid.as_raw() && parent.mode() & 0o077 == 0,
-                "expected a private image directory owned by the login user"
-            );
+            if !temporary {
+                ensure!(
+                    parent.uid() == uid.as_raw() && parent.mode() & 0o077 == 0,
+                    "expected a private image directory owned by the login user"
+                );
+            }
             let fd = openat(
                 dir.as_raw_fd(),
                 name,
@@ -58,7 +137,20 @@ fn open_staged(path: &Path) -> Result<File> {
                 meta.uid() == uid.as_raw() && meta.is_file(),
                 "expected a user-owned regular file"
             );
-            return Ok(file);
+            let protected_parent = (parent.uid() == uid.as_raw() || parent.uid() == 0)
+                && (parent.mode() & 0o022 == 0 || parent.mode() & libc::S_ISVTX != 0);
+            let cleanup = if temporary
+                && protected_parent
+                && path.to_string_lossy().contains("tty-graphics-protocol")
+            {
+                Cleanup::Temporary {
+                    dir,
+                    name: name.to_owned(),
+                }
+            } else {
+                Cleanup::None
+            };
+            return Ok((file, cleanup));
         }
     }
     Err(anyhow!("invalid image path"))
@@ -81,6 +173,7 @@ impl SessionImageOpener {
     fn start(uid: Uid) -> Result<Self> {
         ensure!(!uid.is_root(), "no unprivileged login for this pane");
         let user = User::from_uid(uid)?.context("unknown login user")?;
+        let groups = nix::unistd::getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
         let (socket, worker) = UnixStream::pair()?;
         let timeout = Some(Duration::from_secs(1));
         socket.set_read_timeout(timeout)?;
@@ -95,8 +188,8 @@ impl SessionImageOpener {
         crate::utils::isolate_child_fds(&mut cmd)?;
         unsafe {
             cmd.pre_exec(move || {
-                // Private staging files need no supplementary groups.
-                nix::unistd::setgroups(&[])?;
+                nix::unistd::setsid()?;
+                nix::unistd::setgroups(&groups)?;
                 nix::unistd::setgid(user.gid)?;
                 nix::unistd::setuid(uid)?;
                 Ok(())
@@ -109,22 +202,36 @@ impl SessionImageOpener {
         })
     }
 
-    pub fn read(
+    pub(super) fn read(
         slot: &mut Option<Self>,
         login_uid: Option<u32>,
+        source: Source,
         path: &str,
-        params: &mut KittyParams,
+        params: &KittyParams,
         spare: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        let shared = params.transmission == KittyTransmission::SharedMemory;
+    ) -> Result<kitty::DecodedImage> {
+        let shared = source == Source::Shared;
         ensure!(
             !path.is_empty() && path.len() <= MAX_PATH,
             "invalid image path length"
         );
         if !Uid::effective().is_root() {
-            ensure!(!shared, "unexpected shared object");
-            return kitty::read_regular_image(&open_staged(Path::new(path))?, params)
-                .map_err(anyhow::Error::msg);
+            if shared {
+                log::info!(
+                    "Kitty: reading image from shared memory: {}",
+                    path.escape_debug()
+                );
+                return kitty::read_shared_memory(path, params, spare).map_err(anyhow::Error::msg);
+            }
+            if source == Source::File {
+                log::info!("Kitty: reading image from file: {}", path.escape_debug());
+            }
+            let (file, cleanup) = source.open(path)?;
+            let data = kitty::read_regular_image(&file, params)
+                .and_then(|data| kitty::decode_payload(params, data))
+                .map_err(anyhow::Error::msg)?;
+            cleanup.after_read(&file)?;
+            return Ok(data);
         }
         let uid = login_uid.filter(|id| *id != 0).map(Uid::from_raw);
         if slot.as_ref().map(|s| s.uid) != uid {
@@ -135,22 +242,30 @@ impl SessionImageOpener {
             *slot = Some(Self::start(uid)?);
         }
         let helper = slot.as_mut().unwrap();
-        let result = Self::request(&mut helper.socket, helper.uid, path, shared);
+        let result = Self::request(&mut helper.socket, helper.uid, path, source);
         if result.is_err() {
             *slot = None; // Discard a broken or timed-out connection before the next frame.
         }
         let file = result?.context("image is not accessible to the login user")?;
-        if !shared {
-            return kitty::read_regular_image(&file, params).map_err(anyhow::Error::msg);
-        }
-        // Invalid ranges must leave the object intact. Once validated, even
-        // a short read completes the protocol and releases the producer's name.
-        let range = file
-            .metadata()
-            .map_err(|e| e.to_string())
-            .and_then(|meta| kitty::image_range(&meta, params));
-        let valid = range.is_ok();
-        let pixels = range.and_then(|r| kitty::read_shm_pixels(&file, params, r, spare));
+        // Never authorize cleanup for an invalid range. A validated shared
+        // object is released even on a short read. Temporary files require a
+        // successful read and a protocol-specific name.
+        let (valid, pixels) = if shared {
+            let range = file
+                .metadata()
+                .map_err(|e| e.to_string())
+                .and_then(|meta| kitty::image_range(&meta, params));
+            let validated = range.is_ok() && kitty::raw_layout(params);
+            let pixels = range.and_then(|r| kitty::read_shm_pixels(&file, params, r, spare));
+            (validated || pixels.is_ok(), pixels)
+        } else {
+            let pixels = kitty::read_regular_image(&file, params)
+                .and_then(|data| kitty::decode_payload(params, data));
+            if source != Source::Temporary {
+                return pixels.map_err(anyhow::Error::msg);
+            }
+            (pixels.is_ok(), pixels)
+        };
         let socket = &mut slot.as_mut().unwrap().socket;
         let mut ack = [0];
         if let Err(e) = socket
@@ -160,6 +275,7 @@ impl SessionImageOpener {
             *slot = None;
             return Err(e.into());
         }
+        ensure!(ack == [0], "temporary image cleanup failed");
         pixels.map_err(anyhow::Error::msg)
     }
 
@@ -167,10 +283,10 @@ impl SessionImageOpener {
         socket: &mut UnixStream,
         uid: Uid,
         path: &str,
-        shared: bool,
+        source: Source,
     ) -> Result<Option<File>> {
         let mut request = Vec::with_capacity(2 + path.len());
-        let size = path.len() as u16 | if shared { SHM } else { 0 };
+        let size = path.len() as u16 | ((source as u16) << 14);
         request.extend_from_slice(&size.to_be_bytes());
         request.extend_from_slice(path.as_bytes());
         socket.write_all(&request)?;
@@ -200,7 +316,7 @@ impl SessionImageOpener {
         if let Some(file) = &file {
             let meta = file.metadata()?;
             ensure!(
-                meta.uid() == uid.as_raw() && meta.is_file(),
+                meta.is_file() && (source == Source::File || meta.uid() == uid.as_raw()),
                 "unexpected image descriptor"
             );
         }
@@ -228,19 +344,18 @@ fn serve(mut input: impl Read + AsRawFd) -> Result<()> {
         }
         input.read_exact(&mut length[1..])?;
         let header = u16::from_be_bytes(length);
-        let shared = header & SHM != 0;
-        let size = (header & !SHM) as usize;
+        let source = match header >> 14 {
+            0 => Source::Staged,
+            1 => Source::File,
+            2 => Source::Temporary,
+            _ => Source::Shared,
+        };
+        let size = (header & 0x3fff) as usize;
         ensure!(size > 0 && size <= path.len(), "invalid image path length");
         input.read_exact(&mut path[..size])?;
-        let file = std::str::from_utf8(&path[..size]).ok().and_then(|name| {
-            if shared {
-                kitty::open_owned_shm(name)
-                    .ok()
-                    .map(|(file, key)| (file, Some(key)))
-            } else {
-                open_staged(Path::new(name)).ok().map(|file| (file, None))
-            }
-        });
+        let file = std::str::from_utf8(&path[..size])
+            .ok()
+            .and_then(|name| source.open(name).ok());
         let iov = [IoSlice::new(&[0])];
         if let Some((file, key)) = file {
             sendmsg::<()>(
@@ -250,13 +365,12 @@ fn serve(mut input: impl Read + AsRawFd) -> Result<()> {
                 MsgFlags::MSG_NOSIGNAL,
                 None,
             )?;
-            if let Some(key) = key {
+            if matches!(source, Source::Temporary | Source::Shared) {
                 let mut cleanup = [0];
                 input.read_exact(&mut cleanup)?;
-                if cleanup == [1] {
-                    kitty::unlink_if_same(&file, &key);
-                }
-                sendmsg::<()>(fd, &iov, &[], MsgFlags::MSG_NOSIGNAL, None)?;
+                let failed = cleanup == [1] && key.after_read(&file).is_err();
+                let ack = [u8::from(failed)];
+                sendmsg::<()>(fd, &[IoSlice::new(&ack)], &[], MsgFlags::MSG_NOSIGNAL, None)?;
             }
         } else {
             sendmsg::<()>(fd, &iov, &[], MsgFlags::MSG_NOSIGNAL, None)?;
@@ -284,8 +398,9 @@ mod tests {
         let original = tempfile::NamedTempFile::new_in("/dev/shm").unwrap();
         let path = original.path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        let request =
-            |socket: &mut UnixStream| SessionImageOpener::request(socket, uid, name, true).unwrap();
+        let request = |socket: &mut UnixStream| {
+            SessionImageOpener::request(socket, uid, name, Source::Shared).unwrap()
+        };
         let finish = |socket: &mut UnixStream, valid: bool| {
             socket.write_all(&[u8::from(valid)]).unwrap();
             let mut ack = [1];
@@ -320,25 +435,57 @@ mod tests {
     }
 
     #[test]
-    fn private_staging_directory_is_required_for_default_file_transfers() {
+    fn temporary_cleanup_keeps_unmarked_files_and_replacements() {
+        if Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        for name in ["ordinary", "tty-graphics-protocol-test"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"old").unwrap();
+            let (file, cleanup) = open_staged(&path, true).unwrap();
+            if name == "ordinary" {
+                cleanup.after_read(&file).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            } else {
+                std::fs::rename(&path, dir.path().join("original")).unwrap();
+                std::fs::write(&path, b"new").unwrap();
+                cleanup.after_read(&file).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            }
+        }
+        let removed = dir.path().join("tty-graphics-protocol-removed");
+        std::fs::write(&removed, b"RGB").unwrap();
+        let (file, cleanup) = open_staged(&removed, true).unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        cleanup.after_read(&file).unwrap();
+        let link = dir.path().join("tty-graphics-protocol-link");
+        symlink(dir.path().join("ordinary"), &link).unwrap();
+        assert!(open_staged(&link, true).is_err());
+        assert!(Source::File.open("/dev/null").is_err());
+    }
+
+    #[test]
+    fn private_staging_directory_is_required_for_restricted_file_transfers() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let path = temp.path().join("frame");
         std::fs::write(&path, b"test image").unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         if Uid::effective().is_root() {
-            assert!(open_staged(&path).is_err());
+            assert!(open_staged(&path, false).is_err());
             return;
         }
         let mut contents = String::new();
-        open_staged(&path)
+        open_staged(&path, false)
             .unwrap()
+            .0
             .read_to_string(&mut contents)
             .unwrap();
         assert_eq!(contents, "test image");
         let alias = temp.path().join("alias");
         symlink(&path, &alias).unwrap();
-        assert!(open_staged(&alias).is_err());
+        assert!(open_staged(&alias, false).is_err());
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open_staged(&path).is_err());
+        assert!(open_staged(&path, false).is_err());
     }
 }

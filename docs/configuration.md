@@ -20,6 +20,8 @@ semantics). Any field a user does not set falls through to the site
 default, then to the built-in default — partial user configs are valid
 and recommended.
 
+If a reload fails, bcon keeps the last working configuration. If a configuration file is invalid at startup, bcon applies `allow_kitty_remote = false` to avoid overriding an explicit restriction. With no configuration file, the normal defaults apply.
+
 ## Generating a Config File: `--init-config`
 
 `--init-config` takes an optional comma-separated argument. The first
@@ -70,31 +72,29 @@ BCON_CONFIG=~/foo.toml bcon              # load it exclusively
 
 ## Clipboard and image permissions
 
-For the packaged service, use `/etc/bcon/config.toml`. For a personal session, use `~/.config/bcon/config.toml`. Both settings default to `false`.
+Regular users can run casty and mpv without changing bcon settings. Press Ctrl+V to paste in casty. Ctrl+Shift+V is the default shortcut to paste through bcon itself.
+
+| Session | Kitty image transfers |
+|---|---|
+| Regular user signed in after systemd or root started bcon | Direct, file, temporary file and shared memory. Each pane opens files as its signed-in user. |
+| Regular user started bcon | All four modes run as that user. |
+| App running on another machine via SSH from bcon | Use direct transfer. The remote machine has its own files and shared memory. |
+| Login prompt or root login | Direct only. Terminal output cannot open files as root. |
+
+These are the defaults. To override them, edit `/etc/bcon/config.toml` for the service or `~/.config/bcon/config.toml` for a personal session. An existing `allow_kitty_remote = false` still applies after an upgrade. Remove that line to use the new default.
 
 ```toml
 [security]
+allow_kitty_remote = true
 allow_clipboard_read = false
-allow_kitty_remote = false
 ```
 
-- **Clipboard.** Apps can copy with OSC 52. Press Ctrl+V in an app such as casty to let it read the clipboard for that paste. Ctrl+Shift+V pastes through bcon. Enable `allow_clipboard_read` to allow queries at any time, including from applications over SSH.
-- **Image transfer.** Direct transfers and Kitty file transfers (`t=f`) from a private directory owned by the logged-in user work by default, including in the systemd login console. The directory must be under `/tmp`, `/dev/shm`, or `/run/user/<uid>`. Use inline transfer when the terminal cannot access the client’s files, such as over SSH. Unprivileged bcon sessions can enable `allow_kitty_remote` for other file paths, temporary-file deletion, and shared memory.
+- Set `allow_kitty_remote` to `false` to allow only direct transfers and files staged in a private directory owned by the user under `/tmp`, `/dev/shm` or `/run/user/<uid>`. Consider this for untrusted sessions. Terminal output, even from an SSH server, can request local file reads and removal of shared memory or temporary files after transfer.
+- Set `allow_clipboard_read` to `true` to let apps read the clipboard via OSC 52 at any time, even over SSH. By default, apps can copy text and Ctrl+V authorizes a read for that paste in the receiving pane.
 
-With `allow_kitty_remote = true`, local `mpv --vo=kitty --vo-kitty-use-shm=yes VIDEO`
-can use POSIX shared memory (`t=s`). On the systemd console, set this in
-`/etc/bcon/config.toml`. A helper opens and unlinks objects as the pane's
-logged-in user. Root logins and unauthenticated panes cannot use this
-transfer. The console still restricts file paths and rejects temporary-file
-deletion. Only enable this on trusted systems. Terminal output, including
-output from SSH, can request reads and deletion of shared objects belonging
-to the session user. Direct `mpv --vo=kitty VIDEO` needs no opt-in.
+Files and shared objects must be regular files of at most 256 MiB. Raw pixels must match the dimensions and format after decompression. Use `O` and `S` to select a range. Ordinary files (`t=f`) are kept. Shared objects (`t=s`) must belong to the user and are unlinked after reading. Only user-owned temporary files (`t=t`) under the directories above with `tty-graphics-protocol` in the path are eligible for removal.
 
-Files and shared objects
-must be regular files of at most 256 MiB. For raw pixels, the selected
-range must match the dimensions and format after decompression. Use
-`O` and `S` to select a single image within a larger object. mpv 0.40.0
-can reuse a name before bcon opens it, so playback may miss frames.
+File transfers run in the background. The requesting pane waits up to five seconds to preserve output order. Up to eight file reads can run at once across all panes.
 
 ## Japanese input startup
 
