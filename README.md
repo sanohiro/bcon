@@ -11,7 +11,7 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 - **GPU-rendered text** — OpenGL ES via DRM/KMS for sharp, smooth rendering
 - **Sixel & Kitty graphics** — display images directly in your terminal
 - **Built-in panes & tabs** — no tmux needed, no graphics passthrough issues
-- **Japanese input** — fcitx5 integration via D-Bus, works on bare console
+- **Japanese input** — use Fcitx5 on the Linux console
 
 ![bcon — Claude Code, yazi with image preview, and vim running in split panes on Linux TTY](demo/screenshot-split-panes.png)
 
@@ -52,8 +52,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ## Features
 
 ### Rendering
-- **GPU Rendering**: OpenGL ES via DRM/KMS + EGL + GBM
-- **Sharp Text**: Pixel-aligned glyph rendering
+- **GPU rendering** keeps text sharp and scrolling smooth.
 - **True Color**: Full 24-bit color support
 - **Ligatures**: Font ligature support (requires a ligature font — see [Recommended Fonts](docs/configuration.md#recommended-fonts))
 - **Emoji**: Color emoji rendering (Noto Color Emoji, COLRv1)
@@ -80,15 +79,14 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Notifications**: OSC 9 (iTerm2) and OSC 99 (Kitty) desktop notification protocols with toast overlay and progress bar
 
 ### Input
-- **Keyboard**: Full keyboard support via evdev + xkbcommon
+- **Keyboard** settings let you change the layout and remap keys such as Caps Lock.
 - **Kitty Keyboard Protocol**: Progressive enhancement for Neovim, Helix, and other modern TUI apps
-- **Japanese Input**: fcitx5 integration via D-Bus
-- **IME Auto-disable**: Automatically disable IME for vim/emacs/etc.
+- **[Japanese input](docs/configuration.md#japanese-input)** with Fcitx5.
 - **Key Repeat**: Configurable key repeat delay/rate
 
 ### Split Panes & Tabs
-- **Split Panes**: Horizontal and vertical split with binary tree layout
-- **Pane Navigation**: Move focus between panes (arrow keys or hjkl in vim preset)
+- **Split panes** to the right with `Ctrl+Shift+Enter` or below with `Ctrl+Shift+D`.
+- **Move between panes** with `Ctrl+Shift+Arrow`. See [shortcuts by preset](docs/keybinds.md).
 - **Pane Resize**: Adjust split ratios with keyboard shortcuts
 - **Pane Zoom**: Toggle zoom to expand active pane to full screen
 - **Tabs**: Multiple tabs with tab bar display

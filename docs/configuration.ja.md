@@ -14,96 +14,71 @@
 
 ## 設定ファイルの生成: `--init-config`
 
-`--init-config` はオプションのカンマ区切り引数を取ります。最初のトークン
-が `system`、`user`、`/` または `~/` で始まるパスのいずれかであれば、
-それが書き込み先になります。残りのトークンはプリセット名として扱われます。
+- システム設定を作成するには `sudo bcon --init-config=system` を実行します。
+- ユーザー設定を作成するには `bcon --init-config=user` を実行します。
 
-### 書き込み先
-
-| 形式 | 書き込み先 |
-|---|---|
-| `bcon --init-config=system` | `/etc/bcon/config.toml` |
-| `bcon --init-config=user` | `~/.config/bcon/config.toml` |
-| `bcon --init-config=/tmp/x.toml` | `/tmp/x.toml` (読み込みは `BCON_CONFIG` 参照、後述) |
-| `bcon --init-config=~/foo.toml` | `$HOME/foo.toml` (tilde 展開、読み込みは `BCON_CONFIG` 参照、後述) |
-
-`system` トークン使用時は `/etc/bcon/` への書き込み権限が必要なので
-`sudo` で実行してください。
-
-### コマンド実行例
-
-```bash
-sudo bcon --init-config=system,default
-bcon --init-config=user,vim,jp
-```
-
-## 単一ファイルバイパス: `BCON_CONFIG`
-
-環境変数 `BCON_CONFIG` にパスを設定し、そのファイルが存在する場合、
-**そのファイルのみが読み込まれます** ─ `/etc/` と `~/.config/` の
-レイヤーはスキップされ、マージは行われません。
-
-主な用途は 2 つ:
-
-1. **任意パスで生成したアドホック設定の読み込み**。
-   `--init-config=/tmp/x.toml` や `--init-config=~/foo.toml` で生成
-   したファイルは XDG 標準パス外なので、通常起動時には読み込まれません。
-   `BCON_CONFIG` がそれら任意パス書き込みと実行時読み込みを橋渡しします。
-2. **デバッグ**。`BCON_CONFIG=/dev/null bcon` は何もファイルを読まず
-   組み込みデフォルトのみで起動するので、`/etc/bcon/` や `~/.config/bcon/`
-   を触らずに baseline 比較ができます。
-
-例:
-
-```bash
-bcon --init-config=~/foo.toml,vim       # ファイル生成
-BCON_CONFIG=~/foo.toml bcon              # そのファイルだけを読み込み起動
-```
-
-## クリップボードと画像転送の権限
-
-一般ユーザーなら、casty や mpv のために bcon の設定を変更する必要はありません。casty では Ctrl+V で貼り付けられます。bcon から直接貼り付ける既定キーは Ctrl+Shift+V です。
-
-| 利用環境 | Kitty の画像転送 |
-|---|---|
-| systemd サービスまたは root で起動し、一般ユーザーでログイン | 直接・ファイル・一時ファイル・共有メモリ。ペインごとにログインユーザーの権限でファイルを開きます。 |
-| 一般ユーザーで bcon を起動 | 同じ 4 方式を起動ユーザーの権限で使えます。 |
-| bcon から SSH 接続し、接続先でアプリを実行 | 接続先のファイルや共有メモリを共有しないため、直接転送を使います。 |
-| ログイン前または root でログイン | 直接転送のみ。端末出力から root 権限でファイルを開くことはできません。 |
-
-既定値は次のとおりです。サービスでは `/etc/bcon/config.toml`、一般ユーザーの手動起動では `~/.config/bcon/config.toml` で変更できます。旧設定の `allow_kitty_remote = false` は更新後も有効です。既定の動作に戻すには、その行を削除してください。
-
-```toml
-[security]
-allow_kitty_remote = true
-allow_clipboard_read = false
-```
-
-- `allow_kitty_remote` を `false` にすると、直接転送と、`/tmp`、`/dev/shm`、`/run/user/<uid>` 以下にある本人専用のディレクトリからのファイル転送だけを許可します。SSH 先を含む端末出力からも、ローカルファイルの読み取りや転送後の共有メモリ・一時ファイルの削除を要求できるため、接続先を信頼できない場合に使えます。
-
-  起動時に設定ファイルの読み込みに失敗すると、画像転送は `allow_kitty_remote = false` と同じ制限を受けます。設定ファイルがない場合は通常の既定値を使います。
-- `allow_clipboard_read` を `true` にすると、SSH 先も含めてキー操作なしで OSC 52 による読み取りが可能になります。既定ではアプリからのコピーを許可し、Ctrl+V を送ったペインでその貼り付けに必要な読み取りを許可します。
-
-ファイルと共有メモリの上限は 256 MiB です。生の画素データは展開後のサイズが画像の寸法と形式に一致する必要があります。`O` と `S` で対象範囲を指定できます。通常のファイル（`t=f`）は削除しません。共有メモリ（`t=s`）は本人所有のものだけを開き、読み取り後に削除します。一時ファイル（`t=t`）の削除は上記の一時ディレクトリ内で、パスに `tty-graphics-protocol` を含む本人所有のファイルに限ります。
-
-画像ファイルの読み込み中は、出力順を保つために要求元のペインだけが最大5秒待ちます。全ペインで同時に読み込めるファイルは8件までです。
-
-## 日本語入力の起動
-
-IME が有効な場合、bcon は接続後に fcitx5 の現在の入力グループをバックグラウンドで
-確認します。Mozc が含まれていれば、初回入力時の待ち時間を減らすために設定の
-読み取りを要求し、先読みを促します。共有の fcitx5 が CPU やメモリを使い始める
-時期が早まる場合があります。選択中の入力方式や設定は変わりません。
-グループ情報を取得できない場合は fcitx5 に読み込みを任せます。
+既存のファイルを上書きする前に確認が表示されます。
 
 ## 利用可能なプリセット
 
+コマンドの末尾にプリセットを追加できます。たとえば、システム設定で Vim 風のキー操作と日本語入力を使うには `sudo bcon --init-config=system,vim,jp` を実行します。
+
 | プリセット | 説明 |
-|-----------|------|
-| `default` | 標準キーバインド (Ctrl+Shift+C/V など) |
-| `vim` | Vim ライクスクロール (Ctrl+Shift+U/D) |
-| `emacs` | Emacs ライクスクロール (Alt+Shift+V/N) |
-| `japanese` / `jp` | CJK フォント + IME 自動無効化 |
+|---|---|
+| `default`（省略可） | 標準のキー操作（コピーは Ctrl+Shift+C、貼り付けは Ctrl+Shift+V） |
+| `vim` | Ctrl+Shift+U/D でスクロール |
+| `emacs` | Alt+Shift+V/N でスクロール |
+| `japanese` / `jp` | 日本語入力を有効にする（[Fcitx5 の設定](installation.ja.md#japanese-input)が必要） |
+
+## 別の設定を試す
+
+普段の設定を変えずに試すには、別のファイルを作成し、起動時に `BCON_CONFIG` で指定します。保存先は絶対パスか `~/` で指定できます。
+
+```bash
+bcon --init-config=~/test.toml,vim
+BCON_CONFIG="$HOME/test.toml" bcon
+```
+
+指定したファイルを読み込める場合、そのファイルだけを使います。既定値だけで試すには `BCON_CONFIG=/dev/null bcon` を実行します。
+
+## クリップボードと画像転送の権限
+
+**casty や mpv は既定の設定で使えます。** systemd で bcon を起動しても、一般ユーザーでログインすれば共有メモリを使えます。
+
+### コピーと貼り付け
+
+- **bcon** では、選択した文字を `Ctrl+Shift+C` でコピーし、`Ctrl+Shift+V` で貼り付けます。
+- **casty** では `Ctrl+V` で貼り付けます。`allow_clipboard_read` は `false` のままで使えます。
+
+ログイン後に開いたペインやタブの間でもコピーできます。ログインし直すとクリップボードは空になります。
+
+### Kitty の画像転送
+
+| アプリの実行環境 | 使える転送方法 |
+|---|---|
+| 手元のマシンで一般ユーザーとして実行 | 直接転送、ファイル、一時ファイル、共有メモリ |
+| SSH 接続先 | 直接転送（接続先のファイルや共有メモリは使えません） |
+| ログイン前、または root でログイン | 直接転送のみ |
+
+[mpv の実行例](../README.ja.md#mpv-で動画を再生) · [転送サイズの上限とファイルの扱い](kitty-graphics-status.ja.md#転送モード)
+
+### 権限を変更する場合
+
+`config.toml` の `[security]` で変更できます。
+
+| 設定 | 既定値 | 変更するとどうなるか |
+|---|---|---|
+| `allow_clipboard_read` | `false` | `true` にすると、SSH 接続先のアプリも貼り付け操作なしでクリップボードを読めます。 |
+| `allow_kitty_remote` | `true` | `false` にすると、直接転送と本人専用の一時ディレクトリからのファイル転送だけを許可します。共有メモリは使えません。 |
+
+**SSH 接続時の注意**　既定では、接続先のアプリも bcon に手元のファイルを画像として読み込むよう要求できます。転送後に一時ファイルや共有メモリを削除する場合もあります。いずれも手元のログインユーザーの権限で行います。
+
+**共有メモリが使えないとき**は、以前の設定に `allow_kitty_remote = false` が残っていないか、起動時に設定の読み込みエラーが出ていないかを確認してください。
+
+## 日本語入力
+
+[Fcitx5 を設定](installation.ja.md#japanese-input)し、`[terminal]` に `ime = true` を指定します。`jp` プリセットでは設定済みです。
+日本語と英数字の切替には Fcitx5 の切替キー（通常は `Ctrl+Space`）を使います。
 
 ## 設定ファイル例
 
@@ -128,7 +103,7 @@ select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
-ime_disabled_apps = ["vim", "nvim", "emacs", "less", "man"]
+# ime = true                 # 日本語入力を使う場合
 
 [keyboard]
 repeat_delay = 400           # キーリピート遅延 (ms)
@@ -157,7 +132,7 @@ screenshot_dir = "~/Pictures"
 clipboard_file = ""          # 既定はメモリに保存
 ```
 
-ログイン済みのペインから開いた分割ペインやタブはクリップボードを共有します。新しいログインは空のクリップボードで始まります。一般ユーザーで実行する場合は `paths.clipboard_file` に本人だけが読み書きできるファイルを指定できます。
+一般ユーザーで実行する場合は `paths.clipboard_file` に本人だけが読み書きできるファイルを指定できます。
 
 スクリーンショットは権限 0600 で保存します。root サービスでは、開いている全ペインと表示中の通知が同じ一般ユーザーに属するときに撮影できます。保存処理はそのユーザーの権限で実行し、`~` はそのホームを指します。保存先のディレクトリは事前に作成してください。
 

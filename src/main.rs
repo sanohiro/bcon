@@ -966,44 +966,31 @@ OPTIONS:
     -f, --force             Overwrite config file without confirmation
     --test-shaper           Test font shaping (debug mode)
 
-CONFIG INITIALIZATION (--init-config):
-    Takes an optional comma-separated ARG. The first token, if it is
-    "system", "user", or a path starting with '/' or '~/', selects the
-    destination. Remaining tokens are preset names.
+CONFIG FILES:
+    ~/.config/bcon/config.toml    User settings (the bundled service runs as root)
+    /etc/bcon/config.toml         System settings
 
-    Targets:
-      user         ~/.config/bcon/config.toml (XDG, default when omitted)
-      system       /etc/bcon/config.toml (root required to write)
-      <abs path>   absolute path or '~/'-prefixed path
+    User settings take priority over system settings, then built-in defaults.
+    To try a separate file, set BCON_CONFIG to its path.
 
-    Presets (combine with comma):
-      default      Standard keybinds (Ctrl+Shift+C/V, etc.)
-      vim          Vim-like scroll (Ctrl+Shift+U/D)
-      emacs        Emacs-like scroll (Alt+Shift+V/N)
-      japanese     CJK fonts + IME auto-disable (alias: jp)
+CONFIG INITIALIZATION:
+    --init-config[=TARGET[,PRESET...]]
+    TARGET is user (default), system, or a path starting with / or ~/.
 
-ENV:
-    BCON_CONFIG    Absolute path to a single config file. When set and the
-                   file exists, bcon loads only that file (the layered
-                   /etc and ~/.config merge is bypassed). For debug/test.
+    Presets:
+      default      Standard shortcuts (Ctrl+Shift+C/V for copy and paste)
+      vim          Scroll with Ctrl+Shift+U/D
+      emacs        Scroll with Alt+Shift+V/N
+      japanese     Enable Japanese input with Fcitx5 (alias: jp)
 
 EXAMPLES:
-    bcon                                     Run bcon (requires TTY, not X/Wayland)
-    sudo bcon                                Run with root (required for DRM)
-    sudo bcon --init-config=system           Generate /etc/bcon/config.toml
-    sudo bcon --init-config=system,vim,jp    System config + vim + japanese
-    bcon --init-config=user                  Generate ~/.config/bcon/config.toml
-    bcon --init-config=user,vim,jp           User config + vim + japanese
-    bcon --init-config=/tmp/x.toml,vim       Arbitrary path (load via BCON_CONFIG)
-    bcon --init-config=~/foo.toml,vim        Tilde-expanded path (load via BCON_CONFIG)
-    bcon --init-config=user,vim --force      Overwrite existing config
-
-CONFIG FILES (layered XDG merge):
-    1. /etc/bcon/config.toml         (site default, package-installed)
-    2. ~/.config/bcon/config.toml    (user override, wins on overlapping keys)
-
-    Tables merge recursively; arrays and scalars replace wholesale.
-    Built-in defaults underlie both layers and fill any gaps.
+    bcon                                     Start on a text console
+    sudo bcon --init-config=system           Create the system config
+    sudo bcon --init-config=system,vim,jp    Use Vim shortcuts and Japanese input
+    bcon --init-config=user                  Create your user config
+    bcon --init-config=user,vim --force      Replace your config without prompting
+    bcon --init-config=~/test.toml,vim       Create a separate config
+    BCON_CONFIG="$HOME/test.toml" bcon       Start with that file only
 
 For more information, see: https://github.com/sanohiro/bcon
 "#,
@@ -1525,11 +1512,6 @@ fn main() -> Result<()> {
                 targets: user, system, or a path starting with / or ~/", config::INIT_PRESETS.join(", "));
         }
 
-        let target_display = match &target {
-            config::WriteTarget::User => "user (~/.config/bcon/config.toml)".to_string(),
-            config::WriteTarget::System => "system (/etc/bcon/config.toml)".to_string(),
-            config::WriteTarget::Path(p) => format!("path ({})", p.display()),
-        };
         let preset_display = if preset_strs.is_empty() {
             "default".to_string()
         } else {
@@ -1557,40 +1539,16 @@ fn main() -> Result<()> {
             }
         }
 
-        // Check if Nerd Font is installed (for yazi, lsd icons)
-        let nerd_font_found = config::detect_nerd_font_path().is_some();
-
-        if !nerd_font_found {
-            println!("Tip: For icon display (yazi, lsd, etc.), install Nerd Font first:");
-            println!();
-            println!("  sudo apt install fontconfig curl  # if not installed");
-            println!("  mkdir -p ~/.local/share/fonts");
-            println!("  cd ~/.local/share/fonts");
-            println!("  curl -OL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Hack.tar.xz");
-            println!("  tar xf Hack.tar.xz && rm Hack.tar.xz");
-            println!("  fc-cache -fv");
-            println!();
-            println!("Then re-run --init-config to auto-detect the font.");
-            println!();
-        }
-
         match config::Config::write_config_with_preset(&target, &preset_strs, force) {
             Ok(path) => {
-                println!("Config file generated:");
-                println!("  Target:  {target_display}");
-                println!("  Presets: {preset_display}");
-                println!("  Path:    {}", path.display());
-                if nerd_font_found {
-                    println!("  Nerd Font: detected (symbols configured)");
+                println!("Config file generated: {}", path.display());
+                println!("Presets: {preset_display}");
+                if config::detect_nerd_font_path().is_none() {
+                    println!("Tip: If icons are missing, install a Nerd Font.");
                 }
-                println!();
-                println!("Usage forms (first comma-token decides target):");
-                println!("  sudo bcon --init-config=system           -> /etc/bcon/config.toml");
-                println!("  bcon --init-config=user,vim,jp           -> ~/.config/bcon/config.toml + vim + japanese");
-                println!("  bcon --init-config=/tmp/x.toml,vim       -> /tmp/x.toml + vim (load via BCON_CONFIG)");
-                println!("  bcon --init-config=~/foo.toml,vim        -> $HOME/foo.toml + vim (load via BCON_CONFIG)");
-                println!();
-                println!("Available presets: default, vim, emacs, japanese (alias: jp)");
+                if matches!(target, config::WriteTarget::Path(_)) {
+                    println!("To use this file, set BCON_CONFIG to its path before starting bcon.");
+                }
                 return Ok(());
             }
             Err(e) => {

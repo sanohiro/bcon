@@ -8,9 +8,10 @@ English | **[Japanese](keybinds.ja.md)**
 |--------|---------|-----|-------|-------------|
 | Copy | `Ctrl+Shift+C` | same | `Ctrl+Shift+W` | Copy selection to clipboard |
 | Paste | `Ctrl+Shift+V` | same | `Ctrl+Shift+Y` | Paste from clipboard |
-| Screenshot | `PrintScreen` | same | same | Save screenshot as PNG |
+| Screenshot | `PrintScreen` or `Ctrl+Shift+S` | same | `PrintScreen` | Save screenshot as PNG |
 | Search | `Ctrl+Shift+F` | same | `Ctrl+Shift+S` | Search in scrollback |
 | Copy Mode | `Ctrl+Shift+Space` | same | `Ctrl+Shift+M` | Enter vim-like copy mode |
+| IME | `Ctrl+Shift+J` | `Ctrl+Shift+I` | `Ctrl+Shift+J` | Toggle bcon’s Fcitx5 integration |
 | Font + | `Ctrl+Plus` | same | same | Increase font size |
 | Font - | `Ctrl+Minus` | same | same | Decrease font size |
 | Font Reset | `Ctrl+0` | same | same | Reset font size |
@@ -26,8 +27,8 @@ English | **[Japanese](keybinds.ja.md)**
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
 | Close Tab | `Ctrl+Shift+Q` | same | same | Close active tab |
-| Next Tab | `Ctrl+Shift+PageDown` | same | same | Switch to next tab |
-| Prev Tab | `Ctrl+Shift+PageUp` | same | same | Switch to previous tab |
+| Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
+| Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
 
 ## Monitor shortcuts
 
@@ -63,19 +64,15 @@ select_left = []
 
 ## Mouse controls
 
-Applications that enable mouse tracking receive both side buttons and decide what each click does. For example, a browser can use them for Back and Forward. Tilt the wheel or slide two fingers sideways on a touchpad to scroll horizontally. A three-finger horizontal swipe switches bcon tabs.
-
-Hold `Shift` and drag with the left button to select text while an application is tracking the mouse. `Shift+Middle click` pastes.
-
-In SGR mouse reports, the side buttons use codes `128` and `129`, with `M` for a press and `m` for a release. Horizontal scroll steps use `66` (left) and `67` (right), each with a single `M`. These codes apply to both cell coordinates (mode `1006`) and pixel coordinates (mode `1016`).
+- Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse.
+- Tilt the wheel or slide two fingers sideways on a touchpad to scroll horizontally.
+- Swipe left or right with three fingers to switch bcon tabs.
+- Side buttons depend on the application. For example, a browser can use them for Back and Forward.
 
 ## Numeric keypad
 
-With NumLock off, keypad arrows, Home, End, PageUp, PageDown, Insert, and Delete
-work like the dedicated navigation keys, including bcon keybinds. With NumLock
-on, the keypad continues to enter digits. No extra configuration is required.
-The keysym selected by your XKB layout determines the behavior; some layouts
-make Shift temporarily reverse NumLock.
+Turn NumLock on to type digits or off to use the navigation keys. For example, `Ctrl+PageDown` on the keypad switches to the next tab with NumLock off.
+On some keyboard layouts, holding Shift temporarily reverses NumLock.
 
 ## Custom Keybinds
 
