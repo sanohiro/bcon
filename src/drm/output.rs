@@ -99,17 +99,24 @@ fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool)
 pub struct RestoreTarget {
     connector: drm::control::connector::Handle,
     mode: Option<Mode>,
+    pub safe: bool,
 }
 
 impl RestoreTarget {
-    pub fn new(config: &DisplayConfig) -> Self {
+    pub fn new(config: &DisplayConfig, safe: bool) -> Self {
         Self {
             connector: config.connector_handle,
             mode: Some(config.mode),
+            safe,
         }
     }
 
+    pub fn forget_mode(&mut self) {
+        self.mode = None;
+    }
+
     pub fn disconnected(&mut self, changes: &super::hotplug::ConnectorChanges) -> bool {
+        if changes.mode_changed.contains(&self.connector) { self.forget_mode(); }
         if changes
             .disconnected
             .iter()
@@ -158,9 +165,13 @@ pub fn candidates(
     }
     let mut out = Vec::new();
     for (handle, conn) in connected {
-        let Ok(route) = device.find_output_route(&conn, Some(active.crtc_handle)) else {
+        let Ok(mut route) = device.find_output_route(&conn, Some(active.crtc_handle)) else {
             continue;
         };
+        if request == Request::Restore && previous.is_some_and(|p| p.mode.is_none()) {
+            // A reconnected port can still report the old CRTC's timing.
+            route.1 = route.1.filter(|m| conn.modes().contains(m));
+        }
         let current = route.1;
         let Ok(mut config) = DisplayConfig::routed(device, handle, &conn, resolution, route) else {
             continue;
@@ -219,13 +230,16 @@ impl Output<'_> {
         safe: bool,
         draw: impl FnOnce(),
     ) -> Result<()> {
-        if !self.saved.iter().any(|s| s.handle() == next.crtc_handle) {
-            self.saved.push(SavedCrtc::save(self.device, next)?);
-        }
+        self.egl.check_window()?;
+        let saved = if self.saved.iter().any(|s| s.handle() == next.crtc_handle) {
+            None
+        } else {
+            Some(SavedCrtc::save(self.device, next)?)
+        };
         let surface = gpu::GbmSurface::new(self.gbm.device(), next.width, next.height)?;
         let gl = self.renderer.gl();
         let trial = gpu::Fbo::new(gl, next.width, next.height)?;
-        let result = self.egl.try_window(&surface, |egl| {
+        let result = self.egl.try_window(surface, |egl, surface| {
             gpu::Fbo::unbind(gl);
             self.renderer
                 .set_viewport(0, 0, next.width as i32, next.height as i32);
@@ -251,7 +265,8 @@ impl Output<'_> {
             );
             return Err(e);
         }
-        *self.surface = surface;
+        *self.surface = result?;
+        self.saved.extend(saved);
         info!(
             "Display active {:?} {}x{} @ {}Hz (rotation {}, safe={safe})",
             next.connector_handle,

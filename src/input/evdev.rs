@@ -8,7 +8,7 @@
 use anyhow::{anyhow, Result};
 use input::event::device::DeviceEvent;
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
-use input::event::pointer::{Axis, ButtonState, PointerScrollEvent};
+use input::event::pointer::{Axis, ButtonState, PointerEventTrait, PointerScrollEvent};
 use input::event::gesture::{
     GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GesturePinchEventTrait, GestureSwipeEvent,
     GesturePinchEvent,
@@ -347,6 +347,10 @@ pub struct EvdevKeyboard {
     rotation: u32,
 }
 
+fn stale_display_press(key: &RawKeyEvent, since: u64) -> bool {
+    key.is_press && key.time_usec < since && check_vt_switch(key).is_none()
+}
+
 impl EvdevKeyboard {
     /// Initialize evdev input
     ///
@@ -675,7 +679,12 @@ impl EvdevKeyboard {
     ///
     /// Keyboard: Return `RawKeyEvent` (for input via IME)
     /// Mouse: Return `MouseEvent` (for selection and scrolling)
-    pub fn process_raw_events(&mut self, events: &mut std::collections::VecDeque<InputEvent>) {
+    pub fn process_raw_events(
+        &mut self,
+        events: &mut std::collections::VecDeque<InputEvent>,
+        since: u64,
+        preview: bool,
+    ) {
         if let Err(e) = self.input.dispatch() {
             self.display_keys.reset();
             warn!("libinput dispatch error: {}", e);
@@ -726,8 +735,15 @@ impl EvdevKeyboard {
                             mods_alt: false,
                         };
                         apply_current_mods(&mut raw_event, &self.mods);
-                        // Consume reserved keys before repeat generation and IME queuing.
-                        if self.display_keys.event(&raw_event, Instant::now()) {
+                        // Update XKB even for discarded input. Never arm a repeat
+                        // or a shortcut from an old press queued across a modeset.
+                        if stale_display_press(&raw_event, since) {
+                            continue;
+                        }
+                        let prompt_key = preview && raw_event.is_press
+                            && matches!(evdev_code, 1 | 88)
+                            && !raw_event.mods_ctrl && !raw_event.mods_shift && !raw_event.mods_alt;
+                        if !prompt_key && self.display_keys.event(&raw_event, Instant::now()) {
                             self.repeating = None;
                             continue;
                         }
@@ -759,6 +775,7 @@ impl EvdevKeyboard {
                     }
                 }
                 Event::Pointer(ptr_event) => {
+                    if ptr_event.time_usec() < since { continue; }
                     match ptr_event {
                         PointerEvent::Motion(m) => {
                             // Accumulate relative movement with speed multiplier.
@@ -829,6 +846,7 @@ impl EvdevKeyboard {
                     }
                 }
                 Event::Gesture(gesture_event) => {
+                    if gesture_event.time_usec() < since { continue; }
                     match gesture_event {
                         GestureEvent::Swipe(swipe) => match swipe {
                             GestureSwipeEvent::Begin(b) => {
@@ -939,6 +957,11 @@ impl EvdevKeyboard {
             }
         }
 
+    }
+
+    pub fn mouse_modifiers(&self) -> (bool, bool) {
+        let (shift, ctrl, _) = self.mods.current();
+        (ctrl, shift)
     }
 
     pub fn cancel_repeat(&mut self) {
@@ -1783,6 +1806,23 @@ mod modifier_state_tests {
 
     fn release(mods: &mut ModifierState, evdev_code: u32) {
         mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Up);
+    }
+
+    #[test]
+    fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
+        let mut key = RawKeyEvent {
+            keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
+            xkb_state: 0, utf8: "".into(), is_press: true,
+            mods_ctrl: false, mods_shift: false, mods_alt: false,
+        };
+        assert!(stale_display_press(&key, 101));
+        assert!(!stale_display_press(&key, 99));
+        key.mods_ctrl = true;
+        key.mods_alt = true;
+        assert!(!stale_display_press(&key, 101));
+        key.action = KeyAction::Release;
+        key.is_press = false;
+        assert!(!stale_display_press(&key, 101));
     }
 
     #[test]

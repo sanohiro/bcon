@@ -63,7 +63,7 @@ def check(guest):
         print("PASS", guest.rotation, case, flush=True)
 
 
-def connectors(guest):
+def connectors(guest, outputs=2):
     # Force connector detection only inside this disposable VM. Verify which
     # CRTC is driving a framebuffer independently of bcon's own logs.
     def cable(index, state):
@@ -75,7 +75,7 @@ def connectors(guest):
         def matches():
             lines = guest.shell("sudo grep '^[[:space:]]active=' /sys/kernel/debug/dri/0/state")
             return [line.strip() for line in lines.splitlines()] == [
-                f"active={int(index == n)}" for n in (1, 2)]
+                f"active={int(index == n)}" for n in range(1, outputs + 1)]
         wait_for(f"active CRTC {index}", matches, 6)
         guest.health()
 

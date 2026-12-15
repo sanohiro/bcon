@@ -856,7 +856,7 @@ fn sgr_pixel_coords(
 /// Probes each /dev/dri/card* device and returns the first one
 /// that has a connected connector. This handles Optimus laptops
 /// where card0 (NVIDIA) may have no connected displays.
-fn find_drm_device() -> Result<String> {
+fn find_drm_device(prefer_active: bool) -> Result<String> {
     let mut available = Vec::new();
     for i in 0..8 {
         let path = format!("/dev/dri/card{}", i);
@@ -875,11 +875,18 @@ fn find_drm_device() -> Result<String> {
     }
 
     // Probe each device for connected connectors
+    let mut usable = None;
     for path in &available {
         match drm::Device::open(path) {
             Ok(device) => {
-                let connected = device.get_connected_connectors();
+                let connected: Vec<_> = drm::hotplug::snapshot_connectors(&device)
+                    .unwrap_or_default().into_iter().filter(|s| s.connected && s.mode_count > 0).collect();
                 if !connected.is_empty() {
+                    if prefer_active && !device.get_connected_connectors().iter().any(|(_, conn)|
+                        !conn.modes().is_empty() && device.find_crtc_for_connector(conn).is_ok_and(|(_, mode)| mode.is_some())) {
+                        usable.get_or_insert_with(|| path.clone());
+                        continue;
+                    }
                     info!(
                         "DRM auto-detect: {} has {} connected connector(s), selected",
                         path,
@@ -897,6 +904,8 @@ fn find_drm_device() -> Result<String> {
             }
         }
     }
+
+    if let Some(path) = usable { return Ok(path); }
 
     // Fallback: return first available device (will fail later with a clear error)
     warn!(
@@ -1597,7 +1606,7 @@ fn main() -> Result<()> {
     let safe_start = args.iter().any(|a| a == "--safe-mode");
     if args.iter().any(|a| a == "--list-modes") {
         let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-            find_drm_device()?
+            find_drm_device(safe_start)?
         } else {
             cfg.drm.device.clone()
         };
@@ -1735,7 +1744,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut delay = Duration::from_millis(250);
         loop {
             let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-                find_drm_device()?
+                find_drm_device(safe_start)?
             } else {
                 cfg.drm.device.clone()
             };
@@ -1769,7 +1778,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Phase 1: DRM/KMS initialization
     info!("Phase 1: DRM/KMS initialization...");
     let drm_path = if cfg.drm.device == "auto" || cfg.drm.device.is_empty() {
-        let path = find_drm_device()?;
+        let path = find_drm_device(safe_start)?;
         info!("DRM device: {} (auto-detected)", path);
         path
     } else {
@@ -1897,6 +1906,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         &drm_device,
         cfg.display.prefer_external,
         &resolution,
+        safe_start,
     )
     .context("Failed to detect display configuration")?;
     display_config.rotation = cfg.display.normalized_rotation();
@@ -2263,11 +2273,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             renderer.clear(init_bg.0, init_bg.1, init_bg.2, 1.0);
             restore.master = true;
             let initial = (|| -> Result<()> {
-                saved_crtcs.push(drm::SavedCrtc::save(&drm_device, &display_config)?);
+                let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
                 egl_context.swap_buffers()?;
                 let bo = gbm_surface.lock_front_buffer()?;
                 let frame = drm::scanout::Frame::new(&drm_device, bo)?;
-                scanout.switch(&drm_device, None, &display_config, frame, safe_start)
+                scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
+                saved_crtcs.push(saved);
+                Ok(())
             })();
             if let Err(error) = initial {
                 warn!("Initial display mode rejected: {error:#}");
@@ -2277,9 +2289,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 };
                 let candidates = drm::output::candidates(&drm_device, &display_config, None,
                     drm::output::Request::Recover, &resolution, cfg.display.prefer_external);
-                display_config = candidates.into_iter()
-                    .find(|next| output.activate(None, next, true, || {}).is_ok())
-                    .ok_or(error)?;
+                let selected = candidates.into_iter()
+                    .find(|next| output.activate(None, next, true, || {}).is_ok());
+                egl_context.check_window()?;
+                display_config = selected.ok_or(error)?;
             }
             info!("Phase 1 initialization complete");
             info!("Phase 1 complete (display active)");
@@ -2561,6 +2574,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // A trial shows only a bcon prompt. Keep the old terminal layout until
     // confirmation, including scrollback, selections and every PTY size.
     let mut trial_until: Option<Instant> = None;
+    let mut trial_origin: Option<drm::output::RestoreTarget> = None;
+    let mut input_since = 0;
+    let mut probe_retry = None;
     let mut confirmed_outputs = std::collections::HashSet::new();
     let mut output_retry = None;
     let mut output_delay = Duration::from_millis(250);
@@ -2932,6 +2948,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             continue;
         }
         if cursor_restore_pending {
+            // A monitor may have been replaced while another VT owned DRM.
+            confirmed_outputs.clear();
+            if let Some(old) = &mut trial_origin { old.forget_mode(); }
+            if let Some(old) = &mut previous_output { old.forget_mode(); }
             display_request = Some(Request::Resume);
             cursor_restore_pending = false;
             if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
@@ -3051,51 +3071,69 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let manual_probe = scanout.deadline().is_none()
             && matches!(display_request, Some(Request::Next | Request::Restore | Request::Safe));
         if hotplug || manual_probe || display_request == Some(Request::Resume)
+            || probe_retry.is_some_and(|when| Instant::now() >= when)
             || output_retry.is_some_and(|when| Instant::now() >= when)
         {
             if let Ok(snapshot) = drm::hotplug::snapshot_connectors(&drm_device) {
-                let changes = drm::hotplug::detect_changes(&last_connector_snapshot, &snapshot);
+                probe_retry = None;
+                let mut snapshot = snapshot;
                 let active = snapshot.iter().find(|s| s.handle == display_config.connector_handle);
+                let missing = active.is_none() && !drm::output::connector_exists(&drm_device, &display_config);
+                let disconnected = active.is_some_and(|s| !s.connected) || missing;
+                if active.is_none() && !missing {
+                    // A failed read is not a disconnect. Keep the last observation
+                    // until the kernel can tell us whether this port is usable.
+                    probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                    if let Some(old) = last_connector_snapshot.iter().find(|s| s.handle == display_config.connector_handle) {
+                        snapshot.push(old.clone());
+                    }
+                }
+                let changes = drm::hotplug::detect_changes(&last_connector_snapshot, &snapshot);
                 if changes.has_changes() {
                     changes.log();
                     confirmed_outputs.clear();
-                    if let Some(old) = &mut previous_output {
-                        // During a trial only forget the timing, so a cable
-                        // reinserted before Esc or timeout remains a target.
-                        if old.disconnected(&changes) && trial_until.is_none() {
-                            previous_output = None;
-                        }
+                    if let Some(old) = &mut trial_origin { old.disconnected(&changes); }
+                    if previous_output.as_mut().is_some_and(|old| old.disconnected(&changes)) {
+                        previous_output = None;
                     }
                 }
-                if active.is_some_and(|s| !s.connected)
-                    || drm::atomic::bad_link(&drm_device, &display_config)
+                let bad_link = drm::atomic::bad_link(&drm_device, &display_config);
+                if bad_link && output_retry.is_none() {
+                    failed_modes.record(display_config.connector_handle.into(), display_config.mode, Instant::now());
+                }
+                if disconnected
+                    || (bad_link && !manual_probe)
                     || (output_retry.is_some() && !manual_probe)
-                    || (active.is_none() && !drm::output::connector_exists(&drm_device, &display_config))
                 {
-                    display_request = Some(Request::Recover);
-                } else if display_request.is_none() && evdev_keyboard.is_some()
+                    display_request = Some(if trial_until.is_some() { Request::Restore } else { Request::Recover });
+                } else if !safe_start && display_request.is_none() && evdev_keyboard.is_some()
                     && trial_until.is_none() && cfg.display.auto_switch
                     && cfg.display.prefer_external && changes.external_connected()
                 {
                     display_request = Some(Request::Prefer);
                 }
                 last_connector_snapshot = snapshot;
-            } else if output_retry.is_some() {
-                display_request = Some(Request::Recover);
+            } else {
+                probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                if output_retry.is_some() { display_request = Some(Request::Recover); }
             }
         }
         if scanout.deadline().is_none() {
             if let Some(request) = display_request.take() {
                 let confirming = request == Request::Confirm;
                 let reverting = trial_until.is_some() && request == Request::Restore;
+                let target = if reverting { trial_origin.as_ref() } else { previous_output.as_ref() };
                 let avoid_failed = request == Request::Recover && failed_modes.active(Instant::now());
                 let options = if confirming { vec![display_config.clone()] } else {
-                    drm::output::candidates(&drm_device, &display_config, previous_output.as_ref(),
+                    drm::output::candidates(&drm_device, &display_config, target,
                         if avoid_failed { Request::Safe } else { request },
                         &resolution, cfg.display.prefer_external)
                 };
                 let safe = safe_start || matches!(request, Request::Safe | Request::Recover)
-                    || (request == Request::Resume && scanout.safe_mode());
+                    || (request == Request::Resume && scanout.safe_mode())
+                    || (request == Request::Restore && target.map_or(scanout.safe_mode(), |old| old.safe));
+                let was_safe = scanout.safe_mode();
+                let old = (!saved_crtcs.is_empty()).then_some(&display_config);
                 let mut output = drm::output::Output {
                     device: &drm_device, gbm: &gbm_device, surface: &mut gbm_surface,
                     egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs,
@@ -3109,7 +3147,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     preview = evdev_keyboard.is_some() && output_retry.is_none()
                         && matches!(request, Request::Next | Request::Prefer)
                         && !confirmed_outputs.contains(&(next.connector_handle, next.mode));
-                    output.activate(Some(&display_config), next, safe, || {
+                    output.activate(old, next, safe, || {
                         if preview {
                             let w = next.logical_width();
                             let h = next.logical_height();
@@ -3123,35 +3161,49 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             glyph_atlas.upload_if_dirty(gl);
                             text_renderer.flush(gl, &glyph_atlas, w, h);
-                        } else if let Some(buffer) = &fbo {
-                            buffer.blit_to_screen(gl,next.width,next.height,None);
                         }
+                        // Otherwise keep the neutral clear until a fresh frame.
+                        // The retained FBO may belong to a previous login.
                     }).is_ok()
                 });
+                egl_context.check_window()?;
                 if reverting && activated.is_none() {
                     // The return cable may have been unplugged during the trial.
                     trial_until = None;
+                    trial_origin = None;
                     display_request = Some(Request::Recover);
                     continue 'main_loop;
                 }
                 if let Some(next) = activated.take() {
                     if confirming {
+                        previous_output = trial_origin.take();
                         confirmed_outputs.insert((next.connector_handle, next.mode));
                         info!("Display confirmed");
                     } else if reverting {
-                        previous_output = None;
                         info!("Display reverted");
                     } else if trial_until.is_none() && request != Request::Recover
                         && (next.connector_handle != display_config.connector_handle || next.mode != display_config.mode) {
-                        previous_output = Some(drm::output::RestoreTarget::new(&display_config));
+                        let old = drm::output::RestoreTarget::new(&display_config, was_safe);
+                        if preview { trial_origin = Some(old); } else { previous_output = Some(old); }
                     }
                     display_config = next;
+                    if preview || trial_until.is_some() || output_retry.is_some() || matches!(request, Request::Recover | Request::Resume) {
+                        input_since = latency::monotonic_usec().unwrap_or(0);
+                        pending_input.retain(|event| matches!(event, input::evdev::InputEvent::Key(k)
+                            if input::evdev::check_vt_switch(k).is_some()
+                                || (k.action == input::KeyAction::Release && key_owners.contains_key(&k.keycode))));
+                        if let Some(kb) = &mut evdev_keyboard { kb.cancel_repeat(); }
+                        if let Some(kb) = &keyboard {
+                            if evdev_keyboard.is_none() { kb.discard_input(); }
+                        }
+                    }
                     if preview {
                         trial_until = Some(Instant::now() + Duration::from_secs(15));
                         info!("Waiting for display confirmation");
                         continue 'main_loop;
                     }
                     trial_until = None;
+                    trial_origin = None;
                     let _ = term;
                     screen_w = display_config.logical_width();
                     screen_h = display_config.logical_height();
@@ -3191,6 +3243,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue 'main_loop;
                 } else if matches!(request, Request::Recover | Request::Resume) {
                     trial_until = None;
+                    trial_origin = None;
                     if output_retry.is_none() { warn!("No usable display, waiting for reconnection"); }
                     output_retry = Some(Instant::now() + output_delay);
                     output_delay = (output_delay * 2).min(Duration::from_secs(5));
@@ -3200,6 +3253,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let blind = output_retry.is_some() || display_request == Some(Request::Recover);
         let mut had_input = false;
         // Read TTY stdin keyboard input and forward to PTY
         // Skip if evdev keyboard is available (prevent double input)
@@ -3207,7 +3261,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(ref kb) = keyboard {
                 match kb.read(&mut key_buf) {
                     Ok(0) => {}
-                    Ok(_) if output_retry.is_some() => (),
+                    Ok(_) if blind => (),
                     Ok(n) => {
                         had_input = true;
                         term.scroll_to_bottom();
@@ -3228,7 +3282,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Drain libinput and advance repeat deadlines even when the IME
             // queue is full. VT switches must bypass stalled text input.
             let queued = pending_input.len();
-            evdev_kb.process_raw_events(&mut pending_input);
+            evdev_kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
             if let Some(action) = evdev_kb.display_keys.take(Instant::now()) {
                 use input::display_keys::Action;
                 info!("Display shortcut {action:?}");
@@ -3238,7 +3292,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Action::Safe => Request::Safe,
                 });
             }
-            if trial_until.is_some() || output_retry.is_some() {
+            if trial_until.is_some() || blind {
+                (ctrl_pressed, shift_pressed) = evdev_kb.mouse_modifiers();
                 // Never replay a held confirmation key (or invisible input)
                 // into the foreground process when the screen comes back.
                 evdev_kb.cancel_repeat();
@@ -3270,7 +3325,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     k.action == input::KeyAction::Release && key_owners.contains_key(&k.keycode)
                 });
             }
-            if output_retry.is_some() {
+            if blind {
                 pending_input.retain(|event| matches!(event, input::evdev::InputEvent::Key(k)
                     if input::evdev::check_vt_switch(k).is_some()
                         || (k.action == input::KeyAction::Release && key_owners.contains_key(&k.keycode))));
@@ -4657,7 +4712,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
-                         trial_until, output_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+                         trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }

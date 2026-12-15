@@ -157,6 +157,11 @@ last visible pointer position. Four further guests
 check short taps, repeated recovery and restoration, VT switches, screenshots,
 geometry and tablet selection at 0°, 90°, 180° and 270°.
 
+Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
+preview on a three-output guest returns to its origin. The suite checks safe
+mode and restore history after timeout, mouse modifiers, a custom F12 binding,
+queued input during an outage and stale pixels during reconnection.
+
 Run `tests/automation/qemu/test display-stress` for additional boot and recovery
 tests. The suite boots the guest's own kernel with low and high console modes,
 checks resolution policies against captured frames before and after a VT switch,

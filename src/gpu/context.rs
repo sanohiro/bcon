@@ -96,6 +96,9 @@ pub struct EglContext {
     context: egl::Context,
     surface: egl::Surface,
     buffer_age: bool,
+    // On a failed rebind the candidate can still be current. Retain its
+    // native window until Drop unbinds and terminates EGL.
+    stranded_window: Option<GbmSurface>,
     #[allow(dead_code)]
     config: egl::Config,
 }
@@ -186,6 +189,7 @@ impl EglContext {
             context,
             surface,
             buffer_age,
+            stranded_window: None,
             config,
         })
     }
@@ -228,9 +232,9 @@ impl EglContext {
     /// Keep the old surface alive until KMS accepts the new framebuffer.
     pub fn try_window(
         &mut self,
-        gbm: &GbmSurface,
-        submit: impl FnOnce(&Self) -> Result<()>,
-    ) -> Result<()> {
+        gbm: GbmSurface,
+        submit: impl FnOnce(&Self, &GbmSurface) -> Result<()>,
+    ) -> Result<GbmSurface> {
         let candidate = Self::window(&self.instance, self.display, self.config, gbm.surface())?;
         let bind = |surface| {
             self.instance.make_current(
@@ -245,15 +249,22 @@ impl EglContext {
             return Err(e.into());
         }
         let old = std::mem::replace(&mut self.surface, candidate);
-        let result = submit(self);
-        if let Err(err) = result {
+        if let Err(err) = submit(self, &gbm) {
+            if let Err(e) = bind(old) {
+                self.stranded_window = Some(gbm);
+                let _ = self.instance.destroy_surface(self.display, old);
+                return Err(e).context("Cannot restore EGL surface");
+            }
             self.surface = old;
-            let rebound = bind(old);
             let _ = self.instance.destroy_surface(self.display, candidate);
-            rebound.context("Cannot restore EGL surface")?;
             return Err(err);
         }
         let _ = self.instance.destroy_surface(self.display, old);
+        Ok(gbm)
+    }
+
+    pub fn check_window(&self) -> Result<()> {
+        anyhow::ensure!(self.stranded_window.is_none(), "Cannot safely resume EGL after window restore failure");
         Ok(())
     }
 

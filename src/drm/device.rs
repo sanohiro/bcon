@@ -304,13 +304,17 @@ impl Device {
     pub fn find_preferred_connector(
         &self,
         prefer_external: bool,
+        prefer_active: bool,
     ) -> Result<(connector::Handle, connector::Info)> {
         let mut connectors: Vec<(connector::Handle, connector::Info, i32)> = Vec::new();
 
         for &handle in self.resource_handles()?.connectors() {
             let Ok(info) = self.get_connector(handle) else { continue };
             if info.state() == connector::State::Connected && !info.modes().is_empty() {
-                let priority = connector_priority(info.interface(), prefer_external);
+                let priority = if prefer_active && self.find_crtc_for_connector(&info)
+                    .is_ok_and(|(_, mode)| mode.is_some()) {
+                    -1
+                } else { connector_priority(info.interface(), prefer_external) };
                 connectors.push((handle, info, priority));
             }
         }

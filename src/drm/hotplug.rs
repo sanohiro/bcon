@@ -65,6 +65,8 @@ pub struct ConnectorSnapshot {
     pub handle: connector::Handle,
     pub connected: bool,
     pub mode_count: usize,
+    modes: Vec<drm::control::Mode>,
+    edid: Option<Vec<u8>>,
     pub interface: connector::Interface,
 }
 
@@ -74,6 +76,8 @@ impl ConnectorSnapshot {
             handle,
             connected: info.state() == connector::State::Connected,
             mode_count: info.modes().len(),
+            modes: info.modes().to_vec(),
+            edid: None,
             interface: info.interface(),
         }
     }
@@ -97,10 +101,13 @@ pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<Con
 
     let mut snapshots = Vec::new();
     for &handle in resources.connectors() {
-        if let Ok(info) = device.get_connector(handle, true) {
-            if info.state() == connector::State::Unknown { continue; }
-            snapshots.push(ConnectorSnapshot::from_info(handle, &info));
+        let Ok(info) = device.get_connector(handle, true) else { continue };
+        if info.state() == connector::State::Unknown { continue; }
+        let mut snapshot = ConnectorSnapshot::from_info(handle, &info);
+        if snapshot.connected {
+            snapshot.edid = super::display::get_connector_edid(device, handle).ok();
         }
+        snapshots.push(snapshot);
     }
 
     Ok(snapshots)
@@ -119,7 +126,7 @@ pub fn detect_changes(old: &[ConnectorSnapshot], new: &[ConnectorSnapshot]) -> C
                     changes.connected.push(new_conn.clone());
                 } else if old.connected && !new_conn.connected {
                     changes.disconnected.push(old.clone());
-                } else if old.mode_count != new_conn.mode_count {
+                } else if old.modes != new_conn.modes || old.edid != new_conn.edid {
                     changes.mode_changed.push(new_conn.handle);
                 }
             }

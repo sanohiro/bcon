@@ -117,6 +117,23 @@ impl Scanout {
         }
     }
 
+    /// fbcon may replace our buffer during VT handoff. Retire the old
+    /// route if it still drives our connector or scans out a locked frame.
+    fn can_retire(&self, device: &Device, config: &DisplayConfig) -> Result<bool> {
+        if self.current.is_none() && self.stranded.is_none() { return Ok(false); }
+        let fb = device.get_crtc(config.crtc_handle)?.framebuffer();
+        if self.current.iter().chain(self.stranded.iter()).any(|frame| Some(frame.fb) == fb) {
+            return Ok(true);
+        }
+        if !device.resource_handles()?.connectors().contains(&config.connector_handle) {
+            return Ok(false);
+        }
+        let Some(encoder) = device.get_connector(config.connector_handle)?.current_encoder() else {
+            return Ok(false);
+        };
+        Ok(device.get_encoder(encoder)?.crtc() == Some(config.crtc_handle))
+    }
+
     pub fn safe_mode(&self) -> bool {
         self.safe
     }
@@ -334,6 +351,10 @@ impl Scanout {
         safe: bool,
     ) -> Result<()> {
         anyhow::ensure!(self.pending.is_none(), "Page flip pending");
+        let previous = match previous {
+            Some(old) if old.crtc_handle != next.crtc_handle && !self.can_retire(device, old)? => None,
+            _ => previous,
+        };
         super::atomic::modeset(device, previous, next, frame.fb)?;
         // The blocking commit retired all old planes. Restoring the previous
         // overlay here could accidentally modify the new output.

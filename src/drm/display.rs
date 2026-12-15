@@ -138,7 +138,7 @@ pub(crate) fn logical_to_physical_cursor(
 impl DisplayConfig {
     /// Auto-detect connected display and get configuration
     pub fn auto_detect(device: &Device) -> Result<Self> {
-        Self::detect_with_preference(device, false, "auto")
+        Self::detect_with_preference(device, false, "auto", false)
     }
 
     /// Detect display with external monitor preference
@@ -149,9 +149,10 @@ impl DisplayConfig {
         device: &Device,
         prefer_external: bool,
         resolution: &str,
+        prefer_active: bool,
     ) -> Result<Self> {
         let (connector_handle, connector_info) =
-            device.find_preferred_connector(prefer_external)?;
+            device.find_preferred_connector(prefer_external, prefer_active)?;
 
         info!(
             "Connector: {:?}, type: {:?}",
@@ -229,7 +230,7 @@ fn detect_hdr_capabilities(device: &Device, connector: connector::Handle) -> Hdr
 }
 
 /// Get EDID blob from connector
-fn get_connector_edid(device: &Device, connector: connector::Handle) -> Result<Vec<u8>> {
+pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connector::Handle) -> Result<Vec<u8>> {
     #![allow(unused_imports)]
     use drm::control::property;
 

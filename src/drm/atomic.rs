@@ -149,10 +149,20 @@ pub fn modeset(
         .is_err()
     {
         if let Some(prev) = retiring {
-            anyhow::ensure!(
-                device.get_crtc(prev.crtc_handle)?.mode().is_none(),
-                "Cannot safely hand off an active CRTC without atomic KMS"
-            );
+            if device.get_crtc(prev.crtc_handle)?.mode().is_some() {
+                // Never blank a working legacy output to try another one.
+                // A disconnected CRTC can retain a mode indefinitely.
+                for &handle in device.resource_handles()?.connectors() {
+                    let conn = device.get_connector(handle)?;
+                    if let Some(id) = conn.current_encoder() {
+                        if device.get_encoder(id)?.crtc() == Some(prev.crtc_handle) {
+                            anyhow::ensure!(conn.state() == drm::control::connector::State::Disconnected,
+                                "Cannot hand off a live CRTC without atomic KMS");
+                        }
+                    }
+                }
+                device.disable_crtc(prev.crtc_handle)?;
+            }
         }
         return super::set_crtc(device, next, fb);
     }
@@ -202,12 +212,15 @@ pub fn modeset(
         req.add_raw_property(object, prop, value);
         Ok(())
     };
-    if let Some(prev) = old.filter(|c| c.connector_handle != next.connector_handle) {
-        if resources.connectors().contains(&prev.connector_handle) {
-            let props = properties(device, prev.connector_handle)?;
-            if lookup(&props, "CRTC_ID").is_some_and(|p| p.1 == u32::from(prev.crtc_handle) as u64)
-            {
-                set(prev.connector_handle.into(), &props, "CRTC_ID", 0)?;
+    // The initial console can have several cloned connectors per CRTC.
+    // Only detach routes belonging to this transaction.
+    for &handle in resources.connectors() {
+        if handle == next.connector_handle { continue; }
+        let props = properties(device, handle)?;
+        if let Some((_, route)) = lookup(&props, "CRTC_ID") {
+            if route == u64::from(u32::from(crtc))
+                || retiring.is_some_and(|prev| route == u64::from(u32::from(prev.crtc_handle))) {
+                set(handle.into(), &props, "CRTC_ID", 0)?;
             }
         }
     }
