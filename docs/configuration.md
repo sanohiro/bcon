@@ -41,15 +41,6 @@ BCON_CONFIG="$HOME/test.toml" bcon
 
 If bcon can load that file, it uses only that file. To try the built-in defaults alone, run `BCON_CONFIG=/dev/null bcon`.
 
-<a id="clipboard-and-image-permissions"></a>
-
-## Copy, paste and display images
-
-- In bcon, copy selected text with `Ctrl+Shift+C` and paste with `Ctrl+Shift+V`. In casty, paste with `Ctrl+V`.
-- casty and mpv display images without extra configuration. Shared memory works for regular users, including those who log in through the systemd service. Use direct transfer over SSH.
-
-[mpv examples](../README.md#video-playback-with-mpv) · [Advanced settings and troubleshooting](permissions.md)
-
 ## Japanese input
 
 [Set up Fcitx5](installation.md#japanese-input) and set `ime = true` under `[terminal]`. The `jp` preset already enables it.
@@ -109,6 +100,10 @@ clipboard_file = ""          # Use memory for the clipboard (default)
 ```
 
 Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.
+
+<a id="clipboard-and-image-permissions"></a>
+
+Clipboard and image transfers normally need no configuration. To change what apps can access, see [security settings](permissions.md).
 
 Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
 
