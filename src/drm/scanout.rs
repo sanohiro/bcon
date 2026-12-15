@@ -91,6 +91,7 @@ pub struct Scanout {
     stranded: Option<Frame>,
     pending: Option<Pending>,
     modeset: bool,
+    safe: bool,
     legacy: bool,
     /// After a flip timeout, page flips resume at this time. Until then
     /// frames use modesets, and a late completion event can arrive and be
@@ -109,10 +110,15 @@ impl Scanout {
             stranded: None,
             pending: None,
             modeset: true,
+            safe: false,
             legacy: false,
             flips_resume_at: None,
             flip_timeouts: 0,
         }
+    }
+
+    pub fn safe_mode(&self) -> bool {
+        self.safe
     }
 
     pub fn showing_video(&self) -> bool {
@@ -336,6 +342,7 @@ impl Scanout {
         self.current = Some(frame);
         self.modeset = false;
         // Keep ordinary page flips even when optional atomic planes are disabled.
+        self.safe = safe;
         if !safe {
             self.atomic = Atomic::discover(device, next);
         }
@@ -420,7 +427,9 @@ impl Scanout {
             // Events queued before the VT or connector change cannot retire
             // a new buffer, even when the same CRTC is reused.
             discard_events(device);
-            self.atomic = Atomic::discover(device, config);
+            if !self.safe {
+                self.atomic = Atomic::discover(device, config);
+            }
         }
         self.spare = None;
         self.retry = None;
@@ -584,7 +593,13 @@ fn vkms_video_reuse() -> Result<()> {
     };
     let owner = PaneId(1);
     let mut scanout = Scanout::new();
-    scanout.switch(&device, None, &config, surface(None)?, false)?;
+    scanout.switch(&device, None, &config, surface(None)?, true)?;
+    scanout.flip_timed_out();
+    scanout.require_modeset();
+    scanout.present(&device, &config, surface(None)?)?;
+    assert!(scanout.atomic.is_none(), "timeout recovery left safe mode");
+    scanout.switch(&device, Some(&config), &config, surface(None)?, false)?;
+    assert!(scanout.atomic.is_some());
     // Invalid source rectangles must fail TEST_ONLY without retiring the good FB.
     let good = scanout.current.as_ref().unwrap().fb;
     let mut bad = config.clone();

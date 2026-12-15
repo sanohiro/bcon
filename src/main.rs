@@ -2246,7 +2246,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Render first frame and set mode (only if we have DRM master).
     let scanout = &mut restore.scanout;
 
-    let mut reduced_output = safe_start;
     // With libseat, DRM master is managed by the seat daemon - skip set_master()/drop_master().
     let seatd_manages_drm = use_seatd;
 
@@ -2272,7 +2271,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             })();
             if let Err(error) = initial {
                 warn!("Initial display mode rejected: {error:#}");
-                reduced_output = true;
                 let mut output = drm::output::Output {
                     device: &drm_device, gbm: &gbm_device, surface: &mut gbm_surface,
                     egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs,
@@ -2559,7 +2557,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut last_present_warning = None;
     use drm::output::Request;
     let mut display_request = None;
-    let mut previous_output: Option<drm::DisplayConfig> = None;
+    let mut previous_output: Option<drm::output::RestoreTarget> = None;
     // A trial shows only a bcon prompt. Keep the old terminal layout until
     // confirmation, including scrollback, selections and every PTY size.
     let mut trial_until: Option<Instant> = None;
@@ -2567,6 +2565,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut output_retry = None;
     let mut output_delay = Duration::from_millis(250);
     let mut failed_frames = 0u8;
+    let mut failed_modes = drm::output::FailedModes::default();
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
     let config_bg = cfg.appearance.background_rgb();
@@ -3044,7 +3043,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A missing probe is inconclusive. Never tear down a working output
         // because a single enumeration failed.
         let hotplug = hotplug_monitor.as_mut().is_some_and(|m| m.poll().is_some());
-        if hotplug || display_request == Some(Request::Resume)
+        if let Some(deadline) = trial_until {
+            if Instant::now() >= deadline || display_request == Some(Request::Resume) {
+                display_request = Some(Request::Restore);
+            }
+        }
+        let manual_probe = scanout.deadline().is_none()
+            && matches!(display_request, Some(Request::Next | Request::Restore | Request::Safe));
+        if hotplug || manual_probe || display_request == Some(Request::Resume)
             || output_retry.is_some_and(|when| Instant::now() >= when)
         {
             if let Ok(snapshot) = drm::hotplug::snapshot_connectors(&drm_device) {
@@ -3053,15 +3059,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if changes.has_changes() {
                     changes.log();
                     confirmed_outputs.clear();
-                    if previous_output.as_ref().is_some_and(|old| {
-                        changes.disconnected.iter().any(|s| s.handle == old.connector_handle)
-                    }) {
-                        previous_output = None;
+                    if let Some(old) = &mut previous_output {
+                        // During a trial only forget the timing, so a cable
+                        // reinserted before Esc or timeout remains a target.
+                        if old.disconnected(&changes) && trial_until.is_none() {
+                            previous_output = None;
+                        }
                     }
                 }
                 if active.is_some_and(|s| !s.connected)
                     || drm::atomic::bad_link(&drm_device, &display_config)
-                    || output_retry.is_some()
+                    || (output_retry.is_some() && !manual_probe)
                     || (active.is_none() && !drm::output::connector_exists(&drm_device, &display_config))
                 {
                     display_request = Some(Request::Recover);
@@ -3076,36 +3084,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 display_request = Some(Request::Recover);
             }
         }
-        if let Some(deadline) = trial_until {
-            if Instant::now() >= deadline || display_request == Some(Request::Resume) {
-                display_request = Some(Request::Restore);
-            }
-        }
         if scanout.deadline().is_none() {
             if let Some(request) = display_request.take() {
-                if matches!(request, Request::Next | Request::Restore | Request::Safe) {
-                    if let Ok(snapshot) = drm::hotplug::snapshot_connectors(&drm_device) {
-                        if drm::hotplug::detect_changes(&last_connector_snapshot, &snapshot).has_changes() {
-                            confirmed_outputs.clear();
-                        }
-                        last_connector_snapshot = snapshot;
-                    }
-                }
                 let confirming = request == Request::Confirm;
                 let reverting = trial_until.is_some() && request == Request::Restore;
+                let avoid_failed = request == Request::Recover && failed_modes.active(Instant::now());
                 let options = if confirming { vec![display_config.clone()] } else {
                     drm::output::candidates(&drm_device, &display_config, previous_output.as_ref(),
-                        request, &resolution, cfg.display.prefer_external)
+                        if avoid_failed { Request::Safe } else { request },
+                        &resolution, cfg.display.prefer_external)
                 };
+                let safe = safe_start || matches!(request, Request::Safe | Request::Recover)
+                    || (request == Request::Resume && scanout.safe_mode());
                 let mut output = drm::output::Output {
                     device: &drm_device, gbm: &gbm_device, surface: &mut gbm_surface,
                     egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs,
                 };
-                let safe = safe_start || matches!(request, Request::Safe | Request::Recover)
-                    || (request == Request::Resume && reduced_output);
                 let mut preview = false;
                 let mut activated = options.into_iter().find(|next| {
                     if confirming { return true; }
+                    if avoid_failed && failed_modes.contains(next.connector_handle.into(), next.mode) {
+                        return false;
+                    }
                     preview = evdev_keyboard.is_some() && output_retry.is_none()
                         && matches!(request, Request::Next | Request::Prefer)
                         && !confirmed_outputs.contains(&(next.connector_handle, next.mode));
@@ -3143,7 +3143,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         info!("Display reverted");
                     } else if trial_until.is_none() && request != Request::Recover
                         && (next.connector_handle != display_config.connector_handle || next.mode != display_config.mode) {
-                        previous_output = Some(display_config);
+                        previous_output = Some(drm::output::RestoreTarget::new(&display_config));
                     }
                     display_config = next;
                     if preview {
@@ -3152,7 +3152,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     trial_until = None;
-                    reduced_output = safe;
                     let _ = term;
                     screen_w = display_config.logical_width();
                     screen_h = display_config.logical_height();
@@ -3243,6 +3242,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Never replay a held confirmation key (or invisible input)
                 // into the foreground process when the screen comes back.
                 evdev_kb.cancel_repeat();
+                // The physical button-up can arrive while input is suppressed.
+                // Finish application drags at the last visible pointer position.
+                for button in held_mouse_buttons.drain(..) {
+                    let col = ((mouse_x - mouse_offset_x).max(0.) / cell_w as f64) as usize;
+                    let row = ((mouse_y - mouse_offset_y).max(0.) / cell_h as f64) as usize;
+                    let pixels = sgr_pixel_coords(term, mouse_x, mouse_y, mouse_offset_x, mouse_offset_y);
+                    let _ = term.send_mouse_release(button as u8, col.min(term.grid.cols() - 1),
+                        row.min(term.grid.rows() - 1), pixels);
+                }
+                mouse_selecting = false;
+                mouse_forced_local = 0;
             }
             if trial_until.is_some() {
                 if display_request.is_some() { display_request = Some(Request::Restore); }
@@ -4816,6 +4826,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Ok(buffer) => fbo.insert(buffer),
                     Err(e) => {
                         warn!("Display buffer unavailable, retrying with a tested surface: {e:#}");
+                        failed_modes.record(display_config.connector_handle.into(), display_config.mode, Instant::now());
                         display_request = Some(Request::Recover);
                         continue 'main_loop;
                     }
@@ -7897,7 +7908,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                     } else {
                         failed_frames = failed_frames.saturating_add(1);
-                        if failed_frames >= 3 { display_request = Some(Request::Recover); }
+                        if failed_frames >= 3 {
+                            failed_modes.record(display_config.connector_handle.into(), display_config.mode, now);
+                            display_request = Some(Request::Recover);
+                        }
                         present_retry = Some(now + Duration::from_millis(100));
                     }
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }

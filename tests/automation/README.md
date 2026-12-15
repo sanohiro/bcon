@@ -150,7 +150,10 @@ Run `tests/automation/qemu/test display` to exercise two-second display shortcut
 The login guest starts without a monitor and reconnects before login.
 The dual-output guest forces connector state in its disposable sysfs, checks
 CRTC routing in debugfs and verifies the foreground PTY size before and after
-confirmation, cancellation, timeout and reconnection. Four further guests
+confirmation, cancellation, timeout and reconnection. During the preview it
+unplugs and reconnects the original monitor, then checks that Esc restores
+that output and the application receives exactly one mouse release at the
+last visible pointer position. Four further guests
 check short taps, repeated recovery and restoration, VT switches, screenshots,
 geometry and tablet selection at 0°, 90°, 180° and 270°.
 
@@ -292,7 +295,8 @@ coalescing. The worker checks every input byte independently.
 
 With `--vkms`, the KMS runner executes two release-mode Rust tests on
 the disposable VKMS card. See `rust.log` for allocation, plane, fence,
-VRR restoration, invalid layout and buffer lifetime checks. The
+VRR restoration, safe mode after a simulated flip timeout, invalid layout
+and buffer lifetime checks. The
 video-only comparison excludes common video upload. The text-only
 comparison excludes common foreground rendering. Both exclude vblank.
 

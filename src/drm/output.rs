@@ -7,6 +7,34 @@ use crate::gpu;
 use anyhow::Result;
 use drm::control::{Mode, ModeFlags};
 use log::{info, warn};
+use std::time::{Duration, Instant};
+
+/// A successful modeset only proves that KMS accepted the first buffer.
+/// Remember presentation failures across modesets, even if the driver reports
+/// different current/preferred flags for the same resolution and refresh rate.
+#[derive(Default)]
+pub struct FailedModes {
+    until: std::collections::HashMap<(u32, (u16, u16), u32), Instant>,
+}
+
+impl FailedModes {
+    pub fn record(&mut self, connector: u32, mode: Mode, now: Instant) {
+        self.until.insert(
+            (connector, mode.size(), mode.vrefresh()),
+            now + Duration::from_secs(5),
+        );
+    }
+
+    pub fn active(&mut self, now: Instant) -> bool {
+        self.until.retain(|_, until| *until > now);
+        !self.until.is_empty()
+    }
+
+    pub fn contains(&self, connector: u32, mode: Mode) -> bool {
+        self.until
+            .contains_key(&(connector, mode.size(), mode.vrefresh()))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -66,10 +94,38 @@ fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool)
     result
 }
 
+/// A reconnected port can lead to a different monitor. Keep its identity
+/// during a preview, but never force the old timing after a disconnect.
+pub struct RestoreTarget {
+    connector: drm::control::connector::Handle,
+    mode: Option<Mode>,
+}
+
+impl RestoreTarget {
+    pub fn new(config: &DisplayConfig) -> Self {
+        Self {
+            connector: config.connector_handle,
+            mode: Some(config.mode),
+        }
+    }
+
+    pub fn disconnected(&mut self, changes: &super::hotplug::ConnectorChanges) -> bool {
+        if changes
+            .disconnected
+            .iter()
+            .any(|c| c.handle == self.connector)
+        {
+            self.mode = None;
+            return true;
+        }
+        false
+    }
+}
+
 pub fn candidates(
     device: &Device,
     active: &DisplayConfig,
-    previous: Option<&DisplayConfig>,
+    previous: Option<&RestoreTarget>,
     request: Request,
     resolution: &str,
     prefer_external: bool,
@@ -77,7 +133,7 @@ pub fn candidates(
     let mut connected = device.get_connected_connectors();
     connected.retain(|(_, c)| !c.modes().is_empty());
     let here = active.connector_handle;
-    let target = previous.unwrap_or(active);
+    let target = previous.map_or(here, |p| p.connector);
     match request {
         Request::Next => {
             if let Some(i) = connected.iter().position(|(h, _)| *h == here) {
@@ -85,7 +141,7 @@ pub fn candidates(
                 connected.pop();
             }
         }
-        Request::Restore => connected.retain(|(h, _)| *h == target.connector_handle),
+        Request::Restore => connected.retain(|(h, _)| *h == target),
         Request::Prefer => {
             connected.sort_by_key(|(_, c)| {
                 super::device::connector_priority(c.interface(), prefer_external)
@@ -111,13 +167,13 @@ pub fn candidates(
         };
         config.rotation = active.rotation;
         let desired = match request {
-            Request::Restore => Some(target.mode),
+            Request::Restore => previous.map_or(Some(active.mode), |p| p.mode),
             Request::Resume if handle == here => Some(active.mode),
             _ => None,
         };
         let first = desired
-            // The previous timing can be a kernel-forced mode absent from
-            // EDID. Its connector is forgotten on unplug. Validate it again.
+            // A forced timing may be absent from EDID. After an unplug the
+            // saved mode is cleared, so the reconnected port uses config.mode.
             .filter(|m| {
                 request == Request::Restore || conn.modes().contains(m) || Some(*m) == current
             })
@@ -225,6 +281,27 @@ mod tests {
             ..Default::default()
         }
         .into()
+    }
+
+    #[test]
+    fn recovery_skips_failed_timings_per_port_until_retry() {
+        let mut failed = FailedModes::default();
+        let start = Instant::now();
+        let high = mode(3840, 2160, 120, true);
+        let low = mode(1280, 720, 60, false);
+        failed.record(1, high, start);
+        assert!(failed.active(start));
+        assert!(failed.contains(1, mode(3840, 2160, 120, false)));
+        assert!(!failed.contains(2, high));
+        assert!(!failed.contains(1, mode(3840, 2160, 60, true)));
+        let options = ordered_modes(high, Some(high), &[high, low], true);
+        let next = |failed: &FailedModes| options.iter().copied().find(|m| !failed.contains(1, *m));
+        assert_eq!(next(&failed), Some(low));
+        failed.record(1, low, start + Duration::from_secs(1));
+        assert_eq!(next(&failed), None);
+        assert!(failed.active(start + Duration::from_secs(5)));
+        assert_eq!(next(&failed), Some(high));
+        assert!(!failed.active(start + Duration::from_secs(6)));
     }
 
     #[test]
