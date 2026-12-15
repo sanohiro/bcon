@@ -49,6 +49,9 @@ if [[ ${1:-} == rows ]]; then
     shift
     exec python3 tests/automation/qemu/rows.py "$@"
 fi
+if [[ $# == 1 && $1 == display ]]; then
+    exec python3 tests/automation/qemu/display.py
+fi
 if [[ $# == 1 && $1 == rotation ]]; then
     exec python3 tests/automation/qemu/rotation.py
 fi

@@ -48,15 +48,11 @@ impl HotplugMonitor {
     pub fn poll(&mut self) -> Option<HotplugEvent> {
         // Iterate over available events (non-blocking due to MonitorSocket)
         for event in self.socket.iter() {
-            // Only process "change" actions with HOTPLUG=1
-            if event.action().map(|a| a == "change").unwrap_or(false) {
-                // Check for HOTPLUG property
-                if let Some(hotplug) = event.property_value("HOTPLUG") {
-                    if hotplug == "1" {
-                        debug!("DRM hotplug event: {:?}", event.devpath().to_string_lossy());
-                        return Some(HotplugEvent::ConnectorChanged);
-                    }
-                }
+            // Some drivers report a connector change without HOTPLUG=1.
+            // Reprobe, but let the actual connector state decide whether to switch.
+            if event.action().is_some_and(|a| a == "change") {
+                debug!("DRM change: {:?}", event.devpath().to_string_lossy());
+                return Some(HotplugEvent::ConnectorChanged);
             }
         }
         None
@@ -102,6 +98,7 @@ pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<Con
     let mut snapshots = Vec::new();
     for &handle in resources.connectors() {
         if let Ok(info) = device.get_connector(handle, true) {
+            if info.state() == connector::State::Unknown { continue; }
             snapshots.push(ConnectorSnapshot::from_info(handle, &info));
         }
     }

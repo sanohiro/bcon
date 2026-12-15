@@ -146,6 +146,14 @@ a conversion list. The guest waits for the full Mozc prediction window
 before capturing the preedit.
 Only the scaled joined emoji, apples and individual flag bitmaps allow one level of rounding per color channel.
 
+Run `tests/automation/qemu/test display` to exercise two-second display shortcuts.
+The login guest starts without a monitor and reconnects before login.
+The dual-output guest forces connector state in its disposable sysfs, checks
+CRTC routing in debugfs and verifies the foreground PTY size before and after
+confirmation, cancellation, timeout and reconnection. Four further guests
+check short taps, repeated recovery and restoration, VT switches, screenshots,
+geometry and tablet selection at 0°, 90°, 180° and 270°.
+
 The optional `--guest-unit` run builds the Rust test binary and exercises
 PTY ownership both as the tester and through login as guest root. It also
 opens a libseat session on the guest VT. No host root login is involved.

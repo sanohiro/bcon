@@ -211,7 +211,28 @@ Set `resolution` in the existing `[display]` section and restart bcon. Use the p
 
 For example, if a KVM reports 1280×800 as preferred and Linux has already applied `video=1920x1080`, `auto` keeps 1920×1080. If the console starts at 1024×768, it switches to 1280×800. Larger modes elsewhere in the list do not affect this choice.
 
-If only one of the two modes exists, `auto` uses it. If neither exists, or if `preferred` has no preferred mode, bcon uses the first listed mode. Invalid or unavailable explicit requests log a warning and fall back to `auto`. Hotplug uses the same selection rules. Switching to a different framebuffer size requires a restart.
+If only one of the two modes exists, `auto` uses it. If neither exists, or if `preferred` has no preferred mode, bcon uses the first listed mode. Invalid or unavailable explicit requests log a warning and fall back to `auto`.
+
+### Switching and recovering a display
+
+bcon drives one output at a time on the selected GPU. On a local evdev keyboard, press Ctrl, Alt and Shift first and **hold the letter with all three modifiers for two seconds**. Release early to cancel. Holding longer triggers only once. Even a short press of a reserved combination is consumed. Edit the existing `[keybinds]` section to reassign an action or use `[]` to disable it.
+
+```toml
+[keybinds]
+display_next = ["ctrl+alt+shift+p"]
+display_restore = ["ctrl+alt+shift+r"]
+display_safe = ["ctrl+alt+shift+s"]
+```
+
+- **P** tries the next connected monitor. With one monitor it leaves the display alone.
+- **R** tries the previous output and mode if available.
+- **S** reprobes and tries conservative advertised timings near 60 Hz with optional video planes and VRR disabled. This can keep the same resolution.
+
+For a new manual or automatic monitor switch, press **F12** to keep the preview. **Esc** or 15 seconds without confirmation requests the previous output. Ordinary typing never confirms. Confirmations are remembered in memory and cleared on detected connector changes. During the preview the PTY keeps its original grid. Once applied, bcon resizes panes and updates pointer coordinates for the configured rotation, even when the new monitor has a different resolution.
+
+With `auto_switch` and `prefer_external` enabled, connecting a higher-priority external monitor can start a preview. Set `auto_switch = false` to stay on a working output. Disconnecting the active output still triggers recovery. If all displays disappear during a session, bcon keeps the PTYs running, suppresses new typing and retries with backoff. Ctrl+Alt+Fn remains available for VT switching. The login service waits in text mode if it starts with no monitor connected to the DRM device.
+
+Use `bcon --list-modes` with DRM device access to inspect the modes, or start with `bcon --safe-mode` to prefer the active timing and disable optional KMS features. Atomic KMS checks the new configuration before applying it. A successful check cannot guarantee that a physical monitor shows a picture. On legacy drivers bcon skips transitions that would require disabling another active CRTC first.
 
 ### DRM Device Selection
 

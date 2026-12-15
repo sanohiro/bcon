@@ -921,7 +921,7 @@ def virgl_environment(tmp, display):
 
 
 @contextmanager
-def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False, guest_cls=Guest):
+def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768), virgl=False, audio=False, guest_cls=Guest, outputs=1):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -936,7 +936,7 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
         adapter = "virtio-vga-gl" if virgl else "virtio-vga"
         cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",
                "-display", "sdl,gl=on" if virgl else "none", "-vga", "none",
-               "-device", f"{adapter},xres={display[0]},yres={display[1]}",
+               "-device", f"{adapter},max_outputs={outputs},xres={display[0]},yres={display[1]}",
                "-device", "qemu-xhci", "-device", "usb-tablet", "-no-reboot",
                "-nic", network + "hostfwd=tcp:127.0.0.1:0-:22",
                "-drive", f"file={disk},if=virtio,format=qcow2",

@@ -29,7 +29,7 @@ fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
     Some((size, rate))
 }
 
-fn select_mode(request: &str, current: Option<Mode>, modes: &[Mode]) -> Option<Mode> {
+pub(super) fn select_mode(request: &str, current: Option<Mode>, modes: &[Mode]) -> Option<Mode> {
     let preferred = modes.iter().copied().find(|m| {
         m.mode_type()
             .contains(drm::control::ModeTypeFlags::PREFERRED)
@@ -43,12 +43,14 @@ fn select_mode(request: &str, current: Option<Mode>, modes: &[Mode]) -> Option<M
         (Some(c), Some(p)) if area(p) > area(c) => Some(p),
         _ => current.or(preferred).or(first),
     };
-    info!(
-        "Resolution request {:?}, current {:?}, preferred {:?}",
-        request,
-        current.map(|m| m.size()),
-        preferred.map(|m| m.size())
-    );
+    if request != "auto" || current.map(|m| m.size()) != preferred.map(|m| m.size()) {
+        info!(
+            "Resolution request {:?}, current {:?}, preferred {:?}",
+            request,
+            current.map(|m| m.size()),
+            preferred.map(|m| m.size())
+        );
+    }
     match request {
         "auto" => auto,
         "current" => current.or(preferred).or(first),
@@ -75,6 +77,7 @@ fn select_mode(request: &str, current: Option<Mode>, modes: &[Mode]) -> Option<M
 }
 
 /// Display configuration
+#[derive(Clone)]
 pub struct DisplayConfig {
     pub connector_handle: connector::Handle,
     pub crtc_handle: crtc::Handle,
@@ -166,7 +169,17 @@ impl DisplayConfig {
         connector_info: &connector::Info,
         resolution: &str,
     ) -> Result<Self> {
-        let (crtc_handle, current) = device.find_crtc_for_connector(connector_info)?;
+        let route = device.find_crtc_for_connector(connector_info)?;
+        Self::routed(device, connector_handle, connector_info, resolution, route)
+    }
+
+    pub(super) fn routed(
+        device: &Device,
+        connector_handle: connector::Handle,
+        connector_info: &connector::Info,
+        resolution: &str,
+        (crtc_handle, current): (crtc::Handle, Option<Mode>),
+    ) -> Result<Self> {
         info!("CRTC: {:?}", crtc_handle);
 
         let mode = select_mode(resolution, current, connector_info.modes())
@@ -361,6 +374,7 @@ pub fn set_crtc(device: &Device, config: &DisplayConfig, fb: framebuffer::Handle
 
 /// Save and restore original CRTC configuration
 pub struct SavedCrtc {
+    vrr: Option<(drm::control::property::Handle, u64)>,
     info: crtc::Info,
     connectors: Vec<connector::Handle>,
 }
@@ -382,7 +396,8 @@ impl SavedCrtc {
         }
         anyhow::ensure!(info.mode().is_none() || !connectors.is_empty(),
             "Cannot save active CRTC without any connected outputs");
-        Ok(Self { info, connectors })
+        let vrr = super::atomic::saved_vrr(device, config.crtc_handle);
+        Ok(Self { info, connectors, vrr })
     }
 
     pub fn handle(&self) -> crtc::Handle {
@@ -398,7 +413,12 @@ impl SavedCrtc {
                 &self.connectors,
                 self.info.mode(),
             )
-            .context("Failed to restore original CRTC")
+            .context("Failed to restore original CRTC")?;
+        if let Some((property, value)) = self.vrr {
+            device.set_property(self.handle(), property, value)
+                .context("Failed to restore VRR")?;
+        }
+        Ok(())
     }
 }
 

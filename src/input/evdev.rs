@@ -325,8 +325,7 @@ pub struct EvdevKeyboard {
     screen_height: f64,
     /// Mouse speed multiplier
     mouse_speed: f64,
-    /// Scroll accumulator (accumulate until reaching line units)
-
+    pub display_keys: super::display_keys::DisplayKeys,
     /// Only the most recently pressed repeatable key can repeat.
     repeating: Option<(Instant, RawKeyEvent)>,
     /// Key repeat delay (ms)
@@ -450,6 +449,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
@@ -561,6 +561,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
@@ -577,6 +578,24 @@ impl EvdevKeyboard {
     #[allow(dead_code)]
     pub fn fd(&self) -> i32 {
         self.fd
+    }
+
+    pub fn resize_display(&mut self, w: u32, h: u32, speed: f64) -> (f64, f64) {
+        self.mouse_x = (self.mouse_x * w as f64 / self.screen_width).clamp(0., (w - 1) as f64);
+        self.mouse_y = (self.mouse_y * h as f64 / self.screen_height).clamp(0., (h - 1) as f64);
+        self.screen_width = w as f64;
+        self.screen_height = h as f64;
+        self.mouse_speed = if (speed - 1.).abs() <= f64::EPSILON {
+            let height = if matches!(self.rotation, 90 | 270) {
+                w
+            } else {
+                h
+            };
+            (height as f64 / 1080.).max(1.)
+        } else {
+            speed.max(0.1)
+        };
+        self.logical_mouse()
     }
 
     /// Update the display rotation (0/90/180/270 clockwise).
@@ -616,6 +635,7 @@ impl EvdevKeyboard {
         let mut output = Vec::new();
 
         if let Err(e) = self.input.dispatch() {
+            self.display_keys.reset();
             warn!("libinput dispatch error: {}", e);
             return output;
         }
@@ -657,6 +677,7 @@ impl EvdevKeyboard {
     /// Mouse: Return `MouseEvent` (for selection and scrolling)
     pub fn process_raw_events(&mut self, events: &mut std::collections::VecDeque<InputEvent>) {
         if let Err(e) = self.input.dispatch() {
+            self.display_keys.reset();
             warn!("libinput dispatch error: {}", e);
             return;
         }
@@ -705,6 +726,11 @@ impl EvdevKeyboard {
                             mods_alt: false,
                         };
                         apply_current_mods(&mut raw_event, &self.mods);
+                        // Consume reserved keys before repeat generation and IME queuing.
+                        if self.display_keys.event(&raw_event, Instant::now()) {
+                            self.repeating = None;
+                            continue;
+                        }
                         // Key repeat tracking (modifiers don't repeat)
                         let is_modifier = matches!(
                             evdev_code,
@@ -882,6 +908,7 @@ impl EvdevKeyboard {
                         // A disconnected keyboard can no longer send the
                         // release that would normally stop key repeat.
                         self.repeating = None;
+                        self.display_keys.reset();
                         // XKB state can also be stuck if a modifier was held
                         // on the removed device; rebuild it from the keymap.
                         self.mods.reset();
@@ -914,6 +941,10 @@ impl EvdevKeyboard {
 
     }
 
+    pub fn cancel_repeat(&mut self) {
+        self.repeating = None;
+    }
+
     pub fn next_repeat(&self) -> Option<Instant> {
         self.repeating.as_ref().map(|(at, _)| *at)
     }
@@ -929,6 +960,7 @@ impl EvdevKeyboard {
     /// This releases input devices so other VTs can use them.
     pub fn suspend(&mut self) {
         info!("Suspending libinput");
+        self.display_keys.reset();
         self.input.suspend();
         // Clear held keys to avoid stuck keys after resume
         self.repeating = None;

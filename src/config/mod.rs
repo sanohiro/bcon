@@ -323,6 +323,13 @@ pub struct KeybindConfig {
     /// Screenshot (default: "ctrl+shift+s")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub screenshot: Vec<String>,
+    /// Display controls require a continuous two-second hold.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_next: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_restore: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub display_safe: Vec<String>,
     /// Search (default: "ctrl+shift+f")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub search: Vec<String>,
@@ -729,6 +736,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
             search: vec!["ctrl+shift+f".to_string()],
             copy_mode: vec!["ctrl+shift+space".to_string()],
@@ -776,6 +786,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+w".to_string()],
             paste: vec!["ctrl+shift+y".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["printscreen".to_string()],
             search: vec!["ctrl+shift+s".to_string()],
             copy_mode: vec!["ctrl+shift+m".to_string()],
@@ -821,6 +834,9 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
+            display_next: vec!["ctrl+alt+shift+p".into()],
+            display_restore: vec!["ctrl+alt+shift+r".into()],
+            display_safe: vec!["ctrl+alt+shift+s".into()],
             screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
             search: vec!["ctrl+shift+f".to_string()],
             copy_mode: vec!["ctrl+shift+space".to_string()],
@@ -1254,6 +1270,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # You can specify fonts by family name (e.g. "FiraCode") or file path.
 
 [keybinds]
+# Hold display shortcuts for two seconds. Set a binding to [] to disable it.
 {keybinds_toml}
 {font_section}
 # =============================================================================
@@ -1412,8 +1429,8 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #   HDMI > DisplayPort > DVI > VGA > eDP (internal)
 #
 # Use case: Laptop with external monitor
-#   - Connect external: auto-switch to external display
-#   - Disconnect: auto-fallback to internal display
+#   - Connect external: F12 keeps the new output, Esc or 15s reverts.
+#   - Disconnect: recover on another display even with auto_switch = false.
 "#
         );
 

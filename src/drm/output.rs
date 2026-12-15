@@ -1,0 +1,255 @@
+//! Reprobe before each display change. Never reuse stale connector routing.
+use super::{
+    scanout::{Frame, Scanout},
+    Device, DisplayConfig, SavedCrtc,
+};
+use crate::gpu;
+use anyhow::Result;
+use drm::control::{Mode, ModeFlags};
+use log::{info, warn};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Next,
+    Restore,
+    Safe,
+    Prefer,
+    Recover,
+    Resume,
+    Confirm,
+}
+
+fn safe_order(m: Mode, max_pixels: u32) -> (bool, bool, bool, u32, u32) {
+    let (w, h) = m.size();
+    let area = u32::from(w) * u32::from(h);
+    (
+        m.flags().contains(ModeFlags::INTERLACE),
+        area > max_pixels,
+        w > 1920 || h > 1080,
+        m.vrefresh().abs_diff(60),
+        area.abs_diff(1280 * 720),
+    )
+}
+
+fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool) -> Vec<Mode> {
+    let mut low = modes.to_vec();
+    let (w, h) = current.unwrap_or(first).size();
+    let max_pixels = u32::from(w) * u32::from(h);
+    low.sort_by_key(|m| safe_order(*m, max_pixels));
+    let mut result = Vec::new();
+    let mut push = |m| {
+        if !result.contains(&m) {
+            result.push(m);
+        }
+    };
+    if !safe {
+        push(first);
+        if let Some(m) = super::display::select_mode("auto", current, modes) {
+            push(m);
+        }
+        if let Some(m) = current {
+            push(m);
+        }
+        if let Some(m) = modes.iter().find(|m| {
+            m.mode_type()
+                .contains(drm::control::ModeTypeFlags::PREFERRED)
+        }) {
+            push(*m);
+        }
+    }
+    // Try a small range of timings. A broken link must not cause an
+    // unbounded series of black flashes for every advertised refresh rate.
+    for m in low.into_iter().take(6) {
+        push(m);
+    }
+    push(first);
+    result
+}
+
+pub fn candidates(
+    device: &Device,
+    active: &DisplayConfig,
+    previous: Option<&DisplayConfig>,
+    request: Request,
+    resolution: &str,
+    prefer_external: bool,
+) -> Vec<DisplayConfig> {
+    let mut connected = device.get_connected_connectors();
+    connected.retain(|(_, c)| !c.modes().is_empty());
+    let here = active.connector_handle;
+    let target = previous.unwrap_or(active);
+    match request {
+        Request::Next => {
+            if let Some(i) = connected.iter().position(|(h, _)| *h == here) {
+                connected.rotate_left(i + 1);
+                connected.pop();
+            }
+        }
+        Request::Restore => connected.retain(|(h, _)| *h == target.connector_handle),
+        Request::Prefer => {
+            connected.sort_by_key(|(_, c)| {
+                super::device::connector_priority(c.interface(), prefer_external)
+            });
+            connected.truncate(1);
+            connected.retain(|(h, _)| *h != here);
+        }
+        _ => connected.sort_by_key(|(h, c)| {
+            (
+                *h != here,
+                super::device::connector_priority(c.interface(), prefer_external),
+            )
+        }),
+    }
+    let mut out = Vec::new();
+    for (handle, conn) in connected {
+        let Ok(route) = device.find_output_route(&conn, Some(active.crtc_handle)) else {
+            continue;
+        };
+        let current = route.1;
+        let Ok(mut config) = DisplayConfig::routed(device, handle, &conn, resolution, route) else {
+            continue;
+        };
+        config.rotation = active.rotation;
+        let desired = match request {
+            Request::Restore => Some(target.mode),
+            Request::Resume if handle == here => Some(active.mode),
+            _ => None,
+        };
+        let first = desired
+            // The previous timing can be a kernel-forced mode absent from
+            // EDID. Its connector is forgotten on unplug. Validate it again.
+            .filter(|m| {
+                request == Request::Restore || conn.modes().contains(m) || Some(*m) == current
+            })
+            .unwrap_or(config.mode);
+        for mode in ordered_modes(first, current, conn.modes(), request == Request::Safe) {
+            let (w, h) = mode.size();
+            if w == 0 || h == 0 {
+                continue;
+            }
+            out.push(DisplayConfig {
+                mode,
+                width: w.into(),
+                height: h.into(),
+                ..config.clone()
+            });
+        }
+    }
+    out
+}
+
+pub fn connector_exists(device: &Device, active: &DisplayConfig) -> bool {
+    use drm::control::Device as _;
+    device
+        .resource_handles()
+        .map_or(true, |r| r.connectors().contains(&active.connector_handle))
+}
+
+pub struct Output<'a> {
+    pub device: &'a Device,
+    pub gbm: &'a gpu::GbmDevice,
+    pub surface: &'a mut gpu::GbmSurface,
+    pub egl: &'a mut gpu::EglContext,
+    pub renderer: &'a gpu::GlRenderer,
+    pub scanout: &'a mut Scanout,
+    pub saved: &'a mut Vec<SavedCrtc>,
+}
+
+impl Output<'_> {
+    pub fn activate(
+        &mut self,
+        old: Option<&DisplayConfig>,
+        next: &DisplayConfig,
+        safe: bool,
+        draw: impl FnOnce(),
+    ) -> Result<()> {
+        if !self.saved.iter().any(|s| s.handle() == next.crtc_handle) {
+            self.saved.push(SavedCrtc::save(self.device, next)?);
+        }
+        let surface = gpu::GbmSurface::new(self.gbm.device(), next.width, next.height)?;
+        let gl = self.renderer.gl();
+        let trial = gpu::Fbo::new(gl, next.width, next.height)?;
+        let result = self.egl.try_window(&surface, |egl| {
+            gpu::Fbo::unbind(gl);
+            self.renderer
+                .set_viewport(0, 0, next.width as i32, next.height as i32);
+            self.renderer.clear(0., 0., 0., 1.);
+            draw();
+            egl.swap_buffers()?;
+            let frame = Frame::new(self.device, surface.lock_front_buffer()?)?;
+            self.scanout.switch(self.device, old, next, frame, safe)
+        });
+        gpu::Fbo::unbind(gl);
+        trial.destroy(gl);
+        if let Err(e) = result {
+            if let Some(c) = old {
+                self.renderer
+                    .set_viewport(0, 0, c.width as i32, c.height as i32);
+            }
+            warn!(
+                "Rejected {:?} {}x{} @ {}Hz: {e:#}",
+                next.connector_handle,
+                next.width,
+                next.height,
+                next.mode.vrefresh()
+            );
+            return Err(e);
+        }
+        *self.surface = surface;
+        info!(
+            "Display active {:?} {}x{} @ {}Hz (rotation {}, safe={safe})",
+            next.connector_handle,
+            next.width,
+            next.height,
+            next.mode.vrefresh(),
+            next.rotation
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drm::control::ModeTypeFlags;
+    fn mode(w: u16, h: u16, rate: u32, preferred: bool) -> Mode {
+        drm_ffi::drm_mode_modeinfo {
+            hdisplay: w,
+            vdisplay: h,
+            vrefresh: rate,
+            type_: if preferred {
+                ModeTypeFlags::PREFERRED.bits()
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn kernel_mode_and_preferred_survive_fallback_without_duplicates() {
+        let forced = mode(1920, 1080, 60, false);
+        let preferred = mode(1280, 800, 60, true);
+        let explicit = mode(3840, 2160, 120, false);
+        let modes = [explicit, preferred, preferred];
+        assert_eq!(
+            ordered_modes(explicit, Some(forced), &modes, false),
+            [explicit, forced, preferred]
+        );
+        assert_eq!(ordered_modes(forced, Some(forced), &[], false), [forced]);
+    }
+
+    #[test]
+    fn safe_mode_uses_conservative_advertised_timings_before_large_modes() {
+        let large = mode(3840, 2160, 144, true);
+        let low = mode(1280, 720, 60, false);
+        let fast = mode(1280, 720, 120, false);
+        let tiny = mode(640, 480, 60, false);
+        let modes = [large, fast, tiny, low];
+        assert_eq!(ordered_modes(large, Some(large), &modes, true)[0], low);
+        assert_eq!(ordered_modes(large, Some(tiny), &modes, true)[0], tiny);
+        let only = [mode(1366, 768, 59, true)];
+        assert_eq!(ordered_modes(only[0], None, &only, true), only);
+    }
+}
