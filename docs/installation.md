@@ -277,12 +277,33 @@ EOF
 
 For details on the settings used below, see the [`--init-config` options](configuration.md#generating-a-config-file---init-config), [available presets](configuration.md#available-presets), and [keybindings](keybinds.md).
 
+### What is a virtual console?
+
+A virtual console is an independent Linux workspace you can switch to on the same monitor.
+
+When started by systemd, bcon uses one virtual console. This guide uses `tty2` as an example. You can choose any available console.
+
+By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Your desktop also runs on a virtual console (tty).
+
+> [!NOTE]
+> **You can use bcon alongside your desktop.**
+> Recent GNOME systems with GDM often use `tty1` for the login screen and **`tty2`** for the desktop. Run `sudo fgconsole` in a desktop terminal to check which console you’re using.
+>
+> If it prints `2` and `tty3` is free, run these commands in place of step 2 below. You can leave `bcon@.service` unchanged.
+>
+> ```bash
+> sudo systemctl disable getty@tty3
+> sudo systemctl enable --now bcon@tty3
+> ```
+>
+> Press `Ctrl+Alt+F3` to switch to bcon and `Ctrl+Alt+F2` to return to your desktop. Use `tty3` when restoring the standard login prompt as well.
+
 <details open>
 <summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
 
 On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bcon/config.toml`.
 
-Use a free console such as `tty2`. Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
+Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
 
 ### 1. Generate the configuration file (except on Arch Linux)
 
@@ -294,12 +315,29 @@ sudo bcon --init-config=system
 
 ### 2. Enable automatic startup
 
+> You can use `tty1`, but we recommend avoiding it because it may conflict with the system login screen.
+>
+> If `tty2` is in use, replace `tty2` in both commands below with a free console such as `tty3`.
+
 ```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-Press Ctrl+Alt+F2 to log in through bcon. Do not also start bcon from your login file on the same console.
+Do not also start bcon from your login file on the same console.
+
+### 3. Switch to bcon
+
+Starting the service leaves your current screen in view. To switch from `tty1` to bcon on `tty2` and back, use either the shortcuts or the commands below.
+
+The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
+
+| Action | Keyboard | Command |
+|---|---|---|
+| Show bcon on tty2 | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| Return to tty1 in this example | `Ctrl+Alt+F1` | `sudo chvt 1` |
+
+Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>

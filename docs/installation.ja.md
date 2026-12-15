@@ -277,12 +277,33 @@ EOF
 
 以下の手順で使う設定については、[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config)、[プリセット一覧](configuration.ja.md#利用可能なプリセット)、[キーバインド一覧](keybinds.ja.md)をご覧ください。
 
+### 仮想コンソールとは
+
+仮想コンソールは、1 台のモニターで切り替えて使える Linux の作業画面です。
+
+systemd で bcon を起動すると、仮想コンソールを 1 つ使います。このガイドでは `tty2` を例にしていますが、空いている番号を選べます。
+
+systemd の既定では、空いている `tty1`〜`tty6` に切り替えるとログイン画面が開きます。デスクトップ環境も仮想コンソール（tty）の一つに表示されます。
+
+> [!NOTE]
+> **デスクトップ環境と bcon は併用できます。**
+> 最近の GNOME（GDM）では、ログイン画面に `tty1`、デスクトップに **`tty2`** を使う構成が一般的です。デスクトップの端末で `sudo fgconsole` を実行すると、使用中の番号を確認できます。
+>
+> `2` と表示され、`tty3` が空いている場合は、下の手順 2 の代わりに次の 2 行を実行します。`bcon@.service` の編集は不要です。
+>
+> ```bash
+> sudo systemctl disable getty@tty3
+> sudo systemctl enable --now bcon@tty3
+> ```
+>
+> `Ctrl+Alt+F3` で bcon に切り替え、`Ctrl+Alt+F2` でデスクトップに戻れます。標準ログインに戻すときも `tty3` を指定してください。
+
 <details open>
 <summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
 
 **Arch Linux** の AUR 版には `/etc/bcon/config.toml` が含まれているため、**手順 2** に進んでください。
 
-ここでは空いているコンソールとして `tty2` を使います。先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力には `dbus-daemon` が必要です（Arch Linux では上記の `dbus` に含まれます）。
+先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力には `dbus-daemon` が必要です（Arch Linux では上記の `dbus` に含まれます）。
 
 ### 1. 設定ファイルの生成（Arch Linux を除く）
 
@@ -294,12 +315,29 @@ sudo bcon --init-config=system
 
 ### 2. 自動起動の有効化
 
+> `tty1` も指定できますが、システムのログイン画面と競合する場合があるため非推奨です。
+>
+> `tty2` が使用中の場合は、以下の 2 行の `tty2` をどちらも空いているコンソール名（例：`tty3`）に置き換えてください。
+
 ```bash
 sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-Ctrl+Alt+F2 で bcon のログイン画面に切り替えます。同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+
+### 3. bcon の画面に切り替える
+
+サービスを起動しても画面は自動で切り替わりません。`tty1` から `tty2` の bcon に移動して戻るには、次のキーかコマンドを使います。
+
+`Ctrl+Alt+F2` と `sudo chvt 2` の `2` は、どちらも切替先の仮想コンソール番号（`tty2`）を表します。
+
+| 操作 | キーボード | コマンド |
+|---|---|---|
+| bcon を表示（tty2） | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| 元の画面に戻る（tty1 の場合） | `Ctrl+Alt+F1` | `sudo chvt 1` |
+
+別の画面に移っても bcon は終了しません。SSH から `chvt` を実行すると、接続先のマシンの画面が切り替わります。
 
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>

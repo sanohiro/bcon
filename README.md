@@ -19,7 +19,7 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 
 ## Why bcon?
 
-AI coding tools (Claude Code, Codex, Gemini CLI) have transformed development workflows. We spend less time in VSCode and more time in the terminal.
+AI coding tools (Claude Code, Codex, Antigravity CLI) have transformed development workflows. We spend less time in VSCode and more time in the terminal.
 
 Look around — the only thing running on your X11/Wayland session might be a terminal emulator. So why not skip the desktop entirely?
 
@@ -74,7 +74,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Bracketed Paste**: Secure paste mode support
 - **Colored Underlines**: SGR 58/59 colored underline with 5 styles (single, double, curly, dotted, dashed)
 - **Synchronized Output**: Mode 2026 flicker-free rendering for fast-updating applications
-- **Fast listings** with [scripts/bdir](scripts/bdir). Run `scripts/bdir -1` to batch GNU ls output and present the completed listing in one update. Scroll back to inspect earlier files.
 - **OSC 4/10/11/12**: Dynamic palette, foreground, background, and cursor color changes
 - **Notifications**: OSC 9 (iTerm2) and OSC 99 (Kitty) desktop notification protocols with toast overlay and progress bar
 
@@ -104,6 +103,8 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **URL Detection**: Ctrl+Click to copy URLs
 
 ## Installation
+
+You can keep your X11 or Wayland desktop open and run bcon on [another virtual console](docs/installation.md#what-is-a-virtual-console).
 
 **[Installation Guide](docs/installation.md)**
 
