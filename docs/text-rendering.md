@@ -761,3 +761,18 @@ Separately reduce partial coverage in native bold CJK bitmaps by
 to distinguish from regular. At 16 px I found the openings in 認識
 easier to follow on black. Dense 鬱 still looks crowded at 12 px.
 These observations are from screenshots without a physical panel test.
+
+### Preserve gaps in grayscale CJK bold
+
+For native CJK bold and bold italic, compare each grayscale sample with
+the original samples immediately to its left and right, then above and
+below it. Take the smaller coverage in each pair and the larger of those
+two minima. A missing neighbor counts as zero. Where that value exceeds
+the center coverage `a`, use the difference `gap` to increase the
+coefficient from 0.5 to `0.5 + 1.6 * gap`. Clamp the resulting coverage
+to zero. This clears narrow gaps in 識 and 構 while retaining the existing
+weight on outer edges. LCD rendering keeps the per-channel curve above.
+
+Compare the sample lines above at 12, 14, 16 and 20 px with
+`font.render_mode` omitted. Check that regular text, including the faint
+horizontal strokes in 警, matches the original grayscale rendering.

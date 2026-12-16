@@ -83,6 +83,41 @@ fn cjk_bold_coverage(sample: u8) -> u8 {
     sample - ((a * (255 - a) + 255) / 510) as u8
 }
 
+fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode) {
+    // LCD samples are separate color channels, not adjacent grayscale pixels.
+    if mode != LcdMode::Grayscale || width == 0 {
+        for sample in bitmap {
+            *sample = cjk_bold_coverage(*sample);
+        }
+        return;
+    }
+
+    // Read the original coverage so that the result is independent of scan order.
+    let src = bitmap.to_vec();
+    for (i, sample) in bitmap.iter_mut().enumerate() {
+        let x = i % width;
+        let horizontal = if x > 0 && x + 1 < width {
+            src[i - 1].min(src[i + 1])
+        } else {
+            0
+        };
+        let vertical = if i >= width && i + width < src.len() {
+            src[i - width].min(src[i + width])
+        } else {
+            0
+        };
+        // Only open gaps with higher coverage on both sides of one axis.
+        let flank = horizontal.max(vertical);
+        if flank > *sample {
+            let a = f32::from(*sample) / 255.0;
+            let gap = f32::from(flank) / 255.0 - a;
+            *sample = ((a - (0.5 + 1.6 * gap) * a * (1.0 - a)) * 255.0).round() as u8;
+        } else {
+            *sample = cjk_bold_coverage(*sample);
+        }
+    }
+}
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -863,9 +898,7 @@ impl LcdGlyphAtlas {
         }
         // Open counters in dense CJK bold faces once at cache insertion.
         // Keep the outline metrics, solid strokes and empty padding intact.
-        for sample in &mut glyph.bitmap {
-            *sample = cjk_bold_coverage(*sample);
-        }
+        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, self.lcd_mode);
         Some(glyph)
     }
 
@@ -1153,6 +1186,26 @@ mod tests {
             assert!(cjk_bold_coverage(a - 1) <= cjk_bold_coverage(a));
             assert!((1..=a).contains(&cjk_bold_coverage(a)));
         }
+    }
+
+    #[test]
+    fn cjk_bold_opens_grayscale_gaps_along_either_axis() {
+        for width in [1, 3] {
+            let mut pixels = [255, 128, 255];
+            adjust_cjk_bold(&mut pixels, width, LcdMode::Grayscale);
+            assert_eq!(pixels, [255, 45, 255]);
+        }
+    }
+
+    #[test]
+    fn cjk_bold_respects_row_edges_and_lcd_channels() {
+        let src = [0, 255, 128, 255, 128, 0];
+        for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
+            let mut pixels = src;
+            adjust_cjk_bold(&mut pixels, 2, mode);
+            assert_eq!(pixels, src.map(cjk_bold_coverage));
+        }
+        adjust_cjk_bold(&mut [], 0, LcdMode::Grayscale);
     }
 
     #[test]
