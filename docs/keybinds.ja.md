@@ -32,7 +32,7 @@
 
 ## 仮想コンソールの切替
 
-`Ctrl+Alt` を押しながら `F1`〜`F12` で同じ番号の画面に切り替えます。`bcon@tty2` なら `Ctrl+Alt+F2` です。[元の画面に戻る方法とコマンド](installation.ja.md#3-bcon-の画面に切り替える)
+`Ctrl+Alt` を押しながら `F1`〜`F12` で同じ番号の画面に切り替えます。`bcon@tty2` なら `Ctrl+Alt+F2` です。[元の画面に戻る方法とコマンド](installation.ja.md#画面の切り替え)
 
 ## モニター操作
 

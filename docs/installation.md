@@ -356,16 +356,7 @@ Do not also start bcon from your login file on the same console.
 
 ### 3. Switch to bcon
 
-Starting the service leaves your current screen in view. To switch from `tty1` to bcon on `tty2` and back, use either the shortcuts or the commands below.
-
-The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
-
-| Action | Keyboard | Command |
-|---|---|---|
-| Show bcon on tty2 | `Ctrl+Alt+F2` | `sudo chvt 2` |
-| Return to tty1 in this example | `Ctrl+Alt+F1` | `sudo chvt 1` |
-
-Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.
+Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>
@@ -422,4 +413,16 @@ Linux lets you switch between several workspaces on one monitor. Each workspace 
 
 Both startup examples use `tty2`. Run `sudo fgconsole` in a desktop terminal to check which console your desktop uses.
 
-For example, if your desktop uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in the examples. Press `Ctrl+Alt+F3` to switch to `tty3` and `Ctrl+Alt+F2` to return to your desktop.
+For example, if your desktop uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in the examples.
+
+### Switching consoles
+
+The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
+
+| Action | Keyboard | Command |
+|---|---|---|
+| Switch to `tty1` | `Ctrl+Alt+F1` | `sudo chvt 1` |
+| Switch to `tty2` | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| Switch to `tty3` | `Ctrl+Alt+F3` | `sudo chvt 3` |
+
+Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.
