@@ -44,12 +44,29 @@ def validate_frame(stages):
         return  # Older builds and the neutral startup path.
     # A recovery modeset has different timing boundaries. Keep its logs
     # for diagnosis and exclude it from the normal startup comparison.
-    order = ("modeset_deferred", "frame_start", "rendered", "swap", "lock",
-             "initial_commit_start", "modeset", "submitted", "retired")
+    atomic = ("modeset_test_start", "modeset_commit_start", "modeset_commit_return")
+    cursor = ("initial_cursor_start", "initial_cursor_created", "initial_cursor_done")
+    # Legacy KMS has no atomic ioctls. Older builds lack both sets of markers.
+    order = ["modeset_deferred", "frame_start", "rendered", "swap", "lock",
+             "initial_commit_start"]
+    if stages.keys() & set(atomic):
+        order.extend(atomic)
+    order.append("modeset")
+    if stages.keys() & set(cursor):
+        order.extend(cursor)
+    order.extend(("submitted", "retired"))
     if ("initial_swap" in stages or "flip_event" in stages or
             not set(order).issubset(stages) or
             any(stages[a] > stages[b] for a, b in zip(order, order[1:]))):
         raise RuntimeError("unexpected initial modeset sequence")
+
+
+def exec_to_pty_frame_us(exec_to_main_us, stages):
+    """Only attribute first-frame retirement to PTY content seen before drawing."""
+    if ("pty_change" in stages and "frame_start" in stages and
+            stages["pty_change"] <= stages["frame_start"] <= stages["retired"]):
+        return exec_to_main_us + stages["retired"]
+    return None
 
 
 def sample(g, directory, args, index, binary, trace, ticks):
@@ -110,6 +127,8 @@ def sample(g, directory, args, index, binary, trace, ticks):
         entry = re.search(r"^BCON_MAIN_MONOTONIC_US (\d+)$", rest, re.M)
         if entry:
             result["exec_to_main_us"] = int(entry[1]) - int(epoch) // 1000
+            result["exec_to_pty_frame_us"] = exec_to_pty_frame_us(
+                result["exec_to_main_us"], stages)
     return result
 
 
@@ -124,9 +143,24 @@ def summarize(samples):
             low = median = high = values[0]
         else:
             low, median, high = statistics.quantiles(values, method="inclusive")
-        result[name] = dict(q1_ms=low, median_ms=median, q3_ms=high)
+        result[name] = dict(q1_ms=low, median_ms=median, q3_ms=high,
+                            under_100_ms=sum(t < 100 for t in values))
     result["reduction_percent"] = 100 * (1 - result["after"]["median_ms"] /
                                          result["before"]["median_ms"])
+    return result
+
+
+def summarize_launches(rows):
+    visible = {name: [r["visible_ms"] for r in group] for name, group in rows.items()}
+    result = summarize(visible)
+    if any("startup_us" in r for group in rows.values() for r in group):
+        frames = {name: [r["exec_to_pty_frame_us"] / 1000 for r in group
+                         if r.get("exec_to_pty_frame_us") is not None]
+                  for name, group in rows.items()}
+        result["pty_frame_counts"] = {name: len(times) for name, times in frames.items()}
+        # Dropping unmatched launches would bias the comparison and mispair rounds.
+        if all(len(times) == result["pairs"] for times in frames.values()):
+            result["exec_to_pty_frame"] = summarize(frames)
     return result
 
 
@@ -164,8 +198,8 @@ def main():
                     print(json.dumps(row), file=output)
                 print(index, name, row["visible_ms"], flush=True)
                 if index:
-                    samples[name].append(row["visible_ms"])
-    summary = json.dumps(summarize(samples), indent=2)
+                    samples[name].append(row)
+    summary = json.dumps(summarize_launches(samples), indent=2)
     (directory / "summary.json").write_text(summary + "\n")
     print(summary)
 

@@ -819,6 +819,31 @@ Only `visible_ms` checks for the marker on the host. RSS, faults and CPU
 ticks sample the launcher and terminal process about 150 ms later, excluding
 the PTY child. Recheck without instrumentation before drawing conclusions.
 
+The top-level `before` and `after` summaries count host samples strictly
+below 100 ms in `under_100_ms`. With tracing, `exec_to_pty_frame_us` adds
+the guest launcher interval to first-frame retirement only if a visible
+PTY change was processed by `frame_start`. The summary reports eligible
+`pty_frame_counts` and includes a separate `exec_to_pty_frame` comparison
+in ms only when every measured launch qualifies. This checks guest timing
+without counting a blank first frame as startup success. A PTY change
+alone cannot identify the marker or establish physical scanout time.
+
+For a deferred first modeset, split the guest `startup_us` trace at
+these boundaries. Compute differences within each launch.
+
+| Interval | Work |
+| --- | --- |
+| `initial_commit_start` → `modeset_test_start` | Build atomic request and clone for validation |
+| `modeset_test_start` → `modeset_commit_start` | TEST_ONLY |
+| `modeset_commit_start` → `modeset_commit_return` | Blocking commit including any wait for the rendering fence |
+| `modeset_commit_return` → `modeset` | Finish switch, drain events and discover planes |
+| `initial_cursor_start` → `initial_cursor_created` | Attempt hardware cursor creation and installation |
+| `initial_cursor_created` → `initial_cursor_done` | Position the cursor or request software redraw |
+
+Legacy KMS lacks the atomic markers. Check the log for retries and
+fallbacks because each marker records its first occurrence. The host
+can observe output while cursor setup is still running.
+
 For first input checks add `--echo-delay-ms 0` or `--echo-delay-ms 50`.
 The worker sets raw input before displaying the marker. The host sends
 x after the specified delay and waits for the worker to draw a second
