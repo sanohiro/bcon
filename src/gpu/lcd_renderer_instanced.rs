@@ -73,7 +73,7 @@ in float v_lcd_disable;
 uniform sampler2D u_atlas;
 uniform float u_gamma;
 uniform float u_stem_darkening;
-uniform vec2 u_contrast_weight; // contrast, bright-background edge weight
+uniform float u_contrast;
 uniform float u_fringe_reduction;
 uniform int u_subpixel_bgr;
 uniform bool u_over_video;
@@ -105,8 +105,8 @@ void main() {
 
     coverage = pow(coverage, vec3(u_gamma));
 
-    if (u_contrast_weight.x != 1.0) {
-        coverage = clamp((coverage - 0.5) * u_contrast_weight.x + 0.5, 0.0, 1.0);
+    if (u_contrast != 1.0) {
+        coverage = clamp((coverage - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     }
 
     if (u_stem_darkening > 0.0) {
@@ -115,17 +115,22 @@ void main() {
         coverage = min(coverage + darken, vec3(1.0));
     }
 
-    // Per-instance LCD disable: use grayscale AA for colored backgrounds
-    // Use max instead of avg to preserve sharpness (especially for thin strokes like 'r')
-    float gray = max(max(coverage.r, coverage.g), coverage.b);
-    // The background pass already filled the cell. Empty LCD padding can
-    // overlap a neighboring stroke, including samples clipped by contrast.
-    if (gray == 0.0) discard;
+    // Empty LCD padding can overlap a neighboring stroke.
+    float peak = max(max(coverage.r, coverage.g), coverage.b);
+    if (peak == 0.0) discard;
+
+    // On light backgrounds, peak coverage widens verticals without
+    // helping thin horizontal strokes. Use the mean for dark ink and
+    // keep peak suppression for light text on dark or colored cells.
+    float dark_ink = clamp(dot(v_bg_linear - v_fg_linear.rgb,
+                               vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float gray = mix(peak, dot(coverage, vec3(1.0 / 3.0)), dark_ink);
     coverage = mix(coverage, vec3(gray), v_lcd_disable);
 
-    float bg_luma = dot(v_bg_linear, vec3(0.2126, 0.7152, 0.0722));
-    // Adjust only edges. Solid ink and empty space retain their exact colors.
-    coverage += u_contrast_weight.y * bg_luma * coverage * (1.0 - coverage);
+    // Compensate for the loss of apparent weight in linear-light blending.
+    // Favor weak samples split across rows. The curve is monotone, fixes
+    // zero and one, and does not depend on the zoom level.
+    coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
 
     vec3 blended_linear = mix(v_bg_linear, v_fg_linear.rgb, coverage * v_fg_linear.a);
     vec3 blended_srgb = linear_to_srgb(blended_linear);
@@ -136,30 +141,6 @@ void main() {
 }
 "#;
 
-// Small dark glyphs lose apparent weight in linear-light composition.
-// Use the atlas size so zoom and font changes take effect on the next flush.
-fn bright_edge_weight(size_px: u32) -> f32 {
-    match size_px {
-        ..=14 => 0.65,
-        15 => 0.275, // halfway to the regular weight at 16 px
-        _ => -0.1,
-    }
-}
-
-#[test]
-fn bright_edge_curve_preserves_endpoints_and_order() {
-    for size in [12, 13, 14, 15, 16, 20] {
-        let weight = bright_edge_weight(size);
-        let curve = |a: f32| a + weight * a * (1.0 - a);
-        assert_eq!(curve(0.0), 0.0);
-        assert_eq!(curve(1.0), 1.0);
-        assert_eq!(curve(0.5) > 0.5, size < 16);
-        for n in 0..255 {
-            assert!(curve(n as f32 / 255.0) < curve((n + 1) as f32 / 255.0));
-        }
-    }
-}
-
 /// LCD shader for instanced rendering
 pub struct LcdShaderInstanced {
     program: glow::Program,
@@ -167,7 +148,7 @@ pub struct LcdShaderInstanced {
     pub u_atlas: glow::UniformLocation,
     pub u_gamma: glow::UniformLocation,
     pub u_stem_darkening: glow::UniformLocation,
-    pub u_contrast_weight: glow::UniformLocation,
+    pub u_contrast: glow::UniformLocation,
     pub u_fringe_reduction: glow::UniformLocation,
     u_over_video: glow::UniformLocation,
     pub u_subpixel_bgr: glow::UniformLocation,
@@ -194,9 +175,9 @@ impl LcdShaderInstanced {
             gl.get_uniform_location(program, "u_stem_darkening")
                 .ok_or_else(|| anyhow!("u_stem_darkening uniform not found"))?
         };
-        let u_contrast_weight = unsafe {
-            gl.get_uniform_location(program, "u_contrast_weight")
-                .ok_or_else(|| anyhow!("u_contrast_weight uniform not found"))?
+        let u_contrast = unsafe {
+            gl.get_uniform_location(program, "u_contrast")
+                .ok_or_else(|| anyhow!("u_contrast uniform not found"))?
         };
         let u_fringe_reduction = unsafe {
             gl.get_uniform_location(program, "u_fringe_reduction")
@@ -217,7 +198,7 @@ impl LcdShaderInstanced {
             u_atlas,
             u_gamma,
             u_stem_darkening,
-            u_contrast_weight,
+            u_contrast,
             u_fringe_reduction,
             u_over_video,
             u_subpixel_bgr,
@@ -254,9 +235,9 @@ impl LcdShaderInstanced {
         }
     }
 
-    fn set_contrast_weight(&self, gl: &glow::Context, contrast: f32, weight: f32) {
+    fn set_contrast(&self, gl: &glow::Context, contrast: f32) {
         unsafe {
-            gl.uniform_2_f32(Some(&self.u_contrast_weight), contrast, weight);
+            gl.uniform_1_f32(Some(&self.u_contrast), contrast);
         }
     }
 
@@ -765,9 +746,7 @@ impl LcdTextRendererInstanced {
             self.shader.set_projection(gl, &projection);
             self.shader.set_gamma(gl, self.gamma);
             self.shader.set_stem_darkening(gl, self.stem_darkening);
-            self.shader.set_contrast_weight(
-                gl, self.contrast, bright_edge_weight(atlas.font_size_px()),
-            );
+            self.shader.set_contrast(gl, self.contrast);
             self.shader.set_fringe_reduction(gl, self.fringe_reduction);
             self.shader.set_subpixel_bgr(gl, self.subpixel_bgr);
 

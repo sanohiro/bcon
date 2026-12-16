@@ -483,31 +483,36 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         assert_ne!(strips[0], strips[1]);
         assert_eq!(strips[2][..8], strips[0][..8]);
         assert_eq!(strips[2][8..], strips[1][8..]);
-        // Hold coverage fixed across zoom levels to isolate bright-background
-        // edge weight from FreeType rasterization and atlas placement.
-        let mut edges = Vec::new();
-        for size in [16., 12., 14., 15., 16.] {
+        // A thin horizontal stroke split across two rows can leave each
+        // texel at ~37% coverage (e.g. 警). Check actual sRGB output and
+        // keep the same transfer function across zoom levels.
+        let ramp = crate::font::lcd_atlas::GlyphInfo {
+            atlas: [8, 0, 512, 2], width: 256, height: 1, ..Default::default()
+        };
+        let mask: Vec<u8> = (0..=255).flat_map(|a| [a; 3]).collect();
+        let mut reference = None;
+        gl.disable(glow::DITHER);
+        for size in [16., 12., 14., 15., 20., 16.] {
             atlas.resize(size);
             atlas.upload_if_dirty(&gl);
             atlas.bind(&gl, 0);
-            let mask = [0, 0, 0, 128, 128, 128, 255, 255, 255, 0, 0, 0];
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 256, 1, glow::RGB,
                 glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
             gl.clear(glow::COLOR_BUFFER_BIT);
             tr.begin();
-            tr.push_glyph_scaled(&glyph, 0., 0., 4., 1., [0., 0., 0., 1.], [1.; 3], 0., &atlas);
+            tr.push_glyph_scaled(&ramp, 0., 0., 256., 1., [0., 0., 0., 1.], [1.; 3], 0.75, &atlas);
             tr.flush(&gl, &atlas, W, H);
-            let mut strip = [0; 16];
-            gl.read_pixels(0, H as i32 - 1, 4, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+            let mut strip = [0; 256 * 4];
+            gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(&mut strip));
             assert_eq!(gl.get_error(), glow::NO_ERROR);
-            assert_eq!(strip[..3], [255; 3]);
-            assert_eq!(strip[8..11], [0; 3]);
-            edges.push(strip[4]);
+            let levels: Vec<_> = strip.chunks_exact(4).map(|pixel| pixel[0]).collect();
+            assert_eq!((levels[0], levels[255]), (255, 0));
+            assert!(levels.windows(2).all(|pair| pair[0] >= pair[1]));
+            assert!((130..=175).contains(&levels[96]), "thin stroke at {size}px: {}", levels[96]);
+            assert_eq!(&levels, reference.get_or_insert_with(|| levels.clone()));
         }
-        assert_eq!(edges[0], edges[4]);
-        assert_eq!(edges[1], edges[2]);
-        assert!(edges[2] < edges[3] && edges[3] < edges[4], "{edges:?}");
+        gl.enable(glow::DITHER);
         if let Some(path) = std::env::var_os("BCON_TEST_TEXT_PNG") {
             capture_text(&gl, std::path::Path::new(&path))?;
         }

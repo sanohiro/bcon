@@ -77,6 +77,12 @@ fn cjk_offset(ch: char, advance: f32, cell: f32, em: u32) -> i32 {
     0
 }
 
+// Reduce partial coverage a by half of a * (1 - a), rounded to 8 bits.
+fn cjk_bold_coverage(sample: u8) -> u8 {
+    let a = u16::from(sample);
+    sample - ((a * (255 - a) + 255) / 510) as u8
+}
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -847,12 +853,20 @@ impl LcdGlyphAtlas {
             regular.sibling_face(true, false, self.lcd_filter, self.lcd_weights)
         });
         let bold = self.cjk_bold.get_mut()?.as_mut()?;
-        let glyph = if style == FontStyle::BoldItalic {
+        let mut glyph = if style == FontStyle::BoldItalic {
             bold.rasterize_italic_with_phase(ch, phase)?
         } else {
             bold.rasterize_with_phase(ch, phase)?
         };
-        (glyph.advance == advance).then_some(glyph)
+        if glyph.advance != advance {
+            return None;
+        }
+        // Open counters in dense CJK bold faces once at cache insertion.
+        // Keep the outline metrics, solid strokes and empty padding intact.
+        for sample in &mut glyph.bitmap {
+            *sample = cjk_bold_coverage(*sample);
+        }
+        Some(glyph)
     }
 
     /// Rasterize styled glyph from font chain (main → symbols → CJK → fallbacks)
@@ -1067,10 +1081,6 @@ impl LcdGlyphAtlas {
         self.invalidate();
     }
 
-    pub(crate) fn font_size_px(&self) -> u32 {
-        self.font_size
-    }
-
     /// Change font size and rebuild atlas
     pub fn resize(&mut self, new_size: f32) -> (f32, f32) {
         let new_size_u32 = new_size as u32;
@@ -1133,6 +1143,17 @@ fn glyph_pixel_rgb(bitmap: &[u8], pixel: usize, mode: LcdMode) -> Option<[u8; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cjk_bold_keeps_solid_strokes_and_padding() {
+        assert_eq!(cjk_bold_coverage(0), 0);
+        assert_eq!(cjk_bold_coverage(128), 96);
+        assert_eq!(cjk_bold_coverage(255), 255);
+        for a in 1..=255 {
+            assert!(cjk_bold_coverage(a - 1) <= cjk_bold_coverage(a));
+            assert!((1..=a).contains(&cjk_bold_coverage(a)));
+        }
+    }
 
     #[test]
     fn cjk_placement_preserves_relative_bearings_and_advance() {
