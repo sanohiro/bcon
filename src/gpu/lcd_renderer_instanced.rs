@@ -148,7 +148,7 @@ pub struct LcdShaderInstanced {
 
 impl LcdShaderInstanced {
     pub fn new(gl: &glow::Context) -> Result<Self> {
-        let program = super::shader::compile_program(gl, LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)?;
+        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {

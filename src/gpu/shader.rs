@@ -178,7 +178,7 @@ impl TextShader {
     }
 
     fn new_internal(gl: &glow::Context, fragment_shader: &str, mode_name: &str) -> Result<Self> {
-        let program = compile_program(gl, TEXT_VERTEX_SHADER, fragment_shader)?;
+        let program = compile_program(gl, ["text_vs", "text_fs", "text_link"], TEXT_VERTEX_SHADER, fragment_shader)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
@@ -316,7 +316,7 @@ pub struct CurlyShader {
 
 impl CurlyShader {
     pub fn new(gl: &glow::Context) -> Result<Self> {
-        let program = compile_program(gl, CURLY_VERTEX_SHADER, CURLY_FRAGMENT_SHADER)?;
+        let program = compile_program(gl, ["curly_vs", "curly_fs", "curly_link"], CURLY_VERTEX_SHADER, CURLY_FRAGMENT_SHADER)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
@@ -419,7 +419,7 @@ pub struct UiShader {
 impl UiShader {
     /// Compile and link UI shader
     pub fn new(gl: &glow::Context) -> Result<Self> {
-        let program = compile_program(gl, UI_VERTEX_SHADER, UI_FRAGMENT_SHADER)?;
+        let program = compile_program(gl, ["ui_vs", "ui_fs", "ui_link"], UI_VERTEX_SHADER, UI_FRAGMENT_SHADER)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
@@ -504,13 +504,16 @@ pub fn ortho_projection_rotated(logical_w: f32, logical_h: f32, rotation: u32) -
 /// Compile shader and link program
 pub(super) fn compile_program(
     gl: &glow::Context,
+    [vertex, fragment, link]: [&'static str; 3],
     vertex_src: &str,
     fragment_src: &str,
 ) -> Result<glow::Program> {
     unsafe {
         let vs = compile_shader(gl, glow::VERTEX_SHADER, vertex_src)?;
+        crate::latency::startup_mark(vertex);
         let _vs = super::Cleanup::new(|| gl.delete_shader(vs));
         let fs = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_src)?;
+        crate::latency::startup_mark(fragment);
         let _fs = super::Cleanup::new(|| gl.delete_shader(fs));
 
         let program = gl
@@ -527,6 +530,7 @@ pub(super) fn compile_program(
             return Err(anyhow!("Shader link failed: {}", log));
         }
 
+        crate::latency::startup_mark(link);
         // Release the linked shader objects before returning the program.
         gl.detach_shader(program, vs);
         gl.detach_shader(program, fs);

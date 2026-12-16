@@ -1726,6 +1726,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("VT switcher ready");
 
     // Phase 1: DRM/KMS initialization
+    startup.mark("drm_start");
     info!("Phase 1: DRM/KMS initialization...");
     let drm_path = if cfg.drm.device == "auto" || cfg.drm.device.is_empty() {
         let path = find_drm_device(safe_start)?;
@@ -1740,6 +1741,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         path
     };
 
+    startup.mark("drm_path");
     // Keep the consumer FD alive across the whole DRM session.
     #[cfg(all(target_os = "linux", feature = "seatd"))]
     let seat_drm_device = seat_session.as_ref()
@@ -1762,6 +1764,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
     };
 
+    startup.mark("drm_device");
     // Acquire DRM master only if the active backend is actually in the foreground.
     // This prevents bcon from stealing the visible console at boot.
     let mut initial_drm_master = false;
@@ -1846,10 +1849,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             None
         }
     };
+    startup.mark("connectors_start");
     #[cfg(target_os = "linux")]
     let mut last_connector_snapshot =
         drm::hotplug::snapshot_connectors(&drm_device).unwrap_or_default();
 
+    startup.mark("connectors");
     // Detect display configuration (prefer external monitors if configured)
     let mut profiles = drm::profiles::Profiles::new(&cfg.display, safe_start, &last_connector_snapshot);
     let mut display_config = profiles.startup(&drm_device)
@@ -1875,6 +1880,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         })?
     };
 
+    startup.mark("font_data");
     // Apply display scale factor to font size
     let scale_factor = cfg
         .appearance
@@ -1915,6 +1921,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         load_main(font_data.clone())
     })?;
 
+    startup.mark("ft_face");
     // Logical screen dimensions used by the renderer/grid/layout/input layers.
     // When `display.rotation` is 90/270, these are the physical dims swapped.
     // The framebuffer, DRM mode, and GL viewport keep the *physical* values.
@@ -1990,6 +1997,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
         };
 
+        startup.mark("tty_keyboard");
         // Auto-scale mouse speed for high-resolution displays
         // libinput's relative deltas are calibrated for ~1080p; scale up for higher resolutions
         // Mouse speed: if explicitly set in config, use that value directly.
@@ -2064,8 +2072,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         Ok((keyboard, evdev_keyboard))
     };
 
-    // Only send paths and face indices between threads. GL, FreeType
-    // and the session remain on the main thread.
+    // Font lookup sends only paths and face indices. FreeType and the
+    // seat session remain on the main thread.
     let resolve_faces = || {
         // Load CJK font (supports file paths and font names, continue on failure)
         let cjk_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.cjk.is_empty() {
@@ -2080,6 +2088,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             font::atlas::find_cjk_font()
         };
 
+        latency::startup_mark("cjk_lookup");
         // Create emoji atlas (resolve font name to path if needed)
         let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
             let p = std::path::Path::new(&cfg.font.emoji);
@@ -2099,6 +2108,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             None
         };
+        latency::startup_mark("emoji_lookup");
         // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
         let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
             match font::fontconfig::resolve_face(&cfg.font.symbols) {
@@ -2122,31 +2132,63 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Join both workers even on input setup errors.
     let gbm_file = drm_device.dup_fd()?;
     let clock = startup.clock();
-    let (gbm_device, (keyboard, mut evdev_keyboard), (cjk_font_data, emoji_resolved_path, symbols_font_data)) = std::thread::scope(|scope| -> Result<_> {
+    let input_pending = std::sync::atomic::AtomicBool::new(true);
+    let (mut gbm_device, (keyboard, mut evdev_keyboard), fallback) = std::thread::scope(|scope| -> Result<_> {
         info!("Creating GBM device...");
-        let worker = std::thread::Builder::new().name("gbm-init".into())
-            .spawn_scoped(scope, move || latency::timed(clock, || gpu::GbmDevice::new(gbm_file)))?;
+        // Start lookup before the driver can hold the dynamic loader lock
+        // during thread startup. Join it first so face loading can overlap EGL.
         let faces = std::thread::Builder::new().name("font-lookup".into())
-            .spawn_scoped(scope, || latency::timed(clock, resolve_faces));
-        let (input, input_done) = latency::timed(clock, setup_input);
-        let (device, gbm_done) = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))?;
+            .spawn_scoped(scope, || latency::timed(clock, "fonts_start", "fallback_fonts", resolve_faces));
+        let input_pending = &input_pending;
+        let worker = std::thread::Builder::new().name("gbm-init".into())
+            .spawn_scoped(scope, move || {
+                latency::timed(clock, "gbm_start", "gpu_ready", || {
+                    gpu::GbmDevice::prepare(gbm_file, input_pending)
+                })
+            })?;
+        startup.mark("input_start");
+        let input = setup_input();
+        input_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        startup.mark("input");
         let (resolved, fonts_done) = match faces {
             Ok(worker) => worker.join().map_err(|_| anyhow::anyhow!("font lookup panicked"))?,
-            Err(_) => latency::timed(clock, resolve_faces),
+            Err(_) => {
+                startup.mark("fonts_start");
+                let faces = resolve_faces();
+                startup.mark("fallback_fonts");
+                (faces, Vec::new())
+            }
         };
-        startup.record("input", input_done);
-        startup.record("gbm", gbm_done);
-        startup.record("fallback_fonts", fonts_done);
-        Ok((device?, input?, resolved))
+        // Open fallback faces on the main thread while the GPU worker
+        // finishes driver and context setup. Keep FreeType objects local.
+        let (cjk, emoji, symbols) = resolved;
+        let open = |face, name| {
+            font::freetype::FtFont::load(
+                font::freetype::FaceSource::File(face), font_size, lcd_mode,
+                lcd_filter, cfg.font.lcd_weights, hinting_mode,
+            ).map_err(|e| warn!("Failed to load {name} font: {e}")).ok()
+        };
+        startup.mark("faces_start");
+        let symbols = symbols.and_then(|face| open(face, "symbols"));
+        startup.mark("symbols_face");
+        let cjk = cjk.and_then(|face| open(face, "CJK"));
+        startup.mark("cjk_face");
+        let (device, gbm_done) = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))?;
+        startup.merge(gbm_done);
+        startup.merge(fonts_done);
+        Ok((device?, input?, (cjk, emoji, symbols)))
     })?;
 
+    let (font_cjk, emoji_resolved_path, font_symbols) = fallback;
     startup.mark("devices_and_fonts");
-    let create_window = |config: &drm::DisplayConfig| -> Result<_> {
+    let mut create_window = |config: &drm::DisplayConfig| -> Result<_> {
+        startup.mark("surface_start");
         let surface = gpu::GbmSurface::new(gbm_device.device(), config.width, config.height)?;
-        let context = gpu::EglContext::new(gbm_device.device(), surface.surface())?;
-        Ok((surface, context))
+        startup.mark("gbm_surface");
+        let (context, renderers) = gbm_device.window(&surface)?;
+        Ok((surface, context, renderers))
     };
-    let (mut gbm_surface, mut egl_context) = match create_window(&display_config) {
+    let (mut gbm_surface, mut egl_context, early_renderers) = match create_window(&display_config) {
         Ok(window) => window,
         Err(error) => {
             warn!("Initial rendering surface unavailable: {error:#}");
@@ -2162,7 +2204,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Create OpenGL ES renderer
     info!("Creating OpenGL ES renderer...");
+    startup.mark("gles_start");
     let renderer = gpu::GlRenderer::new(&egl_context)?;
+    startup.mark("gles_symbols");
     renderer.set_viewport(
         0,
         0,
@@ -2197,12 +2241,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let saved_crtcs = &mut restore.saved;
 
     startup.mark("egl");
-    // Render first frame and set mode (only if we have DRM master).
+    // An unprivileged PTY can supply the first scanout buffer. Keep login
+    // and safe mode behind a successful neutral modeset as before.
     let scanout = &mut restore.scanout;
 
     // With libseat, DRM master is managed by the seat daemon - skip set_master()/drop_master().
     let seatd_manages_drm = use_seatd;
 
+    let mut pending_initial_modeset = false;
     if initial_drm_master {
         // Ensure we actually hold DRM master before the first modeset.
         if !seatd_manages_drm {
@@ -2211,15 +2257,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 initial_drm_master = false;
             }
         }
-        if initial_drm_master {
+        if initial_drm_master && early_terminal.is_some() && !safe_start {
+            restore.master = true;
+            pending_initial_modeset = true;
+            startup.mark("modeset_deferred");
+        } else if initial_drm_master {
             info!("First swap_buffers + set_crtc...");
+            startup.mark("initial_clear_start");
             let init_bg = cfg.appearance.background_rgb();
             renderer.clear(init_bg.0, init_bg.1, init_bg.2, 1.0);
             restore.master = true;
             let initial = (|| -> Result<()> {
+                startup.mark("initial_clear");
                 let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
+                startup.mark("initial_swap_start");
                 egl_context.swap_buffers()?;
+                startup.mark("initial_swap");
                 let bo = gbm_surface.lock_front_buffer()?;
+                startup.mark("initial_lock");
                 let frame = drm::scanout::Frame::new(&drm_device, bo)?;
                 scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
                 saved_crtcs.push(saved);
@@ -2250,7 +2305,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     screen_h = display_config.logical_height();
     grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
     grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
-    startup.mark("modeset");
+    if !pending_initial_modeset { startup.mark("modeset"); }
     // Phase 2: Text rendering initialization (FreeType + LCD subpixel)
     info!("Phase 2: fonts & shaders...");
     let gl = renderer.gl();
@@ -2258,7 +2313,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Create FreeType + LCD subpixel rendering atlas
     info!("Creating FreeType LCD atlas...");
     let mut glyph_atlas = font::lcd_atlas::LcdGlyphAtlas::new(
-        gl, font_main, font_size, symbols_font_data, cjk_font_data,
+        gl, font_main, font_size, font_symbols, font_cjk,
         lcd_mode, lcd_filter, cfg.font.lcd_weights, cfg.font.lcd_subpixel_positioning, hinting_mode,
     ).context("Failed to create LCD glyph atlas")?;
 
@@ -2287,11 +2342,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     startup.mark("emoji_atlas");
-    // Create LCD text renderer (FreeType + linear color space compositing)
-    // Uses GPU instancing: 1 draw call per flush
-    info!("Compiling GPU shaders...");
-    let mut text_renderer =
-        gpu::LcdTextRendererInstanced::new(gl).context("Failed to initialize LCD text renderer")?;
+    let gpu::Renderers {
+        text: mut text_renderer, ui: mut ui_renderer, image: mut image_renderer,
+        emoji: mut emoji_renderer, curly: mut curly_renderer,
+    } = match early_renderers {
+        Some(ready) => ready,
+        None => gpu::Renderers::new(gl)?,
+    };
     text_renderer.set_subpixel_bgr(subpixel_bgr);
     text_renderer.set_gamma(cfg.font.lcd_gamma);
     text_renderer.set_stem_darkening(cfg.font.lcd_stem_darkening);
@@ -2306,21 +2363,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         cfg.font.lcd_contrast,
         cfg.font.lcd_fringe_reduction
     );
-
-    // Create UI renderer (rounded rectangles for candidate window, etc.)
-    let mut ui_renderer = gpu::UiRenderer::new(gl).context("Failed to initialize UI renderer")?;
-
-    // Create image renderer (Sixel image rendering, etc.)
-    let mut image_renderer =
-        gpu::ImageRenderer::new(gl).context("Failed to initialize image renderer")?;
-
-    // Create emoji renderer (color emoji rendering)
-    let mut emoji_renderer =
-        gpu::EmojiRenderer::new(gl).context("Failed to initialize emoji renderer")?;
-
-    // Create curly underline renderer (SDF + smoothstep anti-aliasing)
-    let mut curly_renderer =
-        gpu::CurlyRenderer::new(gl).context("Failed to initialize curly renderer")?;
 
     // Propagate display rotation to all renderers (used by their projection matrix).
     {
@@ -2411,8 +2453,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Terminal loop started");
     info!("All phases complete, entering main loop");
 
-    // Notify systemd that we're ready
-    let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Ready]);
+    // Preserve the readiness boundary when the first frame sets the mode.
+    let notify_ready = || {
+        let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Ready]);
+    };
+    if !pending_initial_modeset { notify_ready(); }
 
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
@@ -2438,12 +2483,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mouse_pane: Option<pane::PaneId> = None;
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
-    let mut hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle);
-    if hw_cursor.is_some() {
-        info!("Using DRM hardware cursor");
-    } else {
-        warn!("Hardware cursor unavailable, falling back to software cursor");
-    }
+    // A modeset can disable the cursor plane. Install it after the commit.
+    let create_cursor = |config: &drm::DisplayConfig| {
+        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle);
+        if cursor.is_none() {
+            warn!("Hardware cursor unavailable, falling back to software cursor");
+        }
+        cursor
+    };
+    let mut hw_cursor = if pending_initial_modeset { None } else { create_cursor(&display_config) };
 
     // Double/triple click detection
     let mut last_click_time = std::time::Instant::now();
@@ -3196,6 +3244,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue 'main_loop;
                 }
                 if let Some(next) = activated.take() {
+                    // Recovery, VT resume or hotplug may win the first commit.
+                    if pending_initial_modeset {
+                        pending_initial_modeset = false;
+                        startup.mark("modeset");
+                        notify_ready();
+                    }
                     if confirming {
                         previous_output = trial_origin.take();
                         confirmed_outputs.push((next.connector_handle, next.mode, next.rotation, was_safe));
@@ -4497,6 +4551,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let previous_scroll = tab_mgr.active_terminal().grid.scrollback_total();
         let display_paused = output_retry.is_some() || trial_until.is_some();
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none() && !display_paused);
+        if visible_changed { startup.mark("pty_change"); }
         // Update tab title from active pane's window title (OSC 0/2)
         for tab in &mut tab_mgr.tabs {
             let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
@@ -6482,6 +6537,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        startup.mark("grid_built");
         // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
         curly_renderer.flush(gl, screen_w, screen_h);
 
@@ -6540,6 +6596,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
+        startup.mark("text_drawn");
         // === Emoji rendering (after text) ===
         emoji_atlas.upload_if_dirty(gl);
         emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
@@ -7838,7 +7895,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // Draw software mouse cursor (only when hardware cursor is unavailable)
-        if hw_cursor.is_none() {
+        if hw_cursor.is_none() && !pending_initial_modeset {
             let cursor_size = 8.0_f32;
             let mx = mouse_x as f32;
             let my = mouse_y as f32;
@@ -7957,8 +8014,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             latency::rendered();
             let frame = (|| -> Result<_> {
                 egl_context.swap_buffers()?;
+                startup.mark("swap");
                 let bo = gbm_surface.lock_front_buffer()?;
+                startup.mark("lock");
                 let mut frame = drm::scanout::Frame::new(&drm_device, bo)?;
+                if pending_initial_modeset {
+                    // No plane promotion is possible before switch discovers planes.
+                    let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
+                    startup.mark("initial_commit_start");
+                    scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
+                    saved_crtcs.push(saved);
+                    pending_initial_modeset = false;
+                    startup.mark("modeset");
+                    info!("Phase 1 complete (display active)");
+                    notify_ready();
+                    hw_cursor = create_cursor(&display_config);
+                    if let Some(cursor) = &hw_cursor {
+                        let (x, y) = display_config.cursor_position(mouse_x, mouse_y);
+                        cursor.move_to(x, y);
+                    } else {
+                        needs_redraw = true;
+                    }
+                    return Ok(());
+                }
                 if let Some((region, key)) = reuse_video {
                     return scanout.update_terminal(&drm_device, &display_config, frame, owner, region, key);
                 }
@@ -7989,7 +8067,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         warn!("Display presentation failed, keeping sessions active: {e}");
                         last_present_warning = Some(now);
                     }
-                    if let Some(region) = promoted {
+                    if pending_initial_modeset {
+                        // A rejected first buffer has no previous route. Use
+                        // the existing safe candidate and relayout path now.
+                        display_request = Some(Request::Recover);
+                        needs_redraw = true;
+                    } else if let Some(region) = promoted {
                         scanout.reject(region);
                         needs_redraw = true;
                     } else {

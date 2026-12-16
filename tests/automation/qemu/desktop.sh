@@ -28,6 +28,18 @@ fcitx5 -d >fcitx.log 2>&1
 echo $$ >terminal.pid
 font='DejaVuSansM Nerd Font Mono'
 cmd="$HOME/compare_worker.py"
+if [[ $term == bcon && -x ./startup-launch ]]; then
+    export SHELL="$cmd" RUST_LOG=info
+    mkfifo launch.fifo
+    while true; do
+        touch waiting
+        read -r bin cache trace <launch.fifo
+        rm waiting
+        export MESA_SHADER_CACHE_DIR="$HOME/$cache"
+        export BCON_STARTUP_TIMING="$trace"
+        ./startup-launch "./$bin" --backend=seatd >terminal.pid 2>run.log || exit 1
+    done
+fi
 if [[ $term == bcon && -f warm ]]; then
     SHELL="$cmd" RUST_LOG=info ./bcon --backend=seatd
     rm warm

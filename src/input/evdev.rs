@@ -38,11 +38,12 @@ struct InputInterface;
 
 impl LibinputInterface for InputInterface {
     fn open_restricted(&mut self, path: &Path, flags: i32) -> std::result::Result<OwnedFd, i32> {
-        let f = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .read(true)
             .write((flags & libc::O_WRONLY != 0) || (flags & libc::O_RDWR != 0))
-            .custom_flags(flags & !libc::O_WRONLY & !libc::O_RDWR & !libc::O_RDONLY)
-            .open(path)
+            .custom_flags(flags & !libc::O_WRONLY & !libc::O_RDWR & !libc::O_RDONLY);
+        let f = crate::latency::input_open(path, || options.open(path))
             .map_err(|e| {
                 warn!("Cannot open device: {:?}: {}", path, e);
                 e.raw_os_error().unwrap_or(-libc::ENOENT)
@@ -74,7 +75,7 @@ impl LibinputInterface for SeatInputInterface {
                 return Err(-libc::EBUSY);
             }
         };
-        match session.open_device(path) {
+        match crate::latency::input_open(path, || session.open_device(path)) {
             Ok(fd) => Ok(fd),
             Err(e) => {
                 warn!("libseat: Cannot open device {:?}: {}", path, e);
@@ -371,13 +372,16 @@ impl EvdevKeyboard {
         // udev_assign_seat() must be called exactly once per context; it
         // activates event delivery for existing devices and enables hotplug
         // monitoring for future ones.
+        crate::latency::startup_mark("libinput_start");
         let mut input = Libinput::new_with_udev(InputInterface);
+        crate::latency::startup_mark("libinput_assign");
         input
             .udev_assign_seat("seat0")
             .map_err(|_| anyhow!("Failed to assign udev seat0 to libinput"))?;
 
         info!("evdev: libinput udev context initialized (seat0)");
 
+        crate::latency::startup_mark("libinput");
         // Get libinput fd
         let fd = input.as_raw_fd();
 
@@ -390,6 +394,7 @@ impl EvdevKeyboard {
             .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
 
         // Initialize xkbcommon with config settings
+        crate::latency::startup_mark("xkb_start");
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
 
         // Use config values or empty string for default
@@ -487,13 +492,16 @@ impl EvdevKeyboard {
             closes: session.borrow().close_queue(),
             session: session.clone(),
         };
+        crate::latency::startup_mark("libinput_start");
         let mut input = Libinput::new_with_udev(interface);
+        crate::latency::startup_mark("libinput_assign");
         input
             .udev_assign_seat("seat0")
             .map_err(|_| anyhow!("Failed to assign udev seat0 to libinput (libseat)"))?;
 
         info!("evdev: libinput udev context initialized via libseat (seat0)");
 
+        crate::latency::startup_mark("libinput");
         // Get libinput fd
         let fd = input.as_raw_fd();
 
@@ -506,6 +514,7 @@ impl EvdevKeyboard {
             .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
 
         // Initialize xkbcommon with config settings
+        crate::latency::startup_mark("xkb_start");
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
 
         // Use config values or empty string for default

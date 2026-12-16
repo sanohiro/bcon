@@ -123,58 +123,14 @@ impl LcdGlyphAtlas {
         gl: &glow::Context,
         font_main: FtFont,
         font_size: u32,
-        symbols_font_data: Option<super::fontconfig::FontMatch>,
-        cjk_font_data: Option<super::fontconfig::FontMatch>,
+        font_symbols: Option<FtFont>,
+        font_cjk: Option<FtFont>,
         lcd_mode: LcdMode,
         lcd_filter: LcdFilterMode,
         lcd_weights: Option<[u8; 5]>,
         subpixel_positioning: bool,
         hinting_mode: HintingMode,
     ) -> Result<Self> {
-        let font_symbols = if let Some(symbols_data) = symbols_font_data {
-            match FtFont::load(
-                super::freetype::FaceSource::File(symbols_data),
-                font_size,
-                lcd_mode,
-                lcd_filter,
-                lcd_weights,
-                hinting_mode,
-            ) {
-                Ok(f) => {
-                    info!("Symbols font (Nerd Font) loaded (FreeType)");
-                    Some(f)
-                }
-                Err(e) => {
-                    warn!("Failed to load symbols font: {:?}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let font_cjk = if let Some(cjk_data) = cjk_font_data {
-            match FtFont::load(
-                super::freetype::FaceSource::File(cjk_data),
-                font_size,
-                lcd_mode,
-                lcd_filter,
-                lcd_weights,
-                hinting_mode,
-            ) {
-                Ok(f) => {
-                    info!("CJK font loaded (FreeType)");
-                    Some(f)
-                }
-                Err(e) => {
-                    warn!("Failed to load CJK font: {:?}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let (cell_width, cell_height, ascent) = Self::metrics(&font_main, font_size as f32);
         info!(
             "LCD font metrics: ascent={:.1}, cell={}x{:.0}",
@@ -208,6 +164,7 @@ impl LcdGlyphAtlas {
         let mut cursor_y = 0u32;
         let mut row_height = 0u32;
 
+        crate::latency::startup_mark("ascii_start");
         // ASCII preload
         for ch in (0x20u8..=0x7Eu8).map(|c| c as char) {
             if let Some(ft_glyph) = font_main.rasterize(ch) {
@@ -269,6 +226,7 @@ impl LcdGlyphAtlas {
             }
         }
 
+        crate::latency::startup_mark("ascii_glyphs");
         // A failed shelf wrap can leave the cursor beyond the last populated row.
         let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
         let texture_rows = super::texture_rows(rows, atlas_height);

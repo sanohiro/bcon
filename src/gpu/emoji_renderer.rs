@@ -82,7 +82,7 @@ struct EmojiShader {
 
 impl EmojiShader {
     fn new(gl: &glow::Context) -> Result<Self> {
-        let program = super::shader::compile_program(gl, EMOJI_VERTEX_SHADER, EMOJI_FRAGMENT_SHADER)?;
+        let program = super::shader::compile_program(gl, ["emoji_vs", "emoji_fs", "emoji_link"], EMOJI_VERTEX_SHADER, EMOJI_FRAGMENT_SHADER)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {

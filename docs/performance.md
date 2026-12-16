@@ -6,6 +6,619 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 16, 2026 first content modeset
+
+The first composed GBM buffer can also carry the initial blocking KMS
+commit. With the desktop comparison worker this removed one clear,
+swap, front buffer lock and display transaction. A normal launch still
+renders immediately, even if the shell has yet to produce text. We do
+not wait for a prompt. The benchmark stops when the host sees the PTY
+marker's green strip. The saved images also show the worker's text.
+
+### What Mesa already does
+
+[Zink's startup investigation](https://www.supergoodcode.com/startup/)
+covered warm GTK on Intel via OpenGL over Vulkan. It moved shader work
+off a blocking path and timed up to SwapBuffers. The
+[Mesa 24.2 release notes](https://docs.mesa3d.org/relnotes/24.2.0.html)
+list threaded Zink graphics shader initialization and program setup.
+They also list llvmpipe ORCJIT shader caching. More recently
+[Mesa 26.2](https://docs.mesa3d.org/relnotes/26.2.0.html) moved llvmpipe
+shader caches and LLVMContext to the screen. These are driver changes.
+Neither guest used Zink, and both ran Mesa 25.0.7. There is no evidence
+here of faster shared library loading from these changes.
+
+bcon already overlaps renderer construction with input when possible.
+For this experiment we left shaders, cache settings and threading alone
+and checked whether the application needed two buffer presentations.
+The [Mesa cache controls](https://docs.mesa3d.org/envvars.html#envvar-MESA_SHADER_CACHE_DIR)
+allow a fresh cache directory per launch. This isolates the guest cache
+from the host's graphics stack, whose caches remain uncontrolled.
+
+### Incremental results
+
+Release SHA-256 prefixes `176ea73d` → `0a800ff9` on the WSL2 KVM setup
+below. The baseline already overlaps EGL and renderer setup with input.
+Each row uses the [alternating runner](../tests/automation/README.md#alternating-startup-samples)
+with ten measured pairs after priming, normal USB input and startup
+tracing off. Times are host-observed ms, median [inclusive quartiles].
+Warm keeps both guest caches. Shader changes only the guest Mesa
+directory. Cold also drops clean guest pages. Virgl includes D3D12 on
+the RTX 4070 Ti and host readback. No run measures physical scanout.
+
+| Guest | Cache | Before | After | Reduction | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | warm | 121.27 [119.25, 123.09] | 112.79 [106.16, 113.23] | 7.00% | 10/10 |
+| llvmpipe | shader | 179.18 [177.21, 180.31] | 172.61 [171.30, 174.25] | 3.67% | 9/10 |
+| llvmpipe | cold | 472.20 [469.43, 477.93] | 465.25 [462.90, 470.52] | 1.47% | 8/10 |
+| virgl | warm | 178.52 [175.18, 181.11] | 144.64 [142.57, 155.17] | 18.98% | 9/10 |
+| virgl | shader | 186.06 [184.28, 191.25] | 155.57 [152.57, 158.20] | 16.39% | 10/10 |
+| virgl | cold | 345.92 [341.06, 348.77] | 310.54 [306.76, 317.72] | 10.23% | 10/10 |
+
+Process medians from the guest 150 ms after detection. CPU has 10 ms
+resolution and excludes the child. RSS excludes host graphics memory.
+
+| Guest | Cache | CPU ms before → after | RSS KiB | Minor faults | Major faults |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | warm | 90 → 80 | 117954 → 117962 | 16276 → 13930.5 | 0 → 0 |
+| llvmpipe | shader | 180 → 170 | 126592 → 126604 | 18033 → 15521.5 | 6 → 6 |
+| llvmpipe | cold | 250 → 240 | 125518 → 125350 | 17518.5 → 15068 | 740 → 745 |
+| virgl | warm | 80 → 80 | 90716 → 90666 | 8298 → 8298.5 | 0 → 0 |
+| virgl | shader | 100 → 90 | 92392 → 92314 | 8587 → 8561 | 6 → 6 |
+| virgl | cold | 140 → 140 | 91532 → 91452 | 8289.5 → 8284 | 608 → 613 |
+
+### Where the time went
+
+With tracing on in separate warm guests, marker times were
+118.99 → 113.14 ms (8/10 wins) and 173.53 → 143.22 ms (10/10).
+Every measured trace processed a PTY change before the first draw.
+In all 20 new traces the first rendered buffer went through the
+blocking switch with no earlier swap or later flip for that frame.
+
+| Median guest ms | llvmpipe | virgl |
+| --- | ---: | ---: |
+| Old neutral clear through modeset | 1.84 | 11.13 |
+| Main to first draw, before → after | 85.17 → 82.16 | 108.32 → 81.07 |
+| Old submit to flip retirement | 0.09 | 39.45 |
+| New blocking switch | 0.27 | 39.33 |
+| New switch return to submission marker | 2.70 | 18.32 |
+| Main to retirement, before → after | 95.69 → 92.47 | 151.12 → 139.20 |
+
+Virgl still spent about 39 ms committing content. The gain came from
+starting that work earlier. In the new path `modeset` marks the return
+from the blocking switch. The cursor plane is installed after that
+commit because the switch can disable it. The `submitted` and `retired`
+markers include this setup, which can overlap host observation. Guest
+and host clocks have different starting points. Do not sum the rows.
+
+### Compatibility checks
+
+Only an active, unprivileged launch with an early PTY and without
+`--safe-mode` takes this path. Login and safe mode retain the neutral
+modeset. The first frame goes through the normal synchronized update
+and VT focus checks. A rejected first commit requests safe recovery
+and relayout immediately. The saved CRTC is kept only after a successful
+switch. A successful recovery or resume supersedes the pending commit.
+
+Separate guest diagnostics with `MESA_SHADER_CACHE_SHOW_STATS=true`
+confirmed llvmpipe had 0 hits and 11 misses with an empty cache and
+11 hits and 0 misses on relaunch. Virgl reported 0/5 then 5/0. These
+are guest lookups only. No precompiled cache or Mesa setting ships.
+A fresh guest shader cache still cost roughly 60 ms on llvmpipe across
+the new warm and shader rows. The cold llvmpipe change is small relative
+to the observed spread. Driver loading remains an open problem.
+
+The four warm regression guests used the original comparison workload
+with tracing on, AB for llvmpipe and BA for virgl. Key timings use
+100 echoes per run. The calibration key is sent after the alphabet
+appears. First scroll is the time to counter 1. Timing units are ms.
+
+| Guest | Calibration | Key median | Key p95 | First scroll | Updates / 120 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 13.32 → 12.33 | 12.09 → 12.07 | 12.98 → 12.94 | 27.86 → 27.77 | 120 → 120 |
+| virgl | 38.68 → 27.02 | 18.82 → 19.09 | 20.31 → 20.71 | 53.92 → 55.44 | 119 → 119 |
+
+The virgl key median rose 0.27 ms and first scroll rose 1.52 ms in
+this single pair. These runs cannot rule out a small regression.
+Every scroll end frame matched a full redraw. All four 30 fps checks
+captured 120/120 counters without reported mpv drops. All 23 saved
+RGB frames per backend matched, including Japanese, emoji, IME,
+geometry, Kitty and Sixel. The eight priming image pairs also matched.
+
+In a disposable debug build one injected error failed the first atomic
+modeset just before the test-only commit. Both drivers logged recovery
+with safe settings and showed the PTY marker. Both traces included a
+subsequent flip and were excluded from benchmarks. A separate guest
+wrapper made the cursor ioctl fail. Both release runs logged software
+fallback and displayed the marker. Explicit safe mode retained the
+initial neutral swap on both drivers. None of these test hooks ships.
+
+Rust passed 326 tests with 14 ignored. All 34 QEMU Python tests passed,
+including traced frame order, as did the default 50 guest scenarios
+and 1,529 Unicode width checks. The display suite passed all 18 checks,
+including login without a monitor, two outputs, rollback, reconnect,
+VT, input, geometry and mouse tests across four rotations. The AArch64
+GNU cross-check passed without ARM execution. On physical Linux and
+Parallels recheck the initial buffer, cursor plane, unsupported mode
+fallback, return to the previous VT and actual prompt and key latency.
+
+### Immediate input tradeoff
+
+A separate raw PTY test injected x as soon as the marker appeared or
+50 ms later and waited for the worker to change the strip and echo x.
+These are medians in ms for ten alternating release pairs per row,
+tracing off. The harness now exposes this diagnostic as `--echo-delay-ms`.
+The final option and ordinary mode were smoke tested separately.
+
+| Backend | Cache | Delay | Key to visible echo | Launch to visible echo |
+| --- | --- | ---: | ---: | ---: |
+| llvmpipe | warm | 0 | 13.79 → 14.95 | 134.15 → 128.17 |
+| llvmpipe | warm | 50 | 14.49 → 15.04 | 184.44 → 178.04 |
+| llvmpipe | shader | 0 | 14.38 → 14.99 | 195.00 → 185.96 |
+| virgl | warm | 0 | 21.07 → 31.12 | 195.36 → 179.20 |
+| virgl | warm | 50 | 22.21 → 22.07 | 248.30 → 217.46 |
+| virgl | shader | 0 | 20.77 → 31.05 | 207.90 → 185.42 |
+
+Immediate warm key-to-echo latency increased in all ten pairs on
+each backend. The launch-to-echo median still fell in all conditions.
+On virgl the extra delay disappeared after 50 ms. In a separate guest
+strace a cursor install ioctl took 12.16 ms after the commit. This is
+consistent with input queuing while the new screen is already visible.
+The first standalone launches in fresh VMs can be much slower and are
+excluded from these relaunch statistics.
+
+Two alternatives were rejected. Installing the cursor before the commit
+risks losing the cursor plane when KMS resets it. Querying EGL back
+buffer age before the commit improved the immediate key median by
+0.90 ms on llvmpipe and 2.11 ms on virgl in a separate trial. It left
+the larger virgl delay and won only 4/10 and 7/10 marker comparisons
+respectively. Avoid depending on allocation side effects of a query.
+
+## December 16, 2026 follow-up on input and renderer startup
+
+This comparison covers all startup changes from `4a67a40` to the
+current release build, with tracing off. The endpoint is the first
+host capture showing the PTY worker's green marker alongside its text.
+It includes host polling and display readback. The worker replaces the
+interactive shell. These KVM guests on WSL2 use the standard USB tablet,
+llvmpipe or virgl over D3D12 on an RTX 4070 Ti. They do not measure
+physical scanout. Each row uses ten alternating pairs after priming,
+with median times in ms [inclusive quartiles]. Cold drops guest clean
+pages and uses a fresh guest Mesa directory. Warm retains both.
+
+| Backend | Cache | Original | Current | Reduction | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | warm | 137.96 [131.23, 139.68] | 119.69 [116.53, 123.60] | 13.24% | 10/10 |
+| virgl | warm | 206.09 [203.75, 210.94] | 174.51 [171.47, 176.15] | 15.32% | 10/10 |
+| llvmpipe | cold | 473.69 [465.67, 483.76] | 471.59 [470.09, 475.20] | 0.44% | 6/10 |
+| virgl | cold | 344.47 [341.76, 356.54] | 341.70 [340.98, 345.64] | 0.80% | 6/10 |
+
+Both backends improved on every warm pair. Cold differences are
+small relative to the spread, with only six wins each. In particular,
+the warm result still exceeds 100 ms on the default devices. Guest
+page faults and driver loading remain important for cold starts.
+The four pairs of saved initial frames matched pixel for pixel.
+
+Process medians sampled about 150 ms after marker detection. CPU
+resolution is 10 ms and excludes the child. RSS excludes host GPU memory.
+
+| Backend | Cache | CPU ms before → after | RSS KiB | Minor faults | Major faults |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | warm | 85 → 95 | 118222 → 118014 | 16567 → 16548 | 0 → 0 |
+| llvmpipe | cold | 250 → 250 | 125538 → 125552 | 17520.5 → 17974.5 | 741 → 740 |
+| virgl | warm | 70 → 80 | 90866 → 90708 | 8328.5 → 8298 | 0 → 0 |
+| virgl | cold | 140 → 140 | 91544 → 91662 | 8274 → 7797 | 609 → 608 |
+
+### Why the input thread was busy
+
+The [alternating runner](../tests/automation/README.md#alternating-startup-samples)
+records the guest input inventory. On this seat, event3 was QEMU's USB
+tablet. In a separate ten-launch warm llvmpipe diagnostic, creating the
+libinput context took 0.018 ms and assigning the seat took 68.535 ms.
+The tablet open alone took 56.565 ms. The keyboard, two virtual pointers
+and power button each took 0.52–0.60 ms. These medians came from a
+temporary guest wrapper. The built-in trace now times the same opens.
+
+A guest strace showed a 53.94 ms wait for logind during the tablet open.
+A separate guest function graph trace of `usbhid_open` showed 160.27 ms
+on first open, including 105.08 ms in runtime resume and 55.10 ms in
+`msleep`. Three subsequent opens slept 54.59, 52.88 and 54.68 ms.
+[Linux v6.12 usbhid_open](https://github.com/torvalds/linux/blob/v6.12/drivers/hid/usbhid/hid-core.c#L633-L685)
+requests a 50 ms delay when starting polling to drain stale input.
+This depends on the device and its state. The figures from different
+traces overlap and cannot be added together.
+
+Forcing USB power control on in the disposable guest still gave a
+54.88 ms median open against 56.08 ms on auto (five launches each).
+Omitting the tablet reduced seat assignment to 9.14 ms but changed
+the available devices. Neither change ships. bcon still acquires all
+devices before presentation and preserves the seat's permission checks.
+
+### Overlap renderer creation with input
+
+After EGL context creation the GPU worker checks whether the main
+thread is still setting up input. If so and the driver advertises
+[EGL_KHR_surfaceless_context](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_surfaceless_context.txt),
+it binds the context without a window, constructs the five renderers
+and detaches it before returning. Only the same context and its object
+names move to the display thread. The display thread creates the window,
+loads its own GLES entry points, sets the viewport and presents normally.
+A failure retries setup on the display thread. With fast input or without
+the extension, renderer construction stays on the display thread.
+No work moves to first key, scroll or image use.
+
+The following comparison isolates this step against the first optimization
+described below (release SHA-256 prefixes `635c31fe` → `176ea73d`).
+The guests, marker and cache definitions are the same as in the first
+study. Each row used ten alternating pairs after priming. Values are
+host-visible medians in ms [inclusive quartiles]. Only the first two
+rows have bcon startup tracing disabled. Virtio substitutes a virtio
+tablet on warm launches and is a scheduling control.
+
+| Backend | Condition | Before | After | Reduction | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | warm, tracing off | 123.03 [122.62, 123.81] | 118.50 [114.66, 123.44] | 3.68% | 8/10 |
+| virgl | warm, tracing off | 207.41 [203.33, 209.46] | 173.88 [172.55, 177.60] | 16.17% | 10/10 |
+| llvmpipe | warm | 124.16 [123.99, 129.73] | 120.99 [115.32, 124.19] | 2.55% | 9/10 |
+| virgl | warm | 206.83 [205.98, 210.20] | 177.94 [174.74, 180.69] | 13.97% | 9/10 |
+| llvmpipe | virtio | 89.99 [88.26, 90.40] | 88.03 [83.95, 90.29] | 2.17% | 6/10 |
+| virgl | virtio | 175.81 [173.78, 179.10] | 173.80 [173.31, 179.00] | 1.14% | 6/10 |
+| llvmpipe | shader | 197.97 [195.66, 201.90] | 178.42 [177.66, 180.10] | 9.87% | 10/10 |
+| virgl | shader | 225.82 [224.07, 232.46] | 186.19 [184.61, 187.76] | 17.55% | 10/10 |
+| llvmpipe | cold | 470.67 [467.12, 477.57] | 468.80 [461.40, 474.12] | 0.40% | 6/10 |
+| virgl | cold | 347.03 [343.13, 351.02] | 343.08 [341.39, 346.22] | 1.14% | 8/10 |
+
+With tracing on and warm USB input, the early path ran all ten times
+per backend. Median time from main to input ready was 77.36 → 76.20 ms
+on llvmpipe and 78.26 → 78.44 ms on virgl. GPU worker completion moved
+from 42.61 → 53.25 and 31.67 → 54.65 ms respectively, still inside
+the input wait. First content drawing began at 93.71 → 85.66 and
+142.07 → 111.06 ms. Retirement moved from 102.05 → 96.07 and
+185.63 → 154.33 ms. The virgl gain includes earlier modesetting
+(112.05 → 92.68 ms). Submission to retirement still took 40.08 ms
+on virgl after the change.
+
+With a fresh guest shader directory, llvmpipe still spent 63.34 ms
+between grid construction and text draw completion, against 5.29 ms
+warm. The new schedule hides explicit setup but cannot eliminate
+driver work at first draw. With virtio, input completed at 20.43 and
+22.21 ms, before context creation. The early path never ran and the
+small differences in that control are inconclusive.
+
+When guest pages were dropped, the GPU worker finished at 279.93 and
+159.20 ms, well after input. The early path ran zero times in both
+cold rows. Do not attribute these small cold differences to early
+renderer construction.
+
+There is a tradeoff. The temporary binding and GLES lookup together
+cost 0.71 and 0.79 ms on the worker in warm runs. With tracing off,
+warm CPU medians were 90 → 90 and 70 → 80 ms (10 ms resolution).
+RSS was 117958 → 118054 and 90852 → 90688 KiB. Minor faults were
+16781 → 16547.5 and 8339.5 → 8298.5, with no major faults. With
+a fresh shader directory and tracing on, CPU rose 170 → 180 and
+80 → 100 ms. This optimization reduces elapsed time when the work
+overlaps. It can cost extra CPU during startup.
+
+### Follow-up regression checks
+
+Four separate warm guests exercised both revisions (AB on llvmpipe,
+BA on virgl, startup tracing enabled). Both new runs used the early
+path. Key statistics use 100 echoes, with timings in ms.
+
+| Backend | First key | Key median | Key p95 | First scroll | Updates / 120 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 13.21 → 13.81 | 12.16 → 12.07 | 13.23 → 12.92 | 27.67 → 33.32 | 120 → 120 |
+| virgl | 39.63 → 34.91 | 18.75 → 18.84 | 21.01 → 20.94 | 55.36 → 56.63 | 119 → 119 |
+
+The slower first scroll on llvmpipe prompted another ten alternating
+warm pairs on each backend with tracing off. Each launch dismissed the
+alphabet with Enter, waited for the green marker, then immediately ran
+the scroll fixture without the 100 echoes. The clock ran from QMP key
+injection to the corresponding host image. The first observed scroll
+counter was 1 in all 40 launches.
+
+| Backend | First key median [quartiles] | First scroll median [quartiles] |
+| --- | ---: | ---: |
+| llvmpipe | 12.22 [11.93, 12.33] → 12.27 [12.06, 12.54] | 34.12 [33.87, 37.07] → 33.54 [33.33, 34.51] |
+| virgl | 34.43 [34.17, 34.81] → 34.48 [33.98, 35.03] | 51.67 [50.54, 52.18] → 51.99 [51.08, 53.80] |
+
+The llvmpipe delay did not repeat. Virgl scroll rose 0.33 ms with
+overlapping quartiles. These samples cannot exclude a small regression.
+
+Every scroll end frame matched a full redraw. All four 30 fps runs
+showed 120/120 counters with no mpv drops. All 23 corresponding RGB
+captures on each backend matched pixel for pixel, including Japanese,
+emoji, IME, Kitty, Sixel and geometry. All ten pairs of priming images
+in the incremental comparison matched. A guest-only test library
+failed the worker's surfaceless bind on two warm launches per backend.
+All four logged the main-thread retry and reached the visible marker.
+
+The default KVM suite passed all 50 scenarios and 1,529 Unicode
+width checks. Rust passed 326 tests with 14 ignored. The QEMU Python
+suite passed 33 tests. AArch64 GNU cargo check passed with a cross
+sysroot. ARM execution, sustained 60 fps and long-term RSS remain open.
+
+On physical Linux and Parallels, check which evdev nodes block, whether
+the extension is available and whether the early path runs. Check
+viewport and scissor state after rebinding, first input and sustained
+playback. The native and Parallels checks at the end of the first study
+remain open.
+
+## December 16, 2026 startup on WSL2
+
+The useful endpoint is the PTY worker's green strip on the virtual display.
+In ten alternating pairs without startup tracing, warm llvmpipe improved
+from 140.40 to 127.69 ms. Warm virgl split the pairs evenly. Neither this
+experiment nor a sub-100 ms guest frame would establish 100 ms to visible
+shell output on physical hardware.
+
+### Test conditions and controls
+
+Release builds from `4a67a40`, x86-64 Ryzen 9 5950X, WSL2 6.18.58.1,
+Debian 13 guest, KVM verified by QMP, four vCPUs, 4 GiB, logind, 1024×768,
+100×37 cells. Guest Mesa 25.0.7 used llvmpipe (LLVM 19.1.7) or virgl
+with QEMU reporting D3D12 on the RTX 4070 Ti. The latter includes host
+readback. Neither backend measures physical scanout.
+
+The original [probe](../tests/automation/README.md#comparing-terminals-in-the-background)
+with tracing and three fresh overlays per backend passed all six runs.
+Host marker times were 763.72, 612.69, 613.51 ms on llvmpipe and
+431.90, 414.87, 436.94 ms on virgl. Some guests overlapped during this
+screening. The host `--version` process took 2.70 ms median (quartiles
+2.64–2.76, 101 Python subprocess launches with the local QEMU library
+path). One glibc `LD_DEBUG=statistics` run counted 2.71 million cycles
+before transfer of control, including 0.28 million for relocation.
+This omits driver loads later in startup.
+
+Use the [alternating runner](../tests/automation/README.md#alternating-startup-samples)
+for the following tables. Each row used one guest and ten measured
+pairs after priming both binaries. Order alternated AB/BA, with one VM
+at a time. Cold means guest clean caches dropped and a fresh guest Mesa
+directory. Shader means only that directory was fresh. Warm retains both.
+Host caches, ongoing guest services and driver scheduling remain uncontrolled.
+The C timestamp helper replaces the original Python launcher. Compare within
+each row. Values are medians in ms [inclusive quartiles]. Wins count
+pairs with an earlier marker. Positive percentages mean faster.
+
+| Backend | Cache | Before | After | Reduction | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | cold | 438.90 [433.77, 446.90] | 433.45 [426.12, 441.78] | 1.24% | 7/10 |
+| llvmpipe | warm | 140.40 [137.17, 146.40] | 127.69 [126.16, 128.61] | 9.05% | 10/10 |
+| virgl | cold | 354.85 [350.11, 359.57] | 346.21 [344.75, 348.21] | 2.43% | 7/10 |
+| virgl | warm | 211.88 [209.99, 212.96] | 210.83 [207.57, 214.17] | 0.50% | 5/10 |
+
+The uninstrumented comparison above used the original release and the
+optimized build with timing disabled. Only warm software rendering won
+every pair. The cold results are smaller, especially on llvmpipe.
+Process medians about 150 ms after detection follow. CPU resolution was
+10 ms, excluding the worker. RSS excludes host graphics memory.
+
+| Backend | Cache | CPU ms before → after | RSS KiB | Minor faults | Major faults |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | cold | 250 → 250 | 125476 → 125152 | 17736.5 → 17409.5 | 741 → 739 |
+| llvmpipe | warm | 80 → 80 | 118280 → 117990 | 16865 → 16342 | 0 → 0 |
+| virgl | cold | 140 → 140 | 91578 → 91626 | 8273 → 8282.5 | 609 → 607 |
+| virgl | warm | 70 → 70 | 90888 → 90928 | 8333 → 8355.5 | 0 → 0 |
+
+With detailed tracing on the old and new schedules, marker times were
+as follows. These separate guests also show how much llvmpipe depends
+on a populated Mesa cache. They cannot isolate the tracing overhead
+to sub-millisecond accuracy. Logging occurs after retirement.
+
+| Backend | Cache | Before | After | Reduction | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | cold | 444.60 [430.35, 445.36] | 425.35 [423.77, 428.57] | 4.33% | 8/10 |
+| llvmpipe | warm | 140.90 [137.37, 146.24] | 129.78 [126.90, 134.13] | 7.89% | 9/10 |
+| llvmpipe | shader | 224.48 [221.53, 226.23] | 199.21 [198.02, 204.72] | 11.26% | 10/10 |
+| virgl | cold | 358.27 [354.42, 366.33] | 349.49 [348.83, 352.63] | 2.45% | 9/10 |
+| virgl | warm | 208.31 [204.76, 211.41] | 207.35 [205.42, 210.36] | 0.46% | 7/10 |
+| virgl | shader | 234.98 [232.03, 239.67] | 231.26 [228.43, 234.23] | 1.58% | 7/10 |
+
+The guest totals below run from main to each milestone. Comparing EGL
+ready includes work on both threads. Frame start follows PTY processing
+in these runs. The flip event can precede or follow host detection on a
+virtual display.
+
+| Backend | Cache | EGL ready before → after | Frame start | Retired |
+| --- | --- | ---: | ---: | ---: |
+| llvmpipe | cold | 257.65 → 248.56 | 299.78 → 284.08 | 382.44 → 367.51 |
+| llvmpipe | warm | 89.10 → 78.44 | 105.05 → 90.99 | 112.79 → 100.90 |
+| llvmpipe | shader | 105.19 → 79.47 | 132.97 → 107.14 | 198.52 → 173.70 |
+| virgl | cold | 169.41 → 163.46 | 255.57 → 245.60 | 308.38 → 298.48 |
+| virgl | warm | 81.07 → 79.11 | 138.99 → 139.40 | 180.78 → 181.80 |
+| virgl | shader | 82.98 → 80.77 | 156.71 → 153.18 | 208.41 → 204.16 |
+
+### Critical path and stage durations
+
+The following medians use the optimized schedule and the guest monotonic
+clock. The first rows have different origins. Exec includes the final
+stamp write, close, kernel, loader and Rust startup. The PTY child runs
+the Python comparison worker instead of an interactive shell. All other
+durations subtract timestamps within each run before taking the median.
+Adjacent medians need not add up. L and V denote llvmpipe and virgl.
+
+| Interval (ms) | L cold | L warm | V cold | V warm |
+| --- | ---: | ---: | ---: | ---: |
+| Launcher to main, estimate | 25.203 | 3.033 | 19.713 | 3.301 |
+| Launcher to worker | 137.515 | 35.640 | 106.335 | 36.205 |
+| Main to DRM search | 7.253 | 2.467 | 7.472 | 2.453 |
+| DRM search and open | 0.553 | 0.461 | 0.623 | 0.470 |
+| Session checks and watchers | 3.168 | 0.480 | 1.679 | 0.482 |
+| Connectors and display choice | 0.571 | 0.305 | 0.630 | 0.301 |
+| Main font file (explicit path) | 2.905 | 1.742 | 3.012 | 2.093 |
+| FreeType library setup including call preparation | 2.862 | 0.032 | 3.008 | 0.034 |
+| Main face and metrics | 0.602 | 0.131 | 0.598 | 0.137 |
+| IME environment and PTY creation | 5.164 | 1.032 | 2.089 | 1.006 |
+| TTY keyboard | 0.023 | 0.019 | 0.021 | 0.018 |
+| libinput and mouse settings | 82.697 | 67.121 | 76.432 | 67.138 |
+| XKB through input ready | 11.081 | 1.945 | 7.621 | 2.129 |
+| Fontconfig initialization | 26.737 | 4.122 | 19.941 | 4.302 |
+| CJK lookup including waits | 112.159 | 13.233 | 81.869 | 13.379 |
+| Emoji lookup | 0.161 | 0.155 | 0.161 | 0.151 |
+| Symbols lookup | 1.542 | 1.529 | 1.500 | 1.546 |
+| Symbols and CJK face loading | 7.023 | 0.672 | 24.054 | 0.783 |
+| GBM device including driver | 149.952 | 20.969 | 129.277 | 20.407 |
+| libEGL dlopen | 1.512 | 0.273 | 1.592 | 0.324 |
+| EGL symbols | 0.006 | 0.008 | 0.006 | 0.008 |
+| eglGetPlatformDisplay | 2.228 | 0.378 | 2.286 | 0.431 |
+| eglInitialize | 0.460 | 0.439 | 1.233 | 1.321 |
+| eglChooseConfig | 0.013 | 0.013 | 0.021 | 0.022 |
+| eglCreateContext | 67.359 | 11.433 | 4.391 | 1.926 |
+| Main to graphics worker ready | 245.581 | 40.371 | 158.929 | 31.672 |
+| Main to workers joined and faces ready | 245.882 | 76.648 | 159.055 | 77.201 |
+| GBM surface | 0.018 | 0.004 | 0.014 | 0.005 |
+| EGL window surface | 0.017 | 0.018 | 0.008 | 0.017 |
+| eglMakeCurrent | 1.410 | 1.279 | 1.603 | 1.221 |
+| GLES symbols and driver queries | 0.989 | 0.450 | 2.510 | 0.451 |
+| Initial clear through swap including CRTC save | 1.595 | 1.527 | 0.168 | 1.318 |
+| Initial lock through modeset | 0.205 | 0.191 | 30.108 | 29.116 |
+| ASCII rasterization and packing | 0.467 | 0.457 | 0.532 | 0.569 |
+| Atlas texture setup | 5.219 | 0.321 | 6.035 | 4.787 |
+| Shaper and emoji atlas | 0.513 | 0.042 | 0.501 | 0.054 |
+| Five renderer constructors | 25.787 | 8.002 | 30.452 | 10.435 |
+| Main to visible PTY change processed | 284.077 | 90.990 | 245.599 | 139.398 |
+| Main to first frame start | 284.080 | 90.993 | 245.604 | 139.401 |
+| Build grid | 1.828 | 1.188 | 2.753 | 1.525 |
+| Layer setup, atlas flush and text draw | 80.020 | 5.143 | 0.176 | 0.727 |
+| Remaining composition | 0.042 | 0.018 | 0.185 | 0.136 |
+| Content eglSwapBuffers | 1.632 | 1.468 | 0.174 | 0.160 |
+| Lock and submit | 0.038 | 0.033 | 0.052 | 0.051 |
+| Submit to flip event handling | 0.103 | 0.792 | 48.506 | 39.915 |
+| Main to retired | 367.512 | 100.903 | 298.481 | 181.804 |
+
+Shader calls including status checks, in ms. Link includes program setup.
+These CPU intervals exclude work the driver defers until drawing.
+
+| Program (vertex / fragment / link) | L cold | L warm | V cold | V warm |
+| --- | ---: | ---: | ---: | ---: |
+| lcd | 7.116 / 0.525 / 10.356 | 5.238 / 0.012 / 1.150 | 7.845 / 0.699 / 11.858 | 5.654 / 0.015 / 1.337 |
+| ui | 0.192 / 0.256 / 1.588 | 0.006 / 0.006 / 0.329 | 0.226 / 0.222 / 1.817 | 0.010 / 0.005 / 0.486 |
+| image | 0.162 / 0.093 / 1.283 | 0.007 / 0.003 / 0.228 | 0.133 / 0.087 / 1.229 | 0.008 / 0.003 / 0.334 |
+| emoji | 0.186 / 0.230 / 1.672 | 0.007 / 0.003 / 0.316 | 0.195 / 0.219 / 1.636 | 0.008 / 0.005 / 0.472 |
+| curly | 0.126 / 0.256 / 1.542 | 0.004 / 0.006 / 0.282 | 0.190 / 0.221 / 1.561 | 0.009 / 0.003 / 0.508 |
+
+### Scheduling experiments
+
+The [program loading paper](https://arxiv.org/pdf/2612.23814) motivates
+separating pre-main costs from runtime loading. The [Mesa startup
+article](https://www.supergoodcode.com/startup/) illustrates overlapping
+driver work with independent initialization. This experiment leaves the
+system loader, kernel, Mesa settings, shader sources and caches alone.
+
+- The existing GBM worker now creates an EGL display and an unbound
+  context. The main thread retains the seat and input devices, selects
+  the client API again, creates the window and makes the context current.
+  It retries setup locally on failure before using the existing mode
+  recovery path. A failed early return releases the unbound context
+  and display before dropping GBM. The first modeset and content path
+  are unchanged.
+- Start the lookup thread first. In one original llvmpipe probe the GBM
+  worker started at 9.99 ms, but the lookup thread only entered its
+  timed section at 234.38 ms. Even after reordering, CJK lookup can
+  spend most of its wall time waiting during driver loading. It would
+  be misleading to count that interval as CPU work or add it to GBM.
+- A preliminary build with the new worker order and EGL overlap still
+  opened the symbols and CJK faces after modesetting. In ten warm pairs
+  the marker changed from 138.30 to 132.97 ms on llvmpipe and 217.17
+  to 211.94 ms on virgl. The final schedule opens both faces on the
+  main thread after input and lookup, before joining the graphics worker.
+  This overlaps file access with the cold graphics path. The separate
+  trials do not isolate a whole-screen benefit from face loading alone.
+- In the cold traces graphics finished last. On warm launches input
+  finished around 76 ms, well after the graphics worker. Skipping or
+  delaying input setup would move readiness past the first prompt.
+  Keep keyboard and mouse initialization, ASCII preload and all five
+  renderers ahead of the first frame. The four secondary programs cost
+  little on a warm cache. No work was moved to the first key or scroll.
+- With warm guest pages but an empty Mesa directory, llvmpipe took
+  199.21 ms to the marker versus 129.78 ms with both caches warm.
+  Cold text drawing also dominates explicit shader construction.
+  Avoid forcing GPU synchronization to assign deferred costs to
+  individual calls. On virgl, modesetting and waiting for the flip
+  take much longer than the guest draw calls. Host readback is part
+  of this test. The virgl warm change is inconclusive.
+- The pre-main and libEGL measurements gave little reason to repeat the
+  previous size, PGO, earlier GBM start or library read-ahead work.
+  No driver-specific paths, external caches or tuning controls were added.
+
+### Driver and failure diagnostics
+
+Separate diagnostic launches wrapped the guest process's dlopen with
+CLOCK_MONOTONIC timestamps. One sample per condition, in ms, including
+dependencies and initializers. The first launch used the guest's initial
+state. The second dropped clean guest caches while retaining the Mesa
+directory. The third reused both. The wrapper itself and its output can
+perturb scheduling. These samples are excluded from the comparisons.
+
+| Backend | Library | First | Pages dropped | Warm |
+| --- | --- | ---: | ---: | ---: |
+| llvmpipe | dri_gbm.so | 228.66 | 140.74 | 17.23 |
+| llvmpipe | libEGL.so.1 | 1.63 | 1.50 | 0.32 |
+| llvmpipe | libEGL_mesa.so.0 | 1.00 | 4.48 | 0.29 |
+| virgl | dri_gbm.so | 139.87 | 98.55 | 17.66 |
+| virgl | libEGL.so.1 | 1.46 | 1.36 | 0.44 |
+| virgl | libEGL_mesa.so.0 | 0.84 | 1.23 | 0.28 |
+
+The dominant library load happened inside GBM creation. For example,
+140.74 of 153.84 ms was inside the GBM backend load after dropping
+guest pages on llvmpipe. Do not add these times to GBM or EGL.
+For a separate failure check the test wrapper made both libEGL names
+unavailable only on worker threads. Both llvmpipe launches logged a
+main-thread retry and displayed the marker. No wrapper ships with bcon.
+
+### Regression checks and follow-up
+
+All 325 enabled Rust tests passed, including worker trace collection.
+Fourteen were ignored. The QEMU Python suite passed 31 tests and the
+input helper passed 18. The
+default KVM guest passed all 50 scenarios and 1,529 Unicode width
+checks, including VT switching, splits, IME, Kitty and Sixel scenarios.
+AArch64 GNU cargo check passed with Clang and the local cross sysroot.
+There was no ARM execution. Both display backends produced identical
+before/after marker PNGs with readable worker text in separate checks.
+The ten-pair measurements preceded minor trace cleanup and the
+additional initial swap start marker. The finalized runner and rebuilt
+binaries were also exercised on both backends.
+
+Additional untraced launches used the usual comparison worker and
+Python timestamp helper in a fresh overlay each time. In three llvmpipe
+pairs (AB, BA, AB), marker times were 463.49 → 503.86, 499.42 → 450.92
+and 506.58 → 467.62 ms. These varied more than the controlled relaunches.
+A fresh VM can still regress. Avoid inferring a time bound from this sample.
+
+The first key below dismisses the calibration screen. It includes worker
+and host polling time. Subsequent latency samples measure 100 key echoes
+per guest. Scroll timing ends at the first observed numbered update.
+Each row uses separate guests and the same release binaries as the
+additional launches. Times are in ms, before → after.
+
+| Guest and order | First key | Key median | Key p95 | First scroll | Updates seen / 120 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe AB | 13.62 → 12.22 | 11.96 → 11.66 | 12.80 → 12.58 | 27.87 → 27.82 | 120 → 120 |
+| virgl BA | 38.16 → 36.81 | 18.71 → 18.80 | 21.32 → 21.29 | 53.23 → 52.12 | 119 → 119 |
+| virgl AB | 38.63 → 36.23 | 18.48 → 18.62 | 21.14 → 20.98 | 53.78 → 54.95 | 119 → 119 |
+
+All scroll end frames matched a full redraw. The host missed one update
+on every virgl run. Virgl key medians rose 0.09 and 0.14 ms, while p95
+fell slightly. First scroll moved in opposite directions. These small
+samples cannot rule out a latency regression. All six 30 fps mpv checks
+met the playback predicate with 120/120 visible counters and no reported
+player drops. Sustained 60 fps and long-term memory remain open.
+
+On native Linux, repeat both cold boot and immediate relaunch on
+integrated and discrete GPUs. Test logind and the root login service
+separately. The latter starts its PTY later. Measure an actual prompt
+and first echo on the panel, check refresh phase and VRR, and repeat
+VT loss, unplug, unsupported mode and EGL failure recovery. Compare
+driver versions, cache permissions, installed font collections and
+shell startup files. No user needs a custom driver, loader or kernel.
+
+On Apple Silicon Parallels, build natively and record the guest renderer,
+thread handoff, first swap and flip delay. Compare a running VM with
+a freshly booted VM, using the same prompt, Japanese input, emoji,
+ligatures, Nerd Font icons, split panes, graphics and first scroll.
+Treat Parallels capture latency separately from guest timestamps.
+
 ## December 15, 2026 console transfers
 
 With no bcon configuration, casty 1.6.1 selected shared memory after a regular
