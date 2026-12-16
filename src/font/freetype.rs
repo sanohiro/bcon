@@ -513,6 +513,14 @@ impl FtFont {
         glyph
     }
 
+    pub(super) fn variant_id(&mut self, base: char, selector: char) -> Option<u32> {
+        // SAFETY: the live face is exclusively borrowed for the cmap lookup.
+        let id = unsafe {
+            freetype::ffi::FT_Face_GetCharVariantIndex(self.face.raw_mut(), base as _, selector as _)
+        };
+        (id != 0).then_some(id)
+    }
+
     /// Rasterize directly from glyph ID
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
         let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();

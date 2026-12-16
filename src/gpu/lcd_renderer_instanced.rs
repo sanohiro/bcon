@@ -404,7 +404,7 @@ impl LcdTextRendererInstanced {
     }
 
     // A shaped glyph can start several cells before its source column.
-    // Split only unscaled, single-glyph submissions at real background
+    // Split unscaled glyphs in submission order at real background
     // changes. Keep both the original pixel origin and the half-texel UVs.
     pub(crate) fn split_cell_glyph(
         &mut self,
@@ -414,9 +414,22 @@ impl LcdTextRendererInstanced {
         cols: usize,
         mut background: impl FnMut(usize) -> ([f32; 3], f32),
     ) {
-        if self.instances.len() != start + 1 || cols == 0 {
-            return;
+        if cols == 0 { return; }
+        let mut index = start;
+        while index < self.instances.len() {
+            index = self.split_glyph(index, origin, cell_w, cols, &mut background);
         }
+    }
+
+    fn split_glyph(
+        &mut self,
+        start: usize,
+        origin: f32,
+        cell_w: f32,
+        cols: usize,
+        background: &mut impl FnMut(usize) -> ([f32; 3], f32),
+    ) -> usize {
+        let mut index = start;
         let mut part = self.instances[start];
         debug_assert_eq!(part.rect[2] * 2.0, f32::from(part.atlas[2]));
         let origin = origin.round();
@@ -434,7 +447,7 @@ impl LcdTextRendererInstanced {
             let x = (origin + col as f32 * cell_w).round();
             let width = x - part.rect[0];
             let texels = (width as u16) * 2;
-            let prev = self.instances.last_mut().unwrap();
+            let prev = &mut self.instances[index];
             prev.rect[2] = width;
             prev.atlas[2] = texels;
             part.rect[0] = x;
@@ -443,8 +456,10 @@ impl LcdTextRendererInstanced {
             part.atlas[2] -= texels;
             part.bg = bg;
             part.lcd_disable = mix;
-            self.instances.push(part);
+            index += 1;
+            self.instances.insert(index, part);
         }
+        index + 1
     }
 
     /// Add a character with specific background and LCD disable flag
@@ -519,6 +534,7 @@ impl LcdTextRendererInstanced {
     ) {
         let mut cursor_x = x;
         for ch in text.chars() {
+            if crate::font::lcd_atlas::is_selector(ch) { continue; }
             let x_frac = cursor_x.fract();
             let x_frac = if x_frac < 0.0 { x_frac + 1.0 } else { x_frac };
 
@@ -563,6 +579,7 @@ impl LcdTextRendererInstanced {
     ) {
         let mut cursor_x = x;
         for ch in text.chars() {
+            if crate::font::lcd_atlas::is_selector(ch) { continue; }
             let x_frac = cursor_x.fract();
             let x_frac = if x_frac < 0.0 { x_frac + 1.0 } else { x_frac };
 

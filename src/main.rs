@@ -352,6 +352,16 @@ fn draw_block_text(
             continue;
         }
         let origin = x + (col as f32 - cursor as f32) * atlas.cell_width;
+        if cell.grapheme.len() > cell.ch().len_utf8()
+            && cell_font_style(cell.attrs) == font::lcd_atlas::FontStyle::Regular
+        {
+            if let Some(glyphs) = atlas.cluster(&cell.grapheme) {
+                for glyph in glyphs {
+                    renderer.push_glyph_with_info(glyph, origin, baseline, fg, bg, 1.0);
+                }
+                continue;
+            }
+        }
         if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
             let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
             if let Some(info) = atlas.get_glyph_by_id(&key) {
@@ -6473,9 +6483,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         let glyph_start = text_renderer.instance_count();
                         // Try ligature rendering via shaped glyph map
-                        let mut ligature_drawn = false;
+                        let mut shaped_drawn = false;
                         if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                            if let Some(sg) = shaped_map
+                            if grapheme.len() > first_char.len_utf8() {
+                                if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, &font_data) {
+                                    for glyph in glyphs {
+                                        text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
+                                    }
+                                    shaped_drawn = true;
+                                }
+                            } else if let Some(sg) = shaped_map
                                 .and_then(|map| map[col])
                                 .filter(|sg| sg.glyph_id != 0)
                             {
@@ -6483,15 +6500,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
                                     text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
                                     ligature_skip_until = col + sg.cell_span as usize;
-                                    ligature_drawn = true;
+                                    shaped_drawn = true;
                                 }
                             }
                         }
 
                         // Fallback: character-based rendering
-                        if !ligature_drawn {
+                        if !shaped_drawn {
                             // Ensure all glyphs in grapheme are in atlas
                             for ch in grapheme.chars() {
+                                if font::lcd_atlas::is_selector(ch) { continue; }
                                 glyph_atlas.ensure_glyph_styled(ch, font_style, x.fract());
                             }
 

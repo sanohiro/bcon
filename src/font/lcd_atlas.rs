@@ -10,6 +10,10 @@ use std::collections::HashMap;
 
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, SubpixelPhase};
 
+pub fn is_selector(ch: char) -> bool {
+    matches!(ch as u32, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
+}
+
 /// Glyph ID based lookup key
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -53,19 +57,24 @@ pub enum FontStyle {
 // Center the em box of the selected CJK fallback, never the ink bounds.
 // Keep a common origin for punctuation, kana and synthetic bold variants.
 fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
+    glyph.bearing_x += cjk_offset(ch, glyph.advance, cell, em);
+    glyph
+}
+
+fn cjk_offset(ch: char, advance: f32, cell: f32, em: u32) -> i32 {
     let extra = 2.0 * cell - em as f32;
     if extra > 0.0
-        && glyph.advance >= em as f32
-        && glyph.advance < 2.0 * cell
+        && advance >= em as f32
+        && advance < 2.0 * cell
         && matches!(ch as u32, 0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf
             | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x20000..=0x323af)
         && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
     {
         // Emboldening can increase the advance. Stay within the available space.
-        let room = 2.0 * cell - glyph.advance;
-        glyph.bearing_x += (extra * 0.5).round().min(room) as i32;
+        let room = 2.0 * cell - advance;
+        return (extra * 0.5).round().min(room) as i32;
     }
-    glyph
+    0
 }
 
 /// LCD subpixel rendering glyph atlas
@@ -77,6 +86,7 @@ pub struct LcdGlyphAtlas {
     glyphs: HashMap<char, GlyphInfo>,
     ascii: [Option<GlyphInfo>; 128],
     fitted_icons: HashMap<char, GlyphInfo>,
+    clusters: HashMap<String, Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     glyph_id_map: HashMap<GlyphKey, GlyphInfo>,
@@ -319,6 +329,7 @@ impl LcdGlyphAtlas {
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
             fitted_icons: HashMap::new(),
+            clusters: HashMap::new(),
             full: false,
             phased_glyphs: HashMap::new(),
             glyph_id_map: HashMap::new(),
@@ -428,7 +439,11 @@ impl LcdGlyphAtlas {
 
         // Normal glyph (Phase0 or without phase)
         if self.get_glyph(ch).is_none() {
-            let ft_glyph = if let Some(g) = self.rasterize_from_static_fonts(ch) {
+            let ft_glyph = if super::braille::is_pattern(ch) {
+                super::braille::rasterize(
+                    ch as u8, self.cell_width as u32, self.cell_height as u32, self.ascent, self.lcd_mode,
+                )
+            } else if let Some(g) = self.rasterize_from_static_fonts(ch) {
                 g
             } else if let Some(g) = self.rasterize_from_fallbacks(ch) {
                 g
@@ -671,6 +686,10 @@ impl LcdGlyphAtlas {
     /// Ensure styled glyph (bold/italic/bold_italic) is cached
     /// Falls back to regular glyph if styled rasterization fails
     pub fn ensure_glyph_styled(&mut self, ch: char, style: FontStyle, x_frac: f32) {
+        if super::braille::is_pattern(ch) {
+            self.ensure_glyph(ch);
+            return;
+        }
         if matches!(style, FontStyle::Regular) {
             self.ensure_glyph(ch);
             if self.subpixel_positioning && SubpixelPhase::from_frac(x_frac) != SubpixelPhase::Phase0 {
@@ -886,6 +905,65 @@ impl LcdGlyphAtlas {
         None
     }
 
+    pub fn cluster(&self, text: &str) -> Option<&[GlyphInfo]> {
+        self.clusters.get(text)?.as_deref()
+    }
+
+    // Keep rare multi-scalar cells out of the ASCII and ligature paths.
+    // Bound both successful layouts and misses. Glyph masks stay in the atlas.
+    pub fn resolve_cluster(&mut self, text: &str, font: &super::fontconfig::FontData) -> Option<&[GlyphInfo]> {
+        if !self.clusters.contains_key(text) {
+            if self.clusters.len() >= 512 { self.clusters.clear(); }
+            let glyphs = self.shape_cluster(text, font);
+            self.clusters.insert(text.to_owned(), glyphs);
+        }
+        self.cluster(text)
+    }
+
+    fn shape_cluster(&mut self, text: &str, font: &super::fontconfig::FontData) -> Option<Vec<GlyphInfo>> {
+        let mut chars = text.chars();
+        let base = chars.next()?;
+        let second = chars.next()?;
+        if is_selector(second) && chars.next().is_none() {
+            if let Some(id) = self.font_main.variant_id(base, second) {
+                let key = GlyphKey { font_idx: 0, glyph_id: id.try_into().ok()? };
+                return Some(vec![self.resolve_glyph_id(key)?]);
+            }
+            let cjk = self.font_cjk.as_mut()?;
+            let id = cjk.variant_id(base, second)?;
+            // Cache the unplaced bitmap by face and glyph, even across
+            // cluster cache eviction. Apply the CJK origin only to the copy.
+            let key = GlyphKey { font_idx: 1, glyph_id: id.try_into().ok()? };
+            let mut info = self.resolve_glyph_id(key)?;
+            info.bearing_x += cjk_offset(base, info.advance, self.cell_width, self.font_size) as f32;
+            return Some(vec![info]);
+        }
+        if !text.chars().skip(1).all(unicode_normalization::char::is_combining_mark) {
+            return None;
+        }
+        let face = rustybuzz::Face::from_slice(&font.bytes, font.index & 0xffff)?;
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        let run = rustybuzz::shape(&face, &[], buffer);
+        if run.is_empty() || run.glyph_infos().iter().any(|g| g.glyph_id == 0) {
+            return None;
+        }
+        let scale = self.font_size as f32 / face.units_per_em() as f32;
+        let mut x = 0.;
+        let mut y = 0.;
+        let mut result = Vec::with_capacity(run.len());
+        for (g, pos) in run.glyph_infos().iter().zip(run.glyph_positions()) {
+            let key = GlyphKey { font_idx: 0, glyph_id: g.glyph_id.try_into().ok()? };
+            let mut glyph = self.resolve_glyph_id(key)?;
+            glyph.bearing_x += x + pos.x_offset as f32 * scale;
+            glyph.bearing_y += y + pos.y_offset as f32 * scale;
+            result.push(glyph);
+            x += pos.x_advance as f32 * scale;
+            y += pos.y_advance as f32 * scale;
+        }
+        Some(result)
+    }
+
     /// Resolve a shaped glyph with one lookup on the common cache hit.
     pub fn resolve_glyph_id(&mut self, key: GlyphKey) -> Option<GlyphInfo> {
         if let Some(info) = self.glyph_id_map.get(&key) {
@@ -895,18 +973,18 @@ impl LcdGlyphAtlas {
         self.get_glyph_by_id(&key).copied()
     }
 
-    /// Rasterizes from main font using glyph ID and caches in glyph_id_map
+    /// Rasterizes from the selected face using glyph ID and caches in glyph_id_map
     pub fn ensure_glyph_id(&mut self, key: GlyphKey) {
         if self.full || self.glyph_id_map.contains_key(&key) {
             return;
         }
 
-        // Currently only support main font (font_idx=0)
-        if key.font_idx != 0 {
-            return;
-        }
-
-        if let Some(ft_glyph) = self.font_main.rasterize_glyph_id(key.glyph_id as u32) {
+        let face = match key.font_idx {
+            0 => Some(&self.font_main),
+            1 => self.font_cjk.as_ref(),
+            _ => None,
+        };
+        if let Some(ft_glyph) = face.and_then(|f| f.rasterize_glyph_id(key.glyph_id as u32)) {
             if let Some(info) = self.pack_glyph(&ft_glyph, &format!("GID:{}", key.glyph_id)) {
                 self.glyph_id_map.insert(key, info);
             }
@@ -954,6 +1032,7 @@ impl LcdGlyphAtlas {
         self.ascii.fill(None);
         self.glyphs.clear();
         self.fitted_icons.clear();
+        self.clusters.clear();
         self.phased_glyphs.clear();
         self.glyph_id_map.clear();
         self.bold_glyphs.clear();

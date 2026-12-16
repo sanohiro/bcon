@@ -188,7 +188,9 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                         "+sleep 300m", "+qa"], check=True)
         display("Paste Neovim clipboard > ")
     elif case == "unicode":
-        display("日本語 かな 漢字\r\n😀 🇯🇵 ❤️\r\nが か\u3099 か X\r\n👩‍💻 X")
+        display("日本語 かな 漢字\r\n😀 🇯🇵 ❤️\r\nが か\u3099 か X\r\n👩‍💻 X"
+                "\r\nx x\u0301 x\u0323 x\r\n葛\U000e0100 X 葛\U000e01ef X"
+                "\r\n⠁ ⠈ ⡀ ⢀ ⣿ \033[1m⣿\033[0m")
     elif case == "scroll-cache":
         rows = [f"row{i:02} 日本語 " + "abcd" * 18 for i in range(41)]
         display("\033[2 q" + "\r\n".join(rows[:37]))
