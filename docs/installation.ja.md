@@ -360,6 +360,8 @@ sudo systemctl enable --now bcon@tty2
 
 サービスを起動しても画面は自動で切り替わりません。`tty2` なら `Ctrl+Alt+F2` で bcon を表示します。[画面の切り替えとコマンド](#画面の切り替え)
 
+`pam_systemd` が有効な環境では、最初のログインが指定した仮想コンソールの `seat0` に登録されます。`loginctl show-session self -p Seat -p VTNr -p Active` で確認できます。`tty` の表示は `/dev/pts/*` のままです。追加のタブやペインは座席の割り当てがない独立したログインセッションです。電源操作の可否はシステムのポリシーに従い、追加のタブやペインでは `systemctl poweroff` などに認証を求められることがあります。
+
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>
 

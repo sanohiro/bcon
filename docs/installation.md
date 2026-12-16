@@ -360,6 +360,8 @@ Do not also start bcon from your login file on the same console.
 
 Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)
 
+With `pam_systemd`, the initial login registers on `seat0` for the selected console. Run `loginctl show-session self -p Seat -p VTNr -p Active` to check it. The terminal itself still appears as `/dev/pts/*`. Additional tabs and panes use separate login sessions without a seat, so commands such as `systemctl poweroff` may require authentication there. Local system policy determines which operations are allowed.
+
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>
 

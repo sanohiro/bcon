@@ -108,7 +108,8 @@ A successful test leaves both files intact. Remove them afterwards.
 
 Run `tests/automation/qemu/test console-media` to test the supplied
 `bcon@tty2` service in a disposable Debian guest without a system config.
-It logs in as a regular user, checks the image transfers and ownership
+It logs in as a regular user, verifies that the PTY login on seat0 follows
+VT switches and disappears on logout, checks the image transfers and ownership
 boundaries above, saves a screenshot, requests an OSC 52 paste after Ctrl+V,
 verifies the pixels of two RGB frames and checks that a malformed reload
 keeps an explicit restriction. Logout must terminate the image helper.
