@@ -311,7 +311,7 @@ EOF
 <details>
 <summary><strong>Start automatically after login (rootless)</strong></summary>
 
-Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
+Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Choose a free console in place of `tty2` and leave `getty` enabled. [What is a virtual console?](#what-is-a-virtual-console)
 
 ```bash
 if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
@@ -343,13 +343,7 @@ If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package
 
 ### 2. Enable automatic startup
 
-#### What is a virtual console?
-
-Linux lets you switch between multiple workspaces (virtual consoles) on one monitor. Your desktop occupies one of them. Choose a free console for bcon. This example uses `tty2`. Avoid `tty1` because it may conflict with the login screen.
-
-> **Using bcon alongside your desktop**
->
-> Run `sudo fgconsole` in a desktop terminal to check its console number. For example, if GNOME uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in both commands below and in the restore instructions. Press `Ctrl+Alt+F3` for bcon and `Ctrl+Alt+F2` to return to your desktop.
+Avoid `tty1` because it may conflict with the login screen. If you choose another number, replace `tty2` in both commands below and in the restore instructions. [What is a virtual console?](#what-is-a-virtual-console)
 
 ```bash
 sudo systemctl disable getty@tty2
@@ -419,3 +413,11 @@ cargo build --locked --release
 To try the build, log in on a free console and run `./target/release/bcon` from the repository root.
 
 </details>
+
+## What is a virtual console?
+
+Linux lets you switch between several workspaces on one monitor. Each workspace is a virtual console with a name like `tty1` or `tty2`. Your desktop occupies one of them.
+
+Both startup examples use `tty2`. Run `sudo fgconsole` in a desktop terminal to check which console your desktop uses.
+
+For example, if your desktop uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in the examples. Press `Ctrl+Alt+F3` to switch to `tty3` and `Ctrl+Alt+F2` to return to your desktop.
