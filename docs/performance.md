@@ -6,6 +6,166 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 16, 2026 reusing direct buffers for short prompts
+
+[Weston's GL renderer](https://github.com/wayland-mirror/weston/blob/main/libweston/renderer-gl/gl-renderer.c)
+distinguishes damage accumulated since a particular buffer was last
+drawn from the change since the previous presentation. bcon already
+uses buffer age for retained copies and edits beside isolated previews.
+This experiment applies the same rule to sparse text drawn directly
+into the EGL back buffer. A short shell prompt used to clear the entire
+surface for each keystroke. It already skipped the retained FBO copy.
+
+### What changed
+
+On an unrotated, single live pane with a hardware pointer, reuse the
+back buffer when the cursor row is the only dirty row and matching
+successful swaps cover the reported buffer age. Text-only and preview
+histories have distinct keys. Failed image isolation, unknown age,
+changes of scene, missing swaps and complex overlays prevent reuse.
+The existing sparse path allows up to four occupied rows and excludes
+color symbols. Text-only reuse clears a full-width three-row band,
+including a guard row on either side, and draws the sparse scene under
+the same scissor. This preserves adjacent ink and still shapes whole
+lines. The preview path keeps its single-row clip. No extra framebuffer,
+thread, user setting or synchronization is needed.
+
+At 1024×768 with 20 px cells, an interior edit clears 61,440 pixels
+instead of 786,432. This is geometric coverage. It does not measure
+memory traffic or guarantee that the display driver transfers fewer
+pixels. The first edits still initialize the back buffers normally.
+
+### Alternating release results
+
+Baseline `99cf67e81c1b` and candidate `07a5256ccaa8` (SHA-256
+prefixes). WSL2 x86-64 QEMU/KVM, four vCPUs, Debian with Mesa 25.0.7,
+1024×768, USB tablet. Each backend ran ABBA in a single VM with
+60 keys per case per launch, 45 ms apart. The table pools 116–120
+recorded guest key-to-flip samples per cell in ms. A few early keys
+had no timing sample. All workers consumed all keys. Images at the
+end of each case matched the baseline on that backend.
+
+| Backend | Workload | p50 before → after | p95 before → after | Swap p50 before → after |
+| --- | --- | ---: | ---: | ---: |
+| llvmpipe | Prompt | 2.47 → 1.45 | 4.92 → 3.63 | 1.37 → 0.30 |
+| llvmpipe | Styled Japanese prompt | 2.59 → 1.52 | 3.15 → 3.24 | 1.41 → 0.38 |
+| llvmpipe | Dense edit | 1.69 → 1.70 | 3.64 → 3.04 | 0.26 → 0.27 |
+| virgl D3D12 | Prompt | 11.77 → 11.73 | 14.17 → 13.75 | 0.10 → 0.09 |
+| virgl D3D12 | Styled Japanese prompt | 11.71 → 11.72 | 13.23 → 12.95 | 0.10 → 0.10 |
+| virgl D3D12 | Dense edit | 11.91 → 11.75 | 15.13 → 14.12 | 0.10 → 0.09 |
+
+Software prompt medians fell by about 41%. The styled prompt p95 rose
+0.09 ms in this run. The dense path and virgl show no clear benefit.
+The [rows runner](../tests/automation/qemu/rows.py) now includes both
+prompt workloads with 80 keys each. The `row-damage` regression changes
+from dense to sparse text, shortens a colored Japanese line and compares
+the result with a full redraw. A negative control clearing the band
+while redrawing only its middle row failed this comparison.
+
+A separate run of all ten rows cases with 80 keys per case matched
+every final capture between release builds. The plain and styled prompt
+medians were 2.44 → 1.37 and 2.55 → 1.48 ms. One- and four-line scrolls
+measured 3.48 → 3.49 and 4.95 → 5.05 ms. RSS ended at 146428 → 154720
+KiB in these two VMs. The difference appeared earlier during the
+overlapping image test, where sparse text reuse is disabled. It did
+not recur consistently in the isolated 4K prompt measurements below.
+
+### 3840×2160
+
+The same two binaries ran ABBA again with 40 keys at 85 ms intervals
+in each prompt case. Guest display logs and captured image dimensions
+confirmed 3840×2160. Each cell pools 79–80 timings. Each CPU and RSS
+median has only two observations per build. CPU covers the terminal
+process for 40 keys, summed across threads in 10 ms ticks. RSS was
+sampled after the last key. Both exclude host rendering and the PTY
+worker.
+
+| Backend | Prompt | p50 ms before → after | p95 ms | CPU ms | RSS KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | Plain | 14.86 → 1.98 | 17.84 → 15.02 | 2050 → 255 | 122896 → 121540 |
+| llvmpipe | Styled | 14.99 → 2.19 | 16.66 → 14.62 | 2045 → 265 | 122960 → 122862 |
+| virgl D3D12 | Plain | 12.81 → 12.55 | 21.36 → 20.76 | 140 → 90 | 92002 → 91334 |
+| virgl D3D12 | Styled | 12.82 → 12.71 | 14.24 → 14.33 | 75 → 75 | 92208 → 92558 |
+
+Final captures matched for both prompts on each backend. In software
+the plain prompt's median swap interval fell from 12.52 to 0.65 ms.
+The first frames still pay for full clears, which affects the tail
+of these short sequences. On virgl the swap median stayed at 0.13 ms.
+No physical GPU or input-to-photon result is implied. Repeat the
+[4K prompt cases](../tests/automation/README.md) on hardware with
+different buffer ages and check line transitions, scrolling and IME.
+
+A separate check of `rows --prompts-4k` in fresh software VMs
+reproduced the plain prompt median (14.65 → 2.05 ms). Its p95 rose
+from 17.92 to 22.75 ms. The first two recorded candidate intervals
+were 124.89 and 22.75 ms, including 19.17 and 20.85 ms in rendering.
+Of 40 keys, each build recorded 39 samples. After the first five
+samples the largest candidate interval was 4.58 ms. The styled case
+measured 14.79 → 2.20 ms at p50 and 15.51 → 14.94 ms at p95.
+Do not assume that every key in a fresh session benefits.
+
+### Other workloads
+
+One warm VM per build and backend with the desktop comparison worker
+at 1024×768. Software ran baseline then candidate, virgl the reverse.
+The single calibration key and 100 host key echoes measure a different
+endpoint from guest key-to-flip time. All scroll results matched a full
+redraw. All four runs captured 120/120 playback counters at 30 fps.
+
+| Check | llvmpipe before → after | virgl before → after |
+| --- | ---: | ---: |
+| Calibration key ms | 13.21 → 12.28 | 37.66 → 41.08 |
+| Host echo p50 ms | 12.19 → 11.91 | 18.88 → 18.89 |
+| Host echo p95 ms | 13.65 → 13.01 | 20.66 → 21.45 |
+| Scroll markers seen out of 120 | 120 → 120 | 119 → 120 |
+| Burst ms | 17.86 → 18.24 | 23.92 → 22.85 |
+| Flood median ms to cursor report | 2.31 → 2.43 | 2.63 → 2.63 |
+| RSS after flood KiB | 146444 → 146780 | 96580 → 96076 |
+
+These are regression checks with too few launches to resolve small
+differences. In particular, the slower single virgl calibration key
+precedes the streak of edits needed for reuse. There is no evidence
+of a general first-key or playback improvement.
+
+Repeating the virgl input and scroll controls in reverse order
+gave calibration 35.46 → 35.70 ms and echo p50 / p95 of 18.80 / 21.44
+→ 18.95 / 20.76 ms. The p95 difference changed sign. Scroll captures
+again showed 119 → 120 markers and matched the full redraw.
+
+### Which compositor techniques apply here
+
+- [EGL_KHR_partial_update](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_partial_update.txt)
+  describes the target buffer before drawing. [Swap with damage](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_swap_buffers_with_damage.txt)
+  describes changes to the surface at presentation. Both guest GBM
+  displays advertised EGL_EXT_buffer_age. Neither advertised partial
+  update or KHR/EXT swap with damage. Keep using GLES scissoring on
+  these drivers. Before trying either extension on hardware, account
+  for the cursor and every overlay drawn after the text pass.
+- [Weston's DRM backend](https://github.com/wayland-mirror/weston/blob/main/libweston/backend-drm/drm-gbm.c)
+  maps render buffers to DRM framebuffers. The bcon probe saw AR24
+  GBM buffers with an implicit (Invalid) modifier on llvmpipe and
+  Linear on virgl. Both advertised EGL DMA-BUF import modifiers, but
+  DRM_CAP_ADDFB2_MODIFIERS was zero and the primary plane lacked
+  IN_FORMATS on both. Explicit [layout negotiation](https://docs.kernel.org/userspace-api/dma-buf-alloc-exchange.html)
+  needs testing on a device offering a common format and modifier.
+  The direct prompt path already avoids an intermediate texture.
+- [fbcon panning](https://github.com/torvalds/linux/blob/master/drivers/video/fbdev/core/fbcon.c)
+  inspired a disposable primary-plane test. A 1024×1536 XRGB dumb
+  buffer with three colored bands supplied a 1024×768 view. Both
+  virtio devices accepted TEST_ONLY and blocking commits for SRC_Y
+  offsets of 0, 20 and 768 pixels. A 2D capture confirmed that 20 px
+  of red disappeared at the top and blue appeared at the bottom.
+  No scrolling speedup follows from this static test. Live scrolling
+  would need safe writes outside scanout, a wrap strategy, fixed UI
+  handling and more memory. Keep the existing scroll cache.
+- [KWin commit merging](https://github.com/KDE/kwin/blob/master/src/backends/drm/drm_commit_thread.cpp)
+  needs independent pending work. Both virtual devices lacked an
+  overlay plane. bcon already skips terminal rendering on eligible
+  video-only updates. [Mutter's frame clock](https://github.com/GNOME/mutter/blob/main/clutter/clutter/clutter-frame-clock.c)
+  tracks outstanding presentations. Before introducing a deeper queue,
+  measure missed refreshes and input latency on a physical panel under
+  mixed video and text load. No scheduling changes were made here.
+
 ## December 16, 2026 tracing the virgl first commit
 
 The earlier `initial_commit_start` → `modeset` interval spans the
