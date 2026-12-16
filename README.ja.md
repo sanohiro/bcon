@@ -6,7 +6,7 @@
 
 Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミナルエミュレータ — X11/Wayland 不要
 
-**[ドキュメント](#ドキュメント)** · **[インストール](docs/installation.ja.md)** · **[設定](docs/configuration.ja.md)** · **[English](README.md)**
+**[Quick Start](#quick-start)** · **[インストール](docs/installation.ja.md#対応システム)** · **[設定](docs/configuration.ja.md)** · **[ドキュメント](#ドキュメント)** · **[English](README.md)**
 
 - **GPU レンダリング** — DRM/KMS 上の OpenGL ES でシャープ＆スムーズな描画
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
@@ -16,6 +16,24 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 ![bcon — Linux TTY 上で Claude Code、yazi（画像プレビュー付き）、vim を分割ペインで表示](demo/screenshot-split-panes.png)
 
 [開発チェックリスト](docs/roadmap.ja.md) · [性能測定（英語）](docs/performance.md)
+
+<a name="インストール"></a>
+
+## Quick Start
+
+初めてなら **一般ユーザーでの起動（rootless）** がおすすめです。デスクトップを開いたまま試せます。
+
+1. [bcon をインストール](docs/installation.ja.md#対応システム)します。
+2. `Ctrl+Alt+F3` などで空いている[テキストコンソール](docs/installation.ja.md#仮想コンソールとは)に切り替え、ログインします。
+3. `sudo` や設定ファイルなしで起動します。
+
+```bash
+bcon
+```
+
+`Ctrl+Shift+Enter` で右に新しいペインが開きます。各ペインで `exit` を実行すると元のシェルに戻ります。
+
+[日本語入力とキーバインドの設定](docs/configuration.ja.md#設定ファイルの生成---init-config) · [ログイン画面から使う（systemd）](docs/installation.ja.md#systemd)
 
 ## なぜ bcon？
 
@@ -100,14 +118,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー
 
-## インストール
-
-X11 や Wayland のデスクトップを開いたまま、[別の仮想コンソール](docs/installation.ja.md#仮想コンソールとは)で bcon を使えます。
-
-**[インストールガイド](docs/installation.ja.md)**
-
-Ubuntu / Debian · Arch Linux · Fedora · openSUSE
-
 ## bcon で Web を見る
 
 [casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) を使うと、X11 や Wayland を起動せずに、bcon のペインで Web を閲覧できます。ヘッドレス Chrome が JavaScript や CSS を含むページを描画し、bcon が Kitty graphics で表示します。マウスでリンクを開いたり、フォームに入力したりできます。
@@ -139,7 +149,7 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.m
 
 | ドキュメント | 内容 |
 |-------------|------|
-| **[インストールガイド](docs/installation.ja.md)** | apt、日本語環境、ログインセッション、ソースビルド、rootless |
+| **[インストールガイド](docs/installation.ja.md)** | Ubuntu / Debian、Arch Linux、Fedora、openSUSE、ソースビルド |
 | **[設定リファレンス](docs/configuration.ja.md)** | 設定ファイル詳細、プリセット、フォント、Nerd Fonts |
 | **[ディスプレイ設定](docs/display-selection.ja.md)** | モニター ID、解像度、回転、画面の切替と復旧 |
 | **[キーバインド](docs/keybinds.ja.md)** | キーバインド一覧 (Default / Vim / Emacs) + コピーモード |

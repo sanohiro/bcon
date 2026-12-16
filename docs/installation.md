@@ -2,9 +2,27 @@
 
 English | **[Japanese](installation.ja.md)**
 
+<a name="start-bcon"></a>
+
+## Quick Start
+
+We recommend **rootless startup** for your first run. [Install bcon for your distribution](#supported-systems), then log in as a regular user on a free local text console (try `Ctrl+Alt+F3`).
+
+```bash
+bcon
+```
+
+Leave `getty` enabled. You can start bcon without `sudo` or a config file. Type `exit` in the last shell to return to your original shell.
+
+[User settings](#user-config) · [Start automatically after login](#autostart) · [Use bcon at the login prompt (systemd)](#systemd)
+
+### What is a virtual console?
+
+Linux lets you switch between workspaces (virtual consoles) while keeping your desktop open. For example, if GNOME is on `tty2`, press `Ctrl+Alt+F3` to switch to `tty3` and `Ctrl+Alt+F2` to return. Run `sudo fgconsole` in a desktop terminal to check its console number.
+
 ## Supported Systems
 
-Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. The commands also work on desktops.
+You need a local Linux console with DRM/KMS. Follow the instructions for your distribution, then [try bcon](#quick-start).
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -203,7 +221,7 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 
 <a name="nerd-font"></a>
 
-<details open>
+<details>
 <summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
 Skip this step if you installed `ttf-dejavu-nerd` on Arch Linux.
@@ -229,7 +247,7 @@ Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to in
 <details>
 <summary><strong>Configure Japanese input (optional, all distributions)</strong></summary>
 
-When creating a bcon configuration, append `,jp` to the preset in the startup instructions. Use `sudo bcon --init-config=system,jp` for the login console or `bcon --init-config=user,jp` for per-user startup. If a configuration already exists, including the one shipped by the AUR package, set `ime = true` under `[terminal]` in that file.
+Run `bcon --init-config=user,jp` for your own account or `sudo bcon --init-config=system,jp` for the systemd service. If you already have a [config file](configuration.md#config-file-locations), set `ime = true` under `[terminal]` instead.
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
@@ -273,51 +291,63 @@ EOF
 
 </details>
 
-## Start bcon
+## Startup options
 
-For details on the settings used below, see the [`--init-config` options](configuration.md#generating-a-config-file---init-config), [available presets](configuration.md#available-presets), and [keybindings](keybinds.md).
+<a name="user-config"></a>
 
-### What is a virtual console?
+### Create a user config (optional)
 
-A virtual console is an independent Linux workspace you can switch to on the same monitor.
+After installing fonts, choose one command to create `~/.config/bcon/config.toml`.
 
-When started by systemd, bcon uses one virtual console. This guide uses `tty2` as an example. You can choose any available console.
+| Example | Command |
+|---|---|
+| Default | `bcon --init-config=user` |
+| [Japanese input](#japanese-input) | `bcon --init-config=user,jp` |
+| Vim keybindings | `bcon --init-config=user,vim` |
+| Emacs keybindings + Japanese input | `bcon --init-config=user,emacs,jp` |
 
-By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Your desktop also runs on a virtual console (tty).
+[Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
 
-> [!NOTE]
-> **You can use bcon alongside your desktop.**
-> Recent GNOME systems with GDM often use `tty1` for the login screen and **`tty2`** for the desktop. Run `sudo fgconsole` in a desktop terminal to check which console you’re using.
->
-> If it prints `2` and `tty3` is free, run these commands in place of step 2 below. You can leave `bcon@.service` unchanged.
->
-> ```bash
-> sudo systemctl disable getty@tty3
-> sudo systemctl enable --now bcon@tty3
-> ```
->
-> Press `Ctrl+Alt+F3` to switch to bcon and `Ctrl+Alt+F2` to return to your desktop. Use `tty3` when restoring the standard login prompt as well.
+<a name="autostart"></a>
 
-<details open>
-<summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
+<details>
+<summary><strong>Start automatically after login (rootless)</strong></summary>
 
-On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bcon/config.toml`.
-
-Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
-
-### 1. Generate the configuration file (except on Arch Linux)
+Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
 
 ```bash
-# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
-# Example  sudo bcon --init-config=system,vim,jp
-sudo bcon --init-config=system
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
 ```
+
+This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo.
+
+</details>
+
+<a name="systemd"></a>
+
+<details>
+<summary><strong>Use bcon at the login prompt (systemd)</strong></summary>
+
+The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
+
+### 1. Create the system config
+
+You can keep your user config. The service does not read the signed-in user’s settings.
+
+If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package), edit it and continue to step 2.
+
+| Example | Command |
+|---|---|
+| Default | `sudo bcon --init-config=system` |
+| Vim keybindings + [Japanese input](#japanese-input) | `sudo bcon --init-config=system,vim,jp` |
 
 ### 2. Enable automatic startup
 
 > You can use `tty1`, but we recommend avoiding it because it may conflict with the system login screen.
 >
-> If `tty2` is in use, replace `tty2` in both commands below with a free console such as `tty3`.
+> If `tty2` is in use, choose a free console and use its number throughout the remaining steps. For example, switch to `tty3` with `Ctrl+Alt+F3`.
 
 ```bash
 sudo systemctl disable getty@tty2
@@ -356,39 +386,11 @@ The bundled service limits some administrative tasks even when you use `sudo`. F
 </details>
 
 <details>
-<summary><strong>Run bcon for your user only</strong></summary>
-
-Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Skip configuration generation if you already have a config.
-
-```bash
-# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
-# Example  bcon --init-config=user,emacs,jp
-bcon --init-config=user
-bcon
-```
-
-**Optional automatic startup after login**
-
-Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
-
-```bash
-if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
-    exec bcon
-fi
-```
-
-This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo.
-
-</details>
-
-<details>
-<summary><strong>Desktop login and rootless mode</strong></summary>
+<summary><strong>Choose bcon at the desktop login screen</strong></summary>
 
 If your display manager lists the packaged bcon session, select it at login.
 
-On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, use the systemd login console or launch bcon directly from a text console.
-
-To try bcon as a regular user, log in on a free text console (often Ctrl+Alt+F3 on GNOME) and run `bcon`. Leave getty enabled. No `sudo` is needed.
+On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, launch bcon directly from a text console or use the systemd login console.
 
 </details>
 

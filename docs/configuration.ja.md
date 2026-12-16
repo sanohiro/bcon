@@ -6,22 +6,23 @@
 
 | 起動方法 | 編集するファイル |
 |---|---|
-| 付属の systemd サービス | `/etc/bcon/config.toml`（システム設定） |
-| 自分で `bcon` を実行 | `~/.config/bcon/config.toml`（ユーザー設定） |
+| 一般ユーザーで `bcon` を実行 | `~/.config/bcon/config.toml` |
+| 付属の systemd サービス | `/etc/bcon/config.toml` |
 
-優先順位は **ユーザー設定 → システム設定 → 既定値** です。変更したい項目だけを書いてください。
-付属のサービスでは、ユーザー設定は root のものです。
+一般ユーザーで起動すると、**ユーザー設定 → システム設定 → 既定値** の順に優先されます。付属のサービスは root で起動するため、ログインする人のユーザー設定は読み込みません。
 
 ## 設定ファイルの生成: `--init-config`
 
-- システム設定を作成するには `sudo bcon --init-config=system` を実行します。
-- ユーザー設定を作成するには `bcon --init-config=user` を実行します。
+ユーザー設定とシステム設定は別ファイルで、どちらからでも作成できます。上書き前には確認が表示されます。
 
-既存のファイルを上書きする前に確認が表示されます。
+| 設定例 | ユーザー設定 | システム設定 |
+|---|---|---|
+| 標準 | `bcon --init-config=user` | `sudo bcon --init-config=system` |
+| [日本語入力](installation.ja.md#japanese-input) | `bcon --init-config=user,jp` | `sudo bcon --init-config=system,jp` |
+| Vim | `bcon --init-config=user,vim` | `sudo bcon --init-config=system,vim` |
+| Emacs ＋ 日本語入力 | `bcon --init-config=user,emacs,jp` | `sudo bcon --init-config=system,emacs,jp` |
 
 ## 利用可能なプリセット
-
-コマンドの末尾にプリセットを追加できます。たとえば、システム設定で Vim 風のキー操作と日本語入力を使うには `sudo bcon --init-config=system,vim,jp` を実行します。
 
 | プリセット | 説明 |
 |---|---|

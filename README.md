@@ -6,7 +6,7 @@
 
 GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland required.
 
-**[Documentation](docs/)** · **[Installation](docs/installation.md)** · **[Configuration](docs/configuration.md)** · **[Japanese](README.ja.md)**
+**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](docs/)** · **[Japanese](README.ja.md)**
 
 - **GPU-rendered text** — OpenGL ES via DRM/KMS for sharp, smooth rendering
 - **Sixel & Kitty graphics** — display images directly in your terminal
@@ -16,6 +16,24 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 ![bcon — Claude Code, yazi with image preview, and vim running in split panes on Linux TTY](demo/screenshot-split-panes.png)
 
 [Performance measurements](docs/performance.md) · [Development checklist (Japanese)](docs/roadmap.ja.md)
+
+<a name="installation"></a>
+
+## Quick Start
+
+We recommend **starting as a regular user (rootless)**. You can keep your desktop open.
+
+1. [Install bcon](docs/installation.md#supported-systems) for your distribution.
+2. Switch to a free local [text console](docs/installation.md#what-is-a-virtual-console) (try `Ctrl+Alt+F3`) and log in.
+3. Start bcon without `sudo` or a config file.
+
+```bash
+bcon
+```
+
+Press `Ctrl+Shift+Enter` to open a pane on the right. Type `exit` in each pane to return to your original shell.
+
+[Configure keybindings and Japanese input](docs/configuration.md#generating-a-config-file---init-config) · [Use bcon at the login prompt (systemd)](docs/installation.md#systemd)
 
 ## Why bcon?
 
@@ -102,14 +120,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs
 
-## Installation
-
-You can keep your X11 or Wayland desktop open and run bcon on [another virtual console](docs/installation.md#what-is-a-virtual-console).
-
-**[Installation Guide](docs/installation.md)**
-
-Ubuntu / Debian · Arch Linux · Fedora · openSUSE
-
 ## Browse the web in bcon
 
 [casty](https://github.com/sanohiro/casty) runs a full Chrome rendering engine in a bcon pane without X11 or Wayland. Headless Chrome handles JavaScript and CSS, and bcon displays the page via Kitty graphics. You can follow links with the mouse and fill in forms alongside your editor.
@@ -141,7 +151,7 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md
 
 | Document | Description |
 |----------|-------------|
-| **[Installation Guide](docs/installation.md)** | All install methods: apt, Japanese setup, login session, build from source, rootless |
+| **[Installation Guide](docs/installation.md)** | Ubuntu / Debian, Arch Linux, Fedora, openSUSE, building from source |
 | **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
 | **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
 | **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
