@@ -1,13 +1,13 @@
 """Check startup comparisons independently of a VM."""
 import unittest
 
-from startup import summarize, validate_frame
+from startup import exec_to_pty_frame_us, summarize, summarize_launches, validate_frame
 
 
 class StartupTest(unittest.TestCase):
     def test_pair_order_and_inclusive_quartiles(self):
         result = summarize({"before": [10, 40, 20], "after": [15, 10, 20]})
-        self.assertEqual(result["before"], dict(q1_ms=15, median_ms=20, q3_ms=30))
+        self.assertEqual(result["before"], dict(q1_ms=15, median_ms=20, q3_ms=30, under_100_ms=3))
         self.assertEqual(result["pairs"], 3)
         self.assertEqual(result["wins"], 1)
         self.assertEqual(result["reduction_percent"], 25)
@@ -18,6 +18,35 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(result["reduction_percent"], -25)
         with self.assertRaises(ValueError):
             summarize({"before": [4], "after": []})
+
+    def test_guest_content_requires_pty_before_draw(self):
+        frame = dict(frame_start=80000, retired=97000)
+        self.assertIsNone(exec_to_pty_frame_us(3000, frame))
+        self.assertIsNone(exec_to_pty_frame_us(3000, frame | dict(pty_change=80001)))
+        frame["pty_change"] = 80000
+        self.assertEqual(exec_to_pty_frame_us(3000, frame), 100000)
+
+    def test_guest_summary_requires_all_pairs(self):
+        row = dict(visible_ms=101, startup_us={}, exec_to_pty_frame_us=100000)
+        rows = dict(before=[row], after=[row | dict(exec_to_pty_frame_us=99999)])
+        result = summarize_launches(rows)
+        self.assertEqual(result["after"]["under_100_ms"], 0)
+        guest = result["exec_to_pty_frame"]
+        self.assertEqual(guest["before"]["under_100_ms"], 0)
+        self.assertEqual(guest["after"]["under_100_ms"], 1)
+        self.assertEqual(guest["after"]["median_ms"], 99.999)
+        rows["after"][0]["exec_to_pty_frame_us"] = None
+        result = summarize_launches(rows)
+        self.assertNotIn("exec_to_pty_frame", result)
+        self.assertEqual(result["pty_frame_counts"], dict(before=1, after=0))
+
+    def test_untraced_launches_only_report_host_times(self):
+        rows = dict(before=[dict(visible_ms=100)], after=[dict(visible_ms=99)])
+        result = summarize_launches(rows)
+        self.assertNotIn("pty_frame_counts", result)
+        self.assertNotIn("exec_to_pty_frame", result)
+        self.assertEqual(result["before"]["under_100_ms"], 0)
+        self.assertEqual(result["after"]["under_100_ms"], 1)
 
     def test_modeset_carries_rendered_buffer(self):
         validate_frame(dict(initial_swap=1, modeset=2, submitted=3, retired=4))
@@ -30,3 +59,16 @@ class StartupTest(unittest.TestCase):
         del frame["initial_commit_start"]
         with self.assertRaises(RuntimeError):
             validate_frame(frame)
+
+    def test_optional_atomic_and_cursor_intervals(self):
+        frame = dict(modeset_deferred=1, frame_start=2, rendered=3, swap=4, lock=5,
+                     initial_commit_start=6, modeset=10, submitted=14, retired=14,
+                     initial_cursor_start=11, initial_cursor_created=12, initial_cursor_done=13)
+        validate_frame(frame)
+        atomic = dict(modeset_test_start=7, modeset_commit_start=8, modeset_commit_return=9)
+        validate_frame(frame | atomic)
+        for invalid in (dict(modeset_commit_return=11), dict(initial_cursor_created=10)):
+            with self.assertRaises(RuntimeError):
+                validate_frame(frame | atomic | invalid)
+        with self.assertRaises(RuntimeError):
+            validate_frame(frame | dict(modeset_test_start=7))

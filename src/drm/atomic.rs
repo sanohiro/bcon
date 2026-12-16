@@ -250,8 +250,13 @@ pub fn modeset(
     let mode_result = set(crtc.into(), &props, "MODE_ID", blob);
     let result = (|| -> anyhow::Result<bool> {
         mode_result?;
-        device.atomic_commit(Flags::ALLOW_MODESET | Flags::TEST_ONLY, req.clone())?;
-        match device.atomic_commit(Flags::ALLOW_MODESET, req) {
+        let test = req.clone();
+        crate::latency::startup_mark("modeset_test_start");
+        device.atomic_commit(Flags::ALLOW_MODESET | Flags::TEST_ONLY, test)?;
+        crate::latency::startup_mark("modeset_commit_start");
+        let commit = device.atomic_commit(Flags::ALLOW_MODESET, req);
+        crate::latency::startup_mark("modeset_commit_return");
+        match commit {
             Ok(()) => Ok(false),
             Err(e) if retiring.is_none() => {
                 super::display::retry_bochs_scanout(device, next, fb, e)?;

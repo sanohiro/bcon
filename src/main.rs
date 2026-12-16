@@ -8033,13 +8033,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     startup.mark("modeset");
                     info!("Phase 1 complete (display active)");
                     notify_ready();
+                    startup.mark("initial_cursor_start");
                     hw_cursor = create_cursor(&display_config);
+                    startup.mark("initial_cursor_created");
                     if let Some(cursor) = &hw_cursor {
                         let (x, y) = display_config.cursor_position(mouse_x, mouse_y);
                         cursor.move_to(x, y);
                     } else {
                         needs_redraw = true;
                     }
+                    startup.mark("initial_cursor_done");
                     return Ok(());
                 }
                 if let Some((region, key)) = reuse_video {
