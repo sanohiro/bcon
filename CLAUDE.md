@@ -2,11 +2,9 @@
 
 ## ⛔ NEVER RELEASE WITHOUT EXPLICIT INSTRUCTION
 
-**NEVER run these commands unless the user explicitly tells you to:**
-- `git push`
-- `git tag`
+Commit and push branches as needed for the requested work, including opening or updating a pull request. No separate push confirmation is needed.
 
-Commits are fine. Push/tag requires explicit instruction like "push it" or "release it".
+Only create or push tags or publish a release when the user explicitly requests it.
 
 ---
 
@@ -261,7 +259,7 @@ Japanese is fine for:
 
 ## Release Checklist
 
-See the rule at the top of this file. Never push/tag without explicit instruction.
+Follow the tag and release rules at the top of this file.
 
 ## Testing
 
@@ -316,4 +314,4 @@ When implementing, prefer:
 
 ### Before any release
 
-See the rule at the top. Never push/tag without explicit instruction.
+Follow the tag and release rules at the top of this file.
