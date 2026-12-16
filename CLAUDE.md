@@ -296,6 +296,22 @@ sudo chvt 1  # or 7
 img2sixel test.png
 ```
 
+### Visual review
+
+For visible changes, judge how the result feels in everyday use. Choose
+checks that fit the change and the likely failure modes.
+
+- Compare before and after at actual size with the same content and settings.
+  Zoom in to investigate specific issues. Use a familiar application or a
+  user-provided reference when it helps clarify the intended quality.
+- Include conditions likely to expose weaknesses. For text, consider light
+  and dark backgrounds, dense Japanese characters, Latin text, regular and
+  bold weights, and sizes people commonly use.
+- Look for regressions and remaining problems even when tests pass or one
+  aspect improved. Fix clear issues and inspect the result again.
+- Report what you observed and any limits of the comparison. Separate
+  screenshot evidence from judgments that require a physical display.
+
 ## Reference Projects
 
 - **Ghostty** (Zig): https://github.com/ghostty-org/ghostty
