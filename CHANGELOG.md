@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-16
+
 ### Fixed
 
 - Keep 1920×1080 on QEMU Standard VGA with 16 MiB of video memory when fragmented VRAM prevents a modeset or page flip. On `bochs-drm`, bcon briefly disables the display to retry the failed operation. The screen may go blank during recovery. See [#58](https://github.com/sanohiro/bcon/issues/58).
