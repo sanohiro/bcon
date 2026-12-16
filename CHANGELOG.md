@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Text now uses grayscale antialiasing by default to avoid colored edges on scaled displays. Set `render_mode = "lcd"` under `[font]` to keep LCD subpixel rendering. The default font size remains 16 px.
+- Manual launches now keep the active resolution unless configured otherwise. The login service still uses `auto`. To keep automatic selection for manual launches, set `resolution = "auto"` under `[display]`.
+
+### Fixed
+
+- Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
+
 ## [1.9.1] - 2026-12-16
 
 ### Fixed

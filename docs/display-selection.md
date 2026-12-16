@@ -18,7 +18,7 @@ Run `bcon --list-modes` to check supported modes. Copy the `[display.outputs."�
 - **Connector name** (such as `HDMI-A-1`) works when an ID is missing or duplicated. The settings apply to any monitor connected to that port.
 - **Common settings** go in `[display]`. This is all you need if you want the same settings on every monitor.
 
-This example rotates one external monitor and leaves the others on automatic settings. Replace both occurrences of the example ID with the ID from your list.
+This example rotates one external monitor and explicitly selects `auto` for the others. Replace both occurrences of the example ID with the ID from your list.
 
 ```toml
 [display]
@@ -37,9 +37,11 @@ If your [configuration file](configuration.md#config-file-locations) already has
 
 ## Resolution and rotation
 
+If no `resolution` applies to a monitor, manual launches (`bcon` or `sudo bcon`) default to `current`. The login service (such as `bcon@tty2.service`) defaults to `auto`.
+
 | `resolution` | How bcon chooses |
 |---|---|
-| `"auto"` (default) | Compare the current and preferred resolutions by pixel count (width × height). Use the larger one and keep the current one on a tie. |
+| `"auto"` | Compare the current and preferred resolutions by pixel count (width × height). Use the larger one and keep the current one on a tie. |
 | `"current"` | Keep the current resolution even if it is lower than the preferred one. |
 | `"preferred"` | Use the monitor’s preferred resolution. |
 | `"1920x1080"` | Set the width and height. Use `"1920x1080@60"` to request 60 Hz as well. |

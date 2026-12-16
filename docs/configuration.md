@@ -56,8 +56,7 @@ cjk = "Noto Sans CJK JP"           # or full path: "/usr/share/fonts/.../X.ttf"
 emoji = "Noto Color Emoji"
 symbols = "Hack Nerd Font Mono"
 size = 16.0                          # Font size in px (default: 16.0)
-render_mode = "lcd"
-lcd_filter = "light"
+render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
 # Optional OSC 133 prompt navigation, unbound by default
@@ -85,7 +84,7 @@ speed = 1.0                  # Cursor speed multiplier (default: 1.0)
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal
 auto_switch = true           # Switch when a higher-priority monitor connects
-resolution = "auto"          # Physical mode before rotation
+# resolution = "1920x1080"   # Optional. Specify physical dimensions before rotation.
 rotation = 0                 # Clockwise degrees: 0, 90, 180, or 270; restart to apply
 
 [drm]
@@ -116,11 +115,16 @@ Restart bcon after changing resolution or rotation. For `bcon@tty2.service`, edi
 
 ### Display resolution
 
-The default `resolution = "auto"` chooses whichever of the current and preferred resolutions has more pixels. For example, if the monitor prefers 1280×800 and Linux has already applied `video=1920x1080`, bcon keeps 1920×1080. If Linux starts at 1024×768, bcon switches to 1280×800.
+If you omit `resolution`, the default depends on how you start bcon.
+
+- **Manual launch** (`bcon` or `sudo bcon`) uses `current`. It keeps the active resolution, which helps prevent a virtual machine window from resizing.
+- **Login service** (such as `bcon@tty2.service`) uses `auto`. It switches to the monitor’s preferred resolution only if it has more pixels than the current one.
+
+An explicit setting takes precedence. For example, set `resolution = "auto"` in `[display]` to use automatic selection even when launching manually.
 
 ### Display rotation
 
-For portrait orientation, set `rotation = 90` or `270`. If you see colored edges on text, try `render_mode = "grayscale"` in `[font]` or set `lcd_subpixel` to match the rotated panel layout (`rgb`, `bgr`, `vrgb`, `vbgr`).
+For portrait orientation, set `rotation = 90` or `270`. Grayscale rendering is the default and works in any orientation. If you explicitly select `render_mode = "lcd"` in `[font]`, set `lcd_subpixel` to match the rotated panel layout (`rgb`, `bgr`, `vrgb`, or `vbgr`).
 
 ### Switching and recovering a display
 

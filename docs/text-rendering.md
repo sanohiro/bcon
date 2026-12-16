@@ -729,3 +729,50 @@ selection, IME, Kitty and Sixel. The width check had zero mismatches
 in 1,529 cases. The default Rust suite passed 332 tests with 17 ignored.
 Six opt-in font and shaper tests passed. The GPU text benchmark also
 completed on llvmpipe and WSL D3D12 (RTX 4070 Ti).
+
+## Thin strokes on light backgrounds, 2026-12-17
+
+On Parallels ARM64 (virgl), compare 7150132 with the revised renderer
+using DejaVu Sans Mono and Noto Sans CJK JP. Print the following lines
+in regular and bold with true black on white, then reverse the colors.
+
+```text
+編集 警告 認識 機能 構築 漢字 読書 資料 繊細  ぬ め 目 日 量 鬱
+東京駅の乗換案内を検索。設定を確認してから、次へ進みます。
+```
+
+At 16 px the central horizontal stroke of 警 spans two rows. Its middle
+pixels were #ddd on white. Raising the previous quadratic coefficient
+to 0.95 brought them to #bdbdbd but also made verticals look heavy.
+Interpolating toward mean LCD coverage instead of the maximum for
+dark ink allowed stronger correction of the weak horizontal samples.
+The selected curve produced #979797. The first two regular rows on
+black were unchanged at 12, 14, 16 and 20 px.
+
+For each channel after LCD mixing, use
+`a + d * a * (1 - a) * (2.4 - 1.65 * a)`, where d is the positive
+difference between linear background and foreground luminance.
+This replaces the size-dependent weights above. Even at d = 1 the
+minimum derivative is above 0.08. The GPU test checks a 256-step
+ramp through zoom changes and bounds the brightness of sample 96.
+
+Separately reduce partial coverage in native bold CJK bitmaps by
+`0.5 * a * (1 - a)` before caching. Stronger thinning made bold harder
+to distinguish from regular. At 16 px I found the openings in 認識
+easier to follow on black. Dense 鬱 still looks crowded at 12 px.
+These observations are from screenshots without a physical panel test.
+
+### Preserve gaps in grayscale CJK bold
+
+For native CJK bold and bold italic, compare each grayscale sample with
+the original samples immediately to its left and right, then above and
+below it. Take the smaller coverage in each pair and the larger of those
+two minima. A missing neighbor counts as zero. Where that value exceeds
+the center coverage `a`, use the difference `gap` to increase the
+coefficient from 0.5 to `0.5 + 1.6 * gap`. Clamp the resulting coverage
+to zero. This clears narrow gaps in 識 and 構 while retaining the existing
+weight on outer edges. LCD rendering keeps the per-channel curve above.
+
+Compare the sample lines above at 12, 14, 16 and 20 px with
+`font.render_mode` omitted. Check that regular text, including the faint
+horizontal strokes in 警, matches the original grayscale rendering.

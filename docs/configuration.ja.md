@@ -56,8 +56,7 @@ cjk = "Noto Sans CJK JP"           # またはフルパス: "/usr/share/fonts/..
 emoji = "Noto Color Emoji"
 symbols = "Hack Nerd Font Mono"
 size = 16.0                          # フォントサイズ (px, デフォルト: 16.0)
-render_mode = "lcd"
-lcd_filter = "light"
+render_mode = "grayscale"           # 既定値。サブピクセル描画には "lcd" を指定
 
 [keybinds]
 # OSC 133 のプロンプト間を移動。既定では割り当てなし
@@ -84,7 +83,7 @@ speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、
 [display]
 prefer_external = true       # 外部モニター優先 (HDMI/DP > 内蔵)
 auto_switch = true           # 優先度の高いモニターを接続したときに切り替える
-resolution = "auto"          # 回転前の物理解像度
+# resolution = "1920x1080"   # 必要な場合だけ、回転前の物理解像度を指定
 rotation = 0                 # 時計回り: 0、90、180、270 度。変更後は再起動が必要
 
 [drm]
@@ -115,11 +114,16 @@ clipboard_file = ""          # 既定はメモリに保存
 
 ### 画面解像度
 
-既定の `resolution = "auto"` は、現在と推奨のうち総画素数が多い方を選びます。たとえば推奨が 1280×800 でも、Linux が `video=1920x1080` を適用済みなら 1920×1080 を維持します。起動時が 1024×768 なら 1280×800 に切り替えます。
+`resolution` を省略すると、起動方法によって既定値が変わります。
+
+- **手動起動**（`bcon` または `sudo bcon`）では `current` を使います。現在の解像度を維持するため、仮想マシンでも解像度の切り替えによるウィンドウの拡大を防げます。
+- **ログインサービス**（`bcon@tty2.service` など）では `auto` を使います。現在の解像度とモニターの推奨解像度を比べ、総画素数が多い方を選びます。同じなら現在のままです。
+
+明示した設定が優先されます。たとえば手動起動でも解像度を自動選択するには、`[display]` で `resolution = "auto"` を指定します。
 
 ### 画面の回転
 
-縦置きなら `rotation = 90` または `270` を指定します。文字に色がにじむときは、`[font]` で `render_mode = "grayscale"` を試すか、回転後の配列に合わせて `lcd_subpixel`（`rgb`、`bgr`、`vrgb`、`vbgr`）を選びます。
+縦置きなら `rotation = 90` または `270` を指定します。既定のグレースケール描画は画面の向きに依存しません。`[font]` で `render_mode = "lcd"` を指定した場合は、回転後の配列に合わせて `lcd_subpixel`（`rgb`、`bgr`、`vrgb`、`vbgr`）を選びます。
 
 ### モニターの切替と復旧
 
