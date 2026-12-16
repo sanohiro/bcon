@@ -18,7 +18,7 @@ Type `exit` to quit.
 
 ## Supported Systems
 
-You need a local Linux console with DRM/KMS. Follow the instructions for your distribution, then [try bcon](#quick-start).
+You need a local Linux console with DRM/KMS. Once you install bcon for your distribution, [try it](#quick-start) without a config file.
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -46,7 +46,7 @@ sudo apt install fonts-noto-color-emoji
 sudo apt install fonts-noto-cjk
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
@@ -106,17 +106,10 @@ sudo pacman -S --needed ttf-dejavu-nerd
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
-```
-
-For the systemd login console, run `sudoedit /etc/bcon/config.toml` to enable Japanese input. If the file has no `[terminal]` section, append these two lines. If it already has one, set `ime = true` in that section.
-
-```toml
-[terminal]
-ime = true
 ```
 
 <details>
@@ -158,7 +151,7 @@ sudo dnf install google-noto-color-emoji-fonts
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
@@ -195,7 +188,7 @@ sudo zypper install google-noto-coloremoji-fonts
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 Run only the command for your version.
 
@@ -238,12 +231,36 @@ Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to in
 
 </details>
 
+## Optional configuration
+
+<a name="user-config"></a>
+
+### Create a user config
+
+To customize keybindings or enable Japanese input, choose one command to create `~/.config/bcon/config.toml`.
+
+| Example | Command |
+|---|---|
+| Default | `bcon --init-config=user` |
+| [Japanese input](#japanese-input) | `bcon --init-config=user,jp` |
+| Vim keybindings | `bcon --init-config=user,vim` |
+| Emacs keybindings + Japanese input | `bcon --init-config=user,emacs,jp` |
+
+[Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
+
 <a name="japanese-input"></a>
 
 <details>
-<summary><strong>Configure Japanese input (optional, all distributions)</strong></summary>
+<summary><strong>Set up Japanese input with Fcitx5</strong></summary>
 
-Run `bcon --init-config=user,jp` for your own account or `sudo bcon --init-config=system,jp` for the systemd service. If you already have a [config file](configuration.md#config-file-locations), set `ime = true` under `[terminal]` instead.
+Install the Japanese input packages for your distribution and choose a [user config](#user-config) with `,jp`. For a new systemd config, use `sudo bcon --init-config=system,jp`.
+
+If you already have a [config file](configuration.md#config-file-locations), set `ime = true` under `[terminal]`. To edit a system config such as the one shipped by the Arch Linux AUR package, run `sudoedit /etc/bcon/config.toml`. If the section is missing, append these lines.
+
+```toml
+[terminal]
+ime = true
+```
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
@@ -289,21 +306,6 @@ EOF
 
 ## Startup options
 
-<a name="user-config"></a>
-
-### Create a user config (optional)
-
-After installing fonts, choose one command to create `~/.config/bcon/config.toml`.
-
-| Example | Command |
-|---|---|
-| Default | `bcon --init-config=user` |
-| [Japanese input](#japanese-input) | `bcon --init-config=user,jp` |
-| Vim keybindings | `bcon --init-config=user,vim` |
-| Emacs keybindings + Japanese input | `bcon --init-config=user,emacs,jp` |
-
-[Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
-
 <a name="autostart"></a>
 
 <details>
@@ -328,9 +330,9 @@ This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block
 
 The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
 
-### 1. Create the system config
+### 1. Create the system config (optional)
 
-You can keep your user config. The service does not read the signed-in user’s settings.
+Skip to step 2 to use the defaults. The service does not read the signed-in user’s settings.
 
 If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package), edit it and continue to step 2.
 

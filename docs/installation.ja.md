@@ -18,7 +18,7 @@ bcon
 
 ## 対応システム
 
-DRM/KMS 対応のローカルコンソールが必要です。お使いの OS の手順でインストールし、[Quick Start](#quick-start) に進んでください。
+DRM/KMS 対応のローカルコンソールが必要です。お使いの OS の手順で bcon をインストールしたら、[そのまま起動](#quick-start)できます。設定ファイルは不要です。
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -46,7 +46,7 @@ sudo apt install fonts-noto-color-emoji
 sudo apt install fonts-noto-cjk
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
@@ -106,17 +106,10 @@ sudo pacman -S --needed ttf-dejavu-nerd
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
-```
-
-ログイン画面から bcon を使う場合は、`sudoedit /etc/bcon/config.toml` で日本語入力を有効にします。`[terminal]` がなければ、ファイル末尾に次の 2 行を追加します。すでにある場合は、その中で `ime = true` に設定します。
-
-```toml
-[terminal]
-ime = true
 ```
 
 <details>
@@ -158,7 +151,7 @@ sudo dnf install google-noto-color-emoji-fonts
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
@@ -195,7 +188,7 @@ sudo zypper install google-noto-coloremoji-fonts
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 お使いのバージョンのコマンドだけを実行してください。
 
@@ -238,12 +231,36 @@ Arch Linux で上記の `ttf-dejavu-nerd` を導入済みの場合、この手�
 
 </details>
 
+## 追加設定（任意）
+
+<a name="user-config"></a>
+
+### ユーザー設定を作成する
+
+キー操作や日本語入力を変更したい場合は、次のうち一つを選んで `~/.config/bcon/config.toml` を作成します。
+
+| 設定例 | コマンド |
+|---|---|
+| 標準 | `bcon --init-config=user` |
+| [日本語入力](#japanese-input) | `bcon --init-config=user,jp` |
+| Vim 風のキーバインド | `bcon --init-config=user,vim` |
+| Emacs 風のキーバインド ＋ 日本語入力 | `bcon --init-config=user,emacs,jp` |
+
+[プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
+
 <a name="japanese-input"></a>
 
 <details>
-<summary><strong>日本語入力の設定（任意・全 OS 共通）</strong></summary>
+<summary><strong>日本語入力を設定する（Fcitx5）</strong></summary>
 
-一般ユーザーで使う場合は `bcon --init-config=user,jp`、systemd の場合は `sudo bcon --init-config=system,jp` を実行します。既存の[設定ファイル](configuration.ja.md#設定ファイルの場所)を使う場合は、`[terminal]` で `ime = true` にします。
+日本語入力用のパッケージを導入し、[ユーザー設定](#user-config)で `,jp` を選びます。systemd 用に新規作成する場合は `sudo bcon --init-config=system,jp` を使います。
+
+[設定ファイル](configuration.ja.md#設定ファイルの場所)がすでにある場合は、作り直さずに `[terminal]` で `ime = true` にします。Arch Linux の AUR 版などでシステム設定を編集するには `sudoedit /etc/bcon/config.toml` を使います。`[terminal]` がなければ次の 2 行を追加します。
+
+```toml
+[terminal]
+ime = true
+```
 
 Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
 
@@ -289,21 +306,6 @@ EOF
 
 ## 起動オプション
 
-<a name="user-config"></a>
-
-### ユーザー設定を作成する（任意）
-
-フォントを導入してから、次のうち一つを実行します。保存先は `~/.config/bcon/config.toml` です。
-
-| 設定例 | コマンド |
-|---|---|
-| 標準 | `bcon --init-config=user` |
-| [日本語入力](#japanese-input) | `bcon --init-config=user,jp` |
-| Vim 風のキーバインド | `bcon --init-config=user,vim` |
-| Emacs 風のキーバインド ＋ 日本語入力 | `bcon --init-config=user,emacs,jp` |
-
-[プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
-
 <a name="autostart"></a>
 
 <details>
@@ -328,9 +330,9 @@ fi
 
 システム起動時に、指定したコンソールで `getty` の代わりに bcon がログイン画面を表示します。別のコンソールか SSH から設定してください。
 
-### 1. システム設定を作成する
+### 1. システム設定を作成する（任意）
 
-ユーザー設定はそのまま残せます。サービスはログインする人の設定を読み込みません。
+既定の設定で使う場合は手順 2 に進みます。サービスはログインする人のユーザー設定を読み込みません。
 
 `/etc/bcon/config.toml` がすでにある場合（Arch Linux の AUR 版など）は、そのファイルを編集して手順 2 に進みます。
 
