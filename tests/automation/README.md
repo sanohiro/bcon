@@ -316,6 +316,11 @@ and deletion of both images, followed by plain and styled sparse prompts.
 Color probes check both previews and the cleared regions after deletion.
 Inspect the first preview sample as well as the steady-state percentiles.
 
+Use `tests/automation/qemu/test rows --mixed-styles work/before work/after`
+for an ordinary edit, a line with Japanese bold and Latin italic, then
+one-line scrolling. Each case sends 60 keys at 44 ms intervals. Compare
+the first mixed edit separately to capture lazy face lookup and loading.
+
 Use `tests/automation/qemu/test rows --prompts-4k work/before work/after`
 for just the two prompt cases at 3840×2160, 40 keys each at 85 ms intervals.
 Add `--virgl` for the virgl adapter. Check the reported KVM status and

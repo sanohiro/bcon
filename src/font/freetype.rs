@@ -15,6 +15,13 @@ use std::sync::Arc;
 
 // Directly declare functions not exported by freetype-sys
 extern "C" {
+    fn FT_Get_Advance(
+        face: freetype::ffi::FT_Face,
+        glyph: freetype::ffi::FT_UInt,
+        flags: freetype::ffi::FT_Int32,
+        advance: *mut freetype::ffi::FT_Fixed,
+    ) -> freetype::ffi::FT_Error;
+
     fn FT_Library_SetLcdFilterWeights(
         library: FT_Library,
         weights: *const u8,
@@ -494,6 +501,18 @@ impl FtFont {
         result
     }
 
+    /// Re-render the outline instead of stretching the LCD mask after filtering.
+    pub(super) fn fit_icon(&mut self, ch: char, scale: f32) -> Option<FtGlyph> {
+        let factor = (scale * 65536.0).round() as freetype::ffi::FT_Fixed;
+        let mut matrix = freetype::Matrix { xx: factor, xy: 0, yx: 0, yy: factor };
+        let mut delta = freetype::Vector { x: 0, y: 0 };
+        self.face.set_transform(&mut matrix, &mut delta);
+        let glyph = self.rasterize(ch);
+        // SAFETY: reset the live face to identity even on a missing bitmap.
+        unsafe { FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), std::ptr::null()); }
+        glyph
+    }
+
     /// Rasterize directly from glyph ID
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
         let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
@@ -630,6 +649,84 @@ impl FtFont {
         (ascender, descender, height)
     }
 
+    /// Only accept a real sibling of the regular face. Fontconfig may
+    /// substitute an unrelated font or suggest a synthetic style.
+    pub(super) fn sibling_face(
+        &self,
+        bold: bool,
+        italic: bool,
+        filter: LcdFilterMode,
+        weights: Option<[u8; 5]>,
+    ) -> Option<Self> {
+        use freetype::face::StyleFlag;
+        if !self.face.style_flags().is_empty() { return None; }
+        let family = self.face.family_name()?;
+        let matched = super::fontconfig::FontFinder::new().ok()?.find_style(&family, bold, italic)?;
+        let font = Self::load(
+            FaceSource::File(matched), self.size_px, self.lcd_mode,
+            filter, weights, self.hinting_mode,
+        ).ok()?;
+        let flags = font.face.style_flags();
+        if font.face.family_name()? != family
+            || flags.contains(StyleFlag::BOLD) != bold
+            || flags.contains(StyleFlag::ITALIC) != italic
+        {
+            return None;
+        }
+        Some(font)
+    }
+
+    // Light hinting preserves horizontal spacing. Ask for the scaled
+    // advance without paging in the regular outline for a bold glyph.
+    pub(super) fn cjk_advance_px(&mut self, ch: char) -> Option<f32> {
+        if matches!(self.hinting_mode, HintingMode::Light)
+            && self.face.is_scalable() && !self.face.has_fixed_sizes()
+        {
+            const FT_ADVANCE_FLAG_FAST_ONLY: i32 = 0x20000000;
+            let id = self.get_glyph_index(ch).filter(|&id| id != 0)?;
+            let mut advance = 0;
+            // SAFETY: the face is live and exclusively borrowed for this call.
+            let result = unsafe {
+                FT_Get_Advance(
+                    self.face.raw_mut(), id,
+                    LoadFlag::TARGET_LIGHT.bits() | FT_ADVANCE_FLAG_FAST_ONLY,
+                    &mut advance,
+                )
+            };
+            // Only accept a full em (16.16, within one 26.6 unit).
+            // Fractional advances can round differently after hinting.
+            let em = i128::from(self.size_px) << 16;
+            if result == 0 && i128::from(advance).abs_diff(em) <= 1024 {
+                return Some(self.size_px as f32);
+            }
+        }
+        self.advance_px(ch)
+    }
+
+    pub(super) fn advance_px(&self, ch: char) -> Option<f32> {
+        let id = self.get_glyph_index(ch).filter(|&id| id != 0)?;
+        self.face.load_glyph(id, self.hinting_mode.to_load_flag()).ok()?;
+        Some((self.face.glyph().metrics().horiAdvance >> 6) as f32)
+    }
+
+    pub(super) fn styled_face(
+        &self,
+        bold: bool,
+        italic: bool,
+        filter: LcdFilterMode,
+        weights: Option<[u8; 5]>,
+    ) -> Option<Self> {
+        let font = self.sibling_face(bold, italic, filter, weights)?;
+        // Check grid compatibility without rendering or allocating bitmaps.
+        let width = self.advance_px('M')?;
+        for ch in ['M', 'i', '0'] {
+            if font.advance_px(ch)? != width || self.advance_px(ch)? != width {
+                return None;
+            }
+        }
+        Some(font)
+    }
+
     /// Get glyph ID for character
     pub fn get_glyph_index(&self, ch: char) -> Option<u32> {
         self.face.get_char_index(ch as usize)
@@ -682,6 +779,52 @@ mod bitmap_tests {
         assert_eq!((width, height), (8, 2));
         for (i, rgb) in pixels.chunks_exact(3).enumerate() {
             assert_eq!(rgb, &[if (i % 8 + i / 8) % 2 == 0 { 255 } else { 0 }; 3]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the regular, bold, oblique and bold oblique DejaVu Sans Mono faces"]
+fn real_styles_match_regular_metrics() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    let regular = FtFont::load(
+        FaceSource::File(finder.find_font("DejaVu Sans Mono").unwrap()),
+        16, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
+    ).unwrap();
+    for (bold, italic) in [(true, false), (false, true), (true, true)] {
+        let mut styled = regular.styled_face(bold, italic, LcdFilterMode::Default, None).unwrap();
+        for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+            let glyph = styled.rasterize_with_phase('a', phase).unwrap();
+            let base = regular.rasterize('a').unwrap();
+            assert_eq!(glyph.advance, base.advance);
+            assert_ne!(glyph.bitmap, base.bitmap);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular and bold"]
+fn cjk_bold_preserves_wide_advances() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    let mut regular = FtFont::load(
+        FaceSource::File(finder.find_font("Noto Sans CJK JP").unwrap()),
+        16, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
+    ).unwrap();
+    for size in [12, 13, 16, 19, 20] {
+        regular.set_size(size).unwrap();
+        let mut bold = regular.sibling_face(true, false, LcdFilterMode::Default, None).unwrap();
+        for ch in ['｡', '｢', 'ｱ', 'A'] {
+            assert_eq!(regular.cjk_advance_px(ch), regular.advance_px(ch));
+        }
+        for ch in "編集警告認識構築日本語あカ。、（）Ａ".chars() {
+            assert_eq!(regular.cjk_advance_px(ch), regular.advance_px(ch));
+            let advance = regular.advance_px(ch).unwrap();
+            for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+                let glyph = bold.rasterize_with_phase(ch, phase).unwrap();
+                assert_eq!(glyph.advance, advance);
+                assert_ne!(glyph.bitmap, regular.rasterize_with_phase(ch, phase).unwrap().bitmap);
+                assert_eq!(bold.rasterize_italic_with_phase(ch, phase).unwrap().advance, advance);
+            }
         }
     }
 }

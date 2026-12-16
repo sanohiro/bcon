@@ -6,10 +6,20 @@
 //! Since terminals use fixed-width grids, shaping only affects
 //! **glyph selection** (positions are fixed to cell grid).
 
-use crate::terminal::grid::Grid;
+use crate::terminal::grid::{Cell, CellAttrs, Grid};
 use log::debug;
 use std::collections::HashMap;
 use std::str::FromStr;
+
+// Hidden cells and cells with another style split regular shaping runs.
+// Treat them as spaces in both the regular-face run and its cache key.
+fn regular_char(cell: &Cell) -> char {
+    if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN) {
+        ' '
+    } else {
+        cell.ch()
+    }
+}
 
 /// Main-font glyph at its original column. A zero ID uses character fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +94,7 @@ impl<'a> TextShaper<'a> {
     pub fn shape_line(&mut self, grid: &Grid, row: usize) -> &[Option<ShapedGlyph>] {
         let cols = grid.cols();
 
-        // Grid attributes do not affect shaping. Key by the exact text and cell widths
+        // Key by regular-face text and cell widths
         // so moving a line during scrolling or reflow cannot produce a stale hit.
         let cacheable = cols <= 1024;
         self.row_key.clear();
@@ -98,7 +108,7 @@ impl<'a> TextShaper<'a> {
                 self.row_key.extend(
                     grid.screen_row(row)
                         .iter()
-                        .map(|cell| cell.ch() as u32 | ((cell.width as u32) << 24)),
+                        .map(|cell| regular_char(cell) as u32 | ((cell.width as u32) << 24)),
                 );
             }
             if let Some(&index) = self.rows.index.get(&self.row_key) {
@@ -129,7 +139,7 @@ impl<'a> TextShaper<'a> {
             }
         } else {
             for (col, cell) in grid.screen_row(row).iter().enumerate() {
-                self.push_cell(col, cell.ch(), cell.width);
+                self.push_cell(col, regular_char(cell), cell.width);
             }
         }
         self.flush_segment(cols);
@@ -367,5 +377,31 @@ fn bench_shaped_rows() {
             black_box(shaper.shape_line(grid, 0));
         }
         eprintln!("{count} rows, {:?} per row", start.elapsed() / loops as u32);
+    }
+}
+
+#[test]
+#[ignore = "requires a local font or BCON_FONT"]
+fn styled_cells_split_regular_runs_on_cache_hits() {
+    let data = crate::load_test_font().unwrap();
+    let mut shaper = TextShaper::new(&data, 0).unwrap();
+    for attrs in [CellAttrs::empty(), CellAttrs::BOLD, CellAttrs::ITALIC,
+                  CellAttrs::BOLD | CellAttrs::ITALIC, CellAttrs::HIDDEN, CellAttrs::empty()] {
+        let mut grid = Grid::new(4, 1);
+        grid.put_char('=');
+        grid.set_attr(attrs);
+        grid.put_char('>');
+        grid.reset_attrs();
+        grid.put_char('x');
+        let mut reference = TextShaper::new(&data, 0).unwrap();
+        let expected = reference.shape_uncached(&grid, 0, false);
+        for _ in 0..2 {
+            let actual = shaper.shape_line(&grid, 0);
+            assert_eq!(actual, expected);
+            if !attrs.is_empty() {
+                assert_eq!(actual[0].unwrap().cell_span, 1);
+                assert!(actual[1].is_none());
+            }
+        }
     }
 }

@@ -217,6 +217,15 @@ The default monospace font (DejaVu Sans Mono) does **not** support ligatures. To
 main = "JetBrains Mono"    # or "Fira Code"
 ```
 
+## Bold and italic text
+
+bcon looks up matching bold, italic and bold italic faces for the main
+monospace family on first use. For double-width characters supplied by
+`font.cjk`, bcon can also use the family's bold face and add a slant for
+bold italic. Install the matching faces where Fontconfig can find them.
+If the requested face or glyph is missing or its advance is incompatible,
+bcon keeps the synthetic style. No extra configuration is required.
+
 ## Font Size
 
 The default font size is `16.0` (px). For high-resolution displays, increase the size for readability:

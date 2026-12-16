@@ -538,7 +538,10 @@ class Guest:
             cell = (208, 8, 218, 28)
             idle = self.frame().crop(cell).tobytes()
             self.pointer(213, 18, "left")
-            self.expect("mouse-press", lambda im: im.crop(cell).tobytes() != idle)
+            # Selecting a concealed X (SGR 8) must tint the whole cell
+            # uniformly, with no visible trace of the glyph.
+            self.expect("mouse-press", lambda im: im.crop(cell).tobytes() != idle
+                        and len(im.crop(cell).getcolors() or []) == 1)
             self.pointer(213, 18, "left", False)
             self.expect("mouse-release", lambda im: im.crop(cell).tobytes() == idle)
             self.pointer(11, 15, "left")

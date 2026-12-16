@@ -50,6 +50,24 @@ pub enum FontStyle {
     BoldItalic,
 }
 
+// Center the em box of the selected CJK fallback, never the ink bounds.
+// Keep a common origin for punctuation, kana and synthetic bold variants.
+fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
+    let extra = 2.0 * cell - em as f32;
+    if extra > 0.0
+        && glyph.advance >= em as f32
+        && glyph.advance < 2.0 * cell
+        && matches!(ch as u32, 0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x20000..=0x323af)
+        && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
+    {
+        // Emboldening can increase the advance. Stay within the available space.
+        let room = 2.0 * cell - glyph.advance;
+        glyph.bearing_x += (extra * 0.5).round().min(room) as i32;
+    }
+    glyph
+}
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -58,6 +76,7 @@ pub struct LcdGlyphAtlas {
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
     ascii: [Option<GlyphInfo>; 128],
+    fitted_icons: HashMap<char, GlyphInfo>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     glyph_id_map: HashMap<GlyphKey, GlyphInfo>,
@@ -80,6 +99,9 @@ pub struct LcdGlyphAtlas {
 
     // FreeType font
     font_main: FtFont,
+    // Cache successful lookups and misses until the next font size change.
+    styles: [std::cell::OnceCell<Option<FtFont>>; 3],
+    cjk_bold: std::cell::OnceCell<Option<FtFont>>,
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
     /// Symbols and CJK fonts that could not take the current size. They
@@ -296,6 +318,7 @@ impl LcdGlyphAtlas {
             texture,
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
+            fitted_icons: HashMap::new(),
             full: false,
             phased_glyphs: HashMap::new(),
             glyph_id_map: HashMap::new(),
@@ -312,6 +335,8 @@ impl LcdGlyphAtlas {
             ascent,
             solid_uv,
             font_main,
+            styles: Default::default(),
+            cjk_bold: Default::default(),
             font_symbols,
             font_cjk,
             parked_fonts: [None, None],
@@ -343,7 +368,7 @@ impl LcdGlyphAtlas {
         }
         if let Some(ref cjk) = self.font_cjk {
             if let Some(g) = cjk.rasterize(ch) {
-                return Some(g);
+                return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
         None
@@ -425,6 +450,39 @@ impl LcdGlyphAtlas {
             }
         }
 
+    }
+
+    /// Single-cell variant of an oversized symbol next to occupied text.
+    pub fn fitted_icon(&mut self, ch: char) -> Option<GlyphInfo> {
+        if let Some(&info) = self.fitted_icons.get(&ch) {
+            return Some(info);
+        }
+        self.ensure_glyph(ch);
+        let original = *self.get_glyph(ch)?;
+        // Leave normal mono icons and their filter padding alone.
+        if original.width as f32 <= self.cell_width + 1.0
+            || original.bearing_x + original.width as f32 <= self.cell_width + 2.0
+        {
+            return None;
+        }
+        if self.full { return None; }
+        let face = if self.font_main.get_glyph_index(ch).is_some_and(|id| id != 0) {
+            &mut self.font_main
+        } else {
+            self.font_symbols.as_mut()?
+        };
+        let scale = self.cell_width / (original.width as f32 - 1.0);
+        let mut glyph = face.fit_icon(ch, scale)?;
+        glyph.bearing_x = ((self.cell_width - glyph.width as f32) / 2.0).round() as i32;
+        if glyph.width == 0 || glyph.height == 0 || glyph.width > original.width {
+            return None;
+        }
+        let delta = (glyph.height as f32 - original.height as f32) / 2.0;
+        glyph.bearing_y = (original.bearing_y + delta).round() as i32;
+        glyph.advance = self.cell_width;
+        let info = self.pack_glyph(&glyph, "narrow icon")?;
+        self.fitted_icons.insert(ch, info);
+        Some(info)
     }
 
     fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
@@ -573,7 +631,7 @@ impl LcdGlyphAtlas {
             .as_mut()
             .and_then(|f| f.rasterize_with_phase(ch, phase))
         {
-            g
+            place_cjk(g, ch, self.cell_width, self.font_size)
         } else {
             let mut found = None;
             for (_path, font) in &mut self.font_fallbacks {
@@ -731,36 +789,56 @@ impl LcdGlyphAtlas {
         }
     }
 
+    fn native_style(&mut self, ch: char, style: FontStyle, phase: SubpixelPhase) -> Option<FtGlyph> {
+        let (slot, bold, italic) = match style {
+            FontStyle::Regular => return None,
+            FontStyle::Bold => (0, true, false),
+            FontStyle::Italic => (1, false, true),
+            FontStyle::BoldItalic => (2, true, true),
+        };
+        // Preserve the fallback chain for characters absent from the main face.
+        self.font_main.get_glyph_index(ch).filter(|&id| id != 0)?;
+        let face = &mut self.styles[slot];
+        face.get_or_init(|| {
+            self.font_main.styled_face(bold, italic, self.lcd_filter, self.lcd_weights)
+        });
+        let glyph = face.get_mut()?.as_mut()?.rasterize_with_phase(ch, phase)?;
+        (glyph.advance == self.cell_width).then_some(glyph)
+    }
+
+    // CJK faces often have proportional Latin glyphs. Check the actual
+    // character's advance instead of applying the main face's ASCII test.
+    fn native_cjk_bold(
+        &mut self,
+        ch: char,
+        style: FontStyle,
+        phase: SubpixelPhase,
+    ) -> Option<FtGlyph> {
+        if !matches!(style, FontStyle::Bold | FontStyle::BoldItalic)
+            || unicode_width::UnicodeWidthChar::width(ch) != Some(2)
+        {
+            return None;
+        }
+        let regular = self.font_cjk.as_mut()?;
+        let advance = regular.cjk_advance_px(ch)?;
+        if advance <= 0.0 || advance > 2.0 * self.cell_width {
+            return None;
+        }
+        self.cjk_bold.get_or_init(|| {
+            regular.sibling_face(true, false, self.lcd_filter, self.lcd_weights)
+        });
+        let bold = self.cjk_bold.get_mut()?.as_mut()?;
+        let glyph = if style == FontStyle::BoldItalic {
+            bold.rasterize_italic_with_phase(ch, phase)?
+        } else {
+            bold.rasterize_with_phase(ch, phase)?
+        };
+        (glyph.advance == advance).then_some(glyph)
+    }
+
     /// Rasterize styled glyph from font chain (main → symbols → CJK → fallbacks)
     fn rasterize_styled_from_chain(&mut self, ch: char, style: FontStyle) -> Option<FtGlyph> {
-        let rasterize = |font: &mut FtFont| -> Option<FtGlyph> {
-            match style {
-                FontStyle::Regular => font.rasterize(ch),
-                FontStyle::Bold => font.rasterize_bold(ch),
-                FontStyle::Italic => font.rasterize_styled(ch, false, true),
-                FontStyle::BoldItalic => font.rasterize_styled(ch, true, true),
-            }
-        };
-
-        if let Some(g) = rasterize(&mut self.font_main) {
-            return Some(g);
-        }
-        if let Some(ref mut symbols) = self.font_symbols {
-            if let Some(g) = rasterize(symbols) {
-                return Some(g);
-            }
-        }
-        if let Some(ref mut cjk) = self.font_cjk {
-            if let Some(g) = rasterize(cjk) {
-                return Some(g);
-            }
-        }
-        for (_path, font) in &mut self.font_fallbacks {
-            if let Some(g) = rasterize(font) {
-                return Some(g);
-            }
-        }
-        None
+        self.rasterize_styled_phased_from_chain(ch, SubpixelPhase::Phase0, style)
     }
 
     /// Rasterize styled glyph with phase from font chain
@@ -781,6 +859,9 @@ impl LcdGlyphAtlas {
             };
         }
 
+        if let Some(g) = self.native_style(ch, style, phase) {
+            return Some(g);
+        }
         if let Some(g) = try_font!(&mut self.font_main) {
             return Some(g);
         }
@@ -789,9 +870,12 @@ impl LcdGlyphAtlas {
                 return Some(g);
             }
         }
+        if let Some(g) = self.native_cjk_bold(ch, style, phase) {
+            return Some(place_cjk(g, ch, self.cell_width, self.font_size));
+        }
         if let Some(ref mut cjk) = self.font_cjk {
             if let Some(g) = try_font!(cjk) {
-                return Some(g);
+                return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
         for (_path, font) in &mut self.font_fallbacks {
@@ -869,6 +953,7 @@ impl LcdGlyphAtlas {
         // Clear atlas
         self.ascii.fill(None);
         self.glyphs.clear();
+        self.fitted_icons.clear();
         self.phased_glyphs.clear();
         self.glyph_id_map.clear();
         self.bold_glyphs.clear();
@@ -903,6 +988,10 @@ impl LcdGlyphAtlas {
         self.invalidate();
     }
 
+    pub(crate) fn font_size_px(&self) -> u32 {
+        self.font_size
+    }
+
     /// Change font size and rebuild atlas
     pub fn resize(&mut self, new_size: f32) -> (f32, f32) {
         let new_size_u32 = new_size as u32;
@@ -935,6 +1024,8 @@ impl LcdGlyphAtlas {
             .retain_mut(|(_, font)| font.set_size(new_size_u32).is_ok());
 
         (self.cell_width, self.cell_height, self.ascent) = Self::metrics(&self.font_main, new_size);
+        self.styles = Default::default();
+        self.cjk_bold = Default::default();
         self.font_size = new_size_u32;
 
         self.clear_glyphs();
@@ -963,6 +1054,30 @@ fn glyph_pixel_rgb(bitmap: &[u8], pixel: usize, mode: LcdMode) -> Option<[u8; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cjk_placement_preserves_relative_bearings_and_advance() {
+        let offset = |ch, left, advance, cell| {
+            let glyph = FtGlyph {
+                bitmap: vec![], width: 0, height: 0, bearing_x: left, bearing_y: 0, advance,
+            };
+            let placed = place_cjk(glyph, ch, cell, 16);
+            assert_eq!(placed.advance, advance);
+            placed.bearing_x - left
+        };
+        for (ch, left) in [('日', 2), ('。', 0), ('「', 9), ('ぁ', 1), ('｜', 7)] {
+            assert_eq!(offset(ch, left, 16., 10.), 2);
+            assert_eq!(offset(ch, left, 17., 10.), 2);
+            assert_eq!(offset(ch, left, 16., 8.), 0);
+            assert_eq!(offset(ch, left, 16., 7.), 0);
+        }
+        for ch in ['A', 'ｱ', '😀', '゙', '─'] {
+            assert_eq!(offset(ch, 0, 16., 10.), 0);
+        }
+        assert_eq!(offset('日', 0, 8., 10.), 0);
+        assert_eq!(offset('日', 0, 20., 10.), 0);
+        assert_eq!(offset('日', 0, 19., 10.), 1);
+    }
 
     #[test]
     fn grayscale_glyph_pixels_expand_without_color_or_truncation() {

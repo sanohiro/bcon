@@ -1,0 +1,606 @@
+# Text rendering experiments
+
+Keep sharp small type, legible Japanese and faithful colors without slowing
+typing, scrolling or startup. Evaluate appearance separately from shader cost.
+
+1. Compare the current bright-background multiplier, no multiplier, and
+   a curve that preserves both endpoints. Keep LCD suppression, linear
+   compositing, foreground opacity and video handling fixed. Check solid
+   rectangles as well as text. Compare a softer contrast cutoff separately.
+2. With the preferred curve fixed, compare pow, a normalized polynomial
+   and a linearly sampled 256-entry R16F table for gamma and contrast.
+   Use the active interval between the clipping thresholds. Keep sRGB
+   conversion separate. Compare custom settings against the reference.
+   Only keep a faster path if measurements justify the complexity.
+3. Test common horizontal offsets for wide CJK fallback glyphs using half
+   the difference between two cells and the face's normal full-width advance.
+   Preserve punctuation placement, combining sequences, emoji and PTY geometry.
+   Evaluate baseline and scale separately using representative ideographs.
+4. Split shaping runs and key caches by style before preferring real bold,
+   italic and bold italic faces. Validate family, collection index, cell
+   metrics and glyph support. Keep synthetic fallback and measure first use.
+5. Compare hinting and LCD filters by size, luminance-aware weight correction
+   and underline exclusion independently.
+
+## Review procedure
+
+Run the release GPU benchmark with BCON_TEST_TEXT_PNG pointing to a PNG
+path to capture a native-size sample after timing. It needs work/qemu/mono.ttf
+and Debian fonts-noto-cjk. The sample uses fixed LCD mixing values and
+unshaped text. Also check actual terminal views including selections, ANSI
+backgrounds, ligatures, icons, IME, graphics and split panes before release.
+
+Shuffle unlabeled views, judge at 100% scale before enlargement and allow
+ties. Record preferences separately for thin strokes, counters, punctuation,
+weight, fringing and comfortable reading. Ask human readers to compare
+on physical RGB/BGR panels and grayscale displays. Distinguish screenshot
+review from human observations. Check 12–24 px, light and dark themes,
+Nord, Dracula and Solarized. Reject clipping and broken stroke connections.
+
+Compare release builds in alternating order on llvmpipe and D3D12, then
+check QEMU and physical Linux. Record medians and spread for sparse and
+dense text, 4K scrolling, first frame, first input, CPU and RSS.
+
+## Bright background trial, 2026-12-16
+
+Base d90e5b1. With a the post-contrast, post-LCD-mix coverage per channel
+and Y the linear background luminance, compare:
+
+- Original `a * (1 - 0.05 * Y)`
+- Candidate `a - 0.1 * Y * a * (1 - a)`
+- Control `a`
+
+The candidate agrees with the original at a = 0.5 and on pure black.
+It preserves a = 0 and a = 1 going into this step. Earlier contrast
+clipping and non-default settings remain separate questions.
+
+On the llvmpipe GLES readback the opaque black rule on white went from
+RGB (63,63,63) to (0,0,0). All pure black background rows were unchanged.
+Candidate and control differed by at most 5 levels per channel across the
+sheet. Candidate readbacks on llvmpipe and WSL D3D12 differed by at most 2.
+
+In a randomized screenshot review by the assistant, the original looked
+washed out on white. Both alternatives made vertical strokes clearer.
+There was no convincing visual winner between them. The dense strokes of
+鬱 at 12 px still looked crowded. No human study or panel evaluation yet.
+Keep the curve for further comparison to retain the existing midpoint.
+
+Release bench_gpu_text on WSL, five ABBA cycles per driver, 10 runs per
+version. Median and interquartile range of per-run p50 in microseconds
+(20 warm-up frames and 200 measured frames, black background ASCII,
+including clear and glFinish). Only the two glyph timings were collected
+in each repeated run. WSL D3D12 reports NVIDIA GeForce RTX 4070 Ti.
+
+| Renderer | Glyphs | Original | Curve |
+|---|---:|---:|---:|
+| llvmpipe | 100 | 941 (937–953) | 955 (947–959) |
+| llvmpipe | 3600 | 3414 (3404–3419) | 3417 (3401–3427) |
+| D3D12 | 100 | 327 (321–332) | 332 (326–336) |
+| D3D12 | 3600 | 429 (428–430) | 428 (426–429) |
+
+No demonstrated speedup. Recheck the small increase for 100 glyphs on
+both drivers alongside the no-multiplier control and actual input latency.
+The solid black readback assertion passed on both drivers. Cargo tests
+passed (326, 14 ignored), as did all 50 QEMU/KVM cases on llvmpipe.
+
+## Placement, hinting and curve trials
+
+For the selected CJK fallback, center a full em in two cells at glyph
+cache insertion, capped by the space left by the actual advance. Apply
+the same offset across regular, styled and phased paths. Keep bearings
+relative to the em, including punctuation. Only wide characters in the
+selected Japanese and Han ranges qualify. The primary face, symbols,
+dynamic fallbacks, cell dimensions and advance stay unchanged.
+
+With the QEMU DejaVuSansM Nerd Font Mono and Noto Sans CJK JP, the shifts
+were +1, +2 and +2 pixels at 12, 16 and 20 px. In A日B語C, the gap on
+each side of 日 looked more even to the assistant. The production atlas
+capture matched the intended placement pixel for pixel on the sample sheet.
+Check additional fonts, combining sequences, italic overhang and odd gaps
+on physical panels before final adoption.
+
+The assistant compared shuffled screenshots of all six combinations of
+light, normal and disabled hinting with default and light LCD filters.
+Default filtering with light or normal hinting looked balanced at 16 px.
+Keep the current defaults. Replacing the clipped contrast with
+`x + 0.3*x*(1-x)*(2*x-1)`, where x is gamma-adjusted coverage, made
+edges appear too heavy on dark backgrounds. Reject this variant.
+
+For the default gamma and contrast only, normalize coverage to [0,1]
+between 0.09311329 and 0.94304187. Compare a quartic approximation
+`t + t*(1-t)*(-0.20237651 + t*(0.16588892 - 0.08244079*t))` and
+a 256-entry R16F table with linear interpolation to the pow reference.
+Both stayed within one 8-bit channel level across 259,200 pixels on
+llvmpipe. The quartic changed 2,219 pixels and the table changed 1,031.
+On WSL D3D12 the maximum was also one level (2,219 and 2,076 changed
+pixels respectively). These comparisons predate the placement change.
+
+Release medians in microseconds for 10 runs per variant. Each cycle ran
+pow, polynomial, table, table, polynomial, pow. The benchmark sampled
+100 and 3,600 ASCII glyphs as above. The first D3D12 series overlapped
+other tests so the table uses a fresh isolated run.
+
+| Renderer | Glyphs | pow | Quartic | LUT |
+|---|---:|---:|---:|---:|
+| llvmpipe | 100 | 954 | 950 | 971 |
+| llvmpipe | 3600 | 3431 | 3340 | 3589 |
+| WSL D3D12 | 100 | 330 | 331 | 333 |
+| WSL D3D12 | 3600 | 426 | 429 | 427 |
+
+Keep pow. The quartic saved 2.7% in dense software drawing but did not
+improve D3D12. The table slowed dense software drawing by 4.6%.
+The experimental shader variants were removed. The placement trial passed
+all 50 QEMU/KVM cases on llvmpipe. After bounding the shift for larger
+advances the captured sheet was identical and 327 Rust tests passed
+(14 ignored).
+
+## Native styles and vertical alignment
+
+Try the main face's family with Fontconfig weight and slant on the first
+uncached styled character supported by that face. Check the selected
+collection index, FreeType family and actual bold/italic flags, compare
+the advances of M, i and 0, then verify the requested glyph fits a single
+cell. Cache positive and negative face results by style until resize.
+Keep the existing synthetic path for missing or incompatible glyphs and
+fallback fonts. Styled cells still use character lookup. Treat them as
+spaces in the regular-face shaping input and cache key so a ligature
+cannot span a style boundary. No glyph IDs cross faces.
+
+The assistant compared randomized GLES screenshots at 12, 16 and 20 px.
+JetBrainsMono Nerd Font and DejaVu Sans Mono both looked better with real
+styles, especially the f and a in italic and counters in bold. Real italics
+use the configured LCD mode, while synthetic italics use grayscale.
+Evaluate color fringing and overhang on physical panels. The QEMU mono
+file with no installed sibling produced the same pixels as forced synthesis.
+The test used a private Fontconfig configuration pointing at the existing
+JetBrainsMono Nerd Font files. No system font configuration was changed.
+
+For JetBrainsMono with Noto Sans CJK JP the six samples were unchanged,
+up one pixel, down one pixel, two pixels smaller, two pixels larger and
+two pixels larger with a one-pixel downward shift. The current size and
+baseline looked most consistent across sizes. Enlarging crowded the line
+and shrinking made the Japanese too light. Keep the horizontal placement
+change and avoid a global scale or baseline shift.
+
+Release timing on WSL, 10 fresh processes per regular face, warm filesystem
+and initialized Fontconfig. Median elapsed time in microseconds for the first
+12 px style lookup, face load and compatibility check. The total is the
+median of each run's sum. This excludes rasterizing the requested glyph,
+drawing, startup and presentation.
+
+| Family | Bold | Italic | Bold italic | All three |
+|---|---:|---:|---:|---:|
+| JetBrainsMono Nerd Font | 505 | 416 | 397 | 1340 |
+| DejaVu Sans Mono | 462 | 362 | 355 | 1221 |
+| QEMU mono, missing styles | 378 | 283 | 266 | 942 |
+
+Earlier cold debug samples reached 3.9 ms per style with the private
+configuration. Verify cold first use, memory and italic overhang on hardware.
+327 Rust tests passed, 16 ignored by default. Four opt-in style and shaping
+tests passed, including the two new cases. The llvmpipe GPU bench and
+50 QEMU/KVM cases passed, with zero width mismatches in 1,529 checks.
+JetBrainsMono native style capture also passed on WSL D3D12.
+
+## Next experiments: glyph overlap and cell boundaries
+
+1. Reproduce the loss of italic strokes with isolated glyphs and adjacent
+   pairs. Start by skipping fragments with zero final mask coverage. Compare
+   black, white, selected and inverse backgrounds, retained redraw and video.
+   Check both sparse and dense release benchmarks. Preserve solid rules.
+2. Investigate pixels where both glyphs contribute. Compare a mask union
+   for a run with a shared color against dual-source blending and a portable
+   fallback. Preserve linear-light LCD compositing. Do not require a GL
+   extension. See [Alacritty](https://github.com/alacritty/alacritty/blob/master/alacritty/src/renderer/text/gles2.rs#L368-L389).
+3. Compare partial selection, cursor and color boundaries for italic
+   overhang and multi-cell ligatures. Study [Windows Terminal](https://github.com/microsoft/terminal/blob/main/src/renderer/atlas/BackendD3D.cpp#L1530-L1541),
+   [xterm.js](https://github.com/xtermjs/xterm.js/blob/master/addons/addon-webgl/src/GlyphRenderer.ts#L236-L248)
+   and [foot](https://codeberg.org/dnkl/foot/src/commit/9666f1ae41d897a7010664d1cd2993d088c32457/render.c#L3461).
+   Compare edited and fresh frames near pane edges and across scrolling.
+4. Check Nerd Font sizing and Powerline joins in LazyVim, yazi, Starship
+   and tmux. Compare box drawing in btop and underline clearance in Emacs.
+   Revisit small Japanese text at 12–14 px. Use native-size shuffled views
+   followed by magnification. Keep human panel feedback separate.
+
+### Zero-coverage trial
+
+The LCD pass overwrites the destination with an already composited color.
+An empty sample from the next glyph could replace ink with its background.
+Discard samples whose largest channel is zero after contrast and stem
+adjustment. The later grayscale mix and endpoint correction preserve zero.
+The existing background pass remains responsible for clearing cells.
+
+On WSL, render the same code sample in white italic on black at 12, 16
+and 20 px. Compare the GLES readbacks with isolated FreeType glyphs
+at their actual positions. Count preceding pixels with max RGB > 100
+replaced by black where the next glyph contributes zero. The CPU model
+matched both drivers within one level per channel in the italic rows.
+
+| Font | Before (12 / 16 / 20 px) | After |
+|---|---:|---:|
+| JetBrainsMono Nerd Font Italic | 24 / 0 / 0 | 0 / 0 / 0 |
+| DejaVu Sans Mono Oblique | 19 / 4 / 1 | 0 / 0 / 0 |
+
+Counts were identical on llvmpipe and D3D12. In shuffled code samples,
+the assistant slightly preferred the repaired small light-on-dark text.
+At 16 px and on white the difference was hard to judge at native size.
+No human panel study. Keep the change for stroke integrity.
+
+A second sample including TM, aX, &X and W% still shows attenuation where
+**both** masks have ink. At 12 px the max channel was over 100 levels
+below the stronger isolated stroke in six JetBrains and four DejaVu
+pixels. This is a diagnostic against isolated strokes, not a blending
+reference. Compare same-color coverage union separately.
+
+Release medians (microseconds, ten runs per version per driver, five ABBA
+cycles, black background ASCII, 200 timed frames after 20 warm-ups).
+
+| Renderer | Glyphs | Before (IQR) | After (IQR) |
+|---|---:|---:|---:|
+| llvmpipe | 100 | 951 (941–958) | 950 (941–977) |
+| llvmpipe | 3600 | 3421 (3410–3430) | 3398 (3382–3408) |
+| WSL D3D12 | 100 | 329 (327–336) | 327 (315–339) |
+| WSL D3D12 | 3600 | 428 (419–430) | 426 (424–433) |
+
+No material throughput change observed. Check physical and tile-based
+GPUs separately. The new mixed-background regression failed before the
+change and passed on both renderers with normal and video flushes.
+The Rust suite passed 327 tests (16 ignored). All 50 QEMU/KVM cases passed on llvmpipe, including row damage, wide cursor, IME, VT and video.
+
+### Partial overlap and Nerd Font trial, 2026-12-17
+
+In a temporary GLES shader, pass the preceding glyph's atlas position,
+relative offset and dimensions when consecutive same-color rectangles
+overlap. Sample both corrected LCD masks. Compare componentwise maximum
+and union (a + b − ab) with the zero-coverage fix. This covers adjacent
+pairs only. Using the second italic sample above on llvmpipe and WSL
+D3D12, both variants reduced the count of pixels over 100 levels below
+the stronger isolated stroke from 19 to zero across the two fonts and
+three sizes. The assistant could barely distinguish the shuffled samples
+at native resolution. The maximum variant stayed within one level of
+the componentwise maximum. Union brightened some overlaps further.
+
+The instance grew from 56 to 68 bytes. Release ASCII benchmark,
+median microseconds over ten runs each, alternating ABBA as above.
+Only the maximum variant was timed. The last D3D12 runs overlapped
+a test build. Treat this as screening.
+
+| Renderer | Glyphs | Zero-coverage fix | Additional max |
+|---|---:|---:|---:|
+| llvmpipe | 100 | 941 | 943 |
+| llvmpipe | 3600 | 3395 | 3488 |
+| WSL D3D12 | 100 | 332 | 355 |
+| WSL D3D12 | 3600 | 426 | 1257 |
+
+Reject the extra per-instance data and second mask lookup on the common
+path. Retain the zero-coverage fix. If revisited, restrict the work to
+known overlapping pairs and compare against a cached combined mask.
+
+For JetBrainsMono Nerd Font at 16 px a terminal icon reached x=18 in
+a 10 px cell. In shuffled 12, 16 and 20 px sheets, the assistant preferred
+retaining the large symbol before a blank and fitting it beside text.
+Always fitting made spaced icons too small. The QEMU mono font produced
+identical samples with all three policies.
+
+Keep the conditional variant for regular single-character, single-cell
+private-use icons from the main or symbol face. Allow one adjacent plain
+space with matching background and no selection or search boundary.
+Otherwise re-rasterize oversized outlines proportionally with FreeType,
+keep their vertical center and cache the fitted variant until atlas reset.
+The width check allows for LCD filter padding. Styled and multi-codepoint
+icons and dynamic fallback faces remain outside this trial. This is a
+private-use range heuristic, not a font family check.
+
+In a disposable KVM guest with JetBrainsMono Nerd Font, typing x in the
+blank beside the icon changed only the icon and the edited cell. Restoring
+the space restored the original pixels. All 50 QEMU cases, 328 Rust tests
+(16 ignored), and both llvmpipe and D3D12 GPU tests passed.
+
+### Box drawing, Powerline and underlines, 2026-12-17
+
+Compared QEMU/KVM console captures with Mesa llvmpipe and DejaVu Sans
+Mono Nerd Font Mono at 12, 16 and 20 px (7×16, 10×20 and 12×25 cells).
+These are the assistant's observations at native image size. Physical LCD
+panels and human preference have not been tested.
+
+At 16 px replacing ╭ with ┌ changed zero pixels in the old fixture.
+The straight arms filled the bend. Compute coverage from the distance to
+a quarter circle and its tangent rays, using the actual stroke center
+and the cell background after highlighting. In the new build the same
+edit changed a 5×5 bounding box and restoring ╭ restored the original
+pixels. The 12 and 20 px edits also round-tripped. The bend remains
+subtle at 12 px. In LazyVim the cyan command box now has visibly rounded
+corners with clean joins and enough clearance around the text.
+
+Reflect pixel centers about the full raster width for left-facing
+Powerline glyphs. Count unequal pixels after reflecting one cell in
+each pair, using white separators on a dark background.
+
+| Pair | Before, 16 px | After, 12 / 16 / 20 px |
+|---|---:|---:|
+| U+E0B0 / U+E0B2 | 34 | 0 / 0 / 0 |
+| U+E0B1 / U+E0B3 | 0 | 0 / 0 / 0 |
+| U+E0B4 / U+E0B6 | 52 | 0 / 0 / 0 |
+| U+E0B5 / U+E0B7 | 60 | 0 / 0 / 0 |
+
+Keep continuous underlines at the existing position. A 16 px ASCII
+trial skipped the span of mask samples above 48/255 on the line or one
+row above it, with one pixel of padding on either side. The gaps made
+consecutive descenders in "gypqj" look like a dotted decoration and
+fragmented the double underline. Moving the lines down one pixel gave
+"Typography" more air at 16 px but placed the last stroke flush with
+a contrasting next row, particularly distracting below italic text.
+Neither trial is enabled. The ordinary Emacs fixture does not exercise
+enough underlined text to judge clearance by itself.
+
+At 16 px btop's rounded outer frames were easy to follow through the
+dense panels. In yazi the selected row ends looked balanced, although
+the tiny image-file icon was still hard to identify. Starship was
+pixel-identical in this theme. In tmux the only differences were in
+the clock. Treat changing counters and clocks separately from geometry.
+All 50 QEMU cases passed, with zero width mismatches in 1,529 checks.
+Rust tests passed (329, with 16 ignored). No frame-time claim for this
+change. Next check small Japanese text at 12–14 px and boundaries of
+partially selected italic runs.
+
+### Small Japanese text, 2026-12-17
+
+Compared shuffled GLES readbacks at 12, 13 and 14 px, then reviewed
+QEMU/KVM VT captures at native size. The guest used DejaVu Sans Mono
+Nerd Font Mono plus Noto Sans CJK JP on llvmpipe. Additional GLES sheets
+paired JetBrains Mono with Noto Sans CJK JP and the guest mono font
+with Noto Serif CJK JP. These are the assistant's visual judgments.
+No physical subpixel layout or human preference was measured.
+
+- Compared light, normal, disabled and forced auto hinting and the light
+  LCD filter. Normal and light hinting gave identical pixels with this
+  Noto Sans sample. Forced auto hinting made small kana look undersized.
+  None of these settings consistently improved the mixed lines.
+- Adding one pixel to both axes of the fallback helped 認識 and 構築
+  at 13 px. In the 14 px terminal the enlarged bold text crowded nearby
+  rows and dominated adjacent Latin text. Horizontal expansion alone
+  helped isolated kanji at 12 px but changed kana proportions. Vertical
+  expansion alone left narrow counters. Keep the original sizes.
+- On white backgrounds compare edge coefficients −0.10, +0.35, +0.65
+  and +0.95. The assistant preferred +0.65. Fine horizontal lines were
+  easier to follow in 編集 and the loops in ぬ and め remained distinct.
+  The strongest variant looked heavy. At 12 px dense 鬱 remains hard
+  to resolve. Prefer 14 px when clarity outweighs information density.
+
+Keep the curve `a + k * Y * a * (1 - a)` after the LCD mix, with linear
+background luminance Y. Use k = 0.65 through 14 px, interpolate to 0.275
+at 15 px, and keep −0.10 from 16 px. Send k with the existing contrast
+uniform using the current atlas size. This also affects Latin text and
+light text on colored backgrounds. Pure black backgrounds have Y = 0.
+The change preserves coverage endpoints and uses no extra texture lookup.
+The strongest tested evidence is for 12–14 px. Sizes below 12 px inherit
+the same setting and need further panel review.
+
+Measured the first six rows of each guest color block over 60 columns.
+For each pixel with initial sRGB luma between 32 and 241, average
+0.2126 R + 0.7152 G + 0.0722 B before and after at the same coordinates.
+Lower means darker on white. This measures weight, not legibility.
+
+| Size | Cell | White edge samples | Mean before | Mean after |
+|---|---|---:|---:|---:|
+| 12 px | 7×16 | 10,845 | 158.6 | 130.2 |
+| 13 px | 8×18 | 12,060 | 148.8 | 122.7 |
+| 14 px | 8×18 | 13,414 | 139.7 | 115.4 |
+
+The largest per-channel change on #282c34 was 1 of 255. On #61afef it
+was 11. Editing 確 to 議 and back restored the original pixels in the
+checked region. The final builds matched the k = 0.65 trial images.
+
+Release draw timings in microseconds on WSL. Five ABBA cycles per
+renderer, 10 processes per version. Median [Q1, Q3] of each process's
+p50 over 200 frames after 20 warmups. Each row repeated 表示設定編集警告構築
+six times in 13 px Noto Sans CJK JP, black on white, with LCD mix 0.75.
+The 1024×768 pbuffer timing includes clear, cached glyph submission,
+draw and glFinish. It excludes first rasterization, KMS and scanout.
+
+| Renderer | Glyphs | Before | After |
+|---|---:|---:|---:|
+| llvmpipe | 60 | 939 [933, 942] | 944 [935, 949] |
+| llvmpipe | 2,160 | 2581 [2562, 2589] | 2572 [2568, 2578] |
+| WSL D3D12 RTX 4070 Ti | 60 | 331 [320, 333] | 328 [323, 333] |
+| WSL D3D12 RTX 4070 Ti | 2,160 | 395 [388, 401] | 395 [388, 398] |
+
+All four median differences were under 1% with overlapping intervals.
+No speedup claimed. Test physical RGB and BGR panels, custom gamma and
+stem darkening, and colored selections before generalizing.
+
+Additional QEMU checks used a true black background, white and a dark
+blue-gray theme. The first seven rows on black matched pixel for pixel
+at 10, 11 and 15 px. On white, 10 and 11 px kana were easier to follow
+but complex kanji remained difficult. At 16 and 20 px the entire frames
+were identical to the pre-trial build. The GPU regression test feeds
+a fixed mask through 16 → 12 → 14 → 15 → 16 px atlas resizes and checks
+solid black, blank white, intermediate tone ordering and restoration.
+It passed on llvmpipe and D3D12. The standard GLES sheet differed by at
+most two 8-bit channel levels across those backends.
+
+Rust tests passed (330, 16 ignored). The full QEMU/KVM suite passed
+all 50 cases, including 1,529 Unicode width checks with no mismatches.
+
+### Partial selection and block cursors, 2026-12-17
+
+JetBrainsMono Nerd Font uses contextual substitutions for operators.
+For `->` the second glyph extends left into the first cell. Painting
+the whole glyph against its owner's background changed pixels outside
+a selection. Redrawing the raw character under a block cursor turned
+the tip of the arrow back into a greater-than sign, the middle of
+`===` into two lines, and italic f into upright f.
+
+Use the existing background runs to mark rows with changes. On those
+rows and search hits, split single unscaled LCD glyphs from one-cell
+sources at destination background changes. Advance the atlas origin by
+two half texels per pixel, keep the original foreground and recompute
+LCD suppression against the destination. Uniform rows keep their
+existing submission path. Multiple quads from one grapheme, multi-cell
+source characters and procedural decorations are outside this split.
+
+For a block cursor, read the shaped row and cached glyph masks, including
+contextual substitutions anchored elsewhere in the same word and adjacent
+styled glyphs. Reuse the cursor scissor and grayscale AA. Empty cursor
+cells away from italics skip replay. Bar and underline cursors are unchanged.
+
+QEMU/KVM guest VT on llvmpipe, JetBrainsMono Nerd Font with native styles,
+12 and 16 px. Compare mouse-down single-cell selections with the same
+unselected row. Count changed RGB pixels outside the cell over the first
+60 columns. There were nine selections per size on dark and white themes.
+
+| Check | Before | After |
+|---|---:|---:|
+| Outside selection, 12 px | 42 | 0 |
+| Outside selection, 16 px | 52 | 0 |
+| Inside selected cell vs whole-row selection, 16 px, 20 cases | 259 | 0 |
+| Cursor ink mask differences, 12 px | 92 | 10 |
+| Cursor ink mask differences, 16 px | 168 | 11 |
+
+The whole-row reference covered arrows, `===`, `!==` and italic f.
+Twelve of 20 cells differed before the change. Releasing the selection,
+hiding the cursor and editing the middle of `===` then restoring it
+returned the checked areas to their original pixels. For the cursor
+diagnostic compare eight positions per size with and without a block.
+Classify ink by any RGB channel differing from the cell corner by more
+than 15 levels. This is approximate because the block changes contrast
+and AA. The assistant preferred the continuous arrow, three intact
+strokes and slanted f at native size. No physical panel evaluation.
+
+In a temporary release CPU benchmark, 20,000 cached cursor submissions
+per batch, ABBA order, the old single-character path took about 6 ns.
+Replaying a short word in a 100-column row took 166–167 ns. With a
+repeated token and no separating spaces the cost rose to 1.59–1.60 µs
+at 100 columns and 6.26–6.27 µs at 400 columns. These exclude GPU work,
+selection, cache misses and presentation. Long unbroken lines cost more
+because the renderer searches for glyphs reaching back across cells.
+No end-to-end input latency or throughput claim.
+
+The GLES regression uses a synthetic two-cell glyph with a negative
+bearing. Each half must match the corresponding uniform-background
+readback. It passed on llvmpipe and WSL D3D12. Rust tests passed
+(330, 16 ignored).
+All 50 QEMU regression cases passed, including wide cursors, row damage,
+IME and 1,529 Unicode width checks with no mismatches.
+The enclosing shell returned 143 despite the complete 50-pass result.json
+and gallery. A separate wide-cursor, row-damage and mouse run exited 0.
+
+### CJK bold and final review, 2026-12-17
+
+The selected CJK fallback can have proportional Latin letters. Applying
+the main font's monospace test would reject Noto Sans CJK JP. Instead,
+check the regular glyph's advance against two cells and require the
+matching family's bold glyph to have exactly the same advance. Limit
+this to double-width characters after the main and symbol fonts miss.
+Lookup is lazy. Cache the bold face or a failed lookup until resize.
+For bold italic apply the existing shear to the real bold outline.
+Keep synthesis when the face, glyph or compatible metrics are missing.
+Dynamic fallback faces and half-width kana keep the previous behavior.
+
+In a disposable KVM guest compare JetBrainsMono Nerd Font plus Noto
+Sans CJK JP with and without the real CJK bold face. Use 12, 16 and
+20 px, dark, white and blue backgrounds. At each size draw these rows
+in regular and bold, then add a bold italic line.
+
+```text
+日本語の表示設定　東京駅「検索」 123 ABC Rust
+編集 警告 認識 機能 構築 漢字 読書 資料 繊細
+ありがとう、今日は良い天気です。 シンソツ
+目日田国 書 議 量 鬱 霞 確認 ＡＢＣ ｶﾅ 終了
+```
+
+All regular rows matched pixel for pixel. Replacing 日 with 議 and
+restoring it reproduced the original frames. The assistant preferred
+the more open strokes of 警告 and 認識 at 16 and 20 px. At 12 px the
+improvement was modest and 鬱 remained crowded. These are screenshot
+observations. The WSL device had no physical display connector.
+
+Review also found that selecting SGR 8 text could reveal its shape.
+The old foreground matched the unselected background, which differed
+from the highlight. Omit concealed glyphs and split regular shaping
+runs at hidden cells. Keep their background paint. The QEMU mouse
+test now selects a concealed X. Before the fix the selected cell had
+66 RGB colors and the new check timed out. After the fix it was uniform.
+Concealment is a display attribute and does not remove text from the grid.
+
+#### Release comparison with main at ddf128d
+
+One ABBA cycle, four disposable 1024×768 QEMU/KVM guests on llvmpipe.
+Use the rows harness with 60 key events per case, 44 ms between sends.
+Edit a single row, then replace it with a counter, bold 編集 警告 認識 構築
+日本語 and italic foo->bar, moving the cursor back into the text each
+time. Finish with one-line scrolling. Use DejaVu Sans Mono Nerd Font
+Mono and Noto Sans CJK JP. Each pair below lists both runs in order
+within that build. Timings use bcon's latency log. They exclude physical
+display latency. The initial edit recorded 57–58 samples, the remaining
+cases 60 each. The first baseline run overlapped local test activity.
+
+| Case | Main total p50 ms | Branch total p50 ms | Main render p50 ms | Branch render p50 ms |
+|---|---|---|---|---|
+| Edit | 2.60 / 1.73 | 1.73 / 1.67 | 0.63 / 0.43 | 0.45 / 0.43 |
+| Mixed styles | 1.70 / 1.74 | 1.71 / 1.77 | 0.44 / 0.44 | 0.43 / 0.46 |
+| Scroll | 3.50 / 3.56 | 3.61 / 3.51 | 0.67 / 0.68 | 0.70 / 0.65 |
+
+The first mixed-style sample increased from 5.13 / 4.93 ms to 10.96 /
+13.76 ms. This includes the first style lookups, rasterization and other
+branch changes. The two runs per build do not establish a speedup or
+rule out a small regression. The quality benefit comes at a first-use
+cost.
+
+| Post-style memory, KiB | Main | Branch |
+|---|---|---|
+| RSS | 131636 / 131376 | 133956 / 134056 |
+| Anonymous | 49032 / 48768 | 48940 / 49112 |
+| Resident NotoSansCJK-Bold.ttc pages | 0 / 0 | 2316 / 2316 |
+
+Before styled text the new process mapped no bold CJK pages. After
+the mixed line, mean RSS was 2500 KiB higher, including 2316 KiB of
+file-backed bold font pages. The longer debug sheets above added
+4796–5036 KiB of RSS versus synthesized CJK bold. Actual residency will
+vary by font, glyph set and memory pressure. Verify cold first use,
+sustained scrolling, color fringing and zoom on physical Linux and
+Parallels before extrapolating.
+
+#### First mixed-style edit
+
+A temporary debug trace measured 4.98 ms for 編, the first bold
+ideograph. Matching the family took 0.29 ms and opening the bold face
+another 2.49 ms. Other ideographs still paid for reading regular
+outlines just to check their advances. Asking Linux to read ahead the
+first 2 MiB on demand increased the time through face loading to 12.19 ms
+in a separate trace. Drop the hint and keep startup unchanged.
+
+Use FreeType's fast advance query for light hinting on scalable faces
+without embedded strikes. Accept a full em within 1/64 px, then still
+compare it with the rasterized bold glyph's advance. Use the previous
+metric path for other widths, modes and unavailable fast metrics.
+Rounding arbitrary 16.16 advances directly to pixels gave wrong results
+for some half-width glyphs at odd sizes. In a host sweep at 9–26 px
+of Noto Sans and Serif CJK, all 39,564 accepted samples agreed with
+loading the regular glyph. The opt-in font test covers full-width and
+fractional metrics. The 12, 16 and 20 px QEMU sheets matched the
+pre-optimization native styles pixel for pixel at initial display,
+replacement, restoration and selection.
+
+Repeat with eight fresh QEMU/KVM guests on llvmpipe using the release
+builds with real bold, A before and B after the metric optimization.
+The earlier A build also predates grouping the block cursor arguments.
+Run `tests/automation/qemu/test rows --mixed-styles A B B A B A A B`.
+All three final frames matched across runs. Use the median across
+guests for first samples and the median of per-guest medians after
+excluding the first sample for repeated edits and scrolling.
+
+| Metric | A | B |
+|---|---:|---:|
+| First mixed key to flip, ms | 11.68 | 9.27 |
+| First mixed render, ms | 9.91 | 7.645 |
+| Repeated mixed key to flip, ms | 1.685 | 1.685 |
+| Regular edit key to flip, ms | 1.708 | 1.700 |
+| Scroll key to flip, ms | 3.505 | 3.455 |
+| CPU time for 60 mixed keys, ms | 155 | 155 |
+| Process RSS after mixed edits, KiB | 134472 | 133398 |
+
+First mixed key to flip fell 20.6% (11.07–12.52 to 8.69–10.35 ms).
+The result applies to first use in this guest with the host page cache
+uncontrolled. Real bold still costs more on first use than synthetic
+bold on main. Four runs per build give little evidence for a change to
+steady-state input or scrolling.

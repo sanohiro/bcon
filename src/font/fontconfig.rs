@@ -58,6 +58,22 @@ impl FontFinder {
         }
     }
 
+    pub fn find_style(&self, family: &str, bold: bool, italic: bool) -> Option<FontMatch> {
+        use fontconfig_sys::{self as fc, constants::*};
+        let name = std::ffi::CString::new(family).ok()?;
+        let weight = if bold { FC_WEIGHT_BOLD } else { FC_WEIGHT_REGULAR };
+        let slant = if italic { FC_SLANT_ITALIC } else { FC_SLANT_ROMAN };
+        // SAFETY: Fontconfig copies pattern values. match_pattern consumes pat.
+        unsafe {
+            let pat = fc::FcPatternCreate();
+            if pat.is_null() { return None; }
+            fc::FcPatternAddString(pat, FC_FAMILY.as_ptr(), name.as_ptr().cast());
+            fc::FcPatternAddInteger(pat, FC_WEIGHT.as_ptr(), weight);
+            fc::FcPatternAddInteger(pat, FC_SLANT.as_ptr(), slant);
+            match_pattern(pat, Some(family))
+        }
+    }
+
     /// Search for monospace font
     pub fn find_monospace(&self) -> Option<FontMatch> {
         // Fallback candidates
