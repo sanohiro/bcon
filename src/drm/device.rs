@@ -681,48 +681,6 @@ impl VtSwitcher {
         }
     }
 
-    /// Get VT number from stdin
-    fn get_vt_from_stdin() -> Option<u16> {
-        // Try ttyname first
-        let tty_path = unsafe {
-            let ptr = libc::ttyname(0);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
-            }
-        };
-
-        if let Some(path) = &tty_path {
-            debug!("stdin TTY: {}", path);
-            if let Some(num_str) = path.strip_prefix("/dev/tty") {
-                if let Ok(vt) = num_str.parse::<u16>() {
-                    if vt >= 1 && vt <= 63 {
-                        return Some(vt);
-                    }
-                }
-            }
-        }
-
-        // Fallback: fstat on stdin
-        let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(0, &mut stat_buf) } < 0 {
-            return None;
-        }
-
-        let major = libc::major(stat_buf.st_rdev);
-        let minor = libc::minor(stat_buf.st_rdev);
-
-        debug!("stdin device: major={}, minor={}", major, minor);
-
-        // tty1-tty63 is major=4, minor=1-63
-        if major == 4 && minor >= 1 && minor <= 63 {
-            Some(minor as u16)
-        } else {
-            None
-        }
-    }
-
     /// Get signalfd's raw fd for polling
     pub fn as_raw_fd(&self) -> RawFd {
         self.signal_fd.as_raw_fd()
@@ -969,7 +927,11 @@ pub fn get_target_vt() -> Option<u16> {
         }
     }
 
-    // Fallback: fstat on stdin
+    stdin_vt()
+}
+
+/// Identify a numbered Linux console from the descriptor alone.
+pub fn stdin_vt() -> Option<u16> {
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(0, &mut stat_buf) } < 0 {
         return None;
@@ -981,7 +943,7 @@ pub fn get_target_vt() -> Option<u16> {
     debug!("stdin device: major={}, minor={}", major, minor);
 
     // tty1-tty63 is major=4, minor=1-63
-    if major == 4 && minor >= 1 && minor <= 63 {
+    if stat_buf.st_mode & libc::S_IFMT == libc::S_IFCHR && major == 4 && (1..=63).contains(&minor) {
         Some(minor as u16)
     } else {
         None

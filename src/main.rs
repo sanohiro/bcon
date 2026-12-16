@@ -1977,6 +1977,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         vec![]
     };
 
+    // login sees a PTY, so pam_systemd cannot infer its seat from PAM_TTY.
+    // Only the primary login may register this VT. Additional panes run
+    // independent login processes and must not claim the same seat position.
+    let login_vt = vt_switcher.as_ref()
+        .filter(|vt| persistent_login && drm::device::stdin_vt() == Some(vt.target_vt()))
+        .map(|vt| vt.target_vt().to_string());
+    let seat_env = login_vt.as_deref().map(|nr| [("XDG_SEAT", "seat0"), ("XDG_VTNR", nr)]);
+    let primary_env = seat_env.as_ref().map_or(extra_env.as_slice(), |vars| vars.as_slice());
+
     // Shell startup can overlap driver setup once the final grid is known.
     // Keep privileged login behind display and input initialization.
     let start_terminal = |grid_cols, grid_rows| {
@@ -1986,7 +1995,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             grid_rows,
             cfg.terminal.scrollback_lines,
             &cfg.terminal.term_env,
-            &extra_env,
+            primary_env,
         )
         .context("Failed to initialize terminal")
     };
@@ -2907,7 +2916,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
                 next_login = Instant::now() + Duration::from_secs(1);
                 let mut login = terminal::Terminal::with_scrollback_env(grid_cols, grid_rows,
-                    cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &[])?;
+                    cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env)?;
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();

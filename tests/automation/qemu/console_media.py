@@ -33,6 +33,23 @@ sudo systemctl start bcon@tty2""")
     authenticate(guest, password)
     wait_for("tester shell", lambda: guest.shell(
         "ps -u tester -o tty=,comm= | grep -E '^pts/[0-9]+ +bash$' || true").strip())
+
+    def active_session():
+        return guest.shell("loginctl show-seat seat0 -p ActiveSession --value").strip()
+
+    session = active_session()
+    assert session.isalnum(), session
+    props = guest.shell(f"loginctl show-session {session} -p Name -p TTY -p VTNr -p Active -p Remote")
+    assert {"Name=tester", "VTNr=2", "Active=yes", "Remote=no"} <= set(props.splitlines()), props
+    assert any(line.startswith("TTY=pts/") for line in props.splitlines()), props
+    guest.shell("sudo chvt 3")
+    wait_for("inactive console", lambda: guest.shell(
+        f"loginctl show-session {session} -p Active --value").strip() == "no", 10)
+    guest.shell("sudo chvt 2")
+    wait_for("reactivated console", lambda: active_session() == session, 10)
+    # logind updates ActiveSession before bcon finishes resuming libinput.
+    wait_for("console input", lambda: guest.shell(
+        "sudo journalctl -b -u bcon@tty2 --no-pager | grep 'VT acquired' || true").strip(), 10)
     image_probe(guest)
     helper = int(guest.shell(f"pgrep -P {pid} -u tester -f -- --open-session-images"))
     for name in ("worker.py", "scenarios.py"):
@@ -77,6 +94,13 @@ END""")
     print("PASS explicit restriction, invalid reload and recovery", flush=True)
     guest.keys("e x i t ret")
     wait_for("image helper exit", lambda: guest.shell(f"test -d /proc/{helper} || echo gone").strip(), 10)
+
+    def session_removed():
+        sessions = guest.shell("loginctl list-sessions --no-legend --no-pager")
+        return all(row.split()[0] != session for row in sessions.splitlines() if row.strip())
+
+    wait_for("login session removal", session_removed, 10)
+    print("PASS seat0 login, VT switch and logout", flush=True)
     print("PASS Ctrl+V, OSC 52, shared RGB frames, recovery and helper shutdown", flush=True)
 
 
