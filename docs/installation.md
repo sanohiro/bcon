@@ -345,9 +345,11 @@ If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package
 
 ### 2. Enable automatic startup
 
-> You can use `tty1`, but we recommend avoiding it because it may conflict with the system login screen.
+Linux lets you switch between multiple workspaces (virtual consoles) on one monitor. Your desktop occupies one of them. Choose a free console for bcon. This example uses `tty2`. Avoid `tty1` because it may conflict with the login screen.
+
+> **Using bcon alongside your desktop**
 >
-> If `tty2` is in use, choose a free console and use its number throughout the remaining steps. For example, switch to `tty3` with `Ctrl+Alt+F3`.
+> Run `sudo fgconsole` in a desktop terminal to check its console number. For example, if GNOME uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in both commands below and in the restore instructions. Press `Ctrl+Alt+F3` for bcon and `Ctrl+Alt+F2` to return to your desktop.
 
 ```bash
 sudo systemctl disable getty@tty2
