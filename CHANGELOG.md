@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Manually launched bcon can now restore the terminal and exit if the shell takes back the foreground during shutdown.
 - The systemd login console now registers the primary login on its virtual console with logind. This lets local power controls follow the same policy as a regular TTY.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
 
