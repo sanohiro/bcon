@@ -3119,7 +3119,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             };
             if let Some(deadline) = trial_until.filter(|_| display_request.is_none()) {
                 let seconds = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
-                if seconds < trial_seconds {
+                // A Bochs retry can clear the confirmation prompt. Repaint
+                // without waiting for the next tick or extending the deadline.
+                if trial_seconds > 0 && (scanout.take_repaint() || seconds < trial_seconds) {
                     trial_seconds = seconds;
                     let update = (|| -> Result<()> {
                         gpu::Fbo::unbind(gl);
@@ -3133,6 +3135,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if let Err(err) = update {
                         warn!("Display preview failed: {err}");
                         display_request = Some(Request::Restore);
+                        continue 'main_loop;
+                    }
+                    if scanout.deadline().is_none() {
                         continue 'main_loop;
                     }
                 }
@@ -7965,7 +7970,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let Some(v) = video { frame.attach(&drm_device, v, owner)?; }
                 scanout.present(&drm_device, &display_config, frame)
             })();
-            if frame.is_ok() {
+            if scanout.take_repaint() {
+                needs_redraw = true;
+                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                    pane.terminal.mark_all_dirty();
+                }
+            } else if frame.is_ok() {
                 blit_history = next_history;
                 preview_history = preview.map(|(history, _)| history);
             }

@@ -184,8 +184,10 @@ features after a same-mode safe switch and hotplug without an F12 keyboard.
 Run `tests/automation/qemu/test display-stress` for additional boot and recovery
 tests. The suite boots the guest's own kernel with low and high console modes,
 checks resolution policies against captured frames before and after a VT switch,
-and exercises Bochs VGA and virtio without EDID. It also checks that short taps
-after resizing a pane and releasing Alt during a hold leave the display alone.
+and exercises Bochs VGA and virtio without EDID. The 16 MiB Bochs cases
+check that automatic and explicit 1080p survive redraws, VT switches and input.
+The suite also checks that short taps after resizing a pane and releasing Alt
+during a hold leave the display alone.
 At 270° it simulates unplugging the preview target, replacing the monitor on a
 different VT and switching repeatedly. Inspect `dual/resources.tsv` in the
 printed artifact directory for file descriptor counts, DRM framebuffer counts

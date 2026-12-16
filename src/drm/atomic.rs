@@ -134,14 +134,14 @@ pub fn bad_link(device: &Device, config: &DisplayConfig) -> bool {
         .is_some_and(|(_, value)| value == 1)
 }
 
-/// Validate and apply the identical routing, timing and plane geometry. Never
-/// switch off the old output in a separate commit before trying the new one.
+/// Validate and apply the identical routing, timing and plane geometry.
+/// Return whether Bochs recovery may have cleared the submitted image.
 pub fn modeset(
     device: &Device,
     old: Option<&DisplayConfig>,
     next: &DisplayConfig,
     fb: Fb,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let crtc = next.crtc_handle;
     let retiring = old.filter(|c| c.crtc_handle != crtc);
     if device
@@ -164,7 +164,7 @@ pub fn modeset(
                 device.disable_crtc(prev.crtc_handle)?;
             }
         }
-        return super::set_crtc(device, next, fb);
+        return super::set_crtc(device, next, fb).map(|()| false);
     }
     let resources = device.resource_handles()?;
     let mut req = AtomicModeReq::new();
@@ -248,11 +248,17 @@ pub fn modeset(
         unreachable!()
     };
     let mode_result = set(crtc.into(), &props, "MODE_ID", blob);
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<bool> {
         mode_result?;
         device.atomic_commit(Flags::ALLOW_MODESET | Flags::TEST_ONLY, req.clone())?;
-        device.atomic_commit(Flags::ALLOW_MODESET, req)?;
-        Ok(())
+        match device.atomic_commit(Flags::ALLOW_MODESET, req) {
+            Ok(()) => Ok(false),
+            Err(e) if retiring.is_none() => {
+                super::display::retry_bochs_scanout(device, next, fb, e)?;
+                Ok(true)
+            }
+            Err(e) => Err(e.into()),
+        }
     })();
     if let Err(e) = device.destroy_property_blob(blob) {
         log::warn!("Release mode blob: {e}");

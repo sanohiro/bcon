@@ -935,7 +935,7 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
                         "-b", base, disk] + (["12G"] if seed else []), check=True)
         env = virgl_environment(tmp, display) if virgl else None
         adapter = "virtio-vga-gl" if virgl else "virtio-vga"
-        adapter = "VGA" if bochs else f"{adapter},max_outputs={outputs}"
+        adapter = "VGA,vgamem_mb=16" if bochs else f"{adapter},max_outputs={outputs}"
         if outputs > 1:
             adapter += ",id=bcon_gpu"
         if not edid:
