@@ -1395,14 +1395,14 @@ fn selection_and_titles_use_visible_columns() {
     assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
 }
 
-/// Consecutive successful swaps with the same preview and edit row.
+/// Consecutive successful swaps with the same scene and edit row.
 /// A buffer of age N contains that scene only after N matching swaps.
-struct PreviewHistory<K> {
+struct EditHistory<K> {
     key: K,
     frames: usize,
 }
 
-impl<K: PartialEq> PreviewHistory<K> {
+impl<K: PartialEq> EditHistory<K> {
     fn next(previous: Option<Self>, key: K, age: usize) -> (Self, bool) {
         let prior = previous.filter(|p| p.key == key).map_or(0, |p| p.frames);
         let reuse = age != 0 && age <= prior;
@@ -1411,16 +1411,16 @@ impl<K: PartialEq> PreviewHistory<K> {
 }
 
 #[test]
-fn preview_needs_an_unbroken_history_covering_the_back_buffer() {
-    let (one, reuse) = PreviewHistory::next(None, 7, 1);
+fn edit_needs_an_unbroken_history_covering_the_back_buffer() {
+    let (one, reuse) = EditHistory::next(None, 7, 1);
     assert!(!reuse);
-    let (two, reuse) = PreviewHistory::next(Some(one), 7, 2);
+    let (two, reuse) = EditHistory::next(Some(one), 7, 2);
     assert!(!reuse);
-    let (three, reuse) = PreviewHistory::next(Some(two), 7, 2);
+    let (three, reuse) = EditHistory::next(Some(two), 7, 2);
     assert!(reuse);
-    let (four, reuse) = PreviewHistory::next(Some(three), 7, 0);
+    let (four, reuse) = EditHistory::next(Some(three), 7, 0);
     assert!(!reuse);
-    let (_, reuse) = PreviewHistory::next(Some(four), 8, 1);
+    let (_, reuse) = EditHistory::next(Some(four), 8, 1);
     assert!(!reuse);
 }
 
@@ -2539,7 +2539,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut pane_hit_rects = Vec::new();
     let mut tab_hit_rects = Vec::new();
     let mut previous_layout = Vec::new();
-    let mut preview_history = None;
+    let mut edit_history = None;
     // Allocate lazily and cap the automatic RGBA8 cache at 8 MiB.
     let mut reuse_scroll =
         u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
@@ -3312,7 +3312,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     blit_history = Default::default();
                     previous_layout.clear();
                     previous_background = None;
-                    preview_history = None;
+                    edit_history = None;
                     if let Some(kb) = &mut evdev_keyboard {
                         kb.set_rotation(display_config.rotation);
                         (mouse_x,mouse_y) = kb.resize_display(display_config.width, display_config.height, cfg.mouse.speed);
@@ -4853,7 +4853,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let owner = tab_mgr.active_pane_id();
         // A skipped swap or a transition to a hardware plane breaks the
         // sequence. Publish a new history only after a successful flip.
-        let prior_preview = preview_history.take();
+        let prior_edit = edit_history.take();
         let mut reuse_video = None;
         let mut video = if tab_mgr.active_tab().pane_count() == 1 && tab_mgr.tab_count() == 1
             && hw_cursor.is_some() && !notification_panel_open
@@ -4933,8 +4933,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Reuse the actual back buffer only while a single edit row
         // (including its cursor) is the sole changing part of the scene.
         // Every buffer in the age interval must have this same signature.
-        let preview = if direct_frame && promoted.is_none() && display_config.rotation == 0
-            && !grid.image_placements.is_empty() && hw_cursor.is_some() && restore.master
+        let text_only = grid.image_placements.is_empty();
+        let edit = if direct_frame && promoted.is_none() && display_config.rotation == 0
+            && hw_cursor.is_some() && restore.master
             && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
@@ -4942,22 +4943,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
             && grid.dirty_row_indices().eq([grid.cursor_row])
         {
-            term.isolated_images(cell_w, cell_h).map(|image| {
-                let key = (owner, image, grid.cursor_row, canvas_bg, margin_x, margin_y, cell_w, cell_h);
-                PreviewHistory::next(prior_preview, key, egl_context.buffer_age())
+            // A failed image isolation check must break the history. Only
+            // a genuinely empty placement list identifies a text-only scene.
+            let images = term.isolated_images(cell_w, cell_h);
+            (text_only || images.is_some()).then(|| {
+                let key = (owner, images, grid.cursor_row, canvas_bg, margin_x, margin_y, cell_w, cell_h);
+                EditHistory::next(prior_edit, key, egl_context.buffer_age())
             })
         } else { None };
-        let reuse_image = matches!(preview, Some((_, true)));
+        let reuse_row = matches!(edit, Some((_, true)));
         let mut retained = if direct_frame {
             gpu::Fbo::unbind(gl);
             unsafe {
                 gl.viewport(0, 0, display_config.width as i32, display_config.height as i32);
                 gl.clear_color(canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
-                if reuse_image {
+                if reuse_row {
                     let top = (margin_y + grid.cursor_row as f32 * cell_h) as i32;
                     gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(0, display_config.height as i32 - top - cell_h as i32,
-                        display_config.width as i32, cell_h as i32);
+                    // Replay the whole sparse text scene through a guard row
+                    // on either side so tall accents and adjacent ink survive.
+                    // A preview is only known to be clear of the edit row.
+                    let guard = if text_only { cell_h as i32 } else { 0 };
+                    gl.scissor(0, display_config.height as i32 - top - cell_h as i32 - guard,
+                        display_config.width as i32, cell_h as i32 + 2 * guard);
                 }
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
@@ -5148,7 +5156,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A placement can blend over multiple rows. Redraw that pane together
         // while one is in view; placements scrolled out of view do not count.
         let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
-        let partial_render = reuse_image || (!full_clear && !grid.is_all_dirty() && !images_in_view);
+        let partial_render = (reuse_row && !text_only)
+            || (!full_clear && !grid.is_all_dirty() && !images_in_view);
         let (fg_color, bg_color) = grid.display_colors();
         if let Some(fbo) = retained.as_deref().filter(|_| !full_clear || bg_color != canvas_bg) {
             let mut rect = pane.rect;
@@ -6556,7 +6565,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         by_z.sort_by_key(|p| p.z);
         image_renderer.begin();
         for &placement in &by_z {
-            if reuse_image || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
+            if reuse_row || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -6582,13 +6591,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_image {
+        if !reuse_row {
             let r = pane.rect;
             gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
                 display_config.width, display_config.height);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
@@ -6612,7 +6621,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
         for &placement in &by_z {
-            if reuse_image || promoted.is_some() || placement.is_virtual || placement.z < 0 {
+            if reuse_row || promoted.is_some() || placement.is_virtual || placement.z < 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -6638,17 +6647,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_image {
+        if !reuse_row {
             let r = pane.rect;
             gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
                 display_config.width, display_config.height);
         }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
-        if reuse_image { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // Clear dirty flags for all panes after rendering
         {
@@ -8058,7 +8067,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             } else if frame.is_ok() {
                 blit_history = next_history;
-                preview_history = preview.map(|(history, _)| history);
+                edit_history = edit.map(|(history, _)| history);
             }
             match frame {
                 Ok(()) => {
