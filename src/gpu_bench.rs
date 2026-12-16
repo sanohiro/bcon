@@ -420,6 +420,97 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert_eq!(pixel, rgba);
         }
         renderer.destroy(&gl);
+        // A fully covered glyph or solid rule must reach black even on white.
+        gl.viewport(0, 0, W as i32, H as i32);
+        gl.clear_color(1., 1., 1., 1.);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        tr.begin();
+        tr.push_rect_with_bg(0., 0., W as f32, H as f32, [0., 0., 0., 1.], [1.; 3], &atlas);
+        tr.flush(&gl, &atlas, W, H);
+        let mut solid = [0; 4];
+        gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut solid));
+        assert_eq!(solid[..3], [0; 3], "solid black on white");
+
+        // Model the next glyph overlapping a red stroke and a green background.
+        // The four RGB texels are blank, below the contrast cutoff, solid, blank.
+        // Use a disposable region after all other atlas tests are complete.
+        atlas.bind(&gl, 0);
+        let mask: [u8; 12] = [0, 0, 0, 8, 8, 8, 255, 255, 255, 0, 0, 0];
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
+            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
+        let glyph = crate::font::lcd_atlas::GlyphInfo {
+            atlas: [8, 0, 8, 2], width: 4, height: 1, ..Default::default()
+        };
+        for video in [false, true] {
+            tr.begin();
+            tr.push_rect(0., 0., 4., 1., [0., 1., 0., 1.], &atlas);
+            tr.push_rect(0., 0., 2., 1., [1., 0., 0., 1.], &atlas);
+            tr.push_glyph_scaled(&glyph, 0., 0., 4., 1., [1.; 4], [0.; 3], 0., &atlas);
+            if video {
+                tr.flush_over_video(&gl, &atlas, W, H);
+            } else {
+                tr.flush(&gl, &atlas, W, H);
+            }
+            let mut strip = [0; 16];
+            gl.read_pixels(0, H as i32 - 1, 4, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip));
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert_eq!(strip, [255,0,0,255, 255,0,0,255, 255,255,255,255, 0,255,0,255],
+                "glyph margins must preserve prior ink and background (video={video})");
+        }
+        // The right cell owns a two-cell glyph with negative bearing.
+        // A split must preserve the four original samples in their own
+        // columns while changing only the destination cell background.
+        let mut overhang = glyph;
+        overhang.bearing_x = -2.;
+        let mask = [255, 255, 255, 128, 128, 128, 128, 128, 128, 255, 255, 255];
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
+            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
+        let mut strips = Vec::new();
+        for colors in [[0., 0.], [1., 1.], [0., 1.]] {
+            tr.begin();
+            let start = tr.instance_count();
+            tr.push_glyph_with_info(&overhang, 2., 0., [1., 0., 0., 1.], [colors[1]; 3], 0.);
+            tr.split_cell_glyph(start, 0., 2., 2, |col| ([colors[col]; 3], 0.));
+            assert_eq!(tr.instance_count(), if colors[0] == colors[1] { 1 } else { 2 });
+            tr.flush(&gl, &atlas, W, H);
+            let mut strip = [0; 16];
+            gl.read_pixels(0, H as i32 - 1, 4, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip));
+            strips.push(strip);
+        }
+        assert_ne!(strips[0], strips[1]);
+        assert_eq!(strips[2][..8], strips[0][..8]);
+        assert_eq!(strips[2][8..], strips[1][8..]);
+        // Hold coverage fixed across zoom levels to isolate bright-background
+        // edge weight from FreeType rasterization and atlas placement.
+        let mut edges = Vec::new();
+        for size in [16., 12., 14., 15., 16.] {
+            atlas.resize(size);
+            atlas.upload_if_dirty(&gl);
+            atlas.bind(&gl, 0);
+            let mask = [0, 0, 0, 128, 128, 128, 255, 255, 255, 0, 0, 0];
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
+                glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.begin();
+            tr.push_glyph_scaled(&glyph, 0., 0., 4., 1., [0., 0., 0., 1.], [1.; 3], 0., &atlas);
+            tr.flush(&gl, &atlas, W, H);
+            let mut strip = [0; 16];
+            gl.read_pixels(0, H as i32 - 1, 4, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip));
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert_eq!(strip[..3], [255; 3]);
+            assert_eq!(strip[8..11], [0; 3]);
+            edges.push(strip[4]);
+        }
+        assert_eq!(edges[0], edges[4]);
+        assert_eq!(edges[1], edges[2]);
+        assert!(edges[2] < edges[3] && edges[3] < edges[4], "{edges:?}");
+        if let Some(path) = std::env::var_os("BCON_TEST_TEXT_PNG") {
+            capture_text(&gl, std::path::Path::new(&path))?;
+        }
         tr.destroy(&gl);
         atlas.destroy(&gl);
     }
@@ -427,5 +518,67 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
     egl.destroy_surface(display, surface)?;
     egl.destroy_context(display, ctx)?;
     egl.release_thread()?;
+    Ok(())
+}
+
+// Save the actual GLES framebuffer at native resolution, outside timed frames.
+fn capture_text(gl: &glow::Context, path: &std::path::Path) -> anyhow::Result<()> {
+    use crate::font::{fontconfig::FontMatch, freetype::{FaceSource, FtFont}};
+    const W: u32 = 720;
+    const H: u32 = 360;
+    let mut tr = crate::gpu::LcdTextRendererInstanced::new(gl)?;
+    // SAFETY: the current bench pbuffer covers this viewport and readback.
+    unsafe {
+        gl.viewport(0, 0, W as i32, H as i32);
+        gl.clear_color(1., 1., 1., 1.);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    for (i, size) in [12, 16, 20].into_iter().enumerate() {
+        let load = |file: &str| FtFont::load(
+            FaceSource::File(FontMatch { path: file.into(), family: String::new(), index: 0 }),
+            size, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
+        );
+        let main = load("work/qemu/mono.ttf")?;
+        let cjk = load("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")?;
+        let mut atlas = LcdGlyphAtlas::new(
+            gl, main, size, None, Some(cjk), LcdMode::LcdHorizontal,
+            LcdFilterMode::Default, None, true, HintingMode::Light,
+        )?;
+        let sample = "Rust 1Il|  abc 日本語の細い線 永国書警鬱 「東京」。";
+        for ch in sample.chars() {
+            atlas.ensure_glyph(ch);
+        }
+        atlas.upload_if_dirty(gl);
+        tr.begin();
+        for (row, (fg, bg, mix)) in [
+            ([0.; 3], [1.; 3], 0.75),
+            ([0.12, 0.16, 0.24], [0.94, 0.96, 0.98], 0.75),
+            ([1.; 3], [0.; 3], 0.),
+            ([0.93, 0.95, 1.], [0.16, 0.18, 0.24], 0.),
+        ].into_iter().enumerate() {
+            let y = (i * 120 + row * 30) as f32;
+            tr.set_bg_color(bg[0], bg[1], bg[2]);
+            tr.push_rect(0., y, W as f32, 30., [bg[0], bg[1], bg[2], 1.], &atlas);
+            tr.push_rect(5., y + 7., 4., 16., [fg[0], fg[1], fg[2], 1.], &atlas);
+            let mut x = 16.;
+            for ch in sample.chars() {
+                tr.push_char_with_bg(ch, x, y + 21., [fg[0], fg[1], fg[2], 1.], bg, mix, &atlas);
+                x += atlas.cell_width * if ch.is_ascii() { 1. } else { 2. };
+            }
+        }
+        tr.flush(gl, &atlas, W, H);
+        atlas.destroy(gl);
+    }
+    let mut pixels = vec![0; (W * H * 4) as usize];
+    // SAFETY: RGBA8 storage matches the viewport and pack alignment.
+    unsafe {
+        gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut pixels));
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    tr.destroy(gl);
+    let mut image = image::RgbaImage::from_raw(W, H, pixels).unwrap();
+    image::imageops::flip_vertical_in_place(&mut image);
+    image::DynamicImage::ImageRgba8(image).to_rgb8().save(path)?;
     Ok(())
 }

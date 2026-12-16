@@ -300,6 +300,101 @@ fn is_transition_char(ch: char) -> bool {
     constants::is_transition_char(ch as u32)
 }
 
+fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontStyle {
+    use font::lcd_atlas::FontStyle;
+    use terminal::grid::CellAttrs;
+    match (attrs.contains(CellAttrs::BOLD), attrs.contains(CellAttrs::ITALIC)) {
+        (true, true) => FontStyle::BoldItalic,
+        (true, false) => FontStyle::Bold,
+        (false, true) => FontStyle::Italic,
+        (false, false) => FontStyle::Regular,
+    }
+}
+
+struct BlockText {
+    row: usize,
+    cursor: usize,
+    x: f32,
+    baseline: f32,
+    width: f32,
+    fg: [f32; 4],
+    bg: [f32; 3],
+    blink_visible: bool,
+}
+
+fn draw_block_text(
+    renderer: &mut gpu::LcdTextRendererInstanced,
+    atlas: &font::LcdGlyphAtlas,
+    grid: &terminal::grid::Grid,
+    shaped: Option<&[Option<font::shaper::ShapedGlyph>]>,
+    block: BlockText,
+) {
+    let BlockText { row, cursor, x, baseline, width, fg, bg, blink_visible } = block;
+    use terminal::grid::CellAttrs;
+    // Shaping stops at spaces. Include immediate neighbors for italic
+    // overhangs even when the cursor itself is on a space.
+    let mut first = cursor.saturating_sub(1);
+    let mut end = (cursor + 2).min(grid.cols());
+    while shaped.is_some() && first > 0 && grid.cell(row, first).ch() != ' ' {
+        first -= 1;
+    }
+    while shaped.is_some() && end < grid.cols() && grid.cell(row, end - 1).ch() != ' ' {
+        end += 1;
+    }
+    let mut skip = first;
+    for col in first..end {
+        let cell = grid.cell(row, col);
+        if col < skip || cell.width == 0 || cell.ch() == ' '
+            || cell.attrs.contains(CellAttrs::HIDDEN)
+            || (col != cursor && cell.attrs.contains(CellAttrs::IS_EMOJI))
+            || (!blink_visible && cell.attrs.contains(CellAttrs::BLINK))
+        {
+            continue;
+        }
+        let origin = x + (col as f32 - cursor as f32) * atlas.cell_width;
+        if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
+            let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
+            if let Some(info) = atlas.get_glyph_by_id(&key) {
+                let left = (origin + info.bearing_x).round();
+                if left < x + width && left + info.width as f32 > x {
+                    renderer.push_glyph_with_info(info, origin, baseline, fg, bg, 1.0);
+                }
+                skip = col + sg.cell_span as usize;
+                continue;
+            }
+        }
+        if col.abs_diff(cursor) <= 1 {
+            renderer.push_text_with_bg_lcd_styled(
+                &cell.grapheme, origin, baseline, fg, bg, 1.0, cell_font_style(cell.attrs), atlas,
+            );
+        }
+    }
+}
+
+// Private-use icons can have a one-cell advance and a two-cell outline.
+// Only borrow space from a plain blank with the same background.
+fn icon_has_space(cell: &terminal::grid::Cell, next: &terminal::grid::Cell) -> bool {
+    next.width == 1 && next.grapheme == " " && next.bg == cell.bg
+        && !cell.attrs.contains(terminal::grid::CellAttrs::INVERSE)
+        && next.attrs.is_empty()
+}
+
+#[test]
+fn icon_space_requires_an_undecorated_matching_blank() {
+    use terminal::grid::{Cell, CellAttrs};
+    let icon = Cell::empty();
+    let mut next = Cell::empty();
+    assert!(icon_has_space(&icon, &next));
+    next.grapheme = "x".into();
+    assert!(!icon_has_space(&icon, &next));
+    next.grapheme = " ".into();
+    next.attrs = CellAttrs::INVERSE;
+    assert!(!icon_has_space(&icon, &next));
+    next.attrs = CellAttrs::empty();
+    next.width = 0;
+    assert!(!icon_has_space(&icon, &next));
+}
+
 /// Draw box-drawing characters programmatically for pixel-perfect alignment.
 /// Uses procedural rendering to ensure exact pixel alignment regardless of font.
 fn draw_box_drawing(
@@ -309,6 +404,7 @@ fn draw_box_drawing(
     cell_w: f32,
     cell_h: f32,
     fg: [f32; 4],
+    bg: [f32; 3],
     atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
     tr: &mut crate::gpu::LcdTextRendererInstanced,
 ) -> bool {
@@ -321,8 +417,21 @@ fn draw_box_drawing(
     let rect_x = (x + (cell_w - t) * 0.5).round();
     let rect_y = (y + (cell_h - t) * 0.5).round();
 
-    // First try rounded corners with line center info
-    if draw_rounded_corner(ch, x, y, cell_w, cell_h, t, line_cx, line_cy, fg, atlas, tr) {
+    if matches!(ch, '╭' | '╮' | '╰' | '╯') {
+        let sx = if matches!(ch, '╭' | '╰') { 1.0 } else { -1.0 };
+        let sy = if matches!(ch, '╭' | '╮') { 1.0 } else { -1.0 };
+        // Leave room for a straight join at the cell edge, even on odd grids.
+        let radius = ((cell_w.min(cell_h) - 2.0) * 0.5).max(0.5);
+        for row in 0..cell_h as i32 {
+            let v = sy * (y + row as f32 + 0.5 - line_cy);
+            if v < -t {
+                continue;
+            }
+            draw_coverage_row(x, y + row as f32, cell_w as i32, fg, bg, atlas, tr, |col| {
+                let u = sx * (x + col as f32 + 0.5 - line_cx);
+                corner_coverage(u, v, radius, t)
+            });
+        }
         return true;
     }
 
@@ -468,7 +577,7 @@ fn draw_powerline_triangle(
             let d = if right {
                 edge - px_center
             } else {
-                px_center - ((max_w_px + 0.5) - edge)
+                edge - (draw_w - px_center)
             };
             aa_alpha_from_distance(d, AA_WIDTH_SOLID)
         });
@@ -617,7 +726,7 @@ fn draw_powerline_semicircle(
             let px_f = if right {
                 px_rel
             } else {
-                (max_w_px + 0.5) - px_rel
+                (rx_i + 1) as f32 - px_rel
             };
 
             // Normalized ellipse coordinates
@@ -663,7 +772,7 @@ fn draw_powerline_semicircle_outline(
             let px_f = if right {
                 px_rel
             } else {
-                (max_w_px + 0.5) - px_rel
+                (rx_i + 1) as f32 - px_rel
             };
 
             // Normalized ellipse coordinates
@@ -694,143 +803,35 @@ fn draw_powerline_semicircle_outline(
     }
 }
 
-/// Draw rounded corner with anti-aliased arc aligned to line centers
-fn draw_rounded_corner(
-    ch: char,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    t: f32,
-    line_cx: f32,
-    line_cy: f32,
-    fg: [f32; 4],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-) -> bool {
-    let half_t = t * 0.5;
-    let aa = 0.75_f32.max(half_t);
+// Measure distance to a quarter circle and its two tangent rays.
+// Local axes point along the two arms of the corner.
+fn corner_coverage(u: f32, v: f32, radius: f32, thickness: f32) -> f32 {
+    let dx = (radius - u).max(0.0);
+    let dy = (radius - v).max(0.0);
+    let distance = ((dx * dx + dy * dy).sqrt() - radius).abs();
+    (0.5 * thickness + 0.5 - distance).clamp(0.0, 1.0)
+}
 
-    // Cell boundaries
-    let left = x;
-    let right = x + w;
-    let top = y;
-    let bottom = y + h;
-    let rect_x = (x + (w - t) * 0.5).round();
-    let rect_y = (y + (h - t) * 0.5).round();
-
-    // Arc center at correct corner, radius = distance from line center to corner
-    // ╭: top-left corner, lines go right & down
-    // ╮: top-right corner, lines go left & down
-    // ╯: bottom-right corner, lines go left & up
-    // ╰: bottom-left corner, lines go right & up
-    let (arc_cx, arc_cy, r, qx, qy) = match ch {
-        '╭' => {
-            let r = (line_cx - left).min(line_cy - top) - half_t;
-            (left + half_t, top + half_t, r.max(1.0), 1.0f32, 1.0f32)
-        }
-        '╮' => {
-            let r = (right - line_cx).min(line_cy - top) - half_t;
-            (right - half_t, top + half_t, r.max(1.0), -1.0f32, 1.0f32)
-        }
-        '╯' => {
-            let r = (right - line_cx).min(bottom - line_cy) - half_t;
-            (
-                right - half_t,
-                bottom - half_t,
-                r.max(1.0),
-                -1.0f32,
-                -1.0f32,
-            )
-        }
-        '╰' => {
-            let r = (line_cx - left).min(bottom - line_cy) - half_t;
-            (left + half_t, bottom - half_t, r.max(1.0), 1.0f32, -1.0f32)
-        }
-        _ => return false,
-    };
-
-    let ww = w.ceil() as i32;
-    let hh = h.ceil() as i32;
-
-    // Draw anti-aliased arc
-    for py in 0..hh {
-        for px in 0..ww {
-            let px_f = x + px as f32 + 0.5;
-            let py_f = y + py as f32 + 0.5;
-
-            let dx = px_f - arc_cx;
-            let dy = py_f - arc_cy;
-
-            // Quadrant constraint: only draw in the correct quadrant from arc center
-            if dx * qx < 0.0 || dy * qy < 0.0 {
-                continue;
-            }
-            // Clip to interior side of the line centers to avoid outside artifacts
-            let inside = match ch {
-                '╭' => px_f >= line_cx && py_f >= line_cy,
-                '╮' => px_f <= line_cx && py_f >= line_cy,
-                '╯' => px_f <= line_cx && py_f <= line_cy,
-                '╰' => px_f >= line_cx && py_f <= line_cy,
-                _ => true,
-            };
-            if !inside {
-                continue;
-            }
-            let dist = (dx * dx + dy * dy).sqrt();
-            let d = (dist - r).abs();
-            if d > half_t + aa {
-                continue;
-            }
-            let alpha = if d <= half_t {
-                1.0
-            } else {
-                1.0 - (d - half_t) / aa
-            }
-            .powf(1.5);
-            if alpha > 0.02 {
-                tr.push_rect(
-                    x + px as f32,
-                    y + py as f32,
-                    1.0,
-                    1.0,
-                    [fg[0], fg[1], fg[2], fg[3] * alpha],
-                    atlas,
-                );
+#[test]
+fn rounded_corner_has_straight_joins_and_an_open_elbow() {
+    for width in 7..=14 {
+        for t in [1.0_f32, 2.0] {
+            let w = width as f32;
+            let center = ((w - t) * 0.5).round() + t * 0.5;
+            let radius = (w - 2.0) * 0.5;
+            // The geometric center can be partially covered on small cells.
+            assert!(corner_coverage(0.0, 0.0, radius, t) < 0.5);
+            assert_eq!(corner_coverage(-0.5, -0.5, radius, t), 0.0);
+            for edge in [center - 0.5, w - center - 0.5] {
+                for pixel in 0..width {
+                    let d = pixel as f32 + 0.5 - center;
+                    let expected = if d.abs() < t * 0.5 { 1.0 } else { 0.0 };
+                    assert_eq!(corner_coverage(edge, d, radius, t), expected);
+                    assert_eq!(corner_coverage(d, edge, radius, t), expected);
+                }
             }
         }
     }
-
-    // Connection stubs to ensure no gaps with adjacent cells
-    match ch {
-        '╭' => {
-            // Horizontal stub: from line_cx to right edge
-            tr.push_rect(line_cx, rect_y, right - line_cx, t, fg, atlas);
-            // Vertical stub: from line_cy to bottom edge
-            tr.push_rect(rect_x, line_cy, t, bottom - line_cy, fg, atlas);
-        }
-        '╮' => {
-            // Horizontal stub: from left edge to line_cx
-            tr.push_rect(left, rect_y, line_cx - left, t, fg, atlas);
-            // Vertical stub: from line_cy to bottom edge
-            tr.push_rect(rect_x, line_cy, t, bottom - line_cy, fg, atlas);
-        }
-        '╯' => {
-            // Horizontal stub: from left edge to line_cx
-            tr.push_rect(left, rect_y, line_cx - left, t, fg, atlas);
-            // Vertical stub: from top edge to line_cy
-            tr.push_rect(rect_x, top, t, line_cy - top, fg, atlas);
-        }
-        '╰' => {
-            // Horizontal stub: from line_cx to right edge
-            tr.push_rect(line_cx, rect_y, right - line_cx, t, fg, atlas);
-            // Vertical stub: from top edge to line_cy
-            tr.push_rect(rect_x, top, t, line_cy - top, fg, atlas);
-        }
-        _ => {}
-    }
-
-    true
 }
 
 /// Compute pane-relative pixel coordinates for SGR-Pixels mode (1016).
@@ -2548,6 +2549,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     let mut frame_layout = Vec::new();
+    let mut mixed_bg_rows = Vec::new();
     let mut previous_background = None;
 
     let mut ime_states = std::collections::HashMap::<pane::PaneId, input::ime::PaneIme>::new();
@@ -5267,6 +5269,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             Vec::new()
         };
 
+        // Reuse the background pass to gate glyph splitting on rows with
+        // actual color changes, including ANSI colors and inverse video.
+        mixed_bg_rows.clear();
+        mixed_bg_rows.resize(grid.rows(), false);
         // Combine consecutive cells with same background into single rectangles
         for row in 0..grid.rows() {
             // Skip non-dirty rows when partial rendering is enabled
@@ -5301,7 +5307,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // These characters have transparent/curved regions where rectangular backgrounds
                 // would show through, causing visual artifacts (vertical lines)
                 let first_ch = cell.grapheme.chars().next().unwrap_or(' ');
-                let is_transition = is_transition_char(first_ch);
+                let is_transition = is_transition_char(first_ch)
+                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
 
                 // For transition characters: flush current run and skip this cell
                 // The background will be handled specially in Pass 2
@@ -5375,6 +5382,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Continue the run
                         continue;
                     } else {
+                        mixed_bg_rows[row] = true;
                         // Flush previous run
                         if run_color[3] > 0.0 {
                             // Use floor/ceil to ensure pixel-aligned rectangles without gaps
@@ -5493,6 +5501,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 &[][..]
             };
             let current_match_idx = if is_active { term.current_search_match() } else { None };
+
+            let split_backgrounds = mixed_bg_rows[row] || !row_search_matches.is_empty();
 
             // Build shaped glyph map for this row (ligature detection)
             // Only shape when not scrolling back (scroll_offset == 0)
@@ -5731,7 +5741,39 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
-            // Character-based rendering (FreeType LCD mode) + overline/strikethrough
+            // Match the selection and search colors already painted behind the text.
+            let highlighted_bg = |col: usize, mut bg_rgba: [f32; 4]| {
+                // Selection highlight - LCD compositing uses same blend as Pass 1
+                if let Some((sel_start, sel_end)) = row_selection {
+                    if col >= sel_start && col < sel_end {
+                        let a = selection_alpha;
+                        bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);
+                        bg_rgba[1] = selection_color[1] * a + bg_rgba[1] * (1.0 - a);
+                        bg_rgba[2] = selection_color[2] * a + bg_rgba[2] * (1.0 - a);
+                    }
+                }
+                // Search highlight - blend in sRGB space to match GPU blending
+                if !row_search_matches.is_empty() {
+                    for &(start_col, end_col, match_idx) in row_search_matches {
+                        if col >= start_col && col < end_col.min(grid.cols()) {
+                            let is_current = current_match_idx == Some(match_idx);
+                            let hl_color = if is_current {
+                                [1.0, 0.6, 0.0, 0.5] // Orange
+                            } else {
+                                [1.0, 1.0, 0.0, 0.3] // Yellow
+                            };
+                            let a = hl_color[3];
+                            // Blend in sRGB space (matches GPU's default blend mode)
+                            bg_rgba[0] = hl_color[0] * a + bg_rgba[0] * (1.0 - a);
+                            bg_rgba[1] = hl_color[1] * a + bg_rgba[1] * (1.0 - a);
+                            bg_rgba[2] = hl_color[2] * a + bg_rgba[2] * (1.0 - a);
+                            break;
+                        }
+                    }
+                }
+                [bg_rgba[0], bg_rgba[1], bg_rgba[2]]
+            };
+
             // Combined into single loop to reduce grid traversals
             // Track ligature continuation columns to skip glyph drawing
             let mut ligature_skip_until: usize = 0;
@@ -5740,6 +5782,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for col in first_col..glyph_cols {
                 let cell = term.display_cell(row, col);
                 if cell.width == 0 {
+                    continue;
+                }
+
+                // SGR 8 leaves only the background, including under a
+                // selection or search tint. Do not paint a glyph mask.
+                if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
                     continue;
                 }
 
@@ -5761,9 +5809,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
 
                 // Overline rendering (CSI 53 m) — skip if HIDDEN
-                if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE)
-                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
-                {
+                if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
                     let mut fg = if is_inverse {
                         effective_bg(&cell.bg)
                     } else {
@@ -5780,34 +5826,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let grapheme = &cell.grapheme;
                 let first_ch = grapheme.chars().next().unwrap_or(' ');
 
-                // Box-drawing characters: draw programmatically for pixel-perfect alignment
-                if ('─'..='╿').contains(&first_ch) {
-                    let mut fg = if is_inverse {
-                        effective_bg(&cell.bg)
-                    } else {
-                        effective_fg(&cell.fg)
-                    };
-                    if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
-                        let bg = if is_inverse {
-                            effective_fg(&cell.fg)
-                        } else {
-                            effective_bg(&cell.bg)
-                        };
-                        fg = bg;
-                    }
-                    if draw_box_drawing(
-                        first_ch,
-                        x,
-                        y,
-                        cell_w,
-                        cell_h,
-                        fg,
-                        &glyph_atlas,
-                        &mut text_renderer,
-                    ) {
-                        continue;
-                    }
-                }
                 // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
                 if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
                     let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
@@ -5849,52 +5867,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
                     }
 
-                    // Calculate final background color (needed for LCD subpixel compositing)
-                    // Composite in order: cell BG -> selection highlight -> search highlight
-                    // Blend in linear space to match shader
-                    let mut bg_rgba = if is_inverse {
+                    let bg_rgba = if is_inverse {
                         effective_fg(&cell.fg)
                     } else {
                         effective_bg(&cell.bg)
                     };
 
-                    // HIDDEN (SGR 8): make text invisible by setting fg = bg
-                    if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
-                        fg = bg_rgba;
-                    }
-
-                    // Selection highlight - LCD compositing uses same blend as Pass 1
-                    if let Some((sel_start, sel_end)) = row_selection {
-                        if col >= sel_start && col < sel_end {
-                            let a = selection_alpha;
-                            bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);
-                            bg_rgba[1] = selection_color[1] * a + bg_rgba[1] * (1.0 - a);
-                            bg_rgba[2] = selection_color[2] * a + bg_rgba[2] * (1.0 - a);
-                        }
-                    }
-
-                    // Search highlight - blend in sRGB space to match GPU blending
-                    if term.search.is_some() {
-                        for &(start_col, end_col, match_idx) in row_search_matches {
-                            if col >= start_col && col < end_col.min(grid.cols()) {
-                                let is_current = current_match_idx == Some(match_idx);
-                                let hl_color = if is_current {
-                                    [1.0, 0.6, 0.0, 0.5] // Orange
-                                } else {
-                                    [1.0, 1.0, 0.0, 0.3] // Yellow
-                                };
-                                let a = hl_color[3];
-                                // Blend in sRGB space (matches GPU's default blend mode)
-                                bg_rgba[0] = hl_color[0] * a + bg_rgba[0] * (1.0 - a);
-                                bg_rgba[1] = hl_color[1] * a + bg_rgba[1] * (1.0 - a);
-                                bg_rgba[2] = hl_color[2] * a + bg_rgba[2] * (1.0 - a);
-                                break;
-                            }
-                        }
-                    }
-
-                    let bg = [bg_rgba[0], bg_rgba[1], bg_rgba[2]];
+                    let bg = highlighted_bg(col, bg_rgba);
                     let first_char = cell.ch();
+
+                    // Use the final cell background for antialiased corners.
+                    if ('─'..='╿').contains(&first_char)
+                        && draw_box_drawing(
+                            first_char, x, y, cell_w, cell_h, fg, bg,
+                            &glyph_atlas, &mut text_renderer,
+                        )
+                    {
+                        continue;
+                    }
 
                     // Half-block and Powerline characters: draw as pixel-perfect rectangles
                     // This prevents visible lines caused by font glyph antialiasing
@@ -6455,21 +6445,33 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     if !emoji_drawn {
-                        // Determine font style from cell attributes
-                        let font_style = match (
-                            cell.attrs.contains(terminal::grid::CellAttrs::BOLD),
-                            cell.attrs.contains(terminal::grid::CellAttrs::ITALIC),
-                        ) {
-                            (true, true) => font::lcd_atlas::FontStyle::BoldItalic,
-                            (true, false) => font::lcd_atlas::FontStyle::Bold,
-                            (false, true) => font::lcd_atlas::FontStyle::Italic,
-                            (false, false) => font::lcd_atlas::FontStyle::Regular,
-                        };
-
+                        let font_style = cell_font_style(cell.attrs);
                         let baseline_y = (y + ascent).round();
 
                         let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
+                        if matches!(cp, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
+                            && cell.width == 1 && grapheme.len() == first_char.len_utf8()
+                            && matches!(font_style, font::lcd_atlas::FontStyle::Regular)
+                        {
+                            let boundary = |start: usize, end: usize| {
+                                start == col + 1 || end == col + 1
+                            };
+                            let spare = col + 1 < max_cols
+                                && icon_has_space(cell, term.display_cell(row, col + 1))
+                                && !row_selection.is_some_and(|(s, e)| boundary(s, e))
+                                && !row_search_matches.iter().any(|&(s, e, _)| boundary(s, e));
+                            if !spare {
+                                if let Some(icon) = glyph_atlas.fitted_icon(first_char) {
+                                    text_renderer.push_glyph_with_info(
+                                        &icon, x, baseline_y, fg, bg, lcd_mix,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let glyph_start = text_renderer.instance_count();
                         // Try ligature rendering via shaped glyph map
                         let mut ligature_drawn = false;
                         if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
@@ -6517,14 +6519,32 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 );
                             }
                         }
+
+                        // LCD quads include their own background. Follow the
+                        // destination cell for ink crossing a highlight edge.
+                        if split_backgrounds && cell.width == 1 {
+                            text_renderer.split_cell_glyph(
+                                glyph_start, margin_x, cell_w, max_cols, |dst| {
+                                    if dst == col {
+                                        return (bg, lcd_mix);
+                                    }
+                                    let other = term.display_cell(row, dst);
+                                    let base = if other.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                                        effective_fg(&other.fg)
+                                    } else {
+                                        effective_bg(&other.bg)
+                                    };
+                                    let color = highlighted_bg(dst, base);
+                                    let mix = lcd_mix_for(luma(0, &fg), luma(1, &color), color);
+                                    (color, mix)
+                                },
+                            );
+                        }
                     }
                 }
 
                 // Strikethrough rendering (CSI 9 m) — drawn after glyphs so line is visible on top
-                // Skip if HIDDEN (text is invisible, strikethrough should be too)
-                if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE)
-                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
-                {
+                if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE) {
                     let mut strike_fg = if is_inverse {
                         effective_bg(&cell.bg)
                     } else {
@@ -7808,8 +7828,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 );
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
                             } else if preedit_caret.is_none() && !hidden {
-                                let ch = cell.grapheme.chars().next().unwrap_or(' ');
-                                if ch != ' ' {
+                                let neighbor_italic = |col| grid.cell(cursor_row, col).attrs
+                                    .contains(terminal::grid::CellAttrs::ITALIC);
+                                if cell.ch() != ' '
+                                    || (cursor_col > 0 && neighbor_italic(cursor_col - 1))
+                                    || (cursor_col + 1 < grid.cols() && neighbor_italic(cursor_col + 1))
+                                {
                                     // Choose text color based on cursor luminance (black for light cursor, white for dark)
                                     // Prefer original cell foreground; if contrast is too low, invert to cell_bg
                                     let cell_fg = if is_inverse {
@@ -7830,16 +7854,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                         [cell_fg[0], cell_fg[1], cell_fg[2], 1.0]
                                     };
                                     let baseline_y = (cursor_y + glyph_atlas.ascent).round();
-                                    glyph_atlas.ensure_glyph(ch);
-                                    // Use lcd_disable=1.0 to avoid LCD artifacts on cursor
-                                    text_renderer.push_char_with_bg(
-                                        ch,
-                                        cursor_x,
-                                        baseline_y,
-                                        text_color,
-                                        cursor_bg,
-                                        1.0,
-                                        &glyph_atlas,
+                                    // Replay the masks used by the text pass, including a
+                                    // contextual glyph anchored in another column. The
+                                    // scissor below clips the result to the cursor block.
+                                    let shaped = text_shaper.as_mut()
+                                        .filter(|_| cell.width == 1 && cell.ch() != ' ')
+                                        .map(|shaper| shaper.shape_line(grid, cursor_row));
+                                    draw_block_text(
+                                        &mut text_renderer, &glyph_atlas, grid, shaped,
+                                        BlockText {
+                                            row: cursor_row, cursor: cursor_col, x: cursor_x,
+                                            baseline: baseline_y, width: block_w, fg: text_color,
+                                            bg: cursor_bg, blink_visible: text_blink_visible,
+                                        },
                                     );
 
                                     // Clip glyph to cursor cell to avoid bleeding outside the block

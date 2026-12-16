@@ -252,7 +252,7 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     elif case in ("wheel", "touchpad"):
         display("scrollback\r\n" + "scrolling\r\n"*36 + "bottom")
     elif case == "mouse":
-        display("dragtext here\r\nPaste > ")
+        display("dragtext here       \033[8mX\033[0m\r\nPaste > ")
     elif case == "split-load":
         Path("split-active").touch()
         display("leftpane > ")

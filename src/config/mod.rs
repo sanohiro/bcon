@@ -525,7 +525,7 @@ impl Default for FontConfig {
             emoji: String::new(),
             size: 16.0,
             render_mode: "lcd".to_string(), // LCD subpixel rendering (high quality)
-            lcd_filter: "default".to_string(), // Sharp (less blur than light)
+            lcd_filter: "default".to_string(), // Balanced five-tap filter
             lcd_weights: None,
             lcd_subpixel: "rgb".to_string(),  // For common panels
             lcd_gamma: LCD_DEFAULT_GAMMA,      // Thinner/tighter look (iTerm2-like)
@@ -1323,7 +1323,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # These are the built-in defaults - only uncomment if you need to change them.
 #
 # render_mode = "lcd"           # "lcd" (high quality) or "grayscale"
-# lcd_filter = "default"        # Sharp (less blurry than light)
+# lcd_filter = "default"        # Balanced five-tap filter, or "light" for a sharper three-tap filter
 # lcd_subpixel = "rgb"          # Adjust to match your panel
 # lcd_gamma = 1.15              # Thinner/tighter appearance (1.0-1.25)
 # lcd_stem_darkening = 0.0      # Disabled recommended (for sharpness)
