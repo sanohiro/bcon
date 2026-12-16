@@ -283,7 +283,9 @@ pub struct DisplayOutputConfig {
     /// When true, automatically switch display on hotplug connect
     pub auto_switch: bool,
     /// Physical DRM mode: auto, current, preferred, WIDTHxHEIGHT or WIDTHxHEIGHT@HZ.
-    pub resolution: String,
+    /// Leave unset until we know whether this is a login console.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
     /// Display rotation in clockwise degrees: 0, 90, 180, or 270
     /// Useful for tablets and portrait monitors where the panel reports
     /// a fixed native orientation different from how the user holds it.
@@ -298,7 +300,7 @@ impl Default for DisplayOutputConfig {
             outputs: Default::default(),
             prefer_external: true,
             auto_switch: true,
-            resolution: "auto".into(),
+            resolution: None,
             rotation: 0,
         }
     }
@@ -1431,7 +1433,8 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # [display]
 # prefer_external = true    # Prefer external monitors (HDMI/DP) over internal (eDP)
 # auto_switch = true        # Auto-switch to external monitor on hotplug connect
-# resolution = "auto"       # Keep the current mode unless the preferred mode has more pixels.
+# Manual launches default to "current". The bcon@.service login console defaults to "auto".
+# resolution = "auto"       # Use the preferred mode if it has more pixels than the current mode.
 #                           # Or "current", "preferred", "1920x1080", "1920x1080@60".
 #                           # Use physical dimensions before rotation. Restart to apply.
 # rotation = 0              # Display rotation in clockwise degrees: 0, 90, 180, 270
@@ -1997,6 +2000,21 @@ lcd_weights = [10, 20, 30, 40, 50]
     }
 
     #[test]
+    fn layered_resolution_distinguishes_omission_from_explicit_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.toml");
+        let user = dir.path().join("user.toml");
+        let load = || Config::load_layered_from_paths(&system, Some(&user)).display.resolution;
+        std::fs::write(&system, Config::default_template()).unwrap();
+        std::fs::write(&user, "[display]\nrotation = 90").unwrap();
+        assert_eq!(load(), None);
+        std::fs::write(&system, "[display]\nresolution = \"auto\"").unwrap();
+        assert_eq!(load().as_deref(), Some("auto"));
+        std::fs::write(&user, "[display]\nresolution = \"current\"").unwrap();
+        assert_eq!(load().as_deref(), Some("current"));
+    }
+
+    #[test]
     fn display_profiles_merge_individual_fields() {
         let dir = tempfile::tempdir().unwrap();
         let system = dir.path().join("system.toml");
@@ -2202,7 +2220,7 @@ resolution = "auto"
             default.terminal.scrollback_lines
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
-        assert_eq!(parsed.display.resolution, "auto");
+        assert_eq!(parsed.display.resolution, None);
     }
 
     #[test]
@@ -2214,7 +2232,7 @@ resolution = "auto"
         let config: Config = toml::from_str("[font]\nrender_mode = \"lcd\"").unwrap();
         assert_eq!(config.font.render_mode, "lcd");
         assert_eq!(config.font.size, 16.0);
-        assert_eq!(config.display.resolution, "auto");
+        assert_eq!(config.display.resolution, None);
     }
 
     #[test]
@@ -2234,10 +2252,10 @@ resolution = "auto"
     #[test]
     fn display_resolution_is_optional_and_independent_of_rotation() {
         let old: Config = toml::from_str("[display]\nrotation = 90").unwrap();
-        assert_eq!(old.display.resolution, "auto");
+        assert_eq!(old.display.resolution, None);
         let new: Config =
             toml::from_str("[display]\nrotation = 90\nresolution = \"1920x1080@60\"").unwrap();
-        assert_eq!(new.display.resolution, "1920x1080@60");
+        assert_eq!(new.display.resolution.as_deref(), Some("1920x1080@60"));
         assert_eq!(new.display.normalized_rotation(), 90);
     }
 

@@ -107,9 +107,16 @@ fn valid_selector(s: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DisplayStartup {
+    Manual,
+    LoginConsole,
+    Safe,
+}
+
 pub struct Profiles {
     pub settings: DisplayOutputConfig,
-    pub safe: bool,
+    startup: DisplayStartup,
     ids: HashMap<Handle, Result<String, &'static str>>,
     duplicates: HashSet<String>,
     pub history: HashMap<Handle, Mode>,
@@ -126,7 +133,11 @@ pub struct Selection<'a> {
 }
 
 impl Profiles {
-    pub fn new(settings: &DisplayOutputConfig, safe: bool, snapshot: &[ConnectorSnapshot]) -> Self {
+    pub fn new(
+        settings: &DisplayOutputConfig,
+        startup: DisplayStartup,
+        snapshot: &[ConnectorSnapshot],
+    ) -> Self {
         let mut settings = settings.clone();
         settings.rotation = settings.normalized_rotation();
         settings.outputs.retain(|selector, p| {
@@ -150,7 +161,7 @@ impl Profiles {
         }
         let mut profiles = Self {
             settings,
-            safe,
+            startup,
             ids: HashMap::new(),
             duplicates: HashSet::new(),
             history: HashMap::new(),
@@ -226,12 +237,17 @@ impl Profiles {
 
     fn resolve(&self, h: Handle, name: &str) -> Selection<'_> {
         let id = self.ids.get(&h).and_then(|r| r.as_deref().ok());
+        let (resolution, resolution_source) = match self.settings.resolution.as_deref() {
+            Some(mode) => (mode, "common"),
+            None if self.startup == DisplayStartup::LoginConsole => ("auto", "login default"),
+            None => ("current", "manual default"),
+        };
         let mut choice = Selection {
-            resolution: &self.settings.resolution,
+            resolution,
             rotation: self.settings.rotation,
-            resolution_source: "common",
+            resolution_source,
             rotation_source: "common",
-            primary: !self.safe
+            primary: self.startup != DisplayStartup::Safe
                 && self
                     .settings
                     .primary
@@ -250,7 +266,7 @@ impl Profiles {
                 }
             }
         }
-        if self.safe {
+        if self.startup == DisplayStartup::Safe {
             choice.resolution = "current";
             choice.resolution_source = "safe mode";
         }
@@ -310,7 +326,7 @@ impl Profiles {
     pub fn startup(&self, device: &Device) -> Result<DisplayConfig> {
         let mut connected = device.get_connected_connectors();
         connected.sort_by_key(|(_, c)| {
-            if self.safe
+            if self.startup == DisplayStartup::Safe
                 && device
                     .find_crtc_for_connector(c)
                     .is_ok_and(|(_, m)| m.is_some())
@@ -500,6 +516,35 @@ mod tests {
     }
 
     #[test]
+    fn only_unconfigured_outputs_use_the_launch_default() {
+        let screen = screen(1, 77);
+        let snapshot = std::slice::from_ref(&screen);
+        let current = mode(1024, 768);
+        let preferred = mode(1488, 930);
+        let selected = |settings: &DisplayOutputConfig, startup| {
+            let profiles = Profiles::new(settings, startup, snapshot);
+            let request = profiles.resolve(screen.handle, &screen.port).resolution;
+            select_mode(request, Some(current), &[preferred, current]).unwrap()
+        };
+        let mut cfg = DisplayOutputConfig::default();
+        assert_eq!(selected(&cfg, DisplayStartup::Manual), current);
+        assert_eq!(selected(&cfg, DisplayStartup::LoginConsole), preferred);
+
+        cfg.resolution = Some("auto".into());
+        assert_eq!(selected(&cfg, DisplayStartup::Manual), preferred);
+        cfg.resolution = Some("current".into());
+        assert_eq!(selected(&cfg, DisplayStartup::LoginConsole), current);
+
+        cfg.outputs.insert(screen.port.clone(), OutputProfile {
+            resolution: Some("1488x930".into()),
+            rotation: None,
+        });
+        assert_eq!(selected(&cfg, DisplayStartup::Manual), preferred);
+        assert_eq!(selected(&cfg, DisplayStartup::LoginConsole), preferred);
+        assert_eq!(selected(&cfg, DisplayStartup::Safe), current);
+    }
+
+    #[test]
     fn monitor_follows_port_changes_and_duplicates_fall_back() {
         let a = screen(1, 77);
         let b = screen(2, 77);
@@ -523,13 +568,13 @@ mod tests {
                 rotation: Some(0),
             },
         );
-        let mut p = Profiles::new(&cfg, false, std::slice::from_ref(&a));
+        let mut p = Profiles::new(&cfg, DisplayStartup::Manual, std::slice::from_ref(&a));
         let choice = p.resolve(a.handle, &a.port);
         assert!(choice.primary);
         assert_eq!((choice.resolution, choice.rotation), ("1920x1080", 0));
         p.identify(std::slice::from_ref(&b));
         let choice = p.resolve(b.handle, &b.port);
-        assert_eq!((choice.resolution, choice.rotation), ("auto", 0));
+        assert_eq!((choice.resolution, choice.rotation), ("current", 0));
         assert!(choice.primary);
         let changed = p.update(&[a.clone(), b.clone()], &ConnectorChanges::default());
         assert!(changed.contains(&b.handle));
@@ -545,7 +590,7 @@ mod tests {
         let b = screen(2, 78);
         let forced = mode(1920, 1080);
         let preferred = mode(1280, 800);
-        let mut p = Profiles::new(&Default::default(), false, &[a.clone(), b.clone()]);
+        let mut p = Profiles::new(&Default::default(), DisplayStartup::Manual, &[a.clone(), b.clone()]);
         p.history.insert(a.handle, forced);
         for key in ["auto", "current"] {
             assert_eq!(
@@ -592,7 +637,7 @@ mod tests {
         for prior in [screen(2, 7), delayed, empty] {
             let old = [a.clone(), prior];
             let new = [a.clone(), available.clone()];
-            let mut profiles = Profiles::new(&cfg, false, &old);
+            let mut profiles = Profiles::new(&cfg, DisplayStartup::Manual, &old);
             let changes = super::super::hotplug::detect_changes(&old, &new);
             profiles.update(&new, &changes);
             assert_eq!(
@@ -600,7 +645,7 @@ mod tests {
                 Some(b.handle)
             );
         }
-        let profiles = Profiles::new(&cfg, false, &now);
+        let profiles = Profiles::new(&cfg, DisplayStartup::Manual, &now);
         let changes = ConnectorChanges {
             mode_changed: vec![b.handle],
             ..Default::default()
@@ -625,7 +670,7 @@ mod tests {
             connected: vec![b.clone()],
             ..Default::default()
         };
-        let p = Profiles::new(&cfg, false, &all);
+        let p = Profiles::new(&cfg, DisplayStartup::Manual, &all);
         assert_eq!(
             p.newly_preferred(a.handle, &all, &[], &changes),
             Some(b.handle)
@@ -635,7 +680,7 @@ mod tests {
             None
         );
         assert_eq!(
-            Profiles::new(&cfg, true, &all).newly_preferred(a.handle, &all, &[], &changes),
+            Profiles::new(&cfg, DisplayStartup::Safe, &all).newly_preferred(a.handle, &all, &[], &changes),
             None
         );
     }

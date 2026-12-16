@@ -84,7 +84,7 @@ speed = 1.0                  # Cursor speed multiplier (default: 1.0)
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal
 auto_switch = true           # Switch when a higher-priority monitor connects
-resolution = "auto"          # Physical mode before rotation
+# resolution = "1920x1080"   # Optional. Specify physical dimensions before rotation.
 rotation = 0                 # Clockwise degrees: 0, 90, 180, or 270; restart to apply
 
 [drm]
@@ -115,9 +115,12 @@ Restart bcon after changing resolution or rotation. For `bcon@tty2.service`, edi
 
 ### Display resolution
 
-The default `resolution = "auto"` chooses whichever of the current and preferred resolutions has more pixels. For example, if the monitor prefers 1280×800 and Linux has already applied `video=1920x1080`, bcon keeps 1920×1080. If Linux starts at 1024×768, bcon switches to 1280×800.
+If you omit `resolution`, the default depends on how you start bcon.
 
-A virtual machine may resize its window when the guest changes resolution. To keep the active resolution at startup, set `resolution = "current"` in `[display]`.
+- **Manual launch** (`bcon` or `sudo bcon`) uses `current`. It keeps the active resolution, which helps prevent a virtual machine window from resizing.
+- **Login service** (such as `bcon@tty2.service`) uses `auto`. It switches to the monitor’s preferred resolution only if it has more pixels than the current one.
+
+An explicit setting takes precedence. For example, set `resolution = "auto"` in `[display]` to use automatic selection even when launching manually.
 
 ### Display rotation
 

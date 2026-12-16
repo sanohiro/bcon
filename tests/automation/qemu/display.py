@@ -35,6 +35,7 @@ def check(guest):
 
     original = guest.frame().size
     assert original == (1280, 800), original
+    guest.shell("grep -Fq 'Selected Virtual-1 (current, rotation' bcon.log")
     pid = terminal(guest)
     grid = dimensions(guest, pid)
     for letter in "prs":
@@ -153,6 +154,7 @@ def login_without_monitor(guest):
     wait_for("no monitor", lambda: "Waiting for a monitor" in journal(), 10)
     guest.shell("echo detect | sudo tee /sys/class/drm/card0-Virtual-1/status && sudo chvt 3")
     wait_for("login startup", lambda: "Phase 1 complete (display active)" in journal(), 15)
+    assert "Selected Virtual-1 (auto, rotation" in journal()
     guest.expect("login", lambda im: im.crop((8, 68, 160, 85)).getbbox() is not None)
     guest.shell("sudo systemctl stop bcon-test")
     print("PASS login boot without display and reattach", flush=True)

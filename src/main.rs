@@ -33,6 +33,7 @@ mod screenshot;
 mod utils;
 
 use anyhow::{anyhow, Context, Result};
+use drm::profiles::DisplayStartup;
 use glow::HasContext;
 use log::{info, trace, warn};
 use std::time::{Duration, Instant};
@@ -1572,7 +1573,15 @@ fn main() -> Result<()> {
     // Load config file
     let mut cfg = config::Config::load();
 
+    let persistent_login = is_root && std::env::var_os("BCON_LOGIN_CONSOLE").as_deref() == Some("1".as_ref());
     let safe_start = args.iter().any(|a| a == "--safe-mode");
+    let display_startup = if safe_start {
+        DisplayStartup::Safe
+    } else if persistent_login {
+        DisplayStartup::LoginConsole
+    } else {
+        DisplayStartup::Manual
+    };
     if args.iter().any(|a| a == "--list-modes") {
         let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
             find_drm_device(safe_start)?
@@ -1581,7 +1590,7 @@ fn main() -> Result<()> {
         };
         let device = drm::Device::open(path)?;
         let snapshot = drm::hotplug::snapshot_connectors(&device)?;
-        drm::profiles::Profiles::new(&cfg.display, safe_start, &snapshot).list(&device, &snapshot);
+        drm::profiles::Profiles::new(&cfg.display, display_startup, &snapshot).list(&device, &snapshot);
         return Ok(());
     }
 
@@ -1701,7 +1710,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Backend: use_seatd={}", use_seatd);
     // A login service can start before a monitor is connected. Wait in
     // text mode, before claiming the VT or starting a login process.
-    if is_root && !use_seatd && std::env::var_os("BCON_LOGIN_CONSOLE").as_deref() == Some("1".as_ref()) {
+    if persistent_login && !use_seatd {
         let mut delay = Duration::from_millis(250);
         loop {
             let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
@@ -1867,7 +1876,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     startup.mark("connectors");
     // Detect display configuration (prefer external monitors if configured)
-    let mut profiles = drm::profiles::Profiles::new(&cfg.display, safe_start, &last_connector_snapshot);
+    let mut profiles = drm::profiles::Profiles::new(&cfg.display, display_startup, &last_connector_snapshot);
     let mut display_config = profiles.startup(&drm_device)
         .context("Failed to detect display configuration")?;
 
@@ -2439,7 +2448,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut prev_tab_bar_visible = false;
 
     configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
-    let persistent_login = is_root && std::env::var_os("BCON_LOGIN_CONSOLE").as_deref() == Some("1".as_ref());
     let mut next_login = Instant::now();
 
     // Display /etc/issue (like getty does) if running as root on a VT.
