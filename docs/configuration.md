@@ -6,22 +6,23 @@ English | **[Japanese](configuration.ja.md)**
 
 | How you start bcon | File to edit |
 |---|---|
-| Bundled systemd service | `/etc/bcon/config.toml` (system settings) |
-| Running `bcon` yourself | `~/.config/bcon/config.toml` (user settings) |
+| Run `bcon` as a regular user | `~/.config/bcon/config.toml` |
+| Bundled systemd service | `/etc/bcon/config.toml` |
 
-Priority is **user settings → system settings → built-in defaults**. Only specify what you want to change.
-The bundled service uses root’s user settings.
+When you start bcon yourself, the priority is **user settings → system settings → built-in defaults**. The bundled service runs as root, so it does not read the signed-in user’s config.
 
 ## Generating a Config File: `--init-config`
 
-- Run `sudo bcon --init-config=system` to create the system configuration.
-- Run `bcon --init-config=user` to create your user configuration.
+The user and system files are separate, so you can create them in either order. bcon asks before overwriting an existing file.
 
-bcon asks before overwriting an existing file.
+| Example | User config | System config |
+|---|---|---|
+| Default | `bcon --init-config=user` | `sudo bcon --init-config=system` |
+| [Japanese input](installation.md#japanese-input) | `bcon --init-config=user,jp` | `sudo bcon --init-config=system,jp` |
+| Vim | `bcon --init-config=user,vim` | `sudo bcon --init-config=system,vim` |
+| Emacs + Japanese input | `bcon --init-config=user,emacs,jp` | `sudo bcon --init-config=system,emacs,jp` |
 
 ## Available Presets
-
-Append presets to the command. For example, run `sudo bcon --init-config=system,vim,jp` for system-wide Vim shortcuts and Japanese input.
 
 | Preset | Description |
 |---|---|

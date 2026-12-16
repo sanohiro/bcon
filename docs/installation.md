@@ -2,9 +2,23 @@
 
 English | **[Japanese](installation.ja.md)**
 
+<a name="start-bcon"></a>
+
+## Quick Start
+
+After [installation](#supported-systems), we recommend running bcon **as a regular user (rootless)** on a local Linux text console.
+
+```bash
+bcon
+```
+
+Type `exit` to quit.
+
+[User settings](#user-config) · [Start automatically after login](#autostart) · [Use bcon at the login prompt (systemd)](#systemd)
+
 ## Supported Systems
 
-Open your distribution below. These examples start with a minimal installation and a local Linux console with DRM/KMS. The commands also work on desktops.
+You need a local Linux console with DRM/KMS. Once you install bcon for your distribution, [try it](#quick-start) without a config file.
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -32,7 +46,7 @@ sudo apt install fonts-noto-color-emoji
 sudo apt install fonts-noto-cjk
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
@@ -92,17 +106,10 @@ sudo pacman -S --needed ttf-dejavu-nerd
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
-```
-
-For the systemd login console, run `sudoedit /etc/bcon/config.toml` to enable Japanese input. If the file has no `[terminal]` section, append these two lines. If it already has one, set `ime = true` in that section.
-
-```toml
-[terminal]
-ime = true
 ```
 
 <details>
@@ -144,7 +151,7 @@ sudo dnf install google-noto-color-emoji-fonts
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```bash
 sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
@@ -181,7 +188,7 @@ sudo zypper install google-noto-coloremoji-fonts
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
-**Optional** · For Japanese input, install the following packages and [configure Fcitx5](#japanese-input).
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 Run only the command for your version.
 
@@ -203,7 +210,7 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 
 <a name="nerd-font"></a>
 
-<details open>
+<details>
 <summary><strong>Nerd Font icons (recommended for all distributions)</strong></summary>
 
 Skip this step if you installed `ttf-dejavu-nerd` on Arch Linux.
@@ -224,12 +231,36 @@ Paste the entire block into Bash or `sh` as a regular user. It uses `sudo` to in
 
 </details>
 
+## Optional configuration
+
+<a name="user-config"></a>
+
+### Create a user config
+
+To customize keybindings or enable Japanese input, choose one command to create `~/.config/bcon/config.toml`.
+
+| Example | Command |
+|---|---|
+| Default | `bcon --init-config=user` |
+| [Japanese input](#japanese-input) | `bcon --init-config=user,jp` |
+| Vim keybindings | `bcon --init-config=user,vim` |
+| Emacs keybindings + Japanese input | `bcon --init-config=user,emacs,jp` |
+
+[Available presets](configuration.md#available-presets) · [Keybindings](keybinds.md)
+
 <a name="japanese-input"></a>
 
 <details>
-<summary><strong>Configure Japanese input (optional, all distributions)</strong></summary>
+<summary><strong>Set up Japanese input with Fcitx5</strong></summary>
 
-When creating a bcon configuration, append `,jp` to the preset in the startup instructions. Use `sudo bcon --init-config=system,jp` for the login console or `bcon --init-config=user,jp` for per-user startup. If a configuration already exists, including the one shipped by the AUR package, set `ime = true` under `[terminal]` in that file.
+Install the Japanese input packages for your distribution and choose a [user config](#user-config) with `,jp`. For a new systemd config, use `sudo bcon --init-config=system,jp`.
+
+If you already have a [config file](configuration.md#config-file-locations), set `ime = true` under `[terminal]`. To edit a system config such as the one shipped by the Arch Linux AUR package, run `sudoedit /etc/bcon/config.toml`. If the section is missing, append these lines.
+
+```toml
+[terminal]
+ime = true
+```
 
 For a fresh Fcitx5 profile, run the following as the login user before starting Fcitx5. Choose `anthy` on Leap 16.0 and `mozc` elsewhere. Change both occurrences of `us` for another keyboard layout. If a profile already exists, add the engine to its active group.
 
@@ -273,51 +304,50 @@ EOF
 
 </details>
 
-## Start bcon
+## Startup options
 
-For details on the settings used below, see the [`--init-config` options](configuration.md#generating-a-config-file---init-config), [available presets](configuration.md#available-presets), and [keybindings](keybinds.md).
+<a name="autostart"></a>
 
-### What is a virtual console?
+<details>
+<summary><strong>Start automatically after login (rootless)</strong></summary>
 
-A virtual console is an independent Linux workspace you can switch to on the same monitor.
+`tty2` is just an example. Choose the number of the [virtual console](#what-is-a-virtual-console) where you want bcon to start. The `tty` check prevents bcon from starting when you log in over SSH or on another console.
 
-When started by systemd, bcon uses one virtual console. This guide uses `tty2` as an example. You can choose any available console.
-
-By default, systemd starts a login prompt when you switch to an unused console from `tty1` through `tty6`. Your desktop also runs on a virtual console (tty).
-
-> [!NOTE]
-> **You can use bcon alongside your desktop.**
-> Recent GNOME systems with GDM often use `tty1` for the login screen and **`tty2`** for the desktop. Run `sudo fgconsole` in a desktop terminal to check which console you’re using.
->
-> If it prints `2` and `tty3` is free, run these commands in place of step 2 below. You can leave `bcon@.service` unchanged.
->
-> ```bash
-> sudo systemctl disable getty@tty3
-> sudo systemctl enable --now bcon@tty3
-> ```
->
-> Press `Ctrl+Alt+F3` to switch to bcon and `Ctrl+Alt+F2` to return to your desktop. Use `tty3` when restoring the standard login prompt as well.
-
-<details open>
-<summary><strong>Run bcon at the login prompt (systemd, recommended)</strong></summary>
-
-On **Arch Linux**, skip to **step 2**. The AUR package already includes `/etc/bcon/config.toml`.
-
-Run these commands from another console or over SSH. Install fonts first. Japanese input requires `dbus-daemon` (included in the Arch Linux `dbus` package above).
-
-### 1. Generate the configuration file (except on Arch Linux)
+Leave `getty` enabled and add this block to the end of your shell’s login file (`~/.bash_profile` or `~/.profile` for Bash, `~/.zprofile` for Zsh).
 
 ```bash
-# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
-# Example  sudo bcon --init-config=system,vim,jp
-sudo bcon --init-config=system
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
 ```
+
+Exit bcon to log out. Remove the block to undo.
+
+</details>
+
+<a name="systemd"></a>
+
+<details>
+<summary><strong>Use bcon at the login prompt (systemd)</strong></summary>
+
+The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
+
+### 1. Create the system config (optional)
+
+Skip to step 2 to use the defaults. The service does not read the signed-in user’s settings.
+
+If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package), edit it and continue to step 2.
+
+| Example | Command |
+|---|---|
+| Default | `sudo bcon --init-config=system` |
+| Vim keybindings + [Japanese input](#japanese-input) | `sudo bcon --init-config=system,vim,jp` |
 
 ### 2. Enable automatic startup
 
-> You can use `tty1`, but we recommend avoiding it because it may conflict with the system login screen.
+> **Choose an unused virtual console.** `tty2` is only an example. Avoid `tty1` because it may conflict with the login screen.
 >
-> If `tty2` is in use, replace `tty2` in both commands below with a free console such as `tty3`.
+> If `tty2` is in use, replace it with a free console such as `tty3` in both commands below and in the restore instructions. [What is a virtual console?](#what-is-a-virtual-console)
 
 ```bash
 sudo systemctl disable getty@tty2
@@ -328,16 +358,7 @@ Do not also start bcon from your login file on the same console.
 
 ### 3. Switch to bcon
 
-Starting the service leaves your current screen in view. To switch from `tty1` to bcon on `tty2` and back, use either the shortcuts or the commands below.
-
-The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
-
-| Action | Keyboard | Command |
-|---|---|---|
-| Show bcon on tty2 | `Ctrl+Alt+F2` | `sudo chvt 2` |
-| Return to tty1 in this example | `Ctrl+Alt+F1` | `sudo chvt 1` |
-
-Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.
+Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>
@@ -356,39 +377,11 @@ The bundled service limits some administrative tasks even when you use `sudo`. F
 </details>
 
 <details>
-<summary><strong>Run bcon for your user only</strong></summary>
-
-Install your fonts before generating the configuration. Switch to a free text console (for example Ctrl+Alt+F2) and log in. Run as your regular user. Skip configuration generation if you already have a config.
-
-```bash
-# Append ,vim or ,emacs for keybindings and ,jp for Japanese input.
-# Example  bcon --init-config=user,emacs,jp
-bcon --init-config=user
-bcon
-```
-
-**Optional automatic startup after login**
-
-Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Use a free VT. Leave the system getty enabled.
-
-```bash
-if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
-    exec bcon
-fi
-```
-
-This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo.
-
-</details>
-
-<details>
-<summary><strong>Desktop login and rootless mode</strong></summary>
+<summary><strong>Choose bcon at the desktop login screen</strong></summary>
 
 If your display manager lists the packaged bcon session, select it at login.
 
-On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, use the systemd login console or launch bcon directly from a text console.
-
-To try bcon as a regular user, log in on a free text console (often Ctrl+Alt+F3 on GNOME) and run `bcon`. Leave getty enabled. No `sudo` is needed.
+On Arch Linux, the AUR 1.7.1-1 desktop session looks for `/usr/local/bin/bcon` but installs bcon in `/usr/bin`. With that version, launch bcon directly from a text console or use the systemd login console.
 
 </details>
 
@@ -415,3 +408,23 @@ cargo build --locked --release
 To try the build, log in on a free console and run `./target/release/bcon` from the repository root.
 
 </details>
+
+## What is a virtual console?
+
+Linux lets you switch between several workspaces on one monitor. Each workspace is a virtual console with a name like `tty1` or `tty2`. Your desktop occupies one of them.
+
+Both startup examples use `tty2`. Run `sudo fgconsole` in a desktop terminal to check which console your desktop uses.
+
+For example, if your desktop uses `tty2` and `tty3` is free, replace `tty2` with `tty3` in the examples.
+
+### Switching consoles
+
+The `2` in both `Ctrl+Alt+F2` and `sudo chvt 2` is the number of the console you switch to (`tty2`).
+
+| Action | Keyboard | Command |
+|---|---|---|
+| Switch to `tty1` | `Ctrl+Alt+F1` | `sudo chvt 1` |
+| Switch to `tty2` | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| Switch to `tty3` | `Ctrl+Alt+F3` | `sudo chvt 3` |
+
+Switching away keeps your bcon session running. Running `chvt` over SSH switches the screen on the remote machine.

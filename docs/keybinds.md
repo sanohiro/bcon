@@ -32,7 +32,7 @@ English | **[Japanese](keybinds.ja.md)**
 
 ## Virtual consoles
 
-Hold `Ctrl+Alt` and press `F1` through `F12` to switch to the corresponding console. For `bcon@tty2`, press `Ctrl+Alt+F2`. [How to return to your previous screen or switch by command](installation.md#3-switch-to-bcon)
+Hold `Ctrl+Alt` and press `F1` through `F12` to switch to the corresponding console. For `bcon@tty2`, press `Ctrl+Alt+F2`. [How to return to your previous screen or switch by command](installation.md#switching-consoles)
 
 ## Monitor shortcuts
 

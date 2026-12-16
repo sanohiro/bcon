@@ -2,9 +2,23 @@
 
 **[English](installation.md)** | Japanese
 
+<a name="bcon-を起動"></a>
+
+## Quick Start
+
+[インストール](#対応システム)後は、Linux のテキストコンソールで **一般ユーザーとして起動（rootless）** するのがおすすめです。
+
+```bash
+bcon
+```
+
+終了するには `exit` を入力します。
+
+[ユーザー設定](#user-config) · [ログイン後に自動起動](#autostart) · [ログイン画面から使う（systemd）](#systemd)
+
 ## 対応システム
 
-お使いの OS を開いてください。デスクトップなしの最小構成と、DRM/KMS 対応のローカルコンソールを想定しています。GUI 導入済みでも同じ手順です。
+DRM/KMS 対応のローカルコンソールが必要です。お使いの OS の手順で bcon をインストールしたら、[そのまま起動](#quick-start)できます。設定ファイルは不要です。
 
 <details>
 <summary><strong>Ubuntu / Debian / Raspberry Pi OS</strong></summary>
@@ -32,7 +46,7 @@ sudo apt install fonts-noto-color-emoji
 sudo apt install fonts-noto-cjk
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo apt install --no-install-recommends fcitx5 fcitx5-mozc dbus-daemon
@@ -92,17 +106,10 @@ sudo pacman -S --needed ttf-dejavu-nerd
 sudo pacman -S --needed noto-fonts-cjk
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo pacman -S --needed dbus fcitx5 fcitx5-mozc
-```
-
-ログイン画面から bcon を使う場合は、`sudoedit /etc/bcon/config.toml` で日本語入力を有効にします。`[terminal]` がなければ、ファイル末尾に次の 2 行を追加します。すでにある場合は、その中で `ime = true` に設定します。
-
-```toml
-[terminal]
-ime = true
 ```
 
 <details>
@@ -144,7 +151,7 @@ sudo dnf install google-noto-color-emoji-fonts
 sudo dnf install --setopt=install_weak_deps=False google-noto-sans-cjk-jp-fonts
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 ```bash
 sudo dnf install --setopt=install_weak_deps=False fcitx5 fcitx5-mozc dbus-daemon
@@ -181,7 +188,7 @@ sudo zypper install google-noto-coloremoji-fonts
 sudo zypper install --no-recommends google-noto-sans-cjk-fonts
 ```
 
-**任意** ・ 日本語入力を使う場合は、次のパッケージを導入して [Fcitx5 を設定](#japanese-input)します。
+**任意** ・ 日本語入力用のパッケージ（[設定は後で行います](#japanese-input)）
 
 お使いのバージョンのコマンドだけを実行してください。
 
@@ -203,7 +210,7 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 
 <a name="nerd-font"></a>
 
-<details open>
+<details>
 <summary><strong>Nerd Font のアイコン（全 OS 共通・推奨）</strong></summary>
 
 Arch Linux で上記の `ttf-dejavu-nerd` を導入済みの場合、この手順は不要です。
@@ -224,12 +231,36 @@ Arch Linux で上記の `ttf-dejavu-nerd` を導入済みの場合、この手�
 
 </details>
 
+## 追加設定（任意）
+
+<a name="user-config"></a>
+
+### ユーザー設定を作成する
+
+キー操作や日本語入力を変更したい場合は、次のうち一つを選んで `~/.config/bcon/config.toml` を作成します。
+
+| 設定例 | コマンド |
+|---|---|
+| 標準 | `bcon --init-config=user` |
+| [日本語入力](#japanese-input) | `bcon --init-config=user,jp` |
+| Vim 風のキーバインド | `bcon --init-config=user,vim` |
+| Emacs 風のキーバインド ＋ 日本語入力 | `bcon --init-config=user,emacs,jp` |
+
+[プリセット一覧](configuration.ja.md#利用可能なプリセット) · [キーバインド一覧](keybinds.ja.md)
+
 <a name="japanese-input"></a>
 
 <details>
-<summary><strong>日本語入力の設定（任意・全 OS 共通）</strong></summary>
+<summary><strong>日本語入力を設定する（Fcitx5）</strong></summary>
 
-bcon の設定を新規作成するときは、起動手順のコマンドに `,jp` を付けます。ログイン画面で使う場合は `sudo bcon --init-config=system,jp`、一般ユーザーで使う場合は `bcon --init-config=user,jp` です。AUR 版などで設定ファイルがすでにある場合は、既存の設定の `[terminal]` に `ime = true` を追加します。
+日本語入力用のパッケージを導入し、[ユーザー設定](#user-config)で `,jp` を選びます。systemd 用に新規作成する場合は `sudo bcon --init-config=system,jp` を使います。
+
+[設定ファイル](configuration.ja.md#設定ファイルの場所)がすでにある場合は、作り直さずに `[terminal]` で `ime = true` にします。Arch Linux の AUR 版などでシステム設定を編集するには `sudoedit /etc/bcon/config.toml` を使います。`[terminal]` がなければ次の 2 行を追加します。
+
+```toml
+[terminal]
+ime = true
+```
 
 Fcitx5 の初回起動前に、ログインする一般ユーザーで次の設定を作成します。Leap 16.0 は標準リポジトリの Anthy を使い、ほかは Mozc を使います。US 配列以外の場合は 2 か所の `us` を配列に合わせて変更してください。既存のプロファイルには使用中のグループに変換エンジンを追加します。
 
@@ -273,51 +304,50 @@ EOF
 
 </details>
 
-## bcon を起動
+## 起動オプション
 
-以下の手順で使う設定については、[`--init-config` の指定方法](configuration.ja.md#設定ファイルの生成---init-config)、[プリセット一覧](configuration.ja.md#利用可能なプリセット)、[キーバインド一覧](keybinds.ja.md)をご覧ください。
+<a name="autostart"></a>
 
-### 仮想コンソールとは
+<details>
+<summary><strong>ログイン後に自動起動する（rootless）</strong></summary>
 
-仮想コンソールは、1 台のモニターで切り替えて使える Linux の作業画面です。
+`tty2` は一例です。自動起動したい[仮想コンソール](#仮想コンソールとは)の番号に変更できます。`tty` の判定で、SSH やほかのコンソールにログインしたときは bcon が起動しないようにしています。
 
-systemd で bcon を起動すると、仮想コンソールを 1 つ使います。このガイドでは `tty2` を例にしていますが、空いている番号を選べます。
-
-systemd の既定では、空いている `tty1`〜`tty6` に切り替えるとログイン画面が開きます。デスクトップ環境も仮想コンソール（tty）の一つに表示されます。
-
-> [!NOTE]
-> **デスクトップ環境と bcon は併用できます。**
-> 最近の GNOME（GDM）では、ログイン画面に `tty1`、デスクトップに **`tty2`** を使う構成が一般的です。デスクトップの端末で `sudo fgconsole` を実行すると、使用中の番号を確認できます。
->
-> `2` と表示され、`tty3` が空いている場合は、下の手順 2 の代わりに次の 2 行を実行します。`bcon@.service` の編集は不要です。
->
-> ```bash
-> sudo systemctl disable getty@tty3
-> sudo systemctl enable --now bcon@tty3
-> ```
->
-> `Ctrl+Alt+F3` で bcon に切り替え、`Ctrl+Alt+F2` でデスクトップに戻れます。標準ログインに戻すときも `tty3` を指定してください。
-
-<details open>
-<summary><strong>ログイン画面から bcon を使う（systemd・推奨）</strong></summary>
-
-**Arch Linux** の AUR 版には `/etc/bcon/config.toml` が含まれているため、**手順 2** に進んでください。
-
-先にフォントを導入し、別のコンソールまたは SSH から実行してください。日本語入力には `dbus-daemon` が必要です（Arch Linux では上記の `dbus` に含まれます）。
-
-### 1. 設定ファイルの生成（Arch Linux を除く）
+`getty` は有効のまま、ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。
 
 ```bash
-# キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。
-# 例  sudo bcon --init-config=system,vim,jp
-sudo bcon --init-config=system
+if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
+    exec bcon
+fi
 ```
+
+bcon を終了するとログアウトします。解除するには追記した部分を削除します。
+
+</details>
+
+<a name="systemd"></a>
+
+<details>
+<summary><strong>ログイン画面から bcon を使う（systemd）</strong></summary>
+
+システム起動時に、指定したコンソールで `getty` の代わりに bcon がログイン画面を表示します。別のコンソールか SSH から設定してください。
+
+### 1. システム設定を作成する（任意）
+
+既定の設定で使う場合は手順 2 に進みます。サービスはログインする人のユーザー設定を読み込みません。
+
+`/etc/bcon/config.toml` がすでにある場合（Arch Linux の AUR 版など）は、そのファイルを編集して手順 2 に進みます。
+
+| 設定例 | コマンド |
+|---|---|
+| 標準 | `sudo bcon --init-config=system` |
+| Vim 風のキーバインド ＋ [日本語入力](#japanese-input) | `sudo bcon --init-config=system,vim,jp` |
 
 ### 2. 自動起動の有効化
 
-> `tty1` も指定できますが、システムのログイン画面と競合する場合があるため非推奨です。
+> **必ず空いている仮想コンソールを指定してください。** `tty2` は一例です。`tty1` はログイン画面と競合することがあるため避けてください。
 >
-> `tty2` が使用中の場合は、以下の 2 行の `tty2` をどちらも空いているコンソール名（例：`tty3`）に置き換えてください。
+> `tty2` が使用中なら、以下の 2 行と復元手順の `tty2` を空いている番号（例：`tty3`）に置き換えます。[仮想コンソールとは？](#仮想コンソールとは)
 
 ```bash
 sudo systemctl disable getty@tty2
@@ -328,16 +358,7 @@ sudo systemctl enable --now bcon@tty2
 
 ### 3. bcon の画面に切り替える
 
-サービスを起動しても画面は自動で切り替わりません。`tty1` から `tty2` の bcon に移動して戻るには、次のキーかコマンドを使います。
-
-`Ctrl+Alt+F2` と `sudo chvt 2` の `2` は、どちらも切替先の仮想コンソール番号（`tty2`）を表します。
-
-| 操作 | キーボード | コマンド |
-|---|---|---|
-| bcon を表示（tty2） | `Ctrl+Alt+F2` | `sudo chvt 2` |
-| 元の画面に戻る（tty1 の場合） | `Ctrl+Alt+F1` | `sudo chvt 1` |
-
-別の画面に移っても bcon は終了しません。SSH から `chvt` を実行すると、接続先のマシンの画面が切り替わります。
+サービスを起動しても画面は自動で切り替わりません。`tty2` なら `Ctrl+Alt+F2` で bcon を表示します。[画面の切り替えとコマンド](#画面の切り替え)
 
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>
@@ -356,39 +377,11 @@ sudo systemctl enable --now getty@tty2
 </details>
 
 <details>
-<summary><strong>ユーザー単位で起動する</strong></summary>
-
-フォントは設定ファイルの生成前に導入してください。空いているコンソール（例：Ctrl+Alt+F2）に切り替えてログインし、一般ユーザーで実行します。既存の設定がある場合は生成を省いてください。
-
-```bash
-# キーバインドは ,vim または ,emacs を指定できます。日本語入力には ,jp を追加します。
-# 例  bcon --init-config=user,emacs,jp
-bcon --init-config=user
-bcon
-```
-
-**ログイン後の自動起動（任意）**
-
-ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。tty2 は空いている VT に読み替え、getty は有効のままにします。
-
-```bash
-if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
-    exec bcon
-fi
-```
-
-次のログインから tty2 だけで起動します。SSH や GUI には影響しません。bcon を終了するとログアウトします。解除するには追記した部分を削除します。
-
-</details>
-
-<details>
-<summary><strong>GUI のログイン画面と一般ユーザーでの起動</strong></summary>
+<summary><strong>GUI のログイン画面で bcon を選ぶ</strong></summary>
 
 ディスプレイマネージャーに bcon セッションが表示される場合は、ログイン時に選択できます。
 
-Arch Linux の AUR 版 1.7.1-1 では、デスクトップ用の起動スクリプトが `/usr/local/bin/bcon` を参照します。実際のインストール先は `/usr/bin/bcon` なので、このバージョンでは systemd のログイン画面か、テキストコンソールからの直接起動を使ってください。
-
-一般ユーザーで試すには、空いているテキストコンソール（GNOME では通常 Ctrl+Alt+F3）でログインし、`bcon` を実行します。`sudo` や getty の停止は不要です。
+Arch Linux の AUR 版 1.7.1-1 では、デスクトップ用の起動スクリプトが `/usr/local/bin/bcon` を参照します。実際のインストール先は `/usr/bin/bcon` なので、このバージョンではテキストコンソールからの直接起動か、systemd のログイン画面を使ってください。
 
 </details>
 
@@ -415,3 +408,23 @@ cargo build --locked --release
 ビルドしたバイナリを試すには、空いているコンソールにログインし、リポジトリのルートで `./target/release/bcon` を実行します。
 
 </details>
+
+## 仮想コンソールとは？
+
+Linux では、1 台のモニターで複数の作業画面を切り替えられます。この一つひとつが仮想コンソールで、`tty1`、`tty2` のように番号が付いています。デスクトップもその一つです。
+
+このガイドの自動起動の例では `tty2` を使います。デスクトップの端末で `sudo fgconsole` を実行すると、使用中の番号がわかります。
+
+たとえばデスクトップが `tty2` で `tty3` が空いていれば、例の `tty2` を `tty3` に置き換えます。
+
+### 画面の切り替え
+
+`Ctrl+Alt+F2` と `sudo chvt 2` の `2` は、どちらも切替先の仮想コンソール番号（`tty2`）を表します。
+
+| 操作 | キーボード | コマンド |
+|---|---|---|
+| `tty1` に切り替える | `Ctrl+Alt+F1` | `sudo chvt 1` |
+| `tty2` に切り替える | `Ctrl+Alt+F2` | `sudo chvt 2` |
+| `tty3` に切り替える | `Ctrl+Alt+F3` | `sudo chvt 3` |
+
+別の画面に移っても bcon は終了しません。SSH から `chvt` を実行すると、接続先のマシンの画面が切り替わります。
