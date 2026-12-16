@@ -345,7 +345,9 @@ If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package
 
 ### 2. Enable automatic startup
 
-Avoid `tty1` because it may conflict with the login screen. If you choose another number, replace `tty2` in both commands below and in the restore instructions. [What is a virtual console?](#what-is-a-virtual-console)
+> **Choose an unused virtual console.** `tty2` is only an example. Avoid `tty1` because it may conflict with the login screen.
+>
+> If `tty2` is in use, replace it with a free console such as `tty3` in both commands below and in the restore instructions. [What is a virtual console?](#what-is-a-virtual-console)
 
 ```bash
 sudo systemctl disable getty@tty2
