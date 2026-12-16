@@ -840,6 +840,29 @@ def unicode_glyphs(image):
     kana = [image.crop((x, 48, x + 20, 68)) for x in (8, 38, 68)]
     if not (kana[0] == kana[1] and kana[1] != kana[2] and all(k.getbbox() for k in kana)):
         return False
+    # Marks with no NFC equivalent must survive shaping and stay in the cell.
+    def cell(col, row):
+        x, y = 8 + col * 10, 8 + row * 20
+        return image.crop((x, y, x + 10, y + 20))
+    plain, above, below, repeated = (cell(col, 4) for col in (0, 2, 4, 6))
+    if plain != repeated or above == plain or below == plain or above == below:
+        return False
+    # An unsupported variation selector must leave the following space blank.
+    if cell(2, 5) != cell(7, 5) or cell(7, 5) != cell(10, 5):
+        return False
+    # Noto Sans CJK JP in this guest maps 葛 + VS17 to a different form.
+    if image.crop((8, 108, 28, 128)) == image.crop((58, 108, 78, 128)):
+        return False
+    if cell(3, 5) != cell(8, 5):
+        return False
+    # Braille corner dots and equal density with SGR bold.
+    for col, x, y in [(0, 0, 0), (2, 5, 0), (4, 0, 15), (6, 5, 15)]:
+        dots = cell(col, 6).convert("L").point(lambda v: 255 if v > 128 else 0)
+        box = dots.getbbox()
+        if not box or not (x <= box[0] < box[2] <= x + 5 and y <= box[1] < box[3] <= y + 5):
+            return False
+    if cell(8, 6) != cell(10, 6):
+        return False
     # The joined emoji occupies one two-cell slot, followed by a space.
     joined = image.crop((8, 68, 28, 88))
     if sum(n for n, rgb in joined.getcolors(400) if max(rgb) - min(rgb) > 80) < 30:

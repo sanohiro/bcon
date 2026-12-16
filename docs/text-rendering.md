@@ -604,3 +604,128 @@ The result applies to first use in this guest with the host page cache
 uncontrolled. Real bold still costs more on first use than synthetic
 bold on main. Four runs per build give little evidence for a change to
 steady-state input or scrolling.
+
+### Combining marks, variation sequences and Braille, 2026-12-17
+
+Baseline `3af9474`. NFC already collapses many sequences such as decomposed
+が. For a cell containing x followed by U+0301 or U+0323, the regular
+shaper only saw x. Both marks disappeared. The pinned QEMU font produced
+identical pixels for all three. For 葛 followed by U+E0100 or U+E01EF,
+both sequences had the same base shape and the next blank contained 13
+colors. The extended QEMU Unicode check failed on the baseline.
+
+Use the cluster offsets in [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/src/font/shaper/harfbuzz.zig)
+and the font-specific glyph positions in [WezTerm](https://github.com/wezterm/wezterm/blob/main/wezterm-font/src/shaper/harfbuzz.rs)
+as references. Split multi-scalar cells out of single-character ligature
+runs. For regular text, resolve combining sequences within the main face
+using rustybuzz. Keep all glyphs and offsets local to their PTY cell.
+Cache up to 512 layouts including misses, clear on atlas reset and reuse
+individual masks. Replay them under block cursors and split overlapping
+ink at selection boundaries. Check the main and configured CJK faces
+for an exact base plus variation selector with FreeType. Keep selectors
+in the grid but never draw a missing selector as a separate square.
+In the guest, VS17 selects a distinct 葛 and the unsupported VS256 leaves
+the following space empty. Styled text retains its existing character
+fallback, with invisible selectors. Positioning marks across multiple
+faces and shaping arbitrary scripts across cells remain open.
+
+[kitty's Braille implementation](https://github.com/kovidgoyal/kitty/blob/master/kitty/decorations.c)
+suggested using a regular two-by-four grid. The original font had a
+large gap between adjacent runs and the weight changed under SGR bold.
+The first prototype with square dots at half the smaller pitch was
+too faint, particularly at 12 px. Use about 60% of the smaller pitch,
+round each center independently and soften the corners of dots at
+least three pixels wide. Pack each pattern once as a neutral mask and
+reuse it for all styles. No additional draw per dot. Existing block
+elements and Powerline shapes are unchanged.
+
+Check with `tests/automation/qemu/test --only unicode btop` and inspect:
+
+```text
+|x|x́|x̣|x̄|ẍ|f́|ȧ́|q́|q̣|o̸|é|->|!=|==|
+|か|か゚|カ゚|ぱ|葛󠄀|葛󠄁|漢|日本語| A̋ B̄ x̂
+⣀⣠⣤⣶⣾⣿⣿⣷⣦⣄⣀ ⡇⢸⡇⢸⡇⢸ ⣿⣿⣿ ⠁⠂⠄⡀⢀⠠⠐⠈
+▁▂▃▄▅▆▇█  ⠁⠒⠤⣀⣀⠤⠒⠉⠉⠒⠤⣀⣀⠤⠒⠉ ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏
+```
+
+#### Disposable guest timings
+
+One ABBA run of release binaries in four fresh 1024×768 QEMU/KVM guests
+with llvmpipe. Adapt the rows workload to send 60 keys per case at 44 ms
+intervals. After the regular edit, replace 80 cells with successive Braille
+patterns (start at U+2800, increment each column and each key), then repeat
+`x́ x̣ 葛󠄀 ` eight times on the edited row, then scroll one line per key.
+Use a changing counter for each edit. The table gives key-to-flip medians
+in ms after the first recorded sample, both guests per build.
+
+| Workload | Before | After |
+|---|---|---|
+| Ordinary edit | 1.85 / 1.72 | 1.72 / 1.70 |
+| Braille | 1.95 / 1.99 | 1.86 / 1.90 |
+| Combining marks and variation selectors | 1.80 / 1.82 | 1.77 / 1.75 |
+| Scroll | 3.64 / 3.57 | 3.47 / 3.58 |
+
+The first Braille render took 2.85 / 2.64 ms before and 1.20 / 1.16 ms
+after. First mark renders took 1.37 / 1.71 and 1.58 / 1.47 ms. RSS after
+the marks row was 131388 / 131044 and 131268 / 131224 KiB. Each graph
+sequence used 190 / 200 and 170 / 190 ms of guest process CPU time.
+The first baseline overlapped a separate negative test during warm-up.
+Two guests per build give little evidence of a steady-state speed change.
+
+#### Font and display matrix
+
+Use the surfaceless EGL capture path with llvmpipe at 12, 14, 16, 20 and
+28 px. Capture light, normal and no hinting for each pair. Samples include
+`Rust 1Il| 日本語の細い線 編集 警告 認識「東京」123 abc` on black,
+white and tinted backgrounds. These are screenshot judgments by the
+assistant, without a human panel study.
+
+| Main | Japanese fallback | Impression at 16 px |
+|---|---|---|
+| JetBrains Mono | Noto Sans CJK JP | Clear separation in 警告, generous spacing |
+| Cascadia Code | BIZ UDGothic | Compact, readable, balanced weight across scripts |
+| Iosevka | M PLUS 1 Code | Tight spacing, particularly between complex kanji |
+| IBM Plex Mono | IBM Plex Sans JP | Delicate strokes on white |
+| Fira Code | Cica | Japanese looks small next to Latin |
+| Hack | UDEV Gothic | Clear numerals and moderate spacing |
+
+Keep light hinting as the default. At 12 px changing hinting did not
+solve tight spacing. At 28 px the changes were small. Avoid hard-coded
+per-font scaling or threshold changes.
+
+Add six trials per size to the first pair with light hinting, giving
+120 captures total. Compare BGR, vertical RGB, vertical BGR, grayscale,
+fringe reduction 0.5 and a 65% mix toward maximum coverage for colored
+text. Swapping RGB and BGR exactly reversed red and blue in the black
+on white sample in both orientations. Grayscale had neutral channels.
+
+For red and blue text on black, project each linear RGB sample onto the
+solid foreground vector. Divide summed perpendicular distances by summed
+projected lengths as a color error proxy. At 16 px both colors measured
+5.0% with the default, 2.9% with fringe reduction 0.5 and 1.5% with
+the 65% mix. The latter increased summed coverage by about 19% and
+looked heavy. Keep existing defaults. The metric does not describe
+physical emitter geometry.
+
+WSL exposed no connected DRM panel. On physical Linux and ARM64
+Parallels check panel order, scaling, 90/270-degree rotation, actual
+colored edges and sustained graph updates. Compare grayscale on OLED
+at normal viewing distance before changing any defaults.
+
+#### Verification
+
+With JetBrainsMono Nerd Font and Noto Sans CJK JP, the 12, 16 and
+20 px release frames matched the chosen prototype exactly. Replacing
+x + acute and restoring it reproduced every pixel. Showing the steady
+block cursor changed just its cell and hiding it restored the frame.
+The accent was visible on the block and in the highlighted selection.
+Two additional QEMU runs at 16 px used 90° with VRGB and 270° with
+VBGR. Both reported vertical LCD rendering and restored the logical
+800×1024 frame after editing and cursor movement. This checks software
+rotation only.
+
+All 50 QEMU/KVM cases passed with llvmpipe, including Unicode, btop,
+selection, IME, Kitty and Sixel. The width check had zero mismatches
+in 1,529 cases. The default Rust suite passed 332 tests with 17 ignored.
+Six opt-in font and shaper tests passed. The GPU text benchmark also
+completed on llvmpipe and WSL D3D12 (RTX 4070 Ti).

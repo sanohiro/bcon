@@ -9,6 +9,7 @@
 //! - LCD subpixel rendering (freetype)
 
 pub mod atlas;
+pub(crate) mod braille;
 pub mod emoji;
 pub mod fontconfig;
 pub mod freetype;

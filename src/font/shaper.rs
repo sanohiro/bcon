@@ -17,7 +17,14 @@ fn regular_char(cell: &Cell) -> char {
     if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN) {
         ' '
     } else {
-        cell.ch()
+        let ch = cell.ch();
+        // A multi-scalar cell needs its own glyphs and offsets. Keep it out
+        // of both ligature runs and their single-scalar cache keys.
+        if cell.grapheme.len() != ch.len_utf8() || super::braille::is_pattern(ch) {
+            ' '
+        } else {
+            ch
+        }
     }
 }
 
@@ -403,5 +410,18 @@ fn styled_cells_split_regular_runs_on_cache_hits() {
                 assert!(actual[1].is_none());
             }
         }
+    }
+}
+
+#[test]
+fn combining_cells_and_braille_split_single_scalar_runs() {
+    let mut grid = Grid::new(8, 1);
+    for ch in "xx\u{301}x\u{323}⣿x".chars() {
+        grid.put_char(ch);
+    }
+    assert_eq!(grid.cell(0, 1).grapheme.as_str(), "x\u{301}");
+    assert_eq!(grid.cell(0, 2).grapheme.as_str(), "x\u{323}");
+    for (col, expected) in "x   x".chars().enumerate() {
+        assert_eq!(regular_char(grid.cell(0, col)), expected);
     }
 }
