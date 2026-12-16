@@ -119,3 +119,33 @@ fn partial_setup_rolls_back_in_reverse_order() {
     assert!(setup(true).is_err());
     assert_eq!(*freed.borrow(), [2, 1]);
 }
+
+/// Objects created together in one context, before or after attaching its window.
+pub struct Renderers {
+    pub text: LcdTextRendererInstanced,
+    pub ui: UiRenderer,
+    pub image: ImageRenderer,
+    pub emoji: EmojiRenderer,
+    pub curly: CurlyRenderer,
+}
+
+impl Renderers {
+    pub fn new(gl: &glow::Context) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use crate::latency::startup_mark;
+
+        log::info!("Compiling GPU shaders...");
+        startup_mark("lcd_start");
+        let text = LcdTextRendererInstanced::new(gl).context("Failed to initialize LCD text renderer")?;
+        startup_mark("ui_start");
+        let ui = UiRenderer::new(gl).context("Failed to initialize UI renderer")?;
+        startup_mark("image_start");
+        let image = ImageRenderer::new(gl).context("Failed to initialize image renderer")?;
+        startup_mark("emoji_start");
+        let emoji = EmojiRenderer::new(gl).context("Failed to initialize emoji renderer")?;
+        startup_mark("curly_start");
+        let curly = CurlyRenderer::new(gl).context("Failed to initialize curly renderer")?;
+        startup_mark("renderers_ready");
+        Ok(Self { text, ui, image, emoji, curly })
+    }
+}

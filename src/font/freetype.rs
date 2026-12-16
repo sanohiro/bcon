@@ -343,6 +343,7 @@ impl FtFont {
         let library =
             Library::init().map_err(|e| anyhow!("FreeType initialization failed: {:?}", e))?;
 
+        crate::latency::startup_mark("ft_library");
         // Enable filter for LCD mode
         if lcd_mode != LcdMode::Grayscale {
             if lcd_filter == LcdFilterMode::Custom {

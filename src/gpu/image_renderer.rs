@@ -86,7 +86,7 @@ struct ImageShader {
 
 impl ImageShader {
     fn new(gl: &glow::Context) -> Result<Self> {
-        let program = super::shader::compile_program(gl, IMAGE_VERTEX_SHADER, IMAGE_FRAGMENT_SHADER)?;
+        let program = super::shader::compile_program(gl, ["image_vs", "image_fs", "image_link"], IMAGE_VERTEX_SHADER, IMAGE_FRAGMENT_SHADER)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {

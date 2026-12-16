@@ -148,7 +148,7 @@ impl Fbo {
             let blit = if let Some(blit) = shared {
                 blit
             } else {
-                let blit_program = super::shader::compile_program(gl, BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+                let blit_program = super::shader::compile_program(gl, ["blit_vs", "blit_fs", "blit_link"], BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
                 let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
                 let u_texture = gl.get_uniform_location(blit_program, "u_texture")
                     .ok_or_else(|| anyhow!("u_texture uniform not found"))?;

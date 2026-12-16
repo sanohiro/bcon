@@ -38,7 +38,9 @@ pub struct FontFinder {
 impl FontFinder {
     /// Initialize FontFinder
     pub fn new() -> Result<Self> {
+        crate::latency::startup_mark("fc_start");
         let fc = Fontconfig::new().ok_or_else(|| anyhow!("fontconfig initialization failed"))?;
+        crate::latency::startup_mark("fc_init");
         info!("fontconfig initialized");
         Ok(Self { _fc: fc })
     }

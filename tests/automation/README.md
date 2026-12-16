@@ -778,6 +778,82 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
 These tests compare entire virtual display paths. Use physical hardware to
 measure input-to-photon latency, GPU efficiency, high refresh rates and tearing.
 
+### Alternating startup samples
+
+Save each `cargo build --locked --release` binary outside `target` before
+switching revisions. Use the same toolchain and dependencies. With the
+comparison guest prepared and a host C compiler targeting its architecture,
+run from the repository root, sourcing `work/qemu/env` first if using a
+local QEMU installation.
+
+```sh
+python3 tests/automation/qemu/startup.py work/before work/after --cache warm
+BCON_STARTUP_TIMING=1 python3 tests/automation/qemu/startup.py work/before work/after --cache cold
+BCON_STARTUP_TIMING=1 python3 tests/automation/qemu/startup.py work/before work/after --cache shader --virgl
+```
+
+Run each cache condition separately on both backends. One invocation
+requires KVM and reuses one guest. Round zero primes both builds and
+saves the worker frames. Exclude it from statistics. The next ten pairs
+(change with `--repeat`) alternate AB and BA. Read `summary.json` for inclusive quartiles, median reduction and
+paired wins. See `samples.jsonl`,
+`builds.json`, per-launch logs and `qemu.log` in the printed directory.
+The worker draws the green strip and text used by `compare`. The launcher
+and signaling differ, so compare times within a harness.
+
+- `warm` reuses guest pages and the Mesa cache directory.
+- `shader` retains pages and uses a new guest Mesa cache directory each time.
+- `cold` additionally syncs and drops clean page, inode and dentry caches
+  in the disposable guest immediately before each measured launch.
+  Guest services stay running. No condition clears host or GPU caches.
+
+The C launcher samples the monotonic clock just before writing the stamp,
+closing the file and calling exec. `exec_to_main_us` includes these operations,
+kernel loading and Rust runtime setup. The first main timestamp follows the
+timing environment check. `startup_us` is cumulative from main. Subtract
+start from end within each worker. `gpu_ready` precedes binding on the
+display thread. Shader suffixes `vs`, `fs` and `link` include status checks.
+`pty_change` means the terminal processed a visible change. `flip_event`
+records DRM event handling and can be absent for synchronous presentation.
+Only `visible_ms` checks for the marker on the host. RSS, faults and CPU
+ticks sample the launcher and terminal process about 150 ms later, excluding
+the PTY child. Recheck without instrumentation before drawing conclusions.
+
+For first input checks add `--echo-delay-ms 0` or `--echo-delay-ms 50`.
+The worker sets raw input before displaying the marker. The host sends
+x after the specified delay and waits for the worker to draw a second
+color strip with x. Read `echo_ms` (key injection to visible echo) and
+`launch_to_echo_ms` (from the same start as `visible_ms`, including the
+delay) in `samples.jsonl`. The summary still covers the first marker.
+In these runs CPU and memory sampling follows echo detection.
+
+For a diagnostic run add `--virtio-tablet` to replace QEMU's USB tablet
+with a virtio tablet. Keep the default USB tablet for comparisons with
+earlier reports. Each guest records `input-devices.txt`. Match
+`Handlers=... eventN` against `eventN_start` and `eventN_open` in
+`startup_us`. Their difference measures the first open attempt of the
+node, including any libseat request. It also records failed opens.
+`libinput_start` to `libinput_assign` measures context creation.
+`libinput_assign` to `libinput` includes enumeration and device opens.
+Measure keymap setup separately from `xkb_start` to `input`.
+
+If the GPU worker can prepare renderers during input setup,
+`surfaceless_start` precedes the temporary binding, `worker_gles_symbols`
+marks the first GLES loader and `renderers_ready` precedes `gpu_ready`.
+Otherwise the same renderers initialize after the atlas. `shaders` still
+marks the point where the main thread has configured all renderers.
+An active unprivileged launch can set the mode with the first composed
+buffer. In that case `modeset_deferred` replaces the neutral frame,
+`initial_commit_start` follows `lock`, and `modeset` marks the return
+from the blocking switch. The interval up to `submitted` also includes
+cursor setup. No separate first flip event is expected. The runner
+checks this order in traced comparisons. Safe mode and privileged login
+retain the neutral swap before rendering. In either case inspect
+`pty_change` and the actual screen for useful output.
+
+Check logs for retries before interpreting traces. Only the first mark
+for each name is retained.
+
 ## Reserved Linux sessions
 
 For a reserved physical or Parallels session, connect over SSH and start Codex there.

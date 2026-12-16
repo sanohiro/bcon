@@ -503,8 +503,19 @@ startup_ms = (time.monotonic_ns() - int(Path("launch.ns").read_text())) / 1_000_
 Path("info.json").write_text(
     json.dumps({"term": os.getenv("TERM"), "startup_ms": round(startup_ms, 2)})
 )
+ready = "\033[0m\033[2J\033[H\033[48;2;53;184;104m" + " " * 16 + "\033[0m comparison ready"
+if Path("startup-echo").exists():
+    # Accept input as soon as the first marker becomes visible.
+    with raw():
+        display(ready)
+        if os.read(0, 1) != b"x":
+            raise RuntimeError("unexpected startup key")
+        display("\033[H\033[48;2;201;96;51m" + " " * 16 + "\033[0m x")
+        time.sleep(30)  # The startup runner normally terminates this session.
+    sys.exit(0)
+
 while True:
-    display("\033[0m\033[2J\033[H\033[48;2;53;184;104m" + " " * 16 + "\033[0m comparison ready")
+    display(ready)
     while not Path("request").exists():
         time.sleep(0.05)
     name = Path("request").read_text().strip()

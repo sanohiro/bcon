@@ -9,12 +9,15 @@ use glow::HasContext;
 use khronos_egl as egl;
 use log::info;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // EGL_PLATFORM_GBM_KHR (EGL extension)
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31D7;
 
 /// GBM device
 pub struct GbmDevice {
+    // Drop the EGL display before its GBM device on early return.
+    prepared: Option<(Prepared, Option<super::Renderers>)>,
     device: gbm::Device<std::fs::File>,
 }
 
@@ -24,7 +27,38 @@ impl GbmDevice {
         let device = gbm::Device::new(drm_file)
             .map_err(|e| anyhow!("Failed to create GBM device: {:?}", e))?;
         info!("GBM device created");
-        Ok(Self { device })
+        Ok(Self { device, prepared: None })
+    }
+
+    pub fn prepare(file: std::fs::File, input_pending: &AtomicBool) -> Result<Self> {
+        let mut device = Self::new(file)?;
+        crate::latency::startup_mark("gbm");
+        let prepare = || -> Result<_> {
+            let context = EglContext::prepare(device.device())?;
+            // A scheduling hint only. The scoped join synchronizes ownership.
+            // Avoid the extra context switch if input is already available.
+            let renderers = if input_pending.load(Ordering::Relaxed) {
+                context.prepare_renderers()?
+            } else {
+                None
+            };
+            Ok((context, renderers))
+        };
+        match prepare() {
+            Ok(prepared) => device.prepared = Some(prepared),
+            Err(error) => log::warn!("Retrying EGL setup on the display thread: {error:#}"),
+        }
+        Ok(device)
+    }
+
+    pub fn window(&mut self, surface: &GbmSurface) -> Result<(EglContext, Option<super::Renderers>)> {
+        if let Some((prepared, renderers)) = self.prepared.take() {
+            match prepared.bind(surface.surface()) {
+                Ok(context) => return Ok((context, renderers)),
+                Err(error) => log::warn!("Retrying EGL window on the display thread: {error:#}"),
+            }
+        }
+        Ok((EglContext::new(self.device(), surface.surface())?, None))
     }
 
     /// Reference to internal device
@@ -103,12 +137,39 @@ pub struct EglContext {
     config: egl::Config,
 }
 
+// Always detached before transfer to the display thread.
+struct Prepared {
+    instance: Option<EglInstance>,
+    display: egl::Display,
+    context: egl::Context,
+    config: egl::Config,
+}
+
+// SAFETY: EGL handles can move between threads when the context is not
+// current. The worker owns the display exclusively until join. bind consumes
+// this wrapper, so the current context and its window remain thread-local.
+unsafe impl Send for Prepared {}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if let Some(instance) = &self.instance {
+            let _ = instance.destroy_context(self.display, self.context);
+            let _ = instance.terminate(self.display);
+        }
+    }
+}
+
 impl EglContext {
     /// Initialize EGL with GBM platform
     pub fn new(
         gbm_device: &gbm::Device<std::fs::File>,
         gbm_surface: &gbm::Surface<DrmFramebuffer>,
     ) -> Result<Self> {
+        Self::prepare(gbm_device)?.bind(gbm_surface)
+    }
+
+    fn prepare(gbm_device: &gbm::Device<std::fs::File>) -> Result<Prepared> {
+        crate::latency::startup_mark("egl_load_start");
         // Load EGL library
         let lib = unsafe {
             libloading::Library::new("libEGL.so.1")
@@ -116,11 +177,13 @@ impl EglContext {
                 .context("Failed to load EGL library")?
         };
 
+        crate::latency::startup_mark("egl_dlopen");
         let instance: EglInstance = unsafe {
             egl::DynamicInstance::<egl::EGL1_5>::load_required_from(lib)
                 .context("Failed to create EGL instance")?
         };
 
+        crate::latency::startup_mark("egl_symbols");
         // Get display with GBM platform
         let display = unsafe {
             instance
@@ -132,12 +195,14 @@ impl EglContext {
                 .context("Failed to get EGL display")?
         };
 
+        crate::latency::startup_mark("egl_platform_display");
         // Initialize EGL
         instance
             .initialize(display)
             .context("Failed to initialize EGL")?;
 
-        // EglContext::drop only runs after construction succeeds.
+        crate::latency::startup_mark("egl_initialize");
+        // Prepared only takes ownership after context creation succeeds.
         let cleanup_display = super::Cleanup::new(|| { let _ = instance.terminate(display); });
 
         // Get version info
@@ -150,11 +215,13 @@ impl EglContext {
             .bind_api(egl::OPENGL_ES_API)
             .context("Failed to bind OpenGL ES API")?;
 
+        crate::latency::startup_mark("egl_config_start");
         // Choose config (try ES3, fallback to ES2)
         let config = Self::choose_config(&instance, display, egl::OPENGL_ES3_BIT)
             .or_else(|_| Self::choose_config(&instance, display, egl::OPENGL_ES2_BIT))
             .context("Failed to choose EGL config")?;
 
+        crate::latency::startup_mark("egl_choose_config");
         // Create context (try ES3, fallback to ES2)
         let context_attribs_es3 = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
         let context_attribs_es2 = [egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE];
@@ -163,12 +230,51 @@ impl EglContext {
             .or_else(|_| instance.create_context(display, config, None, &context_attribs_es2))
             .context("Failed to create EGL context")?;
 
-        let cleanup_context = super::Cleanup::new(|| { let _ = instance.destroy_context(display, context); });
+        crate::latency::startup_mark("egl_create_context");
+        cleanup_display.disarm();
+        Ok(Prepared { instance: Some(instance), display, context, config })
+    }
+}
 
+impl Prepared {
+    fn prepare_renderers(&self) -> Result<Option<super::Renderers>> {
+        let instance = self.instance.as_ref().unwrap();
+        if !instance.query_string(Some(self.display), egl::EXTENSIONS)
+            .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_KHR_surfaceless_context"))
+        {
+            return Ok(None);
+        }
+        crate::latency::startup_mark("surfaceless_start");
+        instance.make_current(self.display, None, None, Some(self.context))
+            .context("Failed to bind surfaceless EGL context")?;
+        // SAFETY: this worker exclusively owns the current context. No window
+        // framebuffer is used. Only GL object names leave the worker.
+        let gl = unsafe { glow::Context::from_loader_function(|name| {
+            instance.get_proc_address(name).map(|p| p as *const c_void).unwrap_or(std::ptr::null())
+        }) };
+        crate::latency::startup_mark("worker_gles_symbols");
+        let result = super::Renderers::new(&gl);
+        drop(gl);
+        // Never transfer a current context. On failure the caller drops both
+        // the display and its objects here and retries on the main thread.
+        if let Err(error) = instance.make_current(self.display, None, None, None) {
+            let _ = instance.release_thread();
+            return Err(error).context("Failed to release surfaceless EGL context");
+        }
+        result.map(Some)
+    }
+
+    fn bind(mut self, gbm_surface: &gbm::Surface<DrmFramebuffer>) -> Result<EglContext> {
+        let instance = self.instance.as_ref().unwrap();
+        let (display, config, context) = (self.display, self.config, self.context);
+        // EGL's client API selection is per thread.
+        instance.bind_api(egl::OPENGL_ES_API).context("Failed to bind OpenGL ES API")?;
+        crate::latency::startup_mark("window_start");
         // Create window surface (wrap GBM surface)
         // Try create_platform_window_surface, fallback to create_window_surface
-        let surface = Self::window(&instance, display, config, gbm_surface)?;
+        let surface = EglContext::window(instance, display, config, gbm_surface)?;
 
+        crate::latency::startup_mark("egl_window_surface");
         let cleanup_surface = super::Cleanup::new(|| { let _ = instance.destroy_surface(display, surface); });
 
         // Make context current
@@ -176,15 +282,14 @@ impl EglContext {
             .make_current(display, Some(surface), Some(surface), Some(context))
             .context("Failed to make EGL context current")?;
 
+        crate::latency::startup_mark("egl_make_current");
         cleanup_surface.disarm();
-        cleanup_context.disarm();
-        cleanup_display.disarm();
         let buffer_age = instance.query_string(Some(display), egl::EXTENSIONS)
             .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_EXT_buffer_age"));
         info!("EGL context created, buffer age={buffer_age}");
 
-        Ok(Self {
-            instance,
+        Ok(EglContext {
+            instance: self.instance.take().unwrap(),
             display,
             context,
             surface,
@@ -193,7 +298,9 @@ impl EglContext {
             config,
         })
     }
+}
 
+impl EglContext {
     pub fn buffer_age(&self) -> usize {
         const EGL_BUFFER_AGE_EXT: egl::Int = 0x313D;
         if !self.buffer_age { return 0; }
