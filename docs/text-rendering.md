@@ -559,3 +559,48 @@ file-backed bold font pages. The longer debug sheets above added
 vary by font, glyph set and memory pressure. Verify cold first use,
 sustained scrolling, color fringing and zoom on physical Linux and
 Parallels before extrapolating.
+
+#### First mixed-style edit
+
+A temporary debug trace measured 4.98 ms for 編, the first bold
+ideograph. Matching the family took 0.29 ms and opening the bold face
+another 2.49 ms. Other ideographs still paid for reading regular
+outlines just to check their advances. Asking Linux to read ahead the
+first 2 MiB on demand increased the time through face loading to 12.19 ms
+in a separate trace. Drop the hint and keep startup unchanged.
+
+Use FreeType's fast advance query for light hinting on scalable faces
+without embedded strikes. Accept a full em within 1/64 px, then still
+compare it with the rasterized bold glyph's advance. Use the previous
+metric path for other widths, modes and unavailable fast metrics.
+Rounding arbitrary 16.16 advances directly to pixels gave wrong results
+for some half-width glyphs at odd sizes. In a host sweep at 9–26 px
+of Noto Sans and Serif CJK, all 39,564 accepted samples agreed with
+loading the regular glyph. The opt-in font test covers full-width and
+fractional metrics. The 12, 16 and 20 px QEMU sheets matched the
+pre-optimization native styles pixel for pixel at initial display,
+replacement, restoration and selection.
+
+Repeat with eight fresh QEMU/KVM guests on llvmpipe using the release
+builds with real bold, A before and B after the metric optimization.
+The earlier A build also predates grouping the block cursor arguments.
+Run `tests/automation/qemu/test rows --mixed-styles A B B A B A A B`.
+All three final frames matched across runs. Use the median across
+guests for first samples and the median of per-guest medians after
+excluding the first sample for repeated edits and scrolling.
+
+| Metric | A | B |
+|---|---:|---:|
+| First mixed key to flip, ms | 11.68 | 9.27 |
+| First mixed render, ms | 9.91 | 7.645 |
+| Repeated mixed key to flip, ms | 1.685 | 1.685 |
+| Regular edit key to flip, ms | 1.708 | 1.700 |
+| Scroll key to flip, ms | 3.505 | 3.455 |
+| CPU time for 60 mixed keys, ms | 155 | 155 |
+| Process RSS after mixed edits, KiB | 134472 | 133398 |
+
+First mixed key to flip fell 20.6% (11.07–12.52 to 8.69–10.35 ms).
+The result applies to first use in this guest with the host page cache
+uncontrolled. Real bold still costs more on first use than synthetic
+bold on main. Four runs per build give little evidence for a change to
+steady-state input or scrolling.

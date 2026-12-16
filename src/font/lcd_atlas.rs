@@ -819,8 +819,8 @@ impl LcdGlyphAtlas {
         {
             return None;
         }
-        let regular = self.font_cjk.as_ref()?;
-        let advance = regular.advance_px(ch)?;
+        let regular = self.font_cjk.as_mut()?;
+        let advance = regular.cjk_advance_px(ch)?;
         if advance <= 0.0 || advance > 2.0 * self.cell_width {
             return None;
         }

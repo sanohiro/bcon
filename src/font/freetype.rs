@@ -15,6 +15,13 @@ use std::sync::Arc;
 
 // Directly declare functions not exported by freetype-sys
 extern "C" {
+    fn FT_Get_Advance(
+        face: freetype::ffi::FT_Face,
+        glyph: freetype::ffi::FT_UInt,
+        flags: freetype::ffi::FT_Int32,
+        advance: *mut freetype::ffi::FT_Fixed,
+    ) -> freetype::ffi::FT_Error;
+
     fn FT_Library_SetLcdFilterWeights(
         library: FT_Library,
         weights: *const u8,
@@ -669,6 +676,33 @@ impl FtFont {
         Some(font)
     }
 
+    // Light hinting preserves horizontal spacing. Ask for the scaled
+    // advance without paging in the regular outline for a bold glyph.
+    pub(super) fn cjk_advance_px(&mut self, ch: char) -> Option<f32> {
+        if matches!(self.hinting_mode, HintingMode::Light)
+            && self.face.is_scalable() && !self.face.has_fixed_sizes()
+        {
+            const FT_ADVANCE_FLAG_FAST_ONLY: i32 = 0x20000000;
+            let id = self.get_glyph_index(ch).filter(|&id| id != 0)?;
+            let mut advance = 0;
+            // SAFETY: the face is live and exclusively borrowed for this call.
+            let result = unsafe {
+                FT_Get_Advance(
+                    self.face.raw_mut(), id,
+                    LoadFlag::TARGET_LIGHT.bits() | FT_ADVANCE_FLAG_FAST_ONLY,
+                    &mut advance,
+                )
+            };
+            // Only accept a full em (16.16, within one 26.6 unit).
+            // Fractional advances can round differently after hinting.
+            let em = i128::from(self.size_px) << 16;
+            if result == 0 && i128::from(advance).abs_diff(em) <= 1024 {
+                return Some(self.size_px as f32);
+            }
+        }
+        self.advance_px(ch)
+    }
+
     pub(super) fn advance_px(&self, ch: char) -> Option<f32> {
         let id = self.get_glyph_index(ch).filter(|&id| id != 0)?;
         self.face.load_glyph(id, self.hinting_mode.to_load_flag()).ok()?;
@@ -776,10 +810,14 @@ fn cjk_bold_preserves_wide_advances() {
         FaceSource::File(finder.find_font("Noto Sans CJK JP").unwrap()),
         16, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
     ).unwrap();
-    for size in [12, 16, 20] {
+    for size in [12, 13, 16, 19, 20] {
         regular.set_size(size).unwrap();
         let mut bold = regular.sibling_face(true, false, LcdFilterMode::Default, None).unwrap();
-        for ch in ['日', '語', 'あ', 'カ'] {
+        for ch in ['｡', '｢', 'ｱ', 'A'] {
+            assert_eq!(regular.cjk_advance_px(ch), regular.advance_px(ch));
+        }
+        for ch in "編集警告認識構築日本語あカ。、（）Ａ".chars() {
+            assert_eq!(regular.cjk_advance_px(ch), regular.advance_px(ch));
             let advance = regular.advance_px(ch).unwrap();
             for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
                 let glyph = bold.rasterize_with_phase(ch, phase).unwrap();
