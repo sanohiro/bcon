@@ -99,6 +99,8 @@ pub struct Scanout {
     /// discarded instead of acknowledging a newer flip.
     flips_resume_at: Option<Instant>,
     flip_timeouts: u32,
+    bochs_retried: bool,
+    repaint: bool,
 }
 
 impl Scanout {
@@ -116,6 +118,8 @@ impl Scanout {
             legacy: false,
             flips_resume_at: None,
             flip_timeouts: 0,
+            bochs_retried: false,
+            repaint: false,
         }
     }
 
@@ -158,6 +162,10 @@ impl Scanout {
 
     pub fn recovering(&self) -> bool {
         self.stranded.is_some()
+    }
+
+    pub fn take_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.repaint)
     }
 
     pub fn require_modeset(&mut self) {
@@ -367,10 +375,11 @@ impl Scanout {
             Some(old) if old.crtc_handle != next.crtc_handle && !self.can_retire(device, old)? => None,
             _ => previous,
         };
-        super::atomic::modeset(device, previous, next, frame.fb)?;
+        let repaint = super::atomic::modeset(device, previous, next, frame.fb)?;
         // The blocking commit retired all old planes. Restoring the previous
         // overlay here could accidentally modify the new output.
         *self = Self::new();
+        self.repaint = repaint;
         discard_events(device);
         self.current = Some(frame);
         self.modeset = false;
@@ -442,6 +451,16 @@ impl Scanout {
                 Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                     warn!("DRM page flip still busy after a timeout, keeping modesets");
                     self.flip_timed_out();
+                }
+                // One attempt per route. If two buffers really cannot fit,
+                // let normal display recovery select a smaller mode.
+                Err(e) if e.raw_os_error() == Some(libc::ENOMEM) && !self.bochs_retried => {
+                    self.bochs_retried = true;
+                    super::display::retry_bochs_scanout(device, config, frame.fb, e)?;
+                    self.current = Some(frame);
+                    // Bochs can clear visible VRAM when re-enabling the mode.
+                    self.repaint = true;
+                    return Ok(());
                 }
                 Err(e) => return Err(e.into()),
             }

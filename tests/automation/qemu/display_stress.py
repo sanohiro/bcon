@@ -26,17 +26,21 @@ def boot_cases(folder):
             guest.case("mouse")
             print("PASS Bochs VGA, VT and software pointer", flush=True)
 
-        for initial, choice, expected in [
-                ("1920x1080", "auto", (1920, 1080)),
-                ("1024x768", "auto", (1280, 800)),
-                ("1920x1080", "preferred", (1280, 800)),
-                ("1024x768", "current", (1024, 768)),
-                ("1920x1080", "123x456", (1920, 1080)),
-                ("1024x768", "1920x1080@60", (1920, 1080))]:
-            case = folder / f"{initial}-{choice}"
+        # Issue #58. A successful initial modeset can still be followed by
+        # ENOMEM on the first flip. Check actual content and subsequent flips.
+        for initial, choice, expected, bochs in [
+                ("1920x1080", "auto", (1920, 1080), True),
+                ("1920x1080", "1920x1080", (1920, 1080), True),
+                ("1920x1080", "auto", (1920, 1080), False),
+                ("1024x768", "auto", (1280, 800), False),
+                ("1920x1080", "preferred", (1280, 800), False),
+                ("1024x768", "current", (1024, 768), False),
+                ("1920x1080", "123x456", (1920, 1080), False),
+                ("1024x768", "1920x1080@60", (1920, 1080), False)]:
+            case = folder / (("bochs-" if bochs else "") + f"{initial}-{choice}")
             case.mkdir()
             boot = kernel, initrd, f"{cmdline} video={initial}"
-            with machine(case, display=(1280, 800), kernel_boot=boot) as guest:
+            with machine(case, display=(1280, 800), bochs=bochs, kernel_boot=boot) as guest:
                 before = guest.frame("console").size
                 assert before == tuple(map(int, initial.split("x"))), before
                 guest.shell(f"printf '\\n[display]\\nresolution = \"{choice}\"\\n' >>.config/bcon/config.toml")
@@ -50,7 +54,8 @@ def boot_cases(folder):
                 assert guest.frame().size == expected
                 guest.display = expected
                 guest.case("input")
-                print("PASS", initial, choice, expected, flush=True)
+                assert guest.frame().size == expected
+                print("PASS", case.name, initial, choice, expected, flush=True)
 
 
 def resources(guest):

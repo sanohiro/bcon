@@ -374,6 +374,39 @@ pub fn set_crtc(device: &Device, config: &DisplayConfig, fb: framebuffer::Handle
     Ok(())
 }
 
+fn bochs_vram_error(device: &Device, error: &std::io::Error) -> bool {
+    use drm::Device as _;
+    error.raw_os_error() == Some(libc::ENOMEM)
+        && device.get_driver().is_ok_and(|driver| driver.name() == "bochs-drm")
+}
+
+/// On Bochs, the pinned scanout can split VRAM into two holes, neither
+/// large enough for the next BO. A blocking disable lets TTM relocate it.
+/// Keep both BOs alive and restore the previous route if the retry fails.
+pub(super) fn retry_bochs_scanout(
+    device: &Device,
+    config: &DisplayConfig,
+    fb: framebuffer::Handle,
+    error: std::io::Error,
+) -> Result<()> {
+    if !bochs_vram_error(device, &error) {
+        return Err(error.into());
+    }
+    let saved = SavedCrtc::save(device, config)?;
+    if saved.info.framebuffer().is_none() {
+        return Err(error.into());
+    }
+    info!("Bochs scanout ran out of contiguous VRAM, retrying after CRTC disable");
+    device.disable_crtc(config.crtc_handle)?;
+    if let Err(err) = set_crtc(device, config, fb) {
+        if let Err(restore) = saved.restore(device) {
+            log::warn!("Could not restore Bochs scanout after failed retry: {restore:#}");
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Save and restore original CRTC configuration
 pub struct SavedCrtc {
     vrr: Option<(drm::control::property::Handle, u64)>,
@@ -407,15 +440,25 @@ impl SavedCrtc {
     }
 
     pub fn restore(&self, device: &Device) -> Result<()> {
-        device
-            .set_crtc(
+        let restore = || {
+            device.set_crtc(
                 self.handle(),
                 self.info.framebuffer(),
                 self.info.position(),
                 &self.connectors,
                 self.info.mode(),
             )
-            .context("Failed to restore original CRTC")?;
+        };
+        // A small terminal mode can also split the space needed by fbcon.
+        // The outgoing scanout is about to be released on exit anyway.
+        restore().or_else(|error| -> Result<()> {
+            if self.info.framebuffer().is_none() || !bochs_vram_error(device, &error) {
+                return Err(error.into());
+            }
+            info!("Retrying Bochs console restore after CRTC disable");
+            device.disable_crtc(self.handle())?;
+            Ok(restore()?)
+        }).context("Failed to restore original CRTC")?;
         if let Some((property, value)) = self.vrr {
             device.set_property(self.handle(), property, value)
                 .context("Failed to restore VRR")?;
