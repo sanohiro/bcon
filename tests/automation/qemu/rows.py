@@ -25,7 +25,7 @@ def out(text):
     print(text, end="", flush=True)
 
 scene = "\033[2J\033[H" + "\r\n".join(str(i) + " Dense terminal 日本語 " * 4 for i in range(34))
-first, stop, count = map(int, Path("rows-plan").read_text().split())
+first, stop, count, mixed = map(int, Path("rows-plan").read_text().split())
 out("\033[2 q" + (scene if first == 0 else ""))
 for case in range(first, stop):
     if case == 4:
@@ -46,6 +46,9 @@ for case in range(first, stop):
             raise RuntimeError("unexpected input")
         if case == 0:
             out(f"\033[17;3H{i:04} test 日本語")
+        elif case == 1 and mixed:
+            out(f"\033[17;3H{i:04} \033[1m編集 警告 認識 構築 日本語\033[0m "
+                "\033[3mfoo->bar\033[0m\033[17;12H")
         elif case == 1:
             out(f"\033[?2026h\033[3;1H{i:04} test 日本語\033[33;1Hstatus {i:04}\033[?2026l")
         elif case == 8:
@@ -68,23 +71,24 @@ def resources(guest):
     return sum(map(int, stat.split()[13:15])), int(rss.split()[1])
 
 
-def run(binary, reference, *, large=False, virgl=False):
+def run(binary, reference, *, large=False, virgl=False, mixed=False):
     directory = Path(tempfile.mkdtemp(prefix="rows-", dir=CACHE))
     print(binary, directory, flush=True)
     size = (3840, 2160) if large else (1024, 768)
-    count = 40 if large else 80
+    cases = ("edit", "mixed", "scroll-one") if mixed else CASES
+    count = 60 if mixed else (40 if large else 80)
     first = CASES.index("prompt") if large else 0
     with machine(directory, display=size, virgl=virgl) as guest:
         ticks = int(guest.shell("getconf CLK_TCK"))
-        guest.shell(f"echo {first} {len(CASES)} {count} >rows-plan")
+        guest.shell(f"echo {first} {len(cases)} {count} {int(mixed)} >rows-plan")
         guest.shell("cat >bcon", binary.read_bytes())
         guest.shell("cat >worker.py", WORKER.encode())
         guest.shell("cat >mono.ttf && touch colors.png reverse.png", (CACHE / "mono.ttf").read_bytes())
         startup = (HERE / "start.sh").read_bytes().replace(
             b"export RUST_LOG=info,bcon::terminal::parser=trace", b"export RUST_LOG=info BCON_LATENCY=1")
         guest.shell("bash -s", startup)
-        for index in range(first, len(CASES)):
-            name = CASES[index]
+        for index in range(first, len(cases)):
+            name = cases[index]
             def wait_file(prefix):
                 wait_for(name, lambda: guest.shell(f"test -f {prefix}-{index} && echo yes || true"), 15)
 
@@ -127,8 +131,8 @@ def run(binary, reference, *, large=False, virgl=False):
                 raise AssertionError(f"{name} recorded only {len(samples)} key timings")
             summary = {stage: (statistics.median(values), sorted(values)[int(.95 * len(values))])
                        for stage, values in zip(("total", "render", "swap"), zip(*samples))}
-            if name == "preview":
-                print("First preview edit (total, render, swap) ms", samples[0], flush=True)
+            if name in ("preview", "mixed"):
+                print(f"First {name} edit (total, render, swap) ms", samples[0], flush=True)
             print(name, len(samples), "p50/p95 ms", summary,
                   "CPU ms", 1000 * (end_cpu - start_cpu) / ticks, "RSS KiB", rss, flush=True)
             guest.shell(f"touch next-{index}")
@@ -136,7 +140,9 @@ def run(binary, reference, *, large=False, virgl=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prompts-4k", action="store_true", help="only run the two prompt cases at 3840x2160")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mixed-styles", action="store_true", help="measure first and repeated Japanese bold edits")
+    mode.add_argument("--prompts-4k", action="store_true", help="only run the two prompt cases at 3840x2160")
     parser.add_argument("--virgl", action="store_true", help="use the virgl guest adapter")
     parser.add_argument("binaries", nargs="*", type=Path)
     args = parser.parse_args()
@@ -146,4 +152,4 @@ if __name__ == "__main__":
         binaries = [ROOT / "target/release/bcon"]
     reference = {}
     for binary in binaries:
-        run(binary, reference, large=args.prompts_4k, virgl=args.virgl)
+        run(binary, reference, large=args.prompts_4k, virgl=args.virgl, mixed=args.mixed_styles)
