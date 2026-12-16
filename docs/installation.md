@@ -6,19 +6,15 @@ English | **[Japanese](installation.ja.md)**
 
 ## Quick Start
 
-We recommend **rootless startup** for your first run. [Install bcon for your distribution](#supported-systems), then log in as a regular user on a free local text console (try `Ctrl+Alt+F3`).
+After [installation](#supported-systems), we recommend running bcon **as a regular user (rootless)** on a local Linux text console.
 
 ```bash
 bcon
 ```
 
-Leave `getty` enabled. You can start bcon without `sudo` or a config file. Type `exit` in the last shell to return to your original shell.
+Type `exit` to quit.
 
 [User settings](#user-config) · [Start automatically after login](#autostart) · [Use bcon at the login prompt (systemd)](#systemd)
-
-### What is a virtual console?
-
-Linux lets you switch between workspaces (virtual consoles) while keeping your desktop open. For example, if GNOME is on `tty2`, press `Ctrl+Alt+F3` to switch to `tty3` and `Ctrl+Alt+F2` to return. Run `sudo fgconsole` in a desktop terminal to check its console number.
 
 ## Supported Systems
 
@@ -344,6 +340,8 @@ If `/etc/bcon/config.toml` already exists (as on Arch Linux with the AUR package
 | Vim keybindings + [Japanese input](#japanese-input) | `sudo bcon --init-config=system,vim,jp` |
 
 ### 2. Enable automatic startup
+
+#### What is a virtual console?
 
 Linux lets you switch between multiple workspaces (virtual consoles) on one monitor. Your desktop occupies one of them. Choose a free console for bcon. This example uses `tty2`. Avoid `tty1` because it may conflict with the login screen.
 

@@ -21,17 +21,13 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 
 ## Quick Start
 
-初めてなら **一般ユーザーでの起動（rootless）** がおすすめです。デスクトップを開いたまま試せます。
-
-1. [bcon をインストール](docs/installation.ja.md#対応システム)します。
-2. `Ctrl+Alt+F3` などで空いている[テキストコンソール](docs/installation.ja.md#仮想コンソールとは)に切り替え、ログインします。
-3. `sudo` や設定ファイルなしで起動します。
+[インストール](docs/installation.ja.md#対応システム)後は、Linux のテキストコンソールで **一般ユーザーとして起動（rootless）** するのがおすすめです。
 
 ```bash
 bcon
 ```
 
-`Ctrl+Shift+Enter` で右に新しいペインが開きます。各ペインで `exit` を実行すると元のシェルに戻ります。
+終了するには `exit` を入力します。
 
 [日本語入力とキーバインドの設定](docs/configuration.ja.md#設定ファイルの生成---init-config) · [ログイン画面から使う（systemd）](docs/installation.ja.md#systemd)
 

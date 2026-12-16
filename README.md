@@ -21,17 +21,13 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 
 ## Quick Start
 
-We recommend **starting as a regular user (rootless)**. You can keep your desktop open.
-
-1. [Install bcon](docs/installation.md#supported-systems) for your distribution.
-2. Switch to a free local [text console](docs/installation.md#what-is-a-virtual-console) (try `Ctrl+Alt+F3`) and log in.
-3. Start bcon without `sudo` or a config file.
+After [installation](docs/installation.md#supported-systems), we recommend running bcon **as a regular user (rootless)** on a local Linux text console.
 
 ```bash
 bcon
 ```
 
-Press `Ctrl+Shift+Enter` to open a pane on the right. Type `exit` in each pane to return to your original shell.
+Type `exit` to quit.
 
 [Configure keybindings and Japanese input](docs/configuration.md#generating-a-config-file---init-config) · [Use bcon at the login prompt (systemd)](docs/installation.md#systemd)
 
