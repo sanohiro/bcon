@@ -56,8 +56,7 @@ cjk = "Noto Sans CJK JP"           # またはフルパス: "/usr/share/fonts/..
 emoji = "Noto Color Emoji"
 symbols = "Hack Nerd Font Mono"
 size = 16.0                          # フォントサイズ (px, デフォルト: 16.0)
-render_mode = "lcd"
-lcd_filter = "light"
+render_mode = "grayscale"           # 既定値。サブピクセル描画には "lcd" を指定
 
 [keybinds]
 # OSC 133 のプロンプト間を移動。既定では割り当てなし
@@ -117,9 +116,11 @@ clipboard_file = ""          # 既定はメモリに保存
 
 既定の `resolution = "auto"` は、現在と推奨のうち総画素数が多い方を選びます。たとえば推奨が 1280×800 でも、Linux が `video=1920x1080` を適用済みなら 1920×1080 を維持します。起動時が 1024×768 なら 1280×800 に切り替えます。
 
+仮想マシンでは、解像度の切り替えに伴ってウィンドウの大きさが変わることがあります。起動前の解像度を維持するには、`[display]` で `resolution = "current"` を指定します。
+
 ### 画面の回転
 
-縦置きなら `rotation = 90` または `270` を指定します。文字に色がにじむときは、`[font]` で `render_mode = "grayscale"` を試すか、回転後の配列に合わせて `lcd_subpixel`（`rgb`、`bgr`、`vrgb`、`vbgr`）を選びます。
+縦置きなら `rotation = 90` または `270` を指定します。既定のグレースケール描画は画面の向きに依存しません。`[font]` で `render_mode = "lcd"` を指定した場合は、回転後の配列に合わせて `lcd_subpixel`（`rgb`、`bgr`、`vrgb`、`vbgr`）を選びます。
 
 ### モニターの切替と復旧
 

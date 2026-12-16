@@ -56,8 +56,7 @@ cjk = "Noto Sans CJK JP"           # or full path: "/usr/share/fonts/.../X.ttf"
 emoji = "Noto Color Emoji"
 symbols = "Hack Nerd Font Mono"
 size = 16.0                          # Font size in px (default: 16.0)
-render_mode = "lcd"
-lcd_filter = "light"
+render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
 # Optional OSC 133 prompt navigation, unbound by default
@@ -118,9 +117,11 @@ Restart bcon after changing resolution or rotation. For `bcon@tty2.service`, edi
 
 The default `resolution = "auto"` chooses whichever of the current and preferred resolutions has more pixels. For example, if the monitor prefers 1280×800 and Linux has already applied `video=1920x1080`, bcon keeps 1920×1080. If Linux starts at 1024×768, bcon switches to 1280×800.
 
+A virtual machine may resize its window when the guest changes resolution. To keep the active resolution at startup, set `resolution = "current"` in `[display]`.
+
 ### Display rotation
 
-For portrait orientation, set `rotation = 90` or `270`. If you see colored edges on text, try `render_mode = "grayscale"` in `[font]` or set `lcd_subpixel` to match the rotated panel layout (`rgb`, `bgr`, `vrgb`, `vbgr`).
+For portrait orientation, set `rotation = 90` or `270`. Grayscale rendering is the default and works in any orientation. If you explicitly select `render_mode = "lcd"` in `[font]`, set `lcd_subpixel` to match the rotated panel layout (`rgb`, `bgr`, `vrgb`, or `vbgr`).
 
 ### Switching and recovering a display
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Text now uses grayscale antialiasing by default to avoid colored edges on scaled displays. Set `render_mode = "lcd"` under `[font]` to keep LCD subpixel rendering. Font size and display resolution defaults are unchanged.
+
 ## [1.9.1] - 2026-12-16
 
 ### Fixed
