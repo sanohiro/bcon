@@ -6,6 +6,247 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 16, 2026 tracing the virgl first commit
+
+The earlier `initial_commit_start` → `modeset` interval spans the
+whole switch, including validation and plane discovery. Release
+`e4e0c19`, KVM, Debian, virgl over WSL2 D3D12 on the RTX 4070 Ti,
+warm guest caches. Both seats displayed the same PTY test workload.
+The following medians are in ms. The USB and virtio columns refer
+to the tablet, with the same virtio-vga-gl adapter in both VMs.
+
+### Guest and host traces
+
+We filtered the guest function graph to the DRM atomic, fence and
+cursor paths and timed host virglrenderer calls and SDL swaps in
+the QEMU process. Each column pools eight launches after priming,
+four with capture and four without. The guest trace separates test
+and commit by ioctl order. The host trace uses the last command
+submission preceding the frame fence. Host and guest work overlaps,
+so the two groups of rows cannot be added.
+
+| Guest interval | USB | virtio |
+| --- | ---: | ---: |
+| Full switch | 38.980 | 58.934 |
+| First atomic ioctl (test) | 0.015 | 0.015 |
+| DMA fence wait inside second ioctl | 38.729 | 58.664 |
+| Full switch less fence wait, per sample | 0.272 | 0.268 |
+
+The stack was `drm_mode_atomic_ioctl` → `drm_atomic_helper_wait_for_fences`
+→ `dma_fence_wait_timeout` → `dma_fence_default_wait`. Waiting for
+the rendered buffer accounts for over 99% of the switch in both VMs.
+Skipping validation would save very little and removing synchronization
+could expose an unfinished frame.
+
+| Host interval | USB | virtio |
+| --- | ---: | ---: |
+| Final virgl_renderer_submit_cmd | 3.75 | 22.91 |
+| Following virgl_renderer_create_fence | 24.93 | 24.64 |
+| Return from that call to SDL swap hook entry | 9.77 | 10.03 |
+
+With USB, renderer construction on the surfaceless worker allowed
+a separate earlier submission. With fast input the main thread built
+the renderers and sent more commands with the frame. The final host
+submission took about 19 ms longer. Time inside a host API call
+includes any driver work or blocking there. It cannot establish GPU
+execution time or prove that shader compilation was responsible.
+
+### Host renderer control
+
+Keep virgl and USB in the guest. Run QEMU once with the WSL D3D12
+host renderer and once with host llvmpipe, checking both renderer
+strings. This differs from running llvmpipe inside the guest. Each
+VM ran ten warm launches, five with capture and five bypassed, with
+host call tracing including virgl_renderer_poll. Guest kernel tracing
+was off. The table shows medians in ms across separate VMs.
+
+| Interval | D3D12 | Host llvmpipe |
+| --- | ---: | ---: |
+| Guest full switch [min, max] | 38.48 [37.47, 39.90] | 14.40 [13.78, 14.90] |
+| Host final command submission | 3.84 | 4.09 |
+| Host fence creation call | 24.46 | 0.50 |
+| Fence call return to SDL swap hook | 9.67 | 10.93 |
+| Last poll entry to SDL swap hook | 0.36 | 1.55 |
+
+The 24.08 ms difference in the switch closely tracks the 23.96 ms
+difference in the host fence call. This localizes much of the wait to
+the host rendering path on WSL. The remaining interval includes host
+polling. These measurements cannot distinguish GPU completion from
+notification latency. They also do not compare sustained rendering
+performance or justify forcing software rendering.
+
+### Capture overhead
+
+The virgl runner reads the SDL hook's saved PPM. Pausing the Python
+poller alone leaves GL readback active. In a separate control we
+alternated capture enabled and bypassed inside the swap hook while
+still calling SDL. We waited 320 ms before enabling capture again
+and verified the key echo on the next frame. The bypassed interval
+has no host marker measurement. These guest timings include ten
+warm pairs per seat, tracing on, without kernel function tracing.
+
+| Guest interval | USB capture → bypass | virtio capture → bypass |
+| --- | ---: | ---: |
+| Full switch | 38.13 → 38.28 | 58.30 → 58.60 |
+| Switch return to retirement | 18.33 → 13.95 | 18.18 → 13.86 |
+
+Readback affected work after the switch. It did not account for
+the long fence wait.
+
+### Scheduling trials
+
+Twelve warm rounds per seat, rotating the four launch positions
+and reversing order in blocks. Tracing on, normal host capture and
+immediate echo. One experimental release used temporary switches
+for the variants. Wins compare against the merged build in the
+same round. CPU is guest process time, sampled in 10 ms ticks.
+
+| Tablet | Trial | Host marker ms [Q1, Q3] | Wins | Switch ms | CPU ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| USB | Baseline | 145.22 [142.99, 146.18] | — | 38.93 | 80 |
+| USB | Flush before renderer setup | 145.09 [142.70, 146.95] | 9/12 | 39.28 | 100 |
+| USB | Flush after text renderer setup | 144.18 [142.22, 146.05] | 7/12 | 39.56 | 100 |
+| USB | Finish after swap | 146.25 [143.62, 149.32] | 2/12 | 0.24 | 140 |
+| virtio | Baseline | 145.02 [143.99, 146.99] | — | 59.42 | 90 |
+| virtio | Flush before renderer setup | 140.09 [138.14, 142.81] | 11/12 | 40.15 | 100 |
+| virtio | Flush after text renderer setup | 146.20 [145.15, 147.46] | 5/12 | 39.64 | 110 |
+| virtio | Always prepare surfaceless when supported | 139.30 [136.40, 140.12] | 11/12 | 40.39 | 100 |
+
+The explicit finish moved 39.03 ms into swap return to buffer lock.
+Forcing worker setup with fast input saved 5.72 ms (3.94%) at the
+cost of an extra context handoff and higher median CPU. USB already
+takes this path. The flush variants increased CPU and the benefit
+depended on the seat. We removed all four variants and retained
+only the [timing markers](../tests/automation/README.md#alternating-startup-samples).
+
+### Checking the new markers
+
+Release `99cf67e81c1b` against `1e04efa133b4` with tracing enabled,
+ten alternating warm pairs and immediate key echo. Priming images
+matched pixel for pixel in all three VMs. Each new trace contained
+the atomic and cursor intervals in order. Medians in ms.
+
+| Backend and tablet | Test | Commit | Cursor install | Cursor move | Host marker before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| virgl USB | 0.014 | 39.651 | 16.386 | 1.810 | 143.69 → 145.36 |
+| virgl virtio | 0.015 | 60.169 | 16.330 | 1.815 | 145.81 → 146.41 |
+| llvmpipe USB | 0.014 | 0.079 | 4.128 | 0.073 | 113.44 → 108.30 |
+
+The instrumented build won 5, 4 and 6 pairs respectively. Treat
+these as checks of the measurement path. No runtime optimization
+is inferred. On physical Linux and Parallels compare the blocking
+ioctl interval and the time to actual prompt display before considering
+changes to synchronization. The host virgl timings are specific to this
+VM stack. Cursor installation happens after committing the first image
+and can affect immediate input even if the image is already visible.
+
+## December 16, 2026 checking the 100 ms target after PR #65
+
+Release `e4e0c19` (SHA-256 prefix `1e04efa1`), WSL2 x86-64, QEMU/KVM,
+Debian guest with Mesa 25.0.7. We ran the same binary in both slots of
+the alternating runner, pooling ten warm pairs after priming per VM.
+Each launch sent a key immediately after marker detection. USB is the
+usual QEMU tablet. The virtio tablet is a device control in another VM.
+Both seats retain keyboard and pointer input. Virgl uses host D3D12
+on the RTX 4070 Ti. Neither backend measures a physical display.
+
+### Two clocks
+
+These traces use the launcher's guest stamp just before exec through
+first-frame retirement, and independently the host trigger through
+marker detection. All 80 measured traces processed a PTY change by
+the start of the first draw. Each interval is computed per launch
+before taking medians [inclusive quartiles] in ms. The two intervals
+overlap. Host observation can precede completion of cursor setup.
+
+| Backend | Tablet | Guest exec to PTY frame | <100 ms | Host marker | <100 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| llvmpipe | USB | 95.53 [91.18, 96.13] | 20/20 | 108.58 [106.70, 114.56] | 0/20 |
+| llvmpipe | virtio | 69.91 [66.21, 70.66] | 20/20 | 88.55 [80.85, 89.43] | 20/20 |
+| virgl | USB | 145.70 [144.12, 146.81] | 0/20 | 145.64 [143.40, 150.21] | 0/20 |
+| virgl | virtio | 146.01 [143.23, 147.79] | 0/20 | 147.48 [143.92, 148.85] | 0/20 |
+
+Input, GPU worker completion, first draw and modeset return below are
+cumulative from main. Only the blocking commit column is a duration.
+The GPU worker includes renderer setup when input is still pending.
+
+| Backend | Tablet | Input | GPU worker | Draw start | Blocking commit | Modeset return |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | USB | 75.86 | 54.16 | 79.27 | 0.20 | 86.68 |
+| llvmpipe | virtio | 20.39 | 42.48 | 56.21 | 0.23 | 64.37 |
+| virgl | USB | 77.86 | 52.57 | 82.60 | 40.55 | 123.83 |
+| virgl | virtio | 21.41 | 33.19 | 62.19 | 60.92 | 124.46 |
+
+The USB tablet alone took 55–56 ms to open. The keyboard opened
+after it, so deferring input setup risks losing early keys. XKB through
+input completion cost about 2 ms. With faster input, driver work becomes
+critical. On virgl the 20 ms earlier draw coincided with a 20 ms longer
+blocking commit. Moving input earlier alone would miss the target here.
+
+To check the cost of host image polling, a temporary runner
+alternated normal polling with a 250 ms pause before the first
+post-launch screenshot (ten warm virgl pairs per tablet, tracing on,
+no echo). Only guest intervals are comparable. Median blocking commit
+fell from 40.28 to 39.17 ms on USB and 61.14 to 59.81 ms on virtio.
+Guest exec to PTY frame fell from 145.39 to 142.52 ms and 145.38 to
+140.83 ms respectively. On virgl the Python poller reads an image
+written by the SDL hook. The hook still performed GL readback during
+the pause. The separate bypass experiment above isolates that cost.
+
+With tracing disabled in four more VMs, only the virtio tablet with
+llvmpipe consistently cleared 100 ms on the host. CPU excludes the
+PTY worker and has 10 ms resolution. All major fault medians were zero.
+
+| Backend | Tablet | Host marker ms | <100 ms | Echo ms | CPU ms | RSS KiB | Minor faults |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | USB | 113.62 [108.68, 115.45] | 0/20 | 14.72 | 95 | 118024 | 16726 |
+| llvmpipe | virtio | 85.54 [80.95, 89.55] | 20/20 | 14.77 | 90 | 117904 | 16455 |
+| virgl | USB | 143.40 [142.63, 147.60] | 0/20 | 31.86 | 80 | 90646 | 8297.5 |
+| virgl | virtio | 145.24 [142.78, 150.80] | 0/20 | 31.18 | 85 | 90918 | 7827 |
+
+To repeat, use the same release binary twice. Run with and without
+`--virgl`, with and without `--virtio-tablet`, then unset
+`BCON_STARTUP_TIMING` and repeat.
+
+```sh
+BCON_STARTUP_TIMING=1 python3 tests/automation/qemu/startup.py \
+    target/release/bcon target/release/bcon --repeat 10 --echo-delay-ms 0
+```
+
+### Changes tested and removed
+
+The following release trials compare each prototype with the merged
+binary, alternating AB/BA. Times are warm host marker medians in ms
+except the fresh shader row. Each GPU cell shows before → after and
+paired wins. A dash indicates no run.
+
+| Prototype | llvmpipe | virgl |
+| --- | ---: | ---: |
+| Bind window on GPU worker, traced | 114.70 → 113.55 (8/10) | — |
+| Also draw one scratch glyph before handoff | 110.67 → 104.51 (9/10) | 143.84 → 148.17 (2/10) |
+| Scratch glyph in separate FBO | 114.64 → 105.53 (13/15) | 143.88 → 140.77 (8/10) |
+| Same FBO with fresh guest shader cache | 179.95 → 181.14 (4/10) | — |
+| FBO with zero viewport | 107.40 → 106.69 (5/10, traced) | 147.53 → 143.95 (8/10) |
+| Parallel main font read, explicit file | 107.91 → 108.19 (4/10) | 153.07 → 148.24 (7/10) |
+| Parallel system font lookup, traced | 115.22 → 113.98 (8/10) | — |
+
+Moving the window complicated ownership for a small effect. A trial
+draw could hide about 5 ms of first text work on llvmpipe, but virgl
+CPU rose from 80 to 120 ms with the window and to 105 ms with the
+separate framebuffer. The latter also raised llvmpipe RSS by 284 KiB
+and CPU from 90 to 100 ms. Treat the two llvmpipe separate FBO runs
+as exploratory because a single-core host build overlapped them.
+Even with a zero viewport virgl used 110 ms of CPU. Parallel font
+lookup moved input startup from 9.12 to 5.85 ms with a system family,
+with little effect on the marker and no consistent gain across fonts.
+
+No runtime change survived these checks. On physical Linux repeat with
+the actual seat and a real prompt, record device open and KMS timings
+and compare against external display observation. On ARM64 Parallels
+record the virtual input devices and renderer first, then repeat warm
+and cold launches and immediate key echo. Neither host has been tested
+in this series.
+
 ## December 16, 2026 first content modeset
 
 The first composed GBM buffer can also carry the initial blocking KMS
