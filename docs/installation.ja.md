@@ -311,7 +311,9 @@ EOF
 <details>
 <summary><strong>ログイン後に自動起動する（rootless）</strong></summary>
 
-ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。`tty2` は空いている番号に読み替え、`getty` は有効のままにします。[仮想コンソールとは？](#仮想コンソールとは)
+`tty2` は一例です。自動起動したい[仮想コンソール](#仮想コンソールとは)の番号に変更できます。`tty` の判定で、SSH やほかのコンソールにログインしたときは bcon が起動しないようにしています。
+
+`getty` は有効のまま、ログイン時に読み込まれるファイル（Bash なら既存の `~/.bash_profile` や `~/.profile`、Zsh なら `~/.zprofile`）の末尾に追加します。
 
 ```bash
 if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
@@ -319,7 +321,7 @@ if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
 fi
 ```
 
-次のログインから `tty2` だけで起動します。SSH や GUI には影響しません。bcon を終了するとログアウトします。解除するには追記した部分を削除します。
+bcon を終了するとログアウトします。解除するには追記した部分を削除します。
 
 </details>
 

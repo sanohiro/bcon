@@ -311,7 +311,9 @@ EOF
 <details>
 <summary><strong>Start automatically after login (rootless)</strong></summary>
 
-Add this at the end of the login file your shell already reads (`~/.bash_profile` or `~/.profile` for Bash or `~/.zprofile` for Zsh). Choose a free console in place of `tty2` and leave `getty` enabled. [What is a virtual console?](#what-is-a-virtual-console)
+`tty2` is just an example. Choose the number of the [virtual console](#what-is-a-virtual-console) where you want bcon to start. The `tty` check prevents bcon from starting when you log in over SSH or on another console.
+
+Leave `getty` enabled and add this block to the end of your shell’s login file (`~/.bash_profile` or `~/.profile` for Bash, `~/.zprofile` for Zsh).
 
 ```bash
 if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
@@ -319,7 +321,7 @@ if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
 fi
 ```
 
-This leaves SSH and desktop logins alone. Exit bcon to log out. Remove the block to undo.
+Exit bcon to log out. Remove the block to undo.
 
 </details>
 
