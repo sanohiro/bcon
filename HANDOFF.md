@@ -178,7 +178,7 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 - Operate via Codex started over SSH on the Linux test machine, whether Parallels
   or physical hardware. Use actual bcon input/captures for feature/app checks.
 - All commit, PR, release and issue messages must be English.
-- Never push/tag without an explicit instruction. No new publication requested.
+- Follow the current branch push, tag and release rules in `CLAUDE.md`.
 
 ## Completed in this working tree
 

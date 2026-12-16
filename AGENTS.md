@@ -4,4 +4,4 @@ Read and follow [CLAUDE.md](./CLAUDE.md) for this repository's architecture, cod
 
 Read [HANDOFF.md](./HANDOFF.md) for any active task handoff, and follow the handoff instructions in `CLAUDE.md` when passing work to another agent.
 
-In particular, do not run `git push` or `git tag` without an explicit user instruction.
+Push branches as needed for the requested work without asking for separate confirmation. Creating or pushing tags and publishing releases still require explicit user instructions.
