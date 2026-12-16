@@ -1,17 +1,18 @@
 """Measure text editing and scrolling on the login seat of a disposable guest."""
+import argparse
 import json
 from pathlib import Path
 import re
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 
 from PIL import ImageChops
 from run import CACHE, HERE, ROOT, machine, wait_for
 
-CASES = ("edit", "status", "scroll-one", "scroll-four", "preview", "overlap", "two-previews", "removed")
+CASES = ("edit", "status", "scroll-one", "scroll-four", "preview", "overlap", "two-previews", "removed",
+         "prompt", "styled-prompt")
 WORKER = r'''#!/usr/bin/python3
 import base64
 import os
@@ -24,8 +25,9 @@ def out(text):
     print(text, end="", flush=True)
 
 scene = "\033[2J\033[H" + "\r\n".join(str(i) + " Dense terminal 日本語 " * 4 for i in range(34))
-out("\033[2 q" + scene)
-for case in range(8):
+first, stop, count = map(int, Path("rows-plan").read_text().split())
+out("\033[2 q" + (scene if first == 0 else ""))
+for case in range(first, stop):
     if case == 4:
         out(scene)
         data = base64.b64encode((b"\xff\x00\x00" * 16 + b"\x00\xff\x00" * 16) * 24).decode()
@@ -34,15 +36,22 @@ for case in range(8):
         out("\033[3;68H\033_Ga=T,i=85,f=24,s=1,v=1,c=20,r=10,C=1,q=2;AAD/\033\\")
     if case == 7:
         out("\033_Ga=d,d=A,q=2;\033\\")
-    out("\033[999;1H")
+    if case >= 8:
+        out("\033[2J\033[Hheader 日本語\033[3;1H$ ")
+    else:
+        out("\033[999;1H")
     Path(f"ready-{case}").touch()
-    for i in range(80):
+    for i in range(count):
         if os.read(0, 1) != b"x":
             raise RuntimeError("unexpected input")
         if case == 0:
             out(f"\033[17;3H{i:04} test 日本語")
         elif case == 1:
             out(f"\033[?2026h\033[3;1H{i:04} test 日本語\033[33;1Hstatus {i:04}\033[?2026l")
+        elif case == 8:
+            out(f"\033[3;3H{i:04} test")
+        elif case == 9:
+            out(f"\033[3;3H\033[K\033[35m{i:04} 日本語 e\u0301\033[0m" + (" tail" if i % 2 == 0 else ""))
         elif case >= 4:
             out(f"\033[{12 if case == 5 else 33};3H{i:04} test 日本語")
         else:
@@ -54,29 +63,47 @@ time.sleep(30)
 '''
 
 
-def run(binary, reference):
+def resources(guest):
+    stat, rss = guest.shell('pid=$(cat bcon.pid); cat /proc/$pid/stat; grep ^Rss: /proc/$pid/smaps_rollup').splitlines()
+    return sum(map(int, stat.split()[13:15])), int(rss.split()[1])
+
+
+def run(binary, reference, *, large=False, virgl=False):
     directory = Path(tempfile.mkdtemp(prefix="rows-", dir=CACHE))
     print(binary, directory, flush=True)
-    with machine(directory) as guest:
+    size = (3840, 2160) if large else (1024, 768)
+    count = 40 if large else 80
+    first = CASES.index("prompt") if large else 0
+    with machine(directory, display=size, virgl=virgl) as guest:
+        ticks = int(guest.shell("getconf CLK_TCK"))
+        guest.shell(f"echo {first} {len(CASES)} {count} >rows-plan")
         guest.shell("cat >bcon", binary.read_bytes())
         guest.shell("cat >worker.py", WORKER.encode())
         guest.shell("cat >mono.ttf && touch colors.png reverse.png", (CACHE / "mono.ttf").read_bytes())
         startup = (HERE / "start.sh").read_bytes().replace(
             b"export RUST_LOG=info,bcon::terminal::parser=trace", b"export RUST_LOG=info BCON_LATENCY=1")
         guest.shell("bash -s", startup)
-        for index, name in enumerate(CASES):
+        for index in range(first, len(CASES)):
+            name = CASES[index]
             def wait_file(prefix):
                 wait_for(name, lambda: guest.shell(f"test -f {prefix}-{index} && echo yes || true"), 15)
 
             wait_file("ready")
             time.sleep(.25)
+            if index == first:
+                print("KVM", guest.qmp("query-kvm")["enabled"],
+                      guest.shell("grep 'Renderer: ' bcon.log | head -1").strip(), flush=True)
             offset = int(guest.shell("stat -c %s bcon.log"))
-            for _ in range(80):
+            start_cpu, _ = resources(guest)
+            for _ in range(count):
                 guest.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 10})
-                time.sleep(.044)
+                time.sleep(.085 if large else .044)
             wait_file("done")
             time.sleep(.15)
+            end_cpu, rss = resources(guest)
             picture = guest.frame(name)
+            if picture.size != size:
+                raise AssertionError(f"expected {size}, got {picture.size}")
             if name in ("preview", "overlap", "two-previews", "removed"):
                 # The preview covers columns 19..58. Check both halves
                 # and the underlying text after deleting the placement.
@@ -96,21 +123,27 @@ def run(binary, reference):
             samples = [list(map(float, match)) for match in re.findall(
                 r"latency: total ([\d.]+).*render ([\d.]+) \+ swap ([\d.]+)", log)]
             (directory / f"{name}.json").write_text(json.dumps(samples))
-            if len(samples) < 70:
+            if len(samples) < count * 7 // 8:
                 raise AssertionError(f"{name} recorded only {len(samples)} key timings")
             summary = {stage: (statistics.median(values), sorted(values)[int(.95 * len(values))])
                        for stage, values in zip(("total", "render", "swap"), zip(*samples))}
             if name == "preview":
                 print("First preview edit (total, render, swap) ms", samples[0], flush=True)
-            print(name, len(samples), "p50/p95 ms", summary, flush=True)
+            print(name, len(samples), "p50/p95 ms", summary,
+                  "CPU ms", 1000 * (end_cpu - start_cpu) / ticks, "RSS KiB", rss, flush=True)
             guest.shell(f"touch next-{index}")
 
 
 if __name__ == "__main__":
-    binaries = list(map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prompts-4k", action="store_true", help="only run the two prompt cases at 3840x2160")
+    parser.add_argument("--virgl", action="store_true", help="use the virgl guest adapter")
+    parser.add_argument("binaries", nargs="*", type=Path)
+    args = parser.parse_args()
+    binaries = args.binaries
     if not binaries:
         subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
         binaries = [ROOT / "target/release/bcon"]
     reference = {}
     for binary in binaries:
-        run(binary, reference)
+        run(binary, reference, large=args.prompts_4k, virgl=args.virgl)

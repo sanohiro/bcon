@@ -302,18 +302,29 @@ direct scanout and return to GPU composition with a release fence. Check
 `planes-*.png` alongside the KMS layout transitions in `bcon.log`.
 
 Run `tests/automation/qemu/test --only row-damage` to compare eight
-edits, including cursor jumps and Japanese text, against a full repaint.
+dense edits, including cursor jumps and Japanese text, against a full repaint.
+The same terminal then switches to a sparse prompt for eight more edits.
+The second comparison checks shrinking text, colored Japanese glyphs and
+the adjacent rows after direct back buffer reuse.
 Run `tests/automation/qemu/test rows` for the release timing benchmark,
 or append paths to multiple bcon binaries in the desired order. Each
 binary gets its own disposable guest. The worker reads 80 keys per case
-and waits for the controller to capture the final display. The eight cases
+and waits for the controller to capture the final display. The ten cases
 cover a line edit, a distant status update, one- and four-line scrolls,
 edits below a Kitty preview, edits in its rows, edits below two previews
-and deletion of both images. Color probes check both previews and the
-cleared regions after deletion.
+and deletion of both images, followed by plain and styled sparse prompts.
+Color probes check both previews and the cleared regions after deletion.
 Inspect the first preview sample as well as the steady-state percentiles.
-Later runs
-must match the first run pixel for pixel. The JSON rows under
+
+Use `tests/automation/qemu/test rows --prompts-4k work/before work/after`
+for just the two prompt cases at 3840×2160, 40 keys each at 85 ms intervals.
+Add `--virgl` for the virgl adapter. Check the reported KVM status and
+renderer before comparing runs. CPU ms covers the terminal process over
+each input sequence. RSS KiB samples that process after the last key.
+Both exclude the PTY worker and host graphics stack.
+
+Within one invocation, later runs must match the first run pixel for pixel.
+The JSON rows under
 `work/qemu/rows-*` report guest key-to-flip, render and swap durations
 in milliseconds. The timing tracker can miss keys during warmup or
 coalescing. The worker checks every input byte independently.
