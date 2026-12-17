@@ -126,10 +126,10 @@ pub struct SearchState {
     pub generation: u64,
     /// Search query
     pub query: String,
-    /// Match position list: (row, start_col, end_col)
+    /// Ordered (start_row, start_col, end_row, exclusive_end_col) ranges.
     /// row is absolute row including scrollback (0 = start of scrollback
     /// when the search ran; see `first_line`)
-    pub matches: VecDeque<(usize, usize, usize)>,
+    pub matches: VecDeque<(usize, usize, usize, usize)>,
     /// Row highlights retain their original indices as old matches expire.
     removed_matches: usize,
     /// `scrollback_total - scrollback_len` when the search ran. Rows evicted
@@ -137,8 +137,6 @@ pub struct SearchState {
     first_line: u64,
     /// Current match index
     pub current_match: usize,
-    /// Matches grouped by row for fast lookup (row -> [(start_col, end_col, match_index)])
-    row_matches: HashMap<usize, Vec<(usize, usize, usize)>>,
 }
 
 impl SearchState {
@@ -152,7 +150,6 @@ impl SearchState {
             matches: VecDeque::new(),
             removed_matches: 0,
             current_match: 0,
-            row_matches: HashMap::new(),
             first_line: 0,
         }
     }
@@ -161,15 +158,13 @@ impl SearchState {
     pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.removed_matches = 0;
-        self.row_matches.clear();
         self.current_match = 0;
     }
 
     fn expire_before(&mut self, oldest: u64) {
         let evicted = oldest.saturating_sub(self.first_line);
-        while let Some(&(row, _, _)) = self.matches.front() {
+        while let Some(&(row, ..)) = self.matches.front() {
             if row as u64 >= evicted { break; }
-            self.row_matches.remove(&row);
             self.matches.pop_front();
             self.removed_matches += 1;
             self.current_match = self.current_match.saturating_sub(1);
@@ -1163,7 +1158,7 @@ impl Terminal {
         if searched {
             self.execute_search();
             if let (Some(s), Some(target)) = (&mut self.search, points[3]) {
-                s.current_match = s.matches.iter().position(|&(r, c, _)| (r, c) == target).unwrap_or(0);
+                s.current_match = s.matches.iter().position(|&(r, c, ..)| (r, c) == target).unwrap_or(0);
             }
         }
 
@@ -3222,21 +3217,12 @@ impl Terminal {
     /// Execute search (search entire scrollback + grid)
     pub fn execute_search(&mut self) {
         self.grid.mark_all_dirty();
-        if let Some(search) = &mut self.search {
-            if search.query.is_empty() {
-                search.clear_matches();
-                return;
-            }
-        }
-        let query = match &self.search {
-            Some(s) if !s.query.is_empty() => s.query.clone(),
-            _ => return,
-        };
-
         let first_line = self.oldest_history_line();
-        let s = self.search.as_mut().unwrap();
+        let Some(s) = &mut self.search else { return };
         s.clear_matches();
         s.first_line = first_line;
+        let query = s.query.as_str();
+        if query.is_empty() { return; }
         let mut line = String::new();
         let mut columns = Vec::new();
         // Byte offsets of row starts in the current logical line.
@@ -3250,21 +3236,12 @@ impl Terminal {
             // Bound temporary storage even for a single unbroken stream.
             if continues && line.len() < 8192 + query.len() { continue; }
             let mut offset = 0;
-            while let Some(index) = line[offset..].find(&query) {
+            while let Some(index) = line[offset..].find(query) {
                 let start = offset + index;
                 let last = start + query.len() - 1;
                 let first = rows.partition_point(|&(pos, _)| pos <= start) - 1;
-                let id = s.matches.len();
-                for i in first..rows.len() {
-                    let (pos, r) = rows[i];
-                    if pos > last { break; }
-                    let end = rows.get(i + 1).map_or(line.len(), |p| p.0).min(last + 1);
-                    if pos == end { continue; }
-                    let a = columns[start.max(pos)].0;
-                    let b = columns[end - 1].1;
-                    if i == first { s.matches.push_back((r, a, b)); }
-                    s.row_matches.entry(r).or_default().push((a, b, id));
-                }
+                let end = rows.partition_point(|&(pos, _)| pos <= last) - 1;
+                s.matches.push_back((rows[first].1, columns[start].0, rows[end].1, columns[last].1));
                 offset = start + step;
             }
             if continues {
@@ -3293,7 +3270,7 @@ impl Terminal {
     /// or None when its row has left history since the search.
     fn current_match_line(&self) -> Option<(usize, usize)> {
         let s = self.search.as_ref()?;
-        let &(row, col, _) = s.matches.get(s.current_match)?;
+        let &(row, col, ..) = s.matches.get(s.current_match)?;
         let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
         Some((row.checked_sub(evicted)?, col))
     }
@@ -3320,41 +3297,38 @@ impl Terminal {
         }
     }
 
-    /// Check if row has search matches (for highlighting)
-    /// Returns: list of match ranges (start_col, end_col, is_current)
-    pub fn get_search_matches_for_display_row(
-        &self,
-        display_row: usize,
-    ) -> &[(usize, usize, usize)] {
-        static EMPTY: [(usize, usize, usize); 0] = [];
-
-        let search = match &self.search {
-            Some(s) => s,
-            None => return &EMPTY,
-        };
-
-        let scrollback_len = self.grid.scrollback_len();
-        let grid_rows = self.grid.rows();
-
-        // Convert display_row to absolute row
-        let abs_row = if self.scroll_offset == 0 {
-            scrollback_len + display_row
-        } else {
-            let scrollback_rows_shown = self.scroll_offset.min(grid_rows);
-            if display_row < scrollback_rows_shown {
-                scrollback_len - self.scroll_offset + display_row
-            } else {
-                scrollback_len + display_row - scrollback_rows_shown
+    /// Visible, disjoint (start, exclusive end, original match ID) spans.
+    /// Equal-length substrings have ordered starts and ordered ends. Keep
+    /// just the two endpoints per hit, even for thousands of overlapping
+    /// matches spanning many rows. Give the current hit priority in overlaps.
+    pub fn get_search_matches_for_display_row(&self, display_row: usize) -> Vec<(usize, usize, usize)> {
+        let mut spans = Vec::new();
+        let Some(s) = &self.search else { return spans };
+        let line = self.grid.scrollback_len() - self.scroll_offset + display_row;
+        let row = line + self.oldest_history_line().saturating_sub(s.first_line) as usize;
+        let first = s.matches.partition_point(|&(_, _, r, _)| r < row);
+        let past = s.matches.partition_point(|&(r, ..)| r <= row);
+        if first == past { return spans; }
+        let cols = self.grid.cols();
+        let right = cols - usize::from(cols > 0 && self.line_cell(line, cols - 1)
+            .attrs.contains(grid::CellAttrs::WIDE_SPACER));
+        let mut covered = 0;
+        for i in first..past {
+            let (r, a, last, b) = s.matches[i];
+            let a = if r == row { a } else { 0 };
+            let b = if last == row { b } else { right };
+            if i == s.current_match {
+                while spans.last().is_some_and(|&(start, _, _)| start >= a) { spans.pop(); }
+                if let Some((_, end, _)) = spans.last_mut() { *end = a.min(*end); }
+                covered = a;
             }
-        };
-
-        // O(1) lookup instead of O(n) linear scan
-        let evicted = self.oldest_history_line().saturating_sub(search.first_line) as usize;
-        search
-            .row_matches
-            .get(&(abs_row + evicted))
-            .map(|v| &v[v.partition_point(|&(_, _, id)| id < search.removed_matches)..])
-            .unwrap_or(&EMPTY)
+            if b > covered {
+                spans.push((a.max(covered), b, s.removed_matches + i));
+                covered = b;
+            }
+            if covered >= right && (i >= s.current_match || s.current_match >= past) { break; }
+        }
+        spans
     }
 
     /// Original index used by row highlights, independent of the live count.
@@ -4230,6 +4204,35 @@ mod animation_tests {
     }
 
     #[test]
+    fn search_crosses_chunk_boundaries_and_prioritizes_the_active_match() {
+        let mut t = Terminal::new(80, 5).unwrap();
+        t.process_output("界".repeat(4000).as_bytes());
+        t.start_search();
+        t.append_search_text("界界界");
+        t.execute_search();
+        let search = t.search.as_mut().unwrap();
+        assert_eq!(search.matches.len(), 3998);
+        search.current_match = 39;
+        t.scroll_back(t.grid.scrollback_len());
+        assert_eq!(t.get_search_matches_for_display_row(0).last(), Some(&(78, 80, 39)));
+        assert_eq!(t.get_search_matches_for_display_row(1)[0], (0, 4, 39));
+    }
+
+    #[test]
+    fn search_across_recompressed_wide_padding() {
+        let mut t = Terminal::new(8, 3).unwrap();
+        t.process_output("abc界d\r\n2\r\n3\r\n4".as_bytes());
+        t.resize(4, 3);
+        t.start_search();
+        t.append_search_text("c界");
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 2, 1, 2)]);
+        t.scroll_back(t.grid.scrollback_len());
+        t.select_word(1, 1);
+        assert_eq!(t.get_selection_text(), "abc界d");
+    }
+
+    #[test]
     fn logical_copy_and_search() {
         for (input, expected, query, count) in [
             ("abc界d", "abc界d", "c界", 1),
@@ -4258,7 +4261,7 @@ mod animation_tests {
         term.start_search();
         term.search.as_mut().unwrap().query = "界界".to_string();
         term.execute_search();
-        assert_eq!(term.search.as_ref().unwrap().matches, [(0, 1, 5), (0, 3, 7)]);
+        assert_eq!(term.search.as_ref().unwrap().matches, [(0, 1, 0, 5), (0, 3, 0, 7)]);
         term.search.as_mut().unwrap().query.clear();
         term.execute_search();
         assert!(term.search.as_ref().unwrap().matches.is_empty());

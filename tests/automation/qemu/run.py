@@ -577,6 +577,14 @@ class Guest:
                 expected = re.search(r"8;;(file://[^\x07\x1b]+)", output)[1]
             else:
                 expected = "bcon-52"
+                # First paste goes only into search. Only the second paste
+                # may reach the worker, including when IME dispatch is async.
+                self.keys("ctrl+shift+f ctrl+shift+v")
+                self.expect("search-paste", lambda im: self.font.find(
+                    im.crop((0, im.height - 32, im.width, im.height)), expected, [0]))
+                self.key("esc")
+                self.expect("search-dismiss", lambda im:
+                            im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
             self.key("ctrl", "shift", "v")
         elif name in ("bash", "zsh"):
             self.words(name, "shell")

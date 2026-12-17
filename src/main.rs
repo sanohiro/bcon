@@ -3030,6 +3030,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 key_owners.clear();
                 search_keys.clear();
                 toast_notifications.clear();
+                pending_close = None;
                 notification_panel_open = false;
                 mouse_selecting = false;
                 mouse_forced_local = 0;
@@ -5570,7 +5571,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for row in 0..grid.rows() {
                 if partial_render && !grid.is_row_dirty(row) { continue; }
                 let matches = term.get_search_matches_for_display_row(row);
-                for &(start_col, end_col, match_idx) in matches {
+                for (start_col, end_col, match_idx) in matches {
                     let clamped_end = end_col.min(grid.cols());
                     if start_col >= clamped_end {
                         continue;
@@ -5645,7 +5646,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let row_search_matches = if is_active && term.search.is_some() {
                 term.get_search_matches_for_display_row(row)
             } else {
-                &[][..]
+                Vec::new()
             };
             let current_match_idx = if is_active { term.current_search_match() } else { None };
 
@@ -5901,7 +5902,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Search highlight - blend in sRGB space to match GPU blending
                 if !row_search_matches.is_empty() {
-                    for &(start_col, end_col, match_idx) in row_search_matches {
+                    for &(start_col, end_col, match_idx) in &row_search_matches {
                         if col >= start_col && col < end_col.min(grid.cols()) {
                             let is_current = current_match_idx == Some(match_idx);
                             let hl_color = if is_current {
@@ -6935,100 +6936,105 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Search bar (screen bottom) ===
         let mut search_column = None;
-        if term.search.is_some() {
-            if let Some(ref search) = term.search {
-                let bar_h = cell_h + 8.0;
-                let bar_y = screen_h as f32 - bar_h;
-                let padding = 8.0_f32;
+        if let Some(ref search) = term.search {
+            let bar_h = cell_h + 8.0;
+            let bar_y = screen_h as f32 - bar_h;
+            let padding = 8.0_f32;
 
-                // Background
-                ui_renderer.begin();
-                ui_renderer.push_rounded_rect(
-                    0.0,
-                    bar_y,
-                    screen_w as f32,
-                    bar_h,
-                    0.0,
-                    UI_HEADER_BG,
+            // Background
+            ui_renderer.begin();
+            ui_renderer.push_rounded_rect(
+                0.0,
+                bar_y,
+                screen_w as f32,
+                bar_h,
+                0.0,
+                UI_HEADER_BG,
+            );
+            ui_renderer.flush(gl, screen_w, screen_h);
+
+            // Text
+            text_renderer.begin();
+
+            // Background color for LCD compositing (matches ui_renderer bar)
+            let search_bar_bg = rgb(UI_HEADER_BG);
+
+            // Prompt "/"
+            let prompt = "/";
+            for ch in prompt.chars() {
+                glyph_atlas.ensure_glyph(ch);
+            }
+            text_renderer.push_text_with_bg(
+                prompt,
+                padding,
+                bar_y + 4.0 + ascent,
+                [0.6, 0.6, 0.6, 1.0],
+                search_bar_bg,
+                &glyph_atlas,
+            );
+
+            // Fit the tail of a long paste, leaving room for the caret,
+            // composition and result count. Never split a grapheme cluster.
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+            let query_x = padding + cell_w;
+            let cols = ((screen_w as f32 - padding * 2.0) / cell_w) as usize;
+            let count = (!search.matches.is_empty()).then(|| {
+                format!("{}/{}", search.current_match + 1, search.matches.len())
+            });
+            let reserved = count.as_ref().map_or(0, |text| text.len() + 1)
+                + preedit.text().width();
+            let budget = cols.saturating_sub(reserved + 2);
+            let mut query_cols = 0;
+            let mut start = search.query.len();
+            for (index, cluster) in search.query.grapheme_indices(true).rev() {
+                if query_cols + cluster.width() > budget { break; }
+                start = index;
+                query_cols += cluster.width();
+            }
+            let query = &search.query[start..];
+            for ch in query.chars() {
+                glyph_atlas.ensure_glyph(ch);
+            }
+            text_renderer.push_text_with_bg(
+                query,
+                query_x,
+                bar_y + 4.0 + ascent,
+                [1.0, 1.0, 1.0, 1.0],
+                search_bar_bg,
+                &glyph_atlas,
+            );
+
+            search_column = Some(query_cols + 1);
+            if preedit.is_empty() {
+                text_renderer.push_rect(
+                    query_x + query_cols as f32 * cell_w, bar_y + 4.0,
+                    2.0, cell_h, [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
                 );
-                ui_renderer.flush(gl, screen_w, screen_h);
+            }
 
-                // Text
-                text_renderer.begin();
-
-                // Background color for LCD compositing (matches ui_renderer bar)
-                let search_bar_bg = rgb(UI_HEADER_BG);
-
-                // Prompt "/"
-                let prompt = "/";
-                for ch in prompt.chars() {
+            // Match count display
+            if let Some(match_info) = count {
+                for ch in match_info.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
-                text_renderer.push_text_with_bg(
-                    prompt,
-                    padding,
-                    bar_y + 4.0 + ascent,
-                    [0.6, 0.6, 0.6, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Search query
-                let query_x = padding + cell_w;
-                for ch in search.query.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                text_renderer.push_text_with_bg(
-                    &search.query,
-                    query_x,
-                    bar_y + 4.0 + ascent,
-                    [1.0, 1.0, 1.0, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Cursor
-                let query_cols: usize = search
-                    .query
+                let info_cols: usize = match_info
                     .chars()
                     .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
                     .sum();
-                search_column = Some(query_cols + 1);
-                let cursor_x = query_x + query_cols as f32 * cell_w;
-                text_renderer.push_rect(
-                    cursor_x,
-                    bar_y + 4.0,
-                    2.0,
-                    cell_h,
-                    [1.0, 1.0, 1.0, 0.8],
+                let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
+                text_renderer.push_text_with_bg(
+                    &match_info,
+                    info_x,
+                    bar_y + 4.0 + ascent,
+                    [0.7, 0.7, 0.7, 1.0],
+                    search_bar_bg,
                     &glyph_atlas,
                 );
-
-                // Match count display
-                if !search.matches.is_empty() {
-                    let match_info =
-                        format!("{}/{}", search.current_match + 1, search.matches.len());
-                    for ch in match_info.chars() {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                    let info_cols: usize = match_info
-                        .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                        .sum();
-                    let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
-                    text_renderer.push_text_with_bg(
-                        &match_info,
-                        info_x,
-                        bar_y + 4.0 + ascent,
-                        [0.7, 0.7, 0.7, 1.0],
-                        search_bar_bg,
-                        &glyph_atlas,
-                    );
-                }
-
-                glyph_atlas.upload_if_dirty(gl);
-                text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
             }
+
+            glyph_atlas.upload_if_dirty(gl);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
         // === Preedit rendering (IME composition text) ===
@@ -7086,6 +7092,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
                 x += glyph.width as f32 * cell_w;
+            }
+            if search_column.is_some() {
+                text_renderer.push_rect(
+                    ime_left + line.caret as f32 * cell_w, pe_y, 2.0, cell_h,
+                    [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
+                );
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
@@ -7898,7 +7910,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     if term.search.is_some() {
                         let current_match_idx = term.current_search_match();
-                        for &(start_col, end_col, match_idx) in
+                        for (start_col, end_col, match_idx) in
                             term.get_search_matches_for_display_row(cursor_row)
                         {
                             if cursor_col >= start_col && cursor_col < end_col.min(grid.cols()) {
