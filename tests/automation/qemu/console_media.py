@@ -46,11 +46,12 @@ def check_shared_shells(guest, session):
     print("PASS one login scope and independent PTYs after primary exit", flush=True)
 
 
-def check(guest, shared=False):
-    subprocess.run(["strip", "-o", guest.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
+def install_console(guest, shared=False, profile="debug"):
+    subprocess.run(["strip", "-o", guest.tmp / "bcon", ROOT / "target" / profile / "bcon"], check=True)
     guest.shell("sudo install -Dm755 /dev/stdin /usr/local/bin/bcon", (guest.tmp / "bcon").read_bytes())
-    guest.shell("sudo install -m644 /dev/stdin /etc/systemd/system/bcon@.service",
-                (ROOT / "bcon@.service").read_bytes())
+    for unit in ("bcon@.service", "bcon-recovery@.service"):
+        guest.shell(f"sudo install -m644 /dev/stdin /etc/systemd/system/{unit}",
+                    (ROOT / unit).read_bytes())
     password = secrets.token_hex(10)
     guest.shell("sudo chpasswd", f"tester:{password}\n".encode())
     if shared and "--shell " not in guest.shell("LC_ALL=C /bin/login --help"):
@@ -71,7 +72,11 @@ def check(guest, shared=False):
                     "sudo install -m755 newer/usr/bin/login /usr/bin/login", data)
     supported = "--shell " in guest.shell("LC_ALL=C /bin/login --help")
     assert not shared or supported, "console-session requires login --shell"
-    shared = supported
+    return password, supported
+
+
+def check(guest, shared=False):
+    password, shared = install_console(guest, shared)
     guest.shell("""set -e
 test ! -e /etc/bcon/config.toml
 sudo systemctl daemon-reload
