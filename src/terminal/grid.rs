@@ -4235,6 +4235,8 @@ impl Grid {
             positions[0], positions[1], positions[2], positions[3],
         ];
         let mut new_marks = [None; 8];
+        // Most scrollback precedes all cursor and viewport marks.
+        let first_mark = marks.iter().flatten().map(|&(r, _)| r).min().unwrap_or(0);
 
         // 2. Re-wrap each logical line to new_cols
         let mut reflowed_rows = Vec::new();
@@ -4300,19 +4302,21 @@ impl Grid {
             }
 
             // A position maps to the output row holding its source cell.
-            // The cursor may stay just past a full row (pending wrap).
-            for (i, (mark, new_mark)) in marks.iter_mut().zip(&mut new_marks).enumerate() {
-                let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
-                let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
-                let col = index - starts[chunk];
-                // A cursor in blank padding can land exactly at the new
-                // margin. Only preserve wrap after an actual full row.
-                if i >= 4 && col >= new_cols { continue; }
-                let wrap = i == 0 && col == new_cols
-                    && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
-                let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
-                *new_mark = Some((reflowed_rows.len() + chunk, col));
-                *mark = None;
+            if end > first_mark {
+                // The cursor may stay just past a full row (pending wrap).
+                for (i, (mark, new_mark)) in marks.iter_mut().zip(&mut new_marks).enumerate() {
+                    let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
+                    let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
+                    let col = index - starts[chunk];
+                    // A cursor in blank padding can land exactly at the new
+                    // margin. Only preserve wrap after an actual full row.
+                    if i >= 4 && col >= new_cols { continue; }
+                    let wrap = i == 0 && col == new_cols
+                        && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
+                    let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
+                    *new_mark = Some((reflowed_rows.len() + chunk, col));
+                    *mark = None;
+                }
             }
 
             for (i, chunk) in chunks.into_iter().enumerate() {

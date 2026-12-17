@@ -1560,7 +1560,7 @@ fn main() -> Result<()> {
     let seatd_available = false;
     let is_root = unsafe { libc::getuid() } == 0;
 
-    let mut use_seatd = match backend_mode {
+    let use_seatd = match backend_mode {
         BackendMode::Seatd => {
             if !seatd_available {
                 return Err(anyhow!(
@@ -1766,11 +1766,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     ));
                 }
                 warn!("libseat unavailable, falling back to VT backend: {}", e);
-                use_seatd = false;
             }
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let use_seatd = seat_session.is_some();
     #[cfg(all(target_os = "linux", feature = "seatd"))]
     if use_seatd {
         if let Some(ref seat_session) = seat_session {
@@ -2681,8 +2682,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut trial_seconds = 0;
     let mut trial_origin: Option<drm::output::RestoreTarget> = None;
     let mut input_since = 0;
-    let mut next_activity = Instant::now();
-    let mut activity_error = false;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let (mut next_activity, mut activity_error) = (Instant::now(), false);
     let mut probe_retry = None;
     let mut confirmed_outputs = Vec::new();
     let mut output_retry = None;
