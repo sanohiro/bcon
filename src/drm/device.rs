@@ -686,6 +686,25 @@ impl VtSwitcher {
         self.set_keyboard_mode(if enable { translated } else { K_OFF })
     }
 
+    /// Per-VT logical flags, not the physical LEDs shared with other VTs.
+    pub fn keyboard_flags(&self) -> Option<u8> {
+        const KDGKBLED: libc::c_ulong = 0x4b64;
+        let mut flags = 0u8;
+        if !self.is_focused() { return None; }
+        (unsafe { libc::ioctl(self.tty_fd, KDGKBLED, &mut flags) } == 0).then_some(flags)
+    }
+
+    pub fn set_keyboard_locks(&self, locks: u8) {
+        const KDSKBLED: libc::c_ulong = 0x4b65;
+        // Keep the high nibble (defaults) and Scroll Lock (console flow control).
+        if let Some(flags) = self.keyboard_flags() {
+            let next = (flags & !6) | (locks & 6);
+            if flags != next && unsafe { libc::ioctl(self.tty_fd, KDSKBLED, next as libc::c_ulong) } < 0 {
+                warn!("Cannot transfer VT lock flags: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+
     pub fn kernel_input(&self) -> bool {
         self.kernel_input
     }

@@ -170,6 +170,21 @@ impl ModifierState {
         leds
     }
 
+    fn import_locks(&mut self, flags: u8) {
+        let mut locked = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
+        for (name, led, bit) in [(xkb::MOD_NAME_CAPS, xkb::LED_NAME_CAPS, 4),
+                                 (xkb::MOD_NAME_NUM, xkb::LED_NAME_NUM, 2)] {
+            let Some(mask) = 1u32.checked_shl(self.keymap.mod_get_index(name)) else { continue };
+            if (locked & mask != 0) == (flags & bit != 0) { continue; }
+            // A custom keymap can use Mod2 for something unrelated to Num Lock.
+            let mut probe = xkb::State::new(&self.keymap);
+            probe.update_mask(0, 0, mask, 0, 0, 0);
+            if probe.led_name_is_active(led) { locked ^= mask; }
+        }
+        let layout = self.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED);
+        self.state.update_mask(0, 0, locked, 0, 0, layout);
+    }
+
     /// Current effective (depressed + latched + locked) modifiers.
     fn current(&self) -> (bool, bool, bool) {
         let active = |idx| {
@@ -365,8 +380,12 @@ pub struct EvdevKeyboard {
     rotation: u32,
 }
 
-fn seat_transition(state: KeyState, count: u32) -> bool {
-    matches!((state, count), (KeyState::Pressed, 1) | (KeyState::Released, 0))
+fn is_typing_keyboard(device: &input::Device) -> bool {
+    device.keyboard_has_key(30) == Ok(true) && device.keyboard_has_key(28) == Ok(true)
+}
+
+fn seat_transition(pressed: bool, count: u32) -> bool {
+    count == u32::from(pressed)
 }
 
 fn stale_display_press(key: &RawKeyEvent, since: u64) -> bool {
@@ -632,6 +651,7 @@ impl EvdevKeyboard {
         events: &mut std::collections::VecDeque<InputEvent>,
         since: u64,
         preview: bool,
+        mut kernel_flags: impl FnMut() -> Option<u8>,
     ) {
         if let Some(deadline) = self.retry_resume {
             if Instant::now() < deadline { return; }
@@ -657,7 +677,7 @@ impl EvdevKeyboard {
 
                         // Only the first press and final release on this seat
                         // change the logical state of a key shared by keyboards.
-                        if !seat_transition(key_state, key_event.seat_key_count()) { continue; }
+                        if !seat_transition(key_state == KeyState::Pressed, key_event.seat_key_count()) { continue; }
 
                         // Get keysym and UTF-8 (before state update)
                         let sym = self.mods.state.key_get_one_sym(xkb_keycode);
@@ -749,6 +769,7 @@ impl EvdevKeyboard {
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::Button(b) => {
+                            if !seat_transition(b.button_state() == ButtonState::Pressed, b.seat_button_count()) { continue; }
                             let Some(button) = MouseButton::from_evdev(b.button()) else { continue };
                             let (x, y) = self.logical_mouse();
                             match b.button_state() {
@@ -871,6 +892,10 @@ impl EvdevKeyboard {
                         }
                         configure_touchpad(&mut device, &self.mouse_config);
                         if device.has_capability(input::DeviceCapability::Keyboard) {
+                            // Import before translating the first key in this batch.
+                            if is_typing_keyboard(&device) && !self.keyboards.iter().any(is_typing_keyboard) {
+                                if let Some(flags) = kernel_flags() { self.mods.import_locks(flags); }
+                            }
                             sync_leds = true;
                             self.keyboards.push(device);
                         }
@@ -905,8 +930,7 @@ impl EvdevKeyboard {
         // existing devices too. Reapply locks once per batch, after removals.
         if sync_leds {
             // Power switches and media keys can also have Keyboard capability.
-            self.typing_keyboard = self.keyboards.iter().any(|device|
-                device.keyboard_has_key(30) == Ok(true) && device.keyboard_has_key(28) == Ok(true));
+            self.typing_keyboard = self.keyboards.iter().any(is_typing_keyboard);
             let leds = self.mods.leds();
             for device in &mut self.keyboards { device.led_update(leds); }
         }
@@ -990,6 +1014,18 @@ impl EvdevKeyboard {
             warn!("Failed to resume libinput: {e:?}, retrying");
             self.retry_resume = Some(Instant::now() + Duration::from_secs(1));
         }
+    }
+
+    pub fn init_keyboard_locks(&mut self, flags: u8) {
+        self.mods.import_locks(flags);
+        let leds = self.mods.leds();
+        for device in &mut self.keyboards { device.led_update(leds); }
+    }
+
+    pub fn keyboard_locks(&self) -> u8 {
+        let leds = self.mods.leds();
+        u8::from(leds.contains(input::Led::CAPSLOCK)) * 4
+            + u8::from(leds.contains(input::Led::NUMLOCK)) * 2
     }
 
     pub fn typing_available(&self) -> bool {
@@ -1790,11 +1826,11 @@ mod modifier_state_tests {
     use super::*;
 
     #[test]
-    fn key_changes_once_per_seat() {
-        assert!(seat_transition(KeyState::Pressed, 1));
-        assert!(!seat_transition(KeyState::Pressed, 2));
-        assert!(!seat_transition(KeyState::Released, 1));
-        assert!(seat_transition(KeyState::Released, 0));
+    fn key_or_button_changes_once_per_seat() {
+        assert!(seat_transition(true, 1));
+        assert!(!seat_transition(true, 2));
+        assert!(!seat_transition(false, 1));
+        assert!(seat_transition(false, 0));
     }
 
     #[test]
@@ -1901,6 +1937,17 @@ mod modifier_state_tests {
         press(&mut mods, KEY_LEFTCTRL);
         mods.reset();
         assert_eq!(mods.current(), (false, false, false));
+    }
+
+    #[test]
+    fn kernel_locks_ignore_defaults_and_scroll() {
+        let mut mods = ModifierState::new(test_keymap(false));
+        for flags in [0x75, 0x73, 0x77, 0x71] {
+            mods.import_locks(flags);
+            assert_eq!(mods.leds().contains(input::Led::CAPSLOCK), flags & 4 != 0);
+            assert_eq!(mods.leds().contains(input::Led::NUMLOCK), flags & 2 != 0);
+            assert_eq!(mods.current(), (false, false, false));
+        }
     }
 
     #[test]

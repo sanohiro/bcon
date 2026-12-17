@@ -2511,6 +2511,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if let Some(vt) = &mut vt_switcher {
             vt.use_evdev_keyboard().context("Cannot disable VT keyboard")?;
             if evdev_keyboard.is_none() { vt.select_kernel_input(true)?; }
+            if login_vt.is_some() {
+                if let (Some(kb), Some(flags)) = (&mut evdev_keyboard, vt.keyboard_flags()) {
+                    kb.init_keyboard_locks(flags);
+                }
+            }
         }
     }
     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -2802,6 +2807,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // The borrow is released at the end of each iteration (or via `continue 'main_loop`).
         let term = tab_mgr.active_terminal_mut();
 
+        // A button released on another VT or during sleep will never reach
+        // this client. Only drain presses that were reported to the PTY.
+        let finish_drag = |term: &terminal::Terminal, buttons: &mut Vec<input::MouseButton>| {
+            for button in buttons.drain(..) {
+                let col = ((mouse_x - mouse_offset_x).max(0.) / cell_w as f64) as usize;
+                let row = ((mouse_y - mouse_offset_y).max(0.) / cell_h as f64) as usize;
+                let pixels = sgr_pixel_coords(term, mouse_x, mouse_y, mouse_offset_x, mouse_offset_y);
+                let _ = term.send_mouse_release(button as u8, col.min(term.grid.cols() - 1),
+                    row.min(term.grid.rows() - 1), pixels);
+            }
+        };
+
         // Poll for session events (VT switching)
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some(ref seat_session) = seat_session {
@@ -2832,6 +2849,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Session disabled (VT switched away).
                         info!("libseat: session disabled");
 
+                        finish_drag(term, &mut held_mouse_buttons);
                         // Send focus out event to terminal applications.
                         if let Err(e) = term.send_focus_event(false) {
                             log::debug!("Failed to send FocusOut event: {}", e);
@@ -2840,7 +2858,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
                         term.wheel_remainder = Default::default();
                         // Suspend input devices.
@@ -2944,6 +2961,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Kernel requests us to release the VT.
                         info!("VT release requested");
 
+                        finish_drag(term, &mut held_mouse_buttons);
                         // Send focus out event to terminal applications.
                         if let Err(e) = term.send_focus_event(false) {
                             log::debug!("Failed to send FocusOut event: {}", e);
@@ -2952,7 +2970,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
                         term.wheel_remainder = Default::default();
                         // Suspend input devices before releasing VT.
@@ -3104,7 +3121,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             shift_pressed = false;
             mouse_selecting = false;
             mouse_forced_local = 0;
-            held_mouse_buttons.clear();
+            let term = tab_mgr.active_terminal_mut();
+            finish_drag(term, &mut held_mouse_buttons);
+            term.wheel_remainder = Default::default();
             pending_input.clear();
             key_owners.clear();
             search_keys.clear();
@@ -3315,7 +3334,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // user can approve a newly preferred display.
                 if hotplug && trial_until.is_none() {
                     if let Some(kb) = &mut evdev_keyboard {
-                        kb.process_raw_events(&mut pending_input, input_since, false);
+                        kb.process_raw_events(&mut pending_input, input_since, false, || {
+                            vt_switcher.as_ref().filter(|vt| vt.kernel_input()).and_then(|vt| vt.keyboard_flags())
+                        });
                     }
                 }
                 let changes = drm::hotplug::detect_changes(&last_connector_snapshot, &snapshot);
@@ -3560,10 +3581,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut had_input = false;
         let queued = pending_input.len();
         if let Some(kb) = &mut evdev_keyboard {
-            kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
+            kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some(), || {
+                vt_switcher.as_ref().filter(|vt| vt.kernel_input()).and_then(|vt| vt.keyboard_flags())
+            });
             if let Some(vt) = &mut vt_switcher {
                 let need_kernel = !kb.typing_available();
                 if login_vt.is_some() && vt.kernel_input() != need_kernel {
+                    if need_kernel { vt.set_keyboard_locks(kb.keyboard_locks()); }
                     vt.select_kernel_input(need_kernel)?;
                     compose.reset();
                     if vt.kernel_input() {
@@ -3639,13 +3663,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 evdev_kb.cancel_repeat();
                 // The physical button-up can arrive while input is suppressed.
                 // Finish application drags at the last visible pointer position.
-                for button in held_mouse_buttons.drain(..) {
-                    let col = ((mouse_x - mouse_offset_x).max(0.) / cell_w as f64) as usize;
-                    let row = ((mouse_y - mouse_offset_y).max(0.) / cell_h as f64) as usize;
-                    let pixels = sgr_pixel_coords(term, mouse_x, mouse_y, mouse_offset_x, mouse_offset_y);
-                    let _ = term.send_mouse_release(button as u8, col.min(term.grid.cols() - 1),
-                        row.min(term.grid.rows() - 1), pixels);
-                }
+                finish_drag(term, &mut held_mouse_buttons);
                 mouse_selecting = false;
                 mouse_forced_local = 0;
             }
