@@ -1,0 +1,75 @@
+# bcon の実装を調べるときの参考資料
+
+[改善計画と試験条件](console-plan.ja.md)・[開発チェックリスト](roadmap.ja.md)・[自動試験ガイド](../tests/automation/README.md)
+
+2026-12-17、bcon `983c19e` を基準に整理。番号は改善計画と共通。今後も症状から参照先を探せるよう、読む関数と bcon に適用できる範囲を記す。リンク先の main/master は変わるので、実験を採用するときは確認した版・コミットと実測結果を追記する。ディストリビューションのパッチがある場合はゲストの版も記録する。
+
+## コンソールで問題が起きたときの切り分け
+
+| 症状 | 最初に見るもの | 次に読む箇所 |
+|---|---|---|
+| 電源操作が追加認証を要求する | 操作したシェル自身の TTY、Seat、VTNr、Active、同一 UID の別セッション | 下記の login → PAM → logind → polkit |
+| 操作中に端末が終了する | journal の `is idle, stopping`、TTY と PTY の atime、`IdleHint` | 01・02 のセッション単位 |
+| 電源操作が許可された後に終了が遅い | 停止ジョブ、対象 unit・scope、残ったプロセスと終了時刻 | `src/main.rs` の終了経路と `src/terminal/pty.rs` の reaper。認証とは別の調査 |
+| VT から戻ると入力が違う | 実入力・XKB・キーボード LED、最初の入力の時刻 | 03 の kmscon と libinput。logind の Active とデバイス再取得完了を別に観測 |
+| ペインを移動してもアプリが気づかない | DECSET 1004 の購読と PTY 受信順 | 07 の xterm と tmux |
+| 幅変更により文字や選択が変わる | 自動折り返し、全角用余白、履歴の最古行、表示位置 | 08・09 の VTE、Windows Terminal と Ghostty |
+
+### 01・02　ログイン、アイドル、権限
+
+順番に追うと、どの層で情報が欠けたかを判断できる。
+
+1. **コンソールの割り当て**　[systemd v257 の getty@.service](https://github.com/systemd/systemd/blob/v257/units/getty%40.service.in) と [bcon@.service](../bcon@.service) の `TTYPath`、標準入力、端末リセットと再起動を比較。bcon の親が持つ tty2 と、子が制御端末にしている pts/N は異なる。
+2. **ログイン**　[util-linux v2.41 の login.c](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c) で `PAM_TTY`、`pam_open_session`、子シェルの起動、`pam_close_session`、環境の初期化を追う。[kmscon の pty.c](https://github.com/kmscon/kmscon/blob/63193101afb46979f2eeb48e9c4949ed80e53b79/src/misc/pty.c) の `exec_child` が座席と VT 番号を渡す例。bcon では [PR #74](https://github.com/sanohiro/bcon/pull/74) で検証済みの主ログインに限定した。
+3. **PAM → logind**　[pam_systemd.c](https://github.com/systemd/systemd/blob/v257/src/login/pam_systemd.c) の `getenv_harder`、`XDG_SEAT`、`XDG_VTNR` と [logind-dbus.c](https://github.com/systemd/systemd/blob/v257/src/login/logind-dbus.c) の `tty_is_vc`、`Already occupied by a session` を読む。通常の利用者セッションを同一 VT に二重に割り当てる設計は避ける。アプリ内の環境変数だけで成功を判定しない。
+4. **アイドル**　[logind-session.c](https://github.com/systemd/systemd/blob/v257/src/login/logind-session.c) の `session_get_idle_hint`、`session_set_idle_hint`、`session_dispatch_stop_on_idle` を一緒に読む。[Linux 6.12 tty_io.c](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/tty_io.c) の `tty_update_time` はアクセス時刻の更新単位を調べる箇所。各キーで時刻が変わるとは限らない。[Debian の logind.conf](https://manpages.debian.org/trixie/systemd/logind.conf.5.en.html) ではマシン全体の `IdleAction` とセッション単位の `StopIdleSessionSec` を区別する。
+5. **活動通知の選択**　[swayidle の idlehint](https://github.com/swaywm/swayidle/blob/master/swayidle.1.scd) はイベントを基準にする考え方が参考になる。[login1 の D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html) と実際の版のソースでセッション種別と controller の制約を確認する。TTY の試作では [futimens の所要権限とタイムスタンプ](https://man7.org/linux/man-pages/man2/utimensat.2.html) も確認。システムポリシーと自然な放置時の動作を保持する。
+6. **認可**　[polkit 126 の systemd バックエンド](https://github.com/polkit-org/polkit/blob/126/src/polkitbackend/polkitbackendsessionmonitor-systemd.c#L426-L459) は UID 全体の active 状態も見る。同一 UID の SSH が残ると判定が変わり得る。別ユーザー、管理用 SSH の有無、ディストリビューションの既定ポリシーを揃えて比較する。
+
+観測例。対象のログインシェル内から実行する。SSH から `self` を調べると別のセッションを見ることになる。管理側からはセッション ID を指定する。
+
+```sh
+tty
+loginctl list-sessions
+loginctl show-session self -p Type -p Class -p Seat -p VTNr -p TTY -p Active -p Remote -p State -p IdleHint -p IdleSinceHintMonotonic
+loginctl show-seat seat0 -p ActiveSession
+stat -c '%n %X %Y' /dev/tty2 "$(tty)"
+busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff
+```
+
+`/dev/tty2` は選んだ実際の VT に合わせる。`CanPowerOff` は問い合わせ。実際の電源断、セッション停止の試験は専用 VM に限る。C API で情報が必要なら [sd_session_get_tty / sd_session_get_vt](https://man7.org/linux/man-pages/man3/sd_session_get_seat.3.html) の失敗条件と bcon 本体・子の所属の差を確認する。
+
+### 03〜05　入力機器、ログイン案内、PTY
+
+| 読むもの | 注目する箇所 | 適用時の注意 |
+|---|---|---|
+| [kmscon input_uxkb.c](https://github.com/kmscon/kmscon/blob/63193101afb46979f2eeb48e9c4949ed80e53b79/src/input/input_uxkb.c)・[XKB state](https://xkbcommon.org/doc/current/group__state.html) | `uxkb_dev_update_keyboard_leds` と `xkb_state_led_name_is_active` | 入力後の状態を使う。bcon は [libinput_device_led_update](https://wayland.freedesktop.org/libinput/doc/latest/api/group__device.html) と Rust の `Device::led_update` を優先 |
+| [agetty.c](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/agetty.c)・[agetty(8)](https://man7.org/linux/man-pages/man8/agetty.8.html) | `Caps Lock on`、`issuedir_read`、issue ファイルの優先順位と展開 | VT の状態を読む agetty と、XKB を持つ bcon の違い。利用者が見るログイン画面ごとに確認 |
+| [openpty(3)](https://man7.org/linux/man-pages/man3/openpty.3.html)・[TIOCGWINSZ / TIOCSWINSZ](https://man7.org/linux/man-pages/man2/TIOCSWINSZ.2const.html) | 初期 `winp`、サイズ変更、SIGWINCH | 行列とピクセルを別に比較。カーネル側がピクセルを使わなくても画像アプリは参照し得る |
+
+### 06〜09　入力の宛先、選択、履歴
+
+| 対象 | 参照先と読み方 |
+|---|---|
+| 06 検索 | [Alacritty event.rs](https://github.com/alacritty/alacritty/blob/master/alacritty/src/event.rs) の `fn paste` と IME commit の分岐。通常入力・検索・貼り付けの送り先を一緒に確認する |
+| 06 遅延した IME 応答 | [Fcitx5 の D-Bus frontend](https://github.com/fcitx/fcitx5/blob/master/src/frontend/dbusfrontend/dbusfrontend.cpp) の `ProcessKeyEvent`、`CommitString`、`ForwardKey`。どの応答が入力コンテキスト単位かを見て [bcon の IME](../src/input/ime.rs) と比較する |
+| 07 フォーカス | [xterm 制御シーケンス](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) の 1004 と [tmux window.c](https://github.com/tmux/tmux/blob/master/window.c#L678-L739) の `window_pane_update_focus`。購読とフォーカス遷移の両方を検査する |
+| 08 単語・選択 | [GNOME VTE](https://github.com/GNOME/vte/blob/master/src/vte.cc) の `is_word_char`、`soft_wrapped` と [Alacritty](https://github.com/alacritty/alacritty/blob/master/alacritty_terminal/src/term/mod.rs) の `bounds_to_string`、[検索](https://github.com/alacritty/alacritty/blob/master/alacritty_terminal/src/term/search.rs)。全角文字の余白、明示改行、選択端の扱いに注目 |
+| 09 閲覧位置 | [Windows Terminal TextBuffer](https://github.com/microsoft/terminal/blob/main/src/buffer/out/textBuffer.cpp) の `visibleViewportTop` と `mutableViewportTop`、[Ghostty PageList](https://github.com/ghostty-org/ghostty/blob/main/src/terminal/PageList.zig) の `trackPin`。bcon の圧縮履歴を保ち、位置を追跡する考え方だけを取り入れる |
+
+### 10〜12　既存機能の小さな拡張
+
+- [WezTerm のクローズ確認](https://wezterm.org/config/lua/config/skip_close_confirmation_for_processes_named.html) はプロセスを調べる例。bcon では login 親、前景ジョブ、タブ内の全ペインを考慮する。プロセス名から未保存状態は判定できない。
+- [kitty のシェル連携](https://sw.kovidgoyal.net/kitty/shell-integration/) は `mouse_select_command_output` と OSC 133 の C/D を読む。bcon は [既存のパーサー](../src/terminal/parser.rs) と `previous_prompt` / `next_prompt` を維持し、出力の範囲選択を独立して評価する。
+- [WezTerm の OSC 7](https://wezterm.org/shell-integration.html) はローカルとリモートのホスト情報を区別する手掛かり。プログラムの出力はディレクトリへ移動する権限の証明にはならない。
+
+## さらに調べるときの入口
+
+| 関心 | 最初に読む記録 | 次に確認すること |
+|---|---|---|
+| 起動・シェルの応答 | [過去の計測と試作](performance.md) | 最初の有用なフレーム、PTY の初期寸法、最初のキーまで。高速化で初期化順が変わる条件を含める |
+| DRM・電源復帰 | [モニター切り替え](display-selection.ja.md)・[DRM の比較](performance.md#drm-scheduling-and-plane-experiments) | Weston のバッファ管理、KWin の commit、Mutter のフレーム時刻。VT 再取得・ホットプラグ・低 VRAM の復旧を同時に試験 |
+| 日本語・文字表示 | [文字品質の比較](text-rendering.md) | 検索欄、候補、選択、狭いペインでも実寸画像を比較。以前の見送り理由を確認する |
+| 画像と長時間の運転 | [Kitty 対応状況](kitty-graphics-status.ja.md)・[既存の計画](roadmap.ja.md) | 画像の所有者、繰り返しログイン、メモリ・FD、mpv と入力同時負荷。通常版と実験版を分ける |
+
+資料を追加するときは、症状、対象バージョン、一次資料の関数、bcon の対応箇所、比較条件、採否と理由を残す。プロジェクト名だけの一覧にせず、別の環境で同じ判断を再検証できる形にする。

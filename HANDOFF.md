@@ -1,6 +1,31 @@
 # Agent Handoff
 
-Status: no active handoff. PR #40 merged at `d9522d0`. The
+## Console reliability and everyday use
+
+Active handoff from `main` at `983c19e` (PR #74). The user requested a
+design for a subsequent implementation pass. Read the
+[12-item plan](docs/console-plan.ja.md) and
+[source guide](docs/implementation-references.ja.md). This pass changed
+only those two new documents, this handoff and `docs/roadmap.ja.md`.
+Preserve the uncommitted documents. No runtime changes or new test runs
+were part of the design pass.
+
+Start with [06a](docs/console-plan.ja.md#s06). Prove that a local paste
+in search reaches the query and sends zero bytes to the PTY. Next tackle
+[01](docs/console-plan.ja.md#s01). Earlier disposable Debian KVM runs
+reproduced an idle logout during actual rootless typing twice. See
+`work/issue58/console/README.md` if present. The old scripts deploy a
+fixed binary, so verify the tested executable hash on both sides.
+
+Try every item. Keep verified bug fixes and record the evidence for
+adopting or dropping optional changes. Investigate [02](docs/console-plan.ja.md#s02)
+separately and discuss changes to PAM ownership or logout semantics
+before integrating them. Continue the other tasks independently.
+Update the progress table and this handoff after each batch.
+
+## Earlier work
+
+PR #40 merged at `d9522d0`. The
 [native AArch64 checks](docs/performance.md#aarch64-neon) passed on
 Parallels. Keep stock mpv shared-memory measurements, physical GPU and
 trackpad tests, and the long run open. See the
