@@ -7,10 +7,12 @@ No active task. The notes below record validation and future work.
 See [RPM comparisons](docs/tty-reliability.ja.md#rpm-版の-vt-競合と-selinux-環境の電源操作).
 The service conflicts with the same VT's autovt provider after Fedora 45
 reproduced two simultaneous logins with kmscon. Verified both start orders.
-The first service pane on Fedora 45, Leap 16.0 and Tumbleweed 20261210
-still lacks a seat with the current SELinux policy. Compare the standard
-console in work/tty7/*-policy. Do not relax SELinux or polkit. Review the
-PAM integration separately. Debian shared login passed Zsh and Fish. All
+The root-only RPM login entry point fixes the missing primary seat on
+Fedora 45, Leap 16.0 and Tumbleweed 20261210. Compare work/tty7/*-policy
+with work/tty8/*-v2 and *-power. All three KVM guests with SELinux enforcing
+reported seat0 and VT2, matched native power policy and powered off as the
+login user. Keep the environment allowlist and domain transition. No PAM
+or polkit changes. Additional panes remain independent on SELinux. Debian shared login passed Zsh and Fish. All
 four guests passed an IME user change during composition. A service logout
 now drops private buses and ignores pending connections from the old login.
 Tests console-input and console-session cover the new regressions.
@@ -47,11 +49,11 @@ with 17 ignored. All 51 default QEMU cases, console-input, console-media,
 console-sleep and --guest-unit passed. No release requested.
 
 Keep username collection separate from authentication. The service's primary
-PTY waits in canonical mode, then execs login. SELinux keeps the direct
-login transition. Do not run agetty on the PTY without checking stty flags.
+PTY waits in canonical mode, then execs login. SELinux keeps the system
+login prompt. Do not run agetty on the PTY without checking stty flags.
 The experiment lost IEXTEN and ECHOCTL and enabled IXOFF. Kernel input
 fallback is limited to the service's verified VT. The rootless path keeps
-libseat in charge. Real multi-seat, SELinux login, non-Debian keyboard
+libseat in charge. Real multi-seat, non-Debian keyboard
 defaults and driver fault injection need separate verification.
 
 ## TTY reliability and suspend

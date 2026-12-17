@@ -12,6 +12,10 @@ if ! command -v rpmbuild >/dev/null || ! command -v createrepo_c >/dev/null; the
 fi
 tmp=$(mktemp -d "$root/work/rpm/build-XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+gcc -Wall -Wextra -Werror -Dmain=login_entry -c packaging/bcon-login.c -o "$tmp/entry.o"
+gcc -Wall -Wextra -Werror tests/automation/rpm/login.c "$tmp/entry.o" \
+    -Wl,--wrap=getuid,--wrap=geteuid,--wrap=isatty,--wrap=execve -o "$tmp/check-login"
+"$tmp/check-login"
 mkdir -m700 "$tmp/keys"
 export GNUPGHOME="$tmp/keys"
 gpg --batch --passphrase '' --quick-gen-key 'bcon packaging test' rsa2048 sign 0

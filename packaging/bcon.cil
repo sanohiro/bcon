@@ -29,6 +29,21 @@
 (allow bcon_t kmscon_devpts_t (chr_file (open read write getattr setattr ioctl lock append)))
 (allow bcon_t login_exec_t (file (execute read open getattr map)))
 (allow bcon_t local_login_t (process (transition rlimitinh signal sigkill)))
+; Enter the normal login domain before invoking login on the primary PTY.
+; Keep secure execution on the transition. The root-only entry point passes
+; a fixed command and a clean environment to login within the same domain.
+(type bcon_login_exec_t)
+(roletype object_r bcon_login_exec_t)
+(typeattributeset file_type (bcon_login_exec_t))
+(typeattributeset exec_type (bcon_login_exec_t))
+(typeattributeset entry_type (bcon_login_exec_t))
+(typeattributeset non_security_file_type (bcon_login_exec_t))
+(filecon "/usr/libexec/bcon-login" file (system_u object_r bcon_login_exec_t ((s0) (s0))))
+(typetransition bcon_t bcon_login_exec_t process local_login_t)
+(rangetransition bcon_t bcon_login_exec_t process ((s0) (s0 (range c0 c1023))))
+(allow bcon_t bcon_login_exec_t (file (execute read open getattr map)))
+(allow local_login_t bcon_login_exec_t (file (entrypoint execute read open getattr map)))
+(allow local_login_t login_exec_t (file (execute_no_trans)))
 (allow local_login_t bcon_t (process (sigchld)))
 (allow local_login_t bcon_t (fd (use)))
 (allow local_login_t bcon_t (fifo_file (append getattr ioctl lock read write)))

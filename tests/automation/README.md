@@ -4,7 +4,7 @@
 
 Run one command per distribution from the repository root. Use the same QEMU
 prerequisites as the Debian tests, Python 3.11+ with Pillow and either Ubuntu
-24.04 with rpm, createrepo-c and GnuPG or Docker with BuildKit.
+24.04 with GCC, libc6-dev, rpm, createrepo-c and GnuPG or Docker with BuildKit.
 
 ```sh
 tests/automation/qemu/test rpm fedora
@@ -24,10 +24,10 @@ as well to download a new snapshot.
 The harness builds a prerelease and two stable RPMs with a disposable
 signing key. The guest runs the repository installer against a local copy of
 the signed repository, installs, upgrades, removes and reinstalls bcon. The
-test checks the SELinux label after installation and upgrade and verifies
+test checks the SELinux labels and root-only login helper mode after installation and upgrade and verifies
 policy removal on uninstall. With SELinux enforcing, it starts the packaged
 `bcon@tty2` service, authenticates at the prompt, runs `id -u` in the shell,
-checks the UID, output file owner and Kitty image transfers, then logs out.
+checks the UID, output file owner, active seat0 session on VT2 and Kitty image transfers, then logs out.
 It repeats the login test
 with Japanese input, commits a candidate and logs in again on the same
 service. A separate test exercises the regular getty and login profile.

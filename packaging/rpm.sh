@@ -19,6 +19,11 @@ cp "$(dirname "$spec")/bcon.cil" "$root/sources/"
 rpm --dbpath "$root/keys" --import "$PWD/apt-repo/rpm/bcon.asc"
 for arch in "$@"; do
     case $arch in x86_64|aarch64) ;; *) exit 1 ;; esac
+    cc=gcc
+    if [[ $arch != "$(uname -m)" ]]; then cc="$arch-linux-gnu-gcc"; fi
+    "$cc" -std=c11 -Wall -Wextra -O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
+        -fPIE -pie -Wl,-z,relro,-z,now -o "$root/sources/bcon-login-$arch" \
+        "$(dirname "$spec")/bcon-login.c"
     ln -s "$PWD/release/bcon-linux-$arch.tar.gz" "$root/sources/"
     rpmbuild -bb --target "$arch" --define "_topdir $root" \
         --define "_sourcedir $root/sources" --define "bcon_version $version" "$spec"

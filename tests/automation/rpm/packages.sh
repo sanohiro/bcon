@@ -21,6 +21,8 @@ for version in 0.0.1 0.0.2; do
     test "$(rpm -q --qf '%{VERSION}' bcon)" = "$version"
     rpm -V bcon
     ls -Z /usr/bin/bcon | grep -F :bcon_exec_t:
+    ls -Z /usr/libexec/bcon-login | grep -F :bcon_login_exec_t:
+    test "$(stat -c %u:%a /usr/libexec/bcon-login)" = 0:700
     test -x /bin/login
     /usr/bin/bcon --version
     if [[ ${1:-} == prepare ]]; then
