@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod session;
+
 use crate::utils::trusted_text;
 use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
@@ -117,7 +119,7 @@ fn login_command() -> Command {
     login_environment(cmd)
 }
 
-fn interactive_login(env: &[(&str, &str)]) -> Command {
+fn interactive_login(env: &[(&str, &str)]) -> (Command, Option<std::os::unix::net::UnixListener>) {
     // Re-exec outside pre_exec so the parent can render and service the VT.
     // SELinux packages transition directly from bcon_t to local_login_t.
     if env.contains(&("XDG_SEAT", "seat0"))
@@ -125,9 +127,12 @@ fn interactive_login(env: &[(&str, &str)]) -> Command {
     {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg("--console-prompt");
-        return login_environment(cmd);
+        let mut cmd = login_environment(cmd);
+        let listener = session::listen(&mut cmd)
+            .inspect_err(|e| log::warn!("Shared login unavailable: {e}")).ok();
+        return (cmd, listener);
     }
-    login_command()
+    (login_command(), None)
 }
 
 fn login_name(line: &[u8]) -> Option<&str> {
@@ -160,7 +165,7 @@ pub fn console_prompt() -> Result<()> {
         if n == 0 { return Ok(()); }
         let Some(name) = login_name(&line[..n]) else { continue };
         let mut cmd = login_command();
-        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR"] {
+        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR", "BCON_LOGIN_SOCKET"] {
             if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
         }
         return Err(cmd.args(["--", name]).exec()).context("Cannot start login");
@@ -226,7 +231,10 @@ pub struct Pty {
     relay: Option<std::os::unix::net::UnixStream>,
     short_reads: u8,
     reader: Option<std::thread::JoinHandle<()>>,
-    /// Child process PID
+    listener: Option<std::os::unix::net::UnixListener>,
+    shared: Option<session::Pane>,
+    /// The direct child or the authenticated supervisor. Only direct
+    /// children are signalled and waited for by the renderer.
     child_pid: Pid,
     reaped: std::cell::Cell<bool>,
     hung_up: std::cell::Cell<bool>,
@@ -338,7 +346,7 @@ impl Pty {
             ws_ypixel: ypixel,
         };
 
-        let mut cmd = if Uid::current().is_root() {
+        let (mut cmd, listener) = if Uid::current().is_root() {
             interactive_login(extra_env)
         } else {
             let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
@@ -347,12 +355,14 @@ impl Pty {
                 .unwrap_or("sh".as_ref());
             let mut cmd = Command::new(&shell);
             cmd.arg0(format!("-{}", name.to_string_lossy()));
-            cmd
+            (cmd, None)
         };
         unsafe {
             cmd.pre_exec(prepare_child_tty);
         }
-        Self::spawn_command(cmd, open_pty(&winsize)?, term_env, extra_env)
+        let mut primary = Self::spawn_command(cmd, open_pty(&winsize)?, term_env, extra_env)?;
+        primary.listener = listener;
+        Ok(primary)
     }
 
     fn spawn_command(
@@ -380,8 +390,14 @@ impl Pty {
             child_pid,
             pty.master.as_raw_fd()
         );
-        Ok(Self {
-            master: ManuallyDrop::new(pty.master),
+        Ok(Self::from_master(pty.master, child_pid))
+    }
+
+    fn from_master(master: OwnedFd, child_pid: Pid) -> Self {
+        Self {
+            listener: None,
+            shared: None,
+            master: ManuallyDrop::new(master),
             relay: None,
             short_reads: 0,
             reader: None,
@@ -390,7 +406,25 @@ impl Pty {
             hung_up: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
             pending_input: Default::default(),
-        })
+        }
+    }
+
+    pub fn session(&self) -> Option<&std::sync::Arc<session::Session>> {
+        self.shared.as_ref().map(|p| &p.session)
+    }
+
+    pub fn disable_handoff(&mut self) {
+        // Once a legacy split exists we must not mix session models.
+        self.listener = None;
+    }
+
+    pub fn session_poll(&self) -> Option<libc::pollfd> {
+        let (fd, events) = if let Some(listener) = &self.listener {
+            (listener.as_raw_fd(), libc::POLLIN)
+        } else {
+            (self.shared.as_ref()?.lifetime.as_raw_fd(), libc::POLLRDHUP)
+        };
+        Some(libc::pollfd { fd, events, revents: 0 })
     }
 
     pub fn output_fd(&self) -> RawFd {
@@ -537,6 +571,7 @@ impl Pty {
 
     /// Send SIGHUP to child process group (for pre-shutdown)
     pub fn send_sighup(&self) {
+        if self.shared.is_some() { return; }
         if self.hung_up.replace(true) || !self.is_alive() {
             return;
         }
@@ -565,6 +600,7 @@ impl Pty {
 
     /// Check if child process is alive
     pub fn is_alive(&self) -> bool {
+        if let Some(pane) = &self.shared { return pane.alive(); }
         if self.reaped.get() {
             return false;
         }
@@ -608,6 +644,7 @@ impl Pty {
     /// and the grandchild becomes the user's shell. This method checks
     /// the child first, then walks to grandchildren to find a non-root UID.
     pub fn logged_in_uid(&self) -> Option<u32> {
+        if let Some(pane) = &self.shared { return pane.alive().then_some(pane.session.uid); }
         if self.reaped.get() {
             return None;
         }
@@ -915,7 +952,7 @@ impl Drop for Pty {
         }
         // Closing the controlling PTY also hangs up its foreground job.
         unsafe { ManuallyDrop::drop(&mut self.master) };
-        if self.reaped.get() {
+        if self.shared.is_some() || self.reaped.get() {
             return;
         }
         if !reaper()

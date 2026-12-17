@@ -925,6 +925,11 @@ pub struct Terminal {
     kitty_replies: std::cell::RefCell<Vec<String>>,
 }
 
+pub enum PaneUser {
+    Local(u32, Option<std::fs::File>),
+    Shared(std::sync::Arc<pty::session::Session>),
+}
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     pub fn new(cols: usize, rows: usize) -> Result<Self> {
@@ -950,7 +955,7 @@ impl Terminal {
     /// Set the final geometry before exec. Shell startup can race the renderer.
     pub fn spawn(
         (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
-        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<(u32, Option<std::fs::File>)>,
+        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<PaneUser>,
     ) -> Result<Self> {
         let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
         if cell_width > 0 && cell_height > 0 {
@@ -958,7 +963,9 @@ impl Terminal {
         }
         let vt_parser = vte::Parser::new();
         let size = Self::window_size(cols, rows, cell_width, cell_height);
-        let pty = if let Some((uid, directory)) = user {
+        let pty = if let Some(PaneUser::Shared(session)) = user {
+            session.spawn(size).inspect_err(|e| log::warn!("Cannot open session pane: {e}"))?
+        } else if let Some(PaneUser::Local(uid, directory)) = user {
             Pty::spawn_as_user(size, term_env, extra_env, uid, directory)
                 .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?
         } else {
@@ -1055,9 +1062,19 @@ impl Terminal {
         self.pty.logged_in_uid()
     }
 
-    pub fn pane_user(&self, inherit: bool) -> Option<(u32, Option<std::fs::File>)> {
+    pub fn pane_user(&mut self, inherit: bool) -> Option<PaneUser> {
         let uid = self.logged_in_uid()?;
-        Some((uid, if inherit { self.pty.shell_directory() } else { None }))
+        if let Some(session) = self.pty.session() { return Some(PaneUser::Shared(session.clone())); }
+        self.pty.disable_handoff();
+        Some(PaneUser::Local(uid, if inherit { self.pty.shell_directory() } else { None }))
+    }
+
+    pub fn session_poll(&self) -> Option<libc::pollfd> { self.pty.session_poll() }
+
+    pub fn start_session(&mut self) -> Result<Option<Pty>> { self.pty.start_session() }
+
+    pub fn note_session_input(&self) {
+        if let Some(session) = self.pty.session() { session.activity(); }
     }
 
     pub fn ime_foreground_allowed(&self, owner: u32) -> bool {

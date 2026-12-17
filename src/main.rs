@@ -84,6 +84,9 @@ fn read_pollfd(fd: i32) -> libc::pollfd {
 fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, preserve_frames: bool) {
     for (index, tab) in tabs.tabs.iter().enumerate() {
         for pane in tab.panes.values() {
+            if let Some(fd) = pane.terminal.session_poll() {
+                fds.push(fd);
+            }
             let mut fd = read_pollfd(pane.terminal.output_fd());
             let master = pane.terminal.pty_fd();
             if fd.fd != master { fd.events |= libc::POLLRDHUP; }
@@ -1526,6 +1529,9 @@ fn main() -> Result<()> {
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
 
+    if args.get(1).is_some_and(|arg| arg == "--session-shell") {
+        return terminal::pty::session::run();
+    }
     if args.get(1).is_some_and(|arg| arg == "--console-prompt") {
         return terminal::pty::console_prompt();
     }
@@ -2560,6 +2566,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
     let mut next_login = Instant::now();
+    let mut login_anchor: Option<terminal::pty::Pty> = None;
+    let mut next_session_input = Instant::now();
 
     let issue_vt = vt_switcher.as_ref().filter(|_| is_root).map(|vt| format!("tty{}", vt.target_vt()));
     let show_issue = |term: &mut terminal::Terminal| {
@@ -3057,15 +3065,54 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         let _ = term;
+        // Drain system messages still addressed to the original login PTY
+        // so writers cannot block after the shell moved to its own PTY.
+        if let Some(anchor) = &mut login_anchor {
+            let mut bytes = [0; 4096];
+            if let Ok(n) = anchor.read(&mut bytes) {
+                // A write to the login terminal is text, never commands for
+                // the pane's escape parser or input for its foreground job.
+                if n > 0 && !notification_muted && toast_notifications.len() < 50 {
+                    let body: String = String::from_utf8_lossy(&bytes[..n]).chars()
+                        .map(|c| if c.is_control() { ' ' } else { c }).take(512).collect();
+                    if !body.trim().is_empty() {
+                        toast_notifications.push(ToastEntry {
+                            owner: anchor.logged_in_uid(),
+                            title: "Login terminal".into(),
+                            body,
+                            urgency: 1,
+                            show_until: Instant::now() + Duration::from_secs(5),
+                        });
+                        needs_redraw = true;
+                    }
+                }
+            }
+        }
+        if login_anchor.as_ref().is_some_and(|pty| !pty.is_alive()) {
+            close_login = true;
+        } else if persistent_login && login_anchor.is_none() && tab_mgr.tabs.len() == 1
+            && tab_mgr.active_tab().pane_count() == 1 && !close_login
+        {
+            match tab_mgr.active_terminal_mut().start_session() {
+                Ok(Some(anchor)) => {
+                    login_anchor = Some(anchor);
+                    info!("Started shared login session");
+                }
+                Ok(None) => {}
+                Err(e) => warn!("Cannot start shared login: {e}"),
+            }
+        }
         if std::mem::take(&mut close_login) {
             // Explicit close of the last service pane has the same lifetime
             // as logout. Release its PTY and let login close PAM before reuse.
             tab_mgr.tabs.clear();
+            drop(login_anchor.take());
             terminal::pty::finish_reaping();
         }
         if tab_mgr.tabs.is_empty() || tab_mgr.reap_finished(available_rect) {
             if tab_mgr.tabs.is_empty() {
                 if !persistent_login { break 'main_loop; }
+                if login_anchor.take().is_some() { terminal::pty::finish_reaping(); }
                 // Administrators may set LOGIN_TIMEOUT in login.defs. Replace the
                 // last login PTY without tearing down the VT and scanout.
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
@@ -3168,6 +3215,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(seat) = &seat_session {
                 if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
             }
+            if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, false);
             let now = Instant::now();
             let mut until = next_master_retry;
@@ -3633,11 +3681,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let physical_input = evdev_keyboard.as_mut().is_some_and(|kb| std::mem::take(&mut kb.user_activity));
+        if login_anchor.is_some() && (physical_input || had_input) && restore.master
+            && Instant::now() >= next_session_input && vt_switcher.as_ref().is_some_and(|vt| vt.is_focused())
+        {
+            term.note_session_input();
+            next_session_input = Instant::now() + Duration::from_secs(1);
+        }
+
         if let Some(ref mut evdev_kb) = evdev_keyboard {
             // libinput bypasses the original login tty. logind uses that tty's
             // atime for idle accounting, even though the shell reads a PTY.
             #[cfg(all(target_os = "linux", feature = "seatd"))]
-            if std::mem::take(&mut evdev_kb.user_activity) && !is_root
+            if physical_input && !is_root
                 && Instant::now() >= next_activity
                 && seat_session.as_ref().is_some_and(|seat| seat.borrow().is_active())
             {
@@ -5104,6 +5160,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(vt) = &vt_switcher {
                 idle_fds.push(read_pollfd(vt.as_raw_fd()));
             }
+            if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
@@ -8501,6 +8558,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Drop TabManager early (PTY Drop will waitpid with timeout + SIGKILL)
     drop(tab_mgr);
+    drop(login_anchor);
     terminal::pty::finish_reaping();
 
     // Resource cleanup
