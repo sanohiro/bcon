@@ -129,7 +129,7 @@ log in again, enable the IME and request administrative termination of the
 new session. Check that the private Fcitx5 process exits promptly.
 
 Run `tests/automation/qemu/test console-recovery CASE` on a KVM host.
-Each invocation uses a fresh Debian overlay with 16 MiB VGA, checks QMP
+Each invocation uses a fresh Debian overlay with 16 MiB VGA (Virtio VGA for `cursor`), checks QMP
 for KVM and installs the checkout's release build and service templates.
 Keep these fault tests inside the guest.
 
@@ -139,7 +139,9 @@ Keep these fault tests inside the guest.
 | `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
 | `logind` | Restart logind during rootless use and log in again through getty. |
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
-| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. |
+| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
+| `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
+| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
 
 For a day of repeated logins, use

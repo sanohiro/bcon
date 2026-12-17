@@ -1,5 +1,15 @@
 # Agent Handoff
 
+## Pointer recovery
+
+Branch `reliability/pointer-recovery` from 748677d. See
+[interrupted pointer interactions](docs/tty-reliability.ja.md#マウスとタッチパッドの中断と復旧).
+KVM passed console-recovery pointer, gpu and cursor, console-input,
+console-session, console-sleep, rotation and the default suite. Rust tests
+passed (358, 17 ignored), as did 38 Python tests and ARM64 cross-check.
+Physical Bluetooth, hovering touchpads, high-rate USB and real GPU resets
+remain untested. No PR or release requested.
+
 ## Console recovery validation
 
 Branch `reliability/console-recovery` from 8d040a6. See

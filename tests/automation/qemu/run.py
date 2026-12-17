@@ -440,7 +440,7 @@ class Guest:
                         and im.crop((512, 100, 513, 600)).getbbox() is None)
             if received != "bx":
                 raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
-            expected = "a\033[<0;10;5M\033[<0;1;1m\033[<64;10;5M"
+            expected = "a\033[<0;10;5M\033[<0;10;5m\033[<64;10;5M"
         elif name == "geometry":
             self.expect(name, geometry)
         elif name == "scroll-cache":
@@ -660,7 +660,9 @@ class Guest:
             self.expect("split-search", highlighted)
             self.keys("esc ctrl+shift+right")
             self.expect("split-clear", lambda im: not highlighted(im)
-                        and self.font.find(im, "leftpane", [0]) == (0, 0))
+                        and self.font.find(im, "leftpane", [0]) == (0, 0)
+                        # Wait for focus to reach the worker cursor on the right.
+                        and im.getpixel((1002, 738))[0] > 80)
             self.keys("ctrl+spc n i h o n g o")
             # Mozc updates predictions after the preedit. A partial list
             # can already contain enough ink to pass a brightness threshold.

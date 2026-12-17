@@ -99,3 +99,10 @@ busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login
 - [libinput の初期化](https://wayland.freedesktop.org/libinput/doc/latest/api/group__base.html)、[座席内の押下数](https://wayland.freedesktop.org/libinput/doc/latest/api/group__event__keyboard.html)、[udev の座席割り当て](https://wayland.freedesktop.org/libinput/doc/latest/device-configuration-via-udev.html)、[XKB リピート](https://xkbcommon.org/doc/current/group__components.html)、[Compose](https://xkbcommon.org/doc/current/group__compose.html) も照合する。
 - Weston はキーとボタンの両方で seat 内の押下数を確認する。bcon でも同じボタンの最初の押下と最後の解放だけを扱う。Wayland のフォーカス喪失と違い PTY では解放を待つプログラムに明示的に通知する必要がある。
 - 2台で同じキーを押して片方だけ離す、押している側を抜く、マウスのドラッグ中に抜く、タッチ操作中にスリープする、libseat の無効化と再開が連続する場合を検証する。押下・解放の対、リピート停止、PTY への入力回数、VT 復帰直後の1文字目を記録する。別 seat の GPU とキーボードにアクセスしないことも物理2席で確認する。
+
+### ポインターの操作が途中で終わる場合
+
+- [Weston の input.c](https://github.com/wayland-mirror/weston/blob/main/libweston/input.c) の pointer_cancel_grab、[Sway の cursor.c](https://github.com/swaywm/sway/blob/master/sway/input/cursor.c) の操作の委譲を参照。bcon では元の PTY にのみ解放を送る。別のマウスが同じボタンを押している場合は seat の最後の解放まで待つ。
+- [KWin の input.cpp](https://github.com/KDE/kwin/blob/master/src/input.cpp)、[Mutter の meta-seat-impl.c](https://github.com/GNOME/mutter/blob/main/src/backends/native/meta-seat-impl.c)、[libinput のジェスチャー](https://wayland.freedesktop.org/libinput/doc/latest/gestures.html) で完了と取消の区別を確認。デバイス切断時には取消フラグだけでは判別できない場合がある。[Linux の input_dev_release_keys](https://github.com/torvalds/linux/blob/v6.12/drivers/input/input.c) と [SYN_DROPPED の仕様](https://docs.kernel.org/input/event-codes.html) をあわせて確認する。evdev の再同期は libinput に任せる。
+- [foot の input.c のミラー](https://github.com/DanteAlighierin/foot/blob/master/input.c) の axis_stop を参考に、指を離した軸だけ端数を破棄する。ホイールには指の停止規則を適用しない。
+- [kitty の multi_click_count](https://github.com/kovidgoyal/kitty/blob/master/kitty/mouse.c) はウィンドウごとの位置・時間を確認し、[Ghostty の Surface](https://github.com/ghostty-org/ghostty/blob/main/src/Surface.zig) は選択操作を画面ごとに管理する。bcon は従来の同一セル判定を保ち、入力時刻とデバイスを照合し、フォーカス変更で履歴を消す。

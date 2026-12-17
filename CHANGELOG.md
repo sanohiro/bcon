@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- End mouse drags at the last reported position when the display or input focus is lost. Keep partial scrolls, clicks and touchpad gestures from carrying over to another target.
+- Fall back to a software pointer if the display driver stops accepting cursor updates.
+
 - Restore the native VT login when the bcon service reaches its start limit. Keep normal stops and automatic retries separate.
 - Return to the login terminal when rootless bcon loses both seat device access and DRM control after a logind restart. This ends the affected shells.
 - Rebuild the OpenGL ES context and repaint panes after runtime EGL context loss on a usable display. Log pane and tab creation errors.

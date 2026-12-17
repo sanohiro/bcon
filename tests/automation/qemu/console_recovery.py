@@ -1,6 +1,7 @@
 """Destructive console checks restricted to disposable KVM overlays."""
 import argparse
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -147,9 +148,44 @@ def build_fault_binary():
             anyhow::bail!("injected failure");
         }
         ''' + create))
+        path = tree / "src/drm/cursor.rs"
+        source = path.read_text()
+        move = "flags: DRM_MODE_CURSOR_MOVE,\n            crtc_id: self.crtc_id,"
+        assert source.count(move) == 1
+        path.write_text(source.replace(move, move.replace("self.crtc_id",
+            'if std::fs::remove_file("/home/tester/fail-move").is_ok() { 0 } else { self.crtc_id }')))
         subprocess.run(["cargo", "build", "--locked", "--target-dir", "target"], cwd=tree, check=True)
         subprocess.run(["strip", "target/debug/bcon"], cwd=tree, check=True)
         return (tree / "target/debug/bcon").read_bytes()
+
+
+def check_drag_recovery(guest):
+    """Every interrupted application drag needs exactly one matching release."""
+    sh = guest.shell
+    for case, y in (("gpu", 200), ("panel", 300), ("tab", 400)):
+        sh(": >keys")
+        guest.pointer(200, y, "left")
+        wait_for("SGR press", lambda: "M" in sh("cat keys"), 5)
+        if case == "gpu":
+            sh("touch block fault")
+            guest.key("b")
+            wait_for("second loss", lambda: "delaying test context" in sh("tail -3 bcon.log"), 8)
+        elif case == "panel":
+            guest.key("ctrl", "shift", "n")
+        else:
+            guest.key("ctrl", "shift", "t")
+        guest.pointer(200, y, "left", False)
+        if case == "gpu":
+            sh("rm block")
+            wait_for("second restore", lambda: sh("grep -c 'Restored EGL context' bcon.log").strip() == "2", 8)
+        elif case == "panel":
+            guest.key("esc")
+        guest.pointer(350, y)
+        guest.key("q")
+        wait_for("post-drag input", lambda: "q" in sh("cat keys"), 5)
+        data = sh("cat keys")
+        assert re.fullmatch(r'\x1b\[<(0;\d+;\d+)Mb?\x1b\[<\1mq', data), (case, repr(data))
+        print("PASS matching SGR release after", case, flush=True)
 
 
 def rootless(guest, password, case):
@@ -161,7 +197,7 @@ if [[ $(tty) == /dev/tty2 ]]; then
     export SHELL=/bin/bash RUST_LOG=info
     exec /usr/local/bin/bcon 2>bcon.log
 fi
-printf '\033[?25l\033[48;2;20;170;80m\033[2J\033[HSTATIC 日本語 😀'
+printf '\033[?1002h\033[?1006h\033[?25l\033[48;2;20;170;80m\033[2J\033[HSTATIC 日本語 😀'
 while IFS= read -rsn1 k; do printf %s "$k" >>keys; printf '\033[HSTATIC'; done
 EOF
 cp .bash_profile .bashrc
@@ -189,6 +225,17 @@ sudo chvt 2""")
         assert sh(f"pgrep -P {pid} -x bash") == shell
         guest.key("d")
         wait_for("post-recovery input", lambda: sh("cat keys") == "abd", 5)
+        check_drag_recovery(guest)
+    elif case == "cursor":
+        assert "Hardware cursor enabled" in sh("cat bcon.log")
+        sh("touch fail-move")
+        guest.pointer(300, 250)
+        wait_for("cursor fallback", lambda: "Hardware cursor update failed" in sh("tail bcon.log"), 5)
+        guest.expect("software", lambda im: im.crop((290, 240, 310, 260)).getextrema()[0][1] > 200)
+        guest.pointer(500, 350)
+        guest.expect("moved", lambda im: im.crop((490, 340, 510, 360)).getextrema()[0][1] > 200
+                     and im.crop((290, 240, 310, 260)).getextrema()[0][1] < 50)
+        assert sh(f"pgrep -P {pid} -x bash") == shell
     elif case == "logind":
         sh("sudo systemctl restart systemd-logind")
         wait_for("return to getty", lambda: not sh(f"ps -p {pid} -o pid= || true").strip(), 10)
@@ -215,9 +262,130 @@ sudo chvt 2""")
     print("PASS", case, flush=True)
 
 
+def pointer_checks(guest, password):
+    """Check real libinput end events, including unplug before finger lift."""
+    from console_sleep import suspend
+    sh = guest.shell
+    sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
+    sh(r"""set -e
+cat >.bash_profile <<'EOF'
+[[ $- == *i* ]] || return
+if [[ $(tty) == /dev/tty2 ]]; then
+    export SHELL=/bin/bash RUST_LOG=info
+    exec /usr/local/bin/bcon 2>bcon.log
+fi
+printf '\033[?25l\033[?1002h\033[?1006h\033[2J\033[HPOINTER'
+stty raw -echo
+echo $$ >>pids
+while IFS= read -rsn1 k; do
+    if [[ $k == z ]]; then printf '\033[?1002l'; continue; fi
+    if [[ $k == a ]]; then echo "$$ $(stty size)" >>state; else printf %s "$k" >>events; fi
+done
+EOF
+cp .bash_profile .bashrc
+touch pids events state
+sudo systemctl restart getty@tty2
+sudo chvt 2""")
+    time.sleep(2)
+    authenticate(guest, password)
+    wait_for("pointer reader", lambda: sh("cat pids").strip(), 10)
+
+    def state():
+        sh(": >state")
+        guest.key("a")
+        wait_for("focused PTY and dimensions", lambda: sh("cat state").strip(), 6)
+        return tuple(map(int, sh("cat state").split()))
+
+    def gesture(op):
+        sh("sudo python3 touchpad.py " + op)
+        time.sleep(.4)
+        return state()
+
+    def hold(op):
+        sh("sudo rm -f held-touch release-touch; sudo timeout 40 python3 touchpad.py "
+           + op + " hold >pad.log 2>&1 </dev/null &")
+        wait_for("touch in progress", lambda: sh("test -e held-touch && echo yes || true").strip(), 8)
+
+    def release():
+        sh("touch release-touch")
+        time.sleep(.7)
+        return state()
+
+    first = state()[0]
+    guest.key("ctrl", "shift", "t")
+    wait_for("new tab", lambda: int(sh("wc -l <pids")) == 2, 8)
+    second = state()[0]
+    assert first != second
+    normal = gesture("swipe")
+    assert normal[0] == first
+    assert gesture("swipe unplug") == normal
+    enlarged = gesture("pinch")
+    assert enlarged[0] == first and enlarged[1] < normal[1]
+    assert gesture("pinch unplug") == enlarged
+    print("PASS normal and unplugged swipe and pinch", flush=True)
+    for op, target in (("swipe", second), ("pinch", first)):
+        hold(op)
+        guest.key("ctrl", "pgup")
+        time.sleep(.4)
+        assert release() == (target, *enlarged[1:])
+    hold("swipe")
+    sh("sudo chvt 3; sleep 1; sudo chvt 2; sleep 1")
+    assert release() == enlarged
+    hold("pinch")
+    suspend(guest, "deep", 0)
+    assert release() == enlarged
+    print("PASS gesture interruption across tab, VT and suspend", flush=True)
+    guest.key("ctrl", "shift", "n")
+    hold("swipe")
+    guest.key("esc")
+    assert release() == enlarged
+    hold("swipe")
+    zoomed = gesture("pinch")
+    assert zoomed[0] == first and zoomed[1] < enlarged[1]
+    assert release() == zoomed
+    print("PASS panel dismissal and concurrent touchpads", flush=True)
+    sh("cat >flood.py", Path(__file__).with_name("seat_buttons.py").read_bytes())
+    sh(": >events; sudo python3 flood.py wheel")
+    wait_for("completed wheel notch", lambda: "M" in sh("cat events"), 5)
+    assert re.fullmatch(r'\x1b\[<64;\d+;\d+M', sh("cat events"))
+    print("PASS high-resolution wheel across device change", flush=True)
+    pid = int(sh("pgrep -u tester -x bcon"))
+    sh(f": >events; sudo python3 flood.py {pid}")
+    wait_for("release after evdev queue overflow", lambda: "m" in sh("cat events"), 6)
+    guest.pointer(350, 200)
+    reports = sh("cat events")
+    assert re.fullmatch(r'\x1b\[<0;\d+;\d+M(?:\x1b\[<32;\d+;\d+M)*\x1b\[<0;\d+;\d+m', reports), repr(reports[:200])
+    assert state() == zoomed
+    print("PASS input after burst and recovery of lost button release", flush=True)
+
+    # Local selection. A second click in another tab must not select a word.
+    for _ in range(2):
+        guest.key("z")
+        guest.key("ctrl", "pgup")
+    guest.pointer(33, 18)
+
+    def click():
+        for down in (True, False):
+            guest.qmp("input-send-event", events=[{"type": "btn", "data": {
+                "button": "left", "down": down}}])
+            time.sleep(.025)
+
+    box = (8, 8, 80, 28)
+    before = guest.frame("before-click").crop(box).tobytes()
+    click()
+    guest.key("ctrl", "pgup")
+    click()
+    time.sleep(.4)
+    assert guest.frame("cross-tab").crop(box).tobytes() == before
+    click()
+    click()
+    guest.expect("word", lambda im: im.crop(box).tobytes() != before)
+    print("PASS double click within one tab only", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["fallback", "oom", "soak", "auth", "shared-auth", "getty", "logind", "limits", "gpu"])
+    parser.add_argument("case", choices=["fallback", "oom", "soak", "auth", "shared-auth", "getty", "logind", "limits", "gpu", "pointer", "cursor"])
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--interval", type=float, default=0)
     args = parser.parse_args()
@@ -227,16 +395,18 @@ def main():
                    cwd=ROOT, check=True)
     folder = Path(tempfile.mkdtemp(prefix="console-recovery-", dir=CACHE))
     print(folder, flush=True)
-    fault = build_fault_binary() if args.case == "gpu" else None
-    with machine(folder, bochs=True, display=(1280, 800)) as guest:
+    fault = build_fault_binary() if args.case in ("gpu", "cursor") else None
+    with machine(folder, bochs=args.case != "cursor", display=(1280, 800)) as guest:
         assert guest.qmp("query-kvm")["enabled"], "requires KVM"
         password, _ = install_console(guest, args.case in ("soak", "shared-auth"), "release")
         if args.case in ("auth", "getty", "shared-auth"):
             authenticate_cases(guest, ("getty" if args.case == "getty" else "bcon") + "@tty2")
-        elif args.case in ("logind", "limits", "gpu"):
+        elif args.case in ("logind", "limits", "gpu", "cursor"):
             if fault:
                 guest.shell("sudo install -m755 /dev/stdin /usr/local/bin/bcon", fault)
             rootless(guest, password, args.case)
+        elif args.case == "pointer":
+            pointer_checks(guest, password)
         elif args.case == "soak":
             soak(guest, password, args.cycles, args.interval)
         else:
