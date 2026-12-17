@@ -66,4 +66,45 @@ Debian 13.8 x86_64、Linux 6.12.121、systemd 257.13、Q35、Standard VGA 16 MiB
 - 明示した配列と XKB_DEFAULT_LAYOUT を優先する。未指定時は /etc/default/keyboard、/etc/vconsole.conf の順に root 管理の XKBLAYOUT などのリテラルを読む。シェル展開は行わない。KEYMAP のみのファイルの変換は未対応。Fcitx5 が入力を所有する間や Kitty キーボードプロトコルで物理キーを渡す間はローカル合成を避ける。
 - libseat が返す seat 名を libinput に渡し、DRM 自動選択では全 card 番号を列挙して ID_SEAT を照合する。通常の番号付き VT は [logind の seat0](https://github.com/systemd/systemd/blob/v257/src/login/logind-seat.c) で扱う。KVM で唯一の DRM カードに ID_SEAT=seat-other を設定したときは座席不一致で自動選択されず、seat0 に戻すと --list-modes が成功した。2席実機での検証は残る。
 
-次回は [greetd、kbd、Weston の調査手順](implementation-references.ja.md#次に深掘りする3件) に進む。比較画像はローカルの work/tty/timeout-1797470655、work/tty/nokb-1797470717 に保存した。
+比較画像はローカルの work/tty/timeout-1797470655、work/tty/nokb-1797470717 に保存した。
+
+## ログインと入力の追加検証
+
+2026-12-17、変更前は 7e43094。[greetd・kbd・Weston の参照箇所](implementation-references.ja.md#コンソールの追加調査) を固定した。セッション比較は Debian 13.8、Linux 6.12.121、systemd 257.13、QEMU q35、Standard VGA 16 MiB、1920×1080。QMP の query-kvm で enabled=true を確認。比較用スクリプトと記録はローカルの work/tty3 にある。
+
+### 認証を始める前と終えた後
+
+bcon@tty2 のユーザー名待ちで Ctrl+Shift+Enter を押すと、変更前は pts/0 の bcon-prompt と並んで pts/1 に login が起動した。そちらで本人確認を終えても seat は空だった。認証の省略は起きていない。変更後は元のプロンプトだけが残り、ログイン後に seat0、VT2 を確認した。console-input で左右分割、上下分割、新規タブをユーザー名待ちとパスワード待ちの両方で確認した。Ctrl+D で新しいプロンプトに戻り、login のタイムアウトも機能した。
+
+サービスで分割やタブを作れるのは既存の pane_user で一般ユーザーを特定できる場合に限る。root としてログインした場合もこの操作は無効。特権シェルは複製しない。通常の直接起動にはこの制限を加えていない。作成操作のキーリピートはどちらでも無視する。
+
+認証後、主ペイン、右分割、追加タブの順にシェル自身から cgroup、loginctl、CanPowerOff を記録した。測定用 SSH は問い合わせ前に切断した。下表は変更前後で一致した。yes と challenge はこのゲストでの問い合わせ結果で、電源断の実行結果ではない。
+
+| 起動経路 | 主ペイン | 右分割と追加タブ | タブと主ペインを閉じた後の右分割 |
+|---|---|---|---|
+| getty でログインして直接起動 | tty2、seat0、yes | 同じ session-3.scope、yes | seat0、yes |
+| bcon@tty2 | pts/0、seat0、yes | pts/1 と pts/2、それぞれ別 scope、seat なし、challenge | pts/1、seat なし、challenge |
+
+```text
+直接起動    login → shell → bcon → 各 PTY の shell
+サービス    bcon ┬ login    → shell  (主ログイン)
+                 ├ login -f → shell  (分割)
+                 └ login -f → shell  (タブ)
+```
+
+最後のシェル終了後は両経路とも対象のログインが消えた。別の試験で tester のログアウト後、second のパスワード待ちに tty3 に切り替え、tty2 に戻って認証した。seat0 のシェルは second だけだった。
+
+**保留した設計**　主シェルを閉じると login が PAM を閉じるため、追加のシェルに環境変数を渡しても寿命は共有できない。greetd のようにセッションを監督するプロセスを置くなら、認証ごとにそのユーザーの配下で各 PTY を起動し、最後のシェル終了まで監督する案を比較する。管理者によるセッション停止と明示的ログアウトの扱い、監査、PAM の制限が変わるため [計画 02](console-plan.ja.md#s02) の判断を要する。今回は login、PAM、polkit の設定と権限を変更していない。
+
+### キーボードとポインター
+
+| 条件 | 変更前 | 変更後 |
+|---|---|---|
+| カーネル入力で Caps Lock を入れて USB キーボードを追加 | VT の現在値は 4、LED は 1 と 0 | 両方 1。Shift+T は小文字になり tester のログインに成功 |
+| USB で Caps Lock を入れて最後の入力用キーボードを外す | 未計測 | KDGKBLED は 0x24。既定値 0x20 を保持し、次の Caps Lock で消灯 |
+| uinput マウス2台で左ボタンを押し順番に抜く | 押下2回、最初の切断で解放 | 押下1回、最後の切断で解放1回 |
+| SGR ドラッグ中に tty3 に移動し、離して tty2 に復帰 | 押下、FocusOut、FocusIn、q | 押下、同じセルで解放、FocusOut、FocusIn、q |
+
+サービスで確認した前面 VT のみで Caps Lock と Num Lock を受け渡す。Scroll Lock と既定値を温存し、カーネルのキーマップは書き換えない。Num Lock は XKB の単体試験で確認した。実機のテンキー、独自の修飾キー割り当て、物理 LED は未確認。ログイン後に同じ物理キー Y、Z、Shift+2、Shift+7、右 Alt+Q を送ると US は y z @ & ESC+q、JP は y z " ' ESC+q、DE は z y " / @ となった。代替入力ではカーネル側の配列が使われ、XKB との一致は保証しない。
+
+Rust は351件成功、17件除外。通常の QEMU 51件、console-input、console-media、console-sleep、--guest-unit が成功した。物理2席、タッチ途中のスリープ、認証失敗を繰り返す PAM 構成、SELinux の直接 login は引き続き実機・別構成の対象。

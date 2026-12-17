@@ -75,24 +75,27 @@ busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login
 
 資料を追加するときは、症状、対象バージョン、一次資料の関数、bcon の対応箇所、比較条件、採否と理由を残す。プロジェクト名だけの一覧にせず、別の環境で同じ判断を再検証できる形にする。
 
-## 次に深掘りする3件
+## コンソールの追加調査
 
-2026-12-17 の追加調査。次回はこの順にソースを読み、参照したコミットを記録する。各実験で標準 getty、一般ユーザーの直接起動、bcon@tty2 を比較する。認証や電源操作の権限は変えない。
+2026-12-17 に下記の版を確認した。[再現条件と採否](tty-reliability.ja.md#ログインと入力の追加検証) と、今後も使う試験条件を分けて記録する。
 
 ### 1. greetd とログインの寿命
 
-- [server.rs](https://github.com/kennylevinsen/greetd/blob/master/greetd/src/server.rs) と [session/worker.rs](https://github.com/kennylevinsen/greetd/blob/master/greetd/src/session/worker.rs) で、認証の取消、端末選択、PAM を開く時点、子の終了を待つ位置を読む。[greetd の設定](https://man.archlinux.org/man/greetd.5.en)で起動時の一回限りのセッションと再ログイン待ちを区別する。
+- [context.rs](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/context.rs#L302-L420) は現在の子と開始待ちのセッションを分け、終了を確認して次を起動する。worker は認証、アカウント確認、資格情報の設定、PAM セッション開始を経て子を待ち、セッションを閉じて資格情報を破棄する。複数の独立した login を同じ seat に登録する仕組みではない。
+- [server.rs](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/server.rs) と [session/worker.rs](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/session/worker.rs) で、認証の取消、端末選択、PAM を開く時点、子の終了を待つ位置を読む。[greetd の設定](https://man.archlinux.org/man/greetd.5.en)で起動時の一回限りのセッションと再ログイン待ちを区別する。
 - bcon は端末を維持し、主ログインの PTY を作り直す。ログイン前の Ctrl+D、認証失敗、認証途中の VT 切り替え、サービス停止、プロセス異常終了、別ユーザーの再ログインを並べ、前の PTY・seat・入力・IME が残らないことを確認する。
 - 分割先が独立した PAM セッションになる問題は、ログインを所有するプロセスと各シェルの親子関係を図にする。認証セッションを共有する案は PAM の開始・終了、監査、制限、最後のシェル終了を同時に検証できるまで採用しない。照合先は [util-linux login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c)、[kmscon PTY](https://github.com/kmscon/kmscon/blob/63193101afb46979f2eeb48e9c4949ed80e53b79/src/misc/pty.c)、[logind](https://github.com/systemd/systemd/blob/v257/src/login/logind-session.c)。
 
 ### 2. kbd とカーネル VT
 
-- [kbd_mode.c](https://github.com/legionus/kbd/blob/master/src/kbd_mode.c)、[setleds.c](https://github.com/legionus/kbd/blob/master/src/setleds.c)、[loadkeys.c](https://github.com/legionus/kbd/blob/master/src/loadkeys.c)、[openvt.c](https://github.com/legionus/kbd/blob/master/src/openvt.c) を [Linux keyboard.c](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/vt/keyboard.c) と [vt_ioctl.c](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/vt/vt_ioctl.c) に対応付ける。
+- [kbd_mode.c](https://github.com/legionus/kbd/blob/0e9573ac68a5742fd9c6892c6e536e86b71f0aa2/src/kbd_mode.c)、[setleds.c](https://github.com/legionus/kbd/blob/0e9573ac68a5742fd9c6892c6e536e86b71f0aa2/src/setleds.c)、[loadkeys.c](https://github.com/legionus/kbd/blob/0e9573ac68a5742fd9c6892c6e536e86b71f0aa2/src/loadkeys.c)、[openvt.c](https://github.com/legionus/kbd/blob/0e9573ac68a5742fd9c6892c6e536e86b71f0aa2/src/openvt.c) を [Linux keyboard.c](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/vt/keyboard.c) と [vt_ioctl.c](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/vt/vt_ioctl.c) に対応付ける。
+- kbd_mode のモード変更と setleds のロック操作を別々に扱う。setleds が扱う KDGKBLED の下位3ビットは現在値、上位側は既定値。openvt の VT 確保と loadkeys のキーマップ書き換えは既存の番号付き VT を使う bcon には不要。
 - 画面モード、キーボードモード、VT 制御、LED の実表示と論理ロックを個別に記録する。通常終了、SIGKILL、別 VT での停止、起動失敗、USB 再接続で元の状態と比較する。カーネル配列の KEYMAP と XKB の名前を機械的に同一視しない。US・JIS・DE の記号、AltGr、ロック状態をログイン前後と代替入力中に実測する。
 - カーネルのキーマップや他 VT の設定を変更する必要性はない。試験は使い捨て VM に限定する。
 
 ### 3. Weston の入力処理
 
-- [libinput-seat.c](https://github.com/wayland-mirror/weston/blob/main/libweston/libinput-seat.c) のデバイス数と再開処理、[libinput-device.c](https://github.com/wayland-mirror/weston/blob/main/libweston/libinput-device.c) の座席単位のキー集約、[input.c](https://github.com/wayland-mirror/weston/blob/main/libweston/input.c) のフォーカス・ボタン・タッチ取消を追う。
+- [libinput-seat.c](https://github.com/wayland-mirror/weston/blob/0b53c51c68a12d0224fb4c03b93a4736acfa89a2/libweston/libinput-seat.c) のデバイス数と再開処理、[libinput-device.c](https://github.com/wayland-mirror/weston/blob/0b53c51c68a12d0224fb4c03b93a4736acfa89a2/libweston/libinput-device.c) の座席単位のキー集約、[input.c](https://github.com/wayland-mirror/weston/blob/0b53c51c68a12d0224fb4c03b93a4736acfa89a2/libweston/input.c) のフォーカス・ボタン・タッチ取消を追う。
 - [libinput の初期化](https://wayland.freedesktop.org/libinput/doc/latest/api/group__base.html)、[座席内の押下数](https://wayland.freedesktop.org/libinput/doc/latest/api/group__event__keyboard.html)、[udev の座席割り当て](https://wayland.freedesktop.org/libinput/doc/latest/device-configuration-via-udev.html)、[XKB リピート](https://xkbcommon.org/doc/current/group__components.html)、[Compose](https://xkbcommon.org/doc/current/group__compose.html) も照合する。
+- Weston はキーとボタンの両方で seat 内の押下数を確認する。bcon でも同じボタンの最初の押下と最後の解放だけを扱う。Wayland のフォーカス喪失と違い PTY では解放を待つプログラムに明示的に通知する必要がある。
 - 2台で同じキーを押して片方だけ離す、押している側を抜く、マウスのドラッグ中に抜く、タッチ操作中にスリープする、libseat の無効化と再開が連続する場合を検証する。押下・解放の対、リピート停止、PTY への入力回数、VT 復帰直後の1文字目を記録する。別 seat の GPU とキーボードにアクセスしないことも物理2席で確認する。

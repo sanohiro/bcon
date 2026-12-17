@@ -2,10 +2,16 @@
 
 ## Console input and username wait
 
-Work on `fix/console-reliability` after b996699. Read the additional findings
-in [TTY reliability](docs/tty-reliability.ja.md). The user requested the next
-source reviews in the order listed under [greetd, kbd and Weston input](docs/implementation-references.ja.md#次に深掘りする3件).
-Check the individual source links, test matrices and remaining limitations there.
+Completed the greetd, kbd and Weston review on `fix/console-reliability` after
+7e43094. See [TTY results](docs/tty-reliability.ja.md#ログインと入力の追加検証)
+and [pinned sources](docs/implementation-references.ja.md#コンソールの追加調査).
+The login prompt now rejects splits and tabs until a non-root login is identified.
+Authenticated service splits still use separate PAM sessions. Read
+[plan 02](docs/console-plan.ja.md#s02) before changing login ownership or
+logout semantics. Do not copy seat or session variables to another login.
+Local captures and guest scripts are in work/tty3. Rust passed 351 tests
+with 17 ignored. All 51 default QEMU cases, console-input, console-media,
+console-sleep and --guest-unit passed. No release requested.
 
 Keep username collection separate from authentication. The service's primary
 PTY waits in canonical mode, then execs login. SELinux keeps the direct
@@ -14,15 +20,6 @@ The experiment lost IEXTEN and ECHOCTL and enabled IXOFF. Kernel input
 fallback is limited to the service's verified VT. The rootless path keeps
 libseat in charge. Real multi-seat, SELinux login, non-Debian keyboard
 defaults and driver fault injection need separate verification.
-
-KVM results and before/after screenshots are in work/tty2, work/tty and
-the per-test QEMU folders. Re-run console-input, console-media, console-sleep
-and --guest-unit alongside the default suite. Rust passed 350 tests with
-17 ignored. The final KVM run-z1uco7yn/result.json records 51 passes.
-The aggregate shell returned 143 after the tests. All individual console
-and guest-unit logs in work/tty2/end* have their expected PASS entries.
-An isolated rerun of input, vt, ime-search and casty passed with status 0.
-No release requested.
 
 ## TTY reliability and suspend
 

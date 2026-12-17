@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Allow new service panes and tabs only from an identified non-root login. Holding a creation shortcut opens one pane or tab.
+- Carry Caps Lock and Num Lock across service keyboard fallback. Count mouse buttons across devices and finish application drags on VT loss or resume.
 - Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the direct login path.
 - Restore kernel keyboard input on a verified service VT when libinput has no typing keyboard. Resume libinput after transient failures and keep held keys on other keyboards during hotplug.
 - Use system XKB layout assignments when no layout was selected. Support dead keys and Compose outside IME and Kitty keyboard handling. Match input and DRM devices to the session seat.
