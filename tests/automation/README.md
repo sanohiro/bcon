@@ -135,8 +135,11 @@ and udev rules. The service starts without a typing keyboard in libinput.
 The test enters part of a username, waits longer than the authentication
 timeout, switches VTs, attaches a USB keyboard, completes login and checks
 terminal flags. It types a dead key sequence and a Compose sequence with IME
-off, removes another keyboard during Shift, logs out and verifies that the
-password prompt still expires. This test targets the non-SELinux login path.
+off and removes another keyboard during Shift. It checks Caps Lock in both
+directions, including the VT defaults. Two guest uinput mice exercise overlapping
+presses and device removal. A separate drag crosses a VT switch and must end
+before FocusOut. After logout, the test checks EOF, split and tab shortcuts at
+both login stages and the password timeout. This test targets the non-SELinux login path.
 
 On an x86-64 Linux host (including WSL2), install the
 [build dependencies](../../docs/installation.md) for bcon and the following tools. The host binary must run on Debian 13 amd64.

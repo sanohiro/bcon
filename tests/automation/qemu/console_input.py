@@ -1,5 +1,6 @@
 """Check service login timeout and VT keyboard recovery on a disposable guest."""
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -48,10 +49,19 @@ sudo systemctl start bcon@tty2""")
     wait_for("kernel VT switch", lambda: guest.shell("sudo fgconsole").strip() == "3", 5)
     guest.shell("sudo chvt 2")
     wait_for("VT acquired", lambda: "VT acquired" in guest.shell(journal), 5)
+    def caps():
+        return guest.shell("cat /sys/class/leds/*::capslock/brightness").split()
+
+    # Set a non-zero default independently of the current lock bits.
+    guest.shell("""sudo python3 -c 'import fcntl; fcntl.ioctl(open("/dev/tty2"),0x4b65,0x20)'""")
+    guest.key("caps_lock")
+    wait_for("kernel Caps Lock", lambda: caps() == ["1"], 4)
     guest.shell("sudo rm /run/udev/rules.d/99-test.rules && sudo udevadm control --reload")
     guest.qmp("device_add", driver="usb-kbd", id="working")
     wait_for("libinput restored", lambda: "VT keyboard input disabled" in guest.shell(journal), 8)
-    guest.keys("t e r ret")
+    wait_for("Caps Lock transferred to USB", lambda: caps() == ["1", "1"], 5)
+    # Shift cancels Caps Lock for the fourth letter of tester.
+    guest.keys("shift+t caps_lock e r ret")
     time.sleep(1)
     guest.keys(" ".join(password) + " ret")
     wait_for("single delivery across input switch", lambda: guest.shell(
@@ -91,14 +101,82 @@ sudo systemctl start bcon@tty2""")
     wait_for("held Shift survives unrelated unplug", lambda: guest.shell(
         "test ! -e held || cat held").strip() == "Ab", 5)
     print("PASS held Shift across unrelated keyboard removal", flush=True)
+    guest.shell("cat >drag", br"""import os, termios, tty
+old = termios.tcgetattr(0)
+tty.setraw(0)
+try:
+    os.write(1, b'\033[?1002h\033[?1006h\033[?1004h')
+    with open('events', 'wb', buffering=0) as log:
+        while True:
+            data = os.read(0, 512)
+            log.write(data)
+            if b'q' in data:
+                break
+finally:
+    os.write(1, b'\033[?1002l\033[?1006l\033[?1004l')
+    termios.tcsetattr(0, termios.TCSANOW, old)
+""")
+    guest.keys("p y t h o n 3 spc d r a g ret")
+    wait_for("mouse reader", lambda: guest.shell("test ! -e events || echo ok").strip(), 5)
+    time.sleep(.3)
+
+    def button(down):
+        guest.qmp("input-send-event", events=[{"type": "btn", "data": {
+            "down": down, "button": "left"}}])
+
+    guest.shell("cat >mice && sudo modprobe uinput && sudo python3 mice",
+                Path(__file__).with_name("seat_buttons.py").read_bytes())
+    wait_for("last mouse unplug releases button", lambda: "m" in guest.shell("cat events"), 4)
+    print("PASS one press across two mice, release on last removal", flush=True)
+    button(True)
+    wait_for("mouse press", lambda: guest.shell("cat events").count("M") == 2, 4)
+    guest.shell("sudo chvt 3")
+    wait_for("focus out", lambda: "\033[O" in guest.shell("cat events"), 4)
+    button(False)
+    time.sleep(.3)
+    guest.shell("sudo chvt 2")
+    wait_for("focus in", lambda: "\033[I" in guest.shell("cat events"), 5)
+    guest.key("q")
+    wait_for("first key after VT switch", lambda: "q" in guest.shell("cat events"), 4)
+    events = guest.shell("cat events")
+    pair = r'\x1b\[<(0;\d+;\d+)M\x1b\[<\1m'
+    assert re.fullmatch(rf'(?:{pair}){{2}}\x1b\[O\x1b\[Iq', events), repr(events)
+    print("PASS VT switch releases application drag once before FocusOut", flush=True)
+
     guest.keys("e x i t ret")
     wait_for("logout", prompt, 10)
     time.sleep(1)
+    def single_prompt():
+        def children():
+            return guest.shell('pid=$(systemctl show -p MainPID --value bcon@tty2); '
+                               'pgrep -P "$pid" -x "bcon-prompt|login" || true').split()
+        before = children()
+        assert len(before) == 1, before
+        guest.keys("ctrl+shift+ret ctrl+shift+d ctrl+shift+t")
+        time.sleep(.3)
+        assert children() == before
+
+    single_prompt()
+    original = prompt()
+    guest.key("ctrl", "d")
+    wait_for("fresh prompt after EOF", lambda: prompt() not in ("", original), 6)
     original = prompt()
     guest.keys("t e s t e r ret")
     wait_for("login started", lambda: not prompt(), 4)
+    single_prompt()
+    print("PASS no secondary login before authentication", flush=True)
     wait_for("authentication timeout", lambda: prompt() not in ("", original), 14)
     print("PASS authentication timeout still enforced", flush=True)
+    guest.key("caps_lock")
+    wait_for("USB Caps Lock", lambda: caps() == ["1", "1"], 4)
+    guest.qmp("device_del", id="working")
+    wait_for("kernel fallback after unplug", lambda: guest.shell(journal).count(
+        "VT keyboard input enabled") >= 2, 8)
+    flags = guest.shell("""sudo python3 -c 'import fcntl; print(fcntl.ioctl(open("/dev/tty2"),0x4b64,bytes(1))[0])'""")
+    assert int(flags) == 0x24, flags
+    guest.key("caps_lock")
+    wait_for("kernel Caps Lock toggles back off", lambda: caps() == ["0"], 4)
+    print("PASS lock transfer back to kernel preserves VT defaults", flush=True)
 
 
 if __name__ == "__main__":
