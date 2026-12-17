@@ -129,6 +129,15 @@ the serial log, bcon.log and PNGs in the printed artifact folder on failure.
 
 ## Headless QEMU regression tests
 
+Run `tests/automation/qemu/test console-input` after preparing the Debian
+guest. It changes only the guest's login timeout, keyboard file, bcon config
+and udev rules. The service starts without a typing keyboard in libinput.
+The test enters part of a username, waits longer than the authentication
+timeout, switches VTs, attaches a USB keyboard, completes login and checks
+terminal flags. It types a dead key sequence and a Compose sequence with IME
+off, removes another keyboard during Shift, logs out and verifies that the
+password prompt still expires. This test targets the non-SELinux login path.
+
 On an x86-64 Linux host (including WSL2), install the
 [build dependencies](../../docs/installation.md) for bcon and the following tools. The host binary must run on Debian 13 amd64.
 The guest uses its own VT, virtual GPU and input devices. KVM is optional.

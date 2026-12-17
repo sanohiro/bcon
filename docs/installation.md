@@ -332,6 +332,10 @@ Exit bcon to log out. Remove the block to undo.
 
 The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
 
+The service normally waits for a username before starting `/bin/login`. On SELinux systems it starts `login` directly, so the login timeout also applies while entering the username. Passwords and account policies stay with `login` and PAM.
+
+When the service loses its typing keyboard in libinput, the foreground VT can still use the kernel console keymap. This may differ from your XKB layout. Reconnecting a typing keyboard restores bcon shortcuts and XKB input.
+
 ### 1. Create the system config (optional)
 
 Skip to step 2 to use the defaults. The service does not read the signed-in user’s settings.

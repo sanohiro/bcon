@@ -26,7 +26,7 @@ sudo chvt 2
 sudo systemctl start bcon@tty2""")
     wait_for("login prompt", lambda: guest.shell(
         'pid=$(systemctl show -p MainPID --value bcon@tty2); '
-        'pgrep -P "$pid" -x login || true').strip())
+        'pgrep -P "$pid" -x "(bcon-prompt|login)" || true').strip())
     pid = int(guest.shell("systemctl show -p MainPID --value bcon@tty2"))
     assert pid > 1
     time.sleep(1)
@@ -119,7 +119,7 @@ END""")
 
     wait_for("login session removal", session_removed, 10)
     def prompt():
-        return guest.shell(f"pgrep -P {pid} -x login || true").strip()
+        return guest.shell(f'pgrep -P {pid} -x "(bcon-prompt|login)" || true').strip()
 
     wait_for("new login", prompt, 10)
     for key in ("w", "q"):

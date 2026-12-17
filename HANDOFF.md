@@ -1,5 +1,29 @@
 # Agent Handoff
 
+## Console input and username wait
+
+Work on `fix/console-reliability` after b996699. Read the additional findings
+in [TTY reliability](docs/tty-reliability.ja.md). The user requested the next
+source reviews in the order listed under [greetd, kbd and Weston input](docs/implementation-references.ja.md#次に深掘りする3件).
+Check the individual source links, test matrices and remaining limitations there.
+
+Keep username collection separate from authentication. The service's primary
+PTY waits in canonical mode, then execs login. SELinux keeps the direct
+login transition. Do not run agetty on the PTY without checking stty flags.
+The experiment lost IEXTEN and ECHOCTL and enabled IXOFF. Kernel input
+fallback is limited to the service's verified VT. The rootless path keeps
+libseat in charge. Real multi-seat, SELinux login, non-Debian keyboard
+defaults and driver fault injection need separate verification.
+
+KVM results and before/after screenshots are in work/tty2, work/tty and
+the per-test QEMU folders. Re-run console-input, console-media, console-sleep
+and --guest-unit alongside the default suite. Rust passed 350 tests with
+17 ignored. The final KVM run-z1uco7yn/result.json records 51 passes.
+The aggregate shell returned 143 after the tests. All individual console
+and guest-unit logs in work/tty2/end* have their expected PASS entries.
+An isolated rerun of input, vt, ime-search and casty passed with status 0.
+No release requested.
+
 ## TTY reliability and suspend
 
 Completed on `fix/console-reliability` after b4805b2. See the

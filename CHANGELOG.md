@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the direct login path.
+- Restore kernel keyboard input on a verified service VT when libinput has no typing keyboard. Resume libinput after transient failures and keep held keys on other keyboards during hotplug.
+- Use system XKB layout assignments when no layout was selected. Support dead keys and Compose outside IME and Kitty keyboard handling. Match input and DRM devices to the session seat.
 - Restore static console output and clear held input after suspend, including when the active VT stays the same. Ignore delayed VT acquisition signals while another console is active.
 - Keep the login service running when the last pane or tab is closed. Reset inherited job-control signals for PTY children and restore VT control on setup failure.
 - Reflect local input on the user's foreground login VT so logind can distinguish typing from an idle rootless session.

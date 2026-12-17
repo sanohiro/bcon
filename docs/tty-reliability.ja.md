@@ -41,3 +41,29 @@ Debian 13.8 x86_64、Linux 6.12.121、systemd 257.13、Q35、Standard VGA 16 MiB
 - ゲストは swap なし、CanHibernate は na。ディスク休止、ハイブリッド、実機の蓋、外部出力の抜き差し、USB 入力の再列挙、GPU コンテキスト喪失、ARM64 と Parallels は別途確認する。実機では AC、バッテリーの両方で試す。
 - 休止失敗回数の変化は単体試験。実際のドライバーの失敗、libseat 接続切断、救援モードへの移行は未試験。画面ロックが必要な環境では別のロック機構が必要。
 - 分割先の独立した PAM ログインは主ログインの権限や活動時刻を引き継がない。主ログインだけが終了すると残ったペインで電源操作に再認証を求められる場合がある。[分割の設計記録](console-plan.ja.md)の通り、同じ UID の別セッションへ seat や入力時刻をコピーしない。
+
+## 追加調査　ログイン前の入力とキーボードの復旧
+
+比較元は b996699。Debian 13.8 の使い捨て KVM ゲストで通常の getty と同じキーを入力し、改修後は [console-input](../tests/automation/qemu/console_input.py) で確認する。
+
+| 条件 | 変更前 | 変更後 |
+|---|---|---|
+| LOGIN_TIMEOUT をゲスト内だけ8秒に短縮し、ユーザー名を途中まで入力 | bcon の PID は同じまま login が 842、850、855 と入れ替わり、入力が消えた。tty3 の agetty は同じ PID で入力を保持 | 9秒待っても同じプロンプトで続きから入力できる。名前の確定後にパスワードを入力しない場合は従来の認証タイムアウトで新しいプロンプトに戻る |
+| PS/2 キーボードだけを udev で libinput の対象外にする | getty では入力可能。bcon は初期化成功を記録するが文字が入らず、Ctrl+Alt+F3 後も tty2 のまま | サービスは前面 VT のカーネル入力を使用。tty3 へ切り替え、戻って USB キーボードを追加し、ユーザー名の残りを1回ずつ入力して認証成功 |
+| 別のキーボードを抜く | 全キーボードの修飾キー状態をリセットするコードだった | 1台目で Shift を押したまま2台目を追加・削除し、A を入力。Shift を離して b を入力し、Ab を確認 |
+| US intl、右 Alt を Compose に指定、IME 無効 | XKB の合成シーケンスを処理する実装なし | デッドキーと Compose で éœ を確認 |
+
+### 認証の境界
+
+[agetty](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/agetty.c) の get_logname と [login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c) の alarm の順序を参照した。agetty を PTY で直接動かす試作はログインできたが、シリアル回線用の termio_final により IEXTEN と ECHOCTL が消え、IXOFF が付いたため見送った。
+
+主ログインは検証済みの VT に限り、新しい PTY の標準行編集で名前を1行受け付ける。空行、先頭のハイフン、制御文字、空白を含む名前、256バイト超、UTF-8 以外を受け付けない。シェルを通さず同じ PID で /bin/login -p -- と名前を実行する。パスワード入力、認証失敗、PAM、アカウント制限とタイムアウトは login に任せる。ゲストで IUTF8、IEXTEN、ECHOCTL と IXOFF 無効を確認した。SELinux の判定ファイルが存在するか存在確認に失敗した場合は、既存のラベル遷移を守るため従来どおり直接 login を起動する。この経路のユーザー名待ちには引き続き認証タイムアウトがかかる。パッケージのポリシーを緩めていない。
+
+### 入力と seat
+
+- [libinput](https://wayland.freedesktop.org/libinput/doc/latest/api/group__base.html) は入力デバイス0台でも seat の割り当てに成功し得る。サービスでは A と Enter を持つ機器があるかを確認する。電源ボタンしかない機器を文字入力用に数えない。カーネル経路では OS のコンソール配列を使用し、XKB、IME、bcon 専用キーの全機能は提供できない。入力切替時に古いバイトを捨てる。libseat の管理下でカーネルモードを横取りしない。
+- libinput の再開エラーは前面で1秒後に再試行する。実際のデバイス障害による失敗は未注入。複数のキーボードは [Weston](https://github.com/wayland-mirror/weston/blob/main/libweston/libinput-device.c) と同様に、同じキーの最初の押下・最後の解放を処理する。リピート対象は XKB の定義に従う。
+- 明示した配列と XKB_DEFAULT_LAYOUT を優先する。未指定時は /etc/default/keyboard、/etc/vconsole.conf の順に root 管理の XKBLAYOUT などのリテラルを読む。シェル展開は行わない。KEYMAP のみのファイルの変換は未対応。Fcitx5 が入力を所有する間や Kitty キーボードプロトコルで物理キーを渡す間はローカル合成を避ける。
+- libseat が返す seat 名を libinput に渡し、DRM 自動選択では全 card 番号を列挙して ID_SEAT を照合する。通常の番号付き VT は [logind の seat0](https://github.com/systemd/systemd/blob/v257/src/login/logind-seat.c) で扱う。KVM で唯一の DRM カードに ID_SEAT=seat-other を設定したときは座席不一致で自動選択されず、seat0 に戻すと --list-modes が成功した。2席実機での検証は残る。
+
+次回は [greetd、kbd、Weston の調査手順](implementation-references.ja.md#次に深掘りする3件) に進む。比較画像はローカルの work/tty/timeout-1797470655、work/tty/nokb-1797470717 に保存した。
