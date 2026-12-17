@@ -5,10 +5,12 @@
 //! - Direct input via evdev + xkbcommon (for DRM console)
 //! - fcitx5 D-Bus IME integration (Japanese input)
 
+pub mod compose;
 pub mod evdev;
 pub mod display_keys;
 pub mod ime;
 pub mod keyboard;
+mod layout;
 pub mod keycodes;
 
 pub use ::input::event::pointer::Axis as ScrollAxis;

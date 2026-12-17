@@ -340,6 +340,8 @@ pub struct EvdevKeyboard {
     mouse_speed: f64,
     confirm_keyboards: usize,
     keyboards: Vec<LibinputDevice>,
+    typing_keyboard: bool,
+    retry_resume: Option<Instant>,
     pub user_activity: bool,
     pub display_keys: super::display_keys::DisplayKeys,
     /// Only the most recently pressed repeatable key can repeat.
@@ -361,6 +363,10 @@ pub struct EvdevKeyboard {
     /// (libinput delivers events that way), and are transformed to *logical*
     /// coordinates at the moment events are emitted.
     rotation: u32,
+}
+
+fn seat_transition(state: KeyState, count: u32) -> bool {
+    matches!((state, count), (KeyState::Pressed, 1) | (KeyState::Released, 0))
 }
 
 fn stale_display_press(key: &RawKeyEvent, since: u64) -> bool {
@@ -409,59 +415,9 @@ impl EvdevKeyboard {
 
         // Initialize xkbcommon with config settings
         crate::latency::startup_mark("xkb_start");
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-
-        // Use config values or empty string for default
-        let rules = ""; // Always use default rules
-        let model = if kb_config.xkb_model.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_model
-        };
-        let layout = if kb_config.xkb_layout.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_layout
-        };
-        let variant = if kb_config.xkb_variant.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_variant
-        };
-        let options = if kb_config.xkb_options.is_empty() {
-            None
-        } else {
-            Some(kb_config.xkb_options.clone())
-        };
-        let options_for_error = options.clone();
-
-        let keymap = xkb::Keymap::new_from_names(
-            &context,
-            rules,
-            model,
-            layout,
-            variant,
-            options,
-            xkb::COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "Failed to create xkb keymap (model={}, layout={}, variant={}, options={:?})",
-                model,
-                layout,
-                variant,
-                options_for_error
-            )
-        })?;
-
-        let mods = ModifierState::new(keymap);
-
-        info!(
-            "evdev keyboard initialized (layout={}, repeat_delay={}ms, repeat_rate={}ms)",
-            if layout.is_empty() { "default" } else { layout },
-            kb_config.repeat_delay,
-            kb_config.repeat_rate
-        );
+        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
+        info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
+            kb_config.repeat_delay, kb_config.repeat_rate);
 
         Ok(Self {
             input,
@@ -475,6 +431,8 @@ impl EvdevKeyboard {
 
             confirm_keyboards: 0,
             keyboards: Vec::new(),
+            typing_keyboard: false,
+            retry_resume: None,
             user_activity: false,
             display_keys: Default::default(),
             repeating: None,
@@ -504,6 +462,7 @@ impl EvdevKeyboard {
         // hotplugged devices (USB, uinput virtual devices, etc.) are picked up
         // automatically after startup. Device enumeration happens via
         // DeviceEvent::Added in process_raw_events.
+        let seat = session.borrow_mut().name().to_owned();
         let interface = SeatInputInterface {
             closes: session.borrow().close_queue(),
             session: session.clone(),
@@ -512,10 +471,10 @@ impl EvdevKeyboard {
         let mut input = Libinput::new_with_udev(interface);
         crate::latency::startup_mark("libinput_assign");
         input
-            .udev_assign_seat("seat0")
-            .map_err(|_| anyhow!("Failed to assign udev seat0 to libinput (libseat)"))?;
+            .udev_assign_seat(&seat)
+            .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput (libseat)"))?;
 
-        info!("evdev: libinput udev context initialized via libseat (seat0)");
+        info!("evdev: libinput udev context initialized via libseat ({seat})");
 
         crate::latency::startup_mark("libinput");
         // Get libinput fd
@@ -531,55 +490,8 @@ impl EvdevKeyboard {
 
         // Initialize xkbcommon with config settings
         crate::latency::startup_mark("xkb_start");
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-
-        // Use config values or empty string for default
-        let rules = ""; // Always use default rules
-        let model = if kb_config.xkb_model.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_model
-        };
-        let layout = if kb_config.xkb_layout.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_layout
-        };
-        let variant = if kb_config.xkb_variant.is_empty() {
-            ""
-        } else {
-            &kb_config.xkb_variant
-        };
-        let options = if kb_config.xkb_options.is_empty() {
-            None
-        } else {
-            Some(kb_config.xkb_options.clone())
-        };
-        let options_for_error = options.clone();
-
-        let keymap = xkb::Keymap::new_from_names(
-            &context,
-            rules,
-            model,
-            layout,
-            variant,
-            options,
-            xkb::COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "Failed to create xkb keymap (model={}, layout={}, variant={}, options={:?})",
-                model,
-                layout,
-                variant,
-                options_for_error
-            )
-        })?;
-
-        let mods = ModifierState::new(keymap);
-
-        info!("evdev keyboard initialized with libseat (layout={}, repeat_delay={}ms, repeat_rate={}ms)",
-            if layout.is_empty() { "default" } else { layout },
+        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
+        info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
             kb_config.repeat_delay, kb_config.repeat_rate);
 
         Ok(Self {
@@ -594,6 +506,8 @@ impl EvdevKeyboard {
 
             confirm_keyboards: 0,
             keyboards: Vec::new(),
+            typing_keyboard: false,
+            retry_resume: None,
             user_activity: false,
             display_keys: Default::default(),
             repeating: None,
@@ -719,9 +633,16 @@ impl EvdevKeyboard {
         since: u64,
         preview: bool,
     ) {
+        if let Some(deadline) = self.retry_resume {
+            if Instant::now() < deadline { return; }
+            self.resume();
+            if self.retry_resume.is_some() { return; }
+        }
         if let Err(e) = self.input.dispatch() {
-            self.display_keys.reset();
-            warn!("libinput dispatch error: {}", e);
+            if e.kind() == std::io::ErrorKind::Interrupted { return; }
+            warn!("libinput dispatch error: {e}");
+            self.suspend();
+            self.retry_resume = Some(Instant::now() + Duration::from_secs(1));
             return;
         }
 
@@ -733,6 +654,10 @@ impl EvdevKeyboard {
                         let evdev_code = key_event.key();
                         let xkb_keycode = xkb::Keycode::new(evdev_code + 8);
                         let key_state = key_event.key_state();
+
+                        // Only the first press and final release on this seat
+                        // change the logical state of a key shared by keyboards.
+                        if !seat_transition(key_state, key_event.seat_key_count()) { continue; }
 
                         // Get keysym and UTF-8 (before state update)
                         let sym = self.mods.state.key_get_one_sym(xkb_keycode);
@@ -783,21 +708,9 @@ impl EvdevKeyboard {
                             self.repeating = None;
                             continue;
                         }
-                        // Key repeat tracking (modifiers don't repeat)
-                        let is_modifier = matches!(
-                            evdev_code,
-                            KEY_LEFTSHIFT
-                                | KEY_RIGHTSHIFT
-                                | KEY_LEFTCTRL
-                                | KEY_RIGHTCTRL
-                                | KEY_LEFTALT
-                                | KEY_RIGHTALT
-                                | 125
-                                | 126 // Super
-                        );
-
+                        // Respect XKB locks, layout switches and remapped modifiers.
                         if key_state == KeyState::Pressed {
-                            if !is_modifier {
+                            if self.mods.keymap.key_repeats(xkb_keycode) {
                                 let now = Instant::now();
                                 let first_repeat =
                                     now + Duration::from_millis(self.repeat_delay_ms);
@@ -974,13 +887,13 @@ impl EvdevKeyboard {
                         if ev.device().keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards = self.confirm_keyboards.saturating_sub(1);
                         }
-                        // A disconnected keyboard can no longer send the
-                        // release that would normally stop key repeat.
-                        self.repeating = None;
-                        self.display_keys.reset();
-                        // XKB state can also be stuck if a modifier was held
-                        // on the removed device; rebuild it from the keymap.
-                        self.mods.reset();
+                        // libinput sends releases before removal. Do not
+                        // discard held keys on the other keyboards.
+                        if self.keyboards.is_empty() {
+                            self.repeating = None;
+                            self.display_keys.reset();
+                            self.mods.reset();
+                        }
                     }
                     _ => {}
                 },
@@ -991,6 +904,9 @@ impl EvdevKeyboard {
         // Registering a new keyboard can reset the console LEDs on
         // existing devices too. Reapply locks once per batch, after removals.
         if sync_leds {
+            // Power switches and media keys can also have Keyboard capability.
+            self.typing_keyboard = self.keyboards.iter().any(|device|
+                device.keyboard_has_key(30) == Ok(true) && device.keyboard_has_key(28) == Ok(true));
             let leds = self.mods.leds();
             for device in &mut self.keyboards { device.led_update(leds); }
         }
@@ -1040,6 +956,9 @@ impl EvdevKeyboard {
     ///
     /// This releases input devices so other VTs can use them.
     pub fn suspend(&mut self) {
+        self.retry_resume = None;
+        self.typing_keyboard = false;
+        self.confirm_keyboards = 0;
         info!("Suspending libinput");
         self.keyboards.clear();
         self.input.suspend();
@@ -1066,9 +985,19 @@ impl EvdevKeyboard {
     /// This re-acquires input devices.
     pub fn resume(&mut self) {
         info!("Resuming libinput");
+        self.retry_resume = None;
         if let Err(e) = self.input.resume() {
-            warn!("Failed to resume libinput: {:?}", e);
+            warn!("Failed to resume libinput: {e:?}, retrying");
+            self.retry_resume = Some(Instant::now() + Duration::from_secs(1));
         }
+    }
+
+    pub fn typing_available(&self) -> bool {
+        self.typing_keyboard
+    }
+
+    pub fn resume_deadline(&self) -> Option<Instant> {
+        self.retry_resume
     }
 }
 
@@ -1859,6 +1788,21 @@ mod kitty_encoding_tests {
 #[cfg(test)]
 mod modifier_state_tests {
     use super::*;
+
+    #[test]
+    fn key_changes_once_per_seat() {
+        assert!(seat_transition(KeyState::Pressed, 1));
+        assert!(!seat_transition(KeyState::Pressed, 2));
+        assert!(!seat_transition(KeyState::Released, 1));
+        assert!(seat_transition(KeyState::Released, 0));
+    }
+
+    #[test]
+    fn xkb_repeat_policy_excludes_lock_keys() {
+        let map = test_keymap(false);
+        assert!(!map.key_repeats(xkb::Keycode::new(58 + 8)));
+        assert!(map.key_repeats(xkb::Keycode::new(30 + 8)));
+    }
 
     fn test_keymap(swapped: bool) -> xkb::Keymap {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);

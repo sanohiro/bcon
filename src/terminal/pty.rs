@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use crate::utils::trusted_text;
 use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
 use nix::fcntl::OFlag;
@@ -112,9 +113,72 @@ fn prepare_child_tty() -> io::Result<()> {
 
 fn login_command() -> Command {
     let mut cmd = Command::new("/bin/login");
+    cmd.arg0("login").arg("-p");
+    login_environment(cmd)
+}
+
+fn interactive_login(env: &[(&str, &str)]) -> Command {
+    // Re-exec outside pre_exec so the parent can render and service the VT.
+    // SELinux packages transition directly from bcon_t to local_login_t.
+    if env.contains(&("XDG_SEAT", "seat0"))
+        && matches!(std::path::Path::new("/sys/fs/selinux/enforce").try_exists(), Ok(false))
+    {
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("--console-prompt");
+        return login_environment(cmd);
+    }
+    login_command()
+}
+
+fn login_name(line: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+    if name.is_empty() || name.len() > 256 || name.starts_with('-')
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Wait only for a name on a fresh canonical PTY. Running agetty directly
+/// here selects its serial-line settings, disabling IEXTEN and ECHOCTL.
+/// All authentication, including time limits, belongs to login and PAM.
+pub fn console_prompt() -> Result<()> {
+    use std::io::Write;
+    ensure!(Uid::current().is_root() && Uid::effective().is_root(), "Expected the login service");
+    ensure!(nix::unistd::isatty(0)?, "Expected a terminal");
+    // SAFETY: PR_SET_NAME copies this constant string before returning.
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"bcon-prompt".as_ptr()) };
+    let mut hostname = get_uname().nodename;
+    hostname.retain(|ch| !ch.is_control());
+    let mut line = [0u8; 4096];
+    loop {
+        print!("{hostname} login: ");
+        io::stdout().flush()?;
+        // One canonical read cannot prefetch the next line.
+        let n = nix::unistd::read(0, &mut line)?;
+        if n == 0 { return Ok(()); }
+        let Some(name) = login_name(&line[..n]) else { continue };
+        let mut cmd = login_command();
+        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR"] {
+            if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+        }
+        return Err(cmd.args(["--", name]).exec()).context("Cannot start login");
+    }
+}
+
+#[test]
+fn only_a_complete_login_name_is_accepted() {
+    assert_eq!(login_name(b"tester\n"), Some("tester"));
+    for bad in [b"\n".as_slice(), b"test", b"-f\n", b" user\n", b"a\0b\n", b"a\tb\n"] {
+        assert!(login_name(bad).is_none());
+    }
+}
+
+fn login_environment(mut cmd: Command) -> Command {
     // Preserve the terminal identity added by spawn_command across PAM login.
     // Build the environment from scratch before asking login to preserve it.
-    cmd.arg0("login").arg("-p").env_clear();
+    cmd.env_clear();
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if name == "LANG" || name == "LANGUAGE" || name.starts_with("LC_") { cmd.env(key, value); }
@@ -275,7 +339,7 @@ impl Pty {
         };
 
         let mut cmd = if Uid::current().is_root() {
-            login_command()
+            interactive_login(extra_env)
         } else {
             let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
             let name = std::path::Path::new(&shell)
@@ -886,18 +950,6 @@ pub fn read_issue(tty_name: &str) -> Option<String> {
         append_banner(std::path::Path::new(root), &mut content);
     }
     (!content.is_empty()).then(|| expand_issue(&content, tty_name))
-}
-
-fn trusted_text(path: &std::path::Path, follow: bool) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let flags = libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
-    let m = file.metadata().ok()?;
-    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 { return None; }
-    let mut text = String::new();
-    file.take(65537).read_to_string(&mut text).ok()?;
-    (text.len() <= 65536).then_some(text)
 }
 
 fn append_banner(root: &std::path::Path, content: &mut String) {

@@ -517,6 +517,7 @@ pub struct VtSwitcher {
     old_sigmask: SigSet,
     /// Original display mode (KD_TEXT/KD_GRAPHICS)
     original_kd_mode: libc::c_long,
+    kernel_input: bool,
 }
 
 impl VtSwitcher {
@@ -643,6 +644,7 @@ impl VtSwitcher {
             active: is_active,
             old_sigmask,
             original_kd_mode,
+            kernel_input: false,
         }))
     }
 
@@ -660,6 +662,32 @@ impl VtSwitcher {
             self.set_keyboard_mode(K_OFF)?;
         }
         Ok(())
+    }
+
+    /// Keep the VT usable during a libinput outage. Only switch input
+    /// paths on our own numbered foreground console, never through libseat.
+    pub fn select_kernel_input(&mut self, enable: bool) -> Result<()> {
+        if self.kernel_input == enable || !self.is_focused() { return Ok(()); }
+        let original = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+        if original < 0 { return Ok(()); }
+        self.apply_input_mode(enable)?;
+        unsafe { libc::tcflush(self.tty_fd, libc::TCIFLUSH) };
+        self.kernel_input = enable;
+        info!("VT keyboard input {}", if enable { "enabled" } else { "disabled" });
+        Ok(())
+    }
+
+    fn apply_input_mode(&self, enable: bool) -> Result<()> {
+        let original = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+        // Never forward raw scancodes as text. Keep the original mode for Drop.
+        const K_XLATE: libc::c_int = 1;
+        const K_UNICODE: libc::c_int = 3;
+        let translated = if original == K_XLATE { K_XLATE } else { K_UNICODE };
+        self.set_keyboard_mode(if enable { translated } else { K_OFF })
+    }
+
+    pub fn kernel_input(&self) -> bool {
+        self.kernel_input
     }
 
     fn set_keyboard_mode(&self, mode: libc::c_int) -> Result<()> {
@@ -758,7 +786,7 @@ impl VtSwitcher {
     /// Also needed when release restored text mode but VT_RELDISP failed.
     pub fn enable_graphics(&self) -> Result<()> {
         if ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed) >= 0 {
-            self.set_keyboard_mode(K_OFF)?;
+            self.apply_input_mode(self.kernel_input)?;
         }
         if unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) } < 0 {
             return Err(std::io::Error::last_os_error()).context("Cannot restore graphics mode");
@@ -870,7 +898,9 @@ impl Drop for Device {
 /// When systemd starts a service with TTYPath=/dev/ttyN, stdin will be
 /// connected to that tty, allowing us to determine the target VT.
 pub fn get_target_vt() -> Option<u16> {
-    // Prefer systemd instance if present (e.g., bcon@tty2.service -> "tty2")
+    // A real numbered stdin is stronger evidence than inherited metadata.
+    if let Some(vt) = stdin_vt() { return Some(vt); }
+    // Use the systemd instance if present (e.g., bcon@tty2.service -> "tty2")
     if let Ok(instance) = std::env::var("SYSTEMD_INSTANCE") {
         if let Some(num_str) = instance.strip_prefix("tty") {
             if let Ok(vt) = num_str.parse::<u16>() {
@@ -920,7 +950,7 @@ pub fn get_target_vt() -> Option<u16> {
         }
     }
 
-    stdin_vt()
+    None
 }
 
 /// Identify a numbered Linux console from the descriptor alone.

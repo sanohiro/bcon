@@ -863,22 +863,25 @@ fn sgr_pixel_coords(
     }
 }
 
-/// Auto-detect DRM device with connected display
-///
-/// Probes each /dev/dri/card* device and returns the first one
-/// that has a connected connector. This handles Optimus laptops
-/// where card0 (NVIDIA) may have no connected displays.
-fn find_drm_device(prefer_active: bool) -> Result<String> {
-    let mut available = Vec::new();
-    for i in 0..8 {
-        let path = format!("/dev/dri/card{}", i);
-        if std::path::Path::new(&path).exists() {
-            available.push(path);
-        }
-    }
+/// Match the physical seat assigned by udev. Untagged devices belong to seat0.
+fn on_seat(path: &str, seat: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let device = udev::Device::from_devnum(udev::DeviceType::Character, meta.rdev()).ok();
+    device.as_ref().and_then(|d| d.property_value("ID_SEAT"))
+        .unwrap_or_else(|| std::ffi::OsStr::new("seat0")) == seat
+}
 
+/// Prefer connected outputs on the same seat as the input devices.
+fn find_drm_device(prefer_active: bool, seat: &str) -> Result<String> {
+    let mut cards: Vec<_> = std::fs::read_dir("/dev/dri")?.flatten().filter_map(|entry| {
+        entry.file_name().to_str()?.strip_prefix("card")?.parse::<u32>().ok()
+    }).collect();
+    cards.sort_unstable();
+    let available: Vec<_> = cards.into_iter().map(|i| format!("/dev/dri/card{i}"))
+        .filter(|path| on_seat(path, seat)).collect();
     if available.is_empty() {
-        return Err(anyhow!("/dev/dri/card* not found"));
+        return Err(anyhow!("No DRM device found on {seat}"));
     }
 
     // If only one device exists, use it directly
@@ -1523,6 +1526,9 @@ fn main() -> Result<()> {
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
 
+    if args.get(1).is_some_and(|arg| arg == "--console-prompt") {
+        return terminal::pty::console_prompt();
+    }
     if args.get(1).is_some_and(|arg| arg == "--open-session-images") {
         return terminal::session_image::run();
     }
@@ -1664,7 +1670,7 @@ fn main() -> Result<()> {
     };
     if args.iter().any(|a| a == "--list-modes") {
         let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-            find_drm_device(safe_start)?
+            find_drm_device(safe_start, "seat0")?
         } else {
             cfg.drm.device.clone()
         };
@@ -1773,6 +1779,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     #[cfg(all(target_os = "linux", feature = "seatd"))]
     let use_seatd = seat_session.is_some();
     #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let seat_name = seat_session.as_ref().map(|seat| seat.borrow_mut().name().to_owned())
+        .unwrap_or_else(|| "seat0".to_owned());
+    #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+    let seat_name = "seat0".to_owned();
+    if seat_name != "seat0" && target_vt.is_some() {
+        anyhow::bail!("A numbered Linux VT cannot be assigned to {seat_name}");
+    }
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
     if use_seatd {
         if let Some(ref seat_session) = seat_session {
             let fd = seat_session.borrow_mut().get_fd()?;
@@ -1795,10 +1809,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut delay = Duration::from_millis(250);
         loop {
             let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-                find_drm_device(safe_start)?
+                find_drm_device(safe_start, "seat0")?
             } else {
                 cfg.drm.device.clone()
             };
+            if !on_seat(&path, "seat0") { anyhow::bail!("Display device is not on seat0"); }
             let device = drm::Device::open(path)?;
             if drm::hotplug::snapshot_connectors(&device)?.iter().any(|c| c.connected && c.mode_count > 0) {
                 break;
@@ -1830,7 +1845,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     startup.mark("drm_start");
     info!("Phase 1: DRM/KMS initialization...");
     let drm_path = if cfg.drm.device == "auto" || cfg.drm.device.is_empty() {
-        let path = find_drm_device(safe_start)?;
+        let path = find_drm_device(safe_start, &seat_name)?;
         info!("DRM device: {} (auto-detected)", path);
         path
     } else {
@@ -1838,6 +1853,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if !std::path::Path::new(&path).exists() {
             anyhow::bail!("Configured DRM device not found: {}", path);
         }
+        if !on_seat(&path, &seat_name) { anyhow::bail!("Display device is not on {seat_name}"); }
         info!("DRM device: {} (configured)", path);
         path
     };
@@ -2491,9 +2507,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Phase 2 complete");
 
     #[cfg(target_os = "linux")]
-    if evdev_keyboard.is_some() {
-        if let Some(vt) = &vt_switcher {
+    if evdev_keyboard.is_some() || login_vt.is_some() {
+        if let Some(vt) = &mut vt_switcher {
             vt.use_evdev_keyboard().context("Cannot disable VT keyboard")?;
+            if evdev_keyboard.is_none() { vt.select_kernel_input(true)?; }
         }
     }
     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -2662,6 +2679,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // A search has its own Fcitx context and receiver. Delayed commits
     // have no key ID, so sharing the PTY receiver would leak late text.
     type ImeTarget = (pane::PaneId, Option<u64>);
+    let mut compose = input::compose::Compose::default();
+    let mut compose_target = None;
     let mut search_keys = std::collections::HashMap::<u32, ImeTarget>::new();
     let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
@@ -2829,6 +2848,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pending_input.clear();
                             key_owners.clear();
                             search_keys.clear();
+                            compose.reset();
                             evdev.suspend();
                         }
 
@@ -2940,6 +2960,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pending_input.clear();
                             key_owners.clear();
                             search_keys.clear();
+                            compose.reset();
                             evdev.suspend();
                         }
 
@@ -3045,6 +3066,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 pending_input.clear();
                 key_owners.clear();
                 search_keys.clear();
+                compose.reset();
                 toast_notifications.clear();
                 pending_close = None;
                 ime_states.clear();
@@ -3053,7 +3075,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 input_since = latency::monotonic_usec().unwrap_or(0);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.reset_transient_input();
-                } else if let Some(kb) = &keyboard {
+                }
+                if let Some(kb) = &keyboard {
                     kb.discard_input();
                 }
                 notification_muted = false;
@@ -3085,6 +3108,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pending_input.clear();
             key_owners.clear();
             search_keys.clear();
+            compose.reset();
             if let Some(close) = pending_close.take() {
                 toast_notifications.retain(|t| t.show_until != close.deadline);
             }
@@ -3465,7 +3489,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 || (k.action == input::KeyAction::Release && key_owners.contains_key(&k.keycode))));
                         if let Some(kb) = &mut evdev_keyboard { kb.cancel_repeat(); }
                         if let Some(kb) = &keyboard {
-                            if evdev_keyboard.is_none() { kb.discard_input(); }
+                            kb.discard_input();
                         }
                     }
                     if preview {
@@ -3534,13 +3558,42 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let blind = output_retry.is_some() || display_request == Some(Request::Recover);
         let mut had_input = false;
-        // Read TTY stdin keyboard input and forward to PTY
-        // Skip if evdev keyboard is available (prevent double input)
-        if evdev_keyboard.is_none() {
+        let queued = pending_input.len();
+        if let Some(kb) = &mut evdev_keyboard {
+            kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
+            if let Some(vt) = &mut vt_switcher {
+                let need_kernel = !kb.typing_available();
+                if login_vt.is_some() && vt.kernel_input() != need_kernel {
+                    vt.select_kernel_input(need_kernel)?;
+                    compose.reset();
+                    if vt.kernel_input() {
+                        ctrl_pressed = false;
+                        shift_pressed = false;
+                        key_owners.clear();
+                        search_keys.clear();
+                        pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Key(_)));
+                    }
+                }
+            }
+        }
+        // Drain libinput first so hotplug can flush duplicate kernel bytes
+        // before any input is forwarded to a PTY.
+        let read_tty = evdev_keyboard.is_none()
+            || vt_switcher.as_ref().is_some_and(|vt| vt.kernel_input());
+        if read_tty {
             if let Some(ref kb) = keyboard {
                 match kb.read(&mut key_buf) {
                     Ok(0) => {}
-                    Ok(_) if blind => (),
+                    Ok(_) if blind || trial_until.is_some() => (),
+                    // Never send overlay input to the underlying shell.
+                    Ok(n) if term.search.is_some() || term.copy_mode.is_some() || notification_panel_open => {
+                        if key_buf[..n].contains(&0x1b) {
+                            if term.search.is_some() { term.end_search(); }
+                            if term.copy_mode.is_some() { term.exit_copy_mode(); }
+                            notification_panel_open = false;
+                            needs_redraw = true;
+                        }
+                    }
                     Ok(n) => {
                         had_input = true;
                         term.scroll_to_bottom();
@@ -3556,12 +3609,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        // Process evdev input (keyboard + mouse)
         if let Some(ref mut evdev_kb) = evdev_keyboard {
-            // Drain libinput and advance repeat deadlines even when the IME
-            // queue is full. VT switches must bypass stalled text input.
-            let queued = pending_input.len();
-            evdev_kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
             // libinput bypasses the original login tty. logind uses that tty's
             // atime for idle accounting, even though the shell reads a PTY.
             #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -3654,6 +3702,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     && (!is_root || state.uid.is_some()))
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
+            let local_composition = pane_ime.is_none() && (search || term.grid.keyboard.kitty_flags == 0);
+            if compose_target != Some(ime_target) || !local_composition || trial_until.is_some() || blind {
+                compose.reset();
+            }
+            compose_target = Some(ime_target);
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
                 if let Some(close) = &mut pending_close {
@@ -3691,6 +3744,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         #[cfg(all(target_os = "linux", feature = "seatd"))]
                         if let Some(ref seat_session) = seat_session {
+                            if seat_name != "seat0" { continue; }
                             if let Err(e) = seat_session.borrow_mut().switch_session(target as i32) {
                                 warn!("Failed to switch to VT{}: {}", target, e);
                             }
@@ -3743,6 +3797,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         key_owners.remove(&raw.keycode);
                         continue;
+                    }
+
+                    if raw.mods_ctrl || raw.mods_alt {
+                        compose.reset();
+                    } else if local_composition && (search || term.copy_mode.is_none()) && !notification_panel_open {
+                        if let Some(text) = compose.feed(raw.keysym, raw.action == input::KeyAction::Repeat) {
+                            if !text.is_empty() {
+                                if search {
+                                    term.append_search_text(&text);
+                                } else {
+                                    term.scroll_to_bottom();
+                                    let _ = term.write_to_pty(text.as_bytes());
+                                }
+                                needs_redraw = true;
+                            }
+                            continue;
+                        }
                     }
 
                     if !cursor_blink_visible && term.grid.cursor.blink {
@@ -4998,8 +5069,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             idle_fds.extend(ime_states.values().filter_map(|state| state.client.as_ref())
                 .map(|ime| read_pollfd(ime.wake_fd())));
             if let Some(kb) = &evdev_keyboard {
-                idle_fds.push(read_pollfd(kb.fd()));
-            } else if keyboard.is_some() {
+                if kb.resume_deadline().is_none() { idle_fds.push(read_pollfd(kb.fd())); }
+            }
+            if read_tty && keyboard.is_some() {
                 idle_fds.push(read_pollfd(libc::STDIN_FILENO));
             }
             #[cfg(target_os = "linux")]
@@ -5009,7 +5081,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
+            for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
+                         evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
