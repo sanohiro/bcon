@@ -10,11 +10,13 @@ the native autovt provider so Fedora does not run two logins. Rootless
 seat revocation ends the session. EGL recovery assumes a usable display
 and GBM window. Physical GPU reset and ARM64 runtime checks remain.
 
-Two day-long KVM soaks started on Dec 17 at 13:41 and 13:55 JST. Check
-`work/tty9/{day,candidate-day}.{log,rc}` before claiming completion.
-The candidate preceded the final retry pacing and service interval tweaks.
-The separate fault and regression checks use the later version.
-Do not interrupt the guest processes or overwrite their logs.
+The user shortened the soak. Both guests and the monitor are stopped.
+The nonzero day run exit codes reflect intentional interruption during
+idle time. See work/tty9/day.log and candidate-day.log for 28 and 18
+completed cycles. No 24-hour claim. The candidate preceded the final
+retry pacing and service interval changes. The later code passed all
+51 default QEMU cases, session, input, media, sleep, guest unit, fault
+checks, cargo test (356 passed, 17 ignored), no-default and ARM64 checks.
 
 ## Review and RPM console follow-up
 
