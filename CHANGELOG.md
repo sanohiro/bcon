@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Supply pixel dimensions at PTY creation and notify applications that request focus events when moving between panes or tabs.
 - Copy, select words and search across soft wraps without inserting padding before wide characters. Preserve blank lines, the scrollback view, retained selections and the current search hit across resize.
 - Manually launched bcon can now restore the terminal and exit if the shell takes back the foreground during shutdown.
-- The systemd login console now registers the primary login on its virtual console with logind. This lets local power controls follow the same policy as a regular TTY.
+- Prevent the service and an alternate automatic login provider such as kmscon from accepting the same input on one VT. Release the service's private input method at logout.
+- Pass the primary VT and seat to login so logind can apply local power policy where PAM accepts the environment. Some SELinux configurations still require authentication.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
 
 ## [1.9.1] - 2026-12-16

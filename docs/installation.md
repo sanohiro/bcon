@@ -368,6 +368,8 @@ The service needs no edits to your shell profile. On supported systems, tabs and
 
 Older versions of `login` without `--shell` and unsupported shells keep separate sessions. Power operations may prompt for authentication in additional panes. Compare `loginctl show-session self -p Id -p Seat -p Scope` in two panes to check whether they share a session.
 
+On Fedora 45, openSUSE Leap 16.0 and Tumbleweed with SELinux enforcing, even the first service pane may require authentication for power operations. Check `loginctl show-session self -p Seat -p VTNr`. If the seat is empty, you can use the regular console login and start bcon as your own user to keep that session.
+
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>
 

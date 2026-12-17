@@ -368,6 +368,8 @@ sudo systemctl enable --now bcon@tty2
 
 古い `login` などで共有できない場合、分割先は独立したログインになり、電源操作で認証を求められることがあります。[対応条件と検証結果](tty-reliability.ja.md#サービスのログイン共有)
 
+SELinux が有効な Fedora 45、openSUSE Leap 16.0、Tumbleweed では、最初のペインでも電源操作に認証を求められる場合があります。`loginctl show-session self -p Seat -p VTNr` で確認できます。Seat が空の場合、通常のコンソールにログインして一般ユーザーで bcon を起動すると、元のログインを維持できます。
+
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>
 

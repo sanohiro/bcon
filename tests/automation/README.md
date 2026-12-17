@@ -125,7 +125,8 @@ into the VM overlay. The host and guest PAM configuration stay untouched.
 The regular console-media run uses the guest's installed login. Check independent PTYs,
 session leaders and process groups in a single logind scope. Close the tab
 and the original pane, run the media probes in the remaining pane, then
-log in again and request administrative termination of the new session.
+log in again, enable the IME and request administrative termination of the
+new session. Check that the private Fcitx5 process exits promptly.
 
 Run `tests/automation/qemu/test console-sleep` on a KVM host with the
 prepared Debian guest. This test suspends only the disposable guests. It
@@ -140,8 +141,9 @@ the serial log, bcon.log and PNGs in the printed artifact folder on failure.
 ## Headless QEMU regression tests
 
 Run `tests/automation/qemu/test console-input` after preparing the Debian
-guest. It changes only the guest's login timeout, keyboard file, bcon config
-and udev rules. The service starts without a typing keyboard in libinput.
+guest. In the disposable guest, it substitutes a temporary autovt provider
+and checks that starting bcon stops it on the same VT. It also adjusts the
+login timeout, keyboard file, bcon config and udev rules. The service starts without a typing keyboard in libinput.
 The test enters part of a username, waits longer than the authentication
 timeout, switches VTs, attaches a USB keyboard, completes login and checks
 terminal flags. It types a dead key sequence and a Compose sequence with IME

@@ -1,5 +1,20 @@
 # Agent Handoff
 
+No active task. The notes below record validation and future work.
+
+## Review and RPM console follow-up
+
+See [RPM comparisons](docs/tty-reliability.ja.md#rpm-版の-vt-競合と-selinux-環境の電源操作).
+The service conflicts with the same VT's autovt provider after Fedora 45
+reproduced two simultaneous logins with kmscon. Verified both start orders.
+The first service pane on Fedora 45, Leap 16.0 and Tumbleweed 20261210
+still lacks a seat with the current SELinux policy. Compare the standard
+console in work/tty7/*-policy. Do not relax SELinux or polkit. Review the
+PAM integration separately. Debian shared login passed Zsh and Fish. All
+four guests passed an IME user change during composition. A service logout
+now drops private buses and ignores pending connections from the old login.
+Tests console-input and console-session cover the new regressions.
+
 ## Automatic shared service login
 
 On fix/console-reliability after 598e380, the user requested good defaults
@@ -12,7 +27,7 @@ Rootless startup is unchanged. Use console-media with the base login
 and console-session with the pinned login executable in the disposable
 guest. See work/tty5 for the 2.41.5 and 2.42.4 comparison and poweroff,
 work/tty4 for earlier supervisor lifecycle tests. Bash and Dash passed
-the automatic handoff. Verify other shells and distributions separately.
+the automatic handoff. See the follow-up above for the other shells and distributions.
 See [legacy login experiments](docs/tty-reliability.ja.md#古い-login-で設定なしに共有できるか) and work/tty6. Do not ship the profile or mount namespace prototypes.
 Rust passed 355 tests (17 ignored), plus no-default-features, 51 QEMU
 cases, console-input, console-session, console-media, console-sleep and

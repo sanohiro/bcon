@@ -4,7 +4,7 @@
 
 | 観点 | 参考実装 | bcon の扱い |
 |---|---|---|
-| 起動と復旧 | [systemd getty@](https://github.com/systemd/systemd/blob/v257/units/getty%40.service.in) | 同じ VT の getty と競合させ、getty-pre の後、getty.target の前に起動する。rescue.service に端末を譲る。停止時の TTYReset、TTYVHangup、TTYVTDisallocate を維持する。 |
+| 起動と復旧 | [systemd getty@](https://github.com/systemd/systemd/blob/v257/units/getty%40.service.in) | 同じ VT の getty と autovt と競合させ、getty-pre の後、getty.target の前に起動する。rescue.service に端末を譲る。停止時の TTYReset、TTYVHangup、TTYVTDisallocate を維持する。 |
 | ログイン前の表示 | [agetty](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/agetty.c) | 各ログインで /etc、/run、/usr/lib の順に issue と issue.d を読み直す。/etc/issue.d は本体を読めた場合のみ。通常ファイル、root 所有、グループとその他に書き込み不可、各ディレクトリ最大128断片、入力合計64 KiB。従来の /etc/issue 以外の制御文字を改行・タブ等に制限する。シリアルの通信速度設定や全書式の互換性は対象外。 |
 | 認証と終了 | [login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c)・[pam_systemd](https://github.com/systemd/systemd/blob/v257/src/login/pam_systemd.c) | サービスの主ログインだけに検証済みの VT と seat0 を渡す。PAM の開閉は login が担当する。最後のペインやタブを閉じても同じ親で新しい PTY を開き、入力待ち・IME・通知状態を消去する。直接起動は最後のペインで終了する。 |
 | PTY とジョブ制御 | [kmscon の exec_child](https://github.com/kmscon/kmscon/blob/63193101afb46979f2eeb48e9c4949ed80e53b79/src/misc/pty.c) | setsid、TIOCSCTTY、IUTF8、初期ウィンドウ寸法に加え、exec 前に子のシグナルマスクと対話用シグナルの無視設定を解除する。親の設定は変えない。 |
@@ -181,3 +181,29 @@ bcon@tty2 で一般ユーザーとして認証し、SSH 接続を切ってから
 - BindReadOnlyPaths では Debian 13 の Bash と Dash、Ubuntu 26.04 の login と Bash で共有できた。ただしサービス停止後も VM の /etc/profile.d に空ファイルが残った。Debian 13 の Bash で /mnt にマウントした tmpfs は別の SSH 接続から見えず、通常起動では見えた。フックより先の初期化処理も2ペインで計3回実行された。現行版は2回だった。
 
 どちらも見送り。全ログインにフックを配布する案も SSH や通常の TTY にまで影響し、シェルごとに初期化経路が異なる。今後、古い login でも共有が必須になった場合は、greetd のような独立した PAM ワーカーを別設計としてレビューする。認証の再試行、期限切れパスワード、認証情報の設定と破棄、監査記録、制限シェル、SELinux、異常終了時のセッション解放を含めて検証するまでは login に委ねる。ローカル記録は work/tty6 の stock-*、debian、bind-*、count-debian、err-*。
+
+## RPM 版の VT 競合と SELinux 環境の電源操作
+
+2026-12-17、QEMU/KVM x86_64 の使い捨て VM で比較した。署名確認済みの 1.9.1 RPM のポリシーを使い、実行ファイルとサービスは作業ブランチのものに入れ替えた。サービスには spec のパス、PAM 用 capability、Mesa キャッシュの変換を適用した。すべて SELinux Enforcing。ログは work/tty7 の fed5〜7、各 OS の -aux と -policy に保存した。
+
+[Fedora 45 の autovt](https://fedoraproject.org/wiki/Changes/UseKmsconVTConsole) は kmsconvt を指す。tty2 に切り替えてから bcon を起動すると、getty@tty2 をマスクしていても同一のキー操作で別々の PTY に2つのログインが成立した。サービスの Conflicts と Before に autovt@%i.service を追加した。先に kmscon が動いている場合も、先に bcon を起動して tty2 → tty3 → tty2 と切り替える場合も、tty2 のログインは1つになった。ほかの VT の kmscon は維持された。openSUSE の標準構成では修正前も二重起動しなかった。console-input は別の autovt を用意して競合の解消を検査する。
+
+### 残る制約
+
+同一ゲストの tty2 で bcon サービスを停止し、標準の autovt で再ログインして比較した。SSH を切ってから端末内で logind に CanPowerOff、CanReboot、CanSuspend を照会した。各欄の判定は3操作すべてに共通。電源操作自体は実行していない。
+
+| ゲスト | 標準のログイン | 標準の判定 | bcon の最初のペイン |
+|---|---|---|---|
+| Fedora Cloud 45 | kmscon、pts/1 | seat0、VT2、yes | seat なし、VT0、challenge |
+| openSUSE Leap 16.0 | getty、tty2 | seat0、VT2、yes | seat なし、VT0、challenge |
+| openSUSE Tumbleweed 20261210 | getty、tty2 | seat0、VT2、yes | seat なし、VT0、challenge |
+
+3環境とも bcon から起動した login の環境に XDG_SEAT=seat0 と XDG_VTNR=2 があり、/proc の auxv では AT_SECURE=1 だった。[pam_systemd](https://github.com/systemd/systemd/blob/v257/src/login/pam_systemd.c) は PAM 環境に値がない場合に [secure_getenv](https://man7.org/linux/man-pages/man3/getenv.3.html) を使うため、この条件ではプロセス環境からの取得ができない。標準の getty は実 VT から判定でき、Fedora の kmscon 側の login は AT_SECURE=0 だった。二重起動時に seat0 が付いたのは kmscon 側だった。login の --shell 対応とは別の問題である。
+
+SELinux の保護を弱める変更、PAM ファイルの編集、polkit 例外は入れていない。今後は実 VT の情報を認証前に信頼できる経路で PAM に渡す設計を別途検討する。ユーザー入力から seat を決定しない。現在は標準コンソールでログインして直接起動すれば既存セッションを維持できる。
+
+### シェルと IME の再検証
+
+Debian 13.8 と login 2.42.4 では Zsh と Fish の両方で分割時の PTY は別、ログインは1つ。最初の exit 後も同じ seat0 を維持し、最後の exit でログインが終了した。サービス再起動は0回。
+
+変換中に管理者がログインを終了した後、定期清掃まで旧ユーザーの Fcitx5 が残る場合があった。最終ペイン終了時にプライベートバスを解放し、接続中の結果も引き継がないようにした。Debian の終了指示から約0.6秒待って採取した記録で、修正前は旧プロセスが残り、修正後は終了していた。console-session に終了検査を追加した。Debian、Fedora、Leap、Tumbleweed で別 UID に交代し、先頭の入力が abc、次の変換結果が日本語であることを確認した。SELinux の監査ログには補助プロセスの照会などで拒否記録もあり、全アクセスの許可を意味しない。
