@@ -10,6 +10,7 @@ pub mod evdev;
 pub mod display_keys;
 pub mod ime;
 pub mod keyboard;
+pub mod pointer;
 mod layout;
 pub mod keycodes;
 

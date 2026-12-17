@@ -241,12 +241,22 @@ impl HardwareCursor {
         })
     }
 
+    /// A driver can lose its cursor plane after a successful installation.
+    /// Drop the old buffer before the next frame paints a software cursor.
+    pub fn position(cursor: &mut Option<Self>, (x, y): (f64, f64), restore: bool) -> bool {
+        let Some(hw) = cursor else { return false };
+        if (!restore || hw.show()) && hw.move_to(x, y) { return true; }
+        warn!("Hardware cursor update failed, using software cursor: {}", std::io::Error::last_os_error());
+        *cursor = None;
+        false
+    }
+
     /// Move cursor to screen position.
     ///
     /// Called directly from the input handler — no frame render needed.
     /// The display controller updates the cursor position at scanout.
     #[inline]
-    pub fn move_to(&self, x: f64, y: f64) {
+    fn move_to(&self, x: f64, y: f64) -> bool {
         // Subtract hotspot so the crosshair center aligns with (x, y).
         // DRM cursor ioctl positions the image's top-left corner, not the hotspot.
         let mut cursor = DrmModeCursor {
@@ -263,7 +273,7 @@ impl HardwareCursor {
                 self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR,
                 &mut cursor as *mut _,
-            );
+            ) == 0
         }
     }
 
@@ -288,7 +298,7 @@ impl HardwareCursor {
     }
 
     /// Show the cursor (re-enable with the stored buffer)
-    pub fn show(&self) {
+    fn show(&self) -> bool {
         let hotspot = (self.size / 2) as i32;
         let mut cursor2 = DrmModeCursor2 {
             flags: DRM_MODE_CURSOR_BO,
@@ -306,7 +316,7 @@ impl HardwareCursor {
                 self.device_fd.as_raw_fd(),
                 DRM_IOCTL_MODE_CURSOR2,
                 &mut cursor2 as *mut _,
-            );
+            ) == 0
         }
     }
 }

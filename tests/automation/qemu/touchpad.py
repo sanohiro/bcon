@@ -43,8 +43,41 @@ def swipe(start, step):
     event(0, 0, 0)
 
 
+def gesture(pinch):
+    fingers = 2 if pinch else 3
+    tool = BTN_DOUBLE if pinch else BTN_TRIPLE
+    event(EV_KEY, BTN_TOUCH, 1)
+    event(EV_KEY, tool, 1)
+    for i in range(30):
+        for slot in range(fingers):
+            x = (430 - i*9 if slot == 0 else 670 + i*9) if pinch else 530 + slot*160 - i*13
+            event(EV_ABS, SLOT, slot)
+            if not i:
+                event(EV_ABS, TRACK, 15+slot)
+            event(EV_ABS, MT_X, x)
+            event(EV_ABS, MT_Y, 320)
+        event(EV_ABS, X, 430 - i*9 if pinch else 530 - i*13)
+        event(EV_ABS, Y, 320)
+        event(0, 0, 0)
+        time.sleep(.012)
+    if "unplug" in sys.argv:
+        os.close(fd)
+        sys.exit()
+    if "hold" in sys.argv:
+        open("held-touch", "w").close()
+        while not os.path.exists("release-touch"):
+            time.sleep(.03)
+    event(EV_KEY, BTN_TOUCH, 0)
+    event(EV_KEY, tool, 0)
+    for slot in range(fingers):
+        event(EV_ABS, SLOT, slot)
+        event(EV_ABS, TRACK, -1)
+    event(0, 0, 0)
+
+
+BTN_TRIPLE = 334
 enable(100, [EV_KEY, EV_ABS])
-enable(101, [BTN_LEFT, BTN_FINGER, BTN_TOUCH, BTN_DOUBLE])
+enable(101, [BTN_LEFT, BTN_FINGER, BTN_TOUCH, BTN_DOUBLE, BTN_TRIPLE])
 enable(110, [0, 2])  # INPUT_PROP_POINTER and INPUT_PROP_BUTTONPAD
 for axis, maximum in [(X, 1100), (Y, 700), (SLOT, 4), (MT_X, 1100), (MT_Y, 700), (TRACK, 65535)]:
     enable(103, [axis])
@@ -53,7 +86,9 @@ for axis, maximum in [(X, 1100), (Y, 700), (SLOT, 4), (MT_X, 1100), (MT_Y, 700),
 fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 3, 1, 1, 1, b"bcon test touchpad", 0))
 fcntl.ioctl(fd, 0x5501)
 time.sleep(1.3)
-if "tap" in sys.argv:
+if "swipe" in sys.argv or "pinch" in sys.argv:
+    gesture("pinch" in sys.argv)
+elif "tap" in sys.argv:
     event(EV_KEY, BTN_TOUCH, 1)
     event(EV_KEY, BTN_FINGER, 1)
     for axis, value in [(SLOT, 0), (TRACK, 1), (MT_X, 500), (MT_Y, 300), (X, 500), (Y, 300)]:

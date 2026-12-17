@@ -78,6 +78,8 @@ def invisible_input(guest):
     guest.shell(f"kill -STOP {int(guest.pid)}")
     try:
         guest.keys("b c")
+        guest.pointer(103, 98, "left")
+        guest.pointer(103, 98, "left", False)
         cable(1, "detect")
     finally:
         guest.shell(f"kill -CONT {int(guest.pid)}")
@@ -86,6 +88,38 @@ def invisible_input(guest):
     guest.words("reconnected", "events")
     guest.key("d")
     assert received(guest) == "d"
+
+
+def burst_hotplug(guest):
+    assert guest.qmp("query-kvm")["enabled"]
+    _, active, _ = connectors(guest)
+    active(1)
+    events(guest)
+    guest.shell("sudo chvt 3")
+    # Several connector changes while the terminal does not own the VT.
+    guest.shell("""sudo sh -ec '
+cd /sys/class/drm
+for i in $(seq 1 16); do
+    echo off >card0-Virtual-1/status
+    echo on >card0-Virtual-2/status
+    echo change >card0/uevent
+    echo detect >card0-Virtual-1/status
+    echo off >card0-Virtual-2/status
+    echo change >card0/uevent
+done
+echo on >card0-Virtual-2/status
+echo off >card0-Virtual-1/status
+echo change >card0/uevent'""")
+    guest.shell("sudo chvt 2")
+    active(2)
+    # The second virtual connector advertises 1024x768. Absolute tablet
+    # coordinates must be scaled against its size after the modeset.
+    guest.display = (1024, 768)
+    guest.pointer(103, 98, "left")
+    guest.pointer(103, 98, "left", False)
+    guest.key("d")
+    data = received(guest)
+    assert data == "\033[<0;10;5M\033[<0;10;5md", repr(data)
 
 
 def stale_frame(guest):
@@ -125,7 +159,7 @@ def main():
     subprocess.run(["cargo", "build", "--locked", "--target-dir", ROOT / "target"], cwd=ROOT, check=True)
     folder = Path(tempfile.mkdtemp(prefix="display-recovery-", dir=CACHE))
     print(folder, flush=True)
-    for test in (history, three_outputs, invisible_input, stale_frame):
+    for test in (burst_hotplug, invisible_input, history, three_outputs, stale_frame):
         case = folder / test.__name__
         case.mkdir()
         with machine(case, display=(1280, 800), outputs=3 if test == three_outputs else 2) as guest:

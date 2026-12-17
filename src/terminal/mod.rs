@@ -848,7 +848,13 @@ impl WheelRemainder {
             ScrollAxis::Horizontal if tracking => &mut self.horizontal,
             ScrollAxis::Horizontal => return 0, // Local scrollback has only rows.
         };
+        // A zero finger or continuous axis event ends this scroll sequence.
+        if amount == 0.0 { *remainder = 0.0; return 0; }
         let total = *remainder + amount;
+        // Six v120 deltas of 20 can sum to 0.9999999999999999.
+        // Snap only floating-point noise, including after a direction change.
+        let nearest = total.round();
+        let total = if (total - nearest).abs() < 1e-12 { nearest } else { total };
         *remainder = total.fract();
         total.trunc().clamp(-1024.0, 1024.0) as i32
     }
@@ -858,7 +864,6 @@ type PreviewKey = (grid::ImagePlacement, (u64, u32), usize);
 
 /// Terminal emulator
 pub struct Terminal {
-    pub wheel_remainder: WheelRemainder,
     /// Last motion report (col, row, button code): like xterm, motion within
     /// the same cell is not reported again.
     last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
@@ -986,7 +991,6 @@ impl Terminal {
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
-            wheel_remainder: WheelRemainder::default(),
             last_motion_report: Default::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
@@ -3683,6 +3687,20 @@ impl Terminal {
 mod wheel_tests {
     use super::WheelRemainder;
     use crate::input::ScrollAxis::{Horizontal, Vertical};
+
+    #[test]
+    fn exact_notch_is_not_delayed_by_fractional_roundoff() {
+        for n in [6, 10, 15, 24, 30, 120] {
+            let mut wheel = WheelRemainder::default();
+            for direction in [1, -1] {
+                let delta = f64::from(direction) / f64::from(n);
+                for _ in 1..n {
+                    assert_eq!(wheel.steps(Vertical, delta, true), 0);
+                }
+                assert_eq!(wheel.steps(Vertical, delta, true), direction);
+            }
+        }
+    }
 
     #[test]
     fn fractional_motion_is_independent_on_each_axis() {

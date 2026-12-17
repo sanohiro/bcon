@@ -129,7 +129,7 @@ log in again, enable the IME and request administrative termination of the
 new session. Check that the private Fcitx5 process exits promptly.
 
 Run `tests/automation/qemu/test console-recovery CASE` on a KVM host.
-Each invocation uses a fresh Debian overlay with 16 MiB VGA, checks QMP
+Each invocation uses a fresh Debian overlay with 16 MiB VGA (Virtio VGA for `cursor`), checks QMP
 for KVM and installs the checkout's release build and service templates.
 Keep these fault tests inside the guest.
 
@@ -139,7 +139,9 @@ Keep these fault tests inside the guest.
 | `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
 | `logind` | Restart logind during rootless use and log in again through getty. |
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
-| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. |
+| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
+| `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
+| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
 
 For a day of repeated logins, use
@@ -226,10 +228,22 @@ last visible pointer position. Four further guests
 check short taps, repeated recovery and restoration, VT switches, screenshots,
 geometry and tablet selection at 0°, 90°, 180° and 270°.
 
+Run `tests/automation/qemu/test pointer-latency` on an idle KVM host to
+measure hardware cursor updates. The test instruments a temporary release
+build and uses a disposable guest. A uinput mouse generates 3,000 relative
+motions at a target rate of 1,000 Hz per workload. The output lists rows
+written in complete 640-row batches, successful cursor moves, the age of
+the latest input at ioctl completion and gaps between completions. Both
+distributions use milliseconds and include p50, p95, p99 and maximum.
+Guest scheduling, driver batching and logging affect the results. Compare
+repeated runs on the same host. These timings exclude physical scanout.
+
 Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
 preview on a three-output guest returns to its origin. The suite checks safe
 mode and restore history after timeout, mouse modifiers, a custom F12 binding,
-queued input during an outage and stale pixels during reconnection.
+queued key and mouse input during an outage and stale pixels during
+reconnection. It also switches connectors 16 times while another VT
+is active and verifies the final output, mouse coordinates and key input.
 
 Run `tests/automation/qemu/test display-profiles` to exercise all 16 pairs of
 source and destination rotations on two virtual connectors. QMP captures both

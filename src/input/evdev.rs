@@ -26,15 +26,53 @@ use xkbcommon::xkb::keysyms;
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 use crate::session::SeatSession;
-#[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::cell::RefCell;
-#[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::rc::Rc;
 
 use crate::config::{KeyboardInputConfig, MouseConfig};
 
+// Borrow the already authorized descriptors only between libinput's open and
+// close callbacks on this thread. Never reopen a node or hold it across suspend.
+#[derive(Default, Clone)]
+struct DeviceFds(Rc<RefCell<std::collections::HashMap<std::ffi::OsString, i32>>>);
+
+impl DeviceFds {
+    fn add(&self, path: &Path, fd: i32) {
+        if let Some(name) = path.file_name() {
+            self.0.borrow_mut().insert(name.into(), fd);
+        }
+    }
+
+    fn remove(&self, fd: i32) {
+        self.0.borrow_mut().retain(|_, n| *n != fd);
+    }
+
+    // Linux synthesizes key releases before device removal. libinput can
+    // deliver a non-cancelled end while the MT slots are still occupied.
+    fn disconnected(&self, device: &LibinputDevice) -> bool {
+        let devices = self.0.borrow();
+        let Some(&fd) = devices.get(std::ffi::OsStr::new(device.sysname())) else { return false };
+        const BTN_TOUCH: usize = 330;
+        const BITS: usize = usize::BITS as usize;
+        let mut slots = [-1i32; 17];
+        slots[0] = 0x39; // ABS_MT_TRACKING_ID
+        let mut keys = [0usize; BTN_TOUCH / BITS + 1];
+        // SAFETY: EVIOCGMTSLOTS and EVIOCGKEY sizes match the live buffers.
+        let mt = nix::request_code_read!(b'E', 0x0a, std::mem::size_of_val(&slots));
+        let key = nix::request_code_read!(b'E', 0x18, std::mem::size_of_val(&keys));
+        if unsafe { libc::ioctl(fd, mt as _, slots.as_mut_ptr()) } < 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODEV);
+        }
+        if slots[1..].iter().filter(|id| **id >= 0).nth(1).is_none() { return false; }
+        if unsafe { libc::ioctl(fd, key as _, keys.as_mut_ptr()) } < 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODEV);
+        }
+        keys[BTN_TOUCH / BITS] & (1 << (BTN_TOUCH % BITS)) == 0
+    }
+}
+
 /// LibinputInterface implementation for libinput
-struct InputInterface;
+struct InputInterface(DeviceFds);
 
 impl LibinputInterface for InputInterface {
     fn open_restricted(&mut self, path: &Path, flags: i32) -> std::result::Result<OwnedFd, i32> {
@@ -48,10 +86,12 @@ impl LibinputInterface for InputInterface {
                 warn!("Cannot open device: {:?}: {}", path, e);
                 e.raw_os_error().unwrap_or(-libc::ENOENT)
             })?;
+        self.0.add(path, f.as_raw_fd());
         Ok(OwnedFd::from(f))
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
+        self.0.remove(fd.as_raw_fd());
         drop(fd);
     }
 }
@@ -59,6 +99,7 @@ impl LibinputInterface for InputInterface {
 /// LibinputInterface implementation using libseat for device access
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 struct SeatInputInterface {
+    devices: DeviceFds,
     closes: std::sync::mpsc::Sender<OwnedFd>,
     session: Rc<RefCell<SeatSession>>,
 }
@@ -76,7 +117,10 @@ impl LibinputInterface for SeatInputInterface {
             }
         };
         match crate::latency::input_open(path, || session.open_device(path)) {
-            Ok(fd) => Ok(fd),
+            Ok(fd) => {
+                self.devices.add(path, fd.as_raw_fd());
+                Ok(fd)
+            }
             Err(e) => {
                 warn!("libseat: Cannot open device {:?}: {}", path, e);
                 Err(-libc::EACCES)
@@ -85,6 +129,7 @@ impl LibinputInterface for SeatInputInterface {
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
+        self.devices.remove(fd.as_raw_fd());
         if let Ok(mut session) = self.session.try_borrow_mut() {
             session.close_device(fd);
         } else {
@@ -238,19 +283,43 @@ fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     apply_current_mods(event, mods);
 }
 
+#[derive(PartialEq)]
+enum PointerSource { Button, Wheel, Finger, Continuous }
+
+enum Gesture {
+    Swipe { dx: f64, dy: f64 },
+    Pinch(f64),
+}
+
+impl Gesture {
+    fn finish(self, cancelled: bool) -> Option<GestureAction> {
+        if cancelled { return None; }
+        match self {
+            Self::Swipe { dx, dy } if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
+                Some(if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
+            }
+            Self::Pinch(scale) if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 0.2 =>
+                Some(GestureAction::PinchZoom(scale)),
+            _ => None,
+        }
+    }
+}
+
 /// Mouse event
 #[derive(Debug, Clone)]
 pub enum MouseEvent {
     /// Mouse move (absolute coordinates after accumulation)
     Move { x: f64, y: f64 },
     /// Button press
-    ButtonPress { button: MouseButton, x: f64, y: f64 },
+    ButtonPress { button: MouseButton, x: f64, y: f64, stream: u64, time: u64 },
     /// Button release
     ButtonRelease { button: MouseButton, x: f64, y: f64 },
     /// Negative values scroll up or left. Local history uses lines.
-    Scroll { axis: Axis, lines: f64, notches: f64, x: f64, y: f64 },
+    Scroll { axis: Axis, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
+    /// libinput was suspended after a dispatch error.
+    Cancel,
     /// Gesture action (resolved from swipe/pinch)
-    Gesture(GestureAction),
+    Gesture(GestureAction, LibinputDevice),
 }
 
 /// High-level gesture actions
@@ -338,6 +407,7 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 pub struct EvdevKeyboard {
     /// libinput context
     input: Libinput,
+    devices: DeviceFds,
     /// xkbcommon keymap and effective modifier state
     mods: ModifierState,
     /// libinput raw fd (for future poll/epoll integration)
@@ -365,12 +435,10 @@ pub struct EvdevKeyboard {
     repeat_delay_ms: u64,
     /// Key repeat rate (ms)
     repeat_rate_ms: u64,
-    /// Gesture state: accumulated swipe dx/dy during a gesture
-    gesture_swipe_dx: f64,
-    gesture_swipe_dy: f64,
-    gesture_swipe_fingers: i32,
-    /// Gesture state: accumulated pinch scale
-    gesture_pinch_scale: f64,
+    // A device switch must not carry fractional scroll or click counts.
+    stream: u64,
+    source: Option<(LibinputDevice, PointerSource)>,
+    gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
     /// Display rotation in clockwise degrees (0/90/180/270).
@@ -412,7 +480,8 @@ impl EvdevKeyboard {
         // activates event delivery for existing devices and enables hotplug
         // monitoring for future ones.
         crate::latency::startup_mark("libinput_start");
-        let mut input = Libinput::new_with_udev(InputInterface);
+        let devices = DeviceFds::default();
+        let mut input = Libinput::new_with_udev(InputInterface(devices.clone()));
         crate::latency::startup_mark("libinput_assign");
         input
             .udev_assign_seat("seat0")
@@ -440,6 +509,7 @@ impl EvdevKeyboard {
 
         Ok(Self {
             input,
+            devices,
             mods,
             fd,
             mouse_x: screen_width as f64 / 2.0,
@@ -457,10 +527,9 @@ impl EvdevKeyboard {
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
-            gesture_swipe_dx: 0.0,
-            gesture_swipe_dy: 0.0,
-            gesture_swipe_fingers: 0,
-            gesture_pinch_scale: 1.0,
+            stream: 0,
+            source: None,
+            gesture: None,
             mouse_config: mouse_config.clone(),
             rotation: 0,
         })
@@ -482,7 +551,9 @@ impl EvdevKeyboard {
         // automatically after startup. Device enumeration happens via
         // DeviceEvent::Added in process_raw_events.
         let seat = session.borrow_mut().name().to_owned();
+        let devices = DeviceFds::default();
         let interface = SeatInputInterface {
+            devices: devices.clone(),
             closes: session.borrow().close_queue(),
             session: session.clone(),
         };
@@ -515,6 +586,7 @@ impl EvdevKeyboard {
 
         Ok(Self {
             input,
+            devices,
             mods,
             fd,
             mouse_x: screen_width as f64 / 2.0,
@@ -533,10 +605,9 @@ impl EvdevKeyboard {
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             mouse_config: mouse_config.clone(),
-            gesture_swipe_dx: 0.0,
-            gesture_swipe_dy: 0.0,
-            gesture_swipe_fingers: 0,
-            gesture_pinch_scale: 1.0,
+            stream: 0,
+            source: None,
+            gesture: None,
             rotation: 0,
         })
     }
@@ -662,6 +733,7 @@ impl EvdevKeyboard {
             if e.kind() == std::io::ErrorKind::Interrupted { return; }
             warn!("libinput dispatch error: {e}");
             self.suspend();
+            events.push_back(InputEvent::Mouse(MouseEvent::Cancel));
             self.retry_resume = Some(Instant::now() + Duration::from_secs(1));
             return;
         }
@@ -776,9 +848,8 @@ impl EvdevKeyboard {
                                 ButtonState::Pressed => {
                                     self.user_activity = true;
                                     events.push_back(InputEvent::Mouse(MouseEvent::ButtonPress {
-                                        button,
-                                        x,
-                                        y,
+                                        button, x, y, time: b.time_usec(),
+                                        stream: self.pointer_stream(b.device(), PointerSource::Button),
                                     }));
                                 }
                                 ButtonState::Released => {
@@ -794,6 +865,12 @@ impl EvdevKeyboard {
                             | PointerEvent::ScrollContinuous(_)) => {
                             let (x, y) = self.logical_mouse();
                             self.user_activity = true;
+                            let source = match &scroll {
+                                PointerEvent::ScrollWheel(_) => PointerSource::Wheel,
+                                PointerEvent::ScrollFinger(_) => PointerSource::Finger,
+                                _ => PointerSource::Continuous,
+                            };
+                            let stream = self.pointer_stream(scroll.device(), source);
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
@@ -805,9 +882,9 @@ impl EvdevKeyboard {
                                     _ => continue,
                                 };
                                 // Finger/continuous scrolls end with a zero-valued stop event.
-                                if notches != 0.0 && notches.is_finite() {
+                                if notches.is_finite() && (notches != 0.0 || !matches!(scroll, PointerEvent::ScrollWheel(_))) {
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                        axis, lines: notches * lines_per_notch, notches, x, y,
+                                        axis, lines: notches * lines_per_notch, notches, x, y, stream,
                                     }));
                                 }
                             }
@@ -819,67 +896,40 @@ impl EvdevKeyboard {
                 }
                 Event::Gesture(gesture_event) => {
                     if gesture_event.time_usec() < since { continue; }
-                    match gesture_event {
-                        GestureEvent::Swipe(swipe) => match swipe {
-                            GestureSwipeEvent::Begin(b) => {
-                                self.gesture_swipe_dx = 0.0;
-                                self.gesture_swipe_dy = 0.0;
-                                self.gesture_swipe_fingers = b.finger_count();
-                                debug!(
-                                    "Gesture swipe begin: fingers={}",
-                                    self.gesture_swipe_fingers
-                                );
+                    let device = gesture_event.device();
+                    // One gesture owns the seat. A new begin supersedes the old
+                    // sequence. Orphan updates and ends cannot trigger actions.
+                    let cancelled = match gesture_event {
+                        GestureEvent::Swipe(GestureSwipeEvent::Begin(b)) => {
+                            self.gesture = (b.finger_count() == 3)
+                                .then_some((device, Gesture::Swipe { dx: 0.0, dy: 0.0 }));
+                            continue;
+                        }
+                        GestureEvent::Pinch(GesturePinchEvent::Begin(_)) => {
+                            self.gesture = Some((device, Gesture::Pinch(1.0)));
+                            continue;
+                        }
+                        _ if self.gesture.as_ref().is_none_or(|(owner, _)| *owner != device) => continue,
+                        GestureEvent::Swipe(GestureSwipeEvent::Update(u)) => {
+                            if let Some((_, Gesture::Swipe { dx, dy })) = &mut self.gesture {
+                                *dx += u.dx();
+                                *dy += u.dy();
                             }
-                            GestureSwipeEvent::Update(u) => {
-                                self.gesture_swipe_dx += u.dx();
-                                self.gesture_swipe_dy += u.dy();
-                            }
-                            GestureSwipeEvent::End(e) => {
-                                if !e.cancelled() && self.gesture_swipe_fingers == 3 {
-                                    let dx = self.gesture_swipe_dx;
-                                    let dy = self.gesture_swipe_dy;
-                                    let threshold = 50.0;
-                                    // Determine dominant axis
-                                    if dx.abs() > dy.abs() && dx.abs() > threshold {
-                                        if dx > 0.0 {
-                                            debug!("Gesture: 3-finger swipe right → prev tab");
-                                            events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
-                                                GestureAction::SwipePrevTab,
-                                            )));
-                                        } else {
-                                            debug!("Gesture: 3-finger swipe left → next tab");
-                                            events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
-                                                GestureAction::SwipeNextTab,
-                                            )));
-                                        }
-                                    }
-                                }
-                                self.gesture_swipe_dx = 0.0;
-                                self.gesture_swipe_dy = 0.0;
-                                self.gesture_swipe_fingers = 0;
-                            }
-                            _ => {}
-                        },
-                        GestureEvent::Pinch(pinch) => match pinch {
-                            GesturePinchEvent::Begin(_) => {
-                                self.gesture_pinch_scale = 1.0;
-                            }
-                            GesturePinchEvent::Update(u) => {
-                                self.gesture_pinch_scale = u.scale();
-                            }
-                            GesturePinchEvent::End(e) => {
-                                let scale = self.gesture_pinch_scale;
-                                if !e.cancelled() && (scale - 1.0).abs() > 0.2 {
-                                    debug!("Gesture: pinch scale={:.2}", scale);
-                                    events.push_back(InputEvent::Mouse(MouseEvent::Gesture(
-                                        GestureAction::PinchZoom(scale),
-                                    )));
-                                }
-                                self.gesture_pinch_scale = 1.0;
-                            }
-                            _ => {}
-                        },
-                        _ => {}
+                            continue;
+                        }
+                        GestureEvent::Pinch(GesturePinchEvent::Update(u)) => {
+                            if let Some((_, Gesture::Pinch(scale))) = &mut self.gesture { *scale = u.scale(); }
+                            continue;
+                        }
+                        GestureEvent::Swipe(GestureSwipeEvent::End(e))
+                            if matches!(self.gesture, Some((_, Gesture::Swipe { .. }))) => e.cancelled(),
+                        GestureEvent::Pinch(GesturePinchEvent::End(e))
+                            if matches!(self.gesture, Some((_, Gesture::Pinch(_)))) => e.cancelled(),
+                        _ => continue,
+                    };
+                    if let Some(action) = self.gesture.take().and_then(|(_, g)| g.finish(cancelled)) {
+                        if self.devices.disconnected(&device) { continue; }
+                        events.push_back(InputEvent::Mouse(MouseEvent::Gesture(action, device)));
                     }
                 }
                 Event::Device(dev_event) => match dev_event {
@@ -902,6 +952,13 @@ impl EvdevKeyboard {
                     }
                     DeviceEvent::Removed(ev) => {
                         debug!("Input device removed: {:?}", ev.device().name());
+                        let removed = ev.device();
+                        // Some backends emit a normal gesture end immediately
+                        // before removal, even with fingers still down.
+                        events.retain(|event| !matches!(event,
+                            InputEvent::Mouse(MouseEvent::Gesture(_, owner)) if *owner == removed));
+                        self.gesture.take_if(|(owner, _)| *owner == removed);
+                        self.source.take_if(|(owner, _)| *owner == removed);
                         // A mouse or touchpad going away (Bluetooth sleep)
                         // must not drop the modifiers held on the keyboard.
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
@@ -989,16 +1046,26 @@ impl EvdevKeyboard {
         self.reset_transient_input();
     }
 
-    /// The previous owner or a sleeping system may never see key-up.
+    /// Start a fresh click or scroll sequence when the device or source changes.
+    fn pointer_stream(&mut self, device: LibinputDevice, kind: PointerSource) -> u64 {
+        if self.source.as_ref().is_none_or(|(dev, source)| *dev != device || *source != kind) {
+            self.stream = self.stream.wrapping_add(1);
+            self.source = Some((device, kind));
+        }
+        self.stream
+    }
+
+    pub fn cancel_gesture(&mut self) {
+        self.gesture = None;
+    }
+
     /// Keep XKB locks, but cancel repeat, held modifiers and gestures.
     pub fn reset_transient_input(&mut self) {
         self.display_keys.reset();
         self.repeating = None;
         self.user_activity = false;
-        self.gesture_swipe_dx = 0.0;
-        self.gesture_swipe_dy = 0.0;
-        self.gesture_swipe_fingers = 0;
-        self.gesture_pinch_scale = 1.0;
+        self.cancel_gesture();
+        self.source = None;
         self.mods.reset();
         let leds = self.mods.leds();
         for device in &mut self.keyboards { device.led_update(leds); }
