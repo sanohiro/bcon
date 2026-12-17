@@ -848,6 +848,8 @@ impl WheelRemainder {
             ScrollAxis::Horizontal if tracking => &mut self.horizontal,
             ScrollAxis::Horizontal => return 0, // Local scrollback has only rows.
         };
+        // A zero finger or continuous axis event ends this scroll sequence.
+        if amount == 0.0 { *remainder = 0.0; return 0; }
         let total = *remainder + amount;
         *remainder = total.fract();
         total.trunc().clamp(-1024.0, 1024.0) as i32
@@ -858,7 +860,6 @@ type PreviewKey = (grid::ImagePlacement, (u64, u32), usize);
 
 /// Terminal emulator
 pub struct Terminal {
-    pub wheel_remainder: WheelRemainder,
     /// Last motion report (col, row, button code): like xterm, motion within
     /// the same cell is not reported again.
     last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
@@ -986,7 +987,6 @@ impl Terminal {
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
-            wheel_remainder: WheelRemainder::default(),
             last_motion_report: Default::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
