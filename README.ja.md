@@ -76,12 +76,14 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### グラフィックス
 - **Sixel グラフィックス**: ターミナル内画像表示
-- **Kitty グラフィックス**で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。
+- **[Kitty グラフィックス](docs/kitty-apps.ja.md)** で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。
 - **[mpv で動画を再生](#mpv-で動画を再生)** できます。ローカルでは共有メモリも利用できます。
 
 ### ターミナル
 - **スクロールバック**: 設定可能なバッファ (デフォルト: 10,000 行)
 - **マウス操作**ではテキストを選択できます。マウス追跡を有効にしたアプリには、サイドボタンと縦・横スクロールも送ります。[マウス操作の詳細](docs/keybinds.ja.md#マウス操作)
+| **[Kitty Graphics 対応一覧](docs/kitty-compatibility.ja.md)** | 検証バージョン、そのまま使えるアプリ、必要な指定と注意点 |
+| **[アプリ別 Kitty Graphics ガイド](docs/kitty-apps.ja.md)** | 画像・動画の表示、エディタの設定、alias、トラブル対処 |
 - **OSC 52 クリップボード**で、アプリからのコピーと casty での Ctrl+V が設定なしで使えます。
 - **ブラケットペースト**: セキュアなペーストモード
 - **カラーアンダーライン**: SGR 58/59 対応 — 5 種のスタイル (単線/二重線/波線/点線/破線) + カラー指定
@@ -125,6 +127,44 @@ npm install -g @sanohiro/casty
 casty https://example.com
 ```
 
+<a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
+
+## terminal-code でコードを編集
+
+[terminal-code](https://terminal-code.com/) は、code-server の編集画面を Kitty Graphics で表示します。
+bcon 開発版と terminal-code 0.4.7 で [X サーバーなしで起動する手順](docs/kitty-apps.ja.md#terminal-code) を試せます。Xvfb と xauth があれば、次のコマンドでも起動できます。
+
+```sh
+xvfb-run -a tode example.py
+```
+
+<a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="bcon 上の terminal-code で Python ファイルを編集"></a>
+
+## Yazi で画像をプレビュー
+
+```sh
+yazi ~/Pictures
+```
+
+画像を選ぶとプレビューが表示されます。Yazi 26.9.1 は bcon で自動的に Sixel を選びます。
+[Kitty Graphics で試す方法と連続表示の設定](docs/kitty-apps.ja.md#yazi)
+
+## Chafa で画像を表示
+
+```sh
+chafa -f kitty photo.png
+```
+
+`-f kitty` で Kitty Graphics を指定します。[ほかのアプリの使い方と alias 例](docs/kitty-apps.ja.md)
+
+## Fastfetch で好きなロゴを表示
+
+ローカルの PNG 画像をシステム情報の横に表示できます。
+
+```sh
+fastfetch --kitty-direct "$PWD/logo.png"
+```
+
 ## mpv で動画を再生
 
 systemd のログインコンソールでも bcon の追加設定は不要です。直接転送はローカルでも SSH 先でも使えます。
@@ -140,6 +180,10 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 ```
 
 mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
+
+<a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
+
+映像提供 [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
 
 ## ドキュメント
 

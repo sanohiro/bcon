@@ -106,3 +106,37 @@ busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login
 - [KWin の input.cpp](https://github.com/KDE/kwin/blob/master/src/input.cpp)、[Mutter の meta-seat-impl.c](https://github.com/GNOME/mutter/blob/main/src/backends/native/meta-seat-impl.c)、[libinput のジェスチャー](https://wayland.freedesktop.org/libinput/doc/latest/gestures.html) で完了と取消の区別を確認。デバイス切断時には取消フラグだけでは判別できない場合がある。[Linux の input_dev_release_keys](https://github.com/torvalds/linux/blob/v6.12/drivers/input/input.c) と [SYN_DROPPED の仕様](https://docs.kernel.org/input/event-codes.html) をあわせて確認する。evdev の再同期は libinput に任せる。
 - [foot の input.c のミラー](https://github.com/DanteAlighierin/foot/blob/master/input.c) の axis_stop を参考に、指を離した軸だけ端数を破棄する。ホイールには指の停止規則を適用しない。
 - [kitty の multi_click_count](https://github.com/kovidgoyal/kitty/blob/master/kitty/mouse.c) はウィンドウごとの位置・時間を確認し、[Ghostty の Surface](https://github.com/ghostty-org/ghostty/blob/main/src/Surface.zig) は選択操作を画面ごとに管理する。bcon は従来の同一セル判定を保ち、入力時刻とデバイスを照合し、フォーカス変更で履歴を消す。
+
+## Kitty Graphics の自動判定
+
+2026-12-17 に各アプリのソースを確認。実行確認したバージョンとソースへのリンクは
+[アプリ別一覧](kitty-apps.md)、表示枚数と空白時間は [Yazi の実測](performance.md#yazi-previews-and-kitty-placement) を参照。
+
+| 判定方法 | 代表例 | bcon での方針 |
+| --- | --- | --- |
+| Kitty の問い合わせ | kitten icat、Viu、ratatui-image、Überzug++ | 画像 ID を含む応答を DA1 より先に返す。直接転送と共有メモリの可否は個別に返す |
+| 端末名と対応機能の優先順 | Yazi、timg、Chafa | bcon の名前を維持し、上流に対応を提案する。timg と Chafa には出力形式の指定もある |
+| プロセス名や端末名の一覧 | Fastfetch、snacks.nvim | Fastfetch はローカル PNG に `--kitty-direct`。snacks.nvim は image の force 指定で PNG 表示を確認 |
+| 出力先や設定で選択 | mpv、ranger、image.nvim | mpv は `--vo=kitty`、ranger 4bd20bb は画像プレビューを有効にして `preview_images_method kitty`。image.nvim は既定で Kitty |
+
+[kitten icat の問い合わせ](https://github.com/kovidgoyal/kitty/blob/1676cad/kittens/icat/detect.go) は、1×1 の RGB 画像で一時ファイルと共有メモリの名前の長さを `S` に設定する。
+bcon はこの形式の問い合わせで実体がちょうど 3 バイトあることを確認する。転送時の範囲検査とアクセス制御は変更しない。
+`kitten icat --detect-support` は KVM で `memory` を返した。ローカル PNG の表示にはファイル転送が使われた。
+
+textual-image 0.14.4 は `a` を省略して画像を送り、後から `a=p,U=1` で配置する。
+[仕様の既定値](https://sw.kovidgoyal.net/kitty/graphics-protocol/#control-data-reference) を `t` として扱うことで余分な帯が消え、320×180 の画像が一度だけ表示された。
+再検証には `tests/automation/qemu/test --only kitty kitty-shm fetch-kitty` と `tests/automation/qemu/test console-media` を使う。実アプリの画面確認は別途行う。
+
+### terminal-code 0.4.7 の検証
+
+Debian 13 x86_64 の QEMU/KVM で [terminal-code](https://github.com/zenbu-labs/terminal-code/blob/v0.4.7/src/launch.ts) と code-server 4.132.0 を検証。配布版の起動処理では X サーバーが必要だった。同梱の Pixel 0.3.4 の `dist/bin.js` に合わせて、描画プロセスに `--ozone-platform=headless` と `--screen-info={8192x8192}` を渡すと、インストール内容を変更せずに X11・Wayland なしで動作した。[起動と終了の手順](kitty-apps.ja.md#terminal-code)
+
+- 1260×700 の RGBA 画像は 3,528,000 バイトだが、共有メモリは 4,194,304 バイトで `S` の指定なし。使用する範囲だけを読み、確保容量が画像サイズを上回っていても表示できるようにした。
+- [Kitty キーボード](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) のフラグ 27 で文字情報が欠けると、Enter と Ctrl+S が届いても英字が挿入されない。修正後は実際にキーを送り、保存したファイルの先頭行が `# bcon tty` であることを確認した。
+- Ctrl+Q と Enter で終了後の共有メモリは 0 件。別プロセスからの強制終了試験では、最後に bcon が受け取った番号より後の未送信バッファが 10 個残った。端末から未受信の名前を推測して削除しない。
+
+[アプリ別ガイド](kitty-apps.ja.md)に通常の alias と [Yazi の実験用起動方法](kitty-apps.ja.md#yazi) をまとめた。
+
+上流への提案では、Yazi の XTVERSION 応答で `bcon ` を識別し、Kitty の直接転送プローブが成功し、
+マルチプレクサを経由しない場合に Unicode 版を優先する。旧版はセル数省略時に画像が縮むため、
+修正を含む最初のリリースを確認して対象を絞る。失敗時には従来の Sixel 経路を残す。

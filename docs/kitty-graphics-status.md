@@ -16,7 +16,7 @@ Last updated: 2026-12-12
 
 All four transfer modes work by default after a regular user signs in on the systemd console. [Image transfer permissions](permissions.md)
 
-Files and shared memory objects must be regular files of at most 256 MiB each. Use `O` for the offset and `S` for the byte count. Raw pixel data must match the dimensions and format after decompression.
+Files and shared memory objects must be regular files of at most 256 MiB each. Use `O` for the offset and `S` for the byte count. For uncompressed raw shared memory frames without `S`, bcon reads the bytes required by the dimensions and format and skips unused capacity. Probes, explicit byte counts and regular files still require an exact raw layout. Compressed transfers from files and shared memory must match it after decompression.
 
 - **Files (`t=f`)** are kept. With `allow_kitty_remote = false`, the file must belong to the user and be in a private directory owned by that user under `/tmp`, `/dev/shm` or `/run/user/<uid>`.
 - **Temporary files (`t=t`)** are eligible for removal after reading only if they belong to the user, reside under one of those temporary directories and have `tty-graphics-protocol` in the path.

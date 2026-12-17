@@ -76,12 +76,14 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
-- **Kitty Graphics Protocol** supports shared memory and files locally, and direct transfers over SSH.
+- **[Kitty Graphics Protocol](docs/kitty-apps.md)** supports shared memory and files locally, and direct transfers over SSH.
 - **[Video playback with mpv](#video-playback-with-mpv)** uses Kitty graphics and optionally shared memory for local videos.
 
 ### Terminal
 - **Scrollback**: Configurable scrollback buffer (default: 10,000 lines)
 - **Mouse support** includes text selection, side buttons, and vertical and horizontal scrolling in applications that enable mouse tracking. [Mouse controls](docs/keybinds.md#mouse-controls)
+| **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
+| **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
 - **Touchpad Support**: Tap-to-click, natural scroll, disable-while-typing (via libinput)
 - **Touchpad Gestures**: Pinch-to-zoom font size, 3-finger swipe for tab switching
 - **OSC 52 Clipboard** supports copying from apps and pasting with Ctrl+V in casty out of the box.
@@ -127,6 +129,44 @@ npm install -g @sanohiro/casty
 casty https://example.com
 ```
 
+<a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
+
+## Edit code with terminal-code
+
+[terminal-code](https://terminal-code.com/) displays the code-server editor via Kitty graphics.
+With a development build of bcon and terminal-code 0.4.7, try the [experimental setup without an X server](docs/kitty-apps.md#terminal-code) or run this command with Xvfb and xauth installed.
+
+```sh
+xvfb-run -a tode example.py
+```
+
+<a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code on bcon"></a>
+
+## Preview images with Yazi
+
+```sh
+yazi ~/Pictures
+```
+
+Select an image to preview it. Yazi 26.9.1 automatically uses Sixel in bcon.
+[Try Kitty graphics or adjust the preview delay](docs/kitty-apps.md#yazi).
+
+## Display an image with Chafa
+
+```sh
+chafa -f kitty photo.png
+```
+
+Use `-f kitty` to select Kitty graphics. [Other applications and shell aliases](docs/kitty-apps.md)
+
+## Show a custom logo with Fastfetch
+
+Display a local PNG alongside your system information.
+
+```sh
+fastfetch --kitty-direct "$PWD/logo.png"
+```
+
 ## Video playback with mpv
 
 Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
@@ -142,6 +182,10 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 ```
 
 If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md#who-removes-the-shared-memory-name), use direct transfer.
+
+<a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv playing footage of the aurora from the ISS"></a>
+
+Footage by [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
 
 ## Documentation
 
