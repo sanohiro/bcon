@@ -4,6 +4,8 @@
 
 Try these commands in a bcon pane with your own files. You can keep your usual `TERM` setting.
 
+[Kitty Graphics protocol specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+
 ## For app developers
 
 If your app supports Kitty graphics, we'd love to see it display images automatically in bcon.
@@ -24,6 +26,18 @@ Multiplexers can change detection and transport.
 | [Fastfetch](https://github.com/fastfetch-cli/fastfetch/blob/0e3a118/src/logo/logo.c#L709-L729) | Automatic image selection checks terminal process names. | `fastfetch --kitty-direct "$PWD/logo.png"` on 2.40.4. The plain `--kitty` path fell back to text in this VM. |
 | [mpv](https://mpv.io/manual/stable/#video-output-drivers-kitty) | Explicit video output driver | `mpv --vo=kitty video.mp4` on 0.40.0. Prefer direct transfer with this version due to [shared name reuse](performance.md#who-removes-the-shared-memory-name). |
 | [casty](https://github.com/sanohiro/casty) | Uses Kitty graphics and recognizes bcon for local file transport. | Automatic transport and forced inline PNG in 1.5.0 |
+
+## mpv
+
+Start with `mpv --vo=kitty video.mp4` for direct transfer locally or over SSH.
+
+For local playback as a regular user, you can also transfer frames through shared memory.
+
+```bash
+mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
+```
+
+If mpv 0.40.0 skips frames due to [shared memory name reuse](performance.md#who-removes-the-shared-memory-name), use direct transfer.
 
 ## fzf
 

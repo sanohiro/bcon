@@ -5,6 +5,8 @@
 まず bcon のペインで、下のコマンドを試してください。画像や動画のファイル名は手元のものに置き換えます。
 bcon 自身が Kitty Graphics に対応しているので、端末名や `TERM` を変更する必要はありません。
 
+[Kitty Graphics のプロトコル仕様（英語）](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+
 ## アプリ開発者の方へ
 
 Kitty Graphics 対応アプリを開発されている方へ。bcon でも画像を自動表示できるようにしていただけるとうれしいです。
@@ -24,6 +26,18 @@ Debian の KVM ゲストで、bcon のログと実際の画面を確認しまし
 | mpv 0.40.0 | `mpv --vo=kitty video.mp4` | ローカルでも SSH 先でも使える直接転送です。 |
 | Fastfetch 2.40.4 | `fastfetch --kitty-direct "$PWD/logo.png"` | bcon が読めるローカルの PNG を指定します。検証環境では `--kitty` だと文字のロゴになりました。 |
 | casty 1.5.0 | `casty https://example.com` | 自動で Kitty Graphics を使います。[インストール方法](../README.ja.md#bcon-で-web-を見る) |
+
+## mpv
+
+ローカルでも SSH 経由でも、まずは直接転送の `mpv --vo=kitty video.mp4` を試してください。
+
+同じマシンで一般ユーザーとして再生する場合は、共有メモリで画像を渡すこともできます。
+
+```bash
+mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
+```
+
+mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
 
 ## fzf
 
@@ -134,4 +148,4 @@ bcon は Kitty の画像 ID 付き問い合わせに先に返答し、その後�
 1. tmux や Zellij を抜けて、bcon のペインで `chafa -f kitty photo.png` を試します。
 2. SSH 先からは直接転送を選びます。`--kitty-direct` という名前でも、Fastfetch が渡すのはファイルのパスです。接続先のファイルをローカルの bcon は読めません。
 3. ローカルの一般ユーザーでファイル転送だけが失敗する場合は、[画像転送の権限](permissions.ja.md)を確認します。
-4. mpv 0.40.0 の共有メモリ再生でコマ落ちする場合は、`--vo-kitty-use-shm=yes` を外します。[mpv の使い方](../README.ja.md#mpv-で動画を再生)
+4. mpv 0.40.0 の共有メモリ再生でコマ落ちする場合は、`--vo-kitty-use-shm=yes` を外します。[mpv の使い方](#mpv)

@@ -6,7 +6,7 @@
 
 Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミナルエミュレータ — X11/Wayland 不要
 
-**[Quick Start](#quick-start)** · **[インストール](docs/installation.ja.md#対応システム)** · **[設定](docs/configuration.ja.md)** · **[ドキュメント](#ドキュメント)** · **[bcon でできること](#bcon-でできること)** · **[English](README.md)**
+**[Quick Start](#quick-start)** · **[インストール](docs/installation.ja.md#対応システム)** · **[設定](docs/configuration.ja.md)** · **[ドキュメント](#ドキュメント)** · **[Kitty Graphics 対応アプリ](#bcon-で動作を確認した-kitty-graphics-対応アプリ)** · **[English](README.md)**
 
 - **GPU レンダリング** — DRM/KMS 上の OpenGL ES でシャープ＆スムーズな描画
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
@@ -135,9 +135,13 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **マルチシート (DRM リース)**: 非対応。bcon は GPU を排他的に使用します。
 - **マルチモニタ**: 現在は1つのモニタにのみ出力。
 
-## bcon でできること
+## bcon で動作を確認した Kitty Graphics 対応アプリ
 
-以下はすべて、bcon 上で Kitty Graphics を使って表示した画面です。画像をクリックすると拡大できます。
+Kitty Graphics は、アプリが端末に画像を送って表示するための仕組みです。bcon が直接対応しているので、kitty 端末を起動せずに Linux コンソール上で写真や動画を表示できます。
+
+ここでは6つのアプリを起動例とともに紹介します。画像をクリックすると拡大できます。
+
+[対応アプリ一覧と検証バージョン](docs/kitty-compatibility.ja.md) · [アプリ別の設定とトラブル対処](docs/kitty-apps.ja.md)
 
 ### bcon で Web を見る
 
@@ -181,8 +185,6 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 chafa -f kitty plot.png
 ```
 
-`-f kitty` で Kitty Graphics を指定します。[ほかのアプリの使い方と alias 例](docs/kitty-apps.ja.md)
-
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
 
 ### Fastfetch で好きなロゴを表示
@@ -203,13 +205,7 @@ systemd のログインコンソールでも bcon の追加設定は不要です
 mpv --vo=kitty video.mp4
 ```
 
-同じマシンで一般ユーザーとして再生する場合は、共有メモリで画像を渡すこともできます。
-
-```bash
-mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
-```
-
-mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
+[共有メモリでの再生と注意点](docs/kitty-apps.ja.md#mpv)
 
 <a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
 

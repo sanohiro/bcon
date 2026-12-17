@@ -6,7 +6,7 @@
 
 GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland required.
 
-**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](#documentation)** · **[What you can do with bcon](#what-you-can-do-with-bcon)** · **[Japanese](README.ja.md)**
+**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](#documentation)** · **[Kitty Graphics apps](#kitty-graphics-apps-tested-in-bcon)** · **[Japanese](README.ja.md)**
 
 - **GPU-rendered text** — OpenGL ES via DRM/KMS for sharp, smooth rendering
 - **Sixel & Kitty graphics** — display images directly in your terminal
@@ -141,9 +141,13 @@ applies to your distribution. The installer picks it automatically.
 - **Multi-seat (DRM lease)**: Not supported. bcon uses exclusive access to the GPU.
 - **Multiple monitors**: Currently outputs to one monitor only.
 
-## What you can do with bcon
+## Kitty Graphics apps tested in bcon
 
-All six screenshots show Kitty graphics running in bcon. Click an image to view it at full size.
+Kitty Graphics is a protocol that lets applications send images to a terminal for display. bcon supports it directly, so you can view photos and videos on the Linux console without running the kitty terminal.
+
+Here are a few apps we tested with Kitty Graphics in bcon. Click any screenshot to view it at full size.
+
+[Compatibility and tested versions](docs/kitty-compatibility.md) · [App setup and troubleshooting](docs/kitty-apps.md)
 
 ### Browse the web in bcon
 
@@ -187,8 +191,6 @@ This experimental override also affects applications launched from Yazi. Keep it
 chafa -f kitty plot.png
 ```
 
-Use `-f kitty` to select Kitty graphics. [Other applications and shell aliases](docs/kitty-apps.md)
-
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
 
 ### Show a custom logo with Fastfetch
@@ -209,13 +211,7 @@ Direct transfer works locally and over SSH. No extra bcon configuration is neede
 mpv --vo=kitty video.mp4
 ```
 
-For local playback as a regular user, you can also transfer frames through shared memory.
-
-```bash
-mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
-```
-
-If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md#who-removes-the-shared-memory-name), use direct transfer.
+[Shared memory playback and caveats](docs/kitty-apps.md#mpv)
 
 <a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv playing footage of the aurora from the ISS"></a>
 
