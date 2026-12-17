@@ -27,10 +27,17 @@ echo 'SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", ENV{LIB
 sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=input
 sudo udevadm settle
+# Model a distribution where logind starts a different VT provider.
+printf '[Service]\\nExecStart=/bin/sleep infinity\\n' | sudo tee /run/systemd/system/testvt@.service
+sudo ln -s testvt@.service /run/systemd/system/autovt@.service
 sudo systemctl daemon-reload
 sudo systemctl mask --runtime --now getty@tty2
 sudo chvt 2
-sudo systemctl start bcon@tty2""")
+sudo systemctl start autovt@tty2
+systemctl is-active testvt@tty2
+sudo systemctl start bcon@tty2
+test "$(systemctl show -p ActiveState --value testvt@tty2)" = inactive""")
+    print("PASS alternate VT login provider stopped on tty2", flush=True)
     journal = "sudo journalctl -b -u bcon@tty2 --no-pager"
 
     def prompt():
