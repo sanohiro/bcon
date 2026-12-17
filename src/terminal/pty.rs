@@ -184,19 +184,11 @@ impl Pty {
 
     /// Start a split for the authenticated account, using PAM login in service mode.
     pub fn spawn_as_user(
-        cols: u16,
-        rows: u16,
+        winsize: Winsize,
         term_env: &str,
         extra_env: &[(&str, &str)],
         uid: u32,
     ) -> Result<Self> {
-        let winsize = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-
         let uid = Uid::from_raw(uid);
         let user = User::from_uid(uid)?.ok_or_else(|| anyhow!("Unknown user {uid}"))?;
         let euid = Uid::effective();
@@ -851,7 +843,34 @@ impl Drop for Pty {
 ///
 /// Returns None if /etc/issue doesn't exist or can't be read.
 pub fn read_issue(tty_name: &str) -> Option<String> {
-    let content = std::fs::read_to_string("/etc/issue").ok()?;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut content = std::fs::read_to_string("/etc/issue").ok()?;
+    let dir = std::path::Path::new("/etc/issue.d");
+    let trusted = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) {
+        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "issue"))
+            .take(128).collect();
+        files.sort_by_cached_key(|f| {
+            let name = f.file_name();
+            let prefix = name.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
+            let number = std::str::from_utf8(&name.as_bytes()[..prefix]).ok()
+                .and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
+            (number, name)
+        });
+        for file in files {
+            if content.len() >= 65536 { break; }
+            if !file.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
+            let Ok(input) = std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file.path()) else { continue };
+            if !input.metadata().is_ok_and(|m| m.is_file() && trusted(&m)) { continue; }
+            let mut text = String::new();
+            if input.take(65537).read_to_string(&mut text).is_err() || text.len() + content.len() > 65536 { continue; }
+            // Fragments are informational text, not terminal control sequences.
+            content.extend(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
+        }
+    }
     Some(expand_issue(&content, tty_name))
 }
 
@@ -1224,7 +1243,7 @@ mod tests {
         let tty_gid = nix::sys::stat::fstat(reference.slave.as_raw_fd())
             .unwrap()
             .st_gid;
-        let pty = Pty::spawn_as_user(80, 24, "xterm", &[], user.uid.as_raw()).unwrap();
+        let pty = Pty::spawn_as_user(Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 }, "xterm", &[], user.uid.as_raw()).unwrap();
         let mut index: libc::c_uint = 0;
         assert_eq!(
             unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCGPTN, &mut index) },

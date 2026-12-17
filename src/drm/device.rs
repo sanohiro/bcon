@@ -950,6 +950,26 @@ pub fn stdin_vt() -> Option<u16> {
     }
 }
 
+/// Reflect actual local input only on our own foreground controlling VT.
+pub fn record_console_input() -> std::io::Result<()> {
+    use nix::sys::stat::fstat;
+    let fd = libc::STDIN_FILENO;
+    let Some(vt) = stdin_vt() else { return Ok(()) };
+    let stat = fstat(fd).map_err(std::io::Error::from)?;
+    // SAFETY: fd is the existing stdin. No path lookup or permission changes.
+    unsafe {
+        if libc::geteuid() == 0 || stat.st_uid != libc::geteuid()
+            || libc::tcgetpgrp(fd) != libc::getpgrp()
+            || query_active_vt(fd).ok() != Some(vt) { return Ok(()); }
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        ];
+        if libc::futimens(fd, times.as_ptr()) < 0 { return Err(std::io::Error::last_os_error()); }
+    }
+    Ok(())
+}
+
 /// Get currently active VT number
 pub fn get_active_vt() -> Option<u16> {
     // First try sysfs (no special permissions required)

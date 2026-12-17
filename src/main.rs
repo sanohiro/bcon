@@ -1990,12 +1990,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Keep privileged login behind display and input initialization.
     let start_terminal = |grid_cols, grid_rows| {
         info!("Starting PTY...");
-        terminal::Terminal::with_scrollback_env(
-            grid_cols,
-            grid_rows,
+        terminal::Terminal::spawn(
+            (grid_cols, grid_rows), (cell_w as u32, cell_h as u32),
             cfg.terminal.scrollback_lines,
             &cfg.terminal.term_env,
-            primary_env,
+            primary_env, None,
         )
         .context("Failed to initialize terminal")
     };
@@ -2459,22 +2458,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
     let mut next_login = Instant::now();
 
-    // Display /etc/issue (like getty does) if running as root on a VT.
-    // In seatd mode this usually isn't needed, but in VT mode it improves login UX.
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::getuid() } == 0 {
-        if let Some(ref vt_switcher) = vt_switcher {
-            let tty_name = format!("tty{}", vt_switcher.target_vt());
-            if let Some(issue) = terminal::pty::read_issue(&tty_name) {
-                let term = tab_mgr.active_terminal_mut();
-                // Process issue text through terminal to display it.
-                term.process_output(issue.as_bytes());
-                // Ensure cursor is at column 0 for login prompt.
-                term.process_output(b"\r\n");
-                info!("Displayed /etc/issue for {}", tty_name);
-            }
+    let issue_vt = vt_switcher.as_ref().filter(|_| is_root).map(|vt| format!("tty{}", vt.target_vt()));
+    let show_issue = |term: &mut terminal::Terminal| {
+        if let Some(issue) = issue_vt.as_deref().and_then(terminal::pty::read_issue) {
+            term.process_output(issue.as_bytes());
+            term.process_output(b"\r\n");
         }
-    }
+    };
+    show_issue(tab_mgr.active_terminal_mut());
 
     // Phase 5d: fcitx5 IME initialization (optional, requires terminal.ime = true)
     info!("Phase 5: IME (fcitx5)...");
@@ -2598,6 +2589,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut trial_seconds = 0;
     let mut trial_origin: Option<drm::output::RestoreTarget> = None;
     let mut input_since = 0;
+    let mut next_activity = Instant::now();
+    let mut activity_error = false;
     let mut probe_retry = None;
     let mut confirmed_outputs = Vec::new();
     let mut output_retry = None;
@@ -2646,6 +2639,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         let current_active_pid = tab_mgr.active_pane_id();
         if mouse_pane != Some(current_active_pid) {
+            let changed = mouse_pane.is_some() && restore.master;
             // Focus moved during a drag (keybind, swipe, pane exit). Give the
             // old pane's app the releases it is waiting for and start fresh,
             // so the new pane neither extends a selection nor gets a release.
@@ -2658,6 +2652,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = old.terminal.send_mouse_release(button as u8, 0, 0, None);
                     }
                 }
+            }
+            if changed {
+                if let Some(pane) = old { let _ = pane.terminal.send_focus_event(false); }
+                let _ = tab_mgr.active_terminal().send_focus_event(true);
             }
             mouse_selecting = false;
             held_mouse_buttons.clear();
@@ -2915,8 +2913,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // last login PTY without tearing down the VT and scanout.
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
                 next_login = Instant::now() + Duration::from_secs(1);
-                let mut login = terminal::Terminal::with_scrollback_env(grid_cols, grid_rows,
-                    cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env)?;
+                let mut login = terminal::Terminal::spawn((grid_cols, grid_rows),
+                    (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
+                show_issue(&mut login);
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
@@ -3400,6 +3399,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // queue is full. VT switches must bypass stalled text input.
             let queued = pending_input.len();
             evdev_kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
+            // libinput bypasses the original login tty. logind uses that tty's
+            // atime for idle accounting, even though the shell reads a PTY.
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if std::mem::take(&mut evdev_kb.user_activity) && !is_root
+                && Instant::now() >= next_activity
+                && seat_session.as_ref().is_some_and(|seat| seat.borrow().is_active())
+            {
+                next_activity = Instant::now() + Duration::from_secs(1);
+                if let Err(e) = drm::device::record_console_input() {
+                    if !activity_error { warn!("Cannot record console input: {e}"); }
+                    activity_error = true;
+                }
+            }
             if let Some(action) = evdev_kb.display_keys.take(Instant::now()) {
                 use input::display_keys::Action;
                 info!("Display shortcut {action:?}");
@@ -3690,20 +3702,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let logged_uid = term.logged_in_uid();
                         let _ = term;
-                        if !tab_mgr.active_tab().can_split(pane::Direction::Horizontal, available_rect, cell_w, cell_h) {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
-                        }
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
                         };
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Horizontal, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
@@ -3717,20 +3722,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let logged_uid = term.logged_in_uid();
                         let _ = term;
-                        if !tab_mgr.active_tab().can_split(pane::Direction::Vertical, available_rect, cell_w, cell_h) {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
-                        }
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
                         };
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Vertical, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
@@ -3847,17 +3845,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let logged_uid = term.logged_in_uid();
                         let _ = term;
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
-                        };
+                        let mut rect = available_rect;
+                        if !tab_bar_visible { rect.height -= cell_h + 6.0; }
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
                         if let Ok(mut new_term) = new_term {
                             if logged_uid.is_some() || !is_root {
                                 new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();

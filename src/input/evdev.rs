@@ -158,6 +158,18 @@ impl ModifierState {
         self.state.update_key(keycode, direction);
     }
 
+    fn leds(&self) -> input::Led {
+        let mut leds = input::Led::empty();
+        for (name, led) in [
+            (xkb::LED_NAME_CAPS, input::Led::CAPSLOCK),
+            (xkb::LED_NAME_NUM, input::Led::NUMLOCK),
+            (xkb::LED_NAME_SCROLL, input::Led::SCROLLLOCK),
+        ] {
+            if self.state.led_name_is_active(name) { leds.insert(led); }
+        }
+        leds
+    }
+
     /// Current effective (depressed + latched + locked) modifiers.
     fn current(&self) -> (bool, bool, bool) {
         let active = |idx| {
@@ -327,6 +339,8 @@ pub struct EvdevKeyboard {
     /// Mouse speed multiplier
     mouse_speed: f64,
     confirm_keyboards: usize,
+    keyboards: Vec<LibinputDevice>,
+    pub user_activity: bool,
     pub display_keys: super::display_keys::DisplayKeys,
     /// Only the most recently pressed repeatable key can repeat.
     repeating: Option<(Instant, RawKeyEvent)>,
@@ -460,6 +474,8 @@ impl EvdevKeyboard {
             mouse_speed: mouse_config.speed.max(0.1),
 
             confirm_keyboards: 0,
+            keyboards: Vec::new(),
+            user_activity: false,
             display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
@@ -577,6 +593,8 @@ impl EvdevKeyboard {
             mouse_speed: mouse_config.speed.max(0.1),
 
             confirm_keyboards: 0,
+            keyboards: Vec::new(),
+            user_activity: false,
             display_keys: Default::default(),
             repeating: None,
             repeat_delay_ms: kb_config.repeat_delay,
@@ -732,7 +750,9 @@ impl EvdevKeyboard {
                             KeyState::Pressed => xkb::KeyDirection::Down,
                             KeyState::Released => xkb::KeyDirection::Up,
                         };
-                        self.mods.update_key(xkb_keycode, direction);
+                        if self.mods.state.update_key(xkb_keycode, direction) & xkb::STATE_LEDS != 0 {
+                            for device in &mut self.keyboards { device.led_update(self.mods.leds()); }
+                        }
 
                         let action = match key_state {
                             KeyState::Pressed => KeyAction::Press,
@@ -756,6 +776,7 @@ impl EvdevKeyboard {
                         if stale_display_press(&raw_event, since) {
                             continue;
                         }
+                        self.user_activity |= raw_event.is_press;
                         let prompt_key = preview && raw_event.is_press
                             && matches!(evdev_code, 1 | 88)
                             && !raw_event.mods_ctrl && !raw_event.mods_shift && !raw_event.mods_alt;
@@ -820,6 +841,7 @@ impl EvdevKeyboard {
                             let (x, y) = self.logical_mouse();
                             match b.button_state() {
                                 ButtonState::Pressed => {
+                                    self.user_activity = true;
                                     events.push_back(InputEvent::Mouse(MouseEvent::ButtonPress {
                                         button,
                                         x,
@@ -838,6 +860,7 @@ impl EvdevKeyboard {
                         scroll @ (PointerEvent::ScrollWheel(_) | PointerEvent::ScrollFinger(_)
                             | PointerEvent::ScrollContinuous(_)) => {
                             let (x, y) = self.logical_mouse();
+                            self.user_activity = true;
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
@@ -935,6 +958,10 @@ impl EvdevKeyboard {
                             self.confirm_keyboards += 1;
                         }
                         configure_touchpad(&mut device, &self.mouse_config);
+                        if device.has_capability(input::DeviceCapability::Keyboard) {
+                            device.led_update(self.mods.leds());
+                            self.keyboards.push(device);
+                        }
                     }
                     DeviceEvent::Removed(ev) => {
                         debug!("Input device removed: {:?}", ev.device().name());
@@ -943,6 +970,7 @@ impl EvdevKeyboard {
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
                             continue;
                         }
+                        self.keyboards.retain(|device| device != &ev.device());
                         if ev.device().keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards = self.confirm_keyboards.saturating_sub(1);
                         }
@@ -1007,6 +1035,8 @@ impl EvdevKeyboard {
     pub fn suspend(&mut self) {
         info!("Suspending libinput");
         self.display_keys.reset();
+        self.keyboards.clear();
+        self.user_activity = false;
         self.input.suspend();
         // Clear held keys to avoid stuck keys after resume
         self.repeating = None;

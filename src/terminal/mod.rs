@@ -953,17 +953,29 @@ impl Terminal {
         Self::with_scrollback_env(cols, rows, max_scrollback, term_env, &[])
     }
 
-    /// Initialize terminal with custom scrollback, TERM setting, and extra environment variables
     pub fn with_scrollback_env(
-        cols: usize,
-        rows: usize,
-        max_scrollback: usize,
-        term_env: &str,
-        extra_env: &[(&str, &str)],
+        cols: usize, rows: usize, max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)],
     ) -> Result<Self> {
-        let grid = Grid::with_scrollback(cols, rows, max_scrollback);
+        Self::spawn((cols, rows), (0, 0), max_scrollback, term_env, extra_env, None)
+    }
+
+    /// Set the final geometry before exec. Shell startup can race the renderer.
+    pub fn spawn(
+        (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
+        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], uid: Option<u32>,
+    ) -> Result<Self> {
+        let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
+        if cell_width > 0 && cell_height > 0 {
+            grid.image_cell_size = Some((cell_width, cell_height));
+        }
         let vt_parser = vte::Parser::new();
-        let pty = Pty::spawn_with_env(cols as u16, rows as u16, term_env, extra_env)?;
+        let size = Self::window_size(cols, rows, cell_width, cell_height);
+        let pty = if let Some(uid) = uid {
+            Pty::spawn_as_user(size, term_env, extra_env, uid)
+                .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?
+        } else {
+            Pty::spawn_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel, term_env, extra_env)?
+        };
 
         Ok(Self {
             grid,
@@ -983,8 +995,8 @@ impl Terminal {
             last_motion_report: Default::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
-            cell_width: 0,
-            cell_height: 0,
+            cell_width,
+            cell_height,
             search: None,
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
@@ -1005,58 +1017,13 @@ impl Terminal {
         })
     }
 
-    /// Continue the authenticated account in a new split or tab.
-    pub fn with_scrollback_as_user(
-        cols: usize,
-        rows: usize,
-        max_scrollback: usize,
-        term_env: &str,
-        extra_env: &[(&str, &str)],
-        uid: u32,
-    ) -> Result<Self> {
-        let grid = Grid::with_scrollback(cols, rows, max_scrollback);
-        let vt_parser = vte::Parser::new();
-        let pty = Pty::spawn_as_user(cols as u16, rows as u16, term_env, extra_env, uid)
-            .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?;
-
-        Ok(Self {
-            grid,
-            vt_parser,
-            pty,
-            read_buf: vec![0u8; READ_BUF_SIZE],
-            pending_output: 0..0,
-            scroll_offset: 0,
-            selection: None,
-            rendered_selection: None,
-            rendered_match: None,
-            clipboard: Clipboard::default(),
-            images: ImageRegistry::new(),
-            dcs_handler: None,
-            kitty_decoder: None,
-            wheel_remainder: WheelRemainder::default(),
-            last_motion_report: Default::default(),
-            apc_state: ApcState::Normal,
-            apc_buffer: Vec::new(),
-            cell_width: 0,
-            cell_height: 0,
-            search: None,
-            copy_mode: None,
-            allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
-            current_directory: None,
-            pty_response: Vec::with_capacity(256),
-            dirty_image_ids: Default::default(),
-            notifications: VecDeque::new(),
-            notification_seq: 0,
-            last_notification_seq: 0,
-            notifications_enabled: true,
-            active_progress: None,
-            pending_notifications: HashMap::new(),
-            allow_kitty_remote: crate::config::SecurityConfig::default().allow_kitty_remote,
-            file_job: None,
-            image_opener: None,
-            #[cfg(test)]
-            kitty_replies: Default::default(),
-        })
+    fn window_size(cols: usize, rows: usize, width: u32, height: u32) -> nix::pty::Winsize {
+        let clamp = |n: usize| n.min(u16::MAX as usize) as u16;
+        nix::pty::Winsize {
+            ws_col: clamp(cols), ws_row: clamp(rows),
+            ws_xpixel: clamp(cols.saturating_mul(width as usize)),
+            ws_ypixel: clamp(rows.saturating_mul(height as usize)),
+        }
     }
 
     /// Set cell size (for image placement calculation)
@@ -1167,18 +1134,8 @@ impl Terminal {
 
         // Resize PTY last — sends SIGWINCH to child, which may
         // immediately send a new Kitty image at the new dimensions
-        let xpixel = (new_cols as u32)
-            .saturating_mul(self.cell_width)
-            .min(u16::MAX as u32) as u16;
-        let ypixel = (new_rows as u32)
-            .saturating_mul(self.cell_height)
-            .min(u16::MAX as u32) as u16;
-        if let Err(e) = self.pty.resize_with_pixels(
-            (new_cols as u32).min(u16::MAX as u32) as u16,
-            (new_rows as u32).min(u16::MAX as u32) as u16,
-            xpixel,
-            ypixel,
-        ) {
+        let size = Self::window_size(new_cols, new_rows, self.cell_width, self.cell_height);
+        if let Err(e) = self.pty.resize_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel) {
             log::warn!("PTY resize failed: {}", e);
         }
     }
@@ -2835,7 +2792,25 @@ impl Terminal {
     /// If bracketed_paste is enabled, wrap with \e[200~ and \e[201~
     pub fn paste_clipboard(&mut self) -> Result<()> {
         let text = self.clipboard.read()?;
-        if !text.is_empty() {
+        if let Some(search) = &mut self.search {
+            // A paste is text, never a sequence of search commands or PTY input.
+            if search.query.len().saturating_add(text.len()) > 16 * 1024 {
+                self.grid.bell_triggered = true;
+                return Ok(());
+            }
+            let mut cr = false;
+            for c in text.chars() {
+                match c {
+                    '\n' if cr => (),
+                    '\n' | '\r' | '\t' => search.query.push(' '),
+                    c if !c.is_control() => search.query.push(c),
+                    _ => (),
+                }
+                cr = c == '\r';
+            }
+            search.clear_matches();
+            self.grid.mark_all_dirty();
+        } else if !text.is_empty() {
             self.scroll_to_bottom();
             if self.grid.modes.bracketed_paste {
                 // Strip ESC and C1 CSI so pasted text cannot end the bracket early.
@@ -4344,6 +4319,15 @@ mod review_regression_tests {
         term.cell_height = 16;
         feed(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn search_paste_is_local_single_line_text() {
+        let mut t = term(10, 2, b"hello");
+        t.start_search();
+        t.set_clipboard("日\r\n本\tnN\x1b");
+        t.paste_clipboard().unwrap();
+        assert_eq!(t.search.unwrap().query, "日 本 nN");
     }
 
     fn row_text(term: &Terminal, row: usize) -> String {
