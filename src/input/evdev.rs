@@ -1952,6 +1952,7 @@ mod modifier_state_tests {
 
         let caps = mods.keymap.mod_get_index("Lock");
         assert!(mods.state.mod_index_is_active(caps, xkb::STATE_MODS_LOCKED));
+        assert!(mods.leds().contains(input::Led::CAPSLOCK));
         assert_eq!(mods.current(), (false, false, false));
     }
 
