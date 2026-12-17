@@ -44,7 +44,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/bcon dist/
-          cp bcon@.service dist/
+          cp bcon@.service bcon-recovery@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
           cp README.md LICENSE dist/
@@ -85,7 +85,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/bcon dist/
-          cp bcon@.service dist/
+          cp bcon@.service bcon-recovery@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
           cp README.md LICENSE dist/
@@ -134,7 +134,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/bcon dist/
-          cp bcon@.service dist/
+          cp bcon@.service bcon-recovery@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
           cp README.md LICENSE dist/
@@ -179,7 +179,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/bcon dist/
-          cp bcon@.service dist/
+          cp bcon@.service bcon-recovery@.service dist/
           cp bcon.desktop dist/
           cp bcon-session dist/
           cp README.md LICENSE dist/
@@ -239,7 +239,7 @@ jobs:
             mkdir -p "${root}/DEBIAN" "${root}/usr/local/bin" "${root}/lib/systemd/system" \
                      "${root}/usr/share/doc/bcon" "${root}/usr/share/xsessions" "${root}/usr/share/bcon"
             cp "${src}/bcon" "${src}/bcon-session" "${root}/usr/local/bin/"
-            cp "${src}/bcon@.service" "${root}/lib/systemd/system/"
+            cp "${src}/bcon-recovery@.service" "${src}/bcon@.service" "${root}/lib/systemd/system/"
             cp "${src}/bcon.desktop" "${root}/usr/share/xsessions/"
             cp "${src}/README.md" "${root}/usr/share/doc/bcon/"
             install -m 644 "${src}/LICENSE" "${root}/usr/share/doc/bcon/copyright"

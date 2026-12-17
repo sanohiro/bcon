@@ -1,7 +1,7 @@
 # bcon systemd service file
 #
 # Installation:
-#   sudo cp bcon@.service /etc/systemd/system/
+#   sudo cp bcon@.service bcon-recovery@.service /etc/systemd/system/
 #   sudo cp target/release/bcon /usr/local/bin/
 #
 # Enable on tty2:
@@ -26,6 +26,12 @@ After=rc-local.service getty-pre.target
 Before=getty@%i.service autovt@%i.service getty.target rescue.service
 Conflicts=getty@%i.service autovt@%i.service rescue.service
 ConditionPathExists=/dev/%I
+# Count even slow failures under memory pressure. The service can wait
+# indefinitely on an inactive VT, so a boot timeout would be inappropriate.
+StartLimitIntervalSec=180s
+StartLimitBurst=3
+OnFailure=bcon-recovery@%i.service
+OnFailureJobMode=fail
 
 [Service]
 Type=simple

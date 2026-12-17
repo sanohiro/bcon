@@ -360,6 +360,8 @@ sudo systemctl enable --now bcon@tty2
 
 同じコンソールでは、直接起動用の `exec bcon` を併用しないでください。
 
+3 分間に 3 回起動して次の起動が制限されると、同じ VT で通常のログインを開始するよう systemd に依頼します。両方のサービスファイルが必要です。`autovt@` の提供元をマスクしている場合は機能しません。次回起動時の設定は変わりません。復旧後に bcon を起動すると、その VT のログインが終了します。先にログアウトし、別のコンソールから `sudo systemctl reset-failed bcon@tty2`、`sudo systemctl start bcon@tty2` の順に実行してください。
+
 ### 3. bcon の画面に切り替える
 
 サービスを起動しても画面は自動で切り替わりません。`tty2` なら `Ctrl+Alt+F2` で bcon を表示します。[画面の切り替えとコマンド](#画面の切り替え)

@@ -114,6 +114,7 @@ def install_checkout(guest):
     # Apply the recipe's /usr prefix only in a second, disposable overlay.
     for name, dest in (("target/release/bcon", "/usr/bin/bcon"),
                        ("bcon-session", "/usr/bin/bcon-session"),
+                       ("bcon-recovery@.service", "/usr/lib/systemd/system/bcon-recovery@.service"),
                        ("bcon@.service", "/usr/lib/systemd/system/bcon@.service"),
                        ("bcon.desktop", "/usr/share/xsessions/bcon.desktop")):
         data = (ROOT / name).read_bytes()
