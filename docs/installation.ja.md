@@ -358,13 +358,29 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-同じコンソールでは、ログインファイルによる自動起動を併用しないでください。
+同じコンソールでは、直接起動用の `exec bcon` を併用しないでください。
 
 ### 3. bcon の画面に切り替える
 
 サービスを起動しても画面は自動で切り替わりません。`tty2` なら `Ctrl+Alt+F2` で bcon を表示します。[画面の切り替えとコマンド](#画面の切り替え)
 
-`pam_systemd` が有効な環境では、最初のログインが指定した仮想コンソールの `seat0` に登録されます。`loginctl show-session self -p Seat -p VTNr -p Active` で確認できます。`tty` の表示は `/dev/pts/*` のままです。追加のタブやペインは座席の割り当てがない独立したログインセッションです。電源操作の可否はシステムのポリシーに従い、追加のタブやペインでは `systemctl poweroff` などに認証を求められることがあります。
+`pam_systemd` が有効な環境では、最初のログインが指定した仮想コンソールの `seat0` に登録されます。`loginctl show-session self -p Seat -p VTNr -p Active` で確認できます。`tty` の表示は `/dev/pts/*` のままです。既定では追加のタブやペインは座席の割り当てがない独立したログインセッションです。電源操作の可否はシステムのポリシーに従い、追加のタブやペインでは `systemctl poweroff` などに認証を求められることがあります。
+
+### 任意設定　ペインとタブでログインを共有する
+
+サービスでログインした一般ユーザーが、最初のペインを閉じても残りのペインで同じログインを使い続けたい場合の設定です。直接起動では既にログインを共有しているため不要です。
+
+Debian 13 の Bash で検証しました。既に使っているログインファイル（`~/.bash_profile`、`~/.bash_login`、`~/.profile` のうち Bash が読むもの）の先頭に次を追加します。`command -v bcon` が `/usr/bin/bcon` なら、例のパスを両方とも置き換えてください。以前のバージョンに戻す前にこの設定を外してください。
+
+```bash
+if [ -n "${BCON_LOGIN_SOCKET:-}" ] && [ "$(id -u)" != 0 ] && [ -x /usr/local/bin/bcon ]; then
+    exec /usr/local/bin/bcon --session-shell
+fi
+```
+
+次のログインから有効です。認証は引き続き `/bin/login` が担当します。`exec` は必須です。各ペインでは登録されたログインシェルが起動し、シェルのログイン設定が再度読み込まれます。従来の `exec bcon` による自動起動と併用しないでください。SELinux の直接 login 経路は対象外です。
+
+分割前後に `loginctl show-session self -p Id -p Seat -p VTNr -p Scope` を比較してください。`tty` はペインごとに異なり、セッション ID と scope は一致します。`exit` やシェルの `logout` はそのペインだけを終了します。**離席前には全ペインと全タブを閉じ、ユーザー名の入力画面に戻ったことを確認してください。** 電源操作は引き続き OS のポリシーに従います。
 
 <details>
 <summary><strong>標準ログインへの戻し方とサービスの制限</strong></summary>

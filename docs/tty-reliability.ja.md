@@ -94,7 +94,7 @@ bcon@tty2 のユーザー名待ちで Ctrl+Shift+Enter を押すと、変更前�
 
 最後のシェル終了後は両経路とも対象のログインが消えた。別の試験で tester のログアウト後、second のパスワード待ちに tty3 に切り替え、tty2 に戻って認証した。seat0 のシェルは second だけだった。
 
-**保留した設計**　主シェルを閉じると login が PAM を閉じるため、追加のシェルに環境変数を渡しても寿命は共有できない。greetd のようにセッションを監督するプロセスを置くなら、認証ごとにそのユーザーの配下で各 PTY を起動し、最後のシェル終了まで監督する案を比較する。管理者によるセッション停止と明示的ログアウトの扱い、監査、PAM の制限が変わるため [計画 02](console-plan.ja.md#s02) の判断を要する。今回は login、PAM、polkit の設定と権限を変更していない。
+**初回調査で保留した設計**　主シェルを閉じると login が PAM を閉じるため、追加のシェルに環境変数を渡しても寿命は共有できない。greetd のようにセッションを監督するプロセスを置くなら、認証ごとにそのユーザーの配下で各 PTY を起動し、最後のシェル終了まで監督する案を比較する。管理者によるセッション停止と明示的ログアウトの扱い、監査、PAM の制限が変わるため [計画 02](console-plan.ja.md#s02) の判断を要する。今回は login、PAM、polkit の設定と権限を変更していない。
 
 ### キーボードとポインター
 
@@ -108,3 +108,44 @@ bcon@tty2 のユーザー名待ちで Ctrl+Shift+Enter を押すと、変更前�
 サービスで確認した前面 VT のみで Caps Lock と Num Lock を受け渡す。Scroll Lock と既定値を温存し、カーネルのキーマップは書き換えない。Num Lock は XKB の単体試験で確認した。実機のテンキー、独自の修飾キー割り当て、物理 LED は未確認。ログイン後に同じ物理キー Y、Z、Shift+2、Shift+7、右 Alt+Q を送ると US は y z @ & ESC+q、JP は y z " ' ESC+q、DE は z y " / @ となった。代替入力ではカーネル側の配列が使われ、XKB との一致は保証しない。
 
 Rust は351件成功、17件除外。通常の QEMU 51件、console-input、console-media、console-sleep、--guest-unit が成功した。物理2席、タッチ途中のスリープ、認証失敗を繰り返す PAM 構成、SELinux の直接 login は引き続き実機・別構成の対象。
+
+## サービスのログイン共有
+
+2026-12-17、[計画 02](console-plan.ja.md#s02) の追加実装。一般ユーザーが [Bash のログインファイル](installation.ja.md#任意設定ペインとタブでログインを共有する) で選択する。先の独立ログインは既定のまま維持した。システム共通の profile、ユーザーのログインシェル登録、PAM、polkit の書き換えはない。
+
+### 仕組み
+
+[util-linux login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c#L1090-L1178) は子の終了を待って PAM を閉じる。登録済みのシェルを起動するため、bcon 側だけでその子を任意のコマンドに置き換える設定は使えない。[greetd の worker](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/session/worker.rs#L232-L322) のように、セッション全体を待つプロセスと対話用のプロセスを分けた。認証後にシェルが自分自身を exec で置き換えるため、login が監視する PID はそのまま保たれる。
+
+```text
+bcon@tty2 (root)
+└─ /bin/login (PAM)
+   └─ bcon --session-shell (ユーザー、ログイン用 pts/0)
+      ├─ -bash (pts/1)
+      ├─ -bash (pts/2)
+      └─ -bash (pts/3)
+```
+
+- [session.rs](../src/terminal/pty/session.rs) ではサービスが Linux の抽象 Unix ソケットを作る。名前は秘密として扱わない。接続者のカーネル資格情報、ログイン PTY のセッションリーダー、login の子と認証済み UID を照合する。監督プロセスも接続先が UID 0 であることを確認する。root のシェルと SELinux の直接 login 経路では共有しない。
+- サービスから監督プロセスへ、新しい PTY の slave と終了検出用のソケットを渡す。サービスは利用者からコマンド、環境、ファイル記述子や終了対象の PID を受け取らない。各シェルはユーザー側で setsid と TIOCSCTTY を行い、同じ PAM 環境・制限・グループで起動する。ペインごとに PAM の開始・終了や utmp の記録を追加しない。
+- 監督プロセスは SIGCHLD と各ペインの切断を待つ。最初のシェルを閉じても他のペインがあれば残り、最後のペインでサービスがログイン PTY を解放する。明示的なセッション停止や監督プロセスの終了で全ペインを片付ける。再ログインでは新しい接続先と PTY を用意する。
+- 前面 VT の入力を最大毎秒1回通知し、監督プロセスが本人のログイン PTY の atime を更新する。元の PTY へのメッセージは制御文字を除いた短い通知として表示する。アプリの入力やエスケープシーケンスとして扱わない。
+
+### KVM の比較
+
+Debian 13.8、Linux 6.12.121、systemd 257.13、Bash、Standard VGA 16 MiB、1920×1080。観測用 SSH を切ってから各シェル自身で調べた。実行記録は work/tty4 の last-session、last-idle、last-power、admin、last-detach、ctrl-tty、ctrl-final に保存した。
+
+| 条件 | 既定のサービス | 共有を有効にしたサービス |
+|---|---|---|
+| 主・分割・タブの scope | 3個 | すべて session-3.scope、seat0、VT2。シェルの制御端末とプロセスグループは個別 |
+| 各ペインの CanPowerOff | yes、challenge、challenge | すべて yes。主ペインを閉じた後も右で yes |
+| StopIdleSessionSec=24s で右に約27秒間入力 | 左のログインが終了 | 16文字すべて受信し Active=yes、IdleHint=no。放置後は logind が停止 |
+| 最後の exit | 各 login が個別に終了 | 全シェルが終了し、元のログインが消失 |
+
+- 主ペインを閉じ、残った分割先から sudo なしで systemctl poweroff を実行。使い捨て VM が2回とも終了した。Enter 後から QEMU 終了まで約3.0秒と3.2秒。このゲストのポリシーでの結果であり、他の利用者がいる場合などに認証が不要になる保証はない。
+- loginctl terminate-session で全ペインを閉じ、同じサービス PID で別 UID がログインできた。別 VT からの systemctl stop でログインを終了し tty3 を維持した。監督プロセスを SIGKILL した場合もサービスの再起動は0回。
+- setsid で端末から切り離した sleep を残すと、getty と共有モードの両方で以前のセッションが closing になった。次の認証後は以前の Active=no、新規の Active=yes を確認した。別のプロセスまで一律に終了する設定は加えていない。
+- work/tty4/clip3 で、UID 1000 の分割先から OSC 52 に設定した paste-test を Ctrl+V 後に読み取った。管理者によるセッション終了後、同じサービスで UID 1001 にログインすると、同じ操作への応答は空だった。
+- tests/automation/qemu/test console-session で実際の scope、独立した PTY、ジョブ制御、最初のペインを閉じた後の画像・クリップボード・スクリーンショット、再ログインと管理者によるセッション終了を検査する。
+
+残る確認対象は別ディストリビューションの login と PAM 構成、Bash 以外のログインファイル、各種 IME のユーザー交代、外部監査システムでの記録、実機のマルチシート。ログインファイル内の処理が複数回実行され得るため、共有の判定は先頭に置く。

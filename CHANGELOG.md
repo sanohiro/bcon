@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Optional shared service login](docs/installation.md#optional-shared-login-for-tabs-and-panes) for non-root users. Keep one PAM session across tabs and splits until the last shell exits.
 - Compose Japanese with Fcitx5 in search. Paste into the search field without sending the clipboard to the running program.
 - Two optional settings under `[terminal]` default to `false`. Use `inherit_cwd` for new rootless tabs and splits to follow the local foreground shell. Use `confirm_close_tab` to require a second shortcut before closing several panes at once.
 

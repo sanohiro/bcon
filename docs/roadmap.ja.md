@@ -6,7 +6,7 @@
 
 ## コンソール動作と日常操作の改善
 
-[greetd・kbd・Weston の比較](implementation-references.ja.md#コンソールの追加調査) と [KVM 試験結果](tty-reliability.ja.md#ログインと入力の追加検証) を記録した。認証後の分割とログアウトの関係は [計画 02](console-plan.ja.md#s02) で継続する。
+[greetd・kbd・Weston の比較](implementation-references.ja.md#コンソールの追加調査) と [KVM 試験結果](tty-reliability.ja.md#ログインと入力の追加検証) を記録した。[計画 02](console-plan.ja.md#s02) のログイン共有は任意設定で採用した。
 
 [TTY の信頼性とスリープ復帰](tty-reliability.ja.md)に、ログインから終了までの責務、VT 切り替え、S3 と s2idle の実測、実機で残る試験を記録した。
 

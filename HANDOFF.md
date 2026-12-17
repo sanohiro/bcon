@@ -1,12 +1,32 @@
 # Agent Handoff
 
+## Optional shared service login
+
+Implemented plan 02 on `fix/console-reliability` after 70b6d79. Read the
+[setup](docs/installation.md#optional-shared-login-for-tabs-and-panes) and
+[KVM results](docs/tty-reliability.ja.md#サービスのログイン共有).
+The login profile opts in with exec. The service still uses /bin/login
+for authentication. The non-root supervisor owns the shells. Keep the
+original PTY open until the last pane closes. Never trust a socket name
+or a user-supplied PID as proof of login. The default independent sessions,
+SELinux login path and rootless startup retain the existing design.
+
+Rust passed 353 tests with 17 ignored, no-default-features checked, and
+Clippy completed with existing warnings. The 51 default QEMU cases,
+console-session, console-media, console-input, console-sleep and --guest-unit
+passed. Additional disposable KVM runs in work/tty4 covered poweroff from
+the surviving split, idle expiry, detached jobs, administrative termination,
+user change, clipboard isolation, supervisor death and inactive VT stop.
+More shells, PAM stacks, IME handoff and physical seats need verification.
+No release requested.
+
 ## Console input and username wait
 
 Completed the greetd, kbd and Weston review on `fix/console-reliability` after
 7e43094. See [TTY results](docs/tty-reliability.ja.md#ログインと入力の追加検証)
 and [pinned sources](docs/implementation-references.ja.md#コンソールの追加調査).
 The login prompt now rejects splits and tabs until a non-root login is identified.
-Authenticated service splits still use separate PAM sessions. Read
+By default service splits use separate PAM sessions. Read
 [plan 02](docs/console-plan.ja.md#s02) before changing login ownership or
 logout semantics. Do not copy seat or session variables to another login.
 Local captures and guest scripts are in work/tty3. Rust passed 351 tests
