@@ -104,6 +104,20 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 `1` は実際の kitty ウィンドウ ID ではありません。Yazi から開くエディタやシェルにも引き継がれるため、シェル全体には export しないでください。
 通常の `yazi` で元の判定に戻ります。[連続切り替えの実測結果（英語）](performance.md#yazi-previews-and-kitty-placement)
 
+プレビュー欄を広げ、Kitty Graphics で [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) の静止画を表示した例です。
+
+<a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi で国際宇宙ステーションから見たオーロラの静止画をプレビュー"></a>
+
+## Fastfetch
+
+ローカルの PNG 画像をシステム情報の横に表示できます。
+
+```sh
+fastfetch --kitty-direct "$PWD/logo.png"
+```
+
+<a href="../demo/fastfetch.png"><img src="../demo/fastfetch.png" width="400" alt="Fastfetch で Debian のシステム情報とカラフルなリングのロゴを表示"></a>
+
 ## Bash・Zsh の alias
 
 頻繁に使うものだけ `~/.bashrc` または `~/.zshrc` に追加できます。元のコマンドはそのまま使えます。

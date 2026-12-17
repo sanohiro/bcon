@@ -145,7 +145,7 @@ applies to your distribution. The installer picks it automatically.
 
 Kitty Graphics is a protocol that lets applications send images to a terminal for display. bcon supports it directly, so you can view photos and videos on the Linux console without running the kitty terminal.
 
-Here are a few apps we tested with Kitty Graphics in bcon. Click any screenshot to view it at full size.
+Here are four apps we tested with Kitty Graphics in bcon. Click any screenshot to view it at full size.
 
 [Compatibility and tested versions](docs/kitty-compatibility.md) · [App setup and troubleshooting](docs/kitty-apps.md)
 
@@ -173,18 +173,6 @@ xvfb-run -a tode example.py
 
 <a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code on bcon"></a>
 
-### Preview images with Yazi
-
-Yazi 26.9.1 normally uses Sixel when you run `yazi ~/Pictures`. The screenshot shows Kitty graphics with a wider preview pane.
-
-```sh
-env KITTY_WINDOW_ID=1 yazi ~/Pictures
-```
-
-This experimental override also affects applications launched from Yazi. Keep it local to this command. [Terminal detection and preview settings](docs/kitty-apps.md#yazi)
-
-<a href="demo/yazi.png"><img src="demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
-
 ### Display an image with Chafa
 
 ```sh
@@ -192,16 +180,6 @@ chafa -f kitty plot.png
 ```
 
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
-
-### Show a custom logo with Fastfetch
-
-Display a local PNG alongside your system information.
-
-```sh
-fastfetch --kitty-direct "$PWD/logo.png"
-```
-
-<a href="demo/fastfetch.png"><img src="demo/fastfetch.png" width="400" alt="Fastfetch showing a colorful ring beside Debian system information"></a>
 
 ### Video playback with mpv
 
@@ -215,7 +193,7 @@ mpv --vo=kitty video.mp4
 
 <a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv playing footage of the aurora from the ISS"></a>
 
-Yazi still and mpv footage courtesy of [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
+Video footage courtesy of [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
 
 ## License
 

@@ -139,7 +139,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 Kitty Graphics は、アプリが端末に画像を送って表示するための仕組みです。bcon が直接対応しているので、kitty 端末を起動せずに Linux コンソール上で写真や動画を表示できます。
 
-ここでは6つのアプリを起動例とともに紹介します。画像をクリックすると拡大できます。
+ここでは4つのアプリを起動例とともに紹介します。画像をクリックすると拡大できます。
 
 [対応アプリ一覧と検証バージョン](docs/kitty-compatibility.ja.md) · [アプリ別の設定とトラブル対処](docs/kitty-apps.ja.md)
 
@@ -167,18 +167,6 @@ xvfb-run -a tode example.py
 
 <a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="bcon 上の terminal-code で Python ファイルを編集"></a>
 
-### Yazi で画像をプレビュー
-
-Yazi 26.9.1 は通常、`yazi ~/Pictures` で Sixel を使います。画面例では、プレビュー欄を広げて Kitty Graphics で表示しています。
-
-```sh
-env KITTY_WINDOW_ID=1 yazi ~/Pictures
-```
-
-この指定は実験用です。Yazi から起動したアプリにも引き継がれるため、シェル全体には設定しないでください。[端末判定とプレビューの設定](docs/kitty-apps.ja.md#yazi)
-
-<a href="demo/yazi.png"><img src="demo/yazi.png" width="400" alt="Yazi で国際宇宙ステーションから見たオーロラの静止画をプレビュー"></a>
-
 ### Chafa で画像を表示
 
 ```sh
@@ -186,16 +174,6 @@ chafa -f kitty plot.png
 ```
 
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
-
-### Fastfetch で好きなロゴを表示
-
-ローカルの PNG 画像をシステム情報の横に表示できます。
-
-```sh
-fastfetch --kitty-direct "$PWD/logo.png"
-```
-
-<a href="demo/fastfetch.png"><img src="demo/fastfetch.png" width="400" alt="Fastfetch で Debian のシステム情報とカラフルなリングのロゴを表示"></a>
 
 ### mpv で動画を再生
 
@@ -209,7 +187,7 @@ mpv --vo=kitty video.mp4
 
 <a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
 
-Yazi の静止画と mpv の映像の出典は [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) です。
+mpv の映像の出典は [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) です。
 
 ## ライセンス
 

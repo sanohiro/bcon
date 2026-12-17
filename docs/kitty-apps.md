@@ -80,6 +80,8 @@ tode example.py
 
 ## Yazi
 
+Yazi 26.9.1 normally uses Sixel when you run `yazi ~/Pictures` in bcon.
+
 To reduce the delay between previews, change the existing `[preview]` section
 in `~/.config/yazi/yazi.toml` or add it if missing.
 
@@ -101,6 +103,20 @@ Older bcon builds may shrink previews to one cell. This experimental
 [Yazi detection override](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93)
 also affects child shells and editors. The ID is fictitious. Never export it globally.
 Run plain `yazi` to return to normal detection.
+
+This wider preview pane shows a frame from [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) using Kitty Graphics.
+
+<a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
+
+## Fastfetch
+
+Display a local PNG alongside your system information.
+
+```sh
+fastfetch --kitty-direct "$PWD/logo.png"
+```
+
+<a href="../demo/fastfetch.png"><img src="../demo/fastfetch.png" width="400" alt="Fastfetch showing a colorful ring beside Debian system information"></a>
 
 ## Bash and Zsh aliases
 
