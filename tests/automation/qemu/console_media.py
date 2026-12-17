@@ -42,6 +42,11 @@ sudo systemctl start bcon@tty2""")
     props = guest.shell(f"loginctl show-session {session} -p Name -p TTY -p VTNr -p Active -p Remote")
     assert {"Name=tester", "VTNr=2", "Active=yes", "Remote=no"} <= set(props.splitlines()), props
     assert any(line.startswith("TTY=pts/") for line in props.splitlines()), props
+    def caps():
+        return guest.shell("cat /sys/class/leds/*::capslock/brightness").split()
+
+    guest.key("caps_lock")
+    wait_for("Caps Lock on", lambda: caps() == ["1"], 5)
     guest.shell("sudo chvt 3")
     wait_for("inactive console", lambda: guest.shell(
         f"loginctl show-session {session} -p Active --value").strip() == "no", 10)
@@ -50,6 +55,14 @@ sudo systemctl start bcon@tty2""")
     # logind updates ActiveSession before bcon finishes resuming libinput.
     wait_for("console input", lambda: guest.shell(
         "sudo journalctl -b -u bcon@tty2 --no-pager | grep 'VT acquired' || true").strip(), 10)
+    wait_for("Caps Lock restored", lambda: caps() == ["1"], 5)
+    guest.qmp("device_add", driver="usb-kbd", id="second")
+    wait_for("both keyboards locked", lambda: caps() == ["1", "1"], 8)
+    guest.qmp("device_del", id="second")
+    wait_for("original keyboard still locked", lambda: caps() == ["1"], 8)
+    guest.key("caps_lock")
+    wait_for("Caps Lock off", lambda: caps() == ["0"], 5)
+    print("PASS lock LEDs after VT switch and hotplug", flush=True)
     image_probe(guest)
     helper = int(guest.shell(f"pgrep -P {pid} -u tester -f -- --open-session-images"))
     for name in ("worker.py", "scenarios.py"):

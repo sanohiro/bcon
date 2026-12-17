@@ -725,6 +725,7 @@ impl EvdevKeyboard {
             return;
         }
 
+        let mut sync_leds = false;
         while let Some(event) = self.input.next() {
             match event {
                 Event::Keyboard(kb_event) => {
@@ -750,9 +751,7 @@ impl EvdevKeyboard {
                             KeyState::Pressed => xkb::KeyDirection::Down,
                             KeyState::Released => xkb::KeyDirection::Up,
                         };
-                        if self.mods.state.update_key(xkb_keycode, direction) & xkb::STATE_LEDS != 0 {
-                            for device in &mut self.keyboards { device.led_update(self.mods.leds()); }
-                        }
+                        sync_leds |= self.mods.state.update_key(xkb_keycode, direction) & xkb::STATE_LEDS != 0;
 
                         let action = match key_state {
                             KeyState::Pressed => KeyAction::Press,
@@ -959,7 +958,7 @@ impl EvdevKeyboard {
                         }
                         configure_touchpad(&mut device, &self.mouse_config);
                         if device.has_capability(input::DeviceCapability::Keyboard) {
-                            device.led_update(self.mods.leds());
+                            sync_leds = true;
                             self.keyboards.push(device);
                         }
                     }
@@ -970,6 +969,7 @@ impl EvdevKeyboard {
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
                             continue;
                         }
+                        sync_leds = true;
                         self.keyboards.retain(|device| device != &ev.device());
                         if ev.device().keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards = self.confirm_keyboards.saturating_sub(1);
@@ -986,6 +986,13 @@ impl EvdevKeyboard {
                 },
                 _ => {}
             }
+        }
+
+        // Registering a new keyboard can reset the console LEDs on
+        // existing devices too. Reapply locks once per batch, after removals.
+        if sync_leds {
+            let leds = self.mods.leds();
+            for device in &mut self.keyboards { device.led_update(leds); }
         }
 
         // Generate key repeats
