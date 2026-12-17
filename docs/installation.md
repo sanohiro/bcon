@@ -364,23 +364,9 @@ Do not use the rootless `exec bcon` startup block on the same console.
 
 Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)
 
-With `pam_systemd`, the initial login registers on `seat0` for the selected console. Run `loginctl show-session self -p Seat -p VTNr -p Active` to check it. The terminal itself still appears as `/dev/pts/*`. By default, additional tabs and panes use separate login sessions without a seat, so commands such as `systemctl poweroff` may require authentication there. Local system policy determines which operations are allowed.
+The service needs no edits to your shell profile. On supported systems, tabs and panes automatically share one login. **To log out, close all tabs and panes and check that the username prompt has returned.**
 
-### Optional shared login for tabs and panes
-
-Use this option for a non-root service login if you want the other panes to keep the same session after closing the first pane. Direct launches already share the existing login.
-
-Tested with Bash on Debian 13. Add this block at the beginning of the login file Bash already reads (`~/.bash_profile`, `~/.bash_login` or `~/.profile`). If `command -v bcon` prints `/usr/bin/bcon`, replace both paths below. Remove the block before downgrading bcon.
-
-```bash
-if [ -n "${BCON_LOGIN_SOCKET:-}" ] && [ "$(id -u)" != 0 ] && [ -x /usr/local/bin/bcon ]; then
-    exec /usr/local/bin/bcon --session-shell
-fi
-```
-
-The change takes effect on the next login. Keep `exec` in the command. Authentication stays with `/bin/login`. Each pane starts the account's login shell and reads the login files again. Use this separately from the rootless `exec bcon` startup example. The SELinux direct login path does not enable this option.
-
-Compare `loginctl show-session self -p Id -p Seat -p VTNr -p Scope` before and after splitting. Each pane has a different `tty` and the same session ID and scope. Shell commands such as `exit` or `logout` close just that pane. **Before leaving the console, close all panes and tabs and check that the username prompt has returned.** System policy still controls power operations.
+Older versions of `login` without `--shell` and unsupported shells keep separate sessions. Power operations may prompt for authentication in additional panes. Compare `loginctl show-session self -p Id -p Seat -p Scope` in two panes to check whether they share a session.
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>

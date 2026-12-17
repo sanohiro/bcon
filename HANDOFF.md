@@ -1,24 +1,21 @@
 # Agent Handoff
 
-## Optional shared service login
+## Automatic shared service login
 
-Implemented plan 02 on `fix/console-reliability` after 70b6d79. Read the
-[setup](docs/installation.md#optional-shared-login-for-tabs-and-panes) and
-[KVM results](docs/tty-reliability.ja.md#サービスのログイン共有).
-The login profile opts in with exec. The service still uses /bin/login
-for authentication. The non-root supervisor owns the shells. Keep the
-original PTY open until the last pane closes. Never trust a socket name
-or a user-supplied PID as proof of login. The default independent sessions,
-SELinux login path and rootless startup retain the existing design.
-
-Rust passed 353 tests with 17 ignored, no-default-features checked, and
-Clippy completed with existing warnings. The 51 default QEMU cases,
-console-session, console-media, console-input, console-sleep and --guest-unit
-passed. Additional disposable KVM runs in work/tty4 covered poweroff from
-the surviving split, idle expiry, detached jobs, administrative termination,
-user change, clipboard isolation, supervisor death and inactive VT stop.
-More shells, PAM stacks, IME handoff and physical seats need verification.
-No release requested.
+On fix/console-reliability after 598e380, the user requested good defaults
+without profile edits or more settings. The service checks for util-linux
+login --shell and uses its own fixed path to start the user supervisor.
+The profile hook and --session-shell flag are gone. Keep older login,
+restricted accounts, root and SELinux on the existing path. Read
+[scope and results](docs/tty-reliability.ja.md#サービスのログイン共有).
+Rootless startup is unchanged. Use console-media with the base login
+and console-session with the pinned login executable in the disposable
+guest. See work/tty5 for the 2.41.5 and 2.42.4 comparison and poweroff,
+work/tty4 for earlier supervisor lifecycle tests. Bash and Dash passed
+the automatic handoff. Verify other shells and distributions separately.
+Rust passed 355 tests (17 ignored), plus no-default-features, 51 QEMU
+cases, console-input, console-session, console-media, console-sleep and
+--guest-unit. Clippy completed with existing warnings. No release requested.
 
 ## Console input and username wait
 

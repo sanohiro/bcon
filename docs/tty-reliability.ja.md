@@ -111,16 +111,20 @@ Rust は351件成功、17件除外。通常の QEMU 51件、console-input、cons
 
 ## サービスのログイン共有
 
-2026-12-17、[計画 02](console-plan.ja.md#s02) の追加実装。一般ユーザーが [Bash のログインファイル](installation.ja.md#任意設定ペインとタブでログインを共有する) で選択する。先の独立ログインは既定のまま維持した。システム共通の profile、ユーザーのログインシェル登録、PAM、polkit の書き換えはない。
+2026-12-17、[計画 02](console-plan.ja.md#s02) の実装。サービスが対応状況を確認し、自動で経路を選ぶ。ログインファイルから監督プロセスを起動する試作は撤去した。設定項目の追加、ユーザーのシェル登録、PAM、polkit の変更はない。
+
+- [util-linux 2.42 の login](https://github.com/util-linux/util-linux/blob/v2.42/login-utils/login.1.adoc) が提供する `--shell` を使う。バージョン文字列で決めず、サービスが C ロケールで `/bin/login --help` の対応を確認する。
+- 対象は標準パス（/usr/bin/bcon または /usr/local/bin/bcon）の検証済みサービス VT で、登録シェルが /bin または /usr/bin の bash、sh、dash、zsh、fish である一般ユーザー。従来の SELinux 直接 login 経路、root、制限シェル、独自ラッパー、非対応の login は独立ログインを維持する。直接起動とその自動起動は変更しない。
+- シェル引数は固定パスのみ。[login の実装](https://github.com/util-linux/util-linux/blob/v2.42/login-utils/login.c) はスペースを含む値をコマンドとして扱うため、任意の文字列やオプションを連結しない。認証の再試行で対象が変わる場合に備えて、認証後の実 UID と登録シェルを再確認し、対象外なら監督プロセスを開始せず再ログインを求める。各シェルでは SHELL を登録パスに戻す。
 
 ### 仕組み
 
-[util-linux login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c#L1090-L1178) は子の終了を待って PAM を閉じる。登録済みのシェルを起動するため、bcon 側だけでその子を任意のコマンドに置き換える設定は使えない。[greetd の worker](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/session/worker.rs#L232-L322) のように、セッション全体を待つプロセスと対話用のプロセスを分けた。認証後にシェルが自分自身を exec で置き換えるため、login が監視する PID はそのまま保たれる。
+[util-linux login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c#L1090-L1178) は子の終了を待って PAM を閉じる。[greetd の worker](https://github.com/kennylevinsen/greetd/blob/9cba565136c05c553374ca1466a17e0886107386/greetd/src/session/worker.rs#L232-L322) のように、セッション全体を待つプロセスと対話用のプロセスを分けた。認証後の login が bcon をログインシェルとして直接起動し、その終了を待つ。
 
 ```text
 bcon@tty2 (root)
 └─ /bin/login (PAM)
-   └─ bcon --session-shell (ユーザー、ログイン用 pts/0)
+   └─ -bcon (ユーザー、ログイン用 pts/0)
       ├─ -bash (pts/1)
       ├─ -bash (pts/2)
       └─ -bash (pts/3)
@@ -131,11 +135,15 @@ bcon@tty2 (root)
 - 監督プロセスは SIGCHLD と各ペインの切断を待つ。最初のシェルを閉じても他のペインがあれば残り、最後のペインでサービスがログイン PTY を解放する。明示的なセッション停止や監督プロセスの終了で全ペインを片付ける。再ログインでは新しい接続先と PTY を用意する。
 - 前面 VT の入力を最大毎秒1回通知し、監督プロセスが本人のログイン PTY の atime を更新する。元の PTY へのメッセージは制御文字を除いた短い通知として表示する。アプリの入力やエスケープシーケンスとして扱わない。
 
-### KVM の比較
+### 自動選択の KVM 検証
+
+同じ Debian 13.8 ゲストで標準の login 2.41.5 と、別の使い捨て VM に Debian の login 2.42.4 の実行ファイルだけを入れた場合を比較した。前者の分割先は独立 scope で CanPowerOff は challenge。後者では最初のペイン、右分割、追加タブ、最初のペインを閉じた後の右分割のすべてで session-3.scope、seat0、yes、SHELL=/bin/bash を確認した。ログインファイルを変更しない電源試験では右分割だけを残し、sudo なしの systemctl poweroff で約2.2秒後に VM が終了した。登録シェルを /bin/dash にした別 VM でも、分割先が同じログインに残り、最後の exit で終了した。記録は work/tty5 の old、auto、power、dash。console-session もログインファイルを編集せずに実行する。
+
+### 監督プロセスの試作時の比較
 
 Debian 13.8、Linux 6.12.121、systemd 257.13、Bash、Standard VGA 16 MiB、1920×1080。観測用 SSH を切ってから各シェル自身で調べた。実行記録は work/tty4 の last-session、last-idle、last-power、admin、last-detach、ctrl-tty、ctrl-final に保存した。
 
-| 条件 | 既定のサービス | 共有を有効にしたサービス |
+| 条件 | 独立ログイン | 共有ログイン |
 |---|---|---|
 | 主・分割・タブの scope | 3個 | すべて session-3.scope、seat0、VT2。シェルの制御端末とプロセスグループは個別 |
 | 各ペインの CanPowerOff | yes、challenge、challenge | すべて yes。主ペインを閉じた後も右で yes |
@@ -148,4 +156,4 @@ Debian 13.8、Linux 6.12.121、systemd 257.13、Bash、Standard VGA 16 MiB、192
 - work/tty4/clip3 で、UID 1000 の分割先から OSC 52 に設定した paste-test を Ctrl+V 後に読み取った。管理者によるセッション終了後、同じサービスで UID 1001 にログインすると、同じ操作への応答は空だった。
 - tests/automation/qemu/test console-session で実際の scope、独立した PTY、ジョブ制御、最初のペインを閉じた後の画像・クリップボード・スクリーンショット、再ログインと管理者によるセッション終了を検査する。
 
-残る確認対象は別ディストリビューションの login と PAM 構成、Bash 以外のログインファイル、各種 IME のユーザー交代、外部監査システムでの記録、実機のマルチシート。ログインファイル内の処理が複数回実行され得るため、共有の判定は先頭に置く。
+残る確認対象は別ディストリビューションの login と PAM 構成、Zsh と Fish のサービス起動、各種 IME のユーザー交代、外部監査システムでの記録、実機のマルチシート。
