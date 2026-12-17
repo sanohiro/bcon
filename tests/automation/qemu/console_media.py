@@ -187,9 +187,17 @@ END""")
         assert second.isalnum()
         check_shared_shells(guest, second)
         guest.key("ctrl", "shift", "ret")
-        time.sleep(.7)
+        guest.shell("sudo tee /etc/bcon/new.toml >/dev/null && "
+                    "sudo mv /etc/bcon/new.toml /etc/bcon/config.toml",
+                    b"[terminal]\nime = true\n")
+        def input_methods():
+            return set(guest.shell("pgrep -u tester -x fcitx5 || true").split())
+        wait_for("service input method", input_methods, 10)
+        previous_ime = input_methods()
+        assert previous_ime
         guest.shell(f"sudo loginctl terminate-session {second}")
         wait_for("administrator logout", lambda: not active_session() and prompt(), 12)
+        wait_for("private input method shutdown", lambda: previous_ime.isdisjoint(input_methods()), 2)
         assert not guest.shell("pgrep -u tester -f '^-bcon$' || true").strip()
         print("PASS administrative logout closes the shared session", flush=True)
     for key in ("w", "q"):

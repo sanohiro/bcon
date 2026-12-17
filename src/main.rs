@@ -3134,6 +3134,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 toast_notifications.clear();
                 pending_close = None;
                 ime_states.clear();
+                // A quick relogin (even by the same UID) must get a fresh
+                // input method. Drop the private launchers and discard any
+                // in-flight connection without blocking the login prompt.
+                ime_buses.clear();
+                pending_ime = None;
                 ctrl_pressed = false;
                 shift_pressed = false;
                 input_since = latency::monotonic_usec().unwrap_or(0);
