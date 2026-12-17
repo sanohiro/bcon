@@ -121,10 +121,13 @@ fn login_command() -> Command {
 
 fn interactive_login(env: &[(&str, &str)]) -> (Command, Option<std::os::unix::net::UnixListener>) {
     // Re-exec outside pre_exec so the parent can render and service the VT.
-    // SELinux packages transition directly from bcon_t to local_login_t.
-    if env.contains(&("XDG_SEAT", "seat0"))
-        && matches!(std::path::Path::new("/sys/fs/selinux/enforce").try_exists(), Ok(false))
-    {
+    // The RPM service uses a dedicated SELinux entry point instead.
+    if !env.contains(&("XDG_SEAT", "seat0")) {
+        return (login_command(), None);
+    }
+    // A confined service may be unable to stat selinuxfs. Only a definite
+    // absence permits the generic prompt and shared-shell path.
+    if matches!(std::path::Path::new("/sys/fs/selinux/enforce").try_exists(), Ok(false)) {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg("--console-prompt");
         let mut cmd = login_environment(cmd);
@@ -132,6 +135,16 @@ fn interactive_login(env: &[(&str, &str)]) -> (Command, Option<std::os::unix::ne
             session::listen(&mut cmd).inspect_err(|e| log::warn!("Shared login unavailable: {e}")).ok()
         } else { None };
         return (cmd, listener);
+    }
+    // Only the verified primary console can claim a seat. Older RPMs
+    // without the entry point keep their original direct login path.
+    const ENTRY: &str = "/usr/libexec/bcon-login";
+    if std::path::Path::new(ENTRY).is_file() {
+        if let Some(vt) = crate::drm::device::stdin_vt() {
+            let mut cmd = Command::new(ENTRY);
+            cmd.arg(vt.to_string());
+            return (login_environment(cmd), None);
+        }
     }
     (login_command(), None)
 }

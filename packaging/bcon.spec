@@ -10,6 +10,7 @@ License: MIT
 URL: https://github.com/sanohiro/bcon
 Source0: bcon-linux-%{_target_cpu}.tar.gz
 Source1: bcon.cil
+Source2: bcon-login-%{_target_cpu}
 Requires(post): policycoreutils
 Requires(postun): policycoreutils
 Requires: systemd, polkit, fontconfig, xkeyboard-config
@@ -35,6 +36,7 @@ sed -i '/^CapabilityBoundingSet=/s/$/ CAP_DAC_READ_SEARCH/' bcon@.service
 sed -i '/^Environment=BCON_LOGIN_CONSOLE=1/a CacheDirectory=bcon\nCacheDirectoryMode=0700\nEnvironment=MESA_SHADER_CACHE_DIR=/var/cache/bcon' bcon@.service
 
 %install
+install -Dm700 %{SOURCE2} %{buildroot}/usr/libexec/bcon-login
 install -Dm644 %{SOURCE1} %{buildroot}/usr/share/selinux/packages/bcon.cil
 install -Dm755 bcon %{buildroot}/usr/bin/bcon
 install -Dm755 bcon-session %{buildroot}/usr/bin/bcon-session
@@ -44,7 +46,7 @@ install -Dm644 bcon.desktop %{buildroot}/usr/share/xsessions/bcon.desktop
 %post
 if [ -d /etc/selinux/targeted ]; then
     /usr/sbin/semodule -s targeted -X 200 -i /usr/share/selinux/packages/bcon.cil || exit 1
-    /usr/sbin/restorecon /usr/bin/bcon || exit 1
+    /usr/sbin/restorecon /usr/bin/bcon /usr/libexec/bcon-login || exit 1
     if [ -d /var/cache/bcon ]; then /usr/sbin/restorecon -R /var/cache/bcon || exit 1; fi
 fi
 systemctl daemon-reload >/dev/null 2>&1 || :
@@ -57,6 +59,7 @@ fi
 systemctl daemon-reload >/dev/null 2>&1 || :
 
 %files
+/usr/libexec/bcon-login
 /usr/share/selinux/packages/bcon.cil
 %license LICENSE
 %doc README.md
