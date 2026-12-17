@@ -20,23 +20,63 @@ def transmit(path, *, width=1, probe=False, medium="s"):
         source = "/" + path.name if probe else path.name
     name = base64.b64encode(os.fsencode(source)).decode()
     request = f"\033_G{params},i={image_id};{name}\033\\"
+    reply = exchange(request, b"\033\\")
+    prefix = f"\033_Gi={image_id};".encode()
+    if not reply.startswith(prefix):
+        raise RuntimeError(f"unexpected reply {reply!r}")
+    return reply == prefix + b"OK\033\\"
+
+
+def exchange(request, terminator):
     sys.stdout.write(request)
     sys.stdout.flush()
     fd = sys.stdin.fileno()
     end = time.monotonic() + 3
     reply = bytearray()
-    while not reply.endswith(b"\033\\"):
+    while not reply.endswith(terminator):
         remaining = end - time.monotonic()
         if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
-            raise TimeoutError(f"no Kitty reply for {path.name}")
+            raise TimeoutError(f"incomplete Kitty reply {reply!r}")
         chunk = os.read(fd, 1024)
         if not chunk:
             raise EOFError("terminal closed before the Kitty reply")
         reply.extend(chunk)
-    prefix = f"\033_Gi={image_id};".encode()
-    if not reply.startswith(prefix):
-        raise RuntimeError(f"unexpected reply {reply!r}")
-    return reply == prefix + b"OK\033\\"
+    return reply
+
+
+def check_queries():
+    # icat batches medium probes before DA1. Clients stop reading at DA1.
+    import zlib
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp, tempfile.NamedTemporaryFile(
+        dir="/dev/shm", delete=False
+    ) as shared:
+        path = Path(shared.name)
+        image = Path(temp) / "tty-graphics-protocol-probe"
+        image.write_bytes(b"RGB")
+        shared.write(b"RGB")
+        shared.flush()
+        name = os.fsencode(image)
+        shm = os.fsencode("/" + path.name)
+        requests = [
+            ("t=d", b"RGB"),
+            ("t=d,o=z", zlib.compress(b"RGB")),
+            ("t=f,S=3", name),
+            (f"t=t,S={len(name)}", name),
+            (f"t=s,S={len(shm)}", shm),
+        ]
+        batch = "".join(
+            f"\033_Ga=q,i={i},s=1,v=1,f=24,{params};{base64.b64encode(data).decode()}\033\\"
+            for i, (params, data) in enumerate(requests, 1)
+        )
+        try:
+            reply = exchange(batch + "\033_Ga=q,i=6,e=T,U=1,C=1\033\\\033[c", b"c")
+            expected = b"".join(f"\033_Gi={i};OK\033\\".encode() for i in range(1, 6))
+            expected += b"\033_Gi=6,e=T,U=1,C=1;OK\033\\\033[?62;4;22c"
+            if reply != expected or path.exists() or image.exists():
+                raise RuntimeError(f"unexpected Kitty query results or cleanup {reply!r}")
+        finally:
+            path.unlink(missing_ok=True)
 
 
 def main():
@@ -56,6 +96,7 @@ def main():
                 raise RuntimeError("casty PNG probe was rejected or not removed")
         finally:
             path.unlink(missing_ok=True)
+        check_queries()
         with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as f:
             path = Path(f.name)
             f.write(b"RGB")
@@ -68,6 +109,16 @@ def main():
                 raise RuntimeError("valid image was rejected or not removed")
             if transmit(path):
                 raise RuntimeError("missing object was accepted")
+        finally:
+            path.unlink(missing_ok=True)
+        # A sender may reserve a larger buffer than the current frame.
+        with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as f:
+            path = Path(f.name)
+            f.write(b"RGB")
+            f.truncate(4096)
+        try:
+            if not transmit(path) or path.exists():
+                raise RuntimeError("padded shared frame rejected or not removed")
         finally:
             path.unlink(missing_ok=True)
         with tempfile.TemporaryDirectory(dir=Path.home()) as home:

@@ -210,7 +210,7 @@ pub enum KittyAction {
 
 impl Default for KittyAction {
     fn default() -> Self {
-        KittyAction::TransmitAndDisplay
+        KittyAction::Transmit
     }
 }
 
@@ -248,6 +248,8 @@ pub enum KittyTransmission {
     SharedMemory,
     /// Temporary file (t=t)
     TempFile,
+    /// An unrecognized t value must not fall back to direct transfer.
+    Unsupported,
 }
 
 impl Default for KittyTransmission {
@@ -601,7 +603,7 @@ impl KittyDecoder {
                             "f" => KittyTransmission::File,
                             "s" => KittyTransmission::SharedMemory,
                             "t" => KittyTransmission::TempFile,
-                            _ => KittyTransmission::Direct,
+                            _ => KittyTransmission::Unsupported,
                         };
                     }
                     "i" => {
@@ -724,6 +726,9 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let mut params = self.params;
+        if params.transmission == KittyTransmission::Unsupported {
+            return Err("EINVAL:unsupported transmission medium".into());
+        }
         if params.format == KittyFormat::Unsupported {
             return Err("EINVAL:unsupported format".into());
         }
@@ -790,6 +795,20 @@ impl KittyDecoder {
         let (width, height, rgba) = if params.transmission == KittyTransmission::Direct {
             decode_payload(&params, raw_data)?
         } else {
+            // kitten icat sets S to the name length in its 1x1 RGB capability
+            // probes. Read the whole object and still require exactly three
+            // bytes. Never reinterpret a range on a real image transfer.
+            if params.action == KittyAction::Query
+                && matches!(params.transmission, KittyTransmission::TempFile | KittyTransmission::SharedMemory)
+                && params.format == KittyFormat::Rgb
+                && (params.width, params.height) == (1, 1)
+                && params.compression.is_none()
+                && params.data_offset == 0
+                && params.data_size as usize == raw_data.len()
+                && params.data_size > 3
+            {
+                params.data_size = 0;
+            }
             load_data_from_transmission(&params, raw_data, allow_remote, spare, read_session)
                 .map_err(|e| {
                     warn!("Kitty: failed to read image data: {}", e);
@@ -896,22 +915,40 @@ pub(super) fn image_range(metadata: &std::fs::Metadata, params: &KittyParams) ->
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_DATA_SIZE as u64 {
         return Err("expected a regular image file within the size limit".into());
     }
-    let range = select_range(metadata.len() as usize, params.data_offset, params.data_size)?;
+    let mut range = select_range(metadata.len() as usize, params.data_offset, params.data_size)?;
     if params.compression.is_none() {
-        validate_pixel_size(params, range.len())?;
+        if let Some(bytes) = pixel_bytes(params)? {
+            // A shared buffer may have spare capacity (e.g. terminal-code).
+            // Without S, read just the raw frame. Queries and explicit ranges
+            // still require an exact match before authorizing cleanup.
+            if params.transmission == KittyTransmission::SharedMemory
+                && params.data_size == 0
+                && params.action != KittyAction::Query
+                && range.len() > bytes
+            {
+                range.end = range.start + bytes;
+            }
+            if range.len() != bytes {
+                return Err("image size does not match pixel layout".into());
+            }
+        }
     }
     Ok(range)
 }
 
-fn validate_pixel_size(params: &KittyParams, size: usize) -> Result<(), String> {
+fn pixel_bytes(params: &KittyParams) -> Result<Option<usize>, String> {
     let channels = match params.format {
         KittyFormat::Rgb => 3,
         KittyFormat::Rgba => 4,
         KittyFormat::Indexed => 1,
         KittyFormat::IndexedAlpha => 2,
-        KittyFormat::Png | KittyFormat::Unsupported => return Ok(()),
+        KittyFormat::Png | KittyFormat::Unsupported => return Ok(None),
     };
-    if size != rgba_size(params.width, params.height)? / 4 * channels {
+    Ok(Some(rgba_size(params.width, params.height)? / 4 * channels))
+}
+
+fn validate_pixel_size(params: &KittyParams, size: usize) -> Result<(), String> {
+    if pixel_bytes(params)?.is_some_and(|bytes| size != bytes) {
         return Err("image size does not match pixel layout".into());
     }
     Ok(())
@@ -936,9 +973,13 @@ pub(super) fn decode_payload(params: &KittyParams, mut data: Vec<u8>) -> Result<
             MAX_IMAGE_DATA_SIZE
         };
         data = decompress_zlib(&data, limit)?;
-        if params.transmission != KittyTransmission::Direct {
-            validate_pixel_size(params, data.len())?;
-        }
+    }
+    // Do not acknowledge a truncated probe just because the regular video
+    // path tolerates and pads partial frames.
+    if params.action == KittyAction::Query
+        || (params.compression.is_some() && params.transmission != KittyTransmission::Direct)
+    {
+        validate_pixel_size(params, data.len())?;
     }
     decode_image_data(params, data)
 }
@@ -963,7 +1004,7 @@ fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, V
             }
             Ok((w, h, data))
         }
-        KittyFormat::Png => decode_png(&data),
+        KittyFormat::Png => decode_png(data),
         KittyFormat::Rgb => {
             let w = params.width;
             let h = params.height;
@@ -1030,62 +1071,43 @@ fn append_lenient(input: &[u8], output: &mut Vec<u8>, room: usize) -> bool {
 /// Recalculate PNG chunk CRCs for compatibility with non-conforming PNGs.
 /// Many image generators produce PNGs with incorrect CRCs; real terminals
 /// (Kitty, etc.) silently accept them. We do the same by fixing CRCs before decode.
-fn fix_png_checksums(data: &[u8]) -> Vec<u8> {
-    const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    if data.len() < 12 || data[..8] != PNG_SIG {
-        return data.to_vec();
+fn fix_png_checksums(data: &mut Vec<u8>) {
+    if data.len() < 12 || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return;
     }
 
-    let mut fixed = Vec::with_capacity(data.len());
-    fixed.extend_from_slice(&data[..8]); // PNG signature
+    // The decoder owns the encoded bytes. Only the four checksum bytes
+    // need changing, even for a multi-megabyte IDAT chunk.
     let mut any_fixed = false;
-
     let mut pos = 8;
-    while pos + 12 <= data.len() {
-        let chunk_len =
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        if pos + 12 + chunk_len > data.len() {
-            fixed.extend_from_slice(&data[pos..]);
-            return fixed;
+    while data.len() - pos >= 12 {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        if len > data.len() - pos - 12 {
+            return;
         }
-
-        // Copy length + type + data
-        fixed.extend_from_slice(&data[pos..pos + 8 + chunk_len]);
-
-        // Recalculate CRC over type + data
+        let end = pos + 8 + len;
         let mut crc = flate2::Crc::new();
-        crc.update(&data[pos + 4..pos + 8 + chunk_len]);
-        let correct_crc = crc.sum();
-        fixed.extend_from_slice(&correct_crc.to_be_bytes());
-
-        // Check if CRC was wrong
-        let stored_crc = u32::from_be_bytes([
-            data[pos + 8 + chunk_len],
-            data[pos + 9 + chunk_len],
-            data[pos + 10 + chunk_len],
-            data[pos + 11 + chunk_len],
-        ]);
-        if stored_crc != correct_crc {
+        crc.update(&data[pos + 4..end]);
+        let checksum = crc.sum().to_be_bytes();
+        if data[end..end + 4] != checksum {
+            data[end..end + 4].copy_from_slice(&checksum);
             any_fixed = true;
         }
-
-        pos += 12 + chunk_len;
+        pos = end + 4;
     }
-
     if any_fixed {
         trace!("Kitty: fixed PNG chunk CRCs");
     }
-
-    fixed
+    // Preserve the previous decoder's handling of short trailing fragments.
+    data.truncate(pos);
 }
 
 /// PNG decode
-fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png(mut data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
     use image::io::Reader as ImageReader;
     use std::io::Cursor;
 
-    // Fix CRCs for compatibility with non-conforming PNGs
-    let data = fix_png_checksums(data);
+    fix_png_checksums(&mut data);
 
     let reader = ImageReader::new(Cursor::new(&data))
         .with_guessed_format()
@@ -1103,6 +1125,9 @@ fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .decode()
         .map_err(|e| format!("PNG decode error: {}", e))?;
 
+    // RGB conversion can allocate another full frame. Release the encoded
+    // chunks before that allocation.
+    drop(data);
     let rgba = img.into_rgba8();
     let width = rgba.width();
     let height = rgba.height();
@@ -1474,6 +1499,29 @@ fn feature_supported(action: char, key: &str, value: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn png_crc_repair_keeps_the_input_allocation_and_pixels() {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        let rgba = [10, 20, 30, 40, 50, 60, 70, 80];
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, 2, 1, image::ColorType::Rgba8)
+            .unwrap();
+        let original = png.clone();
+        png[29] ^= 1; // IHDR checksum
+        *png.last_mut().unwrap() ^= 1; // IEND checksum
+        let address = png.as_ptr();
+        fix_png_checksums(&mut png);
+        assert_eq!(png.as_ptr(), address);
+        assert_eq!(png, original);
+        assert_eq!(decode_png(png).unwrap(), (2, 1, rgba.to_vec()));
+        let mut invalid = b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffIDAT1234".to_vec();
+        let before = invalid.clone();
+        fix_png_checksums(&mut invalid);
+        assert_eq!(invalid, before);
+        assert!(decode_png(invalid).is_err());
+    }
+
     fn b64_encode(data: &[u8]) -> String {
         const TBL: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1825,6 +1873,27 @@ mod tests {
 
 
     #[test]
+    fn shared_frames_can_have_unused_capacity_but_not_missing_pixels() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(16).unwrap();
+        let meta = file.metadata().unwrap();
+        let mut p = KittyParams {
+            transmission: KittyTransmission::SharedMemory,
+            format: KittyFormat::Rgba, width: 2, height: 1, data_offset: 3,
+            ..Default::default()
+        };
+        assert_eq!(image_range(&meta, &p).unwrap(), 3..11);
+        p.data_offset = 9;
+        assert!(image_range(&meta, &p).is_err());
+        p.data_offset = 0;
+        p.data_size = 16;
+        assert!(image_range(&meta, &p).is_err());
+        p.data_size = 0;
+        p.action = KittyAction::Query;
+        assert!(image_range(&meta, &p).is_err());
+    }
+
+    #[test]
     fn file_ranges_validate_pixels_and_read_only_the_selected_bytes() {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
@@ -1935,6 +2004,28 @@ mod tests {
             panic!("shared memory reached the session without permission")
         });
         assert!(matches!(result, Err(e) if e == FILE_READ_ERROR));
+    }
+
+    #[test]
+    fn icat_name_length_is_only_accepted_for_complete_rgb_probes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let name = file.path().as_os_str().as_encoded_bytes();
+        let decode = |action: char, size: usize| {
+            let mut decoder = KittyDecoder::new();
+            let cmd = format!("a={action},t=t,f=24,s=1,v=1,S={size};{}", b64_encode(name));
+            decoder.process(cmd.as_bytes());
+            decoder.finish(1, true, Vec::new(), |_, _, params, _| {
+                decode_payload(params, read_regular_image(file.as_file(), params)?)
+            })
+        };
+        file.as_file().set_len(3).unwrap();
+        assert!(decode('q', name.len()).is_ok());
+        assert!(decode('q', name.len() + 1).is_err());
+        assert!(decode('t', name.len()).is_err());
+        for len in [2, 4] {
+            file.as_file().set_len(len).unwrap();
+            assert!(decode('q', name.len()).is_err());
+        }
     }
 
     #[test]

@@ -2104,7 +2104,7 @@ impl Terminal {
                 height,
                 self.cell_width,
                 self.cell_height,
-                spec.no_cursor_move,
+                if spec.no_cursor_move { grid::ImageCursor::Stay } else { grid::ImageCursor::Right },
                 spec.cols,
                 spec.rows,
                 spec.z,
@@ -2179,12 +2179,12 @@ impl Terminal {
         self.grid.image_placements.retain(|p| {
             !p.is_virtual || (self.images.contains(p.id) && (p.id != id || p.placement_id != placement_id))
         });
-        let placement = grid::ImagePlacement {
+        let mut placement = grid::ImagePlacement {
             id,
             row: 0,
             col: 0,
-            width_cells: cols.max(1) as usize,
-            height_cells: rows.max(1) as usize,
+            width_cells: 0,
+            height_cells: 0,
             pixel_width: image.width,
             pixel_height: image.height,
             overlay: false,
@@ -2204,6 +2204,10 @@ impl Terminal {
             rel_h: 0,
             rel_v: 0,
         };
+        // A virtual placement can omit either or both cell dimensions.
+        // Use the same pixel-to-cell sizing as an ordinary placement.
+        (placement.width_cells, placement.height_cells) =
+            placement.cells(self.cell_width, self.cell_height);
         self.grid.push_placement(placement);
         self.grid.mark_images_dirty();
     }
@@ -4022,6 +4026,41 @@ mod animation_tests {
     }
 
     #[test]
+    fn implicit_transmit_waits_for_the_placement() {
+        // textual-image omits a=, then places the image using Unicode cells.
+        let mut t = Terminal::new(8, 4).unwrap();
+        feed_output(&mut t, b"\x1b_Gi=31,s=1,v=1,f=24,q=2;/wAA\x1b\\");
+        assert!(t.images.contains(31));
+        assert!(t.grid.image_placements.is_empty());
+        feed_output(&mut t, b"\x1b_Ga=p,i=31,U=1,c=1,r=1,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert!(t.grid.image_placements[0].is_virtual);
+        assert_eq!((t.grid.cursor_col, t.grid.cursor_row), (0, 0));
+    }
+
+    #[test]
+    fn virtual_placements_infer_missing_cell_dimensions() {
+        let mut term = Terminal::new(20, 10).unwrap();
+        term.set_cell_size(10, 20);
+        // Yazi transmits a virtual image without c or r, then prints tiles.
+        let rgb = "AAAA".repeat(31 * 21);
+        let command = format!("\x1b_Ga=T,U=1,i=42,f=24,s=31,v=21,q=2;{rgb}\x1b\\");
+        feed_output(&mut term, command.as_bytes());
+        let size = |term: &Terminal| {
+            let p = &term.grid.image_placements[0];
+            (p.width_cells, p.height_cells)
+        };
+        assert_eq!(size(&term), (4, 2));
+        term.set_cell_size(8, 10);
+        assert_eq!(size(&term), (4, 3));
+        feed_output(&mut term, b"\x1b_Ga=p,U=1,i=42,c=8,q=2;\x1b\\");
+        assert_eq!(size(&term), (8, 5));
+        feed_output(&mut term, b"\x1b_Ga=p,U=1,i=42,r=2,q=2;\x1b\\");
+        assert_eq!(size(&term), (4, 2));
+        assert_eq!((term.grid.cursor_col, term.grid.cursor_row), (0, 0));
+    }
+
+    #[test]
     fn virtual_placements_survive_screen_updates_until_deleted_by_id() {
         for commands in [
             "\x1b_Ga=T,U=1,i=42,p=7,c=4,r=2,f=24,s=1,v=1,q=2;/wAA\x1b\\",
@@ -4593,9 +4632,22 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn sixel_can_follow_kitty_on_the_same_row() {
+        let mut t = term(20, 12, b"\x1b_Ga=T,i=4,f=24,s=1,v=1,r=2,c=2,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        for (w, h, text_row) in [(8, 16, 3), (4, 8, 5), (8, 16, 3)] {
+            t.resize_with_cells(20, 12, w, h);
+            let images = &t.grid.image_placements;
+            assert_eq!((images[0].row, images[0].col), (0, 0));
+            assert_eq!((images[1].row, images[1].col), (1, 2));
+            assert!(row_text(&t, text_row).starts_with("after"));
+        }
+    }
+
+    #[test]
     fn font_changes_reflow_both_image_formats_without_drift() {
         let mut t = term(20, 12, b"abcdefghij\r\n\x1b_Ga=T,i=4,f=24,s=1,v=1,r=2,c=2,q=2;/wAA\x1b\\");
-        feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
+        feed(&mut t, b"\r\n\x1bP0;1q\"1;1;16;32#1~\x1b\\after");
         for _ in 0..3 {
             t.resize_with_cells(8, 16, 4, 8);
             let images = &t.grid.image_placements;
@@ -5234,6 +5286,21 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn kitty_probes_validate_the_medium_and_layout_without_replacing_images() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=31,s=1,v=1,f=24,q=2;/wAA\x1b\\");
+        for params in ["t=x,f=24", "t=d,f=32", "t=d,f=24,o=x"] {
+            feed(&mut t, format!("\x1b_Gi=31,s=1,v=1,a=q,{params};AAAA\x1b\\").as_bytes());
+            let response = replies(&t);
+            assert_eq!(response.len(), 1);
+            assert!(response[0].starts_with("\x1b_Gi=31;EINVAL"), "{params}: {response:?}");
+        }
+        feed(&mut t, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert_eq!(replies(&t), ["\x1b_Gi=31;OK\x1b\\"]);
+        assert_eq!(t.images.get(31).unwrap().data, [255, 0, 0, 255]);
+        assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
     fn feature_queries_echo_supported_keys() {
         let mut t = term(8, 4, b"\x1b_Ga=q,i=31,e=T,U=1,C=1,f=8,z=-5\x1b\\");
         assert_eq!(replies(&t), ["\x1b_Gi=31,e=T,U=1,C=1,f=8,z=-5;OK\x1b\\"]);
@@ -5505,6 +5572,22 @@ mod review_regression_tests {
         assert_eq!(tile(3, 3), None);
     }
 
+
+    #[test]
+    fn kitty_cursor_ends_beside_the_last_row_unless_it_wraps() {
+        let mut t = term(10, 6, b"\x1b[5;3H");
+        feed(&mut t, b"\x1b_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;/wAA\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (5, 5));
+        assert_eq!(t.grid.scrollback_total(), 0);
+        feed(&mut t, b"x");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        feed(&mut t, b"\x1b[5;8H\x1b_Ga=T,f=24,s=1,v=1,c=3,r=2,q=2;/wAA\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (5, 0));
+        assert_eq!(t.grid.scrollback_total(), 1);
+        feed(&mut t, b"\x1b_Ga=T,f=24,s=1,v=1,c=3,r=2,C=1,q=2;/wAA\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (5, 0));
+        assert_eq!(t.grid.scrollback_total(), 1);
+    }
 
     #[test]
     fn sixel_display_mode_and_cursor_right() {

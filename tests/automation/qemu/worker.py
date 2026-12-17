@@ -170,6 +170,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                         "new-session", "echo west; cat", ";",
                         "split-window", "-h", "echo east; cat"], check=True)
         return
+    elif case == "fetch-kitty":
+        # Without explicit dimensions fastfetch queries the cursor position
+        # to find the first text column after the image.
+        subprocess.run(["fastfetch", "--structure", "OS:Kernel", "--kitty-direct",
+                        str(Path("colors.png").resolve())], check=True)
     elif case == "fetch-logo":
         # Use a pre-encoded Sixel logo so this check needs no ImageMagick.
         with open("logo.six", "wb") as logo:
@@ -302,6 +307,16 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         # Remove the placement without clearing or rewriting the surrounding text.
         display("\033_Ga=d,d=A,q=2;\033\\")
         input()
+        # Yazi's Unicode Kitty driver leaves both cell counts implicit.
+        pixels = (b"\xff\x00\x00" * 30 + b"\x00\x00\xff" * 30) * 40
+        display("\033_Ga=T,U=1,i=42,f=24,s=60,v=40,q=2;" + base64.b64encode(pixels).decode() + "\033\\")
+        marks = "\u0305\u030d\u030e\u0310\u0312\u033d"
+        for row in range(2):
+            display(f"\033[{row + 1};1H\033[38;2;0;0;42m" + "".join(
+                "\U0010eeee" + marks[row] + col for col in marks))
+        display("\033[0m\033[8;1H")
+        input()
+        display("\033_Ga=d,d=I,i=42,q=2;\033\\")
     if case == "alternate":
         display("\033[?1049l")
         input()

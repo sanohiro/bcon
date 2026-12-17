@@ -796,12 +796,13 @@ def exercise(g, name, layout, result):
     return "pass" if ok else "difference"
 
 
-def memory_kib(g):
+def memory_kib(g, *, pid=None):
     """Split resident pages by mapping for repeated workload diagnostics."""
     totals = {}
     # The main heap is only part of anonymous memory. Secondary arenas,
     # thread stacks and private mappings can all grow independently.
-    snapshot = g.shell(r"""pid=$(cat terminal.pid)
+    target = "$(cat terminal.pid)" if pid is None else int(pid)
+    snapshot = g.shell(f"pid={target}\n" + r"""
 cat /proc/$pid/smaps_rollup
 awk -v exe="$(readlink /proc/$pid/exe)" '
     /^[0-9a-f]+-/ {

@@ -99,12 +99,21 @@ scanout will exercise the GL fallback.
 ## Shared memory after console login
 
 Log in as a regular user on a bcon VT with the default settings and run
-`python3 tests/automation/kitty-shm-login.py`. It checks casty's PNG probe,
+`python3 tests/automation/kitty-shm-login.py`. It checks a batch of inline, zlib, file, temporary file, shared memory and feature queries before DA1, casty's PNG probe,
 invalid size rejection, successful RGB transfer, files and symlinks, temporary
 file cleanup and a missing object. To test ownership, pass the path to a
 disposable, readable three-byte file in `/dev/shm` owned by another user.
 An optional second path can point to a root-only three-byte fixture.
 A successful test leaves both files intact. Remove them afterwards.
+
+Run `tests/automation/qemu/test media-soak --cycles 10` for repeated
+mpv and casty interactions in a single release build on KVM. Each cycle
+checks video stepping, still image changes, browser form submission,
+history and return to a clean console. The VM directory contains
+`memory.jsonl` with bcon RSS, PSS, per-mapping totals, peak RSS in KiB
+and file descriptor counts during use and after exit. Screenshots show
+the last cycle. Compare the trend after warm-up since memory retained by
+the allocator or graphics driver can outlive individual applications.
 
 Run `tests/automation/qemu/test console-media` to test the supplied
 `bcon@tty2` service in a disposable Debian guest without a system config.
@@ -330,7 +339,8 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `kitty-shm` | Run the login probe, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
-| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts. |
+| `fetch-kitty` (opt-in) | Run `tests/automation/qemu/test --only fetch-kitty` to check the PNG logo and adjacent Debian text after Fastfetch queries the cursor position. |
 | `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
 | `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, check the dividers, run commands in both sides of a split and close the right pane. |
 | `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions, their seam and the empty margins. |

@@ -394,7 +394,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             term.images.insert(TerminalImage::new(id, size, size, data));
             if id == 6 {
                 // As after a PTY read, only the live ID remains dirty.
-                term.grid.place_image(id, 0, size, size, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                term.grid.place_image(id, 0, size, size, 10, 20, crate::terminal::grid::ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
                 term.dirty_image_ids.insert(id);
                 renderer.stage_replacement(&gl, 2, &mut term);
                 assert!(term.dirty_image_ids.contains(&id), "cross-pane reuse");
