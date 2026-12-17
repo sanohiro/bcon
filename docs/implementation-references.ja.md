@@ -8,6 +8,7 @@
 
 | 症状 | 最初に見るもの | 次に読む箇所 |
 |---|---|---|
+| 復帰すると画面だけ黒い | 前面 VT、libseat 通知、BOOTTIME と MONOTONIC の差、suspend_stats、入力前の画面 | [スリープ復帰の検証と参照先](tty-reliability.ja.md) |
 | 電源操作が追加認証を要求する | 操作したシェル自身の TTY、Seat、VTNr、Active、同一 UID の別セッション | 下記の login → PAM → logind → polkit |
 | 操作中に端末が終了する | journal の `is idle, stopping`、TTY と PTY の atime、`IdleHint` | 01・02 のセッション単位 |
 | 電源操作が許可された後に終了が遅い | 停止ジョブ、対象 unit・scope、残ったプロセスと終了時刻 | `src/main.rs` の終了経路と `src/terminal/pty.rs` の reaper。認証とは別の調査 |

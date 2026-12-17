@@ -1,6 +1,18 @@
 # Agent Handoff
 
-## Console reliability and everyday use
+## TTY reliability and suspend
+
+Completed on `fix/console-reliability` after b4805b2. See the
+[TTY review](docs/tty-reliability.ja.md) for scope and hardware follow-up.
+KVM reproduced black rootless output with working PTY input after S3 and
+s2idle. The final `console-sleep` run passed active s2idle and S3 and a
+second guest's S3 on tty3. `console-media`, the 51 default cases, guest
+user/login/seat and 345 Rust tests passed (17 ignored). Local artifacts
+are under `work/tty` and `work/qemu/console-sleep-c_95it1n`. The guest
+could not hibernate. This work adds no screen locker or policy changes.
+No pending release.
+
+## Earlier console reliability and everyday use
 
 Implementation on `fix/console-reliability`, based on `983c19e` (PR #74).
 See the [decision log](docs/console-plan.ja.md#results) and

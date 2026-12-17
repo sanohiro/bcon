@@ -6,6 +6,8 @@
 
 ## コンソール動作と日常操作の改善
 
+[TTY の信頼性とスリープ復帰](tty-reliability.ja.md)に、ログインから終了までの責務、VT 切り替え、S3 と s2idle の実測、実機で残る試験を記録した。
+
 [12項目の実装計画と進捗](console-plan.ja.md)に、ログイン、アイドル判定、入力先、履歴、ペイン操作の設計と合格条件をまとめた。[参考実装と調査の手引き](implementation-references.ja.md)から、症状ごとに systemd-logind、agetty、kmscon、各端末の実装をたどれる。
 
 ## 速度の目標（暫定）

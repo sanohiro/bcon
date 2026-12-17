@@ -20,6 +20,7 @@ def check(guest):
     guest.shell("""set -e
 test ! -e /etc/bcon/config.toml
 sudo systemctl daemon-reload
+sudo systemd-analyze verify bcon@tty2.service
 sudo systemctl mask --runtime --now getty@tty2
 sudo chvt 2
 sudo systemctl start bcon@tty2""")
@@ -50,6 +51,10 @@ sudo systemctl start bcon@tty2""")
     guest.shell("sudo chvt 3")
     wait_for("inactive console", lambda: guest.shell(
         f"loginctl show-session {session} -p Active --value").strip() == "no", 10)
+    guest.shell("sudo systemctl kill --kill-whom=main --signal=USR1 bcon@tty2")
+    wait_for("stale acquire ignored", lambda: guest.shell(
+        "sudo journalctl -b -u bcon@tty2 | grep 'Ignoring VT acquire' || true").strip(), 5)
+    assert guest.shell("sudo fgconsole").strip() == "3"
     guest.shell("sudo chvt 2")
     wait_for("reactivated console", lambda: active_session() == session, 10)
     # logind updates ActiveSession before bcon finishes resuming libinput.
@@ -113,6 +118,18 @@ END""")
         return all(row.split()[0] != session for row in sessions.splitlines() if row.strip())
 
     wait_for("login session removal", session_removed, 10)
+    def prompt():
+        return guest.shell(f"pgrep -P {pid} -x login || true").strip()
+
+    wait_for("new login", prompt, 10)
+    for key in ("w", "q"):
+        previous = prompt()
+        guest.key("ctrl", "shift", key)
+        wait_for("new prompt on same service", lambda: prompt() not in ("", previous), 8)
+    assert guest.shell("systemctl show -p NRestarts --value bcon@tty2").strip() == "0"
+    guest.shell("sudo chvt 3 && sudo systemctl stop bcon@tty2", timeout=10)
+    assert guest.shell("sudo fgconsole").strip() == "3"
+    print("PASS last pane and tab close, service stop on inactive VT", flush=True)
     print("PASS seat0 login, VT switch and logout", flush=True)
     print("PASS Ctrl+V, OSC 52, shared RGB frames, recovery and helper shutdown", flush=True)
 

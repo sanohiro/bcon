@@ -113,7 +113,19 @@ VT switches and disappears on logout, checks Caps Lock LEDs on the original
 keyboard and a hotplugged USB keyboard, checks the image transfers and ownership
 boundaries above, saves a screenshot, requests an OSC 52 paste after Ctrl+V,
 verifies the pixels of two RGB frames and checks that a malformed reload
-keeps an explicit restriction. Logout must terminate the image helper.
+keeps an explicit restriction. Logout must terminate the image helper. The test also sends an out-of-date
+acquisition signal on another VT, closes the last pane and tab at the login
+prompt and stops the service from another VT.
+
+Run `tests/automation/qemu/test console-sleep` on a KVM host with the
+prepared Debian guest. This test suspends only the disposable guests. It
+uses Q35, Standard VGA with 16 MiB and a rootless login on tty2. It checks
+s2idle and ACPI S3 on the active console, then S3 on tty3 in a fresh VM.
+The test checks the guest kernel log, QMP suspension for S3, foreground
+VT, static pixels before input and exact key delivery. The center 10×10
+pixels can contain the software mouse pointer and are excluded. The
+s2idle case uses the guest RTC and an emulated ACPI power button. Inspect
+the serial log, bcon.log and PNGs in the printed artifact folder on failure.
 
 ## Headless QEMU regression tests
 
