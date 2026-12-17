@@ -3678,6 +3678,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let blind = output_retry.is_some() || display_request == Some(Request::Recover);
         let mut had_input = false;
+        let mut cursor_only = false;
         let queued = pending_input.len();
         if let Some(kb) = &mut evdev_keyboard {
             kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some(), || {
@@ -3816,6 +3817,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let ime_target = (current_active_pid, term.search_generation());
             let search = ime_target.1.is_some();
             if !pending_input.is_empty() {
+                // A hardware-only cursor move needs no terminal frame. Keep
+                // batching PTY bursts while the cursor moves independently.
+                cursor_only = !had_input && hw_cursor.is_some() && !pointer.selecting
+                    && !term.mouse_mode_enabled() && !notification_panel_open
+                    && pending_input.iter().all(|event| matches!(event,
+                        input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
                 had_input = true;
                 if let Some(state) = ime_states.get_mut(&ime_target) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
@@ -4567,22 +4574,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             continue;
                         }
-                        input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, lines, x, .. } => {
-                            if *lines == 0.0 { continue; }
+                        input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, x, stream, .. } => {
+                            let steps = pointer.wheel(None, *stream)
+                                .steps(input::ScrollAxis::Vertical, *notches, true);
+                            if *notches == 0.0 { continue; }
                             if (*x as f32) >= panel_x {
-                                // Scroll inside panel: navigate notifications
                                 let max_scroll = term.notifications.len().saturating_sub(1);
-                                if *lines < 0.0 {
-                                    // Scroll up (toward older)
-                                    notification_panel_scroll =
-                                        notification_panel_scroll.saturating_sub(1);
-                                } else {
-                                    // Scroll down (toward newer)
-                                    if notification_panel_scroll < max_scroll {
-                                        notification_panel_scroll += 1;
-                                    }
-                                }
-                                needs_redraw = true;
+                                let next = notification_panel_scroll.saturating_add_signed(steps as isize).min(max_scroll);
+                                needs_redraw |= next != notification_panel_scroll;
+                                notification_panel_scroll = next;
                             } else {
                                 // Scroll outside panel: close panel
                                 notification_panel_open = false;
@@ -4838,7 +4838,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let use_mouse_wheel = term.mouse_mode_enabled();
 
                         let amount = if use_mouse_wheel { *notches } else { *lines };
-                        let steps = pointer.wheel(target, *stream).steps(*axis, amount, use_mouse_wheel);
+                        let steps = pointer.wheel(Some(target), *stream).steps(*axis, amount, use_mouse_wheel);
                         if steps != 0 && use_mouse_wheel {
                             let pixel = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let button = match (axis, steps > 0) {
@@ -5131,7 +5131,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let scrolled = focused.grid.scrollback_total().saturating_sub(previous_scroll);
         let mut scroll_poll = None;
         let mut prefetch_scroll = false;
-        if visible_changed && !had_input && !awaiting_echo && scrolled > 0
+        if visible_changed && (!had_input || (cursor_only && hw_cursor.is_some()))
+            && !awaiting_echo && scrolled > 0
             && !focused.grid.frame_complete && !focused.is_synchronized_update()
             && focused.grid.image_placements.is_empty()
         {
