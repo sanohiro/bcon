@@ -2718,10 +2718,11 @@ impl Grid {
     pub(super) fn search_line(&self, index: usize, line: &mut String, columns: &mut Vec<(usize, usize)>) {
         let row = if index < self.scrollback.len() { &self.scrollback[index] }
                   else { &self.cells[index - self.scrollback.len()] };
-        line.clear();
-        columns.clear();
+        // Append so a query can span several physical rows.
         if let Some(cells) = row.cells.get() {
-            for (col, cell) in cells.iter().enumerate().filter(|(_, cell)| cell.width != 0) {
+            for (col, cell) in cells.iter().enumerate().filter(|(_, cell)| {
+                cell.width != 0 && !cell.attrs.contains(CellAttrs::WIDE_SPACER)
+            }) {
                 line.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
                 columns.resize(line.len(), (col, col + usize::from(cell.width)));
             }
@@ -2751,7 +2752,9 @@ impl Grid {
                 }
             }
         }
-        for &byte in &row.ascii[col..] {
+        let spacer = matches!(row.spans.last(), Some(Span::Styled { pen, .. })
+            if pen.attrs.contains(CellAttrs::WIDE_SPACER));
+        for &byte in &row.ascii[col..row.ascii.len() - usize::from(spacer)] {
             line.push(byte as char);
             columns.push((col, col + 1));
             col += 1;

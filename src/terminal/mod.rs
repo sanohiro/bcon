@@ -160,18 +160,6 @@ impl SearchState {
         self.current_match = 0;
     }
 
-    /// Build row_matches index from matches
-    fn build_row_index(&mut self) {
-        self.removed_matches = 0;
-        self.row_matches.clear();
-        for (idx, &(row, start, end)) in self.matches.iter().enumerate() {
-            self.row_matches
-                .entry(row)
-                .or_insert_with(|| Vec::with_capacity(4))
-                .push((start, end, idx));
-        }
-    }
-
     fn expire_before(&mut self, oldest: u64) {
         let evicted = oldest.saturating_sub(self.first_line);
         while let Some(&(row, _, _)) = self.matches.front() {
@@ -2667,24 +2655,21 @@ impl Terminal {
         for row in sr..=er {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
+            let line_start = result.len();
             for col in col_start..col_end {
                 let cell = self.line_cell(first_line + row, col);
-                if cell.width == 0 {
-                    continue; // Wide character continuation cell
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
+                    continue;
                 }
                 if !cell.grapheme.is_empty() {
                     result.push_str(&cell.grapheme);
                 }
             }
-            // Trim trailing whitespace, add newline
-            if row < er {
-                let trimmed = result.trim_end().len();
-                result.truncate(trimmed);
-                result.push('\n');
+            if row == er || !self.grid.line_wrapped(first_line + row) {
+                result.truncate(line_start + result[line_start..].trim_end().len());
+                if row < er { result.push('\n'); }
             }
         }
-        let trimmed = result.trim_end().len();
-        result.truncate(trimmed);
         result
     }
 
@@ -2736,41 +2721,29 @@ impl Terminal {
             grapheme.is_empty() || grapheme == " " || grapheme == "\t"
         }
 
-        let mut start_col = click_col;
-        let mut end_col = click_col;
-
-        // Search left
-        while start_col > 0 {
-            let prev = self.display_cell(row, start_col - 1);
-            if prev.width == 0 {
-                start_col -= 1;
-                continue;
-            }
-            if is_word_boundary(&prev.grapheme) {
-                break;
-            }
-            start_col -= 1;
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        let in_word = |r, c| {
+            let cell = self.display_cell(r, c);
+            cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)
+                || !is_word_boundary(&cell.grapheme)
+        };
+        let (mut start, mut end) = (row * cols + click_col, row * cols + click_col);
+        while start > 0 && (start % cols != 0 || self.grid.line_wrapped(first + start / cols - 1))
+            && in_word((start - 1) / cols, (start - 1) % cols)
+        {
+            start -= 1;
         }
-
-        // Search right
-        while end_col < cols - 1 {
-            let next = self.display_cell(row, end_col + 1);
-            if next.width == 0 {
-                end_col += 1;
-                continue;
-            }
-            if is_word_boundary(&next.grapheme) {
-                break;
-            }
-            end_col += 1;
+        while end + 1 < self.grid.rows() * cols
+            && ((end + 1) % cols != 0 || self.grid.line_wrapped(first + end / cols))
+            && in_word((end + 1) / cols, (end + 1) % cols)
+        {
+            end += 1;
         }
-
-        // Both anchor_col and end_col are inclusive cell positions
         self.selection = Some(Selection {
-            anchor_row: row,
-            anchor_col: start_col,
-            end_row: row,
-            end_col: end_col,
+            anchor_row: start / cols,
+            anchor_col: start % cols,
+            end_row: end / cols,
+            end_col: end % cols,
         });
         self.copy_selection();
     }
@@ -3203,30 +3176,55 @@ impl Terminal {
             _ => return,
         };
 
-        let mut matches = VecDeque::new();
-        let scrollback = self.grid.scrollback_len();
+        let first_line = self.oldest_history_line();
+        let s = self.search.as_mut().unwrap();
+        s.clear_matches();
+        s.first_line = first_line;
         let mut line = String::new();
         let mut columns = Vec::new();
-        for row in 0..scrollback + self.grid.rows() {
+        // Byte offsets of row starts in the current logical line.
+        let mut rows = Vec::new();
+        let total = self.grid.scrollback_len() + self.grid.rows();
+        let step = query.chars().next().unwrap().len_utf8();
+        for row in 0..total {
+            rows.push((line.len(), row));
             self.grid.search_line(row, &mut line, &mut columns);
+            let continues = row + 1 < total && self.grid.line_wrapped(row);
+            // Bound temporary storage even for a single unbroken stream.
+            if continues && line.len() < 8192 + query.len() { continue; }
             let mut offset = 0;
             while let Some(index) = line[offset..].find(&query) {
                 let start = offset + index;
                 let last = start + query.len() - 1;
-                matches.push_back((row, columns[start].0, columns[last].1));
-                offset = start + query.chars().next().unwrap().len_utf8();
+                let first = rows.partition_point(|&(pos, _)| pos <= start) - 1;
+                let id = s.matches.len();
+                for i in first..rows.len() {
+                    let (pos, r) = rows[i];
+                    if pos > last { break; }
+                    let end = rows.get(i + 1).map_or(line.len(), |p| p.0).min(last + 1);
+                    if pos == end { continue; }
+                    let a = columns[start.max(pos)].0;
+                    let b = columns[end - 1].1;
+                    if i == first { s.matches.push_back((r, a, b)); }
+                    s.row_matches.entry(r).or_default().push((a, b, id));
+                }
+                offset = start + step;
+            }
+            if continues {
+                // Only incomplete matches can cross the next boundary.
+                let mut cut = line.len() + 1 - query.len();
+                while !line.is_char_boundary(cut) { cut += 1; }
+                line.drain(..cut);
+                columns.drain(..cut);
+                let discard = rows.partition_point(|&(pos, _)| pos <= cut) - 1;
+                rows.drain(..discard);
+                for (pos, _) in &mut rows { *pos = pos.saturating_sub(cut); }
+            } else {
+                line.clear();
+                columns.clear();
+                rows.clear();
             }
         }
-
-        let first_line = self.oldest_history_line();
-        if let Some(ref mut s) = self.search {
-            s.matches = matches;
-            s.current_match = 0;
-            s.first_line = first_line;
-            s.build_row_index();
-        }
-
-
     }
 
     /// Absolute row of the oldest history line
@@ -3298,7 +3296,7 @@ impl Terminal {
         search
             .row_matches
             .get(&(abs_row + evicted))
-            .map(|v| v.as_slice())
+            .map(|v| &v[v.partition_point(|&(_, _, id)| id < search.removed_matches)..])
             .unwrap_or(&EMPTY)
     }
 
@@ -4172,6 +4170,28 @@ mod animation_tests {
         let resized = rss();
         feed_output(&mut term, b"\x1b[3J");
         eprintln!("history search {search:?}, resize {resize:?}, RSS KiB {before} {after} {resized} {}", rss());
+    }
+
+    #[test]
+    fn logical_copy_and_search() {
+        for (input, expected, query, count) in [
+            ("abc界d", "abc界d", "c界", 1),
+            ("abc 界d", "abc 界d", "c 界", 1),
+            ("x\r\n\r\ny", "x\n\ny", "xy", 0),
+            ("界界界", "界界界", "界界", 2),
+        ] {
+            let mut t = Terminal::new(4, 3).unwrap();
+            t.process_output(input.as_bytes());
+            t.selection = Some(Selection { anchor_row: t.grid.cursor_row, anchor_col: 3, end_row: 0, end_col: 0 });
+            assert_eq!(t.get_selection_text(), expected);
+            t.start_search();
+            t.search.as_mut().unwrap().query = query.into();
+            t.execute_search();
+            assert_eq!(t.search.as_ref().unwrap().matches.len(), count);
+            if count > 0 {
+                assert_eq!(t.get_search_matches_for_display_row(1)[0].2, count - 1);
+            }
+        }
     }
 
     #[test]
