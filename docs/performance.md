@@ -6,6 +6,62 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 17, 2026 pointer response during scrolling
+
+In 3abca08 any pending input bypassed PTY scroll batching. Moving an
+independent hardware cursor repeatedly interrupted otherwise continuous
+text output. Keep the existing scroll deadline for batches consisting
+entirely of cursor motion when the hardware move succeeded. Buttons,
+selection, mouse reporting, the notification panel, software cursors and
+keyboard input keep the interactive path. The image pre-upload guard
+still treats pointer motion as input. No change to event forwarding,
+motion acceleration or the normal scroll deadline.
+
+Run `tests/automation/qemu/test pointer-latency` to repeat the three
+text workloads. The temporary release build records the age of the
+last libinput sample at successful DRM cursor ioctl return and the
+interval between such returns. All timestamps are guest monotonic.
+This includes ioctl cost and is sensitive to logging, scheduling and
+coalescing. Multiple samples can be handled by one update. Neither
+metric measures physical scanout, user perception or rendered FPS.
+
+Debian x86-64 KVM, Virtio VGA, 1024×768, software GL. Alternate the
+baseline and candidate four times in one VM, restarting the login
+between runs. Each run emits 3,000 relative uinput motions per workload
+at a target of 1,000 Hz. The PTY writer repeats 104 ASCII characters
+or 48 Japanese characters per line. The extra image run alternates
+320×200 red and blue RGB images with the same Kitty ID at 30 Hz,
+using base64 chunks of 4,096 bytes. Report medians of per-run values
+except for the worst observed interval.
+
+| Input load | Build | Updates / 3 s | p50 gap | p95 gap | p99 gap | Worst gap | p50 age | p99 age |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Idle | Before | 3000.0 | 0.999 | 1.053 | 1.079 | 2.508 | 0.105 | 0.16 |
+| Idle | After | 3000.0 | 1.002 | 1.056 | 1.086 | 4.698 | 0.106 | 0.166 |
+| ASCII | Before | 692.5 | 4.208 | 5.309 | 5.998 | 8.806 | 0.403 | 1.318 |
+| ASCII | After | 1574.5 | 0.964 | 5.377 | 6.348 | 8.083 | 0.136 | 1.344 |
+| Japanese | Before | 374.5 | 7.655 | 9.744 | 10.835 | 12.685 | 0.728 | 1.385 |
+| Japanese | After | 1007.0 | 0.972 | 9.706 | 10.966 | 60.347 | 0.129 | 1.375 |
+| Kitty | Before | 2510.0 | 0.999 | 1.087 | 7.546 | 10.678 | 0.102 | 0.952 |
+| Kitty | After | 2505.5 | 0.999 | 1.067 | 7.553 | 10.572 | 0.102 | 0.966 |
+
+Gap and age are in milliseconds. The final candidate (9a02abd) completed
+2.27× as many moves for ASCII and 2.69× for Japanese. The PTY producer
+wrote 425,920 → 1,393,600 ASCII lines and 166,400 → 675,840 Japanese lines
+per three seconds, counted in batches of 640. The image producer wrote
+90 frames in both cases. Intermediate text can be batched, so the number
+of lines written does not say how many individual rows were displayed.
+
+The gain is in typical responsiveness. Long gaps remained. The ASCII
+and Japanese p99 intervals increased by 0.35 and 0.13 ms respectively.
+One Japanese run had a 60.347 ms gap. An earlier pilot with other VMs
+active also had a 70.253 ms gap on the baseline. The cause is unknown.
+The first prototype also allowed motion during image pre-upload. One
+image run had a 21.751 ms gap. We kept the narrower text-only change
+and ran the final comparison without other test VMs. These samples
+cannot establish the cause of isolated stalls. Check physical pointer
+motion, frame cadence and tail latency on real GPUs and Parallels.
+
 ## December 17, 2026 console history and search
 
 Compared release test executables on x86-64 WSL2 (Ryzen 9 5950X).

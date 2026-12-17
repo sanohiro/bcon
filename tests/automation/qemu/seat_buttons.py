@@ -1,4 +1,4 @@
-"""Disposable amd64 guest only. Disconnect two mice holding the same button."""
+"""Disposable amd64 guest only. Inject mouse buttons, motion and wheel reports."""
 import fcntl
 import os
 from pathlib import Path
@@ -18,6 +18,24 @@ def mouse(product, axes=(0, 1)):
     return fd
 
 
+if sys.argv[1:] == ["motion"]:
+    fd = mouse(1)
+    time.sleep(1.4)
+    for load in ("idle", "scroll", "jp"):
+        if load != "idle":
+            Path("load").write_text(load)
+        time.sleep(.35)
+        start = time.monotonic()
+        for i in range(3000):
+            delta = 1 if i % 400 < 200 else -1
+            os.write(fd, struct.pack("llHHi", 0, 0, 2, 0, delta) + struct.pack("llHHi", 0, 0, 0, 0, 0))
+            time.sleep(max(0, start + (i + 1)*.001 - time.monotonic()))
+        print(load, int(start*1e6), int(time.monotonic()*1e6))
+        time.sleep(.2)
+    Path("load").unlink()
+    os.close(fd)
+    sys.exit()
+
 if sys.argv[1:] == ["wheel"]:
     # REL_WHEEL_HI_RES reports 120 units per notch. The first mouse
     # disappears halfway through a notch. Only the second completes one.
@@ -33,6 +51,14 @@ if sys.argv[1:] == ["wheel"]:
             assert not Path("events").read_bytes(), "partial notch escaped"
         if device == first:
             os.close(first)
+    # Another notch split into sixths must not get stuck at 0.999... .
+    for i in range(6):
+        os.write(second, struct.pack("llHHi", 0, 0, 2, 11, 20))
+        if i == 5:
+            os.write(second, struct.pack("llHHi", 0, 0, 2, 8, 1))
+        os.write(second, struct.pack("llHHi", 0, 0, 0, 0, 0))
+        time.sleep(.04)
+    time.sleep(.2)
     os.close(second)
     sys.exit()
 

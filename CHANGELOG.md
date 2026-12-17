@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep hardware pointer movement responsive during continuous terminal output. Preserve complete wheel steps split into small increments and accumulate fractional scrolls in the notification panel.
 - End mouse drags at the last reported position when the display or input focus is lost. Keep partial scrolls, clicks and touchpad gestures from carrying over to another target.
 - Fall back to a software pointer if the display driver stops accepting cursor updates.
 

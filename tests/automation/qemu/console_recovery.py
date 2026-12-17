@@ -289,6 +289,9 @@ sudo chvt 2""")
     time.sleep(2)
     authenticate(guest, password)
     wait_for("pointer reader", lambda: sh("cat pids").strip(), 10)
+    # The shell can start before the first modeset. Input is intentionally
+    # suppressed until the initial display is active.
+    wait_for("initial display", lambda: "display active" in sh("cat bcon.log"), 10)
 
     def state():
         sh(": >state")
@@ -344,10 +347,26 @@ sudo chvt 2""")
     assert zoomed[0] == first and zoomed[1] < enlarged[1]
     assert release() == zoomed
     print("PASS panel dismissal and concurrent touchpads", flush=True)
+    # Rapid drag. Coalescing the displayed cursor must not suppress PTY
+    # motion reports or change the position of the final button release.
+    sh(": >events")
+    guest.pointer(60, 100, "left")
+    for x in range(80, 701, 20):
+        guest.qmp("input-send-event", events=[{"type": "abs", "data": {
+            "axis": "x", "value": round(x*32767/guest.display[0])}}])
+    guest.pointer(700, 100, "left", False)
+    wait_for("drag release", lambda: "m" in sh("cat events"), 6)
+    reports = sh("cat events")
+    positions = re.findall(r"\x1b\[<32;(\d+);(\d+)M", reports)
+    assert len(positions) == 32, repr(reports)
+    assert all(int(a[0]) < int(b[0]) and a[1] == b[1] for a, b in zip(positions, positions[1:]))
+    col, row = positions[-1]
+    assert reports.endswith(f"\x1b[<0;{col};{row}m"), repr(reports)
+    print("PASS ordered drag and final release", flush=True)
     sh("cat >flood.py", Path(__file__).with_name("seat_buttons.py").read_bytes())
     sh(": >events; sudo python3 flood.py wheel")
-    wait_for("completed wheel notch", lambda: "M" in sh("cat events"), 5)
-    assert re.fullmatch(r'\x1b\[<64;\d+;\d+M', sh("cat events"))
+    wait_for("completed wheel notches", lambda: sh("cat events").count("M") >= 2, 5)
+    assert re.fullmatch(r'(\x1b\[<64;\d+;\d+M)\1', sh("cat events"))
     print("PASS high-resolution wheel across device change", flush=True)
     pid = int(sh("pgrep -u tester -x bcon"))
     sh(f": >events; sudo python3 flood.py {pid}")

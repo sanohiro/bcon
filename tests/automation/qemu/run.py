@@ -534,6 +534,13 @@ class Guest:
             self.words(name, "dragtext")
             # Hold the button across a frame. Releasing a single-cell
             # selection must clear it even with no PTY output or motion.
+            # Software cursors appear in the screenshot. Compare the
+            # concealed X with a selected blank at the same cursor offset.
+            self.pointer(173, 18, "left")
+            blank = (168, 8, 178, 28)
+            self.expect("mouse-blank", lambda im: im.getpixel((168, 8)) != (0, 0, 0))
+            selected = self.frame().crop(blank).tobytes()
+            self.pointer(173, 18, "left", False)
             self.pointer(213, 18)
             cell = (208, 8, 218, 28)
             idle = self.frame().crop(cell).tobytes()
@@ -541,7 +548,7 @@ class Guest:
             # Selecting a concealed X (SGR 8) must tint the whole cell
             # uniformly, with no visible trace of the glyph.
             self.expect("mouse-press", lambda im: im.crop(cell).tobytes() != idle
-                        and len(im.crop(cell).getcolors() or []) == 1)
+                        and im.crop(cell).tobytes() == selected)
             self.pointer(213, 18, "left", False)
             self.expect("mouse-release", lambda im: im.crop(cell).tobytes() == idle)
             self.pointer(11, 15, "left")

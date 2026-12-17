@@ -228,10 +228,22 @@ last visible pointer position. Four further guests
 check short taps, repeated recovery and restoration, VT switches, screenshots,
 geometry and tablet selection at 0°, 90°, 180° and 270°.
 
+Run `tests/automation/qemu/test pointer-latency` on an idle KVM host to
+measure hardware cursor updates. The test instruments a temporary release
+build and uses a disposable guest. A uinput mouse generates 3,000 relative
+motions at a target rate of 1,000 Hz per workload. The output lists rows
+written in complete 640-row batches, successful cursor moves, the age of
+the latest input at ioctl completion and gaps between completions. Both
+distributions use milliseconds and include p50, p95, p99 and maximum.
+Guest scheduling, driver batching and logging affect the results. Compare
+repeated runs on the same host. These timings exclude physical scanout.
+
 Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
 preview on a three-output guest returns to its origin. The suite checks safe
 mode and restore history after timeout, mouse modifiers, a custom F12 binding,
-queued input during an outage and stale pixels during reconnection.
+queued key and mouse input during an outage and stale pixels during
+reconnection. It also switches connectors 16 times while another VT
+is active and verifies the final output, mouse coordinates and key input.
 
 Run `tests/automation/qemu/test display-profiles` to exercise all 16 pairs of
 source and destination rotations on two virtual connectors. QMP captures both

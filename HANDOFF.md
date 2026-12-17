@@ -1,5 +1,17 @@
 # Agent Handoff
 
+## Pointer response during output
+
+Same branch as pointer recovery. See [performance](docs/performance.md#december-17-2026-pointer-response-during-scrolling)
+and `tests/automation/qemu/test pointer-latency`. Only pure hardware
+cursor motion can now coexist with PTY scroll batching. The last release
+build is uninstrumented. The benchmark uses a separate temporary tree.
+Rust passed (359, 17 ignored), ARM64 cross-check passed. The new KVM
+tests cover ordered drag reports, sixths of a notch, hotplug bursts and
+invisible clicks. See [known guest limitation](docs/tty-reliability.ja.md#高負荷時のポインターと出力の再構成)
+before combining forced Virtio connector changes with S3. The kernel
+also stalled without bcon. No release requested.
+
 ## Pointer recovery
 
 Branch `reliability/pointer-recovery` from 748677d. See
