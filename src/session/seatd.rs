@@ -43,6 +43,7 @@ pub struct SeatSession {
     // A consumer owns the duplicate. Keep the original live for libseat's release.
     devices: HashMap<RawFd, libseat::Device>,
     close_tx: mpsc::Sender<OwnedFd>,
+    release_failed: bool,
     close_rx: mpsc::Receiver<OwnedFd>,
 }
 
@@ -87,6 +88,7 @@ impl SeatSession {
         let (close_tx, close_rx) = mpsc::channel();
         Ok(Self {
             close_tx,
+            release_failed: false,
             close_rx,
             seat,
             state,
@@ -176,18 +178,24 @@ impl SeatSession {
 
     pub fn close_device(&mut self, fd: OwnedFd) {
         if let Some(device) = self.devices.remove(&fd.as_raw_fd()) {
-            Self::release(&mut self.seat, device);
+            self.release_failed |= !Self::release(&mut self.seat, device);
         }
     }
 
-    fn release(seat: &mut Seat, device: libseat::Device) {
+    pub fn take_release_failure(&mut self) -> bool {
+        std::mem::take(&mut self.release_failed)
+    }
+
+    fn release(seat: &mut Seat, device: libseat::Device) -> bool {
         // logind needs a valid original FD during ReleaseDevice. libseat releases
         // the registration; closing the returned descriptor is the caller's job.
         let raw = device.as_fd().as_raw_fd();
-        if let Err(e) = seat.close_device(device) {
+        let result = seat.close_device(device);
+        if let Err(e) = &result {
             warn!("libseat: failed to release device: {e}");
         }
         let _ = nix::unistd::close(raw);
+        result.is_ok()
     }
 
     /// Request VT switch to another session

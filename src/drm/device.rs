@@ -399,6 +399,14 @@ impl Device {
         fallback.map(|h| (h, None)).context("No CRTC found for connector")
     }
 
+    /// Probe permissions without changing the scanout or trying to take master.
+    /// Empty atomic requests can return EINVAL. Only EACCES indicates denial.
+    pub fn master_denied(&self) -> bool {
+        use drm::control::{atomic::AtomicModeReq, AtomicCommitFlags};
+        self.atomic_commit(AtomicCommitFlags::TEST_ONLY, AtomicModeReq::new())
+            .is_err_and(|e| e.raw_os_error() == Some(libc::EACCES))
+    }
+
     /// Drop DRM master privileges (allows VT switch)
     pub fn drop_master(&self) -> Result<()> {
         let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), drm_ioctl::DRM_IOCTL_DROP_MASTER) };

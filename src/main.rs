@@ -2731,6 +2731,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let mut resume_detector = session::ResumeDetector::default();
     let mut close_login = false;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let mut verify_seat = None;
     'main_loop: loop {
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
@@ -2957,6 +2959,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                 }
+            }
+            // A logind restart can revoke both input and DRM without a
+            // libseat disconnect. Never fall back to privileged direct access.
+            // Give a concurrent VT switch time to deliver its disable event.
+            let failed = seat_session.borrow_mut().take_release_failure();
+            let foreground = || restore.master && seat_session.borrow().is_active()
+                && target_vt.is_some_and(drm::is_vt_active);
+            if let Some(deadline) = verify_seat {
+                if !restore.master {
+                    verify_seat = None;
+                } else if Instant::now() >= deadline {
+                    verify_seat = None;
+                    if foreground() && drm_device.master_denied() {
+                        warn!("Seat control lost, returning to the login terminal");
+                        restore.master = false;
+                        break 'main_loop;
+                    }
+                }
+            } else if failed && foreground() && drm_device.master_denied() {
+                verify_seat = Some(Instant::now() + Duration::from_secs(1));
             }
         }
 
@@ -4056,7 +4078,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term {
+                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
                         }
@@ -4079,7 +4101,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term {
+                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
                         }
@@ -4209,7 +4231,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(mut new_term) = new_term {
+                        if let Ok(mut new_term) = new_term.inspect_err(|e| warn!("Cannot open tab: {e:#}")) {
                             if share {
                                 new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
                             }
@@ -5169,6 +5191,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if let Some(at) = verify_seat { deadline = deadline.min(at); }
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
