@@ -955,7 +955,7 @@ impl Terminal {
     /// Set the final geometry before exec. Shell startup can race the renderer.
     pub fn spawn(
         (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
-        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], uid: Option<u32>,
+        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<(u32, Option<std::fs::File>)>,
     ) -> Result<Self> {
         let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
         if cell_width > 0 && cell_height > 0 {
@@ -963,8 +963,8 @@ impl Terminal {
         }
         let vt_parser = vte::Parser::new();
         let size = Self::window_size(cols, rows, cell_width, cell_height);
-        let pty = if let Some(uid) = uid {
-            Pty::spawn_as_user(size, term_env, extra_env, uid)
+        let pty = if let Some((uid, directory)) = user {
+            Pty::spawn_as_user(size, term_env, extra_env, uid, directory)
                 .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?
         } else {
             Pty::spawn_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel, term_env, extra_env)?
@@ -1058,6 +1058,11 @@ impl Terminal {
     /// Get the UID of the logged-in user (walks process tree past login)
     pub fn logged_in_uid(&self) -> Option<u32> {
         self.pty.logged_in_uid()
+    }
+
+    pub fn pane_user(&self, inherit: bool) -> Option<(u32, Option<std::fs::File>)> {
+        let uid = self.logged_in_uid()?;
+        Some((uid, if inherit { self.pty.shell_directory() } else { None }))
     }
 
     pub fn ime_foreground_allowed(&self, owner: u32) -> bool {

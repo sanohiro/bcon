@@ -188,6 +188,7 @@ impl Pty {
         term_env: &str,
         extra_env: &[(&str, &str)],
         uid: u32,
+        directory: Option<std::fs::File>,
     ) -> Result<Self> {
         let uid = Uid::from_raw(uid);
         let user = User::from_uid(uid)?.ok_or_else(|| anyhow!("Unknown user {uid}"))?;
@@ -221,13 +222,16 @@ impl Pty {
             .env("SHELL", &user.shell);
 
         let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
+        cmd.env_remove("PWD");
         // stdio is already attached to the slave. Command reports pre_exec and
         // exec errors to the parent; a failed credential change aborts the spawn.
         unsafe {
             cmd.pre_exec(move || {
                 prepare_child_tty()?;
                 // As before, allow login shells whose home is unavailable.
-                libc::chdir(home.as_ptr());
+                if !directory.as_ref().is_some_and(|dir| libc::fchdir(dir.as_raw_fd()) == 0) {
+                    libc::chdir(home.as_ptr());
+                }
                 Ok(())
             });
         }
@@ -493,6 +497,26 @@ impl Pty {
 
     pub fn unread_output(&self) -> bool {
         self.relay.is_some() || fd_has_unread_bytes(self.master_fd())
+    }
+
+    /// Pin the directory of a local foreground login shell. Never use a
+    /// path reported by the application (OSC 7 can describe another host).
+    pub fn shell_directory(&self) -> Option<std::fs::File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let uid = Uid::effective();
+        if uid.is_root() || !self.is_alive() { return None; }
+        let pid = self.child_pid.as_raw();
+        let foreground = || self.foreground_group() == Some(pid)
+            && Self::process_uids(pid) == Some((uid.as_raw(), uid.as_raw()));
+        if !foreground() { return None; }
+        let user = User::from_uid(uid).ok()??;
+        let shell = std::fs::metadata(user.shell).ok()?;
+        let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        if (shell.dev(), shell.ino()) != (exe.dev(), exe.ino()) { return None; }
+        let dir = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(format!("/proc/{pid}/cwd")).ok()?;
+        (dir.metadata().ok()?.nlink() > 0 && foreground() && self.is_alive()).then_some(dir)
     }
 
     /// Get the UID of the child process
@@ -1243,7 +1267,7 @@ mod tests {
         let tty_gid = nix::sys::stat::fstat(reference.slave.as_raw_fd())
             .unwrap()
             .st_gid;
-        let pty = Pty::spawn_as_user(Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 }, "xterm", &[], user.uid.as_raw()).unwrap();
+        let pty = Pty::spawn_as_user(Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 }, "xterm", &[], user.uid.as_raw(), None).unwrap();
         let mut index: libc::c_uint = 0;
         assert_eq!(
             unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCGPTN, &mut index) },

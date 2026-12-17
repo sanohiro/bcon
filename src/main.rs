@@ -2633,6 +2633,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         show_until: std::time::Instant,
     }
     let mut toast_notifications: Vec<ToastEntry> = Vec::new();
+    struct PendingClose {
+        active: pane::PaneId,
+        panes: Vec<pane::PaneId>,
+        deadline: Instant,
+        key: u32,
+        released: bool,
+    }
+    let mut pending_close: Option<PendingClose> = None;
 
     // Track previous overlay state to force full FBO clear when overlays disappear
     let mut pane_hit_rects = Vec::new();
@@ -2722,6 +2730,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pane_hit_rects.extend(tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)));
         }
         let current_active_pid = tab_mgr.active_pane_id();
+        if let Some(close) = pending_close.take_if(|c| {
+            let tab = tab_mgr.active_tab();
+            !restore.master || trial_until.is_some() || !cfg.terminal.confirm_close_tab
+                || c.active != current_active_pid || c.deadline <= Instant::now()
+                || tab_mgr.tabs.len() < 2 || c.panes.len() != tab.panes.len()
+                || !c.panes.iter().all(|id| tab.panes.contains_key(id))
+        }) {
+            toast_notifications.retain(|t| t.show_until != close.deadline);
+            needs_redraw = true;
+        }
         if mouse_pane != Some(current_active_pid) {
             let changed = mouse_pane.is_some() && restore.master;
             // Focus moved during a drag (keybind, swipe, pane exit). Give the
@@ -3580,6 +3598,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(client) = pane_ime { client.set_focus(true); }
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                if let Some(close) = &mut pending_close {
+                    use input::evdev::InputEvent;
+                    match &event {
+                        InputEvent::Key(k) if !k.is_press => {
+                            if k.keycode == close.key { close.released = true; }
+                        }
+                        InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
+                            || kb_close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                        _ => {
+                            toast_notifications.retain(|t| t.show_until != close.deadline);
+                            pending_close = None;
+                            needs_redraw = true;
+                            if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if let input::evdev::InputEvent::Key(ref raw) = event {
                     if raw.action == input::KeyAction::Press {
                         key_owners.remove(&raw.keycode);
@@ -3798,7 +3834,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
                     if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        let share = user.is_some() || !is_root;
                         let _ = term;
                         let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
@@ -3806,10 +3843,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Horizontal, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                                pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3818,7 +3855,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        let share = user.is_some() || !is_root;
                         let _ = term;
                         let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
@@ -3826,10 +3864,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Vertical, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                                pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3838,6 +3876,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         if !tab_mgr.close_active_pane(available_rect) {
                             info!("Last pane closed, exiting");
@@ -3941,16 +3980,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        let share = user.is_some() || !is_root;
                         let _ = term;
                         let mut rect = available_rect;
                         if !tab_bar_visible { rect.height -= cell_h + 6.0; }
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, logged_uid);
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(mut new_term) = new_term {
-                            if logged_uid.is_some() || !is_root {
+                            if share {
                                 new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
                             }
                             configure_terminal(&mut new_term, &cfg, cell_w, cell_h);
@@ -3960,7 +4000,30 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
+                        let tab = tab_mgr.active_tab();
+                        if cfg.terminal.confirm_close_tab && tab_mgr.tabs.len() > 1 && tab.panes.len() > 1 {
+                            let confirmed = pending_close.take().is_some_and(|c| {
+                                toast_notifications.retain(|t| t.show_until != c.deadline);
+                                c.released && c.deadline > Instant::now() && c.key == raw.keycode
+                            });
+                            if !confirmed {
+                                let deadline = Instant::now() + Duration::from_secs(4);
+                                pending_close = Some(PendingClose {
+                                    active: current_active_pid, panes: tab.panes.keys().copied().collect(),
+                                    deadline, key: raw.keycode, released: false,
+                                });
+                                toast_notifications.push(ToastEntry {
+                                    owner: if is_root { tab_mgr.active_terminal().logged_in_uid() } else { None },
+                                    title: format!("Close {} panes?", tab.panes.len()),
+                                    body: "Repeat to close, Esc cancels".into(),
+                                    urgency: 2, show_until: deadline,
+                                });
+                                needs_redraw = true;
+                                continue 'main_loop;
+                            }
+                        }
                         if !tab_mgr.close_active_tab() {
                             if !tab_mgr.close_active_pane(available_rect) {
                                 info!("Last tab closed, exiting");
