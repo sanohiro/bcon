@@ -148,6 +148,18 @@ def build_fault_binary():
             anyhow::bail!("injected failure");
         }
         ''' + create))
+        # Simulate a press already read by libinput but delayed behind a
+        # blocked key. The post-recovery SGR check rejects any extra press.
+        path = tree / "src/main.rs"
+        source = path.read_text()
+        cancel = "pointer.cancel(tab_mgr.active_terminal());"
+        assert source.count(cancel) == 1
+        path.write_text(source.replace(cancel, """if std::fs::remove_file("/home/tester/queued-press").is_ok() {
+            pending_input.push_back(input::evdev::InputEvent::Mouse(input::MouseEvent::ButtonPress {
+                button: input::MouseButton::Left, x: 20.0, y: 20.0, stream: 1, time: 1,
+            }));
+        }
+        """ + cancel))
         path = tree / "src/drm/cursor.rs"
         source = path.read_text()
         move = "flags: DRM_MODE_CURSOR_MOVE,\n            crtc_id: self.crtc_id,"
@@ -167,7 +179,7 @@ def check_drag_recovery(guest):
         guest.pointer(200, y, "left")
         wait_for("SGR press", lambda: "M" in sh("cat keys"), 5)
         if case == "gpu":
-            sh("touch block fault")
+            sh("touch block fault queued-press")
             guest.key("b")
             wait_for("second loss", lambda: "delaying test context" in sh("tail -3 bcon.log"), 8)
         elif case == "panel":
@@ -176,7 +188,7 @@ def check_drag_recovery(guest):
             guest.key("ctrl", "shift", "t")
         guest.pointer(200, y, "left", False)
         if case == "gpu":
-            sh("rm block")
+            sh("test ! -e queued-press && rm block")
             wait_for("second restore", lambda: sh("grep -c 'Restored EGL context' bcon.log").strip() == "2", 8)
         elif case == "panel":
             guest.key("esc")

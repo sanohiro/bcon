@@ -1046,7 +1046,7 @@ impl EvdevKeyboard {
         self.reset_transient_input();
     }
 
-    /// The previous owner or a sleeping system may never see key-up.
+    /// Start a fresh click or scroll sequence when the device or source changes.
     fn pointer_stream(&mut self, device: LibinputDevice, kind: PointerSource) -> u64 {
         if self.source.as_ref().is_none_or(|(dev, source)| *dev != device || *source != kind) {
             self.stream = self.stream.wrapping_add(1);

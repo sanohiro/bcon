@@ -3219,6 +3219,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         if egl_context.context_lost() {
             pointer.cancel(tab_mgr.active_terminal());
+            // Input already queued behind a blocked key bypasses input_since.
+            // Do not restart an interrupted drag after rebuilding the display.
+            pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Mouse(_)));
             if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
             // Do not spin if a driver accepts a new context but loses it
             // again on its first swap. Keep dispatching VT and stop events.
