@@ -1103,21 +1103,58 @@ impl Terminal {
 
         // Static image producers may have exited. Keep the decoded pixels
         // and let the grid move their placements along with the text.
-        self.grid.resize(new_cols, new_rows);
+        let top = self.grid.scrollback_len().saturating_sub(self.scroll_offset);
+        let mut points = [
+            (self.scroll_offset > 0).then_some((top, 0)),
+            self.selection.map(|s| (top + s.anchor_row, s.anchor_col)),
+            self.selection.map(|s| (top + s.end_row, s.end_col)),
+            self.current_match_line(),
+        ];
+        if let Some(cm) = &self.copy_mode {
+            points[1] = cm.anchor_row.checked_sub(self.oldest_history_line()).map(|r| (r as usize, cm.anchor_col));
+            points[2] = Some((top + cm.cursor_row, cm.cursor_col));
+        }
+        let searched = points[3].is_some();
+        self.grid.resize_tracking(new_cols, new_rows, &mut points);
         self.images.sync_placements(self.grid.placed_image_ids());
 
-        // Reset scroll offset
-        self.scroll_offset = 0;
-
-        // Clear selection. Reflow renumbers history lines, so a copy-mode
-        // anchor no longer names its line.
-        self.clear_selection();
-        if let Some(search) = &mut self.search {
-            search.clear_matches();
+        let history = self.grid.scrollback_len();
+        if self.scroll_offset > 0 {
+            self.scroll_offset = history.saturating_sub(points[0].map_or(0, |p| p.0));
         }
+        let top = history - self.scroll_offset;
+        let visible = |(r, c): (usize, usize)| {
+            let row = r.checked_sub(top)?;
+            (row < new_rows).then_some((row, c))
+        };
+        let oldest = self.oldest_history_line();
         if let Some(cm) = &mut self.copy_mode {
-            cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
-            cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+            if let Some((r, c)) = points[2].and_then(visible) {
+                cm.cursor_row = r;
+                cm.cursor_col = c;
+            } else {
+                cm.selecting = false;
+                cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
+                cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+            }
+            if let Some((r, c)) = points[1] {
+                cm.anchor_row = oldest + r as u64;
+                cm.anchor_col = c;
+            } else {
+                cm.selecting = false;
+            }
+            self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+        } else {
+            self.selection = points[1].and_then(visible).zip(points[2].and_then(visible))
+                .map(|((anchor_row, anchor_col), (end_row, end_col))| Selection {
+                    anchor_row, anchor_col, end_row, end_col,
+                });
+        }
+        if searched {
+            self.execute_search();
+            if let (Some(s), Some(target)) = (&mut self.search, points[3]) {
+                s.current_match = s.matches.iter().position(|&(r, c, _)| (r, c) == target).unwrap_or(0);
+            }
         }
 
         // Resize PTY last — sends SIGWINCH to child, which may
@@ -4764,14 +4801,29 @@ mod review_regression_tests {
     }
 
     #[test]
-    fn resize_ends_a_copy_mode_selection() {
+    fn resize_preserves_a_retained_copy_mode_selection() {
         let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3");
         t.enter_copy_mode();
         t.copy_mode_toggle_selection();
         t.resize(10, 2);
         let cm = t.copy_mode.as_ref().unwrap();
-        assert!(!cm.selecting);
+        assert!(cm.selecting);
         assert_eq!(cm.cursor_row, 1);
+    }
+
+    #[test]
+    fn reflow_keeps_view_and_search() {
+        let mut t = term(8, 3, b"abcdef12\r\nsecond\r\nthird\r\nlast");
+        t.scroll_back(1);
+        t.start_search();
+        t.search.as_mut().unwrap().query = "ef12".into();
+        t.execute_search();
+        t.resize(4, 3);
+        assert_eq!(t.display_cell(0, 0).grapheme, "a");
+        assert_eq!(t.current_match_line(), Some((1, 0)));
+        t.resize(8, 3);
+        assert_eq!(t.display_cell(0, 0).grapheme, "a");
+        assert_eq!(t.current_match_line(), Some((0, 4)));
     }
 
     #[test]
