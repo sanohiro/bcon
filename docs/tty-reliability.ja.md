@@ -157,3 +157,27 @@ Debian 13.8、Linux 6.12.121、systemd 257.13、Bash、Standard VGA 16 MiB、192
 - tests/automation/qemu/test console-session で実際の scope、独立した PTY、ジョブ制御、最初のペインを閉じた後の画像・クリップボード・スクリーンショット、再ログインと管理者によるセッション終了を検査する。
 
 残る確認対象は別ディストリビューションの login と PAM 構成、Zsh と Fish のサービス起動、各種 IME のユーザー交代、外部監査システムでの記録、実機のマルチシート。
+
+### 古い login で設定なしに共有できるか
+
+2026-12-17、QEMU x86_64 の使い捨て VM で KVM 有効を QMP で確認。Debian 13.8、Linux 6.12.121、systemd 257、PAM、Bash を固定し、各パッケージの login 実行ファイルだけを入れ替えた。各 OS の標準構成や ARM64 の検証は別途必要。実行ファイルの差を調べる試験であり、運用環境での入れ替えは推奨しない。
+
+bcon@tty2 で一般ユーザーとして認証し、SSH 接続を切ってから、最初のペイン、右分割、最初のペインを閉じた後の右分割で順に loginctl と logind の CanPowerOff を記録した。全件で最初は seat0、VT2、yes。表の判定は電源操作の許可照会であり、実際のシャットダウン時間や認証プロンプトの有無は測っていない。
+
+| login の配布元 | 実装 | 右分割の scope と seat | 右分割の判定（最初の exit 前 → 後） |
+|---|---|---|---|
+| Debian 12 | shadow 4.13、4.13.1 | 別、seat なし | challenge → challenge |
+| Debian 13 | util-linux 2.41.5 | 別、seat なし | challenge → challenge |
+| Ubuntu 22.04 | shadow 4.8.1 | 別、seat なし | challenge → challenge |
+| Ubuntu 24.04 | shadow 4.13 | 別、seat なし | challenge → challenge |
+| Ubuntu 26.04 | util-linux 2.41.3 | 別、seat なし | challenge → challenge |
+| Ubuntu 26.10 | util-linux 2.42.2 | 同じ、seat0 | yes → yes |
+
+[shadow 4.13](https://github.com/shadow-maint/shadow/blob/4.13/src/login.c#L1192-L1224) では Bash の親の login が制御端末のセッションリーダーだった。[util-linux 2.41](https://github.com/util-linux/util-linux/blob/v2.41.3/login-utils/login.c#L1437-L1492) では子が新しいセッションを作った。ここでの SID はカーネルのプロセスセッション ID で、logind のセッション ID とは別。前者ではシェルから exec しても監督プロセスの PID は端末の SID と一致しない。Ubuntu 22.04 と 24.04 の login で認証後に旧試作がこの検査で終了することを確認した。現行版の独立ログインは成功する。接続元の検査は緩めない。
+
+旧試作を使い、ユーザーのファイルを編集せずにサービスだけで /etc/profile.d のスクリプトを読ませる方法も比較した。[systemd.exec](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html) のマウント分離がログイン後にも残る。
+
+- ExtensionDirectories では Debian 13 の共有に成功したが、端末から見た /etc 全体が読み取り専用の overlay になった。
+- BindReadOnlyPaths では Debian 13 の Bash と Dash、Ubuntu 26.04 の login と Bash で共有できた。ただしサービス停止後も VM の /etc/profile.d に空ファイルが残った。Debian 13 の Bash で /mnt にマウントした tmpfs は別の SSH 接続から見えず、通常起動では見えた。フックより先の初期化処理も2ペインで計3回実行された。現行版は2回だった。
+
+どちらも見送り。全ログインにフックを配布する案も SSH や通常の TTY にまで影響し、シェルごとに初期化経路が異なる。今後、古い login でも共有が必須になった場合は、greetd のような独立した PAM ワーカーを別設計としてレビューする。認証の再試行、期限切れパスワード、認証情報の設定と破棄、監査記録、制限シェル、SELinux、異常終了時のセッション解放を含めて検証するまでは login に委ねる。ローカル記録は work/tty6 の stock-*、debian、bind-*、count-debian、err-*。

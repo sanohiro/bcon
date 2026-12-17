@@ -13,6 +13,7 @@ and console-session with the pinned login executable in the disposable
 guest. See work/tty5 for the 2.41.5 and 2.42.4 comparison and poweroff,
 work/tty4 for earlier supervisor lifecycle tests. Bash and Dash passed
 the automatic handoff. Verify other shells and distributions separately.
+See [legacy login experiments](docs/tty-reliability.ja.md#古い-login-で設定なしに共有できるか) and work/tty6. Do not ship the profile or mount namespace prototypes.
 Rust passed 355 tests (17 ignored), plus no-default-features, 51 QEMU
 cases, console-input, console-session, console-media, console-sleep and
 --guest-unit. Clippy completed with existing warnings. No release requested.
