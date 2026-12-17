@@ -300,62 +300,7 @@ impl LcdGlyphAtlas {
         }
 
         crate::latency::startup_mark("ascii_glyphs");
-        // A failed shelf wrap can leave the cursor beyond the last populated row.
-        let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
-        let texture_rows = super::texture_rows(rows, atlas_height);
-
-        // Create OpenGL texture (RGB8)
-        let texture = unsafe {
-            let tex = gl
-                .create_texture()
-                .map_err(|e| anyhow!("Failed to create texture: {}", e))?;
-
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGB8 as i32,
-                atlas_width as i32,
-                texture_rows as i32,
-                0,
-                glow::RGB,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            // Only packed shelves and the solid-color texel are sampled (NEAREST).
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
-                glow::RGB, glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(&atlas_data[..(rows * atlas_width * 3) as usize]),
-            );
-
-            // LCD subpixel uses NEAREST for accurate sampling
-            // LINEAR causes RGB to mix and blur
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            tex
-        };
+        let (texture, texture_rows) = Self::create_texture(gl, atlas_width, atlas_height, &atlas_data)?;
 
         info!(
             "LCD glyph atlas generated: {}x{}, {} glyphs (subpixel_positioning={})",
@@ -1054,6 +999,75 @@ impl LcdGlyphAtlas {
         unsafe {
             gl.delete_texture(self.texture);
         }
+    }
+
+    /// Recreate the texture from populated CPU shelves after EGL context loss.
+    pub fn restore_texture(&mut self, gl: &glow::Context) -> Result<()> {
+        (self.texture, self.texture_rows) =
+            Self::create_texture(gl, self.atlas_width, self.atlas_height, &self.atlas_data)?;
+        self.damage = Default::default();
+        Ok(())
+    }
+
+    fn create_texture(gl: &glow::Context, atlas_width: u32, atlas_height: u32,
+                      atlas_data: &[u8]) -> Result<(glow::Texture, u32)> {
+        // A failed shelf wrap can leave the cursor beyond the last populated row.
+        let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
+        let texture_rows = super::texture_rows(rows, atlas_height);
+
+        // Create OpenGL texture (RGB8)
+        let texture = unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| anyhow!("Failed to create texture: {}", e))?;
+
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGB8 as i32,
+                atlas_width as i32,
+                texture_rows as i32,
+                0,
+                glow::RGB,
+                glow::UNSIGNED_BYTE,
+                None,
+            );
+            // Only packed shelves and the solid-color texel are sampled (NEAREST).
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
+                glow::RGB, glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&atlas_data[..(rows * atlas_width * 3) as usize]),
+            );
+
+            // LCD subpixel uses NEAREST for accurate sampling
+            // LINEAR causes RGB to mix and blur
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            tex
+        };
+        Ok((texture, texture_rows))
     }
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
