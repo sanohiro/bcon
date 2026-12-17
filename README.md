@@ -6,7 +6,7 @@
 
 GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland required.
 
-**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](docs/)** · **[Japanese](README.ja.md)**
+**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](#documentation)** · **[What you can do with bcon](#what-you-can-do-with-bcon)** · **[Japanese](README.ja.md)**
 
 - **GPU-rendered text** — OpenGL ES via DRM/KMS for sharp, smooth rendering
 - **Sixel & Kitty graphics** — display images directly in your terminal
@@ -82,8 +82,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ### Terminal
 - **Scrollback**: Configurable scrollback buffer (default: 10,000 lines)
 - **Mouse support** includes text selection, side buttons, and vertical and horizontal scrolling in applications that enable mouse tracking. [Mouse controls](docs/keybinds.md#mouse-controls)
-| **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
-| **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
 - **Touchpad Support**: Tap-to-click, natural scroll, disable-while-typing (via libinput)
 - **Touchpad Gestures**: Pinch-to-zoom font size, 3-finger swipe for tab switching
 - **OSC 52 Clipboard** supports copying from apps and pasting with Ctrl+V in casty out of the box.
@@ -118,7 +116,36 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs
 
-## Browse the web in bcon
+## Documentation
+
+| Document | Description |
+|----------|-------------|
+| **[Installation Guide](docs/installation.md)** | Ubuntu / Debian, Arch Linux, Fedora, openSUSE, building from source |
+| **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
+| **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
+| **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
+| **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
+| **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
+
+## Requirements
+
+- Linux with DRM/KMS support (Debian/Ubuntu recommended)
+- GPU with OpenGL ES 3.0+
+- glibc 2.34 or newer — Ubuntu 22.04+, Debian 12 (bookworm)+, Raspberry Pi OS (bookworm, 64-bit)+
+
+See [Supported Systems](docs/installation.md#supported-systems) for which build
+applies to your distribution. The installer picks it automatically.
+
+## Limitations
+
+- **Multi-seat (DRM lease)**: Not supported. bcon uses exclusive access to the GPU.
+- **Multiple monitors**: Currently outputs to one monitor only.
+
+## What you can do with bcon
+
+All six screenshots show Kitty graphics running in bcon. Click an image to view it at full size.
+
+### Browse the web in bcon
 
 [casty](https://github.com/sanohiro/casty) runs a full Chrome rendering engine in a bcon pane without X11 or Wayland. Headless Chrome handles JavaScript and CSS, and bcon displays the page via Kitty graphics. You can follow links with the mouse and fill in forms alongside your editor.
 
@@ -131,7 +158,7 @@ casty https://example.com
 
 <a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
 
-## Edit code with terminal-code
+### Edit code with terminal-code
 
 [terminal-code](https://terminal-code.com/) displays the code-server editor via Kitty graphics.
 With a development build of bcon and terminal-code 0.4.7, try the [experimental setup without an X server](docs/kitty-apps.md#terminal-code) or run this command with Xvfb and xauth installed.
@@ -142,24 +169,29 @@ xvfb-run -a tode example.py
 
 <a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code on bcon"></a>
 
-## Preview images with Yazi
+### Preview images with Yazi
+
+Yazi 26.9.1 normally uses Sixel when you run `yazi ~/Pictures`. The screenshot shows Kitty graphics with a wider preview pane.
 
 ```sh
-yazi ~/Pictures
+env KITTY_WINDOW_ID=1 yazi ~/Pictures
 ```
 
-Select an image to preview it. Yazi 26.9.1 automatically uses Sixel in bcon.
-[Try Kitty graphics or adjust the preview delay](docs/kitty-apps.md#yazi).
+This experimental override also affects applications launched from Yazi. Keep it local to this command. [Terminal detection and preview settings](docs/kitty-apps.md#yazi)
 
-## Display an image with Chafa
+<a href="demo/yazi.png"><img src="demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
+
+### Display an image with Chafa
 
 ```sh
-chafa -f kitty photo.png
+chafa -f kitty plot.png
 ```
 
 Use `-f kitty` to select Kitty graphics. [Other applications and shell aliases](docs/kitty-apps.md)
 
-## Show a custom logo with Fastfetch
+<a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
+
+### Show a custom logo with Fastfetch
 
 Display a local PNG alongside your system information.
 
@@ -167,7 +199,9 @@ Display a local PNG alongside your system information.
 fastfetch --kitty-direct "$PWD/logo.png"
 ```
 
-## Video playback with mpv
+<a href="demo/fastfetch.png"><img src="demo/fastfetch.png" width="400" alt="Fastfetch showing a colorful ring beside Debian system information"></a>
+
+### Video playback with mpv
 
 Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
 
@@ -185,30 +219,7 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md
 
 <a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv playing footage of the aurora from the ISS"></a>
 
-Footage by [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
-
-## Documentation
-
-| Document | Description |
-|----------|-------------|
-| **[Installation Guide](docs/installation.md)** | Ubuntu / Debian, Arch Linux, Fedora, openSUSE, building from source |
-| **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
-| **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
-| **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
-
-## Requirements
-
-- Linux with DRM/KMS support (Debian/Ubuntu recommended)
-- GPU with OpenGL ES 3.0+
-- glibc 2.34 or newer — Ubuntu 22.04+, Debian 12 (bookworm)+, Raspberry Pi OS (bookworm, 64-bit)+
-
-See [Supported Systems](docs/installation.md#supported-systems) for which build
-applies to your distribution. The installer picks it automatically.
-
-## Limitations
-
-- **Multi-seat (DRM lease)**: Not supported. bcon uses exclusive access to the GPU.
-- **Multiple monitors**: Currently outputs to one monitor only.
+Yazi still and mpv footage courtesy of [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
 
 ## License
 
