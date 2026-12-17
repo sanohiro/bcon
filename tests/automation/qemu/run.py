@@ -717,7 +717,7 @@ class Guest:
             self.expect("edge-conversion", lambda im: self.font.find(im, "日本語", [0]) == (93, 0))
             self.keys("ret ctrl+spc")
             expected = "日本語"
-        elif name == "ime-search":
+        elif name in ("ime-search", "ime-search-timeout"):
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
             self.keys("ctrl+shift+f")
             self.shell(f"timeout 10 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
@@ -727,14 +727,26 @@ class Guest:
                 strip = im.crop((0, im.height - 32, im.width, im.height))
                 return self.font.find(strip, word, [0]) == (1, 0)
 
-            self.keys("ctrl+spc n i h o n g o")
-            self.expect("search-preedit", lambda im: bar(im, "にほんご"))
-            self.key("spc")
-            self.expect("search-convert", lambda im: bar(im, "日本語"))
-            self.keys("ret ctrl+spc ret")
-            self.expect("search-match", lambda im: sum(
-                n for n, (r, g, b) in im.crop((8, 8, 68, 28)).getcolors(1200)
-                if r > g + 25 and g > b + 25) > 100)
+            if name == "ime-search-timeout":
+                # Confirm that fallback keys stay with the search that sent
+                # them, even if Fcitx stops replying to ProcessKeyEvent.
+                time.sleep(.5)
+                self.shell("pkill -STOP -x fcitx5")
+                try:
+                    self.keys("a b c")
+                    self.expect("search-fallback", lambda im: bar(im, "abc"))
+                    self.shell("grep -q 'fcitx5 did not answer' bcon.log")
+                finally:
+                    self.shell("pkill -CONT -x fcitx5")
+            else:
+                self.keys("ctrl+spc n i h o n g o")
+                self.expect("search-preedit", lambda im: bar(im, "にほんご"))
+                self.key("spc")
+                self.expect("search-convert", lambda im: bar(im, "日本語"))
+                self.keys("ret ctrl+spc ret")
+                self.expect("search-match", lambda im: sum(
+                    n for n, (r, g, b) in im.crop((8, 8, 68, 28)).getcolors(1200)
+                    if r > g + 25 and g > b + 25) > 100)
             self.key("esc")
             self.expect("search-exit", lambda im: im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
             self.key("a")
@@ -1098,7 +1110,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():
