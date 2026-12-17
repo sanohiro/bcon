@@ -85,6 +85,15 @@ ps --ppid "$pid" -o pid=,comm=,label= | grep ' login .*:local_login_t:' || true"
         guest.keys(f"i d spc minus u spc shift+dot spc u i d {run} ret")
         wait_for("service UID", lambda: guest.shell(
             f'test -O uid{run} && test "$(cat uid{run})" = "$(id -u)" && echo ok || true').strip())
+        if not arch:
+            # Query from the authenticated PTY. The SSH control session
+            # and another login on the same guest are not evidence of a seat.
+            guest.keys("l o g i n c t l spc s h o w minus s e s s i o n spc s e l f "
+                       f"spc shift+dot spc s e a t {run} ret")
+            wait_for("primary login on seat0 VT2", lambda: guest.shell(
+                f"test -O seat{run} && grep -qx Seat=seat0 seat{run} && "
+                f"grep -qx VTNr=2 seat{run} && grep -qx Active=yes seat{run} && "
+                f"grep -q '^TTY=pts/' seat{run} && echo ok || true").strip())
         guest.frame(f"service-shell-{run}")
         if run == 1 and check_media:
             image_probe(guest)
