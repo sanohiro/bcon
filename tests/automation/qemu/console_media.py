@@ -2,6 +2,7 @@
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -10,13 +11,49 @@ from run import CACHE, HERE, ROOT, image_bars, machine, wait_for
 from screen import bars
 
 
-def check(guest):
+def check_shared_shells(guest, session):
+    """Check actual process membership, independent PTYs and job control."""
+    def shells():
+        return guest.shell("ps -u tester -o pid=,ppid=,sid=,pgid=,tty=,comm= | "
+                           "awk '$5 ~ /^pts/ && $6 == \"bash\" {print $1,$2,$3,$4,$5}'").splitlines()
+
+    def expect(count):
+        wait_for(f"{count} login shells", lambda: len(shells()) == count, 8)
+        rows = [line.split() for line in shells()]
+        assert len({row[4] for row in rows}) == count, rows
+        assert len({row[1] for row in rows}) == 1, rows
+        for pid, parent, sid, pgid, tty in rows:
+            assert pid == sid == pgid, rows
+            assert f"/session-{session}.scope" in guest.shell(f"cat /proc/{int(pid)}/cgroup")
+        return {row[0] for row in rows}
+
+    first = expect(1)
+    guest.key("ctrl", "shift", "ret")
+    split = expect(2) - first
+    guest.key("ctrl", "shift", "t")
+    expect(3)
+    guest.keys("e x i t ret")
+    expect(2)
+    guest.key("ctrl", "shift", "left")
+    guest.keys("e x i t ret")
+    assert expect(1) == split
+    assert guest.shell("loginctl show-seat seat0 -p ActiveSession --value").strip() == session
+    print("PASS one login scope and independent PTYs after primary exit", flush=True)
+
+
+def check(guest, shared=False):
     subprocess.run(["strip", "-o", guest.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
     guest.shell("sudo install -Dm755 /dev/stdin /usr/local/bin/bcon", (guest.tmp / "bcon").read_bytes())
     guest.shell("sudo install -m644 /dev/stdin /etc/systemd/system/bcon@.service",
                 (ROOT / "bcon@.service").read_bytes())
     password = secrets.token_hex(10)
     guest.shell("sudo chpasswd", f"tester:{password}\n".encode())
+    if shared:
+        guest.shell("""cat >.bash_profile <<'END'
+if [ -n "$BCON_LOGIN_SOCKET" ]; then
+    exec /usr/local/bin/bcon --session-shell
+fi
+END""")
     guest.shell("""set -e
 test ! -e /etc/bcon/config.toml
 sudo systemctl daemon-reload
@@ -43,6 +80,9 @@ sudo systemctl start bcon@tty2""")
     props = guest.shell(f"loginctl show-session {session} -p Name -p TTY -p VTNr -p Active -p Remote")
     assert {"Name=tester", "VTNr=2", "Active=yes", "Remote=no"} <= set(props.splitlines()), props
     assert any(line.startswith("TTY=pts/") for line in props.splitlines()), props
+    if shared:
+        check_shared_shells(guest, session)
+
     def caps():
         return guest.shell("cat /sys/class/leds/*::capslock/brightness").split()
 
@@ -122,6 +162,18 @@ END""")
         return guest.shell(f'pgrep -P {pid} -x "(bcon-prompt|login)" || true').strip()
 
     wait_for("new login", prompt, 10)
+    if shared:
+        authenticate(guest, password)
+        wait_for("second login", lambda: active_session() not in ("", session), 10)
+        second = active_session()
+        assert second.isalnum()
+        check_shared_shells(guest, second)
+        guest.key("ctrl", "shift", "ret")
+        time.sleep(.7)
+        guest.shell(f"sudo loginctl terminate-session {second}")
+        wait_for("administrator logout", lambda: not active_session() and prompt(), 12)
+        assert not guest.shell("pgrep -u tester -f '^/usr/local/bin/bcon --session-shell' || true").strip()
+        print("PASS administrative logout closes the shared session", flush=True)
     for key in ("w", "q"):
         previous = prompt()
         guest.key("ctrl", "shift", key)
@@ -140,7 +192,7 @@ def main():
     print(folder, flush=True)
     with machine(folder) as guest:
         try:
-            check(guest)
+            check(guest, "--shared" in sys.argv)
         finally:
             guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager >bcon.log")
 

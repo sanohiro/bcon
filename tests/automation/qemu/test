@@ -67,6 +67,9 @@ fi
 if [[ $# == 1 && $1 == console-sleep ]]; then
     exec python3 tests/automation/qemu/console_sleep.py
 fi
+if [[ $# == 1 && $1 == console-session ]]; then
+    exec python3 tests/automation/qemu/console_media.py --shared
+fi
 if [[ $# == 1 && $1 == console-media ]]; then
     exec python3 tests/automation/qemu/console_media.py
 fi

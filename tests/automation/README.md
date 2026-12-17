@@ -117,6 +117,12 @@ keeps an explicit restriction. Logout must terminate the image helper. The test 
 acquisition signal on another VT, closes the last pane and tab at the login
 prompt and stops the service from another VT.
 
+Run `tests/automation/qemu/test console-session` to repeat the media checks
+with the optional shared login profile in the guest. Check independent PTYs,
+session leaders and process groups in a single logind scope. Close the tab
+and the original pane, run the media probes in the remaining pane, then
+log in again and request administrative termination of the new session.
+
 Run `tests/automation/qemu/test console-sleep` on a KVM host with the
 prepared Debian guest. This test suspends only the disposable guests. It
 uses Q35, Standard VGA with 16 MiB and a rootless login on tty2. It checks
