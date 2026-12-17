@@ -869,9 +869,17 @@ impl Drop for Pty {
 pub fn read_issue(tty_name: &str) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut content = std::fs::read_to_string("/etc/issue").ok()?;
     let dir = std::path::Path::new("/etc/issue.d");
     let trusted = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    // A broken banner must never block the next login. Follow the
+    // distribution's /etc/issue symlink but check the opened file itself.
+    let base = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open("/etc/issue").ok()?;
+    let metadata = base.metadata().ok()?;
+    if !metadata.is_file() || !trusted(&metadata) { return None; }
+    let mut content = String::new();
+    base.take(65537).read_to_string(&mut content).ok()?;
+    if content.len() > 65536 { return None; }
     if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) {
         let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
             .filter(|f| f.path().extension().is_some_and(|e| e == "issue"))
