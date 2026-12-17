@@ -1,5 +1,6 @@
 """Check the checkout's systemd console as an authenticated, non-root user."""
 from pathlib import Path
+import hashlib
 import secrets
 import subprocess
 import sys
@@ -28,6 +29,10 @@ def check_shared_shells(guest, session):
         return {row[0] for row in rows}
 
     first = expect(1)
+    guest.shell("""echo 'echo "$SHELL" > login-shell' > verify""")
+    guest.keys("b a s h spc v e r i f y ret")
+    wait_for("account shell restored", lambda: guest.shell(
+        "test ! -s login-shell || cat login-shell").strip() == "/bin/bash", 5)
     guest.key("ctrl", "shift", "ret")
     split = expect(2) - first
     guest.key("ctrl", "shift", "t")
@@ -48,12 +53,25 @@ def check(guest, shared=False):
                 (ROOT / "bcon@.service").read_bytes())
     password = secrets.token_hex(10)
     guest.shell("sudo chpasswd", f"tester:{password}\n".encode())
-    if shared:
-        guest.shell("""cat >.bash_profile <<'END'
-if [ -n "$BCON_LOGIN_SOCKET" ]; then
-    exec /usr/local/bin/bcon --session-shell
-fi
-END""")
+    if shared and "--shell " not in guest.shell("LC_ALL=C /bin/login --help"):
+        # The Debian 13 base image predates login --shell. Exercise the
+        # distro binary in this overlay only, keeping the guest PAM stack.
+        name = "login_4.16.0-2+really2.42.4-1_amd64.deb"
+        package = CACHE / name
+        if not package.exists():
+            data = subprocess.check_output(["curl", "-fsSL", "--retry", "3",
+                "https://deb.debian.org/debian/pool/main/u/util-linux/" + name])
+        else:
+            data = package.read_bytes()
+        if hashlib.sha256(data).hexdigest() != "31600f4ed24e829ae8b6471c7950ac13a502136386e48ff1a8f2fee132f31e01":
+            raise ValueError("Unexpected Debian login package digest")
+        if not package.exists():
+            package.write_bytes(data)
+        guest.shell("cat >login.deb && dpkg-deb -x login.deb newer && "
+                    "sudo install -m755 newer/usr/bin/login /usr/bin/login", data)
+    supported = "--shell " in guest.shell("LC_ALL=C /bin/login --help")
+    assert not shared or supported, "console-session requires login --shell"
+    shared = supported
     guest.shell("""set -e
 test ! -e /etc/bcon/config.toml
 sudo systemctl daemon-reload
@@ -172,7 +190,7 @@ END""")
         time.sleep(.7)
         guest.shell(f"sudo loginctl terminate-session {second}")
         wait_for("administrator logout", lambda: not active_session() and prompt(), 12)
-        assert not guest.shell("pgrep -u tester -f '^/usr/local/bin/bcon --session-shell' || true").strip()
+        assert not guest.shell("pgrep -u tester -f '^-bcon$' || true").strip()
         print("PASS administrative logout closes the shared session", flush=True)
     for key in ("w", "q"):
         previous = prompt()

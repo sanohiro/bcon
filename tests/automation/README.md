@@ -118,7 +118,11 @@ acquisition signal on another VT, closes the last pane and tab at the login
 prompt and stops the service from another VT.
 
 Run `tests/automation/qemu/test console-session` to repeat the media checks
-with the optional shared login profile in the guest. Check independent PTYs,
+without changing any shell profiles. If the disposable Debian amd64 guest
+lacks `login --shell`, this test downloads a pinned Debian util-linux 2.42.4
+package, verifies its SHA-256 digest and copies only the login executable
+into the VM overlay. The host and guest PAM configuration stay untouched.
+The regular console-media run uses the guest's installed login. Check independent PTYs,
 session leaders and process groups in a single logind scope. Close the tab
 and the original pane, run the media probes in the remaining pane, then
 log in again and request administrative termination of the new session.
