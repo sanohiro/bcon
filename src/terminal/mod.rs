@@ -123,6 +123,7 @@ fn copy_view_top(grid: &Grid, scroll_offset: usize) -> u64 {
 
 /// Search state
 pub struct SearchState {
+    pub generation: u64,
     /// Search query
     pub query: String,
     /// Match position list: (row, start_col, end_col)
@@ -143,6 +144,10 @@ pub struct SearchState {
 impl SearchState {
     pub fn new() -> Self {
         Self {
+            generation: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             query: String::new(),
             matches: VecDeque::new(),
             removed_matches: 0,
@@ -2802,24 +2807,8 @@ impl Terminal {
     /// If bracketed_paste is enabled, wrap with \e[200~ and \e[201~
     pub fn paste_clipboard(&mut self) -> Result<()> {
         let text = self.clipboard.read()?;
-        if let Some(search) = &mut self.search {
-            // A paste is text, never a sequence of search commands or PTY input.
-            if search.query.len().saturating_add(text.len()) > 16 * 1024 {
-                self.grid.bell_triggered = true;
-                return Ok(());
-            }
-            let mut cr = false;
-            for c in text.chars() {
-                match c {
-                    '\n' if cr => (),
-                    '\n' | '\r' | '\t' => search.query.push(' '),
-                    c if !c.is_control() => search.query.push(c),
-                    _ => (),
-                }
-                cr = c == '\r';
-            }
-            search.clear_matches();
-            self.grid.mark_all_dirty();
+        if self.search.is_some() {
+            self.append_search_text(&text);
         } else if !text.is_empty() {
             self.scroll_to_bottom();
             if self.grid.modes.bracketed_paste {
@@ -3104,6 +3093,32 @@ impl Terminal {
     /// Start search mode
     pub fn start_search(&mut self) {
         self.search = Some(SearchState::new());
+    }
+
+    pub fn search_generation(&self) -> Option<u64> {
+        self.search.as_ref().map(|s| s.generation)
+    }
+
+    pub fn append_search_text(&mut self, text: &str) {
+        if let Some(search) = &mut self.search {
+            // A commit or paste is text, never a sequence of search commands or PTY input.
+            if search.query.len().saturating_add(text.len()) > 16 * 1024 {
+                self.grid.bell_triggered = true;
+                return;
+            }
+            let mut cr = false;
+            for c in text.chars() {
+                match c {
+                    '\n' if cr => (),
+                    '\n' | '\r' | '\t' => search.query.push(' '),
+                    c if !c.is_control() => search.query.push(c),
+                    _ => (),
+                }
+                cr = c == '\r';
+            }
+            search.clear_matches();
+            self.grid.mark_all_dirty();
+        }
     }
 
     /// End search mode

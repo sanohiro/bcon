@@ -1172,6 +1172,60 @@ fn write_key(
     }
 }
 
+fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
+    let mut query_edited = false;
+    if let Some(ref mut search) = term.search {
+        let has_matches = !search.matches.is_empty();
+
+        match keysym {
+            // Escape: End search
+            xkbcommon::xkb::keysyms::KEY_Escape => {
+                term.end_search();
+                info!("Search mode ended");
+            }
+            // Enter: Execute search
+            xkbcommon::xkb::keysyms::KEY_Return
+            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
+                term.execute_search();
+                term.scroll_to_current_match();
+                // If in copy mode, end search and move cursor to match position
+                if term.copy_mode.is_some() {
+                    term.copy_mode_goto_current_match();
+                    term.end_search();
+                }
+            }
+            // Backspace: Delete one character
+            xkbcommon::xkb::keysyms::KEY_BackSpace => {
+                search.query.pop();
+                // Clear matches when query changes
+                search.clear_matches();
+                query_edited = true;
+            }
+            // n / N: Move between matches (only after search executed)
+            xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
+                if has_matches =>
+            {
+                if shift {
+                    search.prev_match();
+                } else {
+                    search.next_match();
+                }
+                term.scroll_to_current_match();
+            }
+            // Normal character: Add to query
+            _ => {
+                if !utf8.is_empty() && !ctrl {
+                    term.append_search_text(utf8);
+                    query_edited = true;
+                }
+            }
+        }
+    }
+    if query_edited {
+        term.grid.mark_all_dirty();
+    }
+}
+
 fn dispatch_key(
     term: &mut terminal::Terminal,
     ime: Option<&input::ime::ImeClient>,
@@ -1194,7 +1248,11 @@ fn dispatch_key(
 /// Drop a pane's IME session when its foreground may no longer use it.
 /// Keys fcitx5 already returned unhandled are the user's own keystrokes and
 /// still go to the terminal; text produced by the input method does not.
-fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme) {
+fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, search: bool) {
+    if search {
+        *state = input::ime::PaneIme::default();
+        return;
+    }
     if let Some(client) = &state.client {
         for event in client.poll_events() {
             if let input::ime::ImeEvent::UnhandledKey(raw) = event {
@@ -1208,7 +1266,7 @@ fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme
 /// Deliver delayed IME results to the pane that owns the input context.
 /// Returns whether to redraw, and whether committed text was sent to the
 /// program (its echo is then worth waiting for).
-fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> (bool, bool) {
+fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool, search: bool) -> (bool, bool) {
     let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
@@ -1219,19 +1277,20 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     };
     let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
     if checked && !allowed(term) {
-        reset_pane_ime(term, state);
+        reset_pane_ime(term, state, search);
         return (true, false);
     }
     let mut redraw = false;
     let mut wrote = false;
     let previous_offset = term.scroll_offset;
     for event in client.poll_events() {
+        if search && term.search.is_none() { break; }
         // UnhandledKey contains the physical event we checked before dispatch.
         // Even a reset forwards it. Recheck the entire foreground group before
         // accepting the first IME-generated event, including ForwardKey.
         if !checked && !matches!(event, input::ime::ImeEvent::UnhandledKey(_)) {
             if !allowed(term) {
-                reset_pane_ime(term, state);
+                reset_pane_ime(term, state, search);
                 return (true, false);
             }
             checked = true;
@@ -1241,6 +1300,13 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 trace!("IME commit received");
                 // Mark cursor row dirty before clearing preedit (for FBO cache)
                 term.grid.mark_dirty(term.grid.cursor_row);
+                if search {
+                    term.append_search_text(&text);
+                    state.preedit.clear();
+                    state.candidates = None;
+                    redraw = true;
+                    continue;
+                }
                 if !text.is_empty() { term.scroll_to_bottom(); }
                 wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
                 if wrote { latency::sent(); }
@@ -1249,7 +1315,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 redraw = true;
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
-                if !segments.is_empty() { term.scroll_to_bottom(); }
+                if !search && !segments.is_empty() { term.scroll_to_bottom(); }
                 // The preedit is the echo of a composing key: the time to
                 // here is the fcitx5 round trip.
                 latency::sent();
@@ -1267,11 +1333,25 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 state.preedit.clear();
                 redraw = true;
             }
+            input::ime::ImeEvent::UnhandledKey(raw) if search => {
+                if raw.is_press {
+                    search_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_shift);
+                    redraw = true;
+                }
+            }
             input::ime::ImeEvent::UnhandledKey(raw) => {
                 write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
             }
             input::ime::ImeEvent::ForwardKey { keysym, state, is_release } => {
                 let utf8 = xkbcommon::xkb::keysym_to_utf8(xkbcommon::xkb::Keysym::new(keysym));
+                if search {
+                    if !is_release {
+                        search_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
+                            state & XKB_MOD_SHIFT != 0);
+                        redraw = true;
+                    }
+                    continue;
+                }
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
                     state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action);
@@ -2570,10 +2650,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mixed_bg_rows = Vec::new();
     let mut previous_background = None;
 
-    let mut ime_states = std::collections::HashMap::<pane::PaneId, input::ime::PaneIme>::new();
+    // A search has its own Fcitx context and receiver. Delayed commits
+    // have no key ID, so sharing the PTY receiver would leak late text.
+    type ImeTarget = (pane::PaneId, Option<u64>);
+    let mut search_keys = std::collections::HashMap::<u32, ImeTarget>::new();
+    let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
     let mut next_ime_cleanup = Instant::now();
-    let mut pending_ime: Option<(pane::PaneId, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
+    let mut pending_ime: Option<(ImeTarget, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
 
     // DRM master state (for VT switching)
     let mut next_master_retry = Instant::now();
@@ -2723,6 +2807,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
                             key_owners.clear();
+                            search_keys.clear();
                             evdev.suspend();
                         }
 
@@ -2833,6 +2918,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
                             key_owners.clear();
+                            search_keys.clear();
                             evdev.suspend();
                         }
 
@@ -2924,6 +3010,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if trial_until.is_some() { display_request = Some(Request::Restore); }
                 pending_input.clear();
                 key_owners.clear();
+                search_keys.clear();
                 toast_notifications.clear();
                 notification_panel_open = false;
                 mouse_selecting = false;
@@ -3472,19 +3559,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
+            let ime_target = (current_active_pid, term.search_generation());
+            let search = ime_target.1.is_some();
             if !pending_input.is_empty() {
                 had_input = true;
-                if let Some(state) = ime_states.get_mut(&current_active_pid) {
+                if let Some(state) = ime_states.get_mut(&ime_target) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
                     if state.client.is_some() && pending_input.iter().any(|e| matches!(e, input::evdev::InputEvent::Key(_)))
                         && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
-                        reset_pane_ime(term, state);
+                        reset_pane_ime(term, state, search);
                         term.grid.mark_all_dirty();
                         needs_redraw = true;
                     }
                 }
             }
-            let pane_ime = ime_states.get(&current_active_pid).and_then(|state| {
+            let pane_ime = ime_states.get(&ime_target).and_then(|state| {
                 state.client.as_ref().filter(|client| !client.disconnected()
                     && (!is_root || state.uid.is_some()))
             });
@@ -3494,6 +3583,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let input::evdev::InputEvent::Key(ref raw) = event {
                     if raw.action == input::KeyAction::Press {
                         key_owners.remove(&raw.keycode);
+                        search_keys.remove(&raw.keycode);
                     }
                     // Check for VT switch key combination (Ctrl+Alt+Fn)
                     // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
@@ -3536,6 +3626,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     shift_pressed = raw.mods_shift;
 
                     if !raw.is_press {
+                        if let Some(owner) = search_keys.get(&raw.keycode) {
+                            if *owner == ime_target && pane_ime.is_some_and(|ic| !ic.send_key(raw)) {
+                                pending_input.push_front(event);
+                                break;
+                            }
+                            search_keys.remove(&raw.keycode);
+                            continue;
+                        }
                         if let Some(&owner) = key_owners.get(&raw.keycode).filter(|&&id| id != current_active_pid) {
                             if let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&owner)) {
                                 // Never route a background release through the focused IME.
@@ -3545,7 +3643,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             term = tab_mgr.active_terminal_mut();
                             continue;
                         }
-                        if key_owners.contains_key(&raw.keycode) && !dispatch_key(term, pane_ime, raw) {
+                        if key_owners.contains_key(&raw.keycode) && !dispatch_key(term, pane_ime.filter(|_| !search), raw) {
                             pending_input.push_front(event);
                             break;
                         }
@@ -3982,6 +4080,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // /: Enter search mode
                             xkbcommon::xkb::keysyms::KEY_slash => {
                                 term.start_search();
+                                needs_redraw = true;
+                                break;
                             }
                             _ => {}
                         }
@@ -3994,67 +4094,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if term.search.is_none() {
                             term.start_search();
                             info!("Search mode started");
+                            needs_redraw = true;
+                            break;
                         }
                         needs_redraw = true;
                         continue;
                     }
 
-                    // Key input processing in search mode
                     if term.search.is_some() {
-                        let mut query_edited = false;
-                        if let Some(ref mut search) = term.search {
-                            let has_matches = !search.matches.is_empty();
-
-                            match raw.keysym {
-                                // Escape: End search
-                                xkbcommon::xkb::keysyms::KEY_Escape => {
-                                    term.end_search();
-                                    info!("Search mode ended");
-                                }
-                                // Enter: Execute search
-                                xkbcommon::xkb::keysyms::KEY_Return
-                                | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                                    term.execute_search();
-                                    term.scroll_to_current_match();
-                                    // If in copy mode, end search and move cursor to match position
-                                    if term.copy_mode.is_some() {
-                                        term.copy_mode_goto_current_match();
-                                        term.end_search();
-                                    }
-                                }
-                                // Backspace: Delete one character
-                                xkbcommon::xkb::keysyms::KEY_BackSpace => {
-                                    search.query.pop();
-                                    // Clear matches when query changes
-                                    search.clear_matches();
-                                    query_edited = true;
-                                }
-                                // n / N: Move between matches (only after search executed)
-                                xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
-                                    if has_matches =>
-                                {
-                                    if shift {
-                                        search.prev_match();
-                                    } else {
-                                        search.next_match();
-                                    }
-                                    term.scroll_to_current_match();
-                                }
-                                // Normal character: Add to query
-                                _ => {
-                                    if !raw.utf8.is_empty() && !ctrl {
-                                        search.query.push_str(&raw.utf8);
-                                        // Clear matches when query changes
-                                        search.clear_matches();
-                                        query_edited = true;
-                                    }
-                                }
+                        if raw.action == input::KeyAction::Repeat && search_keys.get(&raw.keycode) != Some(&ime_target) {
+                            continue;
+                        }
+                        if let Some(client) = pane_ime {
+                            if !client.send_key(raw) {
+                                pending_input.push_front(event);
+                                break;
                             }
+                        } else {
+                            search_key(term, keysym, &raw.utf8, ctrl, shift);
                         }
-                        if query_edited {
-                            term.grid.mark_all_dirty();
-                        }
+                        search_keys.insert(raw.keycode, ime_target);
                         needs_redraw = true;
+                        if term.search.is_none() { break; }
                         continue;
                     }
 
@@ -4531,7 +4592,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
         }
-        let state = ime_states.entry(current_active_pid).or_default();
+        let ime_target = (current_active_pid, term.search_generation());
+        let state = ime_states.entry(ime_target).or_default();
         if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
             && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
             let uid = if is_root { term.logged_in_uid() } else { None };
@@ -4540,20 +4602,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if (!is_root || uid.is_some()) && term.ime_foreground_allowed(uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw())) {
                 let address = ime_buses.get(&uid).map(|bus| bus.address.clone()).or_else(|| dbus_addr.clone());
                 match input::ime::connect_in_background(uid, address, retry && !ime_buses.contains_key(&uid)) {
-                    Ok(job) => pending_ime = Some((current_active_pid, uid, job)),
+                    Ok(job) => pending_ime = Some((ime_target, uid, job)),
                     Err(e) => warn!("Cannot start IME connection: {e}"),
                 }
             }
         }
         let _ = term;
-        ime_states.retain(|id, state| {
-            let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
+        ime_states.retain(|&(id, generation), state| {
+            let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&id)) else { return false };
+            let search = generation.is_some();
+            if search && generation != pane.terminal.search_generation() { return false; }
             if !cfg.terminal.ime {
-                reset_pane_ime(&mut pane.terminal, state);
+                reset_pane_ime(&mut pane.terminal, state, search);
                 return false;
             }
-            let focused = *id == current_active_pid;
-            match apply_ime_events(&mut pane.terminal, state, focused, is_root) {
+            let focused = (id, generation) == ime_target && restore.master;
+            match apply_ime_events(&mut pane.terminal, state, focused, is_root, search) {
                 (true, true) if focused => {
                     echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                 }
@@ -4570,7 +4634,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter_map(|p| p.terminal.logged_in_uid()).collect();
             ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
         }
-        let overlay = ime_states.entry(current_active_pid).or_default();
+        let overlay = ime_states.entry((current_active_pid, tab_mgr.active_terminal().search_generation())).or_default();
         let preedit = &overlay.preedit;
         let candidate_state = &overlay.candidates;
 
@@ -6806,20 +6870,130 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             true
         };
 
+        // === Search bar (screen bottom) ===
+        let mut search_column = None;
+        if term.search.is_some() {
+            if let Some(ref search) = term.search {
+                let bar_h = cell_h + 8.0;
+                let bar_y = screen_h as f32 - bar_h;
+                let padding = 8.0_f32;
+
+                // Background
+                ui_renderer.begin();
+                ui_renderer.push_rounded_rect(
+                    0.0,
+                    bar_y,
+                    screen_w as f32,
+                    bar_h,
+                    0.0,
+                    UI_HEADER_BG,
+                );
+                ui_renderer.flush(gl, screen_w, screen_h);
+
+                // Text
+                text_renderer.begin();
+
+                // Background color for LCD compositing (matches ui_renderer bar)
+                let search_bar_bg = rgb(UI_HEADER_BG);
+
+                // Prompt "/"
+                let prompt = "/";
+                for ch in prompt.chars() {
+                    glyph_atlas.ensure_glyph(ch);
+                }
+                text_renderer.push_text_with_bg(
+                    prompt,
+                    padding,
+                    bar_y + 4.0 + ascent,
+                    [0.6, 0.6, 0.6, 1.0],
+                    search_bar_bg,
+                    &glyph_atlas,
+                );
+
+                // Search query
+                let query_x = padding + cell_w;
+                for ch in search.query.chars() {
+                    glyph_atlas.ensure_glyph(ch);
+                }
+                text_renderer.push_text_with_bg(
+                    &search.query,
+                    query_x,
+                    bar_y + 4.0 + ascent,
+                    [1.0, 1.0, 1.0, 1.0],
+                    search_bar_bg,
+                    &glyph_atlas,
+                );
+
+                // Cursor
+                let query_cols: usize = search
+                    .query
+                    .chars()
+                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                    .sum();
+                search_column = Some(query_cols + 1);
+                let cursor_x = query_x + query_cols as f32 * cell_w;
+                text_renderer.push_rect(
+                    cursor_x,
+                    bar_y + 4.0,
+                    2.0,
+                    cell_h,
+                    [1.0, 1.0, 1.0, 0.8],
+                    &glyph_atlas,
+                );
+
+                // Match count display
+                if !search.matches.is_empty() {
+                    let match_info =
+                        format!("{}/{}", search.current_match + 1, search.matches.len());
+                    for ch in match_info.chars() {
+                        glyph_atlas.ensure_glyph(ch);
+                    }
+                    let info_cols: usize = match_info
+                        .chars()
+                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                        .sum();
+                    let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
+                    text_renderer.push_text_with_bg(
+                        &match_info,
+                        info_x,
+                        bar_y + 4.0 + ascent,
+                        [0.7, 0.7, 0.7, 1.0],
+                        search_bar_bg,
+                        &glyph_atlas,
+                    );
+                }
+
+                glyph_atlas.upload_if_dirty(gl);
+                text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            }
+        }
+
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
-        let mut preedit_start = grid.cursor_col;
+        let ime_column = search_column.unwrap_or(grid.cursor_col);
+        let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
+        let ime_top = if search_column.is_some() {
+            screen_h as f32 - cell_h - 4.0
+        } else {
+            margin_y + grid.cursor_row as f32 * cell_h
+        };
+        let mut preedit_start = ime_column;
         let mut preedit_caret = None;
-        if !preedit.is_empty() && term.scroll_offset == 0 {
+        if !preedit.is_empty() && (search_column.is_some() || term.scroll_offset == 0) {
             use unicode_normalization::UnicodeNormalization;
             let text = preedit.text();
-            let line = preedit.layout(&text, grid.cursor_col, grid.cols());
+            let cols = if search_column.is_some() {
+                ((screen_w as f32 - 16.0) / cell_w) as usize
+            } else { grid.cols() };
+            let line = preedit.layout(&text, ime_column, cols);
             preedit_start = line.start;
-            preedit_caret = Some((line.caret, line.caret < line.start + line.width));
-            let pe_y = margin_y + grid.cursor_row as f32 * cell_h;
+            if search_column.is_none() {
+                preedit_caret = Some((line.caret, line.caret < line.start + line.width));
+            }
+            let pe_y = ime_top;
             text_renderer.begin();
             // Paint all backgrounds before glyphs so overhangs survive.
-            let mut x = margin_x + line.start as f32 * cell_w;
+            let mut x = ime_left + line.start as f32 * cell_w;
             for glyph in &line.glyphs {
                 let bg = if glyph.highlighted { [0.7, 0.7, 0.7, 1.0] } else { default_bg };
                 let width = glyph.width as f32 * cell_w;
@@ -6829,7 +7003,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 x += width;
             }
-            let mut x = margin_x + line.start as f32 * cell_w;
+            let mut x = ime_left + line.start as f32 * cell_w;
             emoji_renderer.begin();
             for glyph in line.glyphs {
                 let span = glyph.width as f32 * cell_w;
@@ -6893,9 +7067,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Window position: directly below preedit (include margin)
                 let pe_col = preedit_start;
-                let pe_row = grid.cursor_row;
-                let mut win_x = margin_x + pe_col as f32 * cell_w;
-                let mut win_y = margin_y + (pe_row + 1) as f32 * cell_h;
+                let mut win_x = ime_left + pe_col as f32 * cell_w;
+                let mut win_y = ime_top + cell_h;
 
                 // Screen edge overflow correction
                 if win_x + win_w > screen_w as f32 {
@@ -6903,7 +7076,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 if win_y + win_h > screen_h as f32 {
                     // Display above
-                    win_y = (margin_y + pe_row as f32 * cell_h - win_h).max(0.0);
+                    win_y = (ime_top - win_h).max(0.0);
                 }
 
                 // Pass 2: UI background rendering (rounded rectangle)
@@ -7083,102 +7256,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // === Search bar (screen bottom) ===
-        if term.search.is_some() {
-            if let Some(ref search) = term.search {
-                let bar_h = cell_h + 8.0;
-                let bar_y = screen_h as f32 - bar_h;
-                let padding = 8.0_f32;
-
-                // Background
-                ui_renderer.begin();
-                ui_renderer.push_rounded_rect(
-                    0.0,
-                    bar_y,
-                    screen_w as f32,
-                    bar_h,
-                    0.0,
-                    UI_HEADER_BG,
-                );
-                ui_renderer.flush(gl, screen_w, screen_h);
-
-                // Text
-                text_renderer.begin();
-
-                // Background color for LCD compositing (matches ui_renderer bar)
-                let search_bar_bg = rgb(UI_HEADER_BG);
-
-                // Prompt "/"
-                let prompt = "/";
-                for ch in prompt.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                text_renderer.push_text_with_bg(
-                    prompt,
-                    padding,
-                    bar_y + 4.0 + ascent,
-                    [0.6, 0.6, 0.6, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Search query
-                let query_x = padding + cell_w;
-                for ch in search.query.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                text_renderer.push_text_with_bg(
-                    &search.query,
-                    query_x,
-                    bar_y + 4.0 + ascent,
-                    [1.0, 1.0, 1.0, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Cursor
-                let query_cols: usize = search
-                    .query
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
-                let cursor_x = query_x + query_cols as f32 * cell_w;
-                text_renderer.push_rect(
-                    cursor_x,
-                    bar_y + 4.0,
-                    2.0,
-                    cell_h,
-                    [1.0, 1.0, 1.0, 0.8],
-                    &glyph_atlas,
-                );
-
-                // Match count display
-                if !search.matches.is_empty() {
-                    let match_info =
-                        format!("{}/{}", search.current_match + 1, search.matches.len());
-                    for ch in match_info.chars() {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                    let info_cols: usize = match_info
-                        .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                        .sum();
-                    let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
-                    text_renderer.push_text_with_bg(
-                        &match_info,
-                        info_x,
-                        bar_y + 4.0 + ascent,
-                        [0.7, 0.7, 0.7, 1.0],
-                        search_bar_bg,
-                        &glyph_atlas,
-                    );
-                }
-
-                glyph_atlas.upload_if_dirty(gl);
-                text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            }
         }
 
         // === Toast notifications + progress bar ===

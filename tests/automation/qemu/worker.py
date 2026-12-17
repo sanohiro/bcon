@@ -260,6 +260,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("leftpane > ")
     elif case == "ime-bottom":
         display("\033[37;99H")
+    elif case == "ime-search":
+        display("日本語 > ")
     elif case == "ime-edge":
         display("\033[1;99H")
     elif case in ("ime", "ime-flag"):

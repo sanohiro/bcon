@@ -23,7 +23,7 @@ ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
 CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
-         "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
+         "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
 def wait_for(description, check, timeout=45):
@@ -709,6 +709,28 @@ class Guest:
             self.expect("edge-conversion", lambda im: self.font.find(im, "日本語", [0]) == (93, 0))
             self.keys("ret ctrl+spc")
             expected = "日本語"
+        elif name == "ime-search":
+            before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
+            self.keys("ctrl+shift+f")
+            self.shell(f"timeout 10 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
+                       f"-gt {before}; do sleep .1; done'")
+
+            def bar(im, word):
+                strip = im.crop((0, im.height - 32, im.width, im.height))
+                return self.font.find(strip, word, [0]) == (1, 0)
+
+            self.keys("ctrl+spc n i h o n g o")
+            self.expect("search-preedit", lambda im: bar(im, "にほんご"))
+            self.key("spc")
+            self.expect("search-convert", lambda im: bar(im, "日本語"))
+            self.keys("ret ctrl+spc ret")
+            self.expect("search-match", lambda im: sum(
+                n for n, (r, g, b) in im.crop((8, 8, 68, 28)).getcolors(1200)
+                if r > g + 25 and g > b + 25) > 100)
+            self.key("esc")
+            self.expect("search-exit", lambda im: im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
+            self.key("a")
+            expected = "a"
         elif name == "ime":
             self.keys("ctrl+spc n i h o n g o")
             self.expect("ime-before-cancel", lambda im: self.font.find(im, "にほんご", [0]) == (7, 0))
