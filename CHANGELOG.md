@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Allow new service panes and tabs only from an identified non-root login. Holding a creation shortcut opens one pane or tab.
 - Carry Caps Lock and Num Lock across service keyboard fallback. Count mouse buttons across devices and finish application drags on VT loss or resume.
-- Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the direct login path.
+- Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the system login prompt.
 - Restore kernel keyboard input on a verified service VT when libinput has no typing keyboard. Resume libinput after transient failures and keep held keys on other keyboards during hotplug.
 - Use system XKB layout assignments when no layout was selected. Support dead keys and Compose outside IME and Kitty keyboard handling. Match input and DRM devices to the session seat.
 - Restore static console output and clear held input after suspend, including when the active VT stays the same. Ignore delayed VT acquisition signals while another console is active.
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Copy, select words and search across soft wraps without inserting padding before wide characters. Preserve blank lines, the scrollback view, retained selections and the current search hit across resize.
 - Manually launched bcon can now restore the terminal and exit if the shell takes back the foreground during shutdown.
 - Prevent the service and an alternate automatic login provider such as kmscon from accepting the same input on one VT. Release the service's private input method at logout.
-- Pass the primary VT and seat to login so logind can apply local power policy where PAM accepts the environment. Some SELinux configurations still require authentication.
+- Register the primary service login on its VT and seat, including on Fedora and openSUSE with the RPM SELinux policy. Local power operations follow the system policy.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
 
 ## [1.9.1] - 2026-12-16

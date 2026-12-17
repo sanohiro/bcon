@@ -332,7 +332,7 @@ Exit bcon to log out. Remove the block to undo.
 
 The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
 
-The service normally waits for a username before starting `/bin/login`. On SELinux systems it starts `login` directly, so the login timeout also applies while entering the username. Passwords and account policies stay with `login` and PAM.
+The service normally waits for a username before starting `/bin/login`. On SELinux systems `login` displays the username prompt, so the login timeout also applies while entering the username. Passwords and account policies stay with `login` and PAM.
 
 When the service loses its typing keyboard in libinput, the foreground VT can still use the kernel console keymap. This may differ from your XKB layout. Reconnecting a typing keyboard restores bcon shortcuts and XKB input.
 
@@ -368,7 +368,7 @@ The service needs no edits to your shell profile. On supported systems, tabs and
 
 Older versions of `login` without `--shell` and unsupported shells keep separate sessions. Power operations may prompt for authentication in additional panes. Compare `loginctl show-session self -p Id -p Seat -p Scope` in two panes to check whether they share a session.
 
-On Fedora 45, openSUSE Leap 16.0 and Tumbleweed with SELinux enforcing, even the first service pane may require authentication for power operations. Check `loginctl show-session self -p Seat -p VTNr`. If the seat is empty, you can use the regular console login and start bcon as your own user to keep that session.
+On Fedora and openSUSE with SELinux, the RPM registers the first login on the physical console. After an upgrade, log out and restart the service from another console to load the new binary. For `bcon@tty2`, check that `loginctl show-session self -p Seat -p VTNr` reports `seat0` and VT 2. Additional panes have separate logins. Power operations follow your system policy.
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>

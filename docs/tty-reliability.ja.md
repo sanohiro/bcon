@@ -57,7 +57,7 @@ Debian 13.8 x86_64、Linux 6.12.121、systemd 257.13、Q35、Standard VGA 16 MiB
 
 [agetty](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/agetty.c) の get_logname と [login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c) の alarm の順序を参照した。agetty を PTY で直接動かす試作はログインできたが、シリアル回線用の termio_final により IEXTEN と ECHOCTL が消え、IXOFF が付いたため見送った。
 
-主ログインは検証済みの VT に限り、新しい PTY の標準行編集で名前を1行受け付ける。空行、先頭のハイフン、制御文字、空白を含む名前、256バイト超、UTF-8 以外を受け付けない。シェルを通さず同じ PID で /bin/login -p -- と名前を実行する。パスワード入力、認証失敗、PAM、アカウント制限とタイムアウトは login に任せる。ゲストで IUTF8、IEXTEN、ECHOCTL と IXOFF 無効を確認した。SELinux の判定ファイルが存在するか存在確認に失敗した場合は、既存のラベル遷移を守るため従来どおり直接 login を起動する。この経路のユーザー名待ちには引き続き認証タイムアウトがかかる。パッケージのポリシーを緩めていない。
+主ログインは検証済みの VT に限り、新しい PTY の標準行編集で名前を1行受け付ける。空行、先頭のハイフン、制御文字、空白を含む名前、256バイト超、UTF-8 以外を受け付けない。シェルを通さず同じ PID で /bin/login -p -- と名前を実行する。パスワード入力、認証失敗、PAM、アカウント制限とタイムアウトは login に任せる。ゲストで IUTF8、IEXTEN、ECHOCTL と IXOFF 無効を確認した。SELinux の判定ファイルが存在するか存在確認に失敗した場合は、RPM 版では後述の専用プログラムを経由し、未導入なら直接 login を起動する。この経路のユーザー名待ちには引き続き認証タイムアウトがかかる。
 
 ### 入力と seat
 
@@ -114,7 +114,7 @@ Rust は351件成功、17件除外。通常の QEMU 51件、console-input、cons
 2026-12-17、[計画 02](console-plan.ja.md#s02) の実装。サービスが対応状況を確認し、自動で経路を選ぶ。ログインファイルから監督プロセスを起動する試作は撤去した。設定項目の追加、ユーザーのシェル登録、PAM、polkit の変更はない。
 
 - [util-linux 2.42 の login](https://github.com/util-linux/util-linux/blob/v2.42/login-utils/login.1.adoc) が提供する `--shell` を使う。バージョン文字列で決めず、サービスが C ロケールで `/bin/login --help` の対応を確認する。
-- 対象は標準パス（/usr/bin/bcon または /usr/local/bin/bcon）の検証済みサービス VT で、登録シェルが /bin または /usr/bin の bash、sh、dash、zsh、fish である一般ユーザー。従来の SELinux 直接 login 経路、root、制限シェル、独自ラッパー、非対応の login は独立ログインを維持する。直接起動とその自動起動は変更しない。
+- 対象は標準パス（/usr/bin/bcon または /usr/local/bin/bcon）の検証済みサービス VT で、登録シェルが /bin または /usr/bin の bash、sh、dash、zsh、fish である一般ユーザー。SELinux の login 経路、root、制限シェル、独自ラッパー、非対応の login は独立ログインを維持する。直接起動とその自動起動は変更しない。
 - シェル引数は固定パスのみ。[login の実装](https://github.com/util-linux/util-linux/blob/v2.42/login-utils/login.c) はスペースを含む値をコマンドとして扱うため、任意の文字列やオプションを連結しない。認証の再試行で対象が変わる場合に備えて、認証後の実 UID と登録シェルを再確認し、対象外なら監督プロセスを開始せず再ログインを求める。各シェルでは SHELL を登録パスに戻す。
 
 ### 仕組み
@@ -188,7 +188,7 @@ bcon@tty2 で一般ユーザーとして認証し、SSH 接続を切ってから
 
 [Fedora 45 の autovt](https://fedoraproject.org/wiki/Changes/UseKmsconVTConsole) は kmsconvt を指す。tty2 に切り替えてから bcon を起動すると、getty@tty2 をマスクしていても同一のキー操作で別々の PTY に2つのログインが成立した。サービスの Conflicts と Before に autovt@%i.service を追加した。先に kmscon が動いている場合も、先に bcon を起動して tty2 → tty3 → tty2 と切り替える場合も、tty2 のログインは1つになった。ほかの VT の kmscon は維持された。openSUSE の標準構成では修正前も二重起動しなかった。console-input は別の autovt を用意して競合の解消を検査する。
 
-### 残る制約
+### 修正前の比較
 
 同一ゲストの tty2 で bcon サービスを停止し、標準の autovt で再ログインして比較した。SSH を切ってから端末内で logind に CanPowerOff、CanReboot、CanSuspend を照会した。各欄の判定は3操作すべてに共通。電源操作自体は実行していない。
 
@@ -200,10 +200,23 @@ bcon@tty2 で一般ユーザーとして認証し、SSH 接続を切ってから
 
 3環境とも bcon から起動した login の環境に XDG_SEAT=seat0 と XDG_VTNR=2 があり、/proc の auxv では AT_SECURE=1 だった。[pam_systemd](https://github.com/systemd/systemd/blob/v257/src/login/pam_systemd.c) は PAM 環境に値がない場合に [secure_getenv](https://man7.org/linux/man-pages/man3/getenv.3.html) を使うため、この条件ではプロセス環境からの取得ができない。標準の getty は実 VT から判定でき、Fedora の kmscon 側の login は AT_SECURE=0 だった。二重起動時に seat0 が付いたのは kmscon 側だった。login の --shell 対応とは別の問題である。
 
-SELinux の保護を弱める変更、PAM ファイルの編集、polkit 例外は入れていない。今後は実 VT の情報を認証前に信頼できる経路で PAM に渡す設計を別途検討する。ユーザー入力から seat を決定しない。現在は標準コンソールでログインして直接起動すれば既存セッションを維持できる。
+### RPM 版の修正と再検証
+
+[専用の起動プログラム](../packaging/bcon-login.c)を /usr/libexec/bcon-login に root 所有、モード 0700 でインストールする。サービスが標準入力と対象 VT の一致を確認した主ログインでだけ使う。VT 番号は標準入力のデバイス番号から取り、起動プログラムでも 1〜63 の正規表記に限定する。任意のユーザー名、シェル、login オプションは受け取らない。
+
+- [RPM ポリシー](../packaging/bcon.cil)で bcon_t から専用ラベルのプログラムを経て local_login_t に遷移する。遷移時の安全な実行を維持し、noatsecure は付与しない。環境を許可した端末・ロケール情報と検証済みの seat0、VT 番号から組み直し、同じ PID、同じドメインで /bin/login -p を実行する。PAM と polkit の設定は変更しない。
+- local_login_t から login_exec_t を同じドメインで実行する execute_no_trans が必要だった。これは当該型の組全体に適用される。初回の試作ではこの許可がなく Fedora の監査ログに拒否が記録された。SELinux の状態ファイルにアクセスできない場合にも専用プログラムを選ぶ。通常ユーザーによる起動と分割先はこの経路を使わない。
+- 上の3ゲストで署名したテスト RPM を導入し、SELinux Enforcing のまま検証した。主ログインで /bin/login の AT_SECURE は 0、ログインは seat0、VT2、Active=yes になった。SSH を切って照会した3操作は標準のコンソールと同じ yes。別の使い捨て VM で一般ユーザーが sudo なしの systemctl poweroff を実行し、3環境すべてで VM 終了を確認した。再起動とサスペンドは許可照会のみ。分割先には seat が付かず、tty3 への切り替えで主ログインは Active=no になった。記録は work/tty8 の各 -v2 と -power。
+- 共有ログインの対象は変わらない。複数ユーザー、別の認証ポリシー、抑止ロックがある場合の電源操作は OS の判定に従う。
 
 ### シェルと IME の再検証
 
 Debian 13.8 と login 2.42.4 では Zsh と Fish の両方で分割時の PTY は別、ログインは1つ。最初の exit 後も同じ seat0 を維持し、最後の exit でログインが終了した。サービス再起動は0回。
 
 変換中に管理者がログインを終了した後、定期清掃まで旧ユーザーの Fcitx5 が残る場合があった。最終ペイン終了時にプライベートバスを解放し、接続中の結果も引き継がないようにした。Debian の終了指示から約0.6秒待って採取した記録で、修正前は旧プロセスが残り、修正後は終了していた。console-session に終了検査を追加した。Debian、Fedora、Leap、Tumbleweed で別 UID に交代し、先頭の入力が abc、次の変換結果が日本語であることを確認した。SELinux の監査ログには補助プロセスの照会などで拒否記録もあり、全アクセスの許可を意味しない。
+
+### RPM 版の回帰試験
+
+- tests/automation/rpm/login.c は login の実行をテスト用関数に置き換え、引数、UID、端末、環境変数の選別を検査する。実アカウントで認証しない。
+- tests/automation/rpm/packages.sh はインストールと更新時に起動プログラムのラベルと所有者・モードを検査する。tests/automation/qemu/package_guest.py は実際のログインシェルで loginctl show-session self を実行し、最初のログイン、IME 有効時、再ログインで seat0、VT2、Active=yes、TTY=pts/N を確認する。
+- ローカルの work/tty8/*-full は x86_64 の署名付きテスト RPM と使い捨ての KVM ゲストを使用。ARM64 は既存の 1.9.1 アーカイブを使って新しい起動プログラムのクロスビルドと RPM への収録を検査した。ARM64 上の動作は未検証。
