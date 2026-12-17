@@ -2336,7 +2336,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Create OpenGL ES renderer
     info!("Creating OpenGL ES renderer...");
     startup.mark("gles_start");
-    let renderer = gpu::GlRenderer::new(&egl_context)?;
+    let mut renderer = gpu::GlRenderer::new(&egl_context)?;
     startup.mark("gles_symbols");
     renderer.set_viewport(
         0,
@@ -2473,19 +2473,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     startup.mark("emoji_atlas");
+    let configure_renderers = |mut r: gpu::Renderers, cfg: &config::Config, rot| {
+        r.text.set_subpixel_bgr(subpixel_bgr);
+        r.text.set_gamma(cfg.font.lcd_gamma);
+        r.text.set_stem_darkening(cfg.font.lcd_stem_darkening);
+        r.text.set_contrast(cfg.font.lcd_contrast);
+        r.text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+        r.text.set_rotation(rot);
+        r.ui.set_rotation(rot);
+        r.image.set_rotation(rot);
+        r.emoji.set_rotation(rot);
+        r.curly.set_rotation(rot);
+        r
+    };
     let gpu::Renderers {
         text: mut text_renderer, ui: mut ui_renderer, image: mut image_renderer,
         emoji: mut emoji_renderer, curly: mut curly_renderer,
-    } = match early_renderers {
+    } = configure_renderers(match early_renderers {
         Some(ready) => ready,
         None => gpu::Renderers::new(gl)?,
-    };
-    text_renderer.set_subpixel_bgr(subpixel_bgr);
-    text_renderer.set_gamma(cfg.font.lcd_gamma);
-    text_renderer.set_stem_darkening(cfg.font.lcd_stem_darkening);
-    text_renderer.set_contrast(cfg.font.lcd_contrast);
-    text_renderer.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
-
+    }, &cfg, display_config.rotation);
     info!(
         "LCD subpixel settings: {:?} (BGR={}, gamma={:.2}, contrast={:.2}, fringe={:.2})",
         lcd_subpixel,
@@ -2494,16 +2501,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         cfg.font.lcd_contrast,
         cfg.font.lcd_fringe_reduction
     );
-
-    // Propagate display rotation to all renderers (used by their projection matrix).
-    {
-        let rot = display_config.rotation;
-        text_renderer.set_rotation(rot);
-        ui_renderer.set_rotation(rot);
-        image_renderer.set_rotation(rot);
-        emoji_renderer.set_rotation(rot);
-        curly_renderer.set_rotation(rot);
-    }
 
     startup.mark("shaders");
     // Allocate the retained frame only when a partial repaint can use it.
@@ -2731,7 +2728,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let mut resume_detector = session::ResumeDetector::default();
     let mut close_login = false;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let mut verify_seat = None;
+    let mut recovery_at = None;
+    let mut recovery_delay = Duration::from_millis(100);
     'main_loop: loop {
+        let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
         available_rect = pane::PaneRect::new(
@@ -2948,7 +2950,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Invalidate GPU textures (may have been lost during suspend).
                         glyph_atlas.invalidate();
                         emoji_atlas.invalidate();
-                        image_renderer.invalidate_all(gl);
+                        if !egl_context.context_lost() { image_renderer.invalidate_all(gl); }
                         info!("GPU textures invalidated for re-upload");
 
                         // Send focus in event to terminal applications.
@@ -2957,6 +2959,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                 }
+            }
+            // A logind restart can revoke both input and DRM without a
+            // libseat disconnect. Never fall back to privileged direct access.
+            // Give a concurrent VT switch time to deliver its disable event.
+            let failed = seat_session.borrow_mut().take_release_failure();
+            let foreground = || restore.master && seat_session.borrow().is_active()
+                && target_vt.is_some_and(drm::is_vt_active);
+            if let Some(deadline) = verify_seat {
+                if !restore.master {
+                    verify_seat = None;
+                } else if Instant::now() >= deadline {
+                    verify_seat = None;
+                    if foreground() && drm_device.master_denied() {
+                        warn!("Seat control lost, returning to the login terminal");
+                        restore.master = false;
+                        break 'main_loop;
+                    }
+                }
+            } else if failed && foreground() && drm_device.master_denied() {
+                verify_seat = Some(Instant::now() + Duration::from_secs(1));
             }
         }
 
@@ -3045,7 +3067,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Invalidate GPU textures (may have been lost during suspend).
                         glyph_atlas.invalidate();
                         emoji_atlas.invalidate();
-                        image_renderer.invalidate_all(gl);
+                        if !egl_context.context_lost() { image_renderer.invalidate_all(gl); }
                         info!("GPU textures invalidated for re-upload");
 
                         // Send focus in event to terminal applications.
@@ -3187,7 +3209,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             cursor_restore_pending = true;
             glyph_atlas.invalidate();
             emoji_atlas.invalidate();
-            image_renderer.invalidate_all(gl);
+            if !egl_context.context_lost() { image_renderer.invalidate_all(gl); }
             for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                 pane.terminal.mark_all_dirty();
             }
@@ -3206,7 +3228,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(evdev) = &mut evdev_keyboard { evdev.resume(); }
                         glyph_atlas.invalidate();
                         emoji_atlas.invalidate();
-                        image_renderer.invalidate_all(gl);
+                        if !egl_context.context_lost() { image_renderer.invalidate_all(gl); }
                         tab_mgr.active_terminal_mut().mark_all_dirty();
                         needs_redraw = true;
                         continue;
@@ -3236,6 +3258,70 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 info!("Shutdown signal received while VT inactive, exiting...");
                 break;
             }
+            continue;
+        }
+        if egl_context.context_lost() {
+            // Do not spin if a driver accepts a new context but loses it
+            // again on its first swap. Keep dispatching VT and stop events.
+            if let Some(at) = recovery_at.filter(|at| *at > Instant::now()) {
+                idle_fds.clear();
+                if let Some(vt) = &vt_switcher { idle_fds.push(read_pollfd(vt.as_raw_fd())); }
+                #[cfg(all(target_os = "linux", feature = "seatd"))]
+                if let Some(seat) = &seat_session {
+                    if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
+                }
+                wait_for_activity(&mut idle_fds, at);
+                continue;
+            }
+            let rebuilt = egl_context.rebuild(|egl| {
+                let fresh = gpu::GlRenderer::new(egl)?;
+                fresh.set_viewport(0, 0, display_config.width as i32, display_config.height as i32);
+                let programs = gpu::Renderers::new(fresh.gl())?;
+                glyph_atlas.restore_texture(fresh.gl())?;
+                Ok((fresh, programs))
+            });
+            recovery_at = Some(Instant::now() + recovery_delay);
+            recovery_delay = (recovery_delay * 2).min(Duration::from_secs(2));
+            let (fresh, programs) = match rebuilt {
+                Ok(ready) => ready,
+                Err(e) => {
+                    let now = Instant::now();
+                    if last_present_warning.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
+                        warn!("EGL recovery failed, keeping sessions active: {e:#}");
+                        last_present_warning = Some(now);
+                    }
+                    tab_mgr.process_all_pty(false);
+                    continue;
+                }
+            };
+            renderer = fresh;
+            gpu::Renderers {
+                text: text_renderer, ui: ui_renderer, image: image_renderer,
+                emoji: emoji_renderer, curly: curly_renderer,
+            } = configure_renderers(programs, &cfg, display_config.rotation);
+            emoji_atlas.forget_texture();
+            fbo = None;
+            spare_fbo = None;
+            spare_expiry = None;
+            spare_margins_valid = false;
+            blit_history = Default::default();
+            previous_layout.clear();
+            previous_background = None;
+            edit_history = None;
+            for tab in &mut tab_mgr.tabs {
+                for pane in tab.panes.values_mut() {
+                    pane.terminal.mark_all_dirty();
+                    pane.terminal.grid.mark_images_dirty();
+                }
+            }
+            present_retry = None;
+            failed_frames = 0;
+            needs_redraw = true;
+            // Never replay typing from a blind interval into a newly visible prompt.
+            input_since = latency::monotonic_usec().unwrap_or(0);
+            if let Some(kb) = &mut evdev_keyboard { kb.cancel_repeat(); }
+            if let Some(kb) = &keyboard { kb.discard_input(); }
+            info!("Restored EGL context and invalidated all panes");
             continue;
         }
         if cursor_restore_pending {
@@ -3523,6 +3609,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }).is_ok()
                 });
                 egl_context.check_window()?;
+                if egl_context.context_lost() {
+                    display_request = Some(request);
+                    continue;
+                }
                 if reverting && activated.is_none() {
                     // Keep the origin while the probe is inconclusive. Suppress
                     // countdown frames and F12 once rollback has started.
@@ -4056,7 +4146,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term {
+                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
                         }
@@ -4079,7 +4169,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term {
+                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
                         }
@@ -4209,7 +4299,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     (rect.height / cell_h).floor().max(1.) as usize);
                         let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(mut new_term) = new_term {
+                        if let Ok(mut new_term) = new_term.inspect_err(|e| warn!("Cannot open tab: {e:#}")) {
                             if share {
                                 new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
                             }
@@ -5169,6 +5259,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if let Some(at) = verify_seat { deadline = deadline.min(at); }
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
@@ -5288,6 +5380,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     startup.mark("submitted");
                     latency::presented(false);
                     failed_frames = 0;
+                    recovery_at = None;
+                    recovery_delay = Duration::from_millis(100);
                     last_present_warning = None;
                     continue;
                 }
@@ -8514,6 +8608,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         pane.terminal.grid.frame_complete = false;
                     }
                     failed_frames = 0;
+                    recovery_at = None;
+                    recovery_delay = Duration::from_millis(100);
                     last_present_warning = None;
                 }
                 Err(e) => {
@@ -8521,6 +8617,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if last_present_warning.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
                         warn!("Display presentation failed, keeping sessions active: {e}");
                         last_present_warning = Some(now);
+                    }
+                    if egl_context.context_lost() {
+                        needs_redraw = true;
+                        continue;
                     }
                     if pending_initial_modeset {
                         // A rejected first buffer has no previous route. Use
@@ -8567,15 +8667,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     terminal::pty::finish_reaping();
 
     // Resource cleanup
-    if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
-    if let Some(buffer) = fbo { buffer.destroy(gl); }
-    emoji_renderer.destroy(gl);
-    image_renderer.destroy(gl);
-    ui_renderer.destroy(gl);
-    curly_renderer.destroy(gl);
-    text_renderer.destroy(gl);
-    glyph_atlas.destroy(gl);
-    emoji_atlas.destroy(gl);
+    let gl = renderer.gl();
+    if !egl_context.context_lost() {
+        if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
+        if let Some(buffer) = fbo { buffer.destroy(gl); }
+        emoji_renderer.destroy(gl);
+        image_renderer.destroy(gl);
+        ui_renderer.destroy(gl);
+        curly_renderer.destroy(gl);
+        text_renderer.destroy(gl);
+        glyph_atlas.destroy(gl);
+        emoji_atlas.destroy(gl);
+    }
 
     // Restore previous mode
     drop(hw_cursor);

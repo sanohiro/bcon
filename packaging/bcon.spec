@@ -40,6 +40,7 @@ install -Dm700 %{SOURCE2} %{buildroot}/usr/libexec/bcon-login
 install -Dm644 %{SOURCE1} %{buildroot}/usr/share/selinux/packages/bcon.cil
 install -Dm755 bcon %{buildroot}/usr/bin/bcon
 install -Dm755 bcon-session %{buildroot}/usr/bin/bcon-session
+install -Dm644 bcon-recovery@.service %{buildroot}/usr/lib/systemd/system/bcon-recovery@.service
 install -Dm644 bcon@.service %{buildroot}/usr/lib/systemd/system/bcon@.service
 install -Dm644 bcon.desktop %{buildroot}/usr/share/xsessions/bcon.desktop
 
@@ -65,5 +66,6 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %doc README.md
 /usr/bin/bcon
 /usr/bin/bcon-session
+/usr/lib/systemd/system/bcon-recovery@.service
 /usr/lib/systemd/system/bcon@.service
 /usr/share/xsessions/bcon.desktop

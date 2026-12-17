@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore the native VT login when the bcon service reaches its start limit. Keep normal stops and automatic retries separate.
+- Return to the login terminal when rootless bcon loses both seat device access and DRM control after a logind restart. This ends the affected shells.
+- Rebuild the OpenGL ES context and repaint panes after runtime EGL context loss on a usable display. Log pane and tab creation errors.
 - Allow new service panes and tabs only from an identified non-root login. Holding a creation shortcut opens one pane or tab.
 - Carry Caps Lock and Num Lock across service keyboard fallback. Count mouse buttons across devices and finish application drags on VT loss or resume.
 - Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the system login prompt.

@@ -6,7 +6,7 @@ root=$PWD
 mkdir -p work/rpm
 if ! command -v rpmbuild >/dev/null || ! command -v createrepo_c >/dev/null; then
     tar cf - packaging tests/automation/rpm .github/install.sh target/release/bcon \
-        bcon-session bcon@.service bcon.desktop README.md LICENSE |
+        bcon-session bcon@.service bcon-recovery@.service bcon.desktop README.md LICENSE |
         docker build -f tests/automation/rpm/Dockerfile --output type=local,dest=work/rpm -
     exit
 fi
@@ -22,7 +22,7 @@ gpg --batch --passphrase '' --quick-gen-key 'bcon packaging test' rsa2048 sign 0
 cd "$tmp"
 mkdir release
 tar czf release/bcon-linux-x86_64.tar.gz -C "$root/target/release" bcon \
-    -C "$root" bcon-session bcon@.service bcon.desktop README.md LICENSE
+    -C "$root" bcon-session bcon@.service bcon-recovery@.service bcon.desktop README.md LICENSE
 for version in v0.0.1-rc.1 0.0.1 0.0.2; do
     "$root/packaging/rpm.sh" "$version" x86_64
     gpg --verify apt-repo/rpm/x86_64/repodata/repomd.xml.asc

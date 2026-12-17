@@ -1671,6 +1671,12 @@ impl EmojiAtlas {
         }
     }
 
+    pub fn forget_texture(&mut self) {
+        self.texture = None;
+        self.texture_rows = 0;
+        self.invalidate();
+    }
+
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
         self.damage = super::AtlasDamage {

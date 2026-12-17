@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore the native login after repeated bcon failures on %I
+After=bcon@%i.service
+ConditionPathExists=/dev/%I
+
+[Service]
+Type=oneshot
+# Some systemd versions trigger OnFailure during automatic retries too.
+# Never put up a login prompt that the next retry would immediately kill.
+ExecCondition=/usr/bin/systemctl is-failed --quiet bcon@%i.service
+# Use the same provider as logind, including kmscon on Fedora.
+ExecStart=/usr/bin/systemctl --no-block --job-mode=fail start autovt@%i.service

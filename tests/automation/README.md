@@ -128,6 +128,27 @@ and the original pane, run the media probes in the remaining pane, then
 log in again, enable the IME and request administrative termination of the
 new session. Check that the private Fcitx5 process exits promptly.
 
+Run `tests/automation/qemu/test console-recovery CASE` on a KVM host.
+Each invocation uses a fresh Debian overlay with 16 MiB VGA, checks QMP
+for KVM and installs the checkout's release build and service templates.
+Keep these fault tests inside the guest.
+
+| CASE | Check |
+|---|---|
+| `fallback`, `oom` | Stop normally, force rapid exits or a 1 MiB service limit, then authenticate through the native getty on the same VT. |
+| `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
+| `logind` | Restart logind during rootless use and log in again through getty. |
+| `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
+| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. |
+| `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
+
+For a day of repeated logins, use
+`tests/automation/qemu/test console-recovery soak --cycles 1000 --interval 86.4`.
+The interval is in seconds between scheduled cycle starts. Each cycle
+prints 1,000 lines, creates ten short-lived panes with Sixel output and
+logs out. Every fifth cycle switches VTs. Run sleep, keyboard hotplug and
+IME checks separately. The default three cycles have no added idle time.
+
 Run `tests/automation/qemu/test console-sleep` on a KVM host with the
 prepared Debian guest. This test suspends only the disposable guests. It
 uses Q35, Standard VGA with 16 MiB and a rootless login on tty2. It checks

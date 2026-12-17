@@ -360,6 +360,8 @@ sudo systemctl enable --now bcon@tty2
 
 Do not use the rootless `exec bcon` startup block on the same console.
 
+If the service hits its start limit (three starts in three minutes), bcon asks systemd to start the usual VT login on that console. This requires both service templates and an unmasked `autovt@` provider. The boot configuration stays unchanged. After fixing the cause, log out of the fallback console first. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`. Starting bcon stops the login on that VT.
+
 ### 3. Switch to bcon
 
 Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)

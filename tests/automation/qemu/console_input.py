@@ -12,8 +12,9 @@ from run import CACHE, ROOT, machine, wait_for
 def check(guest):
     subprocess.run(["strip", "-o", guest.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
     guest.shell("sudo install -Dm755 /dev/stdin /usr/local/bin/bcon", (guest.tmp / "bcon").read_bytes())
-    guest.shell("sudo install -m644 /dev/stdin /etc/systemd/system/bcon@.service",
-                (ROOT / "bcon@.service").read_bytes())
+    for unit in ("bcon@.service", "bcon-recovery@.service"):
+        guest.shell(f"sudo install -m644 /dev/stdin /etc/systemd/system/{unit}",
+                    (ROOT / unit).read_bytes())
     password = secrets.token_hex(8)
     guest.shell("sudo chpasswd", f"tester:{password}\n".encode())
     guest.shell("""set -e

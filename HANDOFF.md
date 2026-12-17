@@ -1,6 +1,22 @@
 # Agent Handoff
 
-No active task. The notes below record validation and future work.
+## Console recovery validation
+
+Branch `reliability/console-recovery` from 8d040a6. See
+[console reliability](docs/tty-reliability.ja.md#障害後のログインと画面の復旧)
+and `tests/automation/qemu/test console-recovery`. No release requested.
+The startup limit counts manual starts. Install both unit templates. Use
+the native autovt provider so Fedora does not run two logins. Rootless
+seat revocation ends the session. EGL recovery assumes a usable display
+and GBM window. Physical GPU reset and ARM64 runtime checks remain.
+
+The user shortened the soak. Both guests and the monitor are stopped.
+The nonzero day run exit codes reflect intentional interruption during
+idle time. See work/tty9/day.log and candidate-day.log for 28 and 18
+completed cycles. No 24-hour claim. The candidate preceded the final
+retry pacing and service interval changes. The later code passed all
+51 default QEMU cases, session, input, media, sleep, guest unit, fault
+checks, cargo test (356 passed, 17 ignored), no-default and ARM64 checks.
 
 ## Review and RPM console follow-up
 

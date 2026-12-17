@@ -127,7 +127,8 @@ type EglInstance = egl::Instance<egl::Dynamic<libloading::Library, egl::EGL1_5>>
 pub struct EglContext {
     instance: EglInstance,
     display: egl::Display,
-    context: egl::Context,
+    context: Option<egl::Context>,
+    lost: std::cell::Cell<bool>,
     surface: egl::Surface,
     buffer_age: bool,
     // On a failed rebind the candidate can still be current. Retain its
@@ -222,14 +223,7 @@ impl EglContext {
             .context("Failed to choose EGL config")?;
 
         crate::latency::startup_mark("egl_choose_config");
-        // Create context (try ES3, fallback to ES2)
-        let context_attribs_es3 = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
-        let context_attribs_es2 = [egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE];
-        let context = instance
-            .create_context(display, config, None, &context_attribs_es3)
-            .or_else(|_| instance.create_context(display, config, None, &context_attribs_es2))
-            .context("Failed to create EGL context")?;
-
+        let context = Self::create_context(&instance, display, config)?;
         crate::latency::startup_mark("egl_create_context");
         cleanup_display.disarm();
         Ok(Prepared { instance: Some(instance), display, context, config })
@@ -291,7 +285,8 @@ impl Prepared {
         Ok(EglContext {
             instance: self.instance.take().unwrap(),
             display,
-            context,
+            context: Some(context),
+            lost: std::cell::Cell::new(false),
             surface,
             buffer_age,
             stranded_window: None,
@@ -342,25 +337,33 @@ impl EglContext {
         gbm: GbmSurface,
         submit: impl FnOnce(&Self, &GbmSurface) -> Result<()>,
     ) -> Result<GbmSurface> {
+        anyhow::ensure!(!self.context_lost(), "EGL recovery pending");
         let candidate = Self::window(&self.instance, self.display, self.config, gbm.surface())?;
         let bind = |surface| {
             self.instance.make_current(
                 self.display,
                 Some(surface),
                 Some(surface),
-                Some(self.context),
+                self.context,
             )
         };
         if let Err(e) = bind(candidate) {
+            self.record_error(&e);
             let _ = self.instance.destroy_surface(self.display, candidate);
             return Err(e.into());
         }
         let old = std::mem::replace(&mut self.surface, candidate);
         if let Err(err) = submit(self, &gbm) {
-            if let Err(e) = bind(old) {
-                self.stranded_window = Some(gbm);
-                let _ = self.instance.destroy_surface(self.display, old);
-                return Err(e).context("Cannot restore EGL surface");
+            // A lost context cannot restore the old binding. Unbind before
+            // dropping the candidate's native GBM window and rebuild on old.
+            let restored = if self.context_lost() { Err(egl::Error::ContextLost) } else { bind(old) };
+            if let Err(e) = restored {
+                self.record_error(&e);
+                if !self.context_lost() || self.instance.make_current(self.display, None, None, None).is_err() {
+                    self.stranded_window = Some(gbm);
+                    let _ = self.instance.destroy_surface(self.display, old);
+                    return Err(e).context("Cannot restore EGL surface");
+                }
             }
             self.surface = old;
             let _ = self.instance.destroy_surface(self.display, candidate);
@@ -375,10 +378,47 @@ impl EglContext {
         Ok(())
     }
 
+    fn create_context(instance: &EglInstance, display: egl::Display, config: egl::Config) -> Result<egl::Context> {
+        // Create context (try ES3, fallback to ES2)
+        let context_attribs_es3 = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
+        let context_attribs_es2 = [egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE];
+        instance
+            .create_context(display, config, None, &context_attribs_es3)
+            .or_else(|_| instance.create_context(display, config, None, &context_attribs_es2))
+            .context("Failed to create EGL context")
+    }
+
+    fn record_error(&self, error: &egl::Error) {
+        if matches!(error, egl::Error::ContextLost) {
+            self.lost.set(true);
+        }
+    }
+
+    pub fn context_lost(&self) -> bool {
+        self.lost.get()
+    }
+
+    /// Keep the native window and outstanding scanout buffers alive. GL
+    /// object names from the old context must never be deleted in the new one.
+    pub fn rebuild<T>(&mut self, init: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.check_window()?;
+        if let Some(old) = self.context {
+            self.instance.make_current(self.display, None, None, None)?;
+            self.instance.destroy_context(self.display, old)?;
+            self.context = None;
+        }
+        self.context = Some(Self::create_context(&self.instance, self.display, self.config)?);
+        self.instance.make_current(self.display, Some(self.surface), Some(self.surface), self.context)?;
+        let initialized = init(self)?;
+        self.lost.set(false);
+        Ok(initialized)
+    }
+
     /// Swap buffers
     pub fn swap_buffers(&self) -> Result<()> {
         self.instance
             .swap_buffers(self.display, self.surface)
+            .inspect_err(|e| self.record_error(e))
             .context("Failed to swap buffers")?;
         Ok(())
     }
@@ -429,7 +469,9 @@ impl Drop for EglContext {
     fn drop(&mut self) {
         let _ = self.instance.make_current(self.display, None, None, None);
         let _ = self.instance.destroy_surface(self.display, self.surface);
-        let _ = self.instance.destroy_context(self.display, self.context);
+        if let Some(context) = self.context {
+            let _ = self.instance.destroy_context(self.display, context);
+        }
         let _ = self.instance.terminate(self.display);
     }
 }

@@ -220,3 +220,46 @@ Debian 13.8 と login 2.42.4 では Zsh と Fish の両方で分割時の PTY �
 - tests/automation/rpm/login.c は login の実行をテスト用関数に置き換え、引数、UID、端末、環境変数の選別を検査する。実アカウントで認証しない。
 - tests/automation/rpm/packages.sh はインストールと更新時に起動プログラムのラベルと所有者・モードを検査する。tests/automation/qemu/package_guest.py は実際のログインシェルで loginctl show-session self を実行し、最初のログイン、IME 有効時、再ログインで seat0、VT2、Active=yes、TTY=pts/N を確認する。
 - ローカルの work/tty8/*-full は x86_64 の署名付きテスト RPM と使い捨ての KVM ゲストを使用。ARM64 は既存の 1.9.1 アーカイブを使って新しい起動プログラムのクロスビルドと RPM への収録を検査した。ARM64 上の動作は未検証。
+
+## 障害後のログインと画面の復旧
+
+2026-12-17 に使い捨ての x86_64 QEMU/KVM ゲストで確認。主試験は Debian Trixie、Standard VGA 16 MiB、1280×800、llvmpipe。ホストの PAM、polkit、デバイス権限は変更していない。再実行手順は [console-recovery](../tests/automation/README.md) を参照。
+
+### サービスの起動失敗
+
+以前の Restart=always と 5 秒間隔では高速な異常終了を繰り返した。OnFailure で直接 getty を起動した試作では、再試行のたびに getty が停止して入力途中の利用者を切断した。[systemd の再起動処理](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html) と [起動頻度制限](https://manpages.debian.org/bookworm/systemd/systemd.unit.5.en.html) を分け、補助ユニットは bcon が failed の場合に限り、その VT の autovt を要求する。停止ジョブと競合する要求は置換しない。通常の停止では起動しない。既存の getty をマスクせず disable にとどめる。
+
+| 条件 | 観測結果 |
+|---|---|
+| Debian で ExecStart を /bin/false に置換 | 再試行中は getty 停止。起動制限到達後、tty2 の getty で seat0 にログイン |
+| Debian でサービスに MemoryMax=1M、MemorySwapMax=0 | oom-kill を確認。標準ログインへ復帰 |
+| 同 12 MiB | 30 秒集計では約 120 秒で再起動 4 回、なお再試行中。180 秒集計では約 80 秒で getty 起動 |
+| Fedora 45 で高速な起動失敗 | kmsconvt のみ起動。getty は停止。ログイン後の VT 往復でも同じ seat0 セッション |
+| openSUSE Leap 16.0、Tumbleweed で同じ障害 | ともに getty が起動し VT 往復でも同じ seat0 セッション |
+
+3 分間に 3 回の起動制限には管理者による手動起動も含まれる。復帰先への切り替えは永続化しない。再開手順は[導入ガイド](installation.ja.md#systemd)を参照。非アクティブな VT で待機する正常な起動を妨げないよう、起動の絶対時間に制限は設けていない。プロセスが終了せず停止したままの場合、または起動頻度制限に達しない障害は対象外。
+
+### 認証、座席と資源
+
+- getty、標準 login のサービス、login 2.42.4 の共有経路で比較。アカウントロック、期限切れ、パスワード変更要求、nologin シェル、/etc/nologin の各条件では通常シェルなし。正常時とホーム不在時は 3 経路とも seat0 のシェルが起動。パスワード変更は要求画面までを対象とした。
+- rootless で systemd-logind を再起動すると、以前はシェルを残したまま入力が途絶え、VT 復帰時に KMS が EACCES を返した。入力デバイスの解放失敗後、libseat とカーネルの両方がその VT を前面と認識する間に空の ATOMIC TEST_ONLY が 1 秒以上隔てて 2 回 EACCES を返した場合だけ終了する。権限を取り直さず、元のログイン端末に制御を戻す。getty から再ログインして入力を確認した。別途 seatd 0.9.1 停止時は従来の dispatch エラーで終了した。どちらも作業中のシェルは失われる。テストした端末は login シェルから exec で起動した。
+- RLIMIT_NOFILE のソフト上限を 12 に下げてペイン作成を失敗させ、EMFILE の記録と元のシェルの継続を確認。上限を戻し、ゲストの /tmp を 1 MiB の tmpfs で満杯にしても同じシェルが応答し、別 VT の打鍵は届かなかった。ルートファイルシステム全体の枯渇は試していない。
+
+### EGL コンテキスト喪失
+
+[eglSwapBuffers](https://registry.khronos.org/EGL/sdk/docs/man/html/eglSwapBuffers.xhtml) の EGL_CONTEXT_LOST をテスト専用のソースコピーで注入。新しいコンテキストをすぐ作れない条件も設けた。GBM ウィンドウと表示中のバッファを保持し、プログラムと GPU リソースを再構築する。文字は CPU 側のアトラスを再利用し、古い GL 名を新しいコンテキストで削除しない。復旧前後で日本語と絵文字を含む静止画が全画素一致し、シェル PID を保ったまま VT 往復と入力ができた。通常ビルドに障害注入機能はない。
+
+実機では GPU リセット後も EGLDisplay とネイティブウィンドウが有効か、画像、複数ペイン、再サスペンドを確認する。DRM デバイスの消失やドライバー内部での無期限の停止はこの試験では再現していない。
+
+### 連続運転
+
+変更前の短時間試験ではログイン 50 回、ペイン生成・終了 500 回を 362.8 秒で完了。ログアウト後の各サンプルで FD 37、スレッド 13、ゾンビ・残存 PTY セッション・サービス再起動が各 0。RSS は 131648～140144 KiB。全サイクルで 1000 行出力と Sixel を使い、5 回に 1 回 VT を往復した。USB キーボード、IME、サスペンドは別の回帰試験で扱う。
+
+長時間試験は依頼者の希望で短縮し、ログアウト後の待機中に停止した。24 時間の完走や長期的なメモリリークの有無は判定していない。両ゲストとも KVM 有効。実装途中版は最終的な再試行間隔と起動頻度制限の調整前で、障害試験と通常の回帰試験は調整後に再実行した。
+
+| 対象 | 最終サンプルまで | ログイン | ペイン生成・終了 | RSS 範囲 (KiB) |
+|---|---:|---:|---:|---:|
+| 変更前 | 39 分 0 秒 | 28 | 280 | 130820～140124 |
+| 実装途中版 | 24 分 39 秒 | 18 | 180 | 131336～140264 |
+
+両ゲストとも全サンプルで FD 37、スレッド 13、ゾンビ・残存 PTY セッション・サービス再起動は各 0。実行時間と入力の送信間隔が異なるため速度比較には使わない。記録は work/tty9/day.log と candidate-day.log。終了コードは手動停止によるもの。
