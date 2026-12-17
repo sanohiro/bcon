@@ -3960,10 +3960,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // === Pane management keybinds ===
+                    // A service pane without an identified user would spawn
+                    // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
                     if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
                         let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, available_rect, cell_w, cell_h) else {
@@ -3984,7 +3988,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
                         let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, available_rect, cell_w, cell_h) else {
@@ -4113,7 +4119,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
                         let mut rect = available_rect;
