@@ -1529,7 +1529,7 @@ fn main() -> Result<()> {
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
 
-    if args.get(1).is_some_and(|arg| arg == "--session-shell") {
+    if args.first().is_some_and(|arg| arg == "-bcon") {
         return terminal::pty::session::run();
     }
     if args.get(1).is_some_and(|arg| arg == "--console-prompt") {

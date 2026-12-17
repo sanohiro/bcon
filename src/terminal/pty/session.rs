@@ -12,6 +12,70 @@ use std::sync::Arc;
 
 const ENDPOINT: &str = "BCON_LOGIN_SOCKET";
 
+// util-linux 2.42 introduced --shell. Older login implementations can use
+// -s for a different purpose. Probe the advertised long option, not the distro.
+fn supports_shell(help: &[u8]) -> bool {
+    String::from_utf8_lossy(help).lines().any(|line| {
+        let mut words = line.split_ascii_whitespace();
+        words.next() == Some("-s,") && words.next() == Some("--shell")
+    })
+}
+
+pub(super) fn available() -> bool {
+    use std::process::Stdio;
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let mut check = Command::new("/bin/login");
+        check
+            .arg("--help")
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        crate::utils::isolate_child_fds(&mut check).is_ok()
+            && check
+                .output()
+                .is_ok_and(|out| out.status.success() && supports_shell(&out.stdout))
+    })
+}
+
+// Leave restricted shells, wrappers and privileged accounts entirely to login.
+fn eligible(uid: Uid, shell: &std::path::Path) -> bool {
+    !uid.is_root()
+        && matches!(
+            shell.to_str(),
+            Some(
+                "/bin/bash"
+                    | "/usr/bin/bash"
+                    | "/bin/sh"
+                    | "/usr/bin/sh"
+                    | "/bin/dash"
+                    | "/usr/bin/dash"
+                    | "/bin/zsh"
+                    | "/usr/bin/zsh"
+                    | "/bin/fish"
+                    | "/usr/bin/fish"
+            )
+        )
+}
+
+pub(super) fn configure_login(cmd: &mut Command, name: &str) {
+    let Some(endpoint) = std::env::var_os(ENDPOINT) else {
+        return;
+    };
+    // login interprets a shell containing spaces as a shell command. Use
+    // only the fixed installation paths, never arguments or profile text.
+    let Ok(exe) = std::env::current_exe() else { return };
+    if !matches!(exe.to_str(), Some("/usr/bin/bcon" | "/usr/local/bin/bcon")) {
+        return;
+    }
+    let Ok(Some(user)) = User::from_name(name) else {
+        return;
+    };
+    if eligible(user.uid, &user.shell) {
+        cmd.env(ENDPOINT, endpoint).arg("--shell").arg(exe);
+    }
+}
+
 pub(super) fn listen(cmd: &mut Command) -> Result<UnixListener> {
     // Linux autobind. The name is public and never used for authorization.
     let listener = UnixListener::bind("")?;
@@ -183,6 +247,7 @@ fn request(socket: &UnixStream, shell: &std::path::Path, children: &mut Vec<Shel
         "-{}",
         shell.file_name().context("Missing shell name")?.to_string_lossy()
     ))
+    .env("SHELL", shell)
     .env_remove(ENDPOINT)
     .stdin(slave.try_clone()?)
     .stdout(slave.try_clone()?)
@@ -199,7 +264,7 @@ fn request(socket: &UnixStream, shell: &std::path::Path, children: &mut Vec<Shel
     Ok(true)
 }
 
-/// Invoked via exec from the user's login profile, with PAM credentials
+/// Invoked as -bcon by login after authentication, with PAM credentials
 /// and limits already installed. No privilege transitions here.
 pub fn run() -> Result<()> {
     use nix::sys::signal::{SigSet, Signal};
@@ -211,9 +276,14 @@ pub fn run() -> Result<()> {
     );
     ensure!(
         nix::unistd::getsid(None)? == Pid::this(),
-        "Use exec in the login profile"
+        "Expected the login session leader"
     );
     let shell = User::from_uid(uid)?.context("Missing login account")?.shell;
+    // PAM can retry with a different account. Never trust the initial name.
+    ensure!(
+        eligible(uid, &shell),
+        "Login account changed. Log in again with the new account."
+    );
     let name = std::env::var_os(ENDPOINT).context("Not a bcon service login")?;
     let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)?;
     ensure!(
@@ -223,7 +293,7 @@ pub fn run() -> Result<()> {
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGCHLD);
     mask.thread_block()?;
-    // A login profile can ignore SIGCHLD. We need waitable shell children.
+    // Ensure we have waitable children even if the launcher ignored SIGCHLD.
     unsafe {
         nix::sys::signal::signal(Signal::SIGCHLD, nix::sys::signal::SigHandler::SigDfl)?;
     }
@@ -273,6 +343,31 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_explicit_login_shell_support() {
+        assert!(supports_shell(
+            b" -s, --shell <path>  define the shell to log in to"
+        ));
+        assert!(!supports_shell(b" -s, --silent\n --shell-command"));
+        assert!(!supports_shell(b" -s, --shell-command <command>"));
+    }
+
+    #[test]
+    fn leave_special_accounts_to_login() {
+        let user = Uid::from_raw(1000);
+        assert!(eligible(user, "/bin/bash".as_ref()));
+        assert!(!eligible(Uid::from_raw(0), "/bin/bash".as_ref()));
+        for shell in [
+            "/usr/sbin/nologin",
+            "/bin/false",
+            "/bin/rbash",
+            "/custom/bash",
+            "",
+        ] {
+            assert!(!eligible(user, shell.as_ref()));
+        }
+    }
 
     #[test]
     fn disconnect_ends_only_its_own_pane() -> Result<()> {

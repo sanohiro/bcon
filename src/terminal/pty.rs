@@ -128,8 +128,9 @@ fn interactive_login(env: &[(&str, &str)]) -> (Command, Option<std::os::unix::ne
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg("--console-prompt");
         let mut cmd = login_environment(cmd);
-        let listener = session::listen(&mut cmd)
-            .inspect_err(|e| log::warn!("Shared login unavailable: {e}")).ok();
+        let listener = if session::available() {
+            session::listen(&mut cmd).inspect_err(|e| log::warn!("Shared login unavailable: {e}")).ok()
+        } else { None };
         return (cmd, listener);
     }
     (login_command(), None)
@@ -165,7 +166,8 @@ pub fn console_prompt() -> Result<()> {
         if n == 0 { return Ok(()); }
         let Some(name) = login_name(&line[..n]) else { continue };
         let mut cmd = login_command();
-        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR", "BCON_LOGIN_SOCKET"] {
+        session::configure_login(&mut cmd, name);
+        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR"] {
             if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
         }
         return Err(cmd.args(["--", name]).exec()).context("Cannot start login");
