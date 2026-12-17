@@ -2,26 +2,28 @@
 
 ## Console reliability and everyday use
 
-Active handoff from `main` at `983c19e` (PR #74). The user requested a
-design for a subsequent implementation pass. Read the
-[12-item plan](docs/console-plan.ja.md) and
-[source guide](docs/implementation-references.ja.md). This pass changed
-only those two new documents, this handoff and `docs/roadmap.ja.md`.
-Preserve the uncommitted documents. No runtime changes or new test runs
-were part of the design pass.
+Implementation on `fix/console-reliability`, based on `983c19e` (PR #74).
+See the [decision log](docs/console-plan.ja.md#results) and
+[reference guide](docs/implementation-references.ja.md). No pending release.
+The optional terminal settings `inherit_cwd` and `confirm_close_tab` both default
+to false. Automatic OSC 133 output selection was rejected after replaying
+real bash and zsh output with and without a trailing newline.
 
-Start with [06a](docs/console-plan.ja.md#s06). Prove that a local paste
-in search reaches the query and sends zero bytes to the PTY. Next tackle
-[01](docs/console-plan.ja.md#s01). Earlier disposable Debian KVM runs
-reproduced an idle logout during actual rootless typing twice. See
-`work/issue58/console/README.md` if present. The old scripts deploy a
-fixed binary, so verify the tested executable hash on both sides.
+The service still creates independent PAM sessions for authenticated
+splits. In a disposable VM, the first login had seat0 and CanPowerOff=yes.
+The split required authentication even after the original shell exited.
+A short StopIdleSessionSec could end the first login while the second
+was busy. Do not copy seat credentials or forward activity across logins.
+A shared PAM lifetime would require separate design and review.
 
-Try every item. Keep verified bug fixes and record the evidence for
-adopting or dropping optional changes. Investigate [02](docs/console-plan.ja.md#s02)
-separately and discuss changes to PAM ownership or logout semantics
-before integrating them. Continue the other tasks independently.
-Update the progress table and this handoff after each batch.
+Test artifacts are local to this machine under `work/reliable/` and
+`work/issue58/console/`. The tracked QEMU tests cover search paste,
+Mozc search, stalled Fcitx5, hotplugged keyboard LEDs and session teardown.
+Rust passed 342 tests with 17 ignored. QEMU passed all 51 standard cases,
+guest-unit, console-media and both separate IME timeout cases. After the
+final mark lookup and libseat changes, the 12 related QEMU cases and Rust
+suite passed again. See docs/performance.md for the 24-run history comparison.
+Physical LEDs, Parallels, ARM64 and other PAM stacks still need testing.
 
 ## Earlier work
 

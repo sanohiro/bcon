@@ -1,28 +1,28 @@
 # bcon のコンソール動作と日常操作の改善計画
 
-設計基準は 2026-12-17 の `main`、`983c19e`（PR #74）。この文書は実装前の仕様。下の番号は調査報告末尾の実施計画に対応する。[参考実装と調査の手引き](implementation-references.ja.md)・[既存の自動試験](../tests/automation/README.md)・[性能記録](performance.md) も参照。
+設計基準は 2026-12-17 の `main`、`983c19e`（PR #74）。仕様と[実施結果](#results)を併記する。下の番号は調査報告末尾の実施計画に対応する。[参考実装と調査の手引き](implementation-references.ja.md)・[既存の自動試験](../tests/automation/README.md)・[性能記録](performance.md) も参照。
 
 **目的は、使っている途中で作業が失われず、見ている場所に入力が届き、画面の幅が変わっても同じ内容を読めること。** 計画は全12項目を試す。確認した不具合の修正はすべて採用する。試作で別の不具合が出れば方式を変えて再試験する。追加の操作方法は効果と副作用を比較して採否を決める。
 
 ## 実施順と進捗
 
-最初は **06a**。小さな変更で、検索欄に貼った内容が実行中のアプリに流れる問題を止められる。次に **01**。**02** は独立した設計判断を伴うので、試験・比較を先に終え、判断待ちでもほかを進める。各行を独立してレビューできる大きさに区切る。
+2026-12-17 に12項目を評価。チェックは実装と主要な回帰試験、または見送り判断まで完了した項目を示す。すべての機種・条件の検証を示すものではない。02 は独立ログインでの挙動を確認し、PAM セッション統合は未実施。11 は試作で誤選択があり見送り。10 と 12 は明示的な設定で有効になる。
 
 | 完了 | 番号 | 対象 | 基準時点の証拠 | 完了条件 |
 |---|---|---|---|---|
-| [ ] | [06](#s06) a | 検索への貼り付け | VM で裏の PTY が受信 | 検索欄だけが受信 |
-| [ ] | [01](#s01) | rootless のアイドル判定 | VM で操作中に2回停止 | 入力中は継続、放置時は規定の終了 |
+| [x] | [06](#s06) a | 検索への貼り付け | VM で裏の PTY が受信 | 検索欄だけが受信 |
+| [x] | [01](#s01) | rootless のアイドル判定 | VM で操作中に2回停止 | 入力中は継続、放置時は規定の終了 |
 | [ ] | [02](#s02) | サービスのペインとログイン寿命 | VM で最初のセッションのみ停止 | 対照試験と設計判断を記録。採用時は寿命と権限を検証 |
-| [ ] | [03](#s03) | キーボード LED | VM で Caps Lock と不一致 | 入力と LED が一致、VT 復帰・再接続でも維持 |
-| [ ] | [04](#s04) | ログイン案内 | VM で再ログイン時に消失 | 新しいログインのたびに最新の案内を一度表示 |
-| [ ] | [05](#s05) | 初期 PTY サイズ | VM で起動直後のみピクセル値ゼロ | 最初の問い合わせから正しい寸法 |
-| [ ] | [07](#s07) | アプリのフォーカス | VM でペイン移動の通知なし | 購読先に正しい順で一度ずつ通知 |
-| [ ] | [06](#s06) b–c | 検索の日本語入力 | コード確認 | 変換・確定・取消・タイムアウトの宛先を保証 |
-| [ ] | [08](#s08) | 折り返しとコピー・検索 | コード確認 | 原文どおりのコピーと行をまたぐ一致 |
-| [ ] | [09](#s09) | リサイズ | 末尾復帰・選択解除をコード確認 | 閲覧位置を維持、復元可能な選択と検索を保つ |
-| [ ] | [10](#s10) | 作業中の誤クローズ防止 | 提案 | 取消で作業を守り、通常終了を妨げないか判定 |
-| [ ] | [11](#s11) | 直前のコマンド出力の選択 | OSC 133 の受信は実装済み | 完全な出力範囲だけを選択できるか判定 |
-| [ ] | [12](#s12) | 分割時の作業ディレクトリ | OSC 7 の受信は実装済み | 同一ユーザーのローカル作業で安全に使えるか判定 |
+| [x] | [03](#s03) | キーボード LED | VM で Caps Lock と不一致 | 入力と LED が一致、VT 復帰・再接続でも維持 |
+| [x] | [04](#s04) | ログイン案内 | VM で再ログイン時に消失 | 新しいログインのたびに最新の案内を一度表示 |
+| [x] | [05](#s05) | 初期 PTY サイズ | VM で起動直後のみピクセル値ゼロ | 最初の問い合わせから正しい寸法 |
+| [x] | [07](#s07) | アプリのフォーカス | VM でペイン移動の通知なし | 購読先に正しい順で一度ずつ通知 |
+| [x] | [06](#s06) b–c | 検索の日本語入力 | コード確認 | 変換・確定・取消・タイムアウトの宛先を保証 |
+| [x] | [08](#s08) | 折り返しとコピー・検索 | コード確認 | 原文どおりのコピーと行をまたぐ一致 |
+| [x] | [09](#s09) | リサイズ | 末尾復帰・選択解除をコード確認 | 閲覧位置を維持、復元可能な選択と検索を保つ |
+| [x] | [10](#s10) | 作業中の誤クローズ防止 | 提案 | 取消で作業を守り、通常終了を妨げないか判定 |
+| [x] | [11](#s11) | 直前のコマンド出力の選択 | OSC 133 の受信は実装済み | 完全な出力範囲だけを選択できるか判定 |
+| [x] | [12](#s12) | 分割時の作業ディレクトリ | OSC 7 の受信は実装済み | 同一ユーザーのローカル作業で安全に使えるか判定 |
 
 依存関係は `06a → 06b → 06c`、`01 の比較試験 → 02`、`08 → 09 → 11`、`05 → 12`。07 の入力先切り替えの試験を 06b と 10 でも利用する。03〜05 は独立。全項目を一度に `main.rs` へ入れない。
 
@@ -245,7 +245,8 @@
 cargo test --locked
 tests/automation/qemu/test --guest-unit
 tests/automation/qemu/test console-media
-tests/automation/qemu/test --only input vt events mouse split-drag split-load clipboard ime ime-edge ime-bottom
+tests/automation/qemu/test --only input vt events mouse split-drag split-load clipboard ime ime-edge ime-bottom ime-search
+tests/automation/qemu/test --only ime-search-timeout
 tests/automation/qemu/test --only history geometry wide-cursor unicode kitty kitty-shm sixel bash zsh
 tests/automation/qemu/test
 ```
@@ -262,10 +263,29 @@ cargo test --locked --release --bin bcon bench_history_memory -- --ignored --noc
 - 3回は予備測定。差が判断に影響する場合は基準版と候補を交互に各10回以上、同じフォント・解像度・バックエンドで測る。中央値とばらつきを記録し、不安定な差を改善としない。入力喪失、誤送信、権限の変化、表示欠落は速度向上で相殺しない。
 - 実機 Linux、Mac の Parallels、ARM64 は実行した環境ごとに記録する。QEMU の LED 値と物理キーボード、仮想 GPU と物理 GPU の数値を分ける。実機未確認なら未確認のまま残す。
 
-### 項目ごとの記録欄
+<a id="results"></a>
 
-作業後にこの表に1行追加する。詳細な数値は `performance.md`、再現方法は `tests/automation/README.md`、参考実装の発見は[参照資料](implementation-references.ja.md)へ。次のモデルが途中から再開できるよう `HANDOFF.md` の先頭も更新する。
+### 2026-12-17 の結果
 
-| 項目・コミット | 変更前の失敗 | 試した方式と変更後 | 試験・環境・証拠 | 採否・残課題 |
-|---|---|---|---|---|
-| 設計基準 `983c19e` | 上記の VM 記録とコード確認 | 実装は未着手 | `work/issue58/console/` | 06a から開始 |
+Debian 13.8、Linux 6.12.121、systemd 257.13 の一時 VM。QMP で KVM 有効を確認。Standard VGA 16 MiB、1920×1080。比較元は `983c19e`。実行物の SHA-256 と QMP 記録は各試験ディレクトリに保存した。操作の回帰試験には debug、ログインとアイドルの追試には release も使った。下記のディレクトリ名は Git 管理外の `work/issue58/console/` 以下。
+
+| 項目 | 観測と判断 | 証拠・再試験 |
+|---|---|---|
+| 01 | 操作中に8回で終了していた直接起動で13/13回受信。18秒のアイドル終了設定を維持し、入力を止めると同じセッションが終了した。300 ms ごとの出力だけを続けても終了した。所有する前景 VT の atime を実入力時のみ最大毎秒1回更新。mtime は保存するが ctime は変わる。 | `a-idle-direct`、`a-quiet-direct`、`d-quiet-direct`、`e-outputonly-direct` |
+| 02 | サービスの右ペインで16回受信。24秒の設定で左だけが停止。別のログインへの入力転記は行わない。 | `a-splits-final`、`d-scope-final`。下記参照 |
+| 03 | Caps Lock で A が入力されても LED が0だった。最初の修正では USB 追加時に元の LED だけ消えたため、接続と切断のバッチ末尾で全台を同期。VT 復帰、接続、切断後に A・B・C・D、解除後に e。Num Lock も1。 | `d-leds-direct` → `e-leds-direct`、`e-leds-final`、`console-media` |
+| 04 | 再ログインで消えていた案内を再読込。更新後の本体と断片を各1回表示。管理者所有の通常ファイル、合計64 KiB、断片128件まで。探索は /etc に限定。 | `a-check-final/next.png`、`d-check-final/next.png` |
+| 05 | 初回の行・列・幅・高さが (53,190,0,0) から (53,190,1900,1060) へ。分割先で (53,94,940,1060)。 | `b-probe-direct/info`、`a-splits-final/end-state` |
+| 06 | 検索中の貼り付けが背後へ届かず、閉じた後の通常貼り付けだけが届いた。検索ごとに受信口を分け、Mozc の変換、確定、検索、復帰を確認。 | `b-probe-*/search-keys`、`clipboard`、`ime-search`、`ime-search-timeout`。別試験 `ime-timeout` は本文のフォーカス変更時の停止・復帰 |
+| 07 | 左の購読端末でペイン往復と VT 往復のそれぞれに Out、In、続く通常キーを順に受信。 | `b-probe-{direct,final}/vt-keys`、`split-drag` |
+| 08 | 幅4、全角直前の余りと実空白、空行、逆方向、再圧縮、全角4,000字の重複一致を確認。長い一致は始終点だけ保存し、重複部分では現在の一致を優先。 | `logical_copy_and_search`、`search_across_recompressed_wide_padding`、`search_crosses_chunk_boundaries_and_prioritizes_the_active_match` |
+| 09 | 8→4→8列の履歴先頭と一致、4→2行のコピー選択を保持。表示範囲に復元できない通常選択は解除。 | `reflow_keeps_view_and_search`、`resize_preserves_a_retained_copy_mode_selection`、画像・履歴の既存試験 |
+| 10 | `confirm_close_tab = true` で、2ペインのタブを閉じる最初の操作と Esc 後は両シェルが生存。離して4秒以内の再押下でその2個だけ終了。最後のタブの単独ペイン閉鎖、通常の exit は対象外。login とシェルの区別がつかない単独ジョブ警告は見送り。 | `c-opt-direct`、`e-opt-direct` の warn、cancel、closed |
+| 11 | bash と zsh の C〜D を UTF-8 の PTY から採取し、80×20 の bcon へ再生。改行付き日本語と連番は選択できた。改行なしの「日本語」は zsh で「日本語%」となった。末尾の % が出力かシェル由来か一般には決められず、自動範囲選択を見送り。 | ローカルの `work/reliable/markers.py`、`replay2`。通常のプロンプト移動は QEMU bash・zsh で検査 |
+| 12 | `inherit_cwd = true` で新規タブと分割先の PWD と pwd -P がともに `/home/tester/日本 語`。sleep 実行中の新規タブはホーム。OSC 7 は使わず、直接起動時の本人の前景ログインシェルを対象とし、サービスは変更なし。 | `c-opt-direct/fallback`、`e-opt-direct/fallback` |
+
+**サービスの分割と権限**　観測用 SSH を切って各ペイン内から CanPowerOff を照会。初回は session-3.scope、seat0、VT2、pts/0 で yes。分割先は session-4.scope、座席なし、pts/1 で challenge。左で exit 後も右は challenge のまま。最後の exit 後は両セッションがなくなり、サービスは active。この構成で左のログイン寿命だけを延長すると、別のセッションの操作で管理者の停止条件が変わる。PAM を一つにするには、最初のシェルより長く生きるセッション管理プロセス、明示的な logout の対象、監査と回収を別途設計・検証する必要がある。認証と polkit は変更していない。
+
+**回帰試験**　Rust 342件成功、17件は通常実行の対象外。QEMU 標準51件成功（Unicode 幅1,529件の不一致0）、guest-unit の user・login・seat、console-media、ime-timeout、ime-search-timeout も成功。最後のリサイズ調整と libseat の条件整理後は Rust 全件と QEMU 関連12件を再実行。既定機能なしの cargo check も成功。[履歴の release 比較](performance.md#december-17-2026-console-history-and-search)では検索の中央値が7.555 ms から4.281 ms、幅変更は65.041 ms から65.320 ms。
+
+**未検証**　実機 LED、Parallels、ARM64、異なる PAM スタック、複数ユーザーの同時切り替え、全キー配列は未確認。仮想機の結果から実機の速度や消費電力は推定しない。

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compose Japanese with Fcitx5 in search. Paste into the search field without sending the clipboard to the running program.
+- Two optional settings under `[terminal]` default to `false`. Use `inherit_cwd` for new rootless tabs and splits to follow the local foreground shell. Use `confirm_close_tab` to require a second shortcut before closing several panes at once.
+
 ### Changed
 
 - Text now uses grayscale antialiasing by default to avoid colored edges on scaled displays. Set `render_mode = "lcd"` under `[font]` to keep LCD subpixel rendering. The default font size remains 16 px.
@@ -14,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reflect local input on the user's foreground login VT so logind can distinguish typing from an idle rootless session.
+- Synchronize keyboard lock LEDs across VT switches and device changes. Refresh the login banner and read trusted `/etc/issue.d/*.issue` fragments on each service login.
+- Supply pixel dimensions at PTY creation and notify applications that request focus events when moving between panes or tabs.
+- Copy, select words and search across soft wraps without inserting padding before wide characters. Preserve blank lines, the scrollback view, retained selections and the current search hit across resize.
 - The systemd login console now registers the primary login on its virtual console with logind. This lets local power controls follow the same policy as a regular TTY.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
 
