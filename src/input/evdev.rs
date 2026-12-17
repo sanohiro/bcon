@@ -1041,13 +1041,24 @@ impl EvdevKeyboard {
     /// This releases input devices so other VTs can use them.
     pub fn suspend(&mut self) {
         info!("Suspending libinput");
-        self.display_keys.reset();
         self.keyboards.clear();
-        self.user_activity = false;
         self.input.suspend();
-        // Clear held keys to avoid stuck keys after resume
+        self.reset_transient_input();
+    }
+
+    /// The previous owner or a sleeping system may never see key-up.
+    /// Keep XKB locks, but cancel repeat, held modifiers and gestures.
+    pub fn reset_transient_input(&mut self) {
+        self.display_keys.reset();
         self.repeating = None;
+        self.user_activity = false;
+        self.gesture_swipe_dx = 0.0;
+        self.gesture_swipe_dy = 0.0;
+        self.gesture_swipe_fingers = 0;
+        self.gesture_pinch_scale = 1.0;
         self.mods.reset();
+        let leds = self.mods.leds();
+        for device in &mut self.keyboards { device.led_update(leds); }
     }
 
     /// Resume libinput (call when VT switches back)

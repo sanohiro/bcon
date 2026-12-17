@@ -604,16 +604,13 @@ impl VtSwitcher {
         if original_kd_mode == KD_GRAPHICS { original_kd_mode = KD_TEXT; }
         let ret = unsafe { libc::ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) };
         if ret < 0 {
-            warn!(
-                "KDSETMODE(KD_GRAPHICS) failed: {} (continuing anyway)",
-                std::io::Error::last_os_error()
-            );
-        } else {
-            info!("Set KD_GRAPHICS mode");
-            // Register tty_fd for panic hook recovery.
-            // From this point, any panic will restore KD_TEXT before aborting.
-            PANIC_RECOVERY_TTY_FD.store(tty_fd, Ordering::Relaxed);
+            let err = std::io::Error::last_os_error();
+            let mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
+            unsafe { libc::ioctl(tty_fd, VT_SETMODE, &mode) };
+            old_sigmask.thread_set_mask().ok();
+            return Err(err).context("KDSETMODE(KD_GRAPHICS) failed");
         }
+        PANIC_RECOVERY_TTY_FD.store(tty_fd, Ordering::Relaxed);
 
         // Flush input buffer to clear any stale events
         unsafe { libc::tcflush(tty_fd, libc::TCIFLUSH) };
@@ -626,7 +623,7 @@ impl VtSwitcher {
         // Another VT could have become active since the initial wait.
         let is_active = query_active_vt(tty_fd)
             .map(|active| active == target_vt)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         if is_active {
             info!("VT{} is active, keeping KD_GRAPHICS", target_vt);
@@ -758,23 +755,19 @@ impl VtSwitcher {
         Ok(())
     }
 
-    /// Acknowledge VT acquire - call this after acquiring DRM master
-    ///
-    /// This tells the kernel we've finished acquiring resources.
-    pub fn ack_acquire(&mut self) -> Result<()> {
-        info!("Acknowledging VT acquire");
-
+    /// Also needed when release restored text mode but VT_RELDISP failed.
+    pub fn enable_graphics(&self) -> Result<()> {
         if ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed) >= 0 {
-            if let Err(e) = self.set_keyboard_mode(K_OFF) {
-                warn!("Cannot disable VT keyboard: {e}");
-            }
+            self.set_keyboard_mode(K_OFF)?;
         }
-        // Restore graphics mode
-        unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) };
-
-        // Flush any stale input events
+        if unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("Cannot restore graphics mode");
+        }
         unsafe { libc::tcflush(self.tty_fd, libc::TCIFLUSH) };
+        Ok(())
+    }
 
+    pub fn ack_acquire(&mut self) -> Result<()> {
         let ret = unsafe { libc::ioctl(self.tty_fd, VT_RELDISP, VT_ACKACQ) };
         if ret < 0 {
             return Err(anyhow!(
@@ -809,7 +802,7 @@ impl VtSwitcher {
     pub fn is_focused(&self) -> bool {
         query_active_vt(self.tty_fd)
             .map(|active| active == self.target_vt)
-            .unwrap_or(self.active)
+            .unwrap_or(false)
     }
 }
 

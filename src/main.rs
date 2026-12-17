@@ -1877,7 +1877,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
 
         // Drain any pending events so they don't pile up.
-        let _ = seat_session.borrow_mut().dispatch();
+        seat_session.borrow_mut().dispatch()?;
         while let Some(_event) = seat_session.borrow().try_recv_event() {}
 
         let libseat_active = seat_session.borrow().is_active();
@@ -2493,7 +2493,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     #[cfg(target_os = "linux")]
     if evdev_keyboard.is_some() {
         if let Some(vt) = &vt_switcher {
-            if let Err(e) = vt.use_evdev_keyboard() { warn!("Cannot disable VT keyboard: {e}"); }
+            vt.use_evdev_keyboard().context("Cannot disable VT keyboard")?;
         }
     }
     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -2697,6 +2697,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let config_selection = cfg.appearance.selection_rgb();
     let config_cursor_opacity = cfg.appearance.cursor_opacity;
 
+    let mut resume_detector = session::ResumeDetector::default();
+    let mut close_login = false;
     'main_loop: loop {
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
@@ -2785,7 +2787,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some(ref seat_session) = seat_session {
             // Dispatch libseat events (drop borrow before processing events).
-            let _ = seat_session.borrow_mut().dispatch();
+            seat_session.borrow_mut().dispatch()?;
 
             // Drain events first to avoid holding a RefCell borrow while handling them.
             let mut seat_events = Vec::new();
@@ -2959,6 +2961,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     drm::VtEvent::Acquire => {
                         // Kernel grants us the VT (or resume from suspend).
+                        // A queued signal is not proof of VT ownership.
+                        if !vt_switcher.is_focused() {
+                            warn!("Ignoring VT acquire while inactive");
+                            continue;
+                        }
+                        vt_switcher.enable_graphics()?;
                         info!("VT acquire");
 
                         // Resume input devices.
@@ -3011,13 +3019,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         let _ = term;
-        if tab_mgr.reap_finished(available_rect) {
+        if std::mem::take(&mut close_login) {
+            // Explicit close of the last service pane has the same lifetime
+            // as logout. Release its PTY and let login close PAM before reuse.
+            tab_mgr.tabs.clear();
+            terminal::pty::finish_reaping();
+        }
+        if tab_mgr.tabs.is_empty() || tab_mgr.reap_finished(available_rect) {
             if tab_mgr.tabs.is_empty() {
                 if !persistent_login { break 'main_loop; }
                 // Administrators may set LOGIN_TIMEOUT in login.defs. Replace the
                 // last login PTY without tearing down the VT and scanout.
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
                 next_login = Instant::now() + Duration::from_secs(1);
+                if drm::shutdown_requested() { break 'main_loop; }
                 let mut login = terminal::Terminal::spawn((grid_cols, grid_rows),
                     (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
                 show_issue(&mut login);
@@ -3032,6 +3047,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 search_keys.clear();
                 toast_notifications.clear();
                 pending_close = None;
+                ime_states.clear();
+                ctrl_pressed = false;
+                shift_pressed = false;
+                input_since = latency::monotonic_usec().unwrap_or(0);
+                if let Some(kb) = &mut evdev_keyboard {
+                    kb.reset_transient_input();
+                } else if let Some(kb) = &keyboard {
+                    kb.discard_input();
+                }
+                notification_muted = false;
+                notification_panel_scroll = 0;
                 notification_panel_open = false;
                 mouse_selecting = false;
                 mouse_forced_local = 0;
@@ -3043,11 +3069,41 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             needs_redraw = true;
             continue 'main_loop;
         }
+        // System suspend can lose scanout without ever changing VT or
+        // emitting a seat event. Reuse the monitor re-probe on VT return.
+        // While away, only the normal acquisition path can restore output.
+        if resume_detector.resumed() && restore.master
+            && vt_switcher.as_ref().map_or_else(|| target_vt.is_none_or(drm::is_vt_active), |vt| vt.is_focused())
+        {
+            info!("System resumed, refreshing active console");
+            if let Some(kb) = &mut evdev_keyboard { kb.reset_transient_input(); }
+            ctrl_pressed = false;
+            shift_pressed = false;
+            mouse_selecting = false;
+            mouse_forced_local = 0;
+            held_mouse_buttons.clear();
+            pending_input.clear();
+            key_owners.clear();
+            search_keys.clear();
+            if let Some(close) = pending_close.take() {
+                toast_notifications.retain(|t| t.show_until != close.deadline);
+            }
+            scanout.require_modeset();
+            cursor_restore_pending = true;
+            glyph_atlas.invalidate();
+            emoji_atlas.invalidate();
+            image_renderer.invalidate_all(gl);
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                pane.terminal.mark_all_dirty();
+            }
+            needs_redraw = true;
+        }
         // Skip most processing if we don't have DRM master (VT switched away)
         if !restore.master {
             if Instant::now() >= next_master_retry {
                 next_master_retry = Instant::now() + Duration::from_millis(250);
-                if vt_switcher.as_ref().is_some_and(|vt| vt.is_focused()) {
+                if let Some(vt) = vt_switcher.as_ref().filter(|vt| vt.is_focused()) {
+                    vt.enable_graphics()?;
                     if drm_device.set_master().is_ok() {
                         restore.master = true;
                         scanout.require_modeset();
@@ -3881,6 +3937,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         if !tab_mgr.close_active_pane(available_rect) {
+                            if persistent_login {
+                                close_login = true;
+                                continue 'main_loop;
+                            }
                             info!("Last pane closed, exiting");
                             break 'main_loop;
                         }
@@ -4028,6 +4088,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         if !tab_mgr.close_active_tab() {
                             if !tab_mgr.close_active_pane(available_rect) {
+                                if persistent_login {
+                                    close_login = true;
+                                    continue 'main_loop;
+                                }
                                 info!("Last tab closed, exiting");
                                 break 'main_loop;
                             }

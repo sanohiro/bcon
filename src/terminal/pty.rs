@@ -80,7 +80,21 @@ fn prepare_child_tty() -> io::Result<()> {
         if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
             return Err(io::Error::last_os_error());
         }
-        crate::utils::unblock_vt_signals()?;
+        // exec preserves ignored signals and the calling thread's mask.
+        // A launcher must not disable job control or Ctrl-C in the new PTY.
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut action.sa_mask);
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM,
+                    libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGWINCH,
+                    libc::SIGCHLD, libc::SIGPIPE, libc::SIGUSR1, libc::SIGUSR2] {
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if libc::sigprocmask(libc::SIG_SETMASK, &action.sa_mask, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
         #[cfg(target_os = "linux")]
         {
             let mut settings = std::mem::zeroed();
@@ -865,21 +879,44 @@ impl Drop for Pty {
 /// - \v  Kernel version
 /// - \\  Literal backslash
 ///
-/// Returns None if /etc/issue doesn't exist or can't be read.
+/// Read the local, runtime and vendor banners in agetty order.
 pub fn read_issue(tty_name: &str) -> Option<String> {
+    let mut content = String::new();
+    for root in ["/etc", "/run", "/usr/lib"] {
+        append_banner(std::path::Path::new(root), &mut content);
+    }
+    (!content.is_empty()).then(|| expand_issue(&content, tty_name))
+}
+
+fn trusted_text(path: &std::path::Path, follow: bool) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let dir = std::path::Path::new("/etc/issue.d");
+    let flags = libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 { return None; }
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    (text.len() <= 65536).then_some(text)
+}
+
+fn append_banner(root: &std::path::Path, content: &mut String) {
+    use std::os::unix::fs::MetadataExt;
     let trusted = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
-    // A broken banner must never block the next login. Follow the
-    // distribution's /etc/issue symlink but check the opened file itself.
-    let base = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
-        .open("/etc/issue").ok()?;
-    let metadata = base.metadata().ok()?;
-    if !metadata.is_file() || !trusted(&metadata) { return None; }
-    let mut content = String::new();
-    base.take(65537).read_to_string(&mut content).ok()?;
-    if content.len() > 65536 { return None; }
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) { return; }
+    let local = root == std::path::Path::new("/etc");
+    let mut append = |text: &str, controls: bool| {
+        if text.len() + content.len() > 65536 { return; }
+        content.extend(text.chars().filter(|c| controls || !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
+    };
+    // Only the traditional /etc/issue may supply terminal control sequences.
+    if let Some(base) = trusted_text(&root.join("issue"), local) {
+        append(&base, local);
+    } else if local {
+        // agetty skips /etc/issue.d when /etc/issue is missing.
+        return;
+    }
+    let dir = root.join("issue.d");
     if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) {
         let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
             .filter(|f| f.path().extension().is_some_and(|e| e == "issue"))
@@ -892,18 +929,10 @@ pub fn read_issue(tty_name: &str) -> Option<String> {
             (number, name)
         });
         for file in files {
-            if content.len() >= 65536 { break; }
             if !file.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
-            let Ok(input) = std::fs::OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file.path()) else { continue };
-            if !input.metadata().is_ok_and(|m| m.is_file() && trusted(&m)) { continue; }
-            let mut text = String::new();
-            if input.take(65537).read_to_string(&mut text).is_err() || text.len() + content.len() > 65536 { continue; }
-            // Fragments are informational text, not terminal control sequences.
-            content.extend(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
+            if let Some(text) = trusted_text(&file.path(), false) { append(&text, false); }
         }
     }
-    Some(expand_issue(&content, tty_name))
 }
 
 // Read the display name as data. Never source shell code in the login service.
@@ -930,8 +959,10 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
 
     // Get domain name
     let domainname = get_domainname().unwrap_or_default();
+    let mut distribution = None;
 
     while let Some(c) = chars.next() {
+        if result.len() >= 65536 { break; }
         if c == '\\' {
             match chars.next() {
                 Some('d') => {
@@ -969,10 +1000,12 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
                         }
                         chars.by_ref().take(field.len()).for_each(drop);
                     }
-                    let release = std::fs::read_to_string("/etc/os-release")
-                        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
-                        .unwrap_or_default();
-                    result.push_str(pretty_name(&release).unwrap_or(&sysname));
+                    let release = distribution.get_or_insert_with(|| {
+                        trusted_text(std::path::Path::new("/etc/os-release"), true)
+                            .or_else(|| trusted_text(std::path::Path::new("/usr/lib/os-release"), true))
+                            .unwrap_or_default()
+                    });
+                    result.push_str(pretty_name(release).unwrap_or(&sysname));
                 }
                 Some('s') => {
                     // Kernel name
@@ -1095,6 +1128,30 @@ mod tests {
             child.kill()?;
             child.wait()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "kill -INT $$; exit 42"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGINT);
+                libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                prepare_child_tty()
+            });
+        }
+        let child = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        assert!(matches!(waitpid(child.child_pid, None)?,
+            nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)));
+        child.reaped.set(true);
         Ok(())
     }
 
