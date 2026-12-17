@@ -23,7 +23,7 @@ ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
 CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
-         "unicode", "ime", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
+         "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
 def wait_for(description, check, timeout=45):
@@ -577,6 +577,14 @@ class Guest:
                 expected = re.search(r"8;;(file://[^\x07\x1b]+)", output)[1]
             else:
                 expected = "bcon-52"
+                # First paste goes only into search. Only the second paste
+                # may reach the worker, including when IME dispatch is async.
+                self.keys("ctrl+shift+f ctrl+shift+v")
+                self.expect("search-paste", lambda im: self.font.find(
+                    im.crop((0, im.height - 32, im.width, im.height)), expected, [0]))
+                self.key("esc")
+                self.expect("search-dismiss", lambda im:
+                            im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
             self.key("ctrl", "shift", "v")
         elif name in ("bash", "zsh"):
             self.words(name, "shell")
@@ -709,6 +717,40 @@ class Guest:
             self.expect("edge-conversion", lambda im: self.font.find(im, "日本語", [0]) == (93, 0))
             self.keys("ret ctrl+spc")
             expected = "日本語"
+        elif name in ("ime-search", "ime-search-timeout"):
+            before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
+            self.keys("ctrl+shift+f")
+            self.shell(f"timeout 10 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
+                       f"-gt {before}; do sleep .1; done'")
+
+            def bar(im, word):
+                strip = im.crop((0, im.height - 32, im.width, im.height))
+                return self.font.find(strip, word, [0]) == (1, 0)
+
+            if name == "ime-search-timeout":
+                # Confirm that fallback keys stay with the search that sent
+                # them, even if Fcitx stops replying to ProcessKeyEvent.
+                time.sleep(.5)
+                self.shell("pkill -STOP -x fcitx5")
+                try:
+                    self.keys("a b c")
+                    self.expect("search-fallback", lambda im: bar(im, "abc"))
+                    self.shell("grep -q 'fcitx5 did not answer' bcon.log")
+                finally:
+                    self.shell("pkill -CONT -x fcitx5")
+            else:
+                self.keys("ctrl+spc n i h o n g o")
+                self.expect("search-preedit", lambda im: bar(im, "にほんご"))
+                self.key("spc")
+                self.expect("search-convert", lambda im: bar(im, "日本語"))
+                self.keys("ret ctrl+spc ret")
+                self.expect("search-match", lambda im: sum(
+                    n for n, (r, g, b) in im.crop((8, 8, 68, 28)).getcolors(1200)
+                    if r > g + 25 and g > b + 25) > 100)
+            self.key("esc")
+            self.expect("search-exit", lambda im: im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
+            self.key("a")
+            expected = "a"
         elif name == "ime":
             self.keys("ctrl+spc n i h o n g o")
             self.expect("ime-before-cancel", lambda im: self.font.find(im, "にほんご", [0]) == (7, 0))
@@ -1068,7 +1110,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():

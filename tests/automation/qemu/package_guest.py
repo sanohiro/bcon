@@ -59,7 +59,7 @@ sudo chvt 2""")
         # Cloud images can have another login on their serial console.
         if arch:
             return guest.shell('pid=$(systemctl show -p MainPID --value bcon@tty2); '
-                               'pgrep -P "$pid" -x login || true').strip()
+                               'pgrep -P "$pid" -x "(bcon-prompt|login)" || true').strip()
         return guest.shell("""pid=$(systemctl show -p MainPID --value bcon@tty2)
 ps --ppid "$pid" -o pid=,comm=,label= | grep ' login .*:local_login_t:' || true""").strip()
 

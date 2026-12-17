@@ -1046,7 +1046,7 @@ mod launcher_tests {
             mods_shift: false, mods_ctrl: false, mods_alt: false,
         })).unwrap();
         event_tx.send(ImeEvent::Commit("generated".into())).unwrap();
-        let (_, wrote_commit) = crate::apply_ime_events(&mut term, &mut state, true, true);
+        let (_, wrote_commit) = crate::apply_ime_events(&mut term, &mut state, true, true, false);
         assert!(!wrote_commit);
         assert!(state.client.is_none());
         Ok(())

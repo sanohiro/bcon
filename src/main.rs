@@ -84,6 +84,9 @@ fn read_pollfd(fd: i32) -> libc::pollfd {
 fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, preserve_frames: bool) {
     for (index, tab) in tabs.tabs.iter().enumerate() {
         for pane in tab.panes.values() {
+            if let Some(fd) = pane.terminal.session_poll() {
+                fds.push(fd);
+            }
             let mut fd = read_pollfd(pane.terminal.output_fd());
             let master = pane.terminal.pty_fd();
             if fd.fd != master { fd.events |= libc::POLLRDHUP; }
@@ -863,22 +866,25 @@ fn sgr_pixel_coords(
     }
 }
 
-/// Auto-detect DRM device with connected display
-///
-/// Probes each /dev/dri/card* device and returns the first one
-/// that has a connected connector. This handles Optimus laptops
-/// where card0 (NVIDIA) may have no connected displays.
-fn find_drm_device(prefer_active: bool) -> Result<String> {
-    let mut available = Vec::new();
-    for i in 0..8 {
-        let path = format!("/dev/dri/card{}", i);
-        if std::path::Path::new(&path).exists() {
-            available.push(path);
-        }
-    }
+/// Match the physical seat assigned by udev. Untagged devices belong to seat0.
+fn on_seat(path: &str, seat: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let device = udev::Device::from_devnum(udev::DeviceType::Character, meta.rdev()).ok();
+    device.as_ref().and_then(|d| d.property_value("ID_SEAT"))
+        .unwrap_or_else(|| std::ffi::OsStr::new("seat0")) == seat
+}
 
+/// Prefer connected outputs on the same seat as the input devices.
+fn find_drm_device(prefer_active: bool, seat: &str) -> Result<String> {
+    let mut cards: Vec<_> = std::fs::read_dir("/dev/dri")?.flatten().filter_map(|entry| {
+        entry.file_name().to_str()?.strip_prefix("card")?.parse::<u32>().ok()
+    }).collect();
+    cards.sort_unstable();
+    let available: Vec<_> = cards.into_iter().map(|i| format!("/dev/dri/card{i}"))
+        .filter(|path| on_seat(path, seat)).collect();
     if available.is_empty() {
-        return Err(anyhow!("/dev/dri/card* not found"));
+        return Err(anyhow!("No DRM device found on {seat}"));
     }
 
     // If only one device exists, use it directly
@@ -1172,6 +1178,60 @@ fn write_key(
     }
 }
 
+fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
+    let mut query_edited = false;
+    if let Some(ref mut search) = term.search {
+        let has_matches = !search.matches.is_empty();
+
+        match keysym {
+            // Escape: End search
+            xkbcommon::xkb::keysyms::KEY_Escape => {
+                term.end_search();
+                info!("Search mode ended");
+            }
+            // Enter: Execute search
+            xkbcommon::xkb::keysyms::KEY_Return
+            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
+                term.execute_search();
+                term.scroll_to_current_match();
+                // If in copy mode, end search and move cursor to match position
+                if term.copy_mode.is_some() {
+                    term.copy_mode_goto_current_match();
+                    term.end_search();
+                }
+            }
+            // Backspace: Delete one character
+            xkbcommon::xkb::keysyms::KEY_BackSpace => {
+                search.query.pop();
+                // Clear matches when query changes
+                search.clear_matches();
+                query_edited = true;
+            }
+            // n / N: Move between matches (only after search executed)
+            xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
+                if has_matches =>
+            {
+                if shift {
+                    search.prev_match();
+                } else {
+                    search.next_match();
+                }
+                term.scroll_to_current_match();
+            }
+            // Normal character: Add to query
+            _ => {
+                if !utf8.is_empty() && !ctrl {
+                    term.append_search_text(utf8);
+                    query_edited = true;
+                }
+            }
+        }
+    }
+    if query_edited {
+        term.grid.mark_all_dirty();
+    }
+}
+
 fn dispatch_key(
     term: &mut terminal::Terminal,
     ime: Option<&input::ime::ImeClient>,
@@ -1194,7 +1254,11 @@ fn dispatch_key(
 /// Drop a pane's IME session when its foreground may no longer use it.
 /// Keys fcitx5 already returned unhandled are the user's own keystrokes and
 /// still go to the terminal; text produced by the input method does not.
-fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme) {
+fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, search: bool) {
+    if search {
+        *state = input::ime::PaneIme::default();
+        return;
+    }
     if let Some(client) = &state.client {
         for event in client.poll_events() {
             if let input::ime::ImeEvent::UnhandledKey(raw) = event {
@@ -1208,7 +1272,7 @@ fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme
 /// Deliver delayed IME results to the pane that owns the input context.
 /// Returns whether to redraw, and whether committed text was sent to the
 /// program (its echo is then worth waiting for).
-fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool) -> (bool, bool) {
+fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme, focused: bool, is_root: bool, search: bool) -> (bool, bool) {
     let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
@@ -1219,19 +1283,20 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     };
     let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
     if checked && !allowed(term) {
-        reset_pane_ime(term, state);
+        reset_pane_ime(term, state, search);
         return (true, false);
     }
     let mut redraw = false;
     let mut wrote = false;
     let previous_offset = term.scroll_offset;
     for event in client.poll_events() {
+        if search && term.search.is_none() { break; }
         // UnhandledKey contains the physical event we checked before dispatch.
         // Even a reset forwards it. Recheck the entire foreground group before
         // accepting the first IME-generated event, including ForwardKey.
         if !checked && !matches!(event, input::ime::ImeEvent::UnhandledKey(_)) {
             if !allowed(term) {
-                reset_pane_ime(term, state);
+                reset_pane_ime(term, state, search);
                 return (true, false);
             }
             checked = true;
@@ -1241,6 +1306,13 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 trace!("IME commit received");
                 // Mark cursor row dirty before clearing preedit (for FBO cache)
                 term.grid.mark_dirty(term.grid.cursor_row);
+                if search {
+                    term.append_search_text(&text);
+                    state.preedit.clear();
+                    state.candidates = None;
+                    redraw = true;
+                    continue;
+                }
                 if !text.is_empty() { term.scroll_to_bottom(); }
                 wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
                 if wrote { latency::sent(); }
@@ -1249,7 +1321,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 redraw = true;
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
-                if !segments.is_empty() { term.scroll_to_bottom(); }
+                if !search && !segments.is_empty() { term.scroll_to_bottom(); }
                 // The preedit is the echo of a composing key: the time to
                 // here is the fcitx5 round trip.
                 latency::sent();
@@ -1267,11 +1339,25 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 state.preedit.clear();
                 redraw = true;
             }
+            input::ime::ImeEvent::UnhandledKey(raw) if search => {
+                if raw.is_press {
+                    search_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_shift);
+                    redraw = true;
+                }
+            }
             input::ime::ImeEvent::UnhandledKey(raw) => {
                 write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
             }
             input::ime::ImeEvent::ForwardKey { keysym, state, is_release } => {
                 let utf8 = xkbcommon::xkb::keysym_to_utf8(xkbcommon::xkb::Keysym::new(keysym));
+                if search {
+                    if !is_release {
+                        search_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
+                            state & XKB_MOD_SHIFT != 0);
+                        redraw = true;
+                    }
+                    continue;
+                }
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
                     state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action);
@@ -1443,6 +1529,12 @@ fn main() -> Result<()> {
     // Check command line arguments
     let args: Vec<String> = std::env::args().collect();
 
+    if args.first().is_some_and(|arg| arg == "-bcon") {
+        return terminal::pty::session::run();
+    }
+    if args.get(1).is_some_and(|arg| arg == "--console-prompt") {
+        return terminal::pty::console_prompt();
+    }
     if args.get(1).is_some_and(|arg| arg == "--open-session-images") {
         return terminal::session_image::run();
     }
@@ -1480,7 +1572,7 @@ fn main() -> Result<()> {
     let seatd_available = false;
     let is_root = unsafe { libc::getuid() } == 0;
 
-    let mut use_seatd = match backend_mode {
+    let use_seatd = match backend_mode {
         BackendMode::Seatd => {
             if !seatd_available {
                 return Err(anyhow!(
@@ -1584,7 +1676,7 @@ fn main() -> Result<()> {
     };
     if args.iter().any(|a| a == "--list-modes") {
         let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-            find_drm_device(safe_start)?
+            find_drm_device(safe_start, "seat0")?
         } else {
             cfg.drm.device.clone()
         };
@@ -1686,11 +1778,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     ));
                 }
                 warn!("libseat unavailable, falling back to VT backend: {}", e);
-                use_seatd = false;
             }
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let use_seatd = seat_session.is_some();
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let seat_name = seat_session.as_ref().map(|seat| seat.borrow_mut().name().to_owned())
+        .unwrap_or_else(|| "seat0".to_owned());
+    #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+    let seat_name = "seat0".to_owned();
+    if seat_name != "seat0" && target_vt.is_some() {
+        anyhow::bail!("A numbered Linux VT cannot be assigned to {seat_name}");
+    }
     #[cfg(all(target_os = "linux", feature = "seatd"))]
     if use_seatd {
         if let Some(ref seat_session) = seat_session {
@@ -1714,10 +1815,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut delay = Duration::from_millis(250);
         loop {
             let path = if cfg.drm.device.is_empty() || cfg.drm.device == "auto" {
-                find_drm_device(safe_start)?
+                find_drm_device(safe_start, "seat0")?
             } else {
                 cfg.drm.device.clone()
             };
+            if !on_seat(&path, "seat0") { anyhow::bail!("Display device is not on seat0"); }
             let device = drm::Device::open(path)?;
             if drm::hotplug::snapshot_connectors(&device)?.iter().any(|c| c.connected && c.mode_count > 0) {
                 break;
@@ -1749,7 +1851,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     startup.mark("drm_start");
     info!("Phase 1: DRM/KMS initialization...");
     let drm_path = if cfg.drm.device == "auto" || cfg.drm.device.is_empty() {
-        let path = find_drm_device(safe_start)?;
+        let path = find_drm_device(safe_start, &seat_name)?;
         info!("DRM device: {} (auto-detected)", path);
         path
     } else {
@@ -1757,6 +1859,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if !std::path::Path::new(&path).exists() {
             anyhow::bail!("Configured DRM device not found: {}", path);
         }
+        if !on_seat(&path, &seat_name) { anyhow::bail!("Display device is not on {seat_name}"); }
         info!("DRM device: {} (configured)", path);
         path
     };
@@ -1796,7 +1899,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
 
         // Drain any pending events so they don't pile up.
-        let _ = seat_session.borrow_mut().dispatch();
+        seat_session.borrow_mut().dispatch()?;
         while let Some(_event) = seat_session.borrow().try_recv_event() {}
 
         let libseat_active = seat_session.borrow().is_active();
@@ -1990,12 +2093,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Keep privileged login behind display and input initialization.
     let start_terminal = |grid_cols, grid_rows| {
         info!("Starting PTY...");
-        terminal::Terminal::with_scrollback_env(
-            grid_cols,
-            grid_rows,
+        terminal::Terminal::spawn(
+            (grid_cols, grid_rows), (cell_w as u32, cell_h as u32),
             cfg.terminal.scrollback_lines,
             &cfg.terminal.term_env,
-            primary_env,
+            primary_env, None,
         )
         .context("Failed to initialize terminal")
     };
@@ -2411,9 +2513,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Phase 2 complete");
 
     #[cfg(target_os = "linux")]
-    if evdev_keyboard.is_some() {
-        if let Some(vt) = &vt_switcher {
-            if let Err(e) = vt.use_evdev_keyboard() { warn!("Cannot disable VT keyboard: {e}"); }
+    if evdev_keyboard.is_some() || login_vt.is_some() {
+        if let Some(vt) = &mut vt_switcher {
+            vt.use_evdev_keyboard().context("Cannot disable VT keyboard")?;
+            if evdev_keyboard.is_none() { vt.select_kernel_input(true)?; }
+            if login_vt.is_some() {
+                if let (Some(kb), Some(flags)) = (&mut evdev_keyboard, vt.keyboard_flags()) {
+                    kb.init_keyboard_locks(flags);
+                }
+            }
         }
     }
     #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -2458,23 +2566,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
     let mut next_login = Instant::now();
+    let mut login_anchor: Option<terminal::pty::Pty> = None;
+    let mut next_session_input = Instant::now();
 
-    // Display /etc/issue (like getty does) if running as root on a VT.
-    // In seatd mode this usually isn't needed, but in VT mode it improves login UX.
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::getuid() } == 0 {
-        if let Some(ref vt_switcher) = vt_switcher {
-            let tty_name = format!("tty{}", vt_switcher.target_vt());
-            if let Some(issue) = terminal::pty::read_issue(&tty_name) {
-                let term = tab_mgr.active_terminal_mut();
-                // Process issue text through terminal to display it.
-                term.process_output(issue.as_bytes());
-                // Ensure cursor is at column 0 for login prompt.
-                term.process_output(b"\r\n");
-                info!("Displayed /etc/issue for {}", tty_name);
-            }
+    let issue_vt = vt_switcher.as_ref().filter(|_| is_root).map(|vt| format!("tty{}", vt.target_vt()));
+    let show_issue = |term: &mut terminal::Terminal| {
+        if let Some(issue) = issue_vt.as_deref().and_then(terminal::pty::read_issue) {
+            term.process_output(issue.as_bytes());
+            term.process_output(b"\r\n");
         }
-    }
+    };
+    show_issue(tab_mgr.active_terminal_mut());
 
     // Phase 5d: fcitx5 IME initialization (optional, requires terminal.ime = true)
     info!("Phase 5: IME (fcitx5)...");
@@ -2562,6 +2664,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         show_until: std::time::Instant,
     }
     let mut toast_notifications: Vec<ToastEntry> = Vec::new();
+    struct PendingClose {
+        active: pane::PaneId,
+        panes: Vec<pane::PaneId>,
+        deadline: Instant,
+        key: u32,
+        released: bool,
+    }
+    let mut pending_close: Option<PendingClose> = None;
 
     // Track previous overlay state to force full FBO clear when overlays disappear
     let mut pane_hit_rects = Vec::new();
@@ -2579,10 +2689,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mixed_bg_rows = Vec::new();
     let mut previous_background = None;
 
-    let mut ime_states = std::collections::HashMap::<pane::PaneId, input::ime::PaneIme>::new();
+    // A search has its own Fcitx context and receiver. Delayed commits
+    // have no key ID, so sharing the PTY receiver would leak late text.
+    type ImeTarget = (pane::PaneId, Option<u64>);
+    let mut compose = input::compose::Compose::default();
+    let mut compose_target = None;
+    let mut search_keys = std::collections::HashMap::<u32, ImeTarget>::new();
+    let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
     let mut next_ime_cleanup = Instant::now();
-    let mut pending_ime: Option<(pane::PaneId, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
+    let mut pending_ime: Option<(ImeTarget, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
 
     // DRM master state (for VT switching)
     let mut next_master_retry = Instant::now();
@@ -2598,6 +2714,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut trial_seconds = 0;
     let mut trial_origin: Option<drm::output::RestoreTarget> = None;
     let mut input_since = 0;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let (mut next_activity, mut activity_error) = (Instant::now(), false);
     let mut probe_retry = None;
     let mut confirmed_outputs = Vec::new();
     let mut output_retry = None;
@@ -2611,6 +2729,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let config_selection = cfg.appearance.selection_rgb();
     let config_cursor_opacity = cfg.appearance.cursor_opacity;
 
+    let mut resume_detector = session::ResumeDetector::default();
+    let mut close_login = false;
     'main_loop: loop {
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
@@ -2645,7 +2765,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pane_hit_rects.extend(tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)));
         }
         let current_active_pid = tab_mgr.active_pane_id();
+        if let Some(close) = pending_close.take_if(|c| {
+            let tab = tab_mgr.active_tab();
+            !restore.master || trial_until.is_some() || !cfg.terminal.confirm_close_tab
+                || c.active != current_active_pid || c.deadline <= Instant::now()
+                || tab_mgr.tabs.len() < 2 || c.panes.len() != tab.panes.len()
+                || !c.panes.iter().all(|id| tab.panes.contains_key(id))
+        }) {
+            toast_notifications.retain(|t| t.show_until != close.deadline);
+            needs_redraw = true;
+        }
         if mouse_pane != Some(current_active_pid) {
+            let changed = mouse_pane.is_some() && restore.master;
             // Focus moved during a drag (keybind, swipe, pane exit). Give the
             // old pane's app the releases it is waiting for and start fresh,
             // so the new pane neither extends a selection nor gets a release.
@@ -2658,6 +2789,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let _ = old.terminal.send_mouse_release(button as u8, 0, 0, None);
                     }
                 }
+            }
+            if changed {
+                if let Some(pane) = old { let _ = pane.terminal.send_focus_event(false); }
+                let _ = tab_mgr.active_terminal().send_focus_event(true);
             }
             mouse_selecting = false;
             held_mouse_buttons.clear();
@@ -2680,11 +2815,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // The borrow is released at the end of each iteration (or via `continue 'main_loop`).
         let term = tab_mgr.active_terminal_mut();
 
+        // A button released on another VT or during sleep will never reach
+        // this client. Only drain presses that were reported to the PTY.
+        let finish_drag = |term: &terminal::Terminal, buttons: &mut Vec<input::MouseButton>| {
+            for button in buttons.drain(..) {
+                let col = ((mouse_x - mouse_offset_x).max(0.) / cell_w as f64) as usize;
+                let row = ((mouse_y - mouse_offset_y).max(0.) / cell_h as f64) as usize;
+                let pixels = sgr_pixel_coords(term, mouse_x, mouse_y, mouse_offset_x, mouse_offset_y);
+                let _ = term.send_mouse_release(button as u8, col.min(term.grid.cols() - 1),
+                    row.min(term.grid.rows() - 1), pixels);
+            }
+        };
+
         // Poll for session events (VT switching)
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some(ref seat_session) = seat_session {
             // Dispatch libseat events (drop borrow before processing events).
-            let _ = seat_session.borrow_mut().dispatch();
+            seat_session.borrow_mut().dispatch()?;
 
             // Drain events first to avoid holding a RefCell borrow while handling them.
             let mut seat_events = Vec::new();
@@ -2710,6 +2857,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Session disabled (VT switched away).
                         info!("libseat: session disabled");
 
+                        finish_drag(term, &mut held_mouse_buttons);
                         // Send focus out event to terminal applications.
                         if let Err(e) = term.send_focus_event(false) {
                             log::debug!("Failed to send FocusOut event: {}", e);
@@ -2718,13 +2866,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
                         term.wheel_remainder = Default::default();
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
                             key_owners.clear();
+                            search_keys.clear();
+                            compose.reset();
                             evdev.suspend();
                         }
 
@@ -2820,6 +2969,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Kernel requests us to release the VT.
                         info!("VT release requested");
 
+                        finish_drag(term, &mut held_mouse_buttons);
                         // Send focus out event to terminal applications.
                         if let Err(e) = term.send_focus_event(false) {
                             log::debug!("Failed to send FocusOut event: {}", e);
@@ -2828,13 +2978,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         ctrl_pressed = false;
                         shift_pressed = false;
                         mouse_selecting = false;
-                        held_mouse_buttons.clear();
                         mouse_forced_local = 0;
                         term.wheel_remainder = Default::default();
                         // Suspend input devices before releasing VT.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
                             key_owners.clear();
+                            search_keys.clear();
+                            compose.reset();
                             evdev.suspend();
                         }
 
@@ -2856,6 +3007,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     drm::VtEvent::Acquire => {
                         // Kernel grants us the VT (or resume from suspend).
+                        // A queued signal is not proof of VT ownership.
+                        if !vt_switcher.is_focused() {
+                            warn!("Ignoring VT acquire while inactive");
+                            continue;
+                        }
+                        vt_switcher.enable_graphics()?;
                         info!("VT acquire");
 
                         // Resume input devices.
@@ -2908,15 +3065,62 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         let _ = term;
-        if tab_mgr.reap_finished(available_rect) {
+        // Drain system messages still addressed to the original login PTY
+        // so writers cannot block after the shell moved to its own PTY.
+        if let Some(anchor) = &mut login_anchor {
+            let mut bytes = [0; 4096];
+            if let Ok(n) = anchor.read(&mut bytes) {
+                // A write to the login terminal is text, never commands for
+                // the pane's escape parser or input for its foreground job.
+                if n > 0 && !notification_muted && toast_notifications.len() < 50 {
+                    let body: String = String::from_utf8_lossy(&bytes[..n]).chars()
+                        .map(|c| if c.is_control() { ' ' } else { c }).take(512).collect();
+                    if !body.trim().is_empty() {
+                        toast_notifications.push(ToastEntry {
+                            owner: anchor.logged_in_uid(),
+                            title: "Login terminal".into(),
+                            body,
+                            urgency: 1,
+                            show_until: Instant::now() + Duration::from_secs(5),
+                        });
+                        needs_redraw = true;
+                    }
+                }
+            }
+        }
+        if login_anchor.as_ref().is_some_and(|pty| !pty.is_alive()) {
+            close_login = true;
+        } else if persistent_login && login_anchor.is_none() && tab_mgr.tabs.len() == 1
+            && tab_mgr.active_tab().pane_count() == 1 && !close_login
+        {
+            match tab_mgr.active_terminal_mut().start_session() {
+                Ok(Some(anchor)) => {
+                    login_anchor = Some(anchor);
+                    info!("Started shared login session");
+                }
+                Ok(None) => {}
+                Err(e) => warn!("Cannot start shared login: {e}"),
+            }
+        }
+        if std::mem::take(&mut close_login) {
+            // Explicit close of the last service pane has the same lifetime
+            // as logout. Release its PTY and let login close PAM before reuse.
+            tab_mgr.tabs.clear();
+            drop(login_anchor.take());
+            terminal::pty::finish_reaping();
+        }
+        if tab_mgr.tabs.is_empty() || tab_mgr.reap_finished(available_rect) {
             if tab_mgr.tabs.is_empty() {
                 if !persistent_login { break 'main_loop; }
+                if login_anchor.take().is_some() { terminal::pty::finish_reaping(); }
                 // Administrators may set LOGIN_TIMEOUT in login.defs. Replace the
                 // last login PTY without tearing down the VT and scanout.
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
                 next_login = Instant::now() + Duration::from_secs(1);
-                let mut login = terminal::Terminal::with_scrollback_env(grid_cols, grid_rows,
-                    cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env)?;
+                if drm::shutdown_requested() { break 'main_loop; }
+                let mut login = terminal::Terminal::spawn((grid_cols, grid_rows),
+                    (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
+                show_issue(&mut login);
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
@@ -2925,7 +3129,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if trial_until.is_some() { display_request = Some(Request::Restore); }
                 pending_input.clear();
                 key_owners.clear();
+                search_keys.clear();
+                compose.reset();
                 toast_notifications.clear();
+                pending_close = None;
+                ime_states.clear();
+                // A quick relogin (even by the same UID) must get a fresh
+                // input method. Drop the private launchers and discard any
+                // in-flight connection without blocking the login prompt.
+                ime_buses.clear();
+                pending_ime = None;
+                ctrl_pressed = false;
+                shift_pressed = false;
+                input_since = latency::monotonic_usec().unwrap_or(0);
+                if let Some(kb) = &mut evdev_keyboard {
+                    kb.reset_transient_input();
+                }
+                if let Some(kb) = &keyboard {
+                    kb.discard_input();
+                }
+                notification_muted = false;
+                notification_panel_scroll = 0;
                 notification_panel_open = false;
                 mouse_selecting = false;
                 mouse_forced_local = 0;
@@ -2937,11 +3161,44 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             needs_redraw = true;
             continue 'main_loop;
         }
+        // System suspend can lose scanout without ever changing VT or
+        // emitting a seat event. Reuse the monitor re-probe on VT return.
+        // While away, only the normal acquisition path can restore output.
+        if resume_detector.resumed() && restore.master
+            && vt_switcher.as_ref().map_or_else(|| target_vt.is_none_or(drm::is_vt_active), |vt| vt.is_focused())
+        {
+            info!("System resumed, refreshing active console");
+            if let Some(kb) = &mut evdev_keyboard { kb.reset_transient_input(); }
+            ctrl_pressed = false;
+            shift_pressed = false;
+            mouse_selecting = false;
+            mouse_forced_local = 0;
+            let term = tab_mgr.active_terminal_mut();
+            finish_drag(term, &mut held_mouse_buttons);
+            term.wheel_remainder = Default::default();
+            pending_input.clear();
+            key_owners.clear();
+            search_keys.clear();
+            compose.reset();
+            if let Some(close) = pending_close.take() {
+                toast_notifications.retain(|t| t.show_until != close.deadline);
+            }
+            scanout.require_modeset();
+            cursor_restore_pending = true;
+            glyph_atlas.invalidate();
+            emoji_atlas.invalidate();
+            image_renderer.invalidate_all(gl);
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                pane.terminal.mark_all_dirty();
+            }
+            needs_redraw = true;
+        }
         // Skip most processing if we don't have DRM master (VT switched away)
         if !restore.master {
             if Instant::now() >= next_master_retry {
                 next_master_retry = Instant::now() + Duration::from_millis(250);
-                if vt_switcher.as_ref().is_some_and(|vt| vt.is_focused()) {
+                if let Some(vt) = vt_switcher.as_ref().filter(|vt| vt.is_focused()) {
+                    vt.enable_graphics()?;
                     if drm_device.set_master().is_ok() {
                         restore.master = true;
                         scanout.require_modeset();
@@ -2963,6 +3220,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(seat) = &seat_session {
                 if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
             }
+            if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, false);
             let now = Instant::now();
             let mut until = next_master_retry;
@@ -3129,7 +3387,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // user can approve a newly preferred display.
                 if hotplug && trial_until.is_none() {
                     if let Some(kb) = &mut evdev_keyboard {
-                        kb.process_raw_events(&mut pending_input, input_since, false);
+                        kb.process_raw_events(&mut pending_input, input_since, false, || {
+                            vt_switcher.as_ref().filter(|vt| vt.kernel_input()).and_then(|vt| vt.keyboard_flags())
+                        });
                     }
                 }
                 let changes = drm::hotplug::detect_changes(&last_connector_snapshot, &snapshot);
@@ -3303,7 +3563,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 || (k.action == input::KeyAction::Release && key_owners.contains_key(&k.keycode))));
                         if let Some(kb) = &mut evdev_keyboard { kb.cancel_repeat(); }
                         if let Some(kb) = &keyboard {
-                            if evdev_keyboard.is_none() { kb.discard_input(); }
+                            kb.discard_input();
                         }
                     }
                     if preview {
@@ -3372,13 +3632,45 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let blind = output_retry.is_some() || display_request == Some(Request::Recover);
         let mut had_input = false;
-        // Read TTY stdin keyboard input and forward to PTY
-        // Skip if evdev keyboard is available (prevent double input)
-        if evdev_keyboard.is_none() {
+        let queued = pending_input.len();
+        if let Some(kb) = &mut evdev_keyboard {
+            kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some(), || {
+                vt_switcher.as_ref().filter(|vt| vt.kernel_input()).and_then(|vt| vt.keyboard_flags())
+            });
+            if let Some(vt) = &mut vt_switcher {
+                let need_kernel = !kb.typing_available();
+                if login_vt.is_some() && vt.kernel_input() != need_kernel {
+                    if need_kernel { vt.set_keyboard_locks(kb.keyboard_locks()); }
+                    vt.select_kernel_input(need_kernel)?;
+                    compose.reset();
+                    if vt.kernel_input() {
+                        ctrl_pressed = false;
+                        shift_pressed = false;
+                        key_owners.clear();
+                        search_keys.clear();
+                        pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Key(_)));
+                    }
+                }
+            }
+        }
+        // Drain libinput first so hotplug can flush duplicate kernel bytes
+        // before any input is forwarded to a PTY.
+        let read_tty = evdev_keyboard.is_none()
+            || vt_switcher.as_ref().is_some_and(|vt| vt.kernel_input());
+        if read_tty {
             if let Some(ref kb) = keyboard {
                 match kb.read(&mut key_buf) {
                     Ok(0) => {}
-                    Ok(_) if blind => (),
+                    Ok(_) if blind || trial_until.is_some() => (),
+                    // Never send overlay input to the underlying shell.
+                    Ok(n) if term.search.is_some() || term.copy_mode.is_some() || notification_panel_open => {
+                        if key_buf[..n].contains(&0x1b) {
+                            if term.search.is_some() { term.end_search(); }
+                            if term.copy_mode.is_some() { term.exit_copy_mode(); }
+                            notification_panel_open = false;
+                            needs_redraw = true;
+                        }
+                    }
                     Ok(n) => {
                         had_input = true;
                         term.scroll_to_bottom();
@@ -3394,12 +3686,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        // Process evdev input (keyboard + mouse)
+        let physical_input = evdev_keyboard.as_mut().is_some_and(|kb| std::mem::take(&mut kb.user_activity));
+        if login_anchor.is_some() && (physical_input || had_input) && restore.master
+            && Instant::now() >= next_session_input && vt_switcher.as_ref().is_some_and(|vt| vt.is_focused())
+        {
+            term.note_session_input();
+            next_session_input = Instant::now() + Duration::from_secs(1);
+        }
+
         if let Some(ref mut evdev_kb) = evdev_keyboard {
-            // Drain libinput and advance repeat deadlines even when the IME
-            // queue is full. VT switches must bypass stalled text input.
-            let queued = pending_input.len();
-            evdev_kb.process_raw_events(&mut pending_input, input_since, trial_until.is_some());
+            // libinput bypasses the original login tty. logind uses that tty's
+            // atime for idle accounting, even though the shell reads a PTY.
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            if physical_input && !is_root
+                && Instant::now() >= next_activity
+                && seat_session.as_ref().is_some_and(|seat| seat.borrow().is_active())
+            {
+                next_activity = Instant::now() + Duration::from_secs(1);
+                if let Err(e) = drm::device::record_console_input() {
+                    if !activity_error { warn!("Cannot record console input: {e}"); }
+                    activity_error = true;
+                }
+            }
             if let Some(action) = evdev_kb.display_keys.take(Instant::now()) {
                 use input::display_keys::Action;
                 info!("Display shortcut {action:?}");
@@ -3416,13 +3724,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 evdev_kb.cancel_repeat();
                 // The physical button-up can arrive while input is suppressed.
                 // Finish application drags at the last visible pointer position.
-                for button in held_mouse_buttons.drain(..) {
-                    let col = ((mouse_x - mouse_offset_x).max(0.) / cell_w as f64) as usize;
-                    let row = ((mouse_y - mouse_offset_y).max(0.) / cell_h as f64) as usize;
-                    let pixels = sgr_pixel_coords(term, mouse_x, mouse_y, mouse_offset_x, mouse_offset_y);
-                    let _ = term.send_mouse_release(button as u8, col.min(term.grid.cols() - 1),
-                        row.min(term.grid.rows() - 1), pixels);
-                }
+                finish_drag(term, &mut held_mouse_buttons);
                 mouse_selecting = false;
                 mouse_forced_local = 0;
             }
@@ -3460,28 +3762,54 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
+            let ime_target = (current_active_pid, term.search_generation());
+            let search = ime_target.1.is_some();
             if !pending_input.is_empty() {
                 had_input = true;
-                if let Some(state) = ime_states.get_mut(&current_active_pid) {
+                if let Some(state) = ime_states.get_mut(&ime_target) {
                     let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
                     if state.client.is_some() && pending_input.iter().any(|e| matches!(e, input::evdev::InputEvent::Key(_)))
                         && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
-                        reset_pane_ime(term, state);
+                        reset_pane_ime(term, state, search);
                         term.grid.mark_all_dirty();
                         needs_redraw = true;
                     }
                 }
             }
-            let pane_ime = ime_states.get(&current_active_pid).and_then(|state| {
+            let pane_ime = ime_states.get(&ime_target).and_then(|state| {
                 state.client.as_ref().filter(|client| !client.disconnected()
                     && (!is_root || state.uid.is_some()))
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
+            let local_composition = pane_ime.is_none() && (search || term.grid.keyboard.kitty_flags == 0);
+            if compose_target != Some(ime_target) || !local_composition || trial_until.is_some() || blind {
+                compose.reset();
+            }
+            compose_target = Some(ime_target);
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                if let Some(close) = &mut pending_close {
+                    use input::evdev::InputEvent;
+                    match &event {
+                        InputEvent::Key(k) if !k.is_press => {
+                            if k.keycode == close.key { close.released = true; }
+                        }
+                        InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
+                            || kb_close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                        _ => {
+                            toast_notifications.retain(|t| t.show_until != close.deadline);
+                            pending_close = None;
+                            needs_redraw = true;
+                            if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if let input::evdev::InputEvent::Key(ref raw) = event {
                     if raw.action == input::KeyAction::Press {
                         key_owners.remove(&raw.keycode);
+                        search_keys.remove(&raw.keycode);
                     }
                     // Check for VT switch key combination (Ctrl+Alt+Fn)
                     // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
@@ -3495,6 +3823,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         #[cfg(all(target_os = "linux", feature = "seatd"))]
                         if let Some(ref seat_session) = seat_session {
+                            if seat_name != "seat0" { continue; }
                             if let Err(e) = seat_session.borrow_mut().switch_session(target as i32) {
                                 warn!("Failed to switch to VT{}: {}", target, e);
                             }
@@ -3524,6 +3853,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     shift_pressed = raw.mods_shift;
 
                     if !raw.is_press {
+                        if let Some(owner) = search_keys.get(&raw.keycode) {
+                            if *owner == ime_target && pane_ime.is_some_and(|ic| !ic.send_key(raw)) {
+                                pending_input.push_front(event);
+                                break;
+                            }
+                            search_keys.remove(&raw.keycode);
+                            continue;
+                        }
                         if let Some(&owner) = key_owners.get(&raw.keycode).filter(|&&id| id != current_active_pid) {
                             if let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&owner)) {
                                 // Never route a background release through the focused IME.
@@ -3533,12 +3870,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             term = tab_mgr.active_terminal_mut();
                             continue;
                         }
-                        if key_owners.contains_key(&raw.keycode) && !dispatch_key(term, pane_ime, raw) {
+                        if key_owners.contains_key(&raw.keycode) && !dispatch_key(term, pane_ime.filter(|_| !search), raw) {
                             pending_input.push_front(event);
                             break;
                         }
                         key_owners.remove(&raw.keycode);
                         continue;
+                    }
+
+                    if raw.mods_ctrl || raw.mods_alt {
+                        compose.reset();
+                    } else if local_composition && (search || term.copy_mode.is_none()) && !notification_panel_open {
+                        if let Some(text) = compose.feed(raw.keysym, raw.action == input::KeyAction::Repeat) {
+                            if !text.is_empty() {
+                                if search {
+                                    term.append_search_text(&text);
+                                } else {
+                                    term.scroll_to_bottom();
+                                    let _ = term.write_to_pty(text.as_bytes());
+                                }
+                                needs_redraw = true;
+                            }
+                            continue;
+                        }
                     }
 
                     if !cursor_blink_visible && term.grid.cursor.blink {
@@ -3685,28 +4039,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // === Pane management keybinds ===
+                    // A service pane without an identified user would spawn
+                    // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
                     if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        if raw.action == input::KeyAction::Repeat { continue; }
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
+                        let share = user.is_some() || !is_root;
                         let _ = term;
-                        if !tab_mgr.active_tab().can_split(pane::Direction::Horizontal, available_rect, cell_w, cell_h) {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
-                        }
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
                         };
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Horizontal, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                                pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3715,25 +4067,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        if raw.action == input::KeyAction::Repeat { continue; }
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
+                        let share = user.is_some() || !is_root;
                         let _ = term;
-                        if !tab_mgr.active_tab().can_split(pane::Direction::Vertical, available_rect, cell_w, cell_h) {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, available_rect, cell_w, cell_h) else {
                             continue 'main_loop;
-                        }
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
                         };
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Vertical, logged_uid.is_some() || !is_root, available_rect, cell_w, cell_h);
+                                pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -3742,8 +4090,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         if !tab_mgr.close_active_pane(available_rect) {
+                            if persistent_login {
+                                close_login = true;
+                                continue 'main_loop;
+                            }
                             info!("Last pane closed, exiting");
                             break 'main_loop;
                         }
@@ -3845,21 +4198,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let logged_uid = term.logged_in_uid();
+                        if raw.action == input::KeyAction::Repeat { continue; }
+                        let user = term.pane_user(cfg.terminal.inherit_cwd);
+                        if persistent_login && user.is_none() { continue; }
+                        let share = user.is_some() || !is_root;
                         let _ = term;
-                        let new_term = if let Some(uid) = logged_uid {
-                            terminal::Terminal::with_scrollback_as_user(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, uid,
-                            )
-                        } else {
-                            terminal::Terminal::with_scrollback_env(
-                                grid_cols, grid_rows,
-                                cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env,
-                            )
-                        };
+                        let mut rect = available_rect;
+                        if !tab_bar_visible { rect.height -= cell_h + 6.0; }
+                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
+                                    (rect.height / cell_h).floor().max(1.) as usize);
+                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
+                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(mut new_term) = new_term {
-                            if logged_uid.is_some() || !is_root {
+                            if share {
                                 new_term.clipboard = tab_mgr.active_terminal().clipboard.clone();
                             }
                             configure_terminal(&mut new_term, &cfg, cell_w, cell_h);
@@ -3869,9 +4220,36 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
                     if kb_close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
+                        let tab = tab_mgr.active_tab();
+                        if cfg.terminal.confirm_close_tab && tab_mgr.tabs.len() > 1 && tab.panes.len() > 1 {
+                            let confirmed = pending_close.take().is_some_and(|c| {
+                                toast_notifications.retain(|t| t.show_until != c.deadline);
+                                c.released && c.deadline > Instant::now() && c.key == raw.keycode
+                            });
+                            if !confirmed {
+                                let deadline = Instant::now() + Duration::from_secs(4);
+                                pending_close = Some(PendingClose {
+                                    active: current_active_pid, panes: tab.panes.keys().copied().collect(),
+                                    deadline, key: raw.keycode, released: false,
+                                });
+                                toast_notifications.push(ToastEntry {
+                                    owner: if is_root { tab_mgr.active_terminal().logged_in_uid() } else { None },
+                                    title: format!("Close {} panes?", tab.panes.len()),
+                                    body: "Repeat to close, Esc cancels".into(),
+                                    urgency: 2, show_until: deadline,
+                                });
+                                needs_redraw = true;
+                                continue 'main_loop;
+                            }
+                        }
                         if !tab_mgr.close_active_tab() {
                             if !tab_mgr.close_active_pane(available_rect) {
+                                if persistent_login {
+                                    close_login = true;
+                                    continue 'main_loop;
+                                }
                                 info!("Last tab closed, exiting");
                                 break 'main_loop;
                             }
@@ -3989,6 +4367,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // /: Enter search mode
                             xkbcommon::xkb::keysyms::KEY_slash => {
                                 term.start_search();
+                                needs_redraw = true;
+                                break;
                             }
                             _ => {}
                         }
@@ -4001,67 +4381,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if term.search.is_none() {
                             term.start_search();
                             info!("Search mode started");
+                            needs_redraw = true;
+                            break;
                         }
                         needs_redraw = true;
                         continue;
                     }
 
-                    // Key input processing in search mode
                     if term.search.is_some() {
-                        let mut query_edited = false;
-                        if let Some(ref mut search) = term.search {
-                            let has_matches = !search.matches.is_empty();
-
-                            match raw.keysym {
-                                // Escape: End search
-                                xkbcommon::xkb::keysyms::KEY_Escape => {
-                                    term.end_search();
-                                    info!("Search mode ended");
-                                }
-                                // Enter: Execute search
-                                xkbcommon::xkb::keysyms::KEY_Return
-                                | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                                    term.execute_search();
-                                    term.scroll_to_current_match();
-                                    // If in copy mode, end search and move cursor to match position
-                                    if term.copy_mode.is_some() {
-                                        term.copy_mode_goto_current_match();
-                                        term.end_search();
-                                    }
-                                }
-                                // Backspace: Delete one character
-                                xkbcommon::xkb::keysyms::KEY_BackSpace => {
-                                    search.query.pop();
-                                    // Clear matches when query changes
-                                    search.clear_matches();
-                                    query_edited = true;
-                                }
-                                // n / N: Move between matches (only after search executed)
-                                xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
-                                    if has_matches =>
-                                {
-                                    if shift {
-                                        search.prev_match();
-                                    } else {
-                                        search.next_match();
-                                    }
-                                    term.scroll_to_current_match();
-                                }
-                                // Normal character: Add to query
-                                _ => {
-                                    if !raw.utf8.is_empty() && !ctrl {
-                                        search.query.push_str(&raw.utf8);
-                                        // Clear matches when query changes
-                                        search.clear_matches();
-                                        query_edited = true;
-                                    }
-                                }
+                        if raw.action == input::KeyAction::Repeat && search_keys.get(&raw.keycode) != Some(&ime_target) {
+                            continue;
+                        }
+                        if let Some(client) = pane_ime {
+                            if !client.send_key(raw) {
+                                pending_input.push_front(event);
+                                break;
                             }
+                        } else {
+                            search_key(term, keysym, &raw.utf8, ctrl, shift);
                         }
-                        if query_edited {
-                            term.grid.mark_all_dirty();
-                        }
+                        search_keys.insert(raw.keycode, ime_target);
                         needs_redraw = true;
+                        if term.search.is_none() { break; }
                         continue;
                     }
 
@@ -4538,7 +4879,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
         }
-        let state = ime_states.entry(current_active_pid).or_default();
+        let ime_target = (current_active_pid, term.search_generation());
+        let state = ime_states.entry(ime_target).or_default();
         if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
             && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
             let uid = if is_root { term.logged_in_uid() } else { None };
@@ -4547,20 +4889,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if (!is_root || uid.is_some()) && term.ime_foreground_allowed(uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw())) {
                 let address = ime_buses.get(&uid).map(|bus| bus.address.clone()).or_else(|| dbus_addr.clone());
                 match input::ime::connect_in_background(uid, address, retry && !ime_buses.contains_key(&uid)) {
-                    Ok(job) => pending_ime = Some((current_active_pid, uid, job)),
+                    Ok(job) => pending_ime = Some((ime_target, uid, job)),
                     Err(e) => warn!("Cannot start IME connection: {e}"),
                 }
             }
         }
         let _ = term;
-        ime_states.retain(|id, state| {
-            let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(id)) else { return false };
+        ime_states.retain(|&(id, generation), state| {
+            let Some(pane) = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&id)) else { return false };
+            let search = generation.is_some();
+            if search && generation != pane.terminal.search_generation() { return false; }
             if !cfg.terminal.ime {
-                reset_pane_ime(&mut pane.terminal, state);
+                reset_pane_ime(&mut pane.terminal, state, search);
                 return false;
             }
-            let focused = *id == current_active_pid;
-            match apply_ime_events(&mut pane.terminal, state, focused, is_root) {
+            let focused = (id, generation) == ime_target && restore.master;
+            match apply_ime_events(&mut pane.terminal, state, focused, is_root, search) {
                 (true, true) if focused => {
                     echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                 }
@@ -4577,7 +4921,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter_map(|p| p.terminal.logged_in_uid()).collect();
             ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
         }
-        let overlay = ime_states.entry(current_active_pid).or_default();
+        let overlay = ime_states.entry((current_active_pid, tab_mgr.active_terminal().search_generation())).or_default();
         let preedit = &overlay.preedit;
         let candidate_state = &overlay.candidates;
 
@@ -4812,18 +5156,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             idle_fds.extend(ime_states.values().filter_map(|state| state.client.as_ref())
                 .map(|ime| read_pollfd(ime.wake_fd())));
             if let Some(kb) = &evdev_keyboard {
-                idle_fds.push(read_pollfd(kb.fd()));
-            } else if keyboard.is_some() {
+                if kb.resume_deadline().is_none() { idle_fds.push(read_pollfd(kb.fd())); }
+            }
+            if read_tty && keyboard.is_some() {
                 idle_fds.push(read_pollfd(libc::STDIN_FILENO));
             }
             #[cfg(target_os = "linux")]
             if let Some(vt) = &vt_switcher {
                 idle_fds.push(read_pollfd(vt.as_raw_fd()));
             }
+            if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
             let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
-            for when in [evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
+            for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
+                         evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
@@ -5450,7 +5797,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for row in 0..grid.rows() {
                 if partial_render && !grid.is_row_dirty(row) { continue; }
                 let matches = term.get_search_matches_for_display_row(row);
-                for &(start_col, end_col, match_idx) in matches {
+                for (start_col, end_col, match_idx) in matches {
                     let clamped_end = end_col.min(grid.cols());
                     if start_col >= clamped_end {
                         continue;
@@ -5525,7 +5872,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let row_search_matches = if is_active && term.search.is_some() {
                 term.get_search_matches_for_display_row(row)
             } else {
-                &[][..]
+                Vec::new()
             };
             let current_match_idx = if is_active { term.current_search_match() } else { None };
 
@@ -5781,7 +6128,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Search highlight - blend in sRGB space to match GPU blending
                 if !row_search_matches.is_empty() {
-                    for &(start_col, end_col, match_idx) in row_search_matches {
+                    for &(start_col, end_col, match_idx) in &row_search_matches {
                         if col >= start_col && col < end_col.min(grid.cols()) {
                             let is_current = current_match_idx == Some(match_idx);
                             let hl_color = if is_current {
@@ -6813,20 +7160,135 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             true
         };
 
+        // === Search bar (screen bottom) ===
+        let mut search_column = None;
+        if let Some(ref search) = term.search {
+            let bar_h = cell_h + 8.0;
+            let bar_y = screen_h as f32 - bar_h;
+            let padding = 8.0_f32;
+
+            // Background
+            ui_renderer.begin();
+            ui_renderer.push_rounded_rect(
+                0.0,
+                bar_y,
+                screen_w as f32,
+                bar_h,
+                0.0,
+                UI_HEADER_BG,
+            );
+            ui_renderer.flush(gl, screen_w, screen_h);
+
+            // Text
+            text_renderer.begin();
+
+            // Background color for LCD compositing (matches ui_renderer bar)
+            let search_bar_bg = rgb(UI_HEADER_BG);
+
+            // Prompt "/"
+            let prompt = "/";
+            for ch in prompt.chars() {
+                glyph_atlas.ensure_glyph(ch);
+            }
+            text_renderer.push_text_with_bg(
+                prompt,
+                padding,
+                bar_y + 4.0 + ascent,
+                [0.6, 0.6, 0.6, 1.0],
+                search_bar_bg,
+                &glyph_atlas,
+            );
+
+            // Fit the tail of a long paste, leaving room for the caret,
+            // composition and result count. Never split a grapheme cluster.
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+            let query_x = padding + cell_w;
+            let cols = ((screen_w as f32 - padding * 2.0) / cell_w) as usize;
+            let count = (!search.matches.is_empty()).then(|| {
+                format!("{}/{}", search.current_match + 1, search.matches.len())
+            });
+            let reserved = count.as_ref().map_or(0, |text| text.len() + 1)
+                + preedit.text().width();
+            let budget = cols.saturating_sub(reserved + 2);
+            let mut query_cols = 0;
+            let mut start = search.query.len();
+            for (index, cluster) in search.query.grapheme_indices(true).rev() {
+                if query_cols + cluster.width() > budget { break; }
+                start = index;
+                query_cols += cluster.width();
+            }
+            let query = &search.query[start..];
+            for ch in query.chars() {
+                glyph_atlas.ensure_glyph(ch);
+            }
+            text_renderer.push_text_with_bg(
+                query,
+                query_x,
+                bar_y + 4.0 + ascent,
+                [1.0, 1.0, 1.0, 1.0],
+                search_bar_bg,
+                &glyph_atlas,
+            );
+
+            search_column = Some(query_cols + 1);
+            if preedit.is_empty() {
+                text_renderer.push_rect(
+                    query_x + query_cols as f32 * cell_w, bar_y + 4.0,
+                    2.0, cell_h, [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
+                );
+            }
+
+            // Match count display
+            if let Some(match_info) = count {
+                for ch in match_info.chars() {
+                    glyph_atlas.ensure_glyph(ch);
+                }
+                let info_cols: usize = match_info
+                    .chars()
+                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                    .sum();
+                let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
+                text_renderer.push_text_with_bg(
+                    &match_info,
+                    info_x,
+                    bar_y + 4.0 + ascent,
+                    [0.7, 0.7, 0.7, 1.0],
+                    search_bar_bg,
+                    &glyph_atlas,
+                );
+            }
+
+            glyph_atlas.upload_if_dirty(gl);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
+
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
-        let mut preedit_start = grid.cursor_col;
+        let ime_column = search_column.unwrap_or(grid.cursor_col);
+        let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
+        let ime_top = if search_column.is_some() {
+            screen_h as f32 - cell_h - 4.0
+        } else {
+            margin_y + grid.cursor_row as f32 * cell_h
+        };
+        let mut preedit_start = ime_column;
         let mut preedit_caret = None;
-        if !preedit.is_empty() && term.scroll_offset == 0 {
+        if !preedit.is_empty() && (search_column.is_some() || term.scroll_offset == 0) {
             use unicode_normalization::UnicodeNormalization;
             let text = preedit.text();
-            let line = preedit.layout(&text, grid.cursor_col, grid.cols());
+            let cols = if search_column.is_some() {
+                ((screen_w as f32 - 16.0) / cell_w) as usize
+            } else { grid.cols() };
+            let line = preedit.layout(&text, ime_column, cols);
             preedit_start = line.start;
-            preedit_caret = Some((line.caret, line.caret < line.start + line.width));
-            let pe_y = margin_y + grid.cursor_row as f32 * cell_h;
+            if search_column.is_none() {
+                preedit_caret = Some((line.caret, line.caret < line.start + line.width));
+            }
+            let pe_y = ime_top;
             text_renderer.begin();
             // Paint all backgrounds before glyphs so overhangs survive.
-            let mut x = margin_x + line.start as f32 * cell_w;
+            let mut x = ime_left + line.start as f32 * cell_w;
             for glyph in &line.glyphs {
                 let bg = if glyph.highlighted { [0.7, 0.7, 0.7, 1.0] } else { default_bg };
                 let width = glyph.width as f32 * cell_w;
@@ -6836,7 +7298,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 x += width;
             }
-            let mut x = margin_x + line.start as f32 * cell_w;
+            let mut x = ime_left + line.start as f32 * cell_w;
             emoji_renderer.begin();
             for glyph in line.glyphs {
                 let span = glyph.width as f32 * cell_w;
@@ -6856,6 +7318,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
                 x += glyph.width as f32 * cell_w;
+            }
+            if search_column.is_some() {
+                text_renderer.push_rect(
+                    ime_left + line.caret as f32 * cell_w, pe_y, 2.0, cell_h,
+                    [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
+                );
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
@@ -6900,9 +7368,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Window position: directly below preedit (include margin)
                 let pe_col = preedit_start;
-                let pe_row = grid.cursor_row;
-                let mut win_x = margin_x + pe_col as f32 * cell_w;
-                let mut win_y = margin_y + (pe_row + 1) as f32 * cell_h;
+                let mut win_x = ime_left + pe_col as f32 * cell_w;
+                let mut win_y = ime_top + cell_h;
 
                 // Screen edge overflow correction
                 if win_x + win_w > screen_w as f32 {
@@ -6910,7 +7377,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 if win_y + win_h > screen_h as f32 {
                     // Display above
-                    win_y = (margin_y + pe_row as f32 * cell_h - win_h).max(0.0);
+                    win_y = (ime_top - win_h).max(0.0);
                 }
 
                 // Pass 2: UI background rendering (rounded rectangle)
@@ -7090,102 +7557,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // === Search bar (screen bottom) ===
-        if term.search.is_some() {
-            if let Some(ref search) = term.search {
-                let bar_h = cell_h + 8.0;
-                let bar_y = screen_h as f32 - bar_h;
-                let padding = 8.0_f32;
-
-                // Background
-                ui_renderer.begin();
-                ui_renderer.push_rounded_rect(
-                    0.0,
-                    bar_y,
-                    screen_w as f32,
-                    bar_h,
-                    0.0,
-                    UI_HEADER_BG,
-                );
-                ui_renderer.flush(gl, screen_w, screen_h);
-
-                // Text
-                text_renderer.begin();
-
-                // Background color for LCD compositing (matches ui_renderer bar)
-                let search_bar_bg = rgb(UI_HEADER_BG);
-
-                // Prompt "/"
-                let prompt = "/";
-                for ch in prompt.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                text_renderer.push_text_with_bg(
-                    prompt,
-                    padding,
-                    bar_y + 4.0 + ascent,
-                    [0.6, 0.6, 0.6, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Search query
-                let query_x = padding + cell_w;
-                for ch in search.query.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                text_renderer.push_text_with_bg(
-                    &search.query,
-                    query_x,
-                    bar_y + 4.0 + ascent,
-                    [1.0, 1.0, 1.0, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
-
-                // Cursor
-                let query_cols: usize = search
-                    .query
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
-                let cursor_x = query_x + query_cols as f32 * cell_w;
-                text_renderer.push_rect(
-                    cursor_x,
-                    bar_y + 4.0,
-                    2.0,
-                    cell_h,
-                    [1.0, 1.0, 1.0, 0.8],
-                    &glyph_atlas,
-                );
-
-                // Match count display
-                if !search.matches.is_empty() {
-                    let match_info =
-                        format!("{}/{}", search.current_match + 1, search.matches.len());
-                    for ch in match_info.chars() {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                    let info_cols: usize = match_info
-                        .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                        .sum();
-                    let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
-                    text_renderer.push_text_with_bg(
-                        &match_info,
-                        info_x,
-                        bar_y + 4.0 + ascent,
-                        [0.7, 0.7, 0.7, 1.0],
-                        search_bar_bg,
-                        &glyph_atlas,
-                    );
-                }
-
-                glyph_atlas.upload_if_dirty(gl);
-                text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            }
         }
 
         // === Toast notifications + progress bar ===
@@ -7765,7 +8136,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     if term.search.is_some() {
                         let current_match_idx = term.current_search_match();
-                        for &(start_col, end_col, match_idx) in
+                        for (start_col, end_col, match_idx) in
                             term.get_search_matches_for_display_row(cursor_row)
                         {
                             if cursor_col >= start_col && cursor_col < end_col.min(grid.cols()) {
@@ -8192,6 +8563,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Drop TabManager early (PTY Drop will waitpid with timeout + SIGKILL)
     drop(tab_mgr);
+    drop(login_anchor);
     terminal::pty::finish_reaping();
 
     // Resource cleanup

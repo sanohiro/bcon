@@ -123,12 +123,13 @@ fn copy_view_top(grid: &Grid, scroll_offset: usize) -> u64 {
 
 /// Search state
 pub struct SearchState {
+    pub generation: u64,
     /// Search query
     pub query: String,
-    /// Match position list: (row, start_col, end_col)
+    /// Ordered (start_row, start_col, end_row, exclusive_end_col) ranges.
     /// row is absolute row including scrollback (0 = start of scrollback
     /// when the search ran; see `first_line`)
-    pub matches: VecDeque<(usize, usize, usize)>,
+    pub matches: VecDeque<(usize, usize, usize, usize)>,
     /// Row highlights retain their original indices as old matches expire.
     removed_matches: usize,
     /// `scrollback_total - scrollback_len` when the search ran. Rows evicted
@@ -136,18 +137,19 @@ pub struct SearchState {
     first_line: u64,
     /// Current match index
     pub current_match: usize,
-    /// Matches grouped by row for fast lookup (row -> [(start_col, end_col, match_index)])
-    row_matches: HashMap<usize, Vec<(usize, usize, usize)>>,
 }
 
 impl SearchState {
     pub fn new() -> Self {
         Self {
+            generation: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             query: String::new(),
             matches: VecDeque::new(),
             removed_matches: 0,
             current_match: 0,
-            row_matches: HashMap::new(),
             first_line: 0,
         }
     }
@@ -156,27 +158,13 @@ impl SearchState {
     pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.removed_matches = 0;
-        self.row_matches.clear();
         self.current_match = 0;
-    }
-
-    /// Build row_matches index from matches
-    fn build_row_index(&mut self) {
-        self.removed_matches = 0;
-        self.row_matches.clear();
-        for (idx, &(row, start, end)) in self.matches.iter().enumerate() {
-            self.row_matches
-                .entry(row)
-                .or_insert_with(|| Vec::with_capacity(4))
-                .push((start, end, idx));
-        }
     }
 
     fn expire_before(&mut self, oldest: u64) {
         let evicted = oldest.saturating_sub(self.first_line);
-        while let Some(&(row, _, _)) = self.matches.front() {
+        while let Some(&(row, ..)) = self.matches.front() {
             if row as u64 >= evicted { break; }
-            self.row_matches.remove(&row);
             self.matches.pop_front();
             self.removed_matches += 1;
             self.current_match = self.current_match.saturating_sub(1);
@@ -937,6 +925,11 @@ pub struct Terminal {
     kitty_replies: std::cell::RefCell<Vec<String>>,
 }
 
+pub enum PaneUser {
+    Local(u32, Option<std::fs::File>),
+    Shared(std::sync::Arc<pty::session::Session>),
+}
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     pub fn new(cols: usize, rows: usize) -> Result<Self> {
@@ -953,17 +946,31 @@ impl Terminal {
         Self::with_scrollback_env(cols, rows, max_scrollback, term_env, &[])
     }
 
-    /// Initialize terminal with custom scrollback, TERM setting, and extra environment variables
     pub fn with_scrollback_env(
-        cols: usize,
-        rows: usize,
-        max_scrollback: usize,
-        term_env: &str,
-        extra_env: &[(&str, &str)],
+        cols: usize, rows: usize, max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)],
     ) -> Result<Self> {
-        let grid = Grid::with_scrollback(cols, rows, max_scrollback);
+        Self::spawn((cols, rows), (0, 0), max_scrollback, term_env, extra_env, None)
+    }
+
+    /// Set the final geometry before exec. Shell startup can race the renderer.
+    pub fn spawn(
+        (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
+        max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<PaneUser>,
+    ) -> Result<Self> {
+        let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
+        if cell_width > 0 && cell_height > 0 {
+            grid.image_cell_size = Some((cell_width, cell_height));
+        }
         let vt_parser = vte::Parser::new();
-        let pty = Pty::spawn_with_env(cols as u16, rows as u16, term_env, extra_env)?;
+        let size = Self::window_size(cols, rows, cell_width, cell_height);
+        let pty = if let Some(PaneUser::Shared(session)) = user {
+            session.spawn(size).inspect_err(|e| log::warn!("Cannot open session pane: {e}"))?
+        } else if let Some(PaneUser::Local(uid, directory)) = user {
+            Pty::spawn_as_user(size, term_env, extra_env, uid, directory)
+                .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?
+        } else {
+            Pty::spawn_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel, term_env, extra_env)?
+        };
 
         Ok(Self {
             grid,
@@ -983,8 +990,8 @@ impl Terminal {
             last_motion_report: Default::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
-            cell_width: 0,
-            cell_height: 0,
+            cell_width,
+            cell_height,
             search: None,
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
@@ -1005,58 +1012,13 @@ impl Terminal {
         })
     }
 
-    /// Continue the authenticated account in a new split or tab.
-    pub fn with_scrollback_as_user(
-        cols: usize,
-        rows: usize,
-        max_scrollback: usize,
-        term_env: &str,
-        extra_env: &[(&str, &str)],
-        uid: u32,
-    ) -> Result<Self> {
-        let grid = Grid::with_scrollback(cols, rows, max_scrollback);
-        let vt_parser = vte::Parser::new();
-        let pty = Pty::spawn_as_user(cols as u16, rows as u16, term_env, extra_env, uid)
-            .inspect_err(|err| log::warn!("Failed to create a PTY for UID {uid}: {err:#}"))?;
-
-        Ok(Self {
-            grid,
-            vt_parser,
-            pty,
-            read_buf: vec![0u8; READ_BUF_SIZE],
-            pending_output: 0..0,
-            scroll_offset: 0,
-            selection: None,
-            rendered_selection: None,
-            rendered_match: None,
-            clipboard: Clipboard::default(),
-            images: ImageRegistry::new(),
-            dcs_handler: None,
-            kitty_decoder: None,
-            wheel_remainder: WheelRemainder::default(),
-            last_motion_report: Default::default(),
-            apc_state: ApcState::Normal,
-            apc_buffer: Vec::new(),
-            cell_width: 0,
-            cell_height: 0,
-            search: None,
-            copy_mode: None,
-            allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
-            current_directory: None,
-            pty_response: Vec::with_capacity(256),
-            dirty_image_ids: Default::default(),
-            notifications: VecDeque::new(),
-            notification_seq: 0,
-            last_notification_seq: 0,
-            notifications_enabled: true,
-            active_progress: None,
-            pending_notifications: HashMap::new(),
-            allow_kitty_remote: crate::config::SecurityConfig::default().allow_kitty_remote,
-            file_job: None,
-            image_opener: None,
-            #[cfg(test)]
-            kitty_replies: Default::default(),
-        })
+    fn window_size(cols: usize, rows: usize, width: u32, height: u32) -> nix::pty::Winsize {
+        let clamp = |n: usize| n.min(u16::MAX as usize) as u16;
+        nix::pty::Winsize {
+            ws_col: clamp(cols), ws_row: clamp(rows),
+            ws_xpixel: clamp(cols.saturating_mul(width as usize)),
+            ws_ypixel: clamp(rows.saturating_mul(height as usize)),
+        }
     }
 
     /// Set cell size (for image placement calculation)
@@ -1098,6 +1060,21 @@ impl Terminal {
     /// Get the UID of the logged-in user (walks process tree past login)
     pub fn logged_in_uid(&self) -> Option<u32> {
         self.pty.logged_in_uid()
+    }
+
+    pub fn pane_user(&mut self, inherit: bool) -> Option<PaneUser> {
+        let uid = self.logged_in_uid()?;
+        if let Some(session) = self.pty.session() { return Some(PaneUser::Shared(session.clone())); }
+        self.pty.disable_handoff();
+        Some(PaneUser::Local(uid, if inherit { self.pty.shell_directory() } else { None }))
+    }
+
+    pub fn session_poll(&self) -> Option<libc::pollfd> { self.pty.session_poll() }
+
+    pub fn start_session(&mut self) -> Result<Option<Pty>> { self.pty.start_session() }
+
+    pub fn note_session_input(&self) {
+        if let Some(session) = self.pty.session() { session.activity(); }
     }
 
     pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
@@ -1148,37 +1125,64 @@ impl Terminal {
 
         // Static image producers may have exited. Keep the decoded pixels
         // and let the grid move their placements along with the text.
-        self.grid.resize(new_cols, new_rows);
+        let top = self.grid.scrollback_len().saturating_sub(self.scroll_offset);
+        let mut points = [
+            (self.scroll_offset > 0).then_some((top, 0)),
+            self.selection.map(|s| (top + s.anchor_row, s.anchor_col)),
+            self.selection.map(|s| (top + s.end_row, s.end_col)),
+            self.current_match_line(),
+        ];
+        if let Some(cm) = &self.copy_mode {
+            points[1] = cm.anchor_row.checked_sub(self.oldest_history_line()).map(|r| (r as usize, cm.anchor_col));
+            points[2] = Some((top + cm.cursor_row, cm.cursor_col));
+        }
+        let searched = points[3].is_some();
+        self.grid.resize_tracking(new_cols, new_rows, &mut points);
         self.images.sync_placements(self.grid.placed_image_ids());
 
-        // Reset scroll offset
-        self.scroll_offset = 0;
-
-        // Clear selection. Reflow renumbers history lines, so a copy-mode
-        // anchor no longer names its line.
-        self.clear_selection();
-        if let Some(search) = &mut self.search {
-            search.clear_matches();
+        let history = self.grid.scrollback_len();
+        if self.scroll_offset > 0 {
+            self.scroll_offset = history.saturating_sub(points[0].map_or(0, |p| p.0));
         }
+        let top = history - self.scroll_offset;
+        let visible = |(r, c): (usize, usize)| {
+            let row = r.checked_sub(top)?;
+            (row < new_rows).then_some((row, c))
+        };
+        let oldest = self.oldest_history_line();
         if let Some(cm) = &mut self.copy_mode {
-            cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
-            cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+            if let Some((r, c)) = points[2].and_then(visible) {
+                cm.cursor_row = r;
+                cm.cursor_col = c;
+            } else {
+                cm.selecting = false;
+                cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
+                cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
+            }
+            if let Some((r, c)) = points[1] {
+                cm.anchor_row = oldest + r as u64;
+                cm.anchor_col = c;
+            } else {
+                cm.selecting = false;
+            }
+            self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+        } else {
+            self.selection = points[1].and_then(visible).zip(points[2].and_then(visible))
+                .map(|((anchor_row, anchor_col), (end_row, end_col))| Selection {
+                    anchor_row, anchor_col, end_row, end_col,
+                });
+        }
+        if searched {
+            self.execute_search();
+            if let (Some(s), Some(target)) = (&mut self.search, points[3]) {
+                s.current_match = s.matches.iter().position(|&(r, c, ..)| (r, c) == target).unwrap_or(0);
+            }
         }
 
         // Resize PTY last — sends SIGWINCH to child, which may
         // immediately send a new Kitty image at the new dimensions
-        let xpixel = (new_cols as u32)
-            .saturating_mul(self.cell_width)
-            .min(u16::MAX as u32) as u16;
-        let ypixel = (new_rows as u32)
-            .saturating_mul(self.cell_height)
-            .min(u16::MAX as u32) as u16;
-        if let Err(e) = self.pty.resize_with_pixels(
-            (new_cols as u32).min(u16::MAX as u32) as u16,
-            (new_rows as u32).min(u16::MAX as u32) as u16,
-            xpixel,
-            ypixel,
-        ) {
+        let size = Self::window_size(new_cols, new_rows, self.cell_width, self.cell_height);
+        if let Err(e) = self.pty.resize_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel) {
             log::warn!("PTY resize failed: {}", e);
         }
     }
@@ -2710,24 +2714,21 @@ impl Terminal {
         for row in sr..=er {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
+            let line_start = result.len();
             for col in col_start..col_end {
                 let cell = self.line_cell(first_line + row, col);
-                if cell.width == 0 {
-                    continue; // Wide character continuation cell
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
+                    continue;
                 }
                 if !cell.grapheme.is_empty() {
                     result.push_str(&cell.grapheme);
                 }
             }
-            // Trim trailing whitespace, add newline
-            if row < er {
-                let trimmed = result.trim_end().len();
-                result.truncate(trimmed);
-                result.push('\n');
+            if row == er || !self.grid.line_wrapped(first_line + row) {
+                result.truncate(line_start + result[line_start..].trim_end().len());
+                if row < er { result.push('\n'); }
             }
         }
-        let trimmed = result.trim_end().len();
-        result.truncate(trimmed);
         result
     }
 
@@ -2779,41 +2780,29 @@ impl Terminal {
             grapheme.is_empty() || grapheme == " " || grapheme == "\t"
         }
 
-        let mut start_col = click_col;
-        let mut end_col = click_col;
-
-        // Search left
-        while start_col > 0 {
-            let prev = self.display_cell(row, start_col - 1);
-            if prev.width == 0 {
-                start_col -= 1;
-                continue;
-            }
-            if is_word_boundary(&prev.grapheme) {
-                break;
-            }
-            start_col -= 1;
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        let in_word = |r, c| {
+            let cell = self.display_cell(r, c);
+            cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)
+                || !is_word_boundary(&cell.grapheme)
+        };
+        let (mut start, mut end) = (row * cols + click_col, row * cols + click_col);
+        while start > 0 && (start % cols != 0 || self.grid.line_wrapped(first + start / cols - 1))
+            && in_word((start - 1) / cols, (start - 1) % cols)
+        {
+            start -= 1;
         }
-
-        // Search right
-        while end_col < cols - 1 {
-            let next = self.display_cell(row, end_col + 1);
-            if next.width == 0 {
-                end_col += 1;
-                continue;
-            }
-            if is_word_boundary(&next.grapheme) {
-                break;
-            }
-            end_col += 1;
+        while end + 1 < self.grid.rows() * cols
+            && ((end + 1) % cols != 0 || self.grid.line_wrapped(first + end / cols))
+            && in_word((end + 1) / cols, (end + 1) % cols)
+        {
+            end += 1;
         }
-
-        // Both anchor_col and end_col are inclusive cell positions
         self.selection = Some(Selection {
-            anchor_row: row,
-            anchor_col: start_col,
-            end_row: row,
-            end_col: end_col,
+            anchor_row: start / cols,
+            anchor_col: start % cols,
+            end_row: end / cols,
+            end_col: end % cols,
         });
         self.copy_selection();
     }
@@ -2835,7 +2824,9 @@ impl Terminal {
     /// If bracketed_paste is enabled, wrap with \e[200~ and \e[201~
     pub fn paste_clipboard(&mut self) -> Result<()> {
         let text = self.clipboard.read()?;
-        if !text.is_empty() {
+        if self.search.is_some() {
+            self.append_search_text(&text);
+        } else if !text.is_empty() {
             self.scroll_to_bottom();
             if self.grid.modes.bracketed_paste {
                 // Strip ESC and C1 CSI so pasted text cannot end the bracket early.
@@ -3121,6 +3112,32 @@ impl Terminal {
         self.search = Some(SearchState::new());
     }
 
+    pub fn search_generation(&self) -> Option<u64> {
+        self.search.as_ref().map(|s| s.generation)
+    }
+
+    pub fn append_search_text(&mut self, text: &str) {
+        if let Some(search) = &mut self.search {
+            // A commit or paste is text, never a sequence of search commands or PTY input.
+            if search.query.len().saturating_add(text.len()) > 16 * 1024 {
+                self.grid.bell_triggered = true;
+                return;
+            }
+            let mut cr = false;
+            for c in text.chars() {
+                match c {
+                    '\n' if cr => (),
+                    '\n' | '\r' | '\t' => search.query.push(' '),
+                    c if !c.is_control() => search.query.push(c),
+                    _ => (),
+                }
+                cr = c == '\r';
+            }
+            search.clear_matches();
+            self.grid.mark_all_dirty();
+        }
+    }
+
     /// End search mode
     pub fn end_search(&mut self) {
         self.search = None;
@@ -3217,41 +3234,48 @@ impl Terminal {
     /// Execute search (search entire scrollback + grid)
     pub fn execute_search(&mut self) {
         self.grid.mark_all_dirty();
-        if let Some(search) = &mut self.search {
-            if search.query.is_empty() {
-                search.clear_matches();
-                return;
-            }
-        }
-        let query = match &self.search {
-            Some(s) if !s.query.is_empty() => s.query.clone(),
-            _ => return,
-        };
-
-        let mut matches = VecDeque::new();
-        let scrollback = self.grid.scrollback_len();
+        let first_line = self.oldest_history_line();
+        let Some(s) = &mut self.search else { return };
+        s.clear_matches();
+        s.first_line = first_line;
+        let query = s.query.as_str();
+        if query.is_empty() { return; }
         let mut line = String::new();
         let mut columns = Vec::new();
-        for row in 0..scrollback + self.grid.rows() {
+        // Byte offsets of row starts in the current logical line.
+        let mut rows = Vec::new();
+        let total = self.grid.scrollback_len() + self.grid.rows();
+        let step = query.chars().next().unwrap().len_utf8();
+        for row in 0..total {
+            rows.push((line.len(), row));
             self.grid.search_line(row, &mut line, &mut columns);
+            let continues = row + 1 < total && self.grid.line_wrapped(row);
+            // Bound temporary storage even for a single unbroken stream.
+            if continues && line.len() < 8192 + query.len() { continue; }
             let mut offset = 0;
-            while let Some(index) = line[offset..].find(&query) {
+            while let Some(index) = line[offset..].find(query) {
                 let start = offset + index;
                 let last = start + query.len() - 1;
-                matches.push_back((row, columns[start].0, columns[last].1));
-                offset = start + query.chars().next().unwrap().len_utf8();
+                let first = rows.partition_point(|&(pos, _)| pos <= start) - 1;
+                let end = rows.partition_point(|&(pos, _)| pos <= last) - 1;
+                s.matches.push_back((rows[first].1, columns[start].0, rows[end].1, columns[last].1));
+                offset = start + step;
+            }
+            if continues {
+                // Only incomplete matches can cross the next boundary.
+                let mut cut = line.len() + 1 - query.len();
+                while !line.is_char_boundary(cut) { cut += 1; }
+                line.drain(..cut);
+                columns.drain(..cut);
+                let discard = rows.partition_point(|&(pos, _)| pos <= cut) - 1;
+                rows.drain(..discard);
+                for (pos, _) in &mut rows { *pos = pos.saturating_sub(cut); }
+            } else {
+                line.clear();
+                columns.clear();
+                rows.clear();
             }
         }
-
-        let first_line = self.oldest_history_line();
-        if let Some(ref mut s) = self.search {
-            s.matches = matches;
-            s.current_match = 0;
-            s.first_line = first_line;
-            s.build_row_index();
-        }
-
-
     }
 
     /// Absolute row of the oldest history line
@@ -3263,7 +3287,7 @@ impl Terminal {
     /// or None when its row has left history since the search.
     fn current_match_line(&self) -> Option<(usize, usize)> {
         let s = self.search.as_ref()?;
-        let &(row, col, _) = s.matches.get(s.current_match)?;
+        let &(row, col, ..) = s.matches.get(s.current_match)?;
         let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
         Some((row.checked_sub(evicted)?, col))
     }
@@ -3290,41 +3314,38 @@ impl Terminal {
         }
     }
 
-    /// Check if row has search matches (for highlighting)
-    /// Returns: list of match ranges (start_col, end_col, is_current)
-    pub fn get_search_matches_for_display_row(
-        &self,
-        display_row: usize,
-    ) -> &[(usize, usize, usize)] {
-        static EMPTY: [(usize, usize, usize); 0] = [];
-
-        let search = match &self.search {
-            Some(s) => s,
-            None => return &EMPTY,
-        };
-
-        let scrollback_len = self.grid.scrollback_len();
-        let grid_rows = self.grid.rows();
-
-        // Convert display_row to absolute row
-        let abs_row = if self.scroll_offset == 0 {
-            scrollback_len + display_row
-        } else {
-            let scrollback_rows_shown = self.scroll_offset.min(grid_rows);
-            if display_row < scrollback_rows_shown {
-                scrollback_len - self.scroll_offset + display_row
-            } else {
-                scrollback_len + display_row - scrollback_rows_shown
+    /// Visible, disjoint (start, exclusive end, original match ID) spans.
+    /// Equal-length substrings have ordered starts and ordered ends. Keep
+    /// just the two endpoints per hit, even for thousands of overlapping
+    /// matches spanning many rows. Give the current hit priority in overlaps.
+    pub fn get_search_matches_for_display_row(&self, display_row: usize) -> Vec<(usize, usize, usize)> {
+        let mut spans = Vec::new();
+        let Some(s) = &self.search else { return spans };
+        let line = self.grid.scrollback_len() - self.scroll_offset + display_row;
+        let row = line + self.oldest_history_line().saturating_sub(s.first_line) as usize;
+        let first = s.matches.partition_point(|&(_, _, r, _)| r < row);
+        let past = s.matches.partition_point(|&(r, ..)| r <= row);
+        if first == past { return spans; }
+        let cols = self.grid.cols();
+        let right = cols - usize::from(cols > 0 && self.line_cell(line, cols - 1)
+            .attrs.contains(grid::CellAttrs::WIDE_SPACER));
+        let mut covered = 0;
+        for i in first..past {
+            let (r, a, last, b) = s.matches[i];
+            let a = if r == row { a } else { 0 };
+            let b = if last == row { b } else { right };
+            if i == s.current_match {
+                while spans.last().is_some_and(|&(start, _, _)| start >= a) { spans.pop(); }
+                if let Some((_, end, _)) = spans.last_mut() { *end = a.min(*end); }
+                covered = a;
             }
-        };
-
-        // O(1) lookup instead of O(n) linear scan
-        let evicted = self.oldest_history_line().saturating_sub(search.first_line) as usize;
-        search
-            .row_matches
-            .get(&(abs_row + evicted))
-            .map(|v| v.as_slice())
-            .unwrap_or(&EMPTY)
+            if b > covered {
+                spans.push((a.max(covered), b, s.removed_matches + i));
+                covered = b;
+            }
+            if covered >= right && (i >= s.current_match || s.current_match >= past) { break; }
+        }
+        spans
     }
 
     /// Original index used by row highlights, independent of the live count.
@@ -4200,13 +4221,64 @@ mod animation_tests {
     }
 
     #[test]
+    fn search_crosses_chunk_boundaries_and_prioritizes_the_active_match() {
+        let mut t = Terminal::new(80, 5).unwrap();
+        t.process_output("界".repeat(4000).as_bytes());
+        t.start_search();
+        t.append_search_text("界界界");
+        t.execute_search();
+        let search = t.search.as_mut().unwrap();
+        assert_eq!(search.matches.len(), 3998);
+        search.current_match = 39;
+        t.scroll_back(t.grid.scrollback_len());
+        assert_eq!(t.get_search_matches_for_display_row(0).last(), Some(&(78, 80, 39)));
+        assert_eq!(t.get_search_matches_for_display_row(1)[0], (0, 4, 39));
+    }
+
+    #[test]
+    fn search_across_recompressed_wide_padding() {
+        let mut t = Terminal::new(8, 3).unwrap();
+        t.process_output("abc界d\r\n2\r\n3\r\n4".as_bytes());
+        t.resize(4, 3);
+        t.start_search();
+        t.append_search_text("c界");
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 2, 1, 2)]);
+        t.scroll_back(t.grid.scrollback_len());
+        t.select_word(1, 1);
+        assert_eq!(t.get_selection_text(), "abc界d");
+    }
+
+    #[test]
+    fn logical_copy_and_search() {
+        for (input, expected, query, count) in [
+            ("abc界d", "abc界d", "c界", 1),
+            ("abc 界d", "abc 界d", "c 界", 1),
+            ("x\r\n\r\ny", "x\n\ny", "xy", 0),
+            ("界界界", "界界界", "界界", 2),
+        ] {
+            let mut t = Terminal::new(4, 3).unwrap();
+            t.process_output(input.as_bytes());
+            t.selection = Some(Selection { anchor_row: t.grid.cursor_row, anchor_col: 3, end_row: 0, end_col: 0 });
+            assert_eq!(t.get_selection_text(), expected);
+            t.start_search();
+            t.search.as_mut().unwrap().query = query.into();
+            t.execute_search();
+            assert_eq!(t.search.as_ref().unwrap().matches.len(), count);
+            if count > 0 {
+                assert_eq!(t.get_search_matches_for_display_row(1)[0].2, count - 1);
+            }
+        }
+    }
+
+    #[test]
     fn wide_search_matches_overlap_at_cell_boundaries() {
         let mut term = Terminal::new(12, 3).unwrap();
         term.process_output("a界界界".as_bytes());
         term.start_search();
         term.search.as_mut().unwrap().query = "界界".to_string();
         term.execute_search();
-        assert_eq!(term.search.as_ref().unwrap().matches, [(0, 1, 5), (0, 3, 7)]);
+        assert_eq!(term.search.as_ref().unwrap().matches, [(0, 1, 0, 5), (0, 3, 0, 7)]);
         term.search.as_mut().unwrap().query.clear();
         term.execute_search();
         assert!(term.search.as_ref().unwrap().matches.is_empty());
@@ -4344,6 +4416,15 @@ mod review_regression_tests {
         term.cell_height = 16;
         feed(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn search_paste_is_local_single_line_text() {
+        let mut t = term(10, 2, b"hello");
+        t.start_search();
+        t.set_clipboard("日\r\n本\tnN\x1b");
+        t.paste_clipboard().unwrap();
+        assert_eq!(t.search.unwrap().query, "日 本 nN");
     }
 
     fn row_text(term: &Terminal, row: usize) -> String {
@@ -4760,14 +4841,29 @@ mod review_regression_tests {
     }
 
     #[test]
-    fn resize_ends_a_copy_mode_selection() {
+    fn resize_preserves_a_retained_copy_mode_selection() {
         let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3");
         t.enter_copy_mode();
         t.copy_mode_toggle_selection();
         t.resize(10, 2);
         let cm = t.copy_mode.as_ref().unwrap();
-        assert!(!cm.selecting);
+        assert!(cm.selecting);
         assert_eq!(cm.cursor_row, 1);
+    }
+
+    #[test]
+    fn reflow_keeps_view_and_search() {
+        let mut t = term(8, 3, b"abcdef12\r\nsecond\r\nthird\r\nlast");
+        t.scroll_back(1);
+        t.start_search();
+        t.search.as_mut().unwrap().query = "ef12".into();
+        t.execute_search();
+        t.resize(4, 3);
+        assert_eq!(t.display_cell(0, 0).grapheme, "a");
+        assert_eq!(t.current_match_line(), Some((1, 0)));
+        t.resize(8, 3);
+        assert_eq!(t.display_cell(0, 0).grapheme, "a");
+        assert_eq!(t.current_match_line(), Some((0, 4)));
     }
 
     #[test]

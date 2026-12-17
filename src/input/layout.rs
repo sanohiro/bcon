@@ -1,0 +1,85 @@
+//! Read only XKB assignments. A kernel KEYMAP name is not an XKB layout.
+use crate::config::KeyboardInputConfig;
+use anyhow::{anyhow, Result};
+use xkbcommon::xkb;
+
+fn assignments(text: &str, cfg: &KeyboardInputConfig) -> Option<KeyboardInputConfig> {
+    let mut result = cfg.clone();
+    for line in text.lines() {
+        let Some((key, value)) = line.split('#').next()?.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(value);
+        if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-,.:+".contains(&b))
+        {
+            continue;
+        }
+        let (env, dest) = match key.trim() {
+            "XKBLAYOUT" => ("XKB_DEFAULT_LAYOUT", &mut result.xkb_layout),
+            "XKBMODEL" => ("XKB_DEFAULT_MODEL", &mut result.xkb_model),
+            "XKBVARIANT" => ("XKB_DEFAULT_VARIANT", &mut result.xkb_variant),
+            "XKBOPTIONS" => ("XKB_DEFAULT_OPTIONS", &mut result.xkb_options),
+            _ => continue,
+        };
+        if dest.is_empty() && std::env::var_os(env).is_none() {
+            *dest = value.to_owned();
+        }
+    }
+    (!result.xkb_layout.is_empty()).then_some(result)
+}
+
+pub fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let build = |c: &KeyboardInputConfig| {
+        xkb::Keymap::new_from_names(
+            &context,
+            "",
+            &c.xkb_model,
+            &c.xkb_layout,
+            &c.xkb_variant,
+            (!c.xkb_options.is_empty()).then(|| c.xkb_options.clone()),
+            xkb::COMPILE_NO_FLAGS,
+        )
+    };
+    if cfg.xkb_layout.is_empty() && std::env::var_os("XKB_DEFAULT_LAYOUT").is_none() {
+        for path in ["/etc/default/keyboard", "/etc/vconsole.conf"] {
+            if let Some(system) = crate::utils::trusted_text(std::path::Path::new(path), true)
+                .and_then(|text| assignments(&text, cfg))
+            {
+                if let Some(keymap) = build(&system) {
+                    log::info!("Using XKB layout {} from {path}", system.xkb_layout);
+                    return Ok(keymap);
+                }
+                log::warn!("Ignoring invalid keyboard layout in {path}");
+            }
+        }
+    }
+    build(cfg).ok_or_else(|| {
+        anyhow!(
+            "Failed to create XKB keymap for layout {:?}",
+            cfg.xkb_layout
+        )
+    })
+}
+
+#[test]
+fn accepts_literal_assignments_only() {
+    let cfg = KeyboardInputConfig {
+        xkb_options: "compose:ralt".into(),
+        ..Default::default()
+    };
+    assert!(assignments("KEYMAP=de\nXKBLAYOUT=$(echo us)", &cfg).is_none());
+    if std::env::var_os("XKB_DEFAULT_LAYOUT").is_none() {
+        let merged =
+            assignments("XKBLAYOUT='de,jp' # local\nXKBOPTIONS=ctrl:nocaps", &cfg).unwrap();
+        assert_eq!(merged.xkb_layout, "de,jp");
+        assert_eq!(merged.xkb_options, "compose:ralt");
+    }
+}

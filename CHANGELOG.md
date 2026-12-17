@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Share the service login across tabs and splits automatically on supported systems. The last pane closes the login.
+- Compose Japanese with Fcitx5 in search. Paste into the search field without sending the clipboard to the running program.
+- Two optional settings under `[terminal]` default to `false`. Use `inherit_cwd` for new rootless tabs and splits to follow the local foreground shell. Use `confirm_close_tab` to require a second shortcut before closing several panes at once.
+
 ### Changed
 
 - Text now uses grayscale antialiasing by default to avoid colored edges on scaled displays. Set `render_mode = "lcd"` under `[font]` to keep LCD subpixel rendering. The default font size remains 16 px.
@@ -14,8 +20,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Allow new service panes and tabs only from an identified non-root login. Holding a creation shortcut opens one pane or tab.
+- Carry Caps Lock and Num Lock across service keyboard fallback. Count mouse buttons across devices and finish application drags on VT loss or resume.
+- Keep a partially entered username at the service prompt until submission. Authentication timeouts still apply in login. SELinux installations keep the direct login path.
+- Restore kernel keyboard input on a verified service VT when libinput has no typing keyboard. Resume libinput after transient failures and keep held keys on other keyboards during hotplug.
+- Use system XKB layout assignments when no layout was selected. Support dead keys and Compose outside IME and Kitty keyboard handling. Match input and DRM devices to the session seat.
+- Restore static console output and clear held input after suspend, including when the active VT stays the same. Ignore delayed VT acquisition signals while another console is active.
+- Keep the login service running when the last pane or tab is closed. Reset inherited job-control signals for PTY children and restore VT control on setup failure.
+- Reflect local input on the user's foreground login VT so logind can distinguish typing from an idle rootless session.
+- Synchronize keyboard lock LEDs across VT switches and device changes. Refresh the login banner and read trusted `issue` files and `issue.d` fragments under `/etc`, `/run` and `/usr/lib` on each service login.
+- Supply pixel dimensions at PTY creation and notify applications that request focus events when moving between panes or tabs.
+- Copy, select words and search across soft wraps without inserting padding before wide characters. Preserve blank lines, the scrollback view, retained selections and the current search hit across resize.
 - Manually launched bcon can now restore the terminal and exit if the shell takes back the foreground during shutdown.
-- The systemd login console now registers the primary login on its virtual console with logind. This lets local power controls follow the same policy as a regular TTY.
+- Prevent the service and an alternate automatic login provider such as kmscon from accepting the same input on one VT. Release the service's private input method at logout.
+- Pass the primary VT and seat to login so logind can apply local power policy where PAM accepts the environment. Some SELinux configurations still require authentication.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
 
 ## [1.9.1] - 2026-12-16

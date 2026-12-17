@@ -5,6 +5,9 @@
 
 #![allow(dead_code)]
 
+pub mod session;
+
+use crate::utils::trusted_text;
 use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
 use nix::fcntl::OFlag;
@@ -80,7 +83,21 @@ fn prepare_child_tty() -> io::Result<()> {
         if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
             return Err(io::Error::last_os_error());
         }
-        crate::utils::unblock_vt_signals()?;
+        // exec preserves ignored signals and the calling thread's mask.
+        // A launcher must not disable job control or Ctrl-C in the new PTY.
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut action.sa_mask);
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM,
+                    libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGWINCH,
+                    libc::SIGCHLD, libc::SIGPIPE, libc::SIGUSR1, libc::SIGUSR2] {
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if libc::sigprocmask(libc::SIG_SETMASK, &action.sa_mask, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
         #[cfg(target_os = "linux")]
         {
             let mut settings = std::mem::zeroed();
@@ -98,9 +115,77 @@ fn prepare_child_tty() -> io::Result<()> {
 
 fn login_command() -> Command {
     let mut cmd = Command::new("/bin/login");
+    cmd.arg0("login").arg("-p");
+    login_environment(cmd)
+}
+
+fn interactive_login(env: &[(&str, &str)]) -> (Command, Option<std::os::unix::net::UnixListener>) {
+    // Re-exec outside pre_exec so the parent can render and service the VT.
+    // SELinux packages transition directly from bcon_t to local_login_t.
+    if env.contains(&("XDG_SEAT", "seat0"))
+        && matches!(std::path::Path::new("/sys/fs/selinux/enforce").try_exists(), Ok(false))
+    {
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("--console-prompt");
+        let mut cmd = login_environment(cmd);
+        let listener = if session::available() {
+            session::listen(&mut cmd).inspect_err(|e| log::warn!("Shared login unavailable: {e}")).ok()
+        } else { None };
+        return (cmd, listener);
+    }
+    (login_command(), None)
+}
+
+fn login_name(line: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+    if name.is_empty() || name.len() > 256 || name.starts_with('-')
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Wait only for a name on a fresh canonical PTY. Running agetty directly
+/// here selects its serial-line settings, disabling IEXTEN and ECHOCTL.
+/// All authentication, including time limits, belongs to login and PAM.
+pub fn console_prompt() -> Result<()> {
+    use std::io::Write;
+    ensure!(Uid::current().is_root() && Uid::effective().is_root(), "Expected the login service");
+    ensure!(nix::unistd::isatty(0)?, "Expected a terminal");
+    // SAFETY: PR_SET_NAME copies this constant string before returning.
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"bcon-prompt".as_ptr()) };
+    let mut hostname = get_uname().nodename;
+    hostname.retain(|ch| !ch.is_control());
+    let mut line = [0u8; 4096];
+    loop {
+        print!("{hostname} login: ");
+        io::stdout().flush()?;
+        // One canonical read cannot prefetch the next line.
+        let n = nix::unistd::read(0, &mut line)?;
+        if n == 0 { return Ok(()); }
+        let Some(name) = login_name(&line[..n]) else { continue };
+        let mut cmd = login_command();
+        session::configure_login(&mut cmd, name);
+        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "XDG_SEAT", "XDG_VTNR"] {
+            if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+        }
+        return Err(cmd.args(["--", name]).exec()).context("Cannot start login");
+    }
+}
+
+#[test]
+fn only_a_complete_login_name_is_accepted() {
+    assert_eq!(login_name(b"tester\n"), Some("tester"));
+    for bad in [b"\n".as_slice(), b"test", b"-f\n", b" user\n", b"a\0b\n", b"a\tb\n"] {
+        assert!(login_name(bad).is_none());
+    }
+}
+
+fn login_environment(mut cmd: Command) -> Command {
     // Preserve the terminal identity added by spawn_command across PAM login.
     // Build the environment from scratch before asking login to preserve it.
-    cmd.arg0("login").arg("-p").env_clear();
+    cmd.env_clear();
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if name == "LANG" || name == "LANGUAGE" || name.starts_with("LC_") { cmd.env(key, value); }
@@ -148,7 +233,10 @@ pub struct Pty {
     relay: Option<std::os::unix::net::UnixStream>,
     short_reads: u8,
     reader: Option<std::thread::JoinHandle<()>>,
-    /// Child process PID
+    listener: Option<std::os::unix::net::UnixListener>,
+    shared: Option<session::Pane>,
+    /// The direct child or the authenticated supervisor. Only direct
+    /// children are signalled and waited for by the renderer.
     child_pid: Pid,
     reaped: std::cell::Cell<bool>,
     hung_up: std::cell::Cell<bool>,
@@ -184,19 +272,12 @@ impl Pty {
 
     /// Start a split for the authenticated account, using PAM login in service mode.
     pub fn spawn_as_user(
-        cols: u16,
-        rows: u16,
+        winsize: Winsize,
         term_env: &str,
         extra_env: &[(&str, &str)],
         uid: u32,
+        directory: Option<std::fs::File>,
     ) -> Result<Self> {
-        let winsize = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-
         let uid = Uid::from_raw(uid);
         let user = User::from_uid(uid)?.ok_or_else(|| anyhow!("Unknown user {uid}"))?;
         let euid = Uid::effective();
@@ -229,13 +310,16 @@ impl Pty {
             .env("SHELL", &user.shell);
 
         let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
+        cmd.env_remove("PWD");
         // stdio is already attached to the slave. Command reports pre_exec and
         // exec errors to the parent; a failed credential change aborts the spawn.
         unsafe {
             cmd.pre_exec(move || {
                 prepare_child_tty()?;
                 // As before, allow login shells whose home is unavailable.
-                libc::chdir(home.as_ptr());
+                if !directory.as_ref().is_some_and(|dir| libc::fchdir(dir.as_raw_fd()) == 0) {
+                    libc::chdir(home.as_ptr());
+                }
                 Ok(())
             });
         }
@@ -264,8 +348,8 @@ impl Pty {
             ws_ypixel: ypixel,
         };
 
-        let mut cmd = if Uid::current().is_root() {
-            login_command()
+        let (mut cmd, listener) = if Uid::current().is_root() {
+            interactive_login(extra_env)
         } else {
             let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
             let name = std::path::Path::new(&shell)
@@ -273,12 +357,14 @@ impl Pty {
                 .unwrap_or("sh".as_ref());
             let mut cmd = Command::new(&shell);
             cmd.arg0(format!("-{}", name.to_string_lossy()));
-            cmd
+            (cmd, None)
         };
         unsafe {
             cmd.pre_exec(prepare_child_tty);
         }
-        Self::spawn_command(cmd, open_pty(&winsize)?, term_env, extra_env)
+        let mut primary = Self::spawn_command(cmd, open_pty(&winsize)?, term_env, extra_env)?;
+        primary.listener = listener;
+        Ok(primary)
     }
 
     fn spawn_command(
@@ -306,8 +392,14 @@ impl Pty {
             child_pid,
             pty.master.as_raw_fd()
         );
-        Ok(Self {
-            master: ManuallyDrop::new(pty.master),
+        Ok(Self::from_master(pty.master, child_pid))
+    }
+
+    fn from_master(master: OwnedFd, child_pid: Pid) -> Self {
+        Self {
+            listener: None,
+            shared: None,
+            master: ManuallyDrop::new(master),
             relay: None,
             short_reads: 0,
             reader: None,
@@ -316,7 +408,25 @@ impl Pty {
             hung_up: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
             pending_input: Default::default(),
-        })
+        }
+    }
+
+    pub fn session(&self) -> Option<&std::sync::Arc<session::Session>> {
+        self.shared.as_ref().map(|p| &p.session)
+    }
+
+    pub fn disable_handoff(&mut self) {
+        // Once a legacy split exists we must not mix session models.
+        self.listener = None;
+    }
+
+    pub fn session_poll(&self) -> Option<libc::pollfd> {
+        let (fd, events) = if let Some(listener) = &self.listener {
+            (listener.as_raw_fd(), libc::POLLIN)
+        } else {
+            (self.shared.as_ref()?.lifetime.as_raw_fd(), libc::POLLRDHUP)
+        };
+        Some(libc::pollfd { fd, events, revents: 0 })
     }
 
     pub fn output_fd(&self) -> RawFd {
@@ -463,6 +573,7 @@ impl Pty {
 
     /// Send SIGHUP to child process group (for pre-shutdown)
     pub fn send_sighup(&self) {
+        if self.shared.is_some() { return; }
         if self.hung_up.replace(true) || !self.is_alive() {
             return;
         }
@@ -491,6 +602,7 @@ impl Pty {
 
     /// Check if child process is alive
     pub fn is_alive(&self) -> bool {
+        if let Some(pane) = &self.shared { return pane.alive(); }
         if self.reaped.get() {
             return false;
         }
@@ -501,6 +613,26 @@ impl Pty {
 
     pub fn unread_output(&self) -> bool {
         self.relay.is_some() || fd_has_unread_bytes(self.master_fd())
+    }
+
+    /// Pin the directory of a local foreground login shell. Never use a
+    /// path reported by the application (OSC 7 can describe another host).
+    pub fn shell_directory(&self) -> Option<std::fs::File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let uid = Uid::effective();
+        if uid.is_root() || !self.is_alive() { return None; }
+        let pid = self.child_pid.as_raw();
+        let foreground = || self.foreground_group() == Some(pid)
+            && Self::process_uids(pid) == Some((uid.as_raw(), uid.as_raw()));
+        if !foreground() { return None; }
+        let user = User::from_uid(uid).ok()??;
+        let shell = std::fs::metadata(user.shell).ok()?;
+        let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        if (shell.dev(), shell.ino()) != (exe.dev(), exe.ino()) { return None; }
+        let dir = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(format!("/proc/{pid}/cwd")).ok()?;
+        (dir.metadata().ok()?.nlink() > 0 && foreground() && self.is_alive()).then_some(dir)
     }
 
     /// Get the UID of the child process
@@ -514,6 +646,7 @@ impl Pty {
     /// and the grandchild becomes the user's shell. This method checks
     /// the child first, then walks to grandchildren to find a non-root UID.
     pub fn logged_in_uid(&self) -> Option<u32> {
+        if let Some(pane) = &self.shared { return pane.alive().then_some(pane.session.uid); }
         if self.reaped.get() {
             return None;
         }
@@ -821,7 +954,7 @@ impl Drop for Pty {
         }
         // Closing the controlling PTY also hangs up its foreground job.
         unsafe { ManuallyDrop::drop(&mut self.master) };
-        if self.reaped.get() {
+        if self.shared.is_some() || self.reaped.get() {
             return;
         }
         if !reaper()
@@ -849,10 +982,48 @@ impl Drop for Pty {
 /// - \v  Kernel version
 /// - \\  Literal backslash
 ///
-/// Returns None if /etc/issue doesn't exist or can't be read.
+/// Read the local, runtime and vendor banners in agetty order.
 pub fn read_issue(tty_name: &str) -> Option<String> {
-    let content = std::fs::read_to_string("/etc/issue").ok()?;
-    Some(expand_issue(&content, tty_name))
+    let mut content = String::new();
+    for root in ["/etc", "/run", "/usr/lib"] {
+        append_banner(std::path::Path::new(root), &mut content);
+    }
+    (!content.is_empty()).then(|| expand_issue(&content, tty_name))
+}
+
+fn append_banner(root: &std::path::Path, content: &mut String) {
+    use std::os::unix::fs::MetadataExt;
+    let trusted = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) { return; }
+    let local = root == std::path::Path::new("/etc");
+    let mut append = |text: &str, controls: bool| {
+        if text.len() + content.len() > 65536 { return; }
+        content.extend(text.chars().filter(|c| controls || !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
+    };
+    // Only the traditional /etc/issue may supply terminal control sequences.
+    if let Some(base) = trusted_text(&root.join("issue"), local) {
+        append(&base, local);
+    } else if local {
+        // agetty skips /etc/issue.d when /etc/issue is missing.
+        return;
+    }
+    let dir = root.join("issue.d");
+    if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) {
+        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "issue"))
+            .take(128).collect();
+        files.sort_by_cached_key(|f| {
+            let name = f.file_name();
+            let prefix = name.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
+            let number = std::str::from_utf8(&name.as_bytes()[..prefix]).ok()
+                .and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
+            (number, name)
+        });
+        for file in files {
+            if !file.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
+            if let Some(text) = trusted_text(&file.path(), false) { append(&text, false); }
+        }
+    }
 }
 
 // Read the display name as data. Never source shell code in the login service.
@@ -879,8 +1050,10 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
 
     // Get domain name
     let domainname = get_domainname().unwrap_or_default();
+    let mut distribution = None;
 
     while let Some(c) = chars.next() {
+        if result.len() >= 65536 { break; }
         if c == '\\' {
             match chars.next() {
                 Some('d') => {
@@ -918,10 +1091,12 @@ fn expand_issue(content: &str, tty_name: &str) -> String {
                         }
                         chars.by_ref().take(field.len()).for_each(drop);
                     }
-                    let release = std::fs::read_to_string("/etc/os-release")
-                        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
-                        .unwrap_or_default();
-                    result.push_str(pretty_name(&release).unwrap_or(&sysname));
+                    let release = distribution.get_or_insert_with(|| {
+                        trusted_text(std::path::Path::new("/etc/os-release"), true)
+                            .or_else(|| trusted_text(std::path::Path::new("/usr/lib/os-release"), true))
+                            .unwrap_or_default()
+                    });
+                    result.push_str(pretty_name(release).unwrap_or(&sysname));
                 }
                 Some('s') => {
                     // Kernel name
@@ -1044,6 +1219,30 @@ mod tests {
             child.kill()?;
             child.wait()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "kill -INT $$; exit 42"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGINT);
+                libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                prepare_child_tty()
+            });
+        }
+        let child = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        assert!(matches!(waitpid(child.child_pid, None)?,
+            nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)));
+        child.reaped.set(true);
         Ok(())
     }
 
@@ -1224,7 +1423,7 @@ mod tests {
         let tty_gid = nix::sys::stat::fstat(reference.slave.as_raw_fd())
             .unwrap()
             .st_gid;
-        let pty = Pty::spawn_as_user(80, 24, "xterm", &[], user.uid.as_raw()).unwrap();
+        let pty = Pty::spawn_as_user(Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 }, "xterm", &[], user.uid.as_raw(), None).unwrap();
         let mut index: libc::c_uint = 0;
         assert_eq!(
             unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCGPTN, &mut index) },

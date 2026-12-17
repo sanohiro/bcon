@@ -69,6 +69,8 @@ select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
+# inherit_cwd = true         # Rootless splits and tabs follow the foreground login shell
+# confirm_close_tab = true   # Repeat within four seconds to close multiple panes, Esc cancels
 # ime = true                 # Enable Japanese input
 
 [keyboard]

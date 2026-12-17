@@ -2718,10 +2718,11 @@ impl Grid {
     pub(super) fn search_line(&self, index: usize, line: &mut String, columns: &mut Vec<(usize, usize)>) {
         let row = if index < self.scrollback.len() { &self.scrollback[index] }
                   else { &self.cells[index - self.scrollback.len()] };
-        line.clear();
-        columns.clear();
+        // Append so a query can span several physical rows.
         if let Some(cells) = row.cells.get() {
-            for (col, cell) in cells.iter().enumerate().filter(|(_, cell)| cell.width != 0) {
+            for (col, cell) in cells.iter().enumerate().filter(|(_, cell)| {
+                cell.width != 0 && !cell.attrs.contains(CellAttrs::WIDE_SPACER)
+            }) {
                 line.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
                 columns.resize(line.len(), (col, col + usize::from(cell.width)));
             }
@@ -2751,7 +2752,9 @@ impl Grid {
                 }
             }
         }
-        for &byte in &row.ascii[col..] {
+        let spacer = matches!(row.spans.last(), Some(Span::Styled { pen, .. })
+            if pen.attrs.contains(CellAttrs::WIDE_SPACER));
+        for &byte in &row.ascii[col..row.ascii.len() - usize::from(spacer)] {
             line.push(byte as char);
             columns.push((col, col + 1));
             col += 1;
@@ -4045,6 +4048,15 @@ impl Grid {
     /// Wrapped lines (soft wraps) are joined into logical lines and re-split.
     /// Alternate screen is not reflowed (standard behavior).
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        self.resize_tracking(new_cols, new_rows, &mut [None; 4]);
+    }
+
+    /// Passive positions relative to the oldest retained line, before and
+    /// after resize. Unlike cursor marks they never cause rows to be kept.
+    pub(super) fn resize_tracking(&mut self, new_cols: usize, new_rows: usize,
+        positions: &mut [Option<(usize, usize)>; 4],
+    ) {
+        let oldest = self.scrollback_total - self.scrollback.len() as u64;
         // Inline images consume whole rows. Keep their previous heights until
         // reflow has accounted for the space the producer originally left.
         let mut height_changed = false;
@@ -4070,7 +4082,7 @@ impl Grid {
         let mut reflowed = false;
         if (new_cols != old_cols || height_changed) && self.alternate_screen.is_none() {
             // === Reflow needed ===
-            reflowed = self.reflow_resize(new_cols, new_rows, height_changed);
+            reflowed = self.reflow_resize(new_cols, new_rows, height_changed, positions);
         } else {
             // === Column count unchanged or alternate screen: simple resize ===
             // Keep the cursor row on screen when the main screen gets shorter:
@@ -4105,6 +4117,16 @@ impl Grid {
 
             // Resize wrapped_lines
             self.wrapped_lines.resize(new_rows, false);
+        }
+
+        if !reflowed {
+            let lost = self.scrollback_total - self.scrollback.len() as u64 - oldest;
+            for mark in positions {
+                *mark = mark.and_then(|(r, c)| {
+                    let r = r.checked_sub(lost as usize)?;
+                    (r < self.scrollback.len() + new_rows && c < new_cols).then_some((r, c))
+                });
+            }
         }
 
         // Keep cursor position within new size. Column `cols` is a pending
@@ -4149,7 +4171,7 @@ impl Grid {
     /// Perform reflow resize: re-wrap all lines to new column width
     /// Returns whether the cursor was mapped through the reflow (the
     /// padding-only fast path leaves it in place).
-    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize, height_changed: bool) -> bool {
+    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize, height_changed: bool, positions: &mut [Option<(usize, usize)>; 4]) -> bool {
         // A width change that touches only blank padding needs no line
         // reconstruction. Reject cuts through wide cells or styled spans.
         if !height_changed && new_cols > 0 && new_rows == self.rows && self.scrollback.len() <= self.max_scrollback
@@ -4210,8 +4232,11 @@ impl Grid {
             self.saved_dec_cursor.as_ref().map(|c| (history_len + c.row, c.col)),
             self.saved_cursor.map(|(row, col)| (history_len + row, col)),
             Some((history_len, 0)),
+            positions[0], positions[1], positions[2], positions[3],
         ];
-        let mut new_marks = [None; 4];
+        let mut new_marks = [None; 8];
+        // Most scrollback precedes all cursor and viewport marks.
+        let first_mark = marks.iter().flatten().map(|&(r, _)| r).min().unwrap_or(0);
 
         // 2. Re-wrap each logical line to new_cols
         let mut reflowed_rows = Vec::new();
@@ -4241,7 +4266,7 @@ impl Grid {
                 reflowed_wrapped.resize(reflowed_rows.len(), false);
             } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && here.is_empty()
                 && end == start + 1 && row_content_len(&logical.cells) == 0
-                && !marks.iter().flatten().any(|&(row, _)| row == start)
+                && !marks[..4].iter().flatten().any(|&(row, _)| row == start)
             {
                 continue;
             }
@@ -4277,18 +4302,21 @@ impl Grid {
             }
 
             // A position maps to the output row holding its source cell.
-            // The cursor may stay just past a full row (pending wrap).
-            for (i, (mark, new_mark)) in marks.iter_mut().zip(&mut new_marks).enumerate() {
-                let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
-                let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
-                let col = index - starts[chunk];
-                // A cursor in blank padding can land exactly at the new
-                // margin. Only preserve wrap after an actual full row.
-                let wrap = i == 0 && col == new_cols
-                    && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
-                let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
-                *new_mark = Some((reflowed_rows.len() + chunk, col));
-                *mark = None;
+            if end > first_mark {
+                // The cursor may stay just past a full row (pending wrap).
+                for (i, (mark, new_mark)) in marks.iter_mut().zip(&mut new_marks).enumerate() {
+                    let Some(index) = mark.and_then(|(row, col)| logical.cell_index(row, col)) else { continue };
+                    let chunk = starts.partition_point(|&start| start <= index).saturating_sub(1);
+                    let col = index - starts[chunk];
+                    // A cursor in blank padding can land exactly at the new
+                    // margin. Only preserve wrap after an actual full row.
+                    if i >= 4 && col >= new_cols { continue; }
+                    let wrap = i == 0 && col == new_cols
+                        && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
+                    let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
+                    *new_mark = Some((reflowed_rows.len() + chunk, col));
+                    *mark = None;
+                }
             }
 
             for (i, chunk) in chunks.into_iter().enumerate() {
@@ -4297,7 +4325,7 @@ impl Grid {
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
         }
-        let [new_cursor, new_saved_dec, new_saved, old_top] = new_marks;
+        let [new_cursor, new_saved_dec, new_saved, old_top, ..] = new_marks;
         let (new_cursor_row, new_cursor_col) = new_cursor.unwrap_or((0, 0));
         let old_top = old_top.map_or(0, |(row, _)| row);
 
@@ -4343,6 +4371,13 @@ impl Grid {
         self.wrapped_lines.resize(new_rows, false);
         // Count even the rows evicted by the history limit. An image can
         // start before the oldest retained row and still have a visible tail.
+        let lost = screen_start - self.scrollback.len();
+        for (position, mapped) in positions.iter_mut().zip(&new_marks[4..]) {
+            *position = mapped.and_then(|(r, c)| {
+                let r = r.checked_sub(lost)?;
+                (r < self.scrollback.len() + new_rows).then_some((r, c))
+            });
+        }
         self.scrollback_total = oldest_line + screen_start as u64;
         let retained_start = self.scrollback_total - self.scrollback.len() as u64;
         placements.retain(|p| {

@@ -172,6 +172,10 @@ pub struct ColorsConfig {
 pub struct TerminalConfig {
     /// Scrollback line count
     pub scrollback_lines: usize,
+    /// Open new rootless panes in the foreground login shell's directory.
+    pub inherit_cwd: bool,
+    /// Require a second close-tab shortcut when it would close multiple panes.
+    pub confirm_close_tab: bool,
     /// Bell type ("visual", "none")
     pub bell: String,
     /// TERM environment variable
@@ -655,6 +659,8 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             scrollback_lines: 10000,
+            inherit_cwd: false,
+            confirm_close_tab: false,
             bell: "visual".to_string(),
             term_env: "xterm-256color".to_string(),
             ime: false,
@@ -1400,6 +1406,8 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # =============================================================================
 # [terminal]
 # scrollback_lines = 10000
+# inherit_cwd = false
+# confirm_close_tab = false
 
 # =============================================================================
 # Keyboard Settings (Optional)

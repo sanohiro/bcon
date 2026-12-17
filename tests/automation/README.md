@@ -109,12 +109,49 @@ A successful test leaves both files intact. Remove them afterwards.
 Run `tests/automation/qemu/test console-media` to test the supplied
 `bcon@tty2` service in a disposable Debian guest without a system config.
 It logs in as a regular user, verifies that the PTY login on seat0 follows
-VT switches and disappears on logout, checks the image transfers and ownership
+VT switches and disappears on logout, checks Caps Lock LEDs on the original
+keyboard and a hotplugged USB keyboard, checks the image transfers and ownership
 boundaries above, saves a screenshot, requests an OSC 52 paste after Ctrl+V,
 verifies the pixels of two RGB frames and checks that a malformed reload
-keeps an explicit restriction. Logout must terminate the image helper.
+keeps an explicit restriction. Logout must terminate the image helper. The test also sends an out-of-date
+acquisition signal on another VT, closes the last pane and tab at the login
+prompt and stops the service from another VT.
+
+Run `tests/automation/qemu/test console-session` to repeat the media checks
+without changing any shell profiles. If the disposable Debian amd64 guest
+lacks `login --shell`, this test downloads a pinned Debian util-linux 2.42.4
+package, verifies its SHA-256 digest and copies only the login executable
+into the VM overlay. The host and guest PAM configuration stay untouched.
+The regular console-media run uses the guest's installed login. Check independent PTYs,
+session leaders and process groups in a single logind scope. Close the tab
+and the original pane, run the media probes in the remaining pane, then
+log in again, enable the IME and request administrative termination of the
+new session. Check that the private Fcitx5 process exits promptly.
+
+Run `tests/automation/qemu/test console-sleep` on a KVM host with the
+prepared Debian guest. This test suspends only the disposable guests. It
+uses Q35, Standard VGA with 16 MiB and a rootless login on tty2. It checks
+s2idle and ACPI S3 on the active console, then S3 on tty3 in a fresh VM.
+The test checks the guest kernel log, QMP suspension for S3, foreground
+VT, static pixels before input and exact key delivery. The center 10×10
+pixels can contain the software mouse pointer and are excluded. The
+s2idle case uses the guest RTC and an emulated ACPI power button. Inspect
+the serial log, bcon.log and PNGs in the printed artifact folder on failure.
 
 ## Headless QEMU regression tests
+
+Run `tests/automation/qemu/test console-input` after preparing the Debian
+guest. In the disposable guest, it substitutes a temporary autovt provider
+and checks that starting bcon stops it on the same VT. It also adjusts the
+login timeout, keyboard file, bcon config and udev rules. The service starts without a typing keyboard in libinput.
+The test enters part of a username, waits longer than the authentication
+timeout, switches VTs, attaches a USB keyboard, completes login and checks
+terminal flags. It types a dead key sequence and a Compose sequence with IME
+off and removes another keyboard during Shift. It checks Caps Lock in both
+directions, including the VT defaults. Two guest uinput mice exercise overlapping
+presses and device removal. A separate drag crosses a VT switch and must end
+before FocusOut. After logout, the test checks EOF, split and tab shortcuts at
+both login stages and the password timeout. This test targets the non-SELinux login path.
 
 On an x86-64 Linux host (including WSL2), install the
 [build dependencies](../../docs/installation.md) for bcon and the following tools. The host binary must run on Debian 13 amd64.
@@ -236,13 +273,15 @@ or layout changes intentionally, review the frames before adjusting a check.
 
 | Cases | Actions and assertions |
 | --- | --- |
-| `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data. |
+| `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
 | `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. |
 | `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. |
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
 | `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
 | `split-drag` | Change pane focus during a held left click. Check that only the original pane receives the press and release. |
+| `ime-search` | Compose hiragana and convert to kanji in the search bar. Verify the highlighted result, dismiss search and check that only the next normal key reaches the worker. |
+| `ime-search-timeout` (separate) | Suspend Fcitx5 after opening search. Verify the returned keys appear in the query and only the next key after dismissal reaches the worker. |
 | `ime-timeout` (separate) | Suspend fcitx5 in the guest during a focus change and verify that queued keys reach the terminal in order before resuming the daemon. |
 | `split-load` | Type in one pane while the other prints continuously. Change focus by mouse, interrupt the writer, find and clear a match in the left pane, compose Japanese in the right pane and close the split. |
 | `ime-flag` | Type kokki in Mozc, page through conversions, check the British and Japanese flag glyphs in the inline selection and candidate list, then verify the committed pair of regional indicators. |

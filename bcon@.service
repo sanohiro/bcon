@@ -20,9 +20,11 @@
 Description=bcon terminal emulator on %I
 Documentation=https://github.com/sanohiro/bcon
 After=systemd-user-sessions.service plymouth-quit-wait.service
-After=rc-local.service
-Before=getty@%i.service
-Conflicts=getty@%i.service
+After=rc-local.service getty-pre.target
+# logind's autovt can point to kmsconvt instead of getty. Never let two
+# login prompts read the same keyboard on this VT.
+Before=getty@%i.service autovt@%i.service getty.target rescue.service
+Conflicts=getty@%i.service autovt@%i.service rescue.service
 ConditionPathExists=/dev/%I
 
 [Service]

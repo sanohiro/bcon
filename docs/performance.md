@@ -6,6 +6,31 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 17, 2026 console history and search
+
+Compared release test executables on x86-64 WSL2 (Ryzen 9 5950X).
+Run `cargo test --locked --release --bin bcon bench_history_memory -- --ignored --nocapture`
+at each revision. The fixture feeds 22,000 mixed styled rows into a
+100×37 terminal with 20,000 history rows. It finds 20,036 occurrences of
+`開発中`, closes search, then changes width to 20 columns. Each run starts
+a new process. All six orders of the three executables ran four times each.
+Times are medians with median absolute deviation across 24 runs per build.
+RSS growth is the within-process difference immediately across search.
+
+| Revision | Search, ms | RSS growth, KiB | Resize, ms |
+|---|---:|---:|---:|
+| `983c19e` | 7.555 ± 0.193 | 3,924 | 65.041 ± 0.258 |
+| `8c546b4` with logical search and passive reflow marks | 4.259 ± 0.028 | 832 | 65.936 ± 0.379 |
+| `d3679d7` skipping earlier rows during mark lookup | 4.281 ± 0.035 | 832 | 65.320 ± 0.187 |
+
+Storing ordered match endpoints and deriving highlights for visible rows
+reduced median search time by 43% and incremental RSS by 79% on this fixture.
+Skipping position lookup before the earliest tracked row recovered about
+0.62 ms of resize time. The final median remained 0.28 ms above baseline.
+This measures CPU-side history processing. It excludes visible highlight
+rendering and re-running an open search on resize. See the
+[console test record](console-plan.ja.md#results) for KVM observations.
+
 ## December 16, 2026 reusing direct buffers for short prompts
 
 [Weston's GL renderer](https://github.com/wayland-mirror/weston/blob/main/libweston/renderer-gl/gl-renderer.c)

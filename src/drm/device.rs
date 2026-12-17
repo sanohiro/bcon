@@ -517,6 +517,7 @@ pub struct VtSwitcher {
     old_sigmask: SigSet,
     /// Original display mode (KD_TEXT/KD_GRAPHICS)
     original_kd_mode: libc::c_long,
+    kernel_input: bool,
 }
 
 impl VtSwitcher {
@@ -604,16 +605,13 @@ impl VtSwitcher {
         if original_kd_mode == KD_GRAPHICS { original_kd_mode = KD_TEXT; }
         let ret = unsafe { libc::ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) };
         if ret < 0 {
-            warn!(
-                "KDSETMODE(KD_GRAPHICS) failed: {} (continuing anyway)",
-                std::io::Error::last_os_error()
-            );
-        } else {
-            info!("Set KD_GRAPHICS mode");
-            // Register tty_fd for panic hook recovery.
-            // From this point, any panic will restore KD_TEXT before aborting.
-            PANIC_RECOVERY_TTY_FD.store(tty_fd, Ordering::Relaxed);
+            let err = std::io::Error::last_os_error();
+            let mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
+            unsafe { libc::ioctl(tty_fd, VT_SETMODE, &mode) };
+            old_sigmask.thread_set_mask().ok();
+            return Err(err).context("KDSETMODE(KD_GRAPHICS) failed");
         }
+        PANIC_RECOVERY_TTY_FD.store(tty_fd, Ordering::Relaxed);
 
         // Flush input buffer to clear any stale events
         unsafe { libc::tcflush(tty_fd, libc::TCIFLUSH) };
@@ -626,7 +624,7 @@ impl VtSwitcher {
         // Another VT could have become active since the initial wait.
         let is_active = query_active_vt(tty_fd)
             .map(|active| active == target_vt)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         if is_active {
             info!("VT{} is active, keeping KD_GRAPHICS", target_vt);
@@ -646,6 +644,7 @@ impl VtSwitcher {
             active: is_active,
             old_sigmask,
             original_kd_mode,
+            kernel_input: false,
         }))
     }
 
@@ -663,6 +662,51 @@ impl VtSwitcher {
             self.set_keyboard_mode(K_OFF)?;
         }
         Ok(())
+    }
+
+    /// Keep the VT usable during a libinput outage. Only switch input
+    /// paths on our own numbered foreground console, never through libseat.
+    pub fn select_kernel_input(&mut self, enable: bool) -> Result<()> {
+        if self.kernel_input == enable || !self.is_focused() { return Ok(()); }
+        let original = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+        if original < 0 { return Ok(()); }
+        self.apply_input_mode(enable)?;
+        unsafe { libc::tcflush(self.tty_fd, libc::TCIFLUSH) };
+        self.kernel_input = enable;
+        info!("VT keyboard input {}", if enable { "enabled" } else { "disabled" });
+        Ok(())
+    }
+
+    fn apply_input_mode(&self, enable: bool) -> Result<()> {
+        let original = ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed);
+        // Never forward raw scancodes as text. Keep the original mode for Drop.
+        const K_XLATE: libc::c_int = 1;
+        const K_UNICODE: libc::c_int = 3;
+        let translated = if original == K_XLATE { K_XLATE } else { K_UNICODE };
+        self.set_keyboard_mode(if enable { translated } else { K_OFF })
+    }
+
+    /// Per-VT logical flags, not the physical LEDs shared with other VTs.
+    pub fn keyboard_flags(&self) -> Option<u8> {
+        const KDGKBLED: libc::c_ulong = 0x4b64;
+        let mut flags = 0u8;
+        if !self.is_focused() { return None; }
+        (unsafe { libc::ioctl(self.tty_fd, KDGKBLED, &mut flags) } == 0).then_some(flags)
+    }
+
+    pub fn set_keyboard_locks(&self, locks: u8) {
+        const KDSKBLED: libc::c_ulong = 0x4b65;
+        // Keep the high nibble (defaults) and Scroll Lock (console flow control).
+        if let Some(flags) = self.keyboard_flags() {
+            let next = (flags & !6) | (locks & 6);
+            if flags != next && unsafe { libc::ioctl(self.tty_fd, KDSKBLED, next as libc::c_ulong) } < 0 {
+                warn!("Cannot transfer VT lock flags: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+
+    pub fn kernel_input(&self) -> bool {
+        self.kernel_input
     }
 
     fn set_keyboard_mode(&self, mode: libc::c_int) -> Result<()> {
@@ -758,23 +802,19 @@ impl VtSwitcher {
         Ok(())
     }
 
-    /// Acknowledge VT acquire - call this after acquiring DRM master
-    ///
-    /// This tells the kernel we've finished acquiring resources.
-    pub fn ack_acquire(&mut self) -> Result<()> {
-        info!("Acknowledging VT acquire");
-
+    /// Also needed when release restored text mode but VT_RELDISP failed.
+    pub fn enable_graphics(&self) -> Result<()> {
         if ORIGINAL_KEYBOARD_MODE.load(Ordering::Relaxed) >= 0 {
-            if let Err(e) = self.set_keyboard_mode(K_OFF) {
-                warn!("Cannot disable VT keyboard: {e}");
-            }
+            self.apply_input_mode(self.kernel_input)?;
         }
-        // Restore graphics mode
-        unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) };
-
-        // Flush any stale input events
+        if unsafe { libc::ioctl(self.tty_fd, KDSETMODE, KD_GRAPHICS) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("Cannot restore graphics mode");
+        }
         unsafe { libc::tcflush(self.tty_fd, libc::TCIFLUSH) };
+        Ok(())
+    }
 
+    pub fn ack_acquire(&mut self) -> Result<()> {
         let ret = unsafe { libc::ioctl(self.tty_fd, VT_RELDISP, VT_ACKACQ) };
         if ret < 0 {
             return Err(anyhow!(
@@ -809,7 +849,7 @@ impl VtSwitcher {
     pub fn is_focused(&self) -> bool {
         query_active_vt(self.tty_fd)
             .map(|active| active == self.target_vt)
-            .unwrap_or(self.active)
+            .unwrap_or(false)
     }
 }
 
@@ -877,7 +917,9 @@ impl Drop for Device {
 /// When systemd starts a service with TTYPath=/dev/ttyN, stdin will be
 /// connected to that tty, allowing us to determine the target VT.
 pub fn get_target_vt() -> Option<u16> {
-    // Prefer systemd instance if present (e.g., bcon@tty2.service -> "tty2")
+    // A real numbered stdin is stronger evidence than inherited metadata.
+    if let Some(vt) = stdin_vt() { return Some(vt); }
+    // Use the systemd instance if present (e.g., bcon@tty2.service -> "tty2")
     if let Ok(instance) = std::env::var("SYSTEMD_INSTANCE") {
         if let Some(num_str) = instance.strip_prefix("tty") {
             if let Ok(vt) = num_str.parse::<u16>() {
@@ -927,7 +969,7 @@ pub fn get_target_vt() -> Option<u16> {
         }
     }
 
-    stdin_vt()
+    None
 }
 
 /// Identify a numbered Linux console from the descriptor alone.
@@ -948,6 +990,26 @@ pub fn stdin_vt() -> Option<u16> {
     } else {
         None
     }
+}
+
+/// Reflect actual local input only on our own foreground controlling VT.
+pub fn record_console_input() -> std::io::Result<()> {
+    use nix::sys::stat::fstat;
+    let fd = libc::STDIN_FILENO;
+    let Some(vt) = stdin_vt() else { return Ok(()) };
+    let stat = fstat(fd).map_err(std::io::Error::from)?;
+    // SAFETY: fd is the existing stdin. No path lookup or permission changes.
+    unsafe {
+        if libc::geteuid() == 0 || stat.st_uid != libc::geteuid()
+            || libc::tcgetpgrp(fd) != libc::getpgrp()
+            || query_active_vt(fd).ok() != Some(vt) { return Ok(()); }
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        ];
+        if libc::futimens(fd, times.as_ptr()) < 0 { return Err(std::io::Error::last_os_error()); }
+    }
+    Ok(())
 }
 
 /// Get currently active VT number

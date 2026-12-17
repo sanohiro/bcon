@@ -1,6 +1,99 @@
 # Agent Handoff
 
-Status: no active handoff. PR #40 merged at `d9522d0`. The
+No active task. The notes below record validation and future work.
+
+## Review and RPM console follow-up
+
+See [RPM comparisons](docs/tty-reliability.ja.md#rpm-版の-vt-競合と-selinux-環境の電源操作).
+The service conflicts with the same VT's autovt provider after Fedora 45
+reproduced two simultaneous logins with kmscon. Verified both start orders.
+The first service pane on Fedora 45, Leap 16.0 and Tumbleweed 20261210
+still lacks a seat with the current SELinux policy. Compare the standard
+console in work/tty7/*-policy. Do not relax SELinux or polkit. Review the
+PAM integration separately. Debian shared login passed Zsh and Fish. All
+four guests passed an IME user change during composition. A service logout
+now drops private buses and ignores pending connections from the old login.
+Tests console-input and console-session cover the new regressions.
+
+## Automatic shared service login
+
+On fix/console-reliability after 598e380, the user requested good defaults
+without profile edits or more settings. The service checks for util-linux
+login --shell and uses its own fixed path to start the user supervisor.
+The profile hook and --session-shell flag are gone. Keep older login,
+restricted accounts, root and SELinux on the existing path. Read
+[scope and results](docs/tty-reliability.ja.md#サービスのログイン共有).
+Rootless startup is unchanged. Use console-media with the base login
+and console-session with the pinned login executable in the disposable
+guest. See work/tty5 for the 2.41.5 and 2.42.4 comparison and poweroff,
+work/tty4 for earlier supervisor lifecycle tests. Bash and Dash passed
+the automatic handoff. See the follow-up above for the other shells and distributions.
+See [legacy login experiments](docs/tty-reliability.ja.md#古い-login-で設定なしに共有できるか) and work/tty6. Do not ship the profile or mount namespace prototypes.
+Rust passed 355 tests (17 ignored), plus no-default-features, 51 QEMU
+cases, console-input, console-session, console-media, console-sleep and
+--guest-unit. Clippy completed with existing warnings. No release requested.
+
+## Console input and username wait
+
+Completed the greetd, kbd and Weston review on `fix/console-reliability` after
+7e43094. See [TTY results](docs/tty-reliability.ja.md#ログインと入力の追加検証)
+and [pinned sources](docs/implementation-references.ja.md#コンソールの追加調査).
+The login prompt now rejects splits and tabs until a non-root login is identified.
+By default service splits use separate PAM sessions. Read
+[plan 02](docs/console-plan.ja.md#s02) before changing login ownership or
+logout semantics. Do not copy seat or session variables to another login.
+Local captures and guest scripts are in work/tty3. Rust passed 351 tests
+with 17 ignored. All 51 default QEMU cases, console-input, console-media,
+console-sleep and --guest-unit passed. No release requested.
+
+Keep username collection separate from authentication. The service's primary
+PTY waits in canonical mode, then execs login. SELinux keeps the direct
+login transition. Do not run agetty on the PTY without checking stty flags.
+The experiment lost IEXTEN and ECHOCTL and enabled IXOFF. Kernel input
+fallback is limited to the service's verified VT. The rootless path keeps
+libseat in charge. Real multi-seat, SELinux login, non-Debian keyboard
+defaults and driver fault injection need separate verification.
+
+## TTY reliability and suspend
+
+Completed on `fix/console-reliability` after b4805b2. See the
+[TTY review](docs/tty-reliability.ja.md) for scope and hardware follow-up.
+KVM reproduced black rootless output with working PTY input after S3 and
+s2idle. The final `console-sleep` run passed active s2idle and S3 and a
+second guest's S3 on tty3. `console-media`, the 51 default cases, guest
+user/login/seat and 345 Rust tests passed (17 ignored). Local artifacts
+are under `work/tty` and `work/qemu/console-sleep-c_95it1n`. The guest
+could not hibernate. This work adds no screen locker or policy changes.
+No pending release.
+
+## Earlier console reliability and everyday use
+
+Implementation on `fix/console-reliability`, based on `983c19e` (PR #74).
+See the [decision log](docs/console-plan.ja.md#results) and
+[reference guide](docs/implementation-references.ja.md). No pending release.
+The optional terminal settings `inherit_cwd` and `confirm_close_tab` both default
+to false. Automatic OSC 133 output selection was rejected after replaying
+real bash and zsh output with and without a trailing newline.
+
+The service still creates independent PAM sessions for authenticated
+splits. In a disposable VM, the first login had seat0 and CanPowerOff=yes.
+The split required authentication even after the original shell exited.
+A short StopIdleSessionSec could end the first login while the second
+was busy. Do not copy seat credentials or forward activity across logins.
+A shared PAM lifetime would require separate design and review.
+
+Test artifacts are local to this machine under `work/reliable/` and
+`work/issue58/console/`. The tracked QEMU tests cover search paste,
+Mozc search, stalled Fcitx5, hotplugged keyboard LEDs and session teardown.
+Rust passed 342 tests with 17 ignored. QEMU passed all 51 standard cases,
+guest-unit, console-media and both separate IME timeout cases. After the
+final mark lookup and libseat changes, the 12 related QEMU cases and Rust
+suite passed again. See docs/performance.md for the 24-run history comparison.
+Physical LEDs, Parallels, ARM64 and other PAM stacks still need testing.
+
+## Earlier work
+
+PR #40 merged at `d9522d0`. The
 [native AArch64 checks](docs/performance.md#aarch64-neon) passed on
 Parallels. Keep stock mpv shared-memory measurements, physical GPU and
 trackpad tests, and the long run open. See the

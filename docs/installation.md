@@ -332,6 +332,10 @@ Exit bcon to log out. Remove the block to undo.
 
 The service replaces `getty` on one console and starts bcon at boot, before login. Set it up from another console or over SSH.
 
+The service normally waits for a username before starting `/bin/login`. On SELinux systems it starts `login` directly, so the login timeout also applies while entering the username. Passwords and account policies stay with `login` and PAM.
+
+When the service loses its typing keyboard in libinput, the foreground VT can still use the kernel console keymap. This may differ from your XKB layout. Reconnecting a typing keyboard restores bcon shortcuts and XKB input.
+
 ### 1. Create the system config (optional)
 
 Skip to step 2 to use the defaults. The service does not read the signed-in user’s settings.
@@ -354,13 +358,17 @@ sudo systemctl disable getty@tty2
 sudo systemctl enable --now bcon@tty2
 ```
 
-Do not also start bcon from your login file on the same console.
+Do not use the rootless `exec bcon` startup block on the same console.
 
 ### 3. Switch to bcon
 
 Starting the service leaves your current screen in view. For `tty2`, press `Ctrl+Alt+F2` to see bcon. [Keyboard shortcuts and commands](#switching-consoles)
 
-With `pam_systemd`, the initial login registers on `seat0` for the selected console. Run `loginctl show-session self -p Seat -p VTNr -p Active` to check it. The terminal itself still appears as `/dev/pts/*`. Additional tabs and panes use separate login sessions without a seat, so commands such as `systemctl poweroff` may require authentication there. Local system policy determines which operations are allowed.
+The service needs no edits to your shell profile. On supported systems, tabs and panes automatically share one login. **To log out, close all tabs and panes and check that the username prompt has returned.**
+
+Older versions of `login` without `--shell` and unsupported shells keep separate sessions. Power operations may prompt for authentication in additional panes. Compare `loginctl show-session self -p Id -p Seat -p Scope` in two panes to check whether they share a session.
+
+On Fedora 45, openSUSE Leap 16.0 and Tumbleweed with SELinux enforcing, even the first service pane may require authentication for power operations. Check `loginctl show-session self -p Seat -p VTNr`. If the seat is empty, you can use the regular console login and start bcon as your own user to keep that session.
 
 <details>
 <summary><strong>Restore the default login and review service restrictions</strong></summary>

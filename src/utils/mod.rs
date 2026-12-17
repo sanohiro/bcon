@@ -4,6 +4,19 @@
 
 pub mod color;
 
+/// Read bounded, root-owned system data without hanging on a FIFO.
+pub(crate) fn trusted_text(path: &std::path::Path, follow: bool) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let flags = libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 { return None; }
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    (text.len() <= 65536).then_some(text)
+}
+
 /// Undo bcon's signalfd mask in a child before exec. Keep other inherited
 /// signal choices made by the caller. This only uses async-signal-safe calls.
 pub fn unblock_vt_signals() -> std::io::Result<()> {

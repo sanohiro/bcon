@@ -129,11 +129,14 @@ impl SeatSession {
     /// Returns true if events were processed
     pub fn dispatch(&mut self) -> Result<bool> {
         self.drain_closes();
-        let count = self
-            .seat
-            .dispatch(0)
-            .context("Failed to dispatch seat events")?;
-        Ok(count > 0)
+        loop {
+            match self.seat.dispatch(0) {
+                Ok(count) => return Ok(count > 0),
+                Err(err) if err.0 == libc::EINTR => continue,
+                Err(err) if err.0 == libc::EAGAIN => return Ok(false),
+                Err(err) => return Err(err).context("Failed to dispatch seat events"),
+            }
+        }
     }
 
     /// Try to receive a session event (non-blocking)
