@@ -1,6 +1,6 @@
 # Kitty graphics compatibility
 
-[日本語](kitty-compatibility.ja.md) · [Commands and configuration](kitty-apps.md) · [README](../README.md)
+[Japanese](kitty-compatibility.ja.md) · [Commands and configuration](kitty-apps.md) · [README](../README.md)
 
 **Kitty by default** means no graphics option is needed after installation.
 **Sixel by default** also displays images out of the box. See “How to use Kitty” if you specifically want Kitty graphics.

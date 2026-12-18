@@ -1,6 +1,6 @@
 # Advanced clipboard and image transfer settings
 
-**English** | [日本語](permissions.ja.md)
+**English** | [Japanese](permissions.ja.md)
 
 Most users can keep the defaults. To change them, add only the settings you need under `[security]` in your [configuration file](configuration.md#config-file-locations).
 

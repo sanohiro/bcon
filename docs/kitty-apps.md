@@ -1,6 +1,6 @@
 # Using Kitty graphics in bcon
 
-[日本語](kitty-apps.ja.md) · [Compatibility and tested versions](kitty-compatibility.md) · [README](../README.md)
+[Japanese](kitty-apps.ja.md) · [Compatibility and tested versions](kitty-compatibility.md) · [README](../README.md)
 
 Try these commands in a bcon pane with your own files. You can keep your usual `TERM` setting.
 

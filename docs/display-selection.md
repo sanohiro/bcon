@@ -1,6 +1,6 @@
 # Display settings
 
-**English** | [日本語](display-selection.ja.md)
+**English** | [Japanese](display-selection.ja.md)
 
 No setup is required. bcon selects **one monitor** on the chosen GPU, then sets the resolution and rotation for that screen.
 
