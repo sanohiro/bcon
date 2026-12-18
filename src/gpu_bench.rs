@@ -82,58 +82,67 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         if let Ok(required) = std::env::var("BCON_EXPECT_RENDERER") {
             assert!(renderer.contains(&required), "expected {required}");
         }
-        let font = crate::font::atlas::load_system_font()?;
-        let font = crate::font::freetype::FtFont::load(
-            crate::font::freetype::FaceSource::Memory(font),
-            16,
-            LcdMode::LcdHorizontal,
-            LcdFilterMode::Default,
-            None,
-            HintingMode::Light,
-        )?;
-        let ids: Vec<_> = ('A'..='Z').filter_map(|ch| font.get_glyph_index(ch))
-            .filter_map(|id| u16::try_from(id).ok()).collect();
-        let mut atlas = LcdGlyphAtlas::new(
-            &gl,
-            font,
-            16,
-            None,
-            None,
-            LcdMode::LcdHorizontal,
-            LcdFilterMode::Default,
-            None,
-            true,
-            HintingMode::Light,
-        )?;
         let mut tr = crate::gpu::LcdTextRendererInstanced::new(&gl)?;
         tr.set_bg_color(0., 0., 0.);
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(0., 0., 0., 1.);
         let line = "ABCDEFGHIJ0123456789".repeat(5);
-        // Upload individual glyphs at nonzero atlas offsets and compare
-        // against restoring the entire texture from the same CPU cache.
-        tr.begin();
-        for (index, glyph_id) in ids.into_iter().enumerate() {
-            let key = crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id };
-            if let Some(info) = atlas.resolve_glyph_id(key) {
-                atlas.upload_if_dirty(&gl);
-                assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
-                tr.push_glyph_with_info(&info, index as f32 * 20., 24., [1.; 4], [0.; 3], 0.);
+        let mut check_upload = |mode| -> anyhow::Result<LcdGlyphAtlas> {
+            let font = crate::font::atlas::load_system_font()?;
+            let font = crate::font::freetype::FtFont::load(
+                crate::font::freetype::FaceSource::Memory(font),
+                16,
+                mode,
+                LcdFilterMode::Default,
+                None,
+                HintingMode::Light,
+            )?;
+            let ids: Vec<_> = ('A'..='Z').filter_map(|ch| font.get_glyph_index(ch))
+                .filter_map(|id| u16::try_from(id).ok()).collect();
+            let mut atlas = LcdGlyphAtlas::new(
+                &gl,
+                font,
+                16,
+                None,
+                None,
+                mode,
+                LcdFilterMode::Default,
+                None,
+                true,
+                HintingMode::Light,
+            )?;
+            // Upload individual glyphs at nonzero atlas offsets and compare
+            // against restoring the entire texture from the same CPU cache.
+            tr.begin();
+            for (index, glyph_id) in ids.into_iter().enumerate() {
+                let key = crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id };
+                if let Some(info) = atlas.resolve_glyph_id(key) {
+                    atlas.upload_if_dirty(&gl);
+                    assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
+                    tr.push_glyph_with_info(&info, index as f32 * 20., 24., [1.; 4], [0.; 3], 0.);
+                }
             }
-        }
-        let read_text = |atlas: &LcdGlyphAtlas| {
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            tr.flush(&gl, atlas, W, H);
-            let mut pixels = vec![0; (W * H * 4) as usize];
-            gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(&mut pixels));
-            pixels
+            let read_text = |atlas: &LcdGlyphAtlas| {
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.flush(&gl, atlas, W, H);
+                let mut pixels = vec![0; (W * H * 4) as usize];
+                gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut pixels));
+                pixels
+            };
+            let partial = read_text(&atlas);
+            if mode == LcdMode::Grayscale {
+                assert!(partial.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]),
+                    "grayscale coverage must reach every color channel");
+            }
+            assert!(partial.chunks_exact(4).any(|pixel| pixel[0] > 64));
+            atlas.invalidate();
+            atlas.upload_if_dirty(&gl);
+            assert!(partial == read_text(&atlas), "strided upload differs from full atlas");
+            Ok(atlas)
         };
-        let partial = read_text(&atlas);
-        assert!(partial.chunks_exact(4).any(|pixel| pixel[0] > 64));
-        atlas.invalidate();
-        atlas.upload_if_dirty(&gl);
-        assert!(partial == read_text(&atlas), "strided upload differs from full atlas");
+        check_upload(LcdMode::Grayscale)?.destroy(&gl);
+        let mut atlas = check_upload(LcdMode::LcdHorizontal)?;
 
         for rows in [1, 36] {
             let mut samples = Vec::new();

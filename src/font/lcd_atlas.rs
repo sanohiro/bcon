@@ -1,7 +1,4 @@
-//! LCD subpixel rendering glyph atlas
-//!
-//! Uses FreeType for LCD subpixel rendering.
-//! Used separately from the normal grayscale atlas.
+//! FreeType glyph atlas for grayscale and LCD subpixel rendering.
 
 use anyhow::{anyhow, Result};
 use glow::HasContext;
@@ -172,7 +169,7 @@ pub struct LcdGlyphAtlas {
     cursor_y: u32,
     row_height: u32,
 
-    // CPU-side texture data (RGB8)
+    // CPU-side texture data (R8 for grayscale, RGB8 for LCD)
     atlas_data: Vec<u8>,
     damage: super::AtlasDamage,
 
@@ -210,23 +207,12 @@ impl LcdGlyphAtlas {
             ascent, cell_width, cell_height
         );
 
-        // Atlas size (RGB8 uses 3x memory)
+        // Atlas size
         let atlas_width = ATLAS_SIDE;
         let atlas_height = ATLAS_SIDE;
 
-        // RGB8 format (3 bytes per pixel)
-        let mut atlas_data = vec![0u8; (atlas_width * 2 * 3) as usize];
-
-        // White pixel for rectangle drawing (2x2)
-        let aw = atlas_width as usize;
-        for y in 0..2 {
-            for x in 0..2 {
-                let idx = (y * aw + x) * 3;
-                atlas_data[idx] = 255; // R
-                atlas_data[idx + 1] = 255; // G
-                atlas_data[idx + 2] = 255; // B
-            }
-        }
+        let format = AtlasFormat::new(lcd_mode);
+        let mut atlas_data = format.empty(atlas_width);
         let solid_uv = (0.5 / atlas_width as f32, 0.5 / atlas_height as f32);
 
         let mut glyphs = HashMap::new();
@@ -265,22 +251,7 @@ impl LcdGlyphAtlas {
                 let x0 = cursor_x;
                 let y0 = cursor_y;
 
-                let required = ((y0 + bh) * atlas_width * 3) as usize;
-                if required > atlas_data.len() {
-                    atlas_data.resize(required, 0);
-                }
-                // Copy RGB bitmap
-                for y in 0..bh {
-                    for x in 0..bw {
-                        let pixel_idx = (y * bw + x) as usize;
-                        let dst_idx = (((y0 + y) * atlas_width + (x0 + x)) * 3) as usize;
-                        if let Some(rgb) = glyph_pixel_rgb(&ft_glyph.bitmap, pixel_idx, lcd_mode) {
-                            if dst_idx + 2 < atlas_data.len() {
-                                atlas_data[dst_idx..dst_idx + 3].copy_from_slice(&rgb);
-                            }
-                        }
-                    }
-                }
+                format.write(&mut atlas_data, atlas_width, [x0, y0, bw, bh], &ft_glyph.bitmap);
 
                 glyphs.insert(
                     ch,
@@ -300,7 +271,7 @@ impl LcdGlyphAtlas {
         }
 
         crate::latency::startup_mark("ascii_glyphs");
-        let (texture, texture_rows) = Self::create_texture(gl, atlas_width, atlas_height, &atlas_data)?;
+        let (texture, texture_rows) = Self::create_texture(gl, atlas_width, atlas_height, format, &atlas_data)?;
 
         info!(
             "LCD glyph atlas generated: {}x{}, {} glyphs (subpixel_positioning={})",
@@ -510,22 +481,9 @@ impl LcdGlyphAtlas {
 
         let x0 = self.cursor_x;
         let y0 = self.cursor_y;
-        let required = ((y0 + bh) * self.atlas_width * 3) as usize;
-        if required > self.atlas_data.len() {
-            self.atlas_data.resize(required, 0);
-        }
-
-        for y in 0..bh {
-            for x in 0..bw {
-                let pixel_idx = (y * bw + x) as usize;
-                let dst_idx = (((y0 + y) * self.atlas_width + (x0 + x)) * 3) as usize;
-                if let Some(rgb) = glyph_pixel_rgb(&glyph.bitmap, pixel_idx, self.lcd_mode) {
-                    if dst_idx + 2 < self.atlas_data.len() {
-                        self.atlas_data[dst_idx..dst_idx + 3].copy_from_slice(&rgb);
-                    }
-                }
-            }
-        }
+        AtlasFormat::new(self.lcd_mode).write(
+            &mut self.atlas_data, self.atlas_width, [x0, y0, bw, bh], &glyph.bitmap,
+        );
 
         self.cursor_x += bw + pad;
         self.row_height = self.row_height.max(bh);
@@ -544,20 +502,21 @@ impl LcdGlyphAtlas {
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
         if self.damage.rows.is_empty() { return; }
+        let format = AtlasFormat::new(self.lcd_mode);
         let mut damage = std::mem::take(&mut self.damage);
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if damage.rows.end > self.texture_rows {
                 self.texture_rows = super::texture_rows(damage.rows.end, self.atlas_height);
                 gl.tex_image_2d(
-                    glow::TEXTURE_2D, 0, glow::RGB8 as i32, self.atlas_width as i32,
-                    self.texture_rows as i32, 0, glow::RGB, glow::UNSIGNED_BYTE, None,
+                    glow::TEXTURE_2D, 0, format.internal as i32, self.atlas_width as i32,
+                    self.texture_rows as i32, 0, format.external, glow::UNSIGNED_BYTE, None,
                 );
                 // Redefining the texture discards every previous shelf.
                 damage.rows.start = 0;
                 damage.cols = 0..self.atlas_width;
             }
-            damage.upload(gl, self.atlas_width, glow::RGB, &self.atlas_data);
+            damage.upload(gl, self.atlas_width, format.external, &self.atlas_data);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
 
@@ -1004,41 +963,46 @@ impl LcdGlyphAtlas {
     /// Recreate the texture from populated CPU shelves after EGL context loss.
     pub fn restore_texture(&mut self, gl: &glow::Context) -> Result<()> {
         (self.texture, self.texture_rows) =
-            Self::create_texture(gl, self.atlas_width, self.atlas_height, &self.atlas_data)?;
+            Self::create_texture(gl, self.atlas_width, self.atlas_height, AtlasFormat::new(self.lcd_mode), &self.atlas_data)?;
         self.damage = Default::default();
         Ok(())
     }
 
     fn create_texture(gl: &glow::Context, atlas_width: u32, atlas_height: u32,
-                      atlas_data: &[u8]) -> Result<(glow::Texture, u32)> {
+                      format: AtlasFormat, atlas_data: &[u8]) -> Result<(glow::Texture, u32)> {
         // A failed shelf wrap can leave the cursor beyond the last populated row.
-        let rows = (atlas_data.len() / (atlas_width as usize * 3)) as u32;
+        let rows = (atlas_data.len() / (atlas_width as usize * format.channels)) as u32;
         let texture_rows = super::texture_rows(rows, atlas_height);
 
-        // Create OpenGL texture (RGB8)
+        // Create OpenGL texture
         let texture = unsafe {
             let tex = gl
                 .create_texture()
                 .map_err(|e| anyhow!("Failed to create texture: {}", e))?;
 
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            // Replicate coverage for shaders that sample all three LCD channels.
+            if format.external == glow::RED {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_G, glow::RED as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_B, glow::RED as i32);
+            }
 
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGB8 as i32,
+                format.internal as i32,
                 atlas_width as i32,
                 texture_rows as i32,
                 0,
-                glow::RGB,
+                format.external,
                 glow::UNSIGNED_BYTE,
                 None,
             );
             // Only packed shelves and the solid-color texel are sampled (NEAREST).
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
-                glow::RGB, glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(&atlas_data[..(rows * atlas_width * 3) as usize]),
+                format.external, glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(atlas_data),
             );
 
             // LCD subpixel uses NEAREST for accurate sampling
@@ -1072,9 +1036,10 @@ impl LcdGlyphAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
+        let stride = self.atlas_width as usize * AtlasFormat::new(self.lcd_mode).channels;
         self.damage = super::AtlasDamage {
             cols: 0..self.atlas_width,
-            rows: 0..(self.atlas_data.len() / (self.atlas_width as usize * 3)) as u32,
+            rows: 0..(self.atlas_data.len() / stride) as u32,
         };
     }
 
@@ -1102,18 +1067,7 @@ impl LcdGlyphAtlas {
         self.italic_phased_glyphs.clear();
         self.bold_italic_glyphs.clear();
         self.bold_italic_phased_glyphs.clear();
-        self.atlas_data = vec![0; self.atlas_width as usize * 2 * 3];
-
-        // Replace white pixel
-        let aw = self.atlas_width as usize;
-        for y in 0..2 {
-            for x in 0..2 {
-                let idx = (y * aw + x) * 3;
-                self.atlas_data[idx] = 255;
-                self.atlas_data[idx + 1] = 255;
-                self.atlas_data[idx + 2] = 255;
-            }
-        }
+        self.atlas_data = AtlasFormat::new(self.lcd_mode).empty(self.atlas_width);
 
         // Reset packing cursor
         self.cursor_x = 4;
@@ -1175,15 +1129,44 @@ impl LcdGlyphAtlas {
     }
 }
 
-// The GPU atlas always uses RGB8, while FreeType grayscale glyphs contain R8.
-fn glyph_pixel_rgb(bitmap: &[u8], pixel: usize, mode: LcdMode) -> Option<[u8; 3]> {
-    if mode == LcdMode::Grayscale {
-        bitmap.get(pixel).map(|&coverage| [coverage; 3])
-    } else {
-        let start = pixel * 3;
-        bitmap
-            .get(start..start + 3)
-            .map(|rgb| [rgb[0], rgb[1], rgb[2]])
+#[derive(Clone, Copy)]
+struct AtlasFormat {
+    channels: usize,
+    internal: u32,
+    external: u32,
+}
+
+impl AtlasFormat {
+    fn new(mode: LcdMode) -> Self {
+        if mode == LcdMode::Grayscale {
+            Self { channels: 1, internal: glow::R8, external: glow::RED }
+        } else {
+            Self { channels: 3, internal: glow::RGB8, external: glow::RGB }
+        }
+    }
+
+    fn empty(self, width: u32) -> Vec<u8> {
+        let stride = width as usize * self.channels;
+        let mut pixels = vec![0; 2 * stride];
+        // Reserve a solid 2x2 block for rectangle drawing.
+        for row in pixels.chunks_exact_mut(stride) {
+            row[..2 * self.channels].fill(255);
+        }
+        pixels
+    }
+
+    fn write(self, data: &mut Vec<u8>, width: u32, rect: [u32; 4], bitmap: &[u8]) {
+        let [x, y, w, h] = rect.map(|v| v as usize);
+        let stride = width as usize * self.channels;
+        let bytes = w * self.channels;
+        let required = (y + h) * stride;
+        if data.len() < required {
+            data.resize(required, 0);
+        }
+        for (row, src) in bitmap.chunks_exact(bytes).take(h).enumerate() {
+            let start = (y + row) * stride + x * self.channels;
+            data[start..start + bytes].copy_from_slice(src);
+        }
     }
 }
 
@@ -1247,18 +1230,21 @@ mod tests {
     }
 
     #[test]
-    fn grayscale_glyph_pixels_expand_without_color_or_truncation() {
-        let coverage = [0, 64, 128, 255];
-        let rgb: Vec<u8> = (0..coverage.len())
-            .flat_map(|pixel| glyph_pixel_rgb(&coverage, pixel, LcdMode::Grayscale).unwrap())
-            .collect();
-        assert_eq!(rgb, [0, 0, 0, 64, 64, 64, 128, 128, 128, 255, 255, 255]);
-        assert_eq!(glyph_pixel_rgb(&coverage, 4, LcdMode::Grayscale), None);
-        for mode in [LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
-            assert_eq!(
-                glyph_pixel_rgb(&[10, 20, 30, 40, 50, 60], 1, mode),
-                Some([40, 50, 60])
-            );
+    fn atlas_preserves_coverage_and_lcd_channels_across_shelves() {
+        for (mode, channels) in [
+            (LcdMode::Grayscale, 1),
+            (LcdMode::LcdHorizontal, 3),
+            (LcdMode::LcdVertical, 3),
+        ] {
+            let format = AtlasFormat::new(mode);
+            let mut data = format.empty(4);
+            let bitmap: Vec<_> = (0..4 * channels as u8).collect();
+            format.write(&mut data, 4, [2, 1, 2, 2], &bitmap);
+            assert_eq!(data.len(), 12 * channels);
+            assert_eq!(&data[4 * channels..6 * channels], vec![255; 2 * channels]);
+            assert_eq!(&data[6 * channels..8 * channels], &bitmap[..2 * channels]);
+            assert_eq!(&data[8 * channels..10 * channels], vec![0; 2 * channels]);
+            assert_eq!(&data[10 * channels..], &bitmap[2 * channels..]);
         }
     }
 }

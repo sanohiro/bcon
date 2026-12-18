@@ -55,9 +55,14 @@ impl AtlasDamage {
     fn upload(self, gl: &glow::Context, width: u32, format: u32, data: &[u8]) {
         use glow::HasContext;
         if self.rows.is_empty() { return; }
-        let channels = if format == glow::RGB { 3 } else { 4 };
+        let channels = match format {
+            glow::RED => 1,
+            glow::RGB => 3,
+            glow::RGBA => 4,
+            _ => unreachable!("invalid glyph texture format"),
+        };
         let offset = ((self.rows.start * width + self.cols.start) * channels) as usize;
-        // Both atlas formats have a four-byte aligned full stride. GLES
+        // All atlas formats have a four-byte aligned full stride. GLES
         // row length is in pixels. Restore the default before image uploads.
         let strided = self.cols.len() != width as usize;
         unsafe {

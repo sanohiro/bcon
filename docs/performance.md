@@ -6,6 +6,47 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Grayscale glyph storage on December 19, 2026
+
+The default grayscale atlas keeps one coverage byte per texel on the CPU
+and uses R8 on GLES. Texture swizzles replicate red into green and blue.
+LCD modes retain RGB8 and color emoji use their own atlas. A full 2048²
+grayscale atlas now contains 4 MiB of pixel data per copy, down from
+12 MiB. Actual allocation depends on populated rows and driver storage.
+
+We compared release builds on Debian KVM, WSL2, llvmpipe, 1024×768.
+The startup harness alternated builds with warm caches, a USB tablet,
+`BCON_STARTUP_TIMING=1` and `--echo-delay-ms 0`. Excluding round zero,
+the medians over 12 pairs were as follows.
+
+| Measurement | RGB8 | R8 |
+| --- | ---: | ---: |
+| ASCII preload through atlas creation (µs) | 670.5 | 436.0 |
+| First visible marker (ms) | 113.65 | 112.70 |
+| First key to visible echo (ms) | 14.45 | 14.43 |
+| RSS after echo (KiB) | 118,210 | 117,600 |
+
+RSS fell in every pair. First visibility improved in six pairs and echo
+in seven. Neither shows a consistent end-to-end speedup. In a separate
+eight-pair memory check we appended 32 rows of 40 consecutive characters
+starting at U+4E00 to the worker's ready string, positioning each row at
+column 1 of lines 2–33. Median RSS fell from 129,818 to 125,718 KiB
+with lower RSS in all eight pairs. The saved frames matched pixel for
+pixel for both fixtures.
+
+One bcon-only comparison measured key, typing and click medians of
+11.73/13.24/14.21 ms before and 11.87/13.38/13.29 ms after. Listing
+took 56.38/56.51 ms and the 10,000-line burst took 18.39/17.46 ms.
+RSS after mixed output rose from 154,940 to 157,328 KiB in that run.
+Repeating only mixed output three times per process in reverse then
+forward order gave final RSS of 150,200 and 150,456 KiB for RGB8 and
+150,768 and 150,028 KiB for R8. There was no consistent saving for
+this workload.
+
+The surfaceless test compared partial uploads with full restores on
+llvmpipe and WSL D3D12 (RTX 4070 Ti). It also checked that grayscale
+text on black produced equal red, green and blue values.
+
 ## Yazi previews and Kitty placement
 
 On December 17, 2026, Debian KVM on WSL2 ran the release build on
