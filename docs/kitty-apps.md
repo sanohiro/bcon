@@ -18,6 +18,8 @@ If your app uses terminal names, please recognize `TERM_PROGRAM=bcon` or `bcon <
 In a Debian KVM guest, we checked both the decoder log and screen pixels.
 Multiplexers can change detection and transport.
 
+Each screenshot shows Kitty Graphics in bcon. Click to view at full size. Aurora footage and stills come from [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/).
+
 [Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
 
 Shared memory (SHM) requires the application and bcon to share access to the same memory objects. Use inline transfer over SSH. File transfer and shared memory are separate modes.
@@ -30,6 +32,8 @@ Shared memory (SHM) requires the application and bcon to share access to the sam
 chafa -f kitty photo.png
 ```
 
+<a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
+
 ## timg
 
 [timg](https://github.com/hzeller/timg/blob/a401484/src/term-query.cc#L236-L342) 1.6.0 checks terminal names and XTVERSION before testing for Sixel. To select Kitty, run the following command.
@@ -38,6 +42,8 @@ chafa -f kitty photo.png
 timg -p kitty photo.jpg
 ```
 
+<a href="../demo/kitty/timg.png"><img src="../demo/kitty/timg.png" width="400" alt="timg showing Earth and the aurora from orbit"></a>
+
 ## casty
 
 [casty](https://github.com/sanohiro/casty) 1.5.0 recognizes bcon for local file transfer. We tested automatic transfer and forced inline PNG.
@@ -45,6 +51,8 @@ timg -p kitty photo.jpg
 ```sh
 casty https://example.com
 ```
+
+<a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
 
 ## mpv
 
@@ -62,6 +70,8 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 
 If mpv 0.40.0 skips frames due to [shared memory name reuse](performance.md#who-removes-the-shared-memory-name), use direct transfer.
 
+<a href="../demo/mpv.png"><img src="../demo/mpv.png" width="400" alt="mpv playing aurora footage from the ISS"></a>
+
 ## desktui
 
 Use shared memory between desktui 0.4.0 and bcon on the same machine. Substitute your VNC address and password file.
@@ -69,6 +79,8 @@ Use shared memory between desktui 0.4.0 and bcon on the same machine. Substitute
 ```sh
 desktui --transfer shm --password-file .vpass 127.0.0.1:4
 ```
+
+<a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui showing a terminal and clock on a VNC desktop"></a>
 
 ## fzf
 
@@ -87,6 +99,8 @@ Use inline transfer over SSH.
 printf '%s\n' ./*.png | fzf --layout=reverse --preview \
   'kitten icat --clear --transfer-mode=stream --stdin=no --place="${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES}@0x0" {}'
 ```
+
+<a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf previewing a selected waveform on the right"></a>
 
 ## presenterm
 
@@ -116,6 +130,8 @@ Inline transfer for SSH
 presenterm --image-protocol kitty-remote slides.md
 ```
 
+<a href="../demo/kitty/presenterm.png"><img src="../demo/kitty/presenterm.png" width="400" alt="presenterm showing a slide about the southern lights"></a>
+
 ## rmpc
 
 Place `cover.png` next to a track in MPD's library and start [rmpc](https://github.com/mierak/rmpc) during playback. We checked cover art during playback and after stopping.
@@ -129,6 +145,8 @@ For a local MPD server on port 16600
 ```sh
 MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 ```
+
+<a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="Album artwork beside the rmpc play queue"></a>
 
 ## terminal-code
 
@@ -168,6 +186,8 @@ tode example.py
 # tode --shutdown
 ```
 
+<a href="../demo/terminal-code.png"><img src="../demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code"></a>
+
 ## Yazi
 
 [Yazi 26.9.1](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) normally selects Sixel in bcon. We tested both Kitty drivers using temporary overrides in test VMs. [Measurements](performance.md#yazi-previews-and-kitty-placement)
@@ -198,7 +218,7 @@ Older bcon builds may shrink previews to one cell. This experimental
 also affects child shells and editors. The ID is fictitious. Never export it globally.
 Start Yazi without the override to return to normal detection.
 
-This wider preview pane shows a frame from [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) using Kitty Graphics.
+The screenshot uses a wider preview pane.
 
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
 
@@ -268,6 +288,8 @@ We also tested inline transfer for SSH locally.
 kitten icat --transfer-mode=stream photo.png
 ```
 
+<a href="../demo/kitty/icat.png"><img src="../demo/kitty/icat.png" width="400" alt="kitten icat displaying a wireframe plot"></a>
+
 ### ranger
 
 For [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb), install Pillow and add these settings to `~/.config/ranger/rc.conf`. Debian 1.9.4-2 requires kitty in `TERM` and rejects bcon.
@@ -277,6 +299,8 @@ set preview_images true
 set preview_images_method kitty
 ```
 
+<a href="../demo/kitty/ranger.png"><img src="../demo/kitty/ranger.png" width="400" alt="ranger showing an aurora preview beside the file list"></a>
+
 ### image.nvim
 
 We tested with ImageMagick and the plugin’s rendering API.
@@ -284,6 +308,8 @@ We tested with ImageMagick and the plugin’s rendering API.
 ```lua
 require("image").setup({ backend = "kitty", processor = "magick_cli" })
 ```
+
+<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim rendering a plot inside a Markdown buffer"></a>
 
 ### snacks.nvim
 
@@ -293,6 +319,8 @@ Add this field to the plugin settings and open a PNG.
 image = { enabled = true, force = true },
 ```
 
+<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="An aurora image opened in Neovim with snacks.nvim"></a>
+
 ### Überzug++
 
 Start the layer and send an image add command from the calling application.
@@ -300,6 +328,8 @@ Start the layer and send an image add command from the calling application.
 ```sh
 ueberzug layer -o kitty
 ```
+
+<a href="../demo/kitty/ueberzug.png"><img src="../demo/kitty/ueberzug.png" width="400" alt="Überzug++ displaying overlapping colored curves"></a>
 
 ### Neofetch
 
@@ -309,10 +339,21 @@ Install the kitty tools first.
 neofetch --kitty "$PWD/logo.png" --config none
 ```
 
+<a href="../demo/kitty/neofetch.png"><img src="../demo/kitty/neofetch.png" width="400" alt="Neofetch showing system information and a custom logo"></a>
+
 ## Library selection
 
-- The ratatui-image 13.0.0-rc.2 CLI automatically picked Kitty shared memory.
-- Viu 1.7.0 preferred Sixel. A diagnostic build with viuer's `use_sixel` disabled displayed Kitty images. Stock Viu has no such switch.
+### ratatui-image
+
+The ratatui-image 13.0.0-rc.2 CLI automatically picked Kitty shared memory.
+
+<a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="The ratatui-image CLI showing a plot and the detected Kitty protocol"></a>
+
+### Viu (diagnostic build)
+
+Viu 1.7.0 preferred Sixel. A diagnostic build with viuer's `use_sixel` disabled displayed Kitty images. Stock Viu has no such switch.
+
+<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Waveforms displayed by a diagnostic build of Viu"></a>
 
 ### textual-image 0.14.4
 
@@ -325,6 +366,8 @@ from textual_image.renderable.tgp import Image
 print(Image("photo.png"))
 ```
 
+<a href="../demo/kitty/textual-image.png"><img src="../demo/kitty/textual-image.png" width="400" alt="Color waveforms rendered by textual-image"></a>
+
 ### term-image 0.7.2
 
 The library checks terminal identity after probing. Limit this override to bcon because it bypasses those checks.
@@ -335,6 +378,8 @@ from term_image.image import KittyImage
 KittyImage.forced_support = True
 KittyImage.from_file("photo.png").draw()
 ```
+
+<a href="../demo/kitty/term-image.png"><img src="../demo/kitty/term-image.png" width="400" alt="Intersecting waves rendered by term-image"></a>
 
 ## Troubleshooting
 

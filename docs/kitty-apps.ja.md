@@ -18,6 +18,8 @@ Kitty Graphics 対応アプリを開発されている方へ。bcon でも画像
 
 Debian の KVM ゲストで、bcon のログと実際の画面を確認しました。
 
+各画像は bcon 上で Kitty Graphics を使って表示した画面です。クリックすると原寸で開きます。オーロラの映像と静止画は [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) を使用しました。
+
 [Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
 
 共有メモリ（SHM）はアプリと bcon が同じ共有メモリにアクセスできる場合に使えます。SSH 先からは直接転送を使ってください。ファイル転送と共有メモリ転送は別の方式です。
@@ -30,6 +32,8 @@ Chafa 1.14.5 で Kitty Graphics を指定します。Sixel を使う場合は `-
 chafa -f kitty photo.png
 ```
 
+<a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
+
 ## timg
 
 timg 1.6.0 で自動判定が文字ブロック表示になる場合は、Kitty Graphics を指定します。
@@ -38,6 +42,8 @@ timg 1.6.0 で自動判定が文字ブロック表示になる場合は、Kitty 
 timg -p kitty photo.jpg
 ```
 
+<a href="../demo/kitty/timg.png"><img src="../demo/kitty/timg.png" width="400" alt="timg で宇宙から見た地球とオーロラを表示"></a>
+
 ## casty
 
 casty 1.5.0 は自動で Kitty Graphics を使います。[インストール方法](../README.ja.md#bcon-で-web-を見る)
@@ -45,6 +51,8 @@ casty 1.5.0 は自動で Kitty Graphics を使います。[インストール方
 ```sh
 casty https://example.com
 ```
+
+<a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
 
 ## mpv
 
@@ -62,6 +70,8 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 
 mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
 
+<a href="../demo/mpv.png"><img src="../demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
+
 ## desktui
 
 ローカルの bcon と desktui 0.4.0 の間で共有メモリを使います。接続先とパスワードファイルは環境に合わせてください。
@@ -69,6 +79,8 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who
 ```sh
 desktui --transfer shm --password-file .vpass 127.0.0.1:4
 ```
+
+<a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui で VNC 接続先の端末と時計を表示"></a>
 
 ## fzf
 
@@ -87,6 +99,8 @@ SSH 経由では直接転送を使います。
 printf '%s\n' ./*.png | fzf --layout=reverse --preview \
   'kitten icat --clear --transfer-mode=stream --stdin=no --place="${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES}@0x0" {}'
 ```
+
+<a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf で選択した波形の画像を右側にプレビュー"></a>
 
 ## presenterm
 
@@ -116,6 +130,8 @@ presenterm --image-protocol kitty-local slides.md
 presenterm --image-protocol kitty-remote slides.md
 ```
 
+<a href="../demo/kitty/presenterm.png"><img src="../demo/kitty/presenterm.png" width="400" alt="presenterm で南極のオーロラのスライドを表示"></a>
+
 ## rmpc
 
 曲と同じディレクトリに `cover.png` を置き、MPD で再生中に [rmpc](https://github.com/mierak/rmpc) を起動します。再生中と停止後のジャケット表示を確認しました。
@@ -129,6 +145,8 @@ rmpc
 ```sh
 MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 ```
+
+<a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="rmpc の再生キューとアルバムのジャケット"></a>
 
 ## terminal-code
 
@@ -168,6 +186,8 @@ tode example.py
 # tode --shutdown
 ```
 
+<a href="../demo/terminal-code.png"><img src="../demo/terminal-code.png" width="400" alt="terminal-code で Python ファイルを編集"></a>
+
 ## Yazi
 
 Yazi 26.9.1 は [端末名と対応機能](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) から表示方式を選びます。
@@ -198,7 +218,7 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 `1` は実際の kitty ウィンドウ ID ではありません。Yazi から開くエディタやシェルにも引き継がれるため、シェル全体には export しないでください。
 通常の起動方法で元の判定に戻ります。[連続切り替えの実測結果（英語）](performance.md#yazi-previews-and-kitty-placement)
 
-プレビュー欄を広げ、Kitty Graphics で [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) の静止画を表示した例です。
+画面例ではプレビュー欄を広げています。
 
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi で国際宇宙ステーションから見たオーロラの静止画をプレビュー"></a>
 
@@ -268,6 +288,8 @@ SSH 向けの直接転送もローカルで確認しました。
 kitten icat --transfer-mode=stream photo.png
 ```
 
+<a href="../demo/kitty/icat.png"><img src="../demo/kitty/icat.png" width="400" alt="kitten icat で立体グラフを表示"></a>
+
 ### ranger
 
 [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb) では Pillow を用意し、`~/.config/ranger/rc.conf` に次の設定を追加します。Debian の 1.9.4-2 は `TERM` に kitty がないと表示を拒否します。
@@ -277,6 +299,8 @@ set preview_images true
 set preview_images_method kitty
 ```
 
+<a href="../demo/kitty/ranger.png"><img src="../demo/kitty/ranger.png" width="400" alt="ranger のファイル一覧とオーロラのプレビュー"></a>
+
 ### image.nvim
 
 ImageMagick とプラグインの描画 API で確認しました。
@@ -284,6 +308,8 @@ ImageMagick とプラグインの描画 API で確認しました。
 ```lua
 require("image").setup({ backend = "kitty", processor = "magick_cli" })
 ```
+
+<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim で Markdown の本文にグラフを表示"></a>
 
 ### snacks.nvim
 
@@ -293,6 +319,8 @@ require("image").setup({ backend = "kitty", processor = "magick_cli" })
 image = { enabled = true, force = true },
 ```
 
+<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="snacks.nvim でオーロラの画像を開いた画面"></a>
+
 ### Überzug++
 
 レイヤーを起動し、呼び出し側から画像の追加命令を送ります。
@@ -300,6 +328,8 @@ image = { enabled = true, force = true },
 ```sh
 ueberzug layer -o kitty
 ```
+
+<a href="../demo/kitty/ueberzug.png"><img src="../demo/kitty/ueberzug.png" width="400" alt="Überzug++ で色付きの曲線を重ねて表示"></a>
 
 ### Neofetch
 
@@ -309,13 +339,24 @@ kitty のツールが必要です。
 neofetch --kitty "$PWD/logo.png" --config none
 ```
 
+<a href="../demo/kitty/neofetch.png"><img src="../demo/kitty/neofetch.png" width="400" alt="Neofetch のシステム情報とカスタムロゴ"></a>
+
 ## 自動判定とライブラリ
 
 bcon は Kitty の画像 ID 付き問い合わせに先に返答し、その後に届く DA1（端末属性の問い合わせ）では Sixel 対応も伝えます。
 両方使えるときの優先順位はアプリが決めます。端末名の偽装や Sixel の無効化は不要です。
 
-- ratatui-image 13.0.0-rc.2 の CLI は自動判定で Kitty の共有メモリ転送を選択しました。
-- Viu 1.7.0 は Sixel を優先しました。検証用に viuer の `use_sixel` を無効にしたビルドで Kitty の表示も確認しました。通常版のオプションではありません。
+### ratatui-image
+
+ratatui-image 13.0.0-rc.2 の CLI は自動判定で Kitty の共有メモリ転送を選択しました。
+
+<a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="ratatui-image の CLI で曲線の画像と Kitty の判定結果を表示"></a>
+
+### Viu（検証用ビルド）
+
+Viu 1.7.0 は Sixel を優先しました。検証用に viuer の `use_sixel` を無効にしたビルドで Kitty の表示も確認しました。通常版のオプションではありません。
+
+<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Viu の検証用ビルドで波形の画像を表示"></a>
 
 ### textual-image 0.14.4
 
@@ -328,6 +369,8 @@ from textual_image.renderable.tgp import Image
 print(Image("photo.png"))
 ```
 
+<a href="../demo/kitty/textual-image.png"><img src="../demo/kitty/textual-image.png" width="400" alt="textual-image でカラーの波形を表示"></a>
+
 ### term-image 0.7.2
 
 問い合わせ後に端末名も確認します。次の指定は対応確認を省くため、bcon 内に限定してください。
@@ -338,6 +381,8 @@ from term_image.image import KittyImage
 KittyImage.forced_support = True
 KittyImage.from_file("photo.png").draw()
 ```
+
+<a href="../demo/kitty/term-image.png"><img src="../demo/kitty/term-image.png" width="400" alt="term-image で複数の波が交差するグラフを表示"></a>
 
 ## 画像が出ないとき
 
