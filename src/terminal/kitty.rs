@@ -38,6 +38,9 @@
 //! ## Reference
 //! - <https://sw.kovidgoyal.net/kitty/graphics-protocol/>
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod rgb;
+
 use super::session_image::Source;
 use log::{trace, warn};
 
@@ -357,6 +360,24 @@ impl StreamingRgb {
         (self.consumed / 3 * 4).min(self.limit)
     }
 
+    /// Recycled frames have space for the full image. Decode into the
+    /// unwritten tail, advancing only after validating every Base64 byte.
+    /// On fallback absorb overwrites this space and finish truncates it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn decode_into_spare(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 128 || bytes.len() % rgb::BLOCK != 0 || !rgb::available() {
+            return false;
+        }
+        let start = self.written();
+        let Some(dst) = self.rgba.get_mut(start..start + bytes.len()) else { return false };
+        // SAFETY: the CPU feature is available and both slices hold complete blocks.
+        if !unsafe { rgb::decode_rgb(dst, bytes) } {
+            return false;
+        }
+        self.consumed += bytes.len() / 4 * 3;
+        true
+    }
+
     fn absorb(&mut self, bytes: &mut Vec<u8>) {
         let complete = bytes.len() / 3 * 3;
         let start = self.written();
@@ -446,6 +467,16 @@ impl KittyDecoder {
         if bytes.len() % 4 != 0 || upper > room {
             return false;
         }
+        // A partial pixel needs the general decoder. Charge both decoding
+        // and expansion to Decode when the operations are fused.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if self.payload_buffer.is_empty() {
+            if let Some(rgb) = &mut self.rgb {
+                if crate::latency::video(crate::latency::VideoStage::Decode, || rgb.decode_into_spare(bytes)) {
+                    return true;
+                }
+            }
+        }
         // Reserve geometrically before decode_append to avoid growing per chunk.
         self.payload_buffer.reserve(upper);
         crate::latency::video(crate::latency::VideoStage::Decode, || {
@@ -454,6 +485,7 @@ impl KittyDecoder {
     }
 
     fn convert_rgb(&mut self) {
+        if self.payload_buffer.is_empty() { return; }
         if let Some(rgb) = &mut self.rgb {
             crate::latency::video(crate::latency::VideoStage::Convert, || rgb.absorb(&mut self.payload_buffer));
         }
@@ -1635,6 +1667,59 @@ mod tests {
             assert!(d.process(bytes).0);
             assert!(d.discard);
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn recycled_rgb_decodes_without_a_staging_buffer() {
+        if !rgb::available() { return; }
+        let mut d = KittyDecoder::new();
+        let mut spare = vec![0xaa; 4096];
+        assert!(!d.process_with_spare(b"a=T,f=24,s=1024,v=1,m=1;", &mut spare).0);
+        let raw: Vec<u8> = (0..3072).map(|i| (i * 71 + i / 23) as u8).collect();
+        let data = format!("Gm=1;{}\x1b\\", b64_encode(&raw));
+        assert_eq!(d.try_continuation(data.as_bytes()), Some(data.len()));
+        let pixels = d.rgb.as_ref().unwrap();
+        assert_eq!(pixels.consumed, raw.len());
+        for (pixel, rgb) in pixels.rgba.chunks_exact(4).zip(raw.chunks_exact(3)) {
+            assert_eq!(pixel, [rgb[0], rgb[1], rgb[2], 255]);
+        }
+        assert_eq!(d.payload_buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn recycled_rgb_resumes_after_independently_padded_chunks() {
+        let mut d = KittyDecoder::new();
+        let mut spare = vec![0xaa; 96 * 4];
+        assert!(!d.process_with_spare(b"a=T,f=24,s=96,v=1,m=1;", &mut spare).0);
+        let input: Vec<_> = (0..288).map(|i| (i * 53) as u8).collect();
+        // The first block has a full vector of Base64 but ends in padding.
+        // The second starts mid-pixel. Only the last can use fused decoding.
+        for chunk in [&input[..94], &input[94..190], &input[190..192], &input[192..]] {
+            assert!(!d.process(format!("m=1;{}", b64_encode(chunk)).as_bytes()).0);
+        }
+        assert!(d.process(b"m=0;").0);
+        let result = d.finish(1, false, Vec::new(), |_, _, _, _| unreachable!()).unwrap();
+        let KittyDecodeResult::Image(image) = result else { panic!("expected image") };
+        let mut expected = vec![0; 96 * 4];
+        expand_rgb_scalar(&mut expected, &input);
+        assert_eq!(image.data, expected);
+    }
+
+    #[test]
+    fn rejected_rgb_continuation_cannot_publish_tentative_pixels() {
+        let mut d = KittyDecoder::new();
+        let mut spare = vec![0xaa; 4100];
+        assert!(!d.process_with_spare(b"a=T,f=24,s=1025,v=1,m=1;AQID", &mut spare).0);
+        let mut data = format!("Gm=1;{}\x1b\\", "AQID".repeat(1024)).into_bytes();
+        data[4100] = 0x18;
+        assert_eq!(d.try_continuation(&data), None);
+        assert_eq!(d.rgb.as_ref().unwrap().consumed, 3);
+        assert!(d.process(b"m=0;BAUG").0);
+        let result = d.finish(1, false, Vec::new(), |_, _, _, _| unreachable!()).unwrap();
+        let KittyDecodeResult::Image(image) = result else { panic!("expected image") };
+        assert_eq!(&image.data[..8], &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert!(image.data[8..].iter().all(|&x| x == 0));
     }
 
     #[test]

@@ -6,6 +6,85 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Direct RGB decoding with AVX2 and NEON
+
+For uncompressed, chunked Kitty RGB transfers, each group of four
+Base64 characters encodes one three-byte pixel. AVX2 decodes eight pixels per
+block and AArch64 NEON decodes sixteen. Both write RGBA directly, avoiding
+staging the RGB bytes and reading them back during expansion. The
+decoder only uses storage already recycled from a previous frame.
+A first frame still grows as data arrives. The normal decoder handles
+padding, partial pixels, short chunks and CPUs without either extension.
+
+A chunk commits only after its entire alphabet checks out. Rejected
+bytes can touch the unwritten tail, which is overwritten or truncated
+before display. Tests exercise all 256 byte values at every lane,
+compare pixels with scalar expansion, mix independently padded chunks
+and cancel a continuation near the end of the buffer.
+
+The AArch64 Linux build passed `cargo check --tests`. The shared
+alphabet and pixel test ran with NEON enabled under QEMU user
+emulation (Cortex-A53). A native ARM run and timing are pending.
+All performance results below are for x86-64.
+
+On the WSL2 host a release harness replayed 225 chunks per 640×360
+frame. It alternated nine samples of 80 frames per implementation on
+the same generated pixels. The median per-frame decode and expansion
+time fell from 98 to 31 µs. This excludes PTY reads, parsing, drawing
+and display.
+
+We compared release builds against `34a686d` in 1024×768 Debian KVM
+guests on WSL2 with llvmpipe. With `BCON_VIDEO_TIMING=1` we took the
+median of each uploaded frame's decode plus conversion time. Fused
+expansion is charged to decode. The final 300 uploads include the
+padding frames in the 640 px mpv fixture.
+
+| Workload | Decode + convert (µs) | Main thread read (µs) | Result |
+| --- | ---: | ---: | --- |
+| 640×360 direct Kitty during input | 150 → 63 | 4,153 → 4,154 | 60 Hz both |
+| 640 px mpv at 60 fps | 146 → 59 | 3,197 → 3,313 | 240/240 visible both |
+
+The same comparison measured median key, typing and click latencies
+of 12.04/13.50/13.33 ms before and 11.74/13.27/13.20 ms after.
+Listing and burst times went from 56.21/17.20 to 51.32/16.64 ms.
+Initial RSS went from 125,528 to 125,072 KiB and RSS after mixed
+output from 158,144 to 159,604 KiB. These are single runs.
+
+A separate three-cycle comparison with `BCON_LATENCY=1` measured
+median/p95 key-to-marker intervals of 12.88/18.35 ms before and
+13.06/18.69 ms after. Of 300 keys, 28 and 26 respectively exceeded
+16.67 ms. The decoder saves CPU time but the host p95 did not improve.
+
+Changing the PTY read limit was less useful. We compared the default
+64 KiB limit with 8 KiB during a direct RGB stream. In Debian KVM on
+WSL2 the first 300 keys per build gave a host p95 of 18.35 → 14.68 ms.
+Reversing the order for another 400 keys gave 18.75 → 18.59 ms. In
+the second run 40 keys exceeded 16.67 ms with the original reader and
+45 did so with the shorter reads. We dropped the limit change.
+
+A separate guest probe wrote 923,660 bytes in a single write to a raw
+PTY and drained the nonblocking master after the initial ready event.
+Over 38 transfers per limit the median was 3.93 ms for 8 KiB and
+3.93–4.02 ms for 64 KiB. This Python probe includes scheduling and
+copying. It ran without bcon, image decoding or rendering.
+
+### Explicit CPU paths on December 19, 2026
+
+This inventory covers bcon's own runtime dispatch. It excludes
+compiler auto-vectorization and dependency internals.
+
+| Operation | x86-64 | AArch64 | Call site |
+| --- | --- | --- | --- |
+| Direct Base64 RGB to RGBA | AVX2 | NEON | [decode_into_spare](../src/terminal/kitty.rs) |
+| RGB to RGBA expansion | AVX2 or SSSE3 | NEON | [expand_rgb](../src/terminal/kitty.rs) |
+| DRM channel swap and opacity check | AVX2 | NEON | [copy_rows](../src/drm/video.rs) |
+| Ordinary wide UTF-8 | SSSE3 | NEON | [decode_wide](../src/terminal/grid.rs) |
+| Printable ASCII in text and OSC | Portable 8-byte word scan | NEON | [printable_prefix](../src/terminal/grid.rs) |
+
+Every explicit AVX2 operation has a NEON counterpart. Only the ASCII
+scan uses NEON without an explicit x86 SIMD implementation. On x86
+the word scan still processes eight bytes at a time.
+
 ## First draw during input enumeration
 
 While the seat is opening devices, the surfaceless EGL worker now draws

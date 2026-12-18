@@ -252,6 +252,7 @@
 - [ ] 同じゲスト条件でデバイス初期化とフォント探索の所要時間を反復測定する。Kitty 画像送信中のキー応答の p95 は、14.49→18.82ms と18.82→14.24ms で順番を逆にすると差が反転した。試行数を増やしてばらつきの要因を調べる。
   - 2026-12-19 に[機器ごとの初期化とフォント探索](performance.md#tablet-and-keyboard-timing)を再計測。USB タブレットのオープンは中央値55.70 ms、virtio は0.57 ms。機器の列挙とキーマップの準備を並行化し、通常起動で初回表示は112.08 msから110.45 msになった。
   - [USB 入力機器の列挙と初回描画の並行処理](performance.md#first-draw-during-input-enumeration)を実装。llvmpipe で USB タブレットのオープンに約56 msかかる間に文字描画の準備を進める。計測有効時の初回表示は110.46→104.85 ms、通常起動は107.06→105.63 ms。通常起動時の常駐メモリは中央値で66 KiB増えた。
+  - [AVX2 と NEON で非圧縮 RGB を直接 RGBA に復号](performance.md#direct-rgb-decoding-with-avx2-and-neon)。x86-64 ゲストで復号と色変換は150→63 µs、300回の入力の p95 は18.35→18.69 ms。NEON は QEMU 上で共通の復号テストに合格。ARM 実機での動作確認と性能測定は未実施。
   - [Kitty 転送中の入力と処理バイト数](performance.md#bytes-processed-during-kitty-input)を各条件300回計測。640×360 の単色 RGB で p95 は18.90 ms、同じ画像を送信側で事前に zlib 圧縮すると13.98 ms。通常の非圧縮転送では読み取り方法を3通り試したが p95 は改善せず、引き続き課題。
   - [2026-12-19 の試行順と転送頻度の比較](performance.md#input-percentiles-during-image-transfers)。各順序で300回分のキー入力を集計し、Kitty の p95 は18.41 msと18.28 ms、Sixel は13.38 msと13.36 ms。毎秒の転送枚数を入れ替えても差が残った。次は転送量とフレームごとの待ち時間を分けて調べる。
   - [同条件の2組](performance.md#repeated-short-runs)で Kitty 転送中のキー入力の p95 は18.40msと13.83ms。Sixel でも遅い試行があり、引き続き検証する。

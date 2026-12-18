@@ -697,6 +697,9 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   shows medians and p95 in microseconds for frames with an image upload.
   The JSON includes sample counts. Main-thread PTY reads, strict Base64
   decoding and streaming RGB expansion accumulate between submissions.
+  AVX2 and NEON can decode straight into recycled RGBA storage.
+  This work counts towards decode. Compare the per-frame sum of decode
+  and convert when evaluating decoder changes.
   Upload measures GL calls including transfers before rendering. The
   `preupload` count tracks timed replacements during pending display flips.
   This time overlaps upload. Swap includes the buffer lock and
