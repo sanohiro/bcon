@@ -6,25 +6,22 @@ Try these commands in a bcon pane with your own files. You can keep your usual `
 
 [Kitty Graphics protocol specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 
-## For app developers
+[Commands](#commands) · [Neovim plugins](#neovim-plugins) · [Libraries](#libraries) · [Troubleshooting](#troubleshooting) · [For app developers](#for-app-developers)
 
-If your app supports Kitty graphics, we'd love to see it display images automatically in bcon.
+## Commands
 
-We recommend a [Kitty graphics query](https://sw.kovidgoyal.net/kitty/graphics-protocol/#querying-support-and-available-transmission-mediums) (`a=q`) to check support.
-If your app uses terminal names, please recognize `TERM_PROGRAM=bcon` or `bcon <version>` in the XTVERSION response. The default `TERM` is `xterm-256color`.
-
-## Tested in bcon
+bcon supports both Kitty Graphics and Sixel. Images usually display without extra settings, but some apps require you to select Kitty Graphics explicitly.
 
 In a Debian KVM guest, we checked both the decoder log and screen pixels.
 Multiplexers can change detection and transport.
 
 Each screenshot shows Kitty Graphics in bcon. Click to view at full size. Aurora footage and stills come from [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/).
 
-[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch) · [kitten icat](#kitten-icat-0411) · [ranger](#ranger) · [Überzug++](#überzug) · [Neofetch](#neofetch) · [Viu](#viu) · [ratatui-image](#ratatui-image-cli)
 
 Shared memory (SHM) requires the application and bcon to share access to the same memory objects. Use inline transfer over SSH. File transfer and shared memory are separate modes.
 
-## Chafa
+### Chafa
 
 A command-line image viewer for displaying photos and illustrations in the terminal.
 
@@ -36,7 +33,7 @@ chafa -f kitty photo.png
 
 <a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
 
-## timg
+### timg
 
 A terminal viewer for images and videos that can also show several pictures side by side.
 
@@ -48,7 +45,7 @@ timg -p kitty photo.jpg
 
 <a href="../demo/kitty/timg.png"><img src="../demo/kitty/timg.png" width="400" alt="timg showing Earth and the aurora from orbit"></a>
 
-## casty
+### casty
 
 A terminal web browser that uses headless Chrome to render pages with JavaScript and CSS without X11 or Wayland.
 
@@ -60,7 +57,7 @@ casty https://example.com
 
 <a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
 
-## mpv
+### mpv
 
 A media player that can play music and render video directly in the terminal.
 
@@ -80,7 +77,7 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](performance.md#who-
 
 <a href="../demo/mpv.png"><img src="../demo/mpv.png" width="400" alt="mpv playing aurora footage from the ISS"></a>
 
-## desktui
+### desktui
 
 A VNC client for controlling a remote desktop from the terminal.
 
@@ -92,7 +89,7 @@ desktui --transfer shm --password-file .vpass 127.0.0.1:4
 
 <a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui showing a terminal and clock on a VNC desktop"></a>
 
-## fzf
+### fzf
 
 A fuzzy finder that lets you preview files as you narrow down the results.
 
@@ -114,7 +111,7 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 
 <a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf previewing a selected waveform on the right"></a>
 
-## presenterm
+### presenterm
 
 A terminal presentation tool for showing Markdown slides with images.
 
@@ -146,7 +143,7 @@ presenterm --image-protocol kitty-remote slides.md
 
 <a href="../demo/kitty/presenterm.png"><img src="../demo/kitty/presenterm.png" width="400" alt="presenterm showing a slide about the southern lights"></a>
 
-## rmpc
+### rmpc
 
 A music client for Music Player Daemon (MPD) that displays album art alongside the play queue.
 
@@ -164,7 +161,7 @@ MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 
 <a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="Album artwork beside the rmpc play queue"></a>
 
-## terminal-code
+### terminal-code
 
 A tool that brings the VS Code editor into the terminal using code-server.
 
@@ -206,7 +203,7 @@ tode example.py
 
 <a href="../demo/terminal-code.png"><img src="../demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code"></a>
 
-## Yazi
+### Yazi
 
 A terminal file manager that previews images and documents as you move through a directory.
 
@@ -239,7 +236,7 @@ The screenshot uses a wider preview pane.
 
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
 
-## Fastfetch
+### Fastfetch
 
 A system information tool that displays OS and hardware details alongside a custom logo.
 
@@ -250,42 +247,6 @@ fastfetch --kitty-direct "$PWD/logo.png"
 ```
 
 <a href="../demo/fastfetch.png"><img src="../demo/fastfetch.png" width="400" alt="Fastfetch showing a colorful ring beside Debian system information"></a>
-
-## Bash and Zsh aliases
-
-To default to Kitty Graphics under the usual command names in a local bcon shell, add the aliases you want to `~/.bashrc` or `~/.zshrc`. Feel free to rename them.
-
-Choose a local PNG for Fastfetch. The mpv alias uses shared memory. [We observed dropped frames with mpv 0.40.0](performance.md#december-15-2026-console-transfers), so omit `--vo-kitty-use-shm=yes` on that version.
-
-```sh
-if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
-    alias timg='timg -p kitty'
-    alias chafa='chafa -f kitty'
-    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
-    if [ -r "$HOME/Pictures/logo.png" ]; then
-        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
-    fi
-fi
-```
-
-Examples in a new shell
-
-```sh
-timg photo.jpg
-chafa photo.png
-mpv video.mp4
-fastfetch
-```
-
-To bypass an alias for one invocation, prefix the program name with `command`.
-
-```sh
-command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
-```
-
-## More viewers and editors
-
-We verified Kitty decoding and visible pixels in Debian KVM with a single PNG.
 
 ### kitten icat 0.41.1
 
@@ -324,30 +285,6 @@ set preview_images_method kitty
 
 <a href="../demo/kitty/ranger.png"><img src="../demo/kitty/ranger.png" width="400" alt="ranger showing an aurora preview beside the file list"></a>
 
-### image.nvim
-
-A Neovim plugin that displays images inline in documents such as Markdown files.
-
-We tested with ImageMagick and the plugin’s rendering API.
-
-```lua
-require("image").setup({ backend = "kitty", processor = "magick_cli" })
-```
-
-<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim rendering a plot inside a Markdown buffer"></a>
-
-### snacks.nvim
-
-A collection of Neovim utilities that includes an image previewer.
-
-Add this field to the plugin settings and open a PNG.
-
-```lua
-image = { enabled = true, force = true },
-```
-
-<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="An aurora image opened in Neovim with snacks.nvim"></a>
-
 ### Überzug++
 
 A helper that lets file managers and other apps place images at specific positions in the terminal.
@@ -384,13 +321,7 @@ Stock Viu 1.7.0 uses Sixel with this command. The screenshot shows Kitty Graphic
 
 <a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Waveforms displayed by a diagnostic build of Viu"></a>
 
-## Libraries
-
-bcon supports both Kitty Graphics and Sixel. Images usually display without extra settings, but some apps require you to select Kitty Graphics explicitly.
-
-### ratatui-image
-
-An image widget for Ratatui, a Rust framework for terminal interfaces.
+### ratatui-image CLI
 
 The bundled CLI (13.0.0-rc.2) automatically selected Kitty Graphics over shared memory with this command.
 
@@ -399,6 +330,72 @@ ratatui-image photo.png
 ```
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="The ratatui-image CLI showing a plot and the detected Kitty protocol"></a>
+
+### Bash and Zsh aliases
+
+To default to Kitty Graphics under the usual command names in a local bcon shell, add the aliases you want to `~/.bashrc` or `~/.zshrc`. Feel free to rename them.
+
+Choose a local PNG for Fastfetch. The mpv alias uses shared memory. [We observed dropped frames with mpv 0.40.0](performance.md#december-15-2026-console-transfers), so omit `--vo-kitty-use-shm=yes` on that version.
+
+```sh
+if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    alias timg='timg -p kitty'
+    alias chafa='chafa -f kitty'
+    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
+    if [ -r "$HOME/Pictures/logo.png" ]; then
+        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
+    fi
+fi
+```
+
+Examples in a new shell
+
+```sh
+timg photo.jpg
+chafa photo.png
+mpv video.mp4
+fastfetch
+```
+
+To bypass an alias for one invocation, prefix the program name with `command`.
+
+```sh
+command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
+```
+
+## Neovim plugins
+
+### image.nvim
+
+A Neovim plugin that displays images inline in documents such as Markdown files.
+
+We tested with ImageMagick and the plugin’s rendering API.
+
+```lua
+require("image").setup({ backend = "kitty", processor = "magick_cli" })
+```
+
+<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim rendering a plot inside a Markdown buffer"></a>
+
+### snacks.nvim
+
+A collection of Neovim utilities that includes an image previewer.
+
+Add this field to the plugin settings and open a PNG.
+
+```lua
+image = { enabled = true, force = true },
+```
+
+<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="An aurora image opened in Neovim with snacks.nvim"></a>
+
+## Libraries
+
+### ratatui-image
+
+An image widget for Ratatui, a Rust framework for terminal interfaces.
+
+In Rust, use `Picker::from_query_stdio()` to detect the graphics protocol and cell size. [Rust examples](https://github.com/benjajaja/ratatui-image/tree/c3d6142/examples) · [Try the bundled CLI](#ratatui-image-cli)
 
 ### textual-image 0.14.4
 
@@ -442,6 +439,13 @@ Over SSH use inline
 transport. Fastfetch's `--kitty-direct` passes a local path that bcon cannot
 open on a remote machine. For local failures check [permissions](permissions.md).
 If mpv 0.40.0 drops frames, omit `--vo-kitty-use-shm=yes`.
+
+## For app developers
+
+If your app supports Kitty graphics, we'd love to see it display images automatically in bcon.
+
+We recommend a [Kitty graphics query](https://sw.kovidgoyal.net/kitty/graphics-protocol/#querying-support-and-available-transmission-mediums) (`a=q`) to check support.
+If your app uses terminal names, please recognize `TERM_PROGRAM=bcon` or `bcon <version>` in the XTVERSION response. The default `TERM` is `xterm-256color`.
 
 ## Source review
 

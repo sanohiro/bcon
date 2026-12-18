@@ -25,16 +25,7 @@
 | ranger | File manager | [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb) | Configure | `ranger --cmd='set preview_images true' --cmd='set preview_images_method kitty' ~/Pictures` | **Unreleased.** Requires Pillow. |
 | Yazi | File manager | 26.9.1 | Sixel by default | `env KITTY_WINDOW_ID=1 yazi ~/Pictures` | [Experimental](kitty-apps.md#yazi). Affects child processes. Never export globally. |
 | Viu | Image viewer | 1.7.0 (`3a1be37`) | Sixel by default | `viu photo.png` uses Sixel. No Kitty flag. | **Diagnostic build only.** Tested with viuer 0.12.0 and `use_sixel` disabled. |
-
-## Plugins and libraries
-
-| Application | Purpose | Tested version | In bcon | How to use Kitty | Comments |
-| --- | --- | --- | --- | --- | --- |
-| image.nvim | Neovim images | `365e2ac` | Configure | `backend = "kitty", processor = "magick_cli"` | Kitty is the default backend. Tested a PNG via the plugin API and ImageMagick. |
-| snacks.nvim | Neovim previews | `c3c86b1` | Configure | `image = { enabled = true, force = true }` → `nvim photo.png` | Tested a PNG with the terminal check overridden. |
-| ratatui-image | Rust images | 13.0.0-rc.2 (`c3d6142`) | Kitty by default | `ratatui-image photo.png` | **Release candidate.** Selected shared memory. Other callers may differ. |
-| textual-image | Python images | 0.14.4 | Sixel by default | `python3 -c 'from textual_image.renderable.tgp import Image; from rich import print; print(Image("photo.png"))'` | Choose Kitty in Python. The generic `Image` prefers Sixel. |
-| term-image | Python images | 0.7.2 | Force support | `python3 -c 'from term_image.image import KittyImage; KittyImage.forced_support=True; KittyImage.from_file("photo.png").draw()'` | **Experimental.** Bypasses capability checks. Limit to bcon. |
+| ratatui-image CLI | Image viewer | 13.0.0-rc.2 (`c3d6142`) | Kitty by default | `ratatui-image photo.png` | **Release candidate.** Selected shared memory. Other callers may differ. |
 
 ## Additional tests
 
@@ -57,6 +48,21 @@ nvim --clean -c "lua vim.ui.img.set(vim.fn.readblob('photo.png'),{row=3,col=4,wi
 ```
 
 We used a local test session for Pi and a mock API with `--no-daemon` for Codex CLI to check `view_image` results. We did not test external services.
+
+## Neovim plugins
+
+| Application | Purpose | Tested version | In bcon | How to use Kitty | Comments |
+| --- | --- | --- | --- | --- | --- |
+| image.nvim | Neovim images | `365e2ac` | Configure | `backend = "kitty", processor = "magick_cli"` | Kitty is the default backend. Tested a PNG via the plugin API and ImageMagick. |
+| snacks.nvim | Neovim previews | `c3c86b1` | Configure | `image = { enabled = true, force = true }` → `nvim photo.png` | Tested a PNG with the terminal check overridden. |
+
+## Libraries
+
+| Application | Purpose | Tested version | In bcon | How to use Kitty | Comments |
+| --- | --- | --- | --- | --- | --- |
+| ratatui-image | Rust images | 13.0.0-rc.2 (`c3d6142`) | Automatic detection | [Rust usage](kitty-apps.md#ratatui-image) | The application controls protocol selection. |
+| textual-image | Python images | 0.14.4 | Sixel by default | `python3 -c 'from textual_image.renderable.tgp import Image; from rich import print; print(Image("photo.png"))'` | Choose Kitty in Python. The generic `Image` prefers Sixel. |
+| term-image | Python images | 0.7.2 | Force support | `python3 -c 'from term_image.image import KittyImage; KittyImage.forced_support=True; KittyImage.from_file("photo.png").draw()'` | **Experimental.** Bypasses capability checks. Limit to bcon. |
 
 ## Test conditions
 

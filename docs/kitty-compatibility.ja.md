@@ -25,16 +25,7 @@
 | ranger | ファイラー | [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb) | 設定が必要 | `ranger --cmd='set preview_images true' --cmd='set preview_images_method kitty' ~/Pictures` | **未リリース**。要 Pillow。 |
 | Yazi | ファイラー | 26.9.1 | そのまま Sixel | `env KITTY_WINDOW_ID=1 yazi ~/Pictures` | [実験中](kitty-apps.ja.md#yazi)。子プロセスにも影響。常時設定しない。 |
 | Viu | 画像ビューア | 1.7.0 (`3a1be37`) | そのまま Sixel | `viu photo.png` は Sixel。Kitty 指定なし。 | **検証用ビルドのみ**。viuer 0.12.0 の `use_sixel` を無効にして確認。 |
-
-## プラグインとライブラリ
-
-| アプリ | 用途 | 検証版 | bcon での動作 | Kitty で使うには | コメント |
-| --- | --- | --- | --- | --- | --- |
-| image.nvim | Neovim 画像表示 | `365e2ac` | 設定が必要 | `backend = "kitty", processor = "magick_cli"` | Kitty は既定。ImageMagick とプラグイン API で PNG を確認。 |
-| snacks.nvim | Neovim 画像プレビュー | `c3c86b1` | 設定が必要 | `image = { enabled = true, force = true }` → `nvim photo.png` | 端末名の判定を上書きして PNG を確認。 |
-| ratatui-image | Rust 画像表示 | 13.0.0-rc.2 (`c3d6142`) | そのまま Kitty | `ratatui-image photo.png` | **リリース候補版**。共有メモリを選択。利用アプリの実装による。 |
-| textual-image | Python 画像表示 | 0.14.4 | そのまま Sixel | `python3 -c 'from textual_image.renderable.tgp import Image; from rich import print; print(Image("photo.png"))'` | Python で Kitty を明示。通常の `Image` は Sixel 優先。 |
-| term-image | Python 画像表示 | 0.7.2 | 強制指定 | `python3 -c 'from term_image.image import KittyImage; KittyImage.forced_support=True; KittyImage.from_file("photo.png").draw()'` | **実験中**。対応確認を省略するため bcon 内に限定。 |
+| ratatui-image CLI | 画像ビューア | 13.0.0-rc.2 (`c3d6142`) | そのまま Kitty | `ratatui-image photo.png` | **リリース候補版**。共有メモリを選択。利用アプリの実装による。 |
 
 ## 追加の動作検証
 
@@ -57,6 +48,21 @@ nvim --clean -c "lua vim.ui.img.set(vim.fn.readblob('photo.png'),{row=3,col=4,wi
 ```
 
 Pi はローカルのテスト用セッション、Codex CLI は `--no-daemon` とローカルの模擬 API で `view_image` の結果を確認しました。外部サービスへの接続は検証対象外です。
+
+## Neovim プラグイン
+
+| アプリ | 用途 | 検証版 | bcon での動作 | Kitty で使うには | コメント |
+| --- | --- | --- | --- | --- | --- |
+| image.nvim | Neovim 画像表示 | `365e2ac` | 設定が必要 | `backend = "kitty", processor = "magick_cli"` | Kitty は既定。ImageMagick とプラグイン API で PNG を確認。 |
+| snacks.nvim | Neovim 画像プレビュー | `c3c86b1` | 設定が必要 | `image = { enabled = true, force = true }` → `nvim photo.png` | 端末名の判定を上書きして PNG を確認。 |
+
+## ライブラリ
+
+| アプリ | 用途 | 検証版 | bcon での動作 | Kitty で使うには | コメント |
+| --- | --- | --- | --- | --- | --- |
+| ratatui-image | Rust 画像表示 | 13.0.0-rc.2 (`c3d6142`) | 自動判定 | [Rust での使い方](kitty-apps.ja.md#ratatui-image) | 表示方式は呼び出し側の実装による。 |
+| textual-image | Python 画像表示 | 0.14.4 | そのまま Sixel | `python3 -c 'from textual_image.renderable.tgp import Image; from rich import print; print(Image("photo.png"))'` | Python で Kitty を明示。通常の `Image` は Sixel 優先。 |
+| term-image | Python 画像表示 | 0.7.2 | 強制指定 | `python3 -c 'from term_image.image import KittyImage; KittyImage.forced_support=True; KittyImage.from_file("photo.png").draw()'` | **実験中**。対応確認を省略するため bcon 内に限定。 |
 
 ## 検証条件
 

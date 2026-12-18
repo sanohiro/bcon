@@ -7,24 +7,21 @@ bcon 自身が Kitty Graphics に対応しているので、端末名や `TERM` 
 
 [Kitty Graphics のプロトコル仕様（英語）](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 
-## アプリ開発者の方へ
+[コマンド](#コマンド) · [Neovim プラグイン](#neovim-プラグイン) · [ライブラリ](#ライブラリ) · [画像が出ないとき](#画像が出ないとき) · [アプリ開発者の方へ](#アプリ開発者の方へ)
 
-Kitty Graphics 対応アプリを開発されている方へ。bcon でも画像を自動表示できるようにしていただけるとうれしいです。
+## コマンド
 
-対応の確認には [Kitty Graphics の問い合わせ](https://sw.kovidgoyal.net/kitty/graphics-protocol/#querying-support-and-available-transmission-mediums)（`a=q`）をおすすめします。
-端末名で判定する場合は、`TERM_PROGRAM=bcon` または XTVERSION の応答に含まれる `bcon <バージョン>` を使えます。既定の `TERM` は `xterm-256color` です。
-
-## 動作を確認したアプリ
+bcon は Kitty Graphics と Sixel の両方に対応しています。通常はそのまま画像を表示できますが、アプリによっては Kitty Graphics を明示的に指定する必要があります。
 
 Debian の KVM ゲストで、bcon のログと実際の画面を確認しました。
 
 各画像は bcon 上で Kitty Graphics を使って表示した画面です。クリックすると原寸で開きます。オーロラの映像と静止画は [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) を使用しました。
 
-[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch) · [kitten icat](#kitten-icat-0411) · [ranger](#ranger) · [Überzug++](#überzug) · [Neofetch](#neofetch) · [Viu](#viu) · [ratatui-image](#ratatui-image-cli)
 
 共有メモリ（SHM）はアプリと bcon が同じ共有メモリにアクセスできる場合に使えます。SSH 先からは直接転送を使ってください。ファイル転送と共有メモリ転送は別の方式です。
 
-## Chafa
+### Chafa
 
 写真やイラストを端末に表示するコマンドライン画像ビューアです。
 
@@ -36,7 +33,7 @@ chafa -f kitty photo.png
 
 <a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
 
-## timg
+### timg
 
 画像や動画を端末に表示し、複数の画像を並べて見比べられるビューアです。
 
@@ -48,7 +45,7 @@ timg -p kitty photo.jpg
 
 <a href="../demo/kitty/timg.png"><img src="../demo/kitty/timg.png" width="400" alt="timg で宇宙から見た地球とオーロラを表示"></a>
 
-## casty
+### casty
 
 X11 や Wayland なしで JavaScript や CSS を使ったサイトも閲覧できる、Chrome ベースの TUI ブラウザです。
 
@@ -60,7 +57,7 @@ casty https://example.com
 
 <a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
 
-## mpv
+### mpv
 
 動画や音楽を再生でき、映像を端末に直接出力できるメディアプレーヤーです。
 
@@ -80,7 +77,7 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who
 
 <a href="../demo/mpv.png"><img src="../demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
 
-## desktui
+### desktui
 
 リモートのデスクトップを端末から操作できる VNC クライアントです。
 
@@ -92,7 +89,7 @@ desktui --transfer shm --password-file .vpass 127.0.0.1:4
 
 <a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui で VNC 接続先の端末と時計を表示"></a>
 
-## fzf
+### fzf
 
 ファイル名などをあいまい検索し、候補をプレビューしながら選べるツールです。
 
@@ -114,7 +111,7 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 
 <a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf で選択した波形の画像を右側にプレビュー"></a>
 
-## presenterm
+### presenterm
 
 Markdown で書いたスライドを画像付きで上映できる端末用のプレゼンテーションツールです。
 
@@ -146,7 +143,7 @@ presenterm --image-protocol kitty-remote slides.md
 
 <a href="../demo/kitty/presenterm.png"><img src="../demo/kitty/presenterm.png" width="400" alt="presenterm で南極のオーロラのスライドを表示"></a>
 
-## rmpc
+### rmpc
 
 アルバムのジャケットを見ながら曲を選べる Music Player Daemon（MPD）用の音楽クライアントです。
 
@@ -164,7 +161,7 @@ MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 
 <a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="rmpc の再生キューとアルバムのジャケット"></a>
 
-## terminal-code
+### terminal-code
 
 code-server を使って、端末の中で VS Code の編集画面を操作できるツールです。
 
@@ -206,7 +203,7 @@ tode example.py
 
 <a href="../demo/terminal-code.png"><img src="../demo/terminal-code.png" width="400" alt="terminal-code で Python ファイルを編集"></a>
 
-## Yazi
+### Yazi
 
 ファイルを選ぶたびに画像や文書のプレビューが切り替わる端末用ファイルマネージャーです。
 
@@ -241,7 +238,7 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi で国際宇宙ステーションから見たオーロラの静止画をプレビュー"></a>
 
-## Fastfetch
+### Fastfetch
 
 OS やハードウェアの情報を好きなロゴと一緒に表示できるツールです。
 
@@ -252,42 +249,6 @@ fastfetch --kitty-direct "$PWD/logo.png"
 ```
 
 <a href="../demo/fastfetch.png"><img src="../demo/fastfetch.png" width="400" alt="Fastfetch で Debian のシステム情報とカラフルなリングのロゴを表示"></a>
-
-## Bash・Zsh の alias
-
-ローカルの bcon で、普段のコマンド名のまま Kitty Graphics を使う設定例です。使いたいものだけ `~/.bashrc` または `~/.zshrc` に追加してください。alias の名前はお好みで変更できます。
-
-Fastfetch にはローカルの PNG を指定します。mpv は共有メモリを使いますが、[mpv 0.40.0 ではコマ落ちを確認しました](performance.md#december-15-2026-console-transfers)。このバージョンでは alias から `--vo-kitty-use-shm=yes` を外してください。
-
-```sh
-if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
-    alias timg='timg -p kitty'
-    alias chafa='chafa -f kitty'
-    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
-    if [ -r "$HOME/Pictures/logo.png" ]; then
-        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
-    fi
-fi
-```
-
-新しいシェルでの使用例
-
-```sh
-timg photo.jpg
-chafa photo.png
-mpv video.mp4
-fastfetch
-```
-
-一度だけ alias を使わずに起動するには、コマンドの前に `command` を付けます。
-
-```sh
-command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
-```
-
-## ビューアとエディタ
-
-以下も Debian KVM で Kitty のデコードと画面を確認しました。プラグインは単一の PNG の表示を試しました。[参照した実装（英語）](kitty-apps.md#source-review)
 
 ### kitten icat 0.41.1
 
@@ -326,30 +287,6 @@ set preview_images_method kitty
 
 <a href="../demo/kitty/ranger.png"><img src="../demo/kitty/ranger.png" width="400" alt="ranger のファイル一覧とオーロラのプレビュー"></a>
 
-### image.nvim
-
-Markdown などの文書内に画像を表示できる Neovim プラグインです。
-
-ImageMagick とプラグインの描画 API で確認しました。
-
-```lua
-require("image").setup({ backend = "kitty", processor = "magick_cli" })
-```
-
-<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim で Markdown の本文にグラフを表示"></a>
-
-### snacks.nvim
-
-画像ファイルをエディタ内でプレビューできる機能を備えた Neovim プラグイン集です。
-
-プラグインの設定に次の項目を追加し、PNG を開きます。
-
-```lua
-image = { enabled = true, force = true },
-```
-
-<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="snacks.nvim でオーロラの画像を開いた画面"></a>
-
 ### Überzug++
 
 ファイルマネージャーなどのアプリから、端末の指定位置に画像を表示するためのツールです。
@@ -386,13 +323,7 @@ viu photo.png
 
 <a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Viu の検証用ビルドで波形の画像を表示"></a>
 
-## ライブラリ
-
-bcon は Kitty Graphics と Sixel の両方に対応しています。通常はそのまま画像を表示できますが、アプリによっては Kitty Graphics を明示的に指定する必要があります。
-
-### ratatui-image
-
-Rust の TUI フレームワーク Ratatui で画像を表示するためのウィジェットです。
+### ratatui-image CLI
 
 付属の CLI（13.0.0-rc.2）では、次のコマンドで自動的に Kitty Graphics の共有メモリ転送が選ばれました。
 
@@ -401,6 +332,72 @@ ratatui-image photo.png
 ```
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="ratatui-image の CLI で曲線の画像と Kitty の判定結果を表示"></a>
+
+### Bash・Zsh の alias
+
+ローカルの bcon で、普段のコマンド名のまま Kitty Graphics を使う設定例です。使いたいものだけ `~/.bashrc` または `~/.zshrc` に追加してください。alias の名前はお好みで変更できます。
+
+Fastfetch にはローカルの PNG を指定します。mpv は共有メモリを使いますが、[mpv 0.40.0 ではコマ落ちを確認しました](performance.md#december-15-2026-console-transfers)。このバージョンでは alias から `--vo-kitty-use-shm=yes` を外してください。
+
+```sh
+if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    alias timg='timg -p kitty'
+    alias chafa='chafa -f kitty'
+    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
+    if [ -r "$HOME/Pictures/logo.png" ]; then
+        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
+    fi
+fi
+```
+
+新しいシェルでの使用例
+
+```sh
+timg photo.jpg
+chafa photo.png
+mpv video.mp4
+fastfetch
+```
+
+一度だけ alias を使わずに起動するには、コマンドの前に `command` を付けます。
+
+```sh
+command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
+```
+
+## Neovim プラグイン
+
+### image.nvim
+
+Markdown などの文書内に画像を表示できる Neovim プラグインです。
+
+ImageMagick とプラグインの描画 API で確認しました。
+
+```lua
+require("image").setup({ backend = "kitty", processor = "magick_cli" })
+```
+
+<a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim で Markdown の本文にグラフを表示"></a>
+
+### snacks.nvim
+
+画像ファイルをエディタ内でプレビューできる機能を備えた Neovim プラグイン集です。
+
+プラグインの設定に次の項目を追加し、PNG を開きます。
+
+```lua
+image = { enabled = true, force = true },
+```
+
+<a href="../demo/kitty/snacks-nvim.png"><img src="../demo/kitty/snacks-nvim.png" width="400" alt="snacks.nvim でオーロラの画像を開いた画面"></a>
+
+## ライブラリ
+
+### ratatui-image
+
+Rust の TUI フレームワーク Ratatui で画像を表示するためのウィジェットです。
+
+Rust アプリでは `Picker::from_query_stdio()` で端末の表示方式とセルサイズを取得できます。[実装例](https://github.com/benjajaja/ratatui-image/tree/c3d6142/examples) · [付属の CLI で試す](#ratatui-image-cli)
 
 ### textual-image 0.14.4
 
@@ -443,3 +440,10 @@ KittyImage.from_file("photo.png").draw()
 2. SSH 先からは直接転送を選びます。`--kitty-direct` という名前でも、Fastfetch が渡すのはファイルのパスです。接続先のファイルをローカルの bcon は読めません。
 3. ローカルの一般ユーザーでファイル転送だけが失敗する場合は、[画像転送の権限](permissions.ja.md)を確認します。
 4. mpv 0.40.0 の共有メモリ再生でコマ落ちする場合は、`--vo-kitty-use-shm=yes` を外します。[mpv の使い方](#mpv)
+
+## アプリ開発者の方へ
+
+Kitty Graphics 対応アプリを開発されている方へ。bcon でも画像を自動表示できるようにしていただけるとうれしいです。
+
+対応の確認には [Kitty Graphics の問い合わせ](https://sw.kovidgoyal.net/kitty/graphics-protocol/#querying-support-and-available-transmission-mediums)（`a=q`）をおすすめします。
+端末名で判定する場合は、`TERM_PROGRAM=bcon` または XTVERSION の応答に含まれる `bcon <バージョン>` を使えます。既定の `TERM` は `xterm-256color` です。
