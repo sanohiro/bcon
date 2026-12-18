@@ -6,6 +6,48 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Keyboard setup on December 19, 2026
+
+The font lookup worker now compiles the configured XKB keymap first.
+It sends the map through a one-slot channel and continues with font
+lookup. The input thread retains libseat, libinput and all keyboard
+state. It waits for the map after opening the devices and falls back to
+local compilation if the worker could not start. This preserves device
+enumeration before the first frame. A separate XKB thread raised median
+RSS by 220 KiB on traced warm llvmpipe launches and lost seven of twelve
+virgl marker comparisons, so we dropped that version.
+
+We compared release builds against `9485bf8` on Debian KVM under WSL2
+with the USB tablet, 1024×768 and `--echo-delay-ms 0`. The startup
+runner alternated order after one warm-up pair. The table gives host
+medians in ms before and after. Virgl used D3D12 on an RTX 4070 Ti.
+
+| Backend and cache | Pairs | Visible marker | Marker wins | Key to echo | Launch to echo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe warm | 16 | 112.08 → 110.45 | 11 | 14.34 → 14.52 | 126.32 → 124.49 |
+| llvmpipe warm, traced | 20 | 112.54 → 106.46 | 13 | 14.43 → 14.46 | 126.83 → 121.12 |
+| virgl warm, traced | 12 | 147.38 → 147.16 | 7 | 32.80 → 31.95 | 179.85 → 180.07 |
+| llvmpipe cold, traced | 8 | 452.70 → 447.20 | 6 | 14.67 → 14.79 | 467.34 → 462.31 |
+
+Across all 20 traced warm llvmpipe pairs, the time from device enumeration
+to input readiness fell from a median 1.977 ms to 0.027 ms. The keymap
+was ready before enumeration finished in every run. Total input setup
+fell from 69.68 to 68.59 ms. Warm virgl measured 1.967 to 0.027 ms after
+enumeration. Other stages and host capture vary, so the full difference
+in marker times cannot be attributed to keymap preparation alone.
+
+Cold llvmpipe input setup fell from 95.27 to 85.67 ms. Font lookup
+also starts later, and the interval from input readiness through device
+and font initialization grew from 151.00 to 164.33 ms. Only four of
+eight cold pairs retired the first PTY frame sooner in the guest.
+The saved startup frames matched pixel for pixel in all four comparisons.
+
+A separate bcon-only llvmpipe run measured 100 events per case. Key,
+typing under load and click medians went from 12.05/13.48/13.41 to
+11.98/13.57/13.41 ms. Listing and the 10,000-line burst went from
+53.33/17.64 to 51.96/17.72 ms. Initial RSS was 125,308 and 125,324 KiB.
+These runs show no clear change in steady-state input latency.
+
 ## Grayscale glyph storage on December 19, 2026
 
 The default grayscale atlas keeps one coverage byte per texel on the CPU

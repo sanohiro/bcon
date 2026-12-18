@@ -35,7 +35,34 @@ fn assignments(text: &str, cfg: &KeyboardInputConfig) -> Option<KeyboardInputCon
     (!result.xkb_layout.is_empty()).then_some(result)
 }
 
-pub fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
+/// Run the first closure on the font lookup worker. The second consumes
+/// the result on the input thread, or builds locally if spawning failed.
+pub fn prepare(cfg: &KeyboardInputConfig) -> (
+    impl FnOnce() + Send + '_,
+    impl FnOnce() -> Result<xkb::Keymap> + '_,
+) {
+    struct OwnedKeymap(xkb::Keymap);
+    // SAFETY: keymap() creates a private context, drops its context handle
+    // and returns the sole reference to the immutable map. No state, clone
+    // or other user of the non-atomic reference counts crosses the channel.
+    unsafe impl Send for OwnedKeymap {}
+
+    // Device enumeration may fail without ever requesting the keymap.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let compile = move || {
+        crate::latency::startup_mark("xkb_start");
+        let map = keymap(cfg);
+        crate::latency::startup_mark("xkb_ready");
+        let _ = tx.send(map.map(OwnedKeymap));
+    };
+    let receive = move || match rx.recv() {
+        Ok(result) => result.map(|map| map.0),
+        Err(_) => keymap(cfg),
+    };
+    (compile, receive)
+}
+
+fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let build = |c: &KeyboardInputConfig| {
         xkb::Keymap::new_from_names(
@@ -82,4 +109,34 @@ fn accepts_literal_assignments_only() {
         assert_eq!(merged.xkb_layout, "de,jp");
         assert_eq!(merged.xkb_options, "compose:ralt");
     }
+}
+
+#[test]
+fn prepared_keymap_keeps_layout_with_or_without_worker() {
+    let cfg = KeyboardInputConfig {
+        xkb_layout: "us".into(),
+        xkb_variant: "dvorak".into(),
+        ..Default::default()
+    };
+    for worker in [true, false] {
+        let (compile, receive) = prepare(&cfg);
+        if worker {
+            std::thread::scope(|scope| scope.spawn(compile).join().unwrap());
+        } else {
+            drop(compile);
+        }
+        let map = receive().unwrap();
+        let state = xkb::State::new(&map);
+        drop(map);
+        // Physical Q produces an apostrophe on US Dvorak.
+        assert_eq!(state.key_get_utf8(xkb::Keycode::new(16 + 8)), "'");
+    }
+}
+
+#[test]
+fn failed_device_open_can_discard_the_keymap() {
+    let cfg = KeyboardInputConfig::default();
+    let (compile, receive) = prepare(&cfg);
+    drop(receive);
+    compile();
 }

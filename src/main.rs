@@ -2109,6 +2109,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         None
     };
 
+    let (compile_keymap, keymap) = input::layout::prepare(&cfg.keyboard);
     let setup_input = || -> Result<_> {
         info!("Initializing keyboard and evdev...");
         // TTY keyboard (may fail when running from GDM without a TTY)
@@ -2149,52 +2150,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mc
         };
 
-        // evdev input (keyboard + mouse, continue with SSH stdin if unavailable)
-        #[cfg(all(target_os = "linux", feature = "seatd"))]
-        let evdev_keyboard = if let Some(ref seat_session) = seat_session {
-            match input::EvdevKeyboard::new_with_seat(
-                display_config.width,
-                display_config.height,
-                seat_session.clone(),
-                &cfg.keyboard,
-                &mouse_config,
-            ) {
-                Ok(kb) => {
-                    info!("evdev input initialized via libseat (keyboard + mouse)");
-                    Some(kb)
-                }
-                Err(e) => {
-                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                    None
-                }
+        let evdev_keyboard = match input::EvdevKeyboard::new(
+            display_config.width,
+            display_config.height,
+            &cfg.keyboard,
+            &mouse_config,
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            seat_session.clone(),
+            keymap,
+        ) {
+            Ok(kb) => {
+                info!("evdev input initialized (keyboard + mouse)");
+                Some(kb)
             }
-        } else {
-            match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
-            {
-                Ok(kb) => {
-                    info!("evdev input initialized (keyboard + mouse)");
-                    Some(kb)
-                }
-                Err(e) => {
-                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                    None
-                }
+            Err(e) => {
+                info!("evdev input unavailable (continuing with SSH stdin): {}", e);
+                None
             }
         };
-
-        #[cfg(not(all(target_os = "linux", feature = "seatd")))]
-        let evdev_keyboard =
-            match input::EvdevKeyboard::new(display_config.width, display_config.height, &cfg.keyboard, &mouse_config)
-            {
-                Ok(kb) => {
-                    info!("evdev input initialized (keyboard + mouse)");
-                    Some(kb)
-                }
-                Err(e) => {
-                    info!("evdev input unavailable (continuing with SSH stdin): {}", e);
-                    None
-                }
-            };
 
         // Require at least one input method
         if keyboard.is_none() && evdev_keyboard.is_none() {
@@ -2269,7 +2242,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Start lookup before the driver can hold the dynamic loader lock
         // during thread startup. Join it first so face loading can overlap EGL.
         let faces = std::thread::Builder::new().name("font-lookup".into())
-            .spawn_scoped(scope, || latency::timed(clock, "fonts_start", "fallback_fonts", resolve_faces));
+            .spawn_scoped(scope, move || latency::timed(clock, "lookup_start", "fallback_fonts", || {
+                compile_keymap();
+                latency::startup_mark("fonts_start");
+                resolve_faces()
+            }));
         let input_pending = &input_pending;
         let worker = std::thread::Builder::new().name("gbm-init".into())
             .spawn_scoped(scope, move || {

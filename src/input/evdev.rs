@@ -474,103 +474,35 @@ impl EvdevKeyboard {
         screen_height: u32,
         kb_config: &KeyboardInputConfig,
         mouse_config: &MouseConfig,
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        session: Option<Rc<RefCell<SeatSession>>>,
+        keymap: impl FnOnce() -> Result<xkb::Keymap>,
     ) -> Result<Self> {
-        // Create libinput context in udev mode and activate it on seat0.
-        // udev_assign_seat() must be called exactly once per context; it
-        // activates event delivery for existing devices and enables hotplug
-        // monitoring for future ones.
+        // Register the seat exactly once, including hotplug monitoring.
         crate::latency::startup_mark("libinput_start");
         let devices = DeviceFds::default();
-        let mut input = Libinput::new_with_udev(InputInterface(devices.clone()));
-        crate::latency::startup_mark("libinput_assign");
-        input
-            .udev_assign_seat("seat0")
-            .map_err(|_| anyhow!("Failed to assign udev seat0 to libinput"))?;
-
-        info!("evdev: libinput udev context initialized (seat0)");
-
-        crate::latency::startup_mark("libinput");
-        // Get libinput fd
-        let fd = input.as_raw_fd();
-
-        // Set fd to non-blocking
-        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFL)
-            .map_err(|e| anyhow!("F_GETFL failed: {}", e))?;
-        let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
-        flags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-        nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFL(flags))
-            .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
-
-        // Initialize xkbcommon with config settings
-        crate::latency::startup_mark("xkb_start");
-        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
-        info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
-            kb_config.repeat_delay, kb_config.repeat_rate);
-
-        Ok(Self {
-            input,
-            devices,
-            mods,
-            fd,
-            mouse_x: screen_width as f64 / 2.0,
-            mouse_y: screen_height as f64 / 2.0,
-            screen_width: screen_width as f64,
-            screen_height: screen_height as f64,
-            mouse_speed: mouse_config.speed.max(0.1),
-
-            confirm_keyboards: 0,
-            keyboards: Vec::new(),
-            typing_keyboard: false,
-            retry_resume: None,
-            user_activity: false,
-            display_keys: Default::default(),
-            repeating: None,
-            repeat_delay_ms: kb_config.repeat_delay,
-            repeat_rate_ms: kb_config.repeat_rate,
-            stream: 0,
-            source: None,
-            gesture: None,
-            mouse_config: mouse_config.clone(),
-            rotation: 0,
-        })
-    }
-
-    /// Initialize evdev input with libseat session
-    ///
-    /// Uses libseat for device access (no root required).
-    #[cfg(all(target_os = "linux", feature = "seatd"))]
-    pub fn new_with_seat(
-        screen_width: u32,
-        screen_height: u32,
-        session: Rc<RefCell<SeatSession>>,
-        kb_config: &KeyboardInputConfig,
-        mouse_config: &MouseConfig,
-    ) -> Result<Self> {
-        // Create libinput context with seat-based interface, in udev mode so
-        // hotplugged devices (USB, uinput virtual devices, etc.) are picked up
-        // automatically after startup. Device enumeration happens via
-        // DeviceEvent::Added in process_raw_events.
-        let seat = session.borrow_mut().name().to_owned();
-        let devices = DeviceFds::default();
-        let interface = SeatInputInterface {
-            devices: devices.clone(),
-            closes: session.borrow().close_queue(),
-            session: session.clone(),
+        let direct = || (Libinput::new_with_udev(InputInterface(devices.clone())), "seat0".to_owned());
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        let (mut input, seat) = if let Some(session) = session {
+            let seat = session.borrow_mut().name().to_owned();
+            let interface = SeatInputInterface {
+                devices: devices.clone(),
+                closes: session.borrow().close_queue(),
+                session: session.clone(),
+            };
+            (Libinput::new_with_udev(interface), seat)
+        } else {
+            direct()
         };
-        crate::latency::startup_mark("libinput_start");
-        let mut input = Libinput::new_with_udev(interface);
+        #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+        let (mut input, seat) = direct();
+
         crate::latency::startup_mark("libinput_assign");
-        input
-            .udev_assign_seat(&seat)
-            .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput (libseat)"))?;
-
-        info!("evdev: libinput udev context initialized via libseat ({seat})");
-
+        input.udev_assign_seat(&seat)
+            .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput"))?;
         crate::latency::startup_mark("libinput");
-        // Get libinput fd
+        info!("evdev: libinput udev context initialized ({seat})");
         let fd = input.as_raw_fd();
-
-        // Set fd to non-blocking
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFL)
             .map_err(|e| anyhow!("F_GETFL failed: {}", e))?;
         let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
@@ -578,9 +510,7 @@ impl EvdevKeyboard {
         nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFL(flags))
             .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
 
-        // Initialize xkbcommon with config settings
-        crate::latency::startup_mark("xkb_start");
-        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
+        let mods = ModifierState::new(keymap()?);
         info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
             kb_config.repeat_delay, kb_config.repeat_rate);
 

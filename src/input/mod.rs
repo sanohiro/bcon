@@ -11,7 +11,7 @@ pub mod display_keys;
 pub mod ime;
 pub mod keyboard;
 pub mod pointer;
-mod layout;
+pub(crate) mod layout;
 pub mod keycodes;
 
 pub use ::input::event::pointer::Axis as ScrollAxis;

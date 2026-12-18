@@ -986,9 +986,12 @@ earlier reports. Each guest records `input-devices.txt`. Match
 `Handlers=... eventN` against `eventN_start` and `eventN_open` in
 `startup_us`. Their difference measures the first open attempt of the
 node, including any libseat request. It also records failed opens.
-`libinput_start` to `libinput_assign` measures context creation.
+`libinput_start` to `libinput_assign` measures context setup.
 `libinput_assign` to `libinput` includes enumeration and device opens.
-Measure keymap setup separately from `xkb_start` to `input`.
+The font lookup worker compiles the keymap from `xkb_start` to
+`xkb_ready` before `fonts_start`. Measure the remaining wait and
+keyboard setup from `libinput` to `input`. Older builds start keymap
+compilation after `libinput` and lack `xkb_ready`.
 
 If the GPU worker can prepare renderers during input setup,
 `surfaceless_start` precedes the temporary binding, `worker_gles_symbols`
