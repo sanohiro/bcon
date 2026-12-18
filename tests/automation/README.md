@@ -986,6 +986,11 @@ earlier reports. Each guest records `input-devices.txt`. Match
 `Handlers=... eventN` against `eventN_start` and `eventN_open` in
 `startup_us`. Their difference measures the first open attempt of the
 node, including any libseat request. It also records failed opens.
+With tracing enabled, `summary.json` pairs the event numbers under
+`device_open` with their device names from that boot. It also summarizes
+`seat_assignment`, `font_lookup` and `keymap`. Each interval is included
+only when both endpoints are present in every measured launch of both
+builds. Compare names across guests because event numbers can change.
 `libinput_start` to `libinput_assign` measures context setup.
 `libinput_assign` to `libinput` includes enumeration and device opens.
 The font lookup worker compiles the keymap from `xkb_start` to

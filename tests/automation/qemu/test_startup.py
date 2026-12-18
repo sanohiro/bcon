@@ -31,6 +31,22 @@ class StartupTest(unittest.TestCase):
         rows["after"][0].pop("echo_ms")
         self.assertNotIn("echo", summarize_launches(rows))
 
+    def test_device_and_font_durations_use_complete_guest_pairs(self):
+        inventory = ('N: Name="Power Button"\nH: Handlers=kbd event3 \n\n'
+                     'N: Name="Tablet"\nH: Handlers=mouse2 event14 js0 \n')
+        before = dict(event14_start=200, event14_open=56200, fonts_start=1, fallback_fonts=2101)
+        after = dict(event14_start=300, event14_open=1300, fonts_start=4, fallback_fonts=3004)
+        rows = dict(before=[dict(visible_ms=110, startup_us=before)],
+                    after=[dict(visible_ms=95, startup_us=after)])
+        result = summarize_launches(rows, inventory)
+        self.assertEqual(result["device_open"]["event14"]["name"], "Tablet")
+        self.assertEqual(result["device_open"]["event14"]["before"]["median_ms"], 56)
+        self.assertEqual(result["device_open"]["event14"]["after"]["median_ms"], 1)
+        self.assertEqual(result["font_lookup"]["before"]["median_ms"], 2.1)
+        self.assertNotIn("event3", result["device_open"])
+        after.pop("event14_open")
+        self.assertNotIn("event14", summarize_launches(rows, inventory)["device_open"])
+
     def test_guest_content_requires_pty_before_draw(self):
         frame = dict(frame_start=80000, retired=97000)
         self.assertIsNone(exec_to_pty_frame_us(3000, frame))

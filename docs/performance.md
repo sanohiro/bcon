@@ -48,6 +48,29 @@ typing under load and click medians went from 12.05/13.48/13.41 to
 53.33/17.64 to 51.96/17.72 ms. Initial RSS was 125,308 and 125,324 KiB.
 These runs show no clear change in steady-state input latency.
 
+### Tablet and keyboard timing
+
+The same release (`7f4bc21`) ran ten additional traced warm llvmpipe
+launches with `--virtio-tablet`. We used the same binary in both slots,
+excluded round zero and pooled the remaining launches. The USB column
+uses the 20 new-build launches from the traced warm comparison above.
+These are different guest devices. The comparison isolates a wait in
+this test setup and does not predict physical hardware performance.
+
+| Median in ms | USB | Virtio |
+| --- | ---: | ---: |
+| Tablet open | 55.70 | 0.57 |
+| Seat assignment including opens | 68.52 | 11.33 |
+| Font lookup | 16.23 | 16.59 |
+| First visible marker | 106.46 | 88.15 |
+| First key to echo | 14.46 | 14.54 |
+
+The tablet moved from event3 to event4. The power button took event3
+on the virtio guest. Use the device names in the startup summary to
+identify the relevant intervals. GPU initialization runs concurrently,
+so the marker difference is smaller than the device wait. Both runs
+kept all devices available before presentation.
+
 ## Grayscale glyph storage on December 19, 2026
 
 The default grayscale atlas keeps one coverage byte per texel on the CPU
