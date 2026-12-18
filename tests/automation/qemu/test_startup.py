@@ -19,6 +19,18 @@ class StartupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize({"before": [4], "after": []})
 
+    def test_echo_and_memory_require_complete_pairs(self):
+        row = dict(visible_ms=130, rss_kib=1024, echo_ms=20, launch_to_echo_ms=150)
+        rows = dict(before=[row, row], after=[row | dict(rss_kib=512, echo_ms=10), row])
+        result = summarize_launches(rows)
+        self.assertEqual(result["rss"]["after"]["median_kib"], 768)
+        self.assertEqual(result["rss"]["reduction_percent"], 25)
+        self.assertNotIn("under_100_ms", result["rss"]["before"])
+        self.assertEqual(result["echo"]["wins"], 1)
+        self.assertEqual(result["launch_to_echo"]["before"]["median_ms"], 150)
+        rows["after"][0].pop("echo_ms")
+        self.assertNotIn("echo", summarize_launches(rows))
+
     def test_guest_content_requires_pty_before_draw(self):
         frame = dict(frame_start=80000, retired=97000)
         self.assertIsNone(exec_to_pty_frame_us(3000, frame))

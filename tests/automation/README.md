@@ -922,7 +922,8 @@ Run each cache condition separately on both backends. One invocation
 requires KVM and reuses one guest. Round zero primes both builds and
 saves the worker frames. Exclude it from statistics. The next ten pairs
 (change with `--repeat`) alternate AB and BA. Read `summary.json` for inclusive quartiles, median reduction and
-paired wins. See `samples.jsonl`,
+paired wins. The top level covers the first visible marker. The `rss`
+section compares resident memory in KiB. See `samples.jsonl`,
 `builds.json`, per-launch logs and `qemu.log` in the printed directory.
 The worker draws the green strip and text used by `compare`. The launcher
 and signaling differ, so compare times within a harness.
@@ -975,7 +976,8 @@ The worker sets raw input before displaying the marker. The host sends
 x after the specified delay and waits for the worker to draw a second
 color strip with x. Read `echo_ms` (key injection to visible echo) and
 `launch_to_echo_ms` (from the same start as `visible_ms`, including the
-delay) in `samples.jsonl`. The summary still covers the first marker.
+delay) in `samples.jsonl`. The `echo` and `launch_to_echo` sections in
+`summary.json` compare these times across complete pairs.
 In these runs CPU and memory sampling follows echo detection.
 
 For a diagnostic run add `--virtio-tablet` to replace QEMU's USB tablet

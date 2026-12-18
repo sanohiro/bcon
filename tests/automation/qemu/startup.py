@@ -132,7 +132,7 @@ def sample(g, directory, args, index, binary, trace, ticks):
     return result
 
 
-def summarize(samples):
+def summarize(samples, unit="ms"):
     """Compare paired rounds in launch order within each binary."""
     before, after = samples["before"], samples["after"]
     if not before or len(before) != len(after):
@@ -143,16 +143,23 @@ def summarize(samples):
             low = median = high = values[0]
         else:
             low, median, high = statistics.quantiles(values, method="inclusive")
-        result[name] = dict(q1_ms=low, median_ms=median, q3_ms=high,
-                            under_100_ms=sum(t < 100 for t in values))
-    result["reduction_percent"] = 100 * (1 - result["after"]["median_ms"] /
-                                         result["before"]["median_ms"])
+        result[name] = {f"q1_{unit}": low, f"median_{unit}": median, f"q3_{unit}": high}
+        if unit == "ms":
+            result[name]["under_100_ms"] = sum(t < 100 for t in values)
+    baseline = result["before"][f"median_{unit}"]
+    if baseline:
+        result["reduction_percent"] = 100 * (1 - result["after"][f"median_{unit}"] / baseline)
     return result
 
 
 def summarize_launches(rows):
     visible = {name: [r["visible_ms"] for r in group] for name, group in rows.items()}
     result = summarize(visible)
+    for metric, unit in (("rss", "kib"), ("echo", "ms"), ("launch_to_echo", "ms")):
+        key = f"{metric}_{unit}"
+        if all(r.get(key) is not None for group in rows.values() for r in group):
+            result[metric] = summarize(
+                {name: [r[key] for r in group] for name, group in rows.items()}, unit)
     if any("startup_us" in r for group in rows.values() for r in group):
         frames = {name: [r["exec_to_pty_frame_us"] / 1000 for r in group
                          if r.get("exec_to_pty_frame_us") is not None]
