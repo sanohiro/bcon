@@ -260,6 +260,10 @@ Japanese is fine for:
 ## Release Checklist
 
 Follow the tag and release rules at the top of this file.
+Before every release, run `tests/automation/qemu/test issue58` on Linux with
+KVM. Require both 16 MiB Bochs VGA 1080p cases to pass and inspect the input
+frames before handing the candidate over for Mac validation. See the
+[release regression](tests/automation/README.md#release-regression).
 
 ## Testing
 
