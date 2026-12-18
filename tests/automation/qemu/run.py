@@ -338,7 +338,16 @@ class Guest:
             for attempt in range(3):
                 self.shell("sudo timeout 4 chvt 1 && test $(cat /sys/class/tty/tty0/active) = tty1")
                 time.sleep(0.3)
+                # Leave the first two returns idle. On the last one, require
+                # fresh PTY output before any key can trigger another frame.
+                if attempt == 2:
+                    self.shell("echo vt > pending && mv pending request && "
+                               "timeout 10 sh -c 'until test -e vt.ready; do sleep .1; done'")
                 self.shell("sudo timeout 4 chvt 2")
+                if attempt == 2:
+                    self.expect("vt-hidden", lambda im: has_color(im, (17, 153, 221), 1000))
+                    self.health()
+                    self.key("ret")
                 self.ready(f"vt-{attempt}")
                 self.health()
             return
