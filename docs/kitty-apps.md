@@ -227,13 +227,13 @@ image_delay = 0
 This increases work while scrolling. Restore 30 ms if necessary.
 It does not change the graphics driver.
 
-To try Unicode Kitty previews with the virtual placement fix in this branch, run
+To try Kitty Graphics previews, start Yazi with the following command.
 
 ```sh
 env KITTY_WINDOW_ID=1 yazi ~/Pictures
 ```
 
-Older bcon builds may shrink previews to one cell. This experimental
+This experimental
 [Yazi detection override](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93)
 also affects child shells and editors. The ID is fictitious. Never export it globally.
 Start Yazi without the override to return to normal detection.
