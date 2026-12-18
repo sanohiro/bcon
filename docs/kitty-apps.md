@@ -372,23 +372,33 @@ neofetch --kitty "$PWD/logo.png" --config none
 
 <a href="../demo/kitty/neofetch.png"><img src="../demo/kitty/neofetch.png" width="400" alt="Neofetch showing system information and a custom logo"></a>
 
-## Library selection
+### Viu
+
+A command-line image viewer written in Rust that displays pictures in the terminal.
+
+```sh
+viu photo.png
+```
+
+Stock Viu 1.7.0 uses Sixel with this command. The screenshot shows Kitty Graphics in a **diagnostic build** with viuer’s `use_sixel` disabled.
+
+<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Waveforms displayed by a diagnostic build of Viu"></a>
+
+## Libraries
+
+bcon supports both Kitty Graphics and Sixel. Images usually display without extra settings, but some apps require you to select Kitty Graphics explicitly.
 
 ### ratatui-image
 
 An image widget for Ratatui, a Rust framework for terminal interfaces.
 
-The ratatui-image 13.0.0-rc.2 CLI automatically picked Kitty shared memory.
+The bundled CLI (13.0.0-rc.2) automatically selected Kitty Graphics over shared memory with this command.
+
+```sh
+ratatui-image photo.png
+```
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="The ratatui-image CLI showing a plot and the detected Kitty protocol"></a>
-
-### Viu (diagnostic build)
-
-A command-line image viewer written in Rust that displays pictures in the terminal.
-
-Viu 1.7.0 preferred Sixel. A diagnostic build with viuer's `use_sixel` disabled displayed Kitty images. Stock Viu has no such switch.
-
-<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Waveforms displayed by a diagnostic build of Viu"></a>
 
 ### textual-image 0.14.4
 

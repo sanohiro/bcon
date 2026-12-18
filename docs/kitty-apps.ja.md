@@ -374,26 +374,33 @@ neofetch --kitty "$PWD/logo.png" --config none
 
 <a href="../demo/kitty/neofetch.png"><img src="../demo/kitty/neofetch.png" width="400" alt="Neofetch のシステム情報とカスタムロゴ"></a>
 
-## 自動判定とライブラリ
+### Viu
 
-bcon は Kitty の画像 ID 付き問い合わせに先に返答し、その後に届く DA1（端末属性の問い合わせ）では Sixel 対応も伝えます。
-両方使えるときの優先順位はアプリが決めます。端末名の偽装や Sixel の無効化は不要です。
+コマンド一つで端末に画像を表示できる、Rust 製の画像ビューアです。
+
+```sh
+viu photo.png
+```
+
+通常版の Viu 1.7.0 はこのコマンドで Sixel を使います。下の画像は、Kitty Graphics の動作確認用に viuer の `use_sixel` を無効にした**検証用ビルド**で撮影しました。
+
+<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Viu の検証用ビルドで波形の画像を表示"></a>
+
+## ライブラリ
+
+bcon は Kitty Graphics と Sixel の両方に対応しています。通常はそのまま画像を表示できますが、アプリによっては Kitty Graphics を明示的に指定する必要があります。
 
 ### ratatui-image
 
 Rust の TUI フレームワーク Ratatui で画像を表示するためのウィジェットです。
 
-ratatui-image 13.0.0-rc.2 の CLI は自動判定で Kitty の共有メモリ転送を選択しました。
+付属の CLI（13.0.0-rc.2）では、次のコマンドで自動的に Kitty Graphics の共有メモリ転送が選ばれました。
+
+```sh
+ratatui-image photo.png
+```
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="ratatui-image の CLI で曲線の画像と Kitty の判定結果を表示"></a>
-
-### Viu（検証用ビルド）
-
-コマンド一つで端末に画像を表示できる、Rust 製の画像ビューアです。
-
-Viu 1.7.0 は Sixel を優先しました。検証用に viuer の `use_sixel` を無効にしたビルドで Kitty の表示も確認しました。通常版のオプションではありません。
-
-<a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Viu の検証用ビルドで波形の画像を表示"></a>
 
 ### textual-image 0.14.4
 
