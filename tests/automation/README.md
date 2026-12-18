@@ -481,7 +481,9 @@ times in microseconds. Compare `flip` with `atomic`, then `atomic` with
 (already signaled input fence and an output fence). The `copy` and
 `prime` cases include a separate CPU producer. The `vt` application
 case switches away and back three times and checks the original PID
-and visible ready marker.
+and visible ready marker. The first two returns leave the terminal idle.
+On the last return, `vt-hidden.png` must show the blue prompt written
+while the VT was inactive, before the runner sends Enter.
 
 ## GPU rendering in a headless guest
 
@@ -1294,6 +1296,8 @@ Run from the repository root on Linux with Mesa and a monospace font.
 
 ```sh
 tests/automation/gpu-bench llvmpipe
+# Linux guest with access to a virgl render node
+BCON_EXPECT_RENDERER=virgl tests/automation/gpu-bench auto
 # WSL with D3D12 and an NVIDIA adapter
 BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
 ```
@@ -1305,9 +1309,21 @@ The test creates a 1024×768 EGL pbuffer and uses bcon's production FreeType
 atlas, shaders and instanced renderer. It times a clear, submission of 100
 or 3,600 ASCII glyphs and a blocking `glFinish`. After 20 warmup frames
 it measures 200 frames per workload and checks GL errors and ink coverage
-with a pixel readback outside the timer. It compares the full framebuffer
-before and after LCD atlas growth, compares strided glyph uploads against
-a full restore, verifies that the unpack stride is reset, and samples
+with a pixel readback outside the timer. It also draws 120 equal-sized
+batches of rectangles, both queued and with a finish after each batch,
+and checks every rectangle without any scroll copies. The scroll checks
+compare both copy and ring rendering pixel for pixel with a full redraw.
+
+On Parallels ARM64 with virgl, reusing a single instance buffer sometimes
+left rows blank or drew a later batch in their place. Even four rotating
+buffers failed during repeated runs. The renderer uses 16 on virgl to
+allow for host queueing. At 56 bytes per instance the slots together hold
+about 3.1 MiB for 3,600 glyphs each, up to 28 MiB at the batch limit.
+Other renderers keep a single instance buffer.
+
+The test compares the full framebuffer before and after LCD atlas growth,
+compares strided glyph uploads against a full restore, verifies that the
+unpack stride is reset, and samples
 emoji colors on both sides of a texture expansion. It then checks image replacement
 using fresh IDs, a size change and texture cache invalidation. This isolates rendering. PTY input,
 frame scheduling, KMS and physical display latency are outside its scope.
