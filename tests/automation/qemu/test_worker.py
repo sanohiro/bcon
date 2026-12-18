@@ -18,9 +18,26 @@ class KittyFixtureTest(unittest.TestCase):
                     run("kitty", check_removal=True)
                 else:
                     run("kitty")
-                self.assertEqual(key.call_count, 3 if standalone else 1)
+                self.assertEqual(key.call_count, 6 if standalone else 1)
                 output = "".join(call.args[0] for call in display.call_args_list)
                 self.assertIn("\033_Ga=T,", output)
                 self.assertEqual("U=1,i=42" in output, standalone)
                 self.assertEqual("retained" in output, standalone)
+                self.assertEqual("updated" in output, standalone)
+                self.assertEqual("\033[2;5r" in output, standalone)
                 self.assertEqual("\033_Ga=d," in output, standalone)
+
+    @patch("worker.subprocess.run")
+    def test_only_standalone_runner_waits_for_sixel_palette(self, _run):
+        for standalone in (False, True):
+            with (
+                self.subTest(standalone=standalone),
+                patch("worker.Path"),
+                patch("worker.display") as display,
+                patch("builtins.input", return_value="") as key,
+            ):
+                run("sixel", check_removal=standalone)
+                self.assertEqual(key.call_count, 2 if standalone else 1)
+                output = "".join(call.args[0] for call in display.call_args_list)
+                self.assertEqual("\033[?1070l" in output, standalone)
+                self.assertEqual("\033[?1070h" in output, standalone)

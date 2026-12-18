@@ -1567,7 +1567,7 @@ impl Terminal {
                             trace!("Sixel DCS started (direct)");
                             let params = SixelDecoder::params_from_text(&self.apc_buffer);
                             self.dcs_handler = Some(DcsHandler::Sixel(
-                                SixelDecoder::with_params(&params),
+                                SixelDecoder::with_registers(&params, self.grid.sixel_registers.as_ref()),
                             ));
                             self.apc_state = ApcState::DcsData;
                         } else {
@@ -1697,7 +1697,7 @@ impl Terminal {
         // SixelDecoder is already imported at module level (use sixel::SixelDecoder)
         if let Some(DcsHandler::Sixel(decoder)) = self.dcs_handler.take() {
             let id = self.images.unnamed_id();
-            if let Some(sixel_img) = decoder.finish(id) {
+            if let Some(sixel_img) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) {
                 info!(
                     "Sixel image decode complete: {}x{} (id={})",
                     sixel_img.width, sixel_img.height, sixel_img.id
@@ -2104,7 +2104,7 @@ impl Terminal {
                 height,
                 self.cell_width,
                 self.cell_height,
-                if spec.no_cursor_move { grid::ImageCursor::Stay } else { grid::ImageCursor::Right },
+                if spec.no_cursor_move { grid::ImageMode::KittyOverlay } else { grid::ImageMode::Kitty },
                 spec.cols,
                 spec.rows,
                 spec.z,
@@ -2134,6 +2134,7 @@ impl Terminal {
         }
         let old = self.grid.placement_origin(id, spec.placement_id);
         let mut placement = grid::ImagePlacement {
+            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
             id,
             row: (parent_row as i64 + spec.rel_v as i64).max(0) as u64,
             col: (parent_col as i64 + spec.rel_h as i64).max(0) as usize,
@@ -2180,6 +2181,7 @@ impl Terminal {
             !p.is_virtual || (self.images.contains(p.id) && (p.id != id || p.placement_id != placement_id))
         });
         let mut placement = grid::ImagePlacement {
+            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
             id,
             row: 0,
             col: 0,
@@ -3238,7 +3240,8 @@ impl Terminal {
         let image = self.images.get(p.id)?;
         let top = if p.overlay { p.row } else { p.row.checked_sub(self.grid.scrollback_total())? };
         let top = usize::try_from(top).ok()?;
-        let height = (p.offset_y as f32 + p.draw_size(cell_w, cell_h).1) / cell_h;
+        let (offset, _, pixels, _) = p.visible_region(cell_w, cell_h);
+        let height = (offset + pixels) / cell_h;
         let end = top.saturating_add(height.ceil() as usize).saturating_add(1);
         if (top.saturating_sub(1)..end.min(self.grid.rows())).any(|row| self.grid.is_row_dirty(row)) {
             return None;
@@ -5146,6 +5149,10 @@ mod review_regression_tests {
                 let id = t.grid.image_placements[0].id;
                 assert!(t.images.contains(id));
                 feed(&mut t, clear);
+                if image == KITTY_AUTO_ID && clear == b"\x1b[HXX" {
+                    assert!(t.grid.references_image(id) && t.images.contains(id));
+                    feed(&mut t, b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+                }
                 assert!(t.grid.image_placements.is_empty());
                 assert!(!t.images.contains(id), "{image:?} {clear:?}");
             }
@@ -5423,6 +5430,7 @@ mod review_regression_tests {
     #[test]
     fn placement_size_follows_kitty() {
         let mut p = grid::ImagePlacement {
+            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
             id: 1, row: 0, col: 0, width_cells: 0, height_cells: 0,
             pixel_width: 100, pixel_height: 50, overlay: false, z: 0,
             offset_x: 0, offset_y: 0, src_x: 0, src_y: 0, src_w: 0, src_h: 0,
@@ -5636,6 +5644,26 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn sixel_registers_commit_at_st_and_reset_to_private() {
+        let mut t = term(10, 8, b"\x1b[?1070$p\x1b[?1070l\x1b[?1070$p");
+        assert_eq!(t.pty_response, b"\x1b[?1070;1$y\x1b[?1070;2$y");
+        for byte in b"\x1bPq#42;2;100;0;0\x1b\\" {
+            feed(&mut t, &[*byte]);
+        }
+        feed(&mut t, b"\x1b[?1070l\x1bPq#42;2;0;100;0~\x18");
+        let pixel = |t: &Terminal| {
+            let id = t.grid.image_placements.last().unwrap().id;
+            t.images.get(id).unwrap().data[..4].to_vec()
+        };
+        feed(&mut t, b"\x1bPq#42~\x1b\\");
+        assert_eq!(pixel(&t), [255, 0, 0, 255]);
+        feed(&mut t, b"\x1b[?1070h\x1bPq#42~\x1b\\");
+        assert_eq!(pixel(&t), [0, 0, 0, 255]);
+        feed(&mut t, b"\x1b[?1070l\x1bc");
+        assert_eq!(t.grid.is_mode_set(1070), Some(true));
+    }
+
+    #[test]
     fn sixel_display_mode_and_cursor_right() {
         // DECSDM: top-left, cursor unchanged.
         let mut t = term(10, 6, b"\x1b[?80h\x1b[3;4H");
@@ -5647,6 +5675,10 @@ mod review_regression_tests {
         let mut t = term(10, 6, b"\x1b[?8452h\x1b[2;3H");
         feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
         assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 4));
+        let mut bottom = term(10, 6, b"\x1b[?8452h\x1b[5;3H");
+        feed(&mut bottom, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");
+        assert_eq!((bottom.grid.cursor_row, bottom.grid.cursor_col), (5, 4));
+        assert_eq!(bottom.grid.scrollback_total(), 0);
         // Default: below the image.
         let mut t = term(10, 6, b"\x1b[2;3H");
         feed(&mut t, b"\x1bP0;1q\"1;1;16;32#1~\x1b\\");

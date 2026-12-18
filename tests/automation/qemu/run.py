@@ -847,11 +847,30 @@ class Guest:
         if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout"):
             self.key("ret")
         if name == "kitty":
+            self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")
+                        and self.font.find(im, "updated", [4]))
+            self.key("ret")
             self.expect("kitty-removed", lambda im: self.font.find(im, "retained")
                         and not has_color(im, (255, 0, 0), 1)
                         and not has_color(im, (0, 0, 255), 1))
             self.key("ret")
+            def bands(im, first):
+                fixed = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+                return all(im.getpixel((x, y + i * 20)) == color
+                           for x, y, colors in [(13, 38, first), (53, 78, fixed)]
+                           for i, color in enumerate(colors))
+
+            black = (0, 0, 0)
+            self.expect("kitty-up", lambda im: bands(im, [(0, 255, 0), (0, 0, 255), black, black]))
+            self.key("ret")
+            self.expect("kitty-down", lambda im: bands(im, [black, black, black, (0, 255, 0)]))
+            self.key("ret")
             self.expect("kitty-virtual", lambda im: image_bars(im, "kitty", kitty_size=(60, 40)))
+            self.key("ret")
+        if name == "sixel":
+            self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
+                        and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]
+                                for y, color in [(8, (255, 0, 0)), (28, (255, 0, 0)), (48, (0, 0, 0))]))
             self.key("ret")
         if name == "alternate":
             self.expect("restored", lambda im: has_color(im, (179, 89, 206), 1000)

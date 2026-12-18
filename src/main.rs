@@ -7068,9 +7068,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
-            let (u0, v0, u1, v1) = placement.uv();
+            let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
+            let y = margin_y + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         // Keep images inside their pane: anything drawn over a neighbour
@@ -7124,9 +7123,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let y = margin_y + display_row as f32 * cell_h + placement.offset_y as f32;
-            let (draw_w, draw_h) = placement.draw_size(cell_w, cell_h);
-            let (u0, v0, u1, v1) = placement.uv();
+            let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
+            let y = margin_y + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         // Keep images inside their pane: anything drawn over a neighbour

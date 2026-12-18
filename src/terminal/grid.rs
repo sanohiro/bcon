@@ -105,7 +105,11 @@ pub struct ImagePlacement {
     pub pixel_width: u32,
     /// Image pixel height
     pub pixel_height: u32,
-    /// Overlay mode (C=1): image is not removed by text writes
+    pub is_sixel: bool,
+    /// Rows permanently clipped by scrolling inside the top/bottom margins.
+    pub clipped_top: usize,
+    pub clipped_bottom: usize,
+    /// Screen-relative placement (Kitty C=1 or Sixel DECSDM)
     pub overlay: bool,
     /// Z-index for layering (negative = below text, positive/zero = above text)
     pub z: i32,
@@ -136,10 +140,12 @@ pub struct ImagePlacement {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ImageCursor {
-    Below,
-    Right,
-    Stay,
+pub enum ImageMode {
+    Kitty,
+    KittyOverlay,
+    SixelBelow,
+    SixelRight,
+    SixelDisplay,
 }
 
 impl ImagePlacement {
@@ -147,6 +153,48 @@ impl ImagePlacement {
     /// row below its cell height.
     pub fn covered_rows(&self) -> usize {
         self.height_cells + usize::from(self.offset_y > 0)
+    }
+
+    /// Keep the source and requested size intact. A scaled image can have
+    /// fewer source pixels than rows, so integer source cropping loses data.
+    pub fn visible_region(&self, cw: f32, ch: f32) -> (f32, f32, f32, (f32, f32, f32, f32)) {
+        let (width, height) = self.draw_size(cw, ch);
+        let (u0, v0, u1, v1) = self.uv();
+        let offset = self.offset_y as f32;
+        if self.clipped_top == 0 && self.clipped_bottom == 0 {
+            return (offset, width, height, (u0, v0, u1, v1));
+        }
+        let cut = self.clipped_top as f32 * ch;
+        let start = (cut - offset).clamp(0., height);
+        let end = if self.clipped_bottom == 0 {
+            height
+        } else {
+            (cut + self.height_cells as f32 * ch - offset).clamp(start, height)
+        };
+        let uv = (u0, v0 + (v1 - v0) * (start / height), u1, v0 + (v1 - v0) * (end / height));
+        ((offset - cut).max(0.), width, end - start, uv)
+    }
+
+    fn scroll_kitty(&mut self, top: u64, end: u64, n: usize, up: bool) -> bool {
+        // A placement crossing a margin stays fixed, even if its first
+        // row is inside the scrolling region.
+        if self.row < top || self.row + self.height_cells as u64 > end {
+            return true;
+        }
+        let room = if up { self.row - top } else { end - self.row - self.height_cells as u64 };
+        let clipped = n.saturating_sub(room as usize);
+        if clipped >= self.height_cells {
+            return false;
+        }
+        self.height_cells -= clipped;
+        if up {
+            self.row -= (n - clipped) as u64;
+            self.clipped_top += clipped;
+        } else {
+            self.row += n as u64;
+            self.clipped_bottom += clipped;
+        }
+        true
     }
 
     /// The displayed part of the image: the source rectangle (x, y, w, h)
@@ -196,7 +244,8 @@ impl ImagePlacement {
             (c, 0) => ((cw * c as f64 + ox) * h / w / ch).ceil(),
             (_, r) => r as f64,
         };
-        (cols.clamp(1.0, 1e6) as usize, rows.clamp(1.0, 1e6) as usize)
+        let rows = rows.clamp(1.0, 1e6) as usize;
+        (cols.clamp(1.0, 1e6) as usize, rows.saturating_sub(self.clipped_top + self.clipped_bottom).max(1))
     }
 }
 
@@ -1231,6 +1280,8 @@ pub struct Grid {
     // ===== Grouped state =====
     /// Terminal mode flags
     pub modes: TerminalModes,
+    /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
+    pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
     pub(crate) frame_complete: bool,
     pub(crate) sync_deadline: Option<std::time::Instant>,
@@ -1353,6 +1404,7 @@ impl Grid {
             title_stack: Vec::new(),
             custom_palette: [None; 256],
             modes: TerminalModes::new(),
+            sixel_registers: None,
             just_reset: false,
             frame_complete: false,
             output_changed: true,
@@ -2332,7 +2384,7 @@ impl Grid {
             }
         }
 
-        // Remove images overlapping with written cells
+        // Remove scrolling Sixel images overlapping the written cells
         self.remove_images_at_cell(self.cursor_row, self.cursor_col, char_width);
 
         self.cursor_col += char_width;
@@ -2403,7 +2455,7 @@ impl Grid {
                 for row in (self.cursor_row + 1)..self.rows {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
-                    self.remove_images_at_row(row);
+                    self.remove_images_at_cell(row, 0, self.cols);
                     self.mark_dirty(row);
                 }
             }
@@ -2412,7 +2464,7 @@ impl Grid {
                 for row in 0..self.cursor_row {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
-                    self.remove_images_at_row(row);
+                    self.remove_images_at_cell(row, 0, self.cols);
                     self.mark_dirty(row);
                 }
                 self.erase_in_line(1);
@@ -2482,8 +2534,7 @@ impl Grid {
                 }
                 // The line no longer runs on into the next one (xterm).
                 self.wrapped_lines[row] = false;
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, self.cursor_col, self.cols.saturating_sub(self.cursor_col));
             }
             1 => {
                 let end = self.cursor_col.min(self.cols - 1);
@@ -2494,14 +2545,12 @@ impl Grid {
                 for col in 0..=end {
                     *self.cell_mut(row, col) = blank.clone();
                 }
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, 0, end + 1);
             }
             2 => {
                 self.clear_row_with_bg(row);
                 self.wrapped_lines[row] = false;
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, 0, self.cols);
             }
             _ => {}
         }
@@ -2524,23 +2573,6 @@ impl Grid {
         }
     }
 
-    /// Delete images overlapping specified row (screen-relative)
-    /// Overlay images (C=1) are not removed by text/row operations
-    fn remove_images_at_row(&mut self, row: usize) {
-        let abs_row = row as u64 + self.scrollback_total;
-        let mut removed = Vec::new();
-        self.image_placements.retain(|p| {
-            if p.overlay || p.is_virtual {
-                return true;
-            }
-            let img_end = p.row + p.height_cells.saturating_sub(1) as u64;
-            let keep = abs_row < p.row || abs_row > img_end;
-            if !keep { removed.push((p.row, p.covered_rows())); }
-            keep
-        });
-        self.mark_image_rows_dirty(&removed);
-    }
-
     /// Redraw the screen rows a removed (absolute-row) placement covered
     /// (see `ImagePlacement::covered_rows`),
     /// since the renderer only repaints dirty rows.
@@ -2554,17 +2586,16 @@ impl Grid {
         }
     }
 
-    /// Delete images overlapping specified cell range (screen-relative row)
-    /// Overlay images (C=1) and images below text (z<0) are not removed by text writes
+    /// Only scrolling Sixel images are erased by text operations.
     fn remove_images_at_cell(&mut self, row: usize, col: usize, width: usize) {
-        if self.image_placements.is_empty() {
+        if width == 0 || self.image_placements.is_empty() {
             return;
         }
         let abs_row = row as u64 + self.scrollback_total;
         let col_end = col.saturating_add(width);
         let mut removed = Vec::new();
         self.image_placements.retain(|p| {
-            if p.overlay || p.is_virtual || p.z < 0 {
+            if p.overlay || !p.is_sixel {
                 return true;
             }
             let img_row_end = p.row + p.height_cells as u64;
@@ -2656,6 +2687,9 @@ impl Grid {
             self.image_placements.retain_mut(|p| {
                 if p.overlay || p.is_virtual {
                     return true;
+                }
+                if !p.is_sixel && (top > 0 || bottom + 1 < self.rows) {
+                    return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
                     if p.row < abs_top + n as u64 {
@@ -3144,6 +3178,9 @@ impl Grid {
             if p.overlay || p.is_virtual {
                 return true;
             }
+            if !p.is_sixel && (top > 0 || bottom + 1 < self.rows) {
+                return p.scroll_kitty(abs_top, abs_bottom + 1, n, false);
+            }
             if p.row >= abs_top && p.row <= abs_bottom {
                 let new_row = p.row + n as u64;
                 if new_row + p.height_cells as u64 > abs_bottom + 1 {
@@ -3321,6 +3358,7 @@ impl Grid {
             12 => Some(self.cursor.blink),
             47 | 1047 => Some(self.alternate_screen.is_some()),
             1015 => Some(self.modes.mouse_urxvt),
+            1070 => Some(self.sixel_registers.is_none()),
             8452 => Some(self.modes.sixel_cursor_right),
             _ => None, // Unknown mode
         }
@@ -3636,7 +3674,7 @@ impl Grid {
         pixel_height: u32,
         cell_width: u32,
         cell_height: u32,
-        cursor: ImageCursor,
+        mode: ImageMode,
         display_cols: u32,
         display_rows: u32,
         z_index: i32,
@@ -3660,7 +3698,10 @@ impl Grid {
             height_cells: 0,
             pixel_width,
             pixel_height,
-            overlay: cursor == ImageCursor::Stay,
+            clipped_top: 0,
+            clipped_bottom: 0,
+            is_sixel: matches!(mode, ImageMode::SixelBelow | ImageMode::SixelRight | ImageMode::SixelDisplay),
+            overlay: matches!(mode, ImageMode::KittyOverlay | ImageMode::SixelDisplay),
             z: z_index,
             offset_x,
             offset_y,
@@ -3693,7 +3734,7 @@ impl Grid {
             self.cursor_col,
             width_cells,
             height_cells,
-            if cursor == ImageCursor::Stay { 1 } else { 0 }
+            u8::from(placement.overlay)
         );
 
         let mut superseded: Vec<u32> = Vec::new();
@@ -3701,104 +3742,31 @@ impl Grid {
         // the earlier one (moving or resizing it without flicker).
         self.remove_placement(id, placement_id);
 
-        if cursor == ImageCursor::Stay {
-            // C=1: place image at cursor position, do not move cursor
-            // Overlay mode: text writes don't remove this image
-            // Overlay uses screen-relative row (doesn't scroll with text)
-            let new_row = self.cursor_row as u64;
-            let new_col = self.cursor_col;
-            let new_row_end = new_row + height_cells as u64;
-            let new_col_end = new_col + width_cells;
-            self.image_placements.retain(|p| {
-                if !p.overlay || p.z != z_index {
-                    return true;
-                }
-                let p_row_end = p.row + p.height_cells as u64;
-                let p_col_end = p.col + p.width_cells;
-                let fully_covered = p.row >= new_row
-                    && p_row_end <= new_row_end
-                    && p.col >= new_col
-                    && p_col_end <= new_col_end;
-                if fully_covered {
-                    superseded.push(p.id);
-                    false
-                } else {
-                    true
-                }
-            });
-
-            placement.row = new_row;
-            placement.col = new_col;
-            self.push_placement(placement);
-        } else {
-            let mut new_row = self.cursor_row as u64 + self.scrollback_total;
-            let mut new_col = self.cursor_col;
-            // Sixel video streaming dedup (z < 0 only): mpv --vo=sixel
-            // sends frames at z=-1 with cursor positions corrupted by
-            // interleaved status text. Reuse the first frame's position.
-            // For z >= 0 (Kitty graphics, static sixel), just remove
-            // fully-covered placements without position reuse — apps like
-            // yazi place different images at different positions.
-            if z_index < 0 {
-                // Sixel video streaming dedup: only supersede z<0
-                // placements whose rows OVERLAP with the new image.
-                // This allows consecutive `chafa -f sixel` calls to
-                // stack images vertically while still deduplicating
-                // mpv's repeated same-position frames.
-                let new_row_end = new_row + height_cells as u64;
-                let mut reuse_pos: Option<(u64, usize)> = None;
-                self.image_placements.retain(|p| {
-                    if p.overlay || p.is_virtual || p.z != z_index {
-                        return true;
-                    }
-                    let p_row_end = p.row + p.height_cells as u64;
-                    let overlaps = new_row < p_row_end && new_row_end > p.row;
-                    if overlaps {
-                        if reuse_pos.is_none() {
-                            reuse_pos = Some((p.row, p.col));
-                        }
-                        superseded.push(p.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some((prev_row, prev_col)) = reuse_pos {
-                    new_row = prev_row;
-                    new_col = prev_col;
-                }
-            } else {
-                // z >= 0: remove fully-covered placements at same z
-                let new_row_end = new_row + height_cells as u64;
-                let new_col_end = new_col + width_cells;
-                self.image_placements.retain(|p| {
-                    if p.overlay || p.is_virtual || p.z != z_index {
-                        return true;
-                    }
-                    let p_row_end = p.row + p.height_cells as u64;
-                    let p_col_end = p.col + p.width_cells;
-                    let fully_covered = p.row >= new_row
-                        && p_row_end <= new_row_end
-                        && p.col >= new_col
-                        && p_col_end <= new_col_end;
-                    if fully_covered {
-                        superseded.push(p.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
+        let overlay = placement.overlay;
+        placement.row = self.cursor_row as u64 + if overlay { 0 } else { self.scrollback_total };
+        placement.col = self.cursor_col;
+        let row_end = placement.row + height_cells as u64;
+        let col_end = placement.col + width_cells;
+        // A negative z index only controls layering. Keep independent
+        // images on the same row and never reuse another image's position.
+        self.image_placements.retain(|p| {
+            if p.overlay == overlay && !p.is_virtual && p.z == z_index && p.is_sixel == placement.is_sixel
+                && p.row >= placement.row && p.row + p.height_cells as u64 <= row_end
+                && p.col >= placement.col && p.col + p.width_cells <= col_end
+            {
+                superseded.push(p.id);
+                return false;
             }
+            true
+        });
+        self.push_placement(placement);
 
-            placement.row = new_row;
-            placement.col = new_col;
-            self.push_placement(placement);
-
+        if !overlay {
             // Kitty and Sixel mode 8452 leave the cursor just to the right
             // on the last row. Resolve wrapping before scrolling so a
             // placement ending on the bottom row need not scroll twice.
             let right = self.cursor_col + width_cells;
-            let beside = cursor == ImageCursor::Right && right < self.cols;
+            let beside = matches!(mode, ImageMode::Kitty | ImageMode::SixelRight) && right < self.cols;
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
             if target_cursor_row >= self.rows {
                 let scroll_needed = target_cursor_row + 1 - self.rows;
@@ -3949,20 +3917,20 @@ impl Grid {
     /// it goes at the cursor, which then moves below it, or with ?8452 to
     /// its right on its last row, as xterm does.
     pub fn place_sixel(&mut self, id: u32, width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u32> {
-        let place = |grid: &mut Self, cursor| {
-            grid.place_image(id, 0, width, height, cell_w, cell_h, cursor, 0, 0,
+        let place = |grid: &mut Self, mode| {
+            grid.place_image(id, 0, width, height, cell_w, cell_h, mode, 0, 0,
                 0, // z=0: removed by text writes (yazi preview clear)
                 0, 0, 0, 0, 0, 0)
         };
         if self.modes.sixel_display_mode {
             let cursor = (self.cursor_row, self.cursor_col);
             (self.cursor_row, self.cursor_col) = (0, 0);
-            let superseded = place(self, ImageCursor::Stay);
+            let superseded = place(self, ImageMode::SixelDisplay);
             (self.cursor_row, self.cursor_col) = cursor;
             return superseded;
         }
-        let cursor = if self.modes.sixel_cursor_right { ImageCursor::Right } else { ImageCursor::Below };
-        place(self, cursor)
+        let mode = if self.modes.sixel_cursor_right { ImageMode::SixelRight } else { ImageMode::SixelBelow };
+        place(self, mode)
     }
 
     /// Filter both screens. Returns whether the visible screen changed.
@@ -5202,7 +5170,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 480/20 = 24 rows. cursor should land at row 24, not inside image.
         assert_eq!(g.cursor_row, 24);
         assert_eq!(g.cursor_col, 0);
@@ -5216,7 +5184,7 @@ mod tests {
         g.cursor_row = 30; // near bottom (40 rows)
         g.cursor_col = 0;
         // Image 24 rows tall, only 10 rows below cursor → must scroll
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // cursor should be at rows-1 = 39, below image
         assert_eq!(g.cursor_row, 39);
         // image placement should exist
@@ -5228,34 +5196,21 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 16;
         // Image exactly fills remaining rows: 24 rows, rows_below=24
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 16 + 24 = 40 = rows → needs scroll
         assert_eq!(g.cursor_row, 39);
     }
 
-    // ---- z<0 dedup (sixel video) ----
-
     #[test]
-    fn sixel_dedup_reuses_position() {
+    fn negative_kitty_images_keep_independent_positions() {
         let mut g = make_grid();
-        g.cursor_row = 0;
-        g.cursor_col = 2;
-        // Frame 1: z=-1, placed at (0,2)
-        let sup = g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
-        assert!(sup.is_empty());
-        assert_eq!(g.image_placements.len(), 1);
-        assert_eq!(g.image_placements[0].col, 2);
-
-        // Frame 2: cursor drifted to col 56 (mpv status pollution)
-        // but same row → overlaps → dedup fires
-        g.cursor_row = 0;
-        g.cursor_col = 56;
-        let sup = g.place_image(2, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
-        assert_eq!(sup.len(), 1); // superseded frame 1
-        assert_eq!(sup[0], 1);
-        assert_eq!(g.image_placements.len(), 1);
-        // Should reuse frame 1's position, NOT cursor col 56
-        assert_eq!(g.image_placements[0].col, 2);
+        for (id, col) in [(1, 2), (2, 56)] {
+            g.cursor_row = 0;
+            g.cursor_col = col;
+            let old = g.place_image(id, 0, 100, 60, 10, 20, ImageMode::Kitty, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+            assert!(old.is_empty());
+        }
+        assert_eq!(g.image_placements.iter().map(|p| p.col).collect::<Vec<_>>(), [2, 56]);
     }
 
     #[test]
@@ -5264,14 +5219,14 @@ mod tests {
         // First chafa -f sixel at row 0
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 200, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 200/20 = 10 rows. cursor now at row 10.
         assert_eq!(g.cursor_row, 10);
         assert_eq!(g.image_placements.len(), 1);
 
         // Second chafa -f sixel at row 10 (below first)
         g.cursor_col = 2;
-        g.place_image(2, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 640, 200, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Both images should coexist (different rows, no overlap)
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
@@ -5283,7 +5238,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 3;
         g.cursor_col = 0;
-        g.place_image(1, 0, 100, 60, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 60, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.clear_dirty();
         g.cursor_row = 3;
         g.put_char('X');
@@ -5292,12 +5247,33 @@ mod tests {
     }
 
     #[test]
+    fn margins_clip_scaled_images_and_preserve_crossing_placements() {
+        let mut g = make_grid();
+        for (id, row, col) in [(1, 2, 0), (2, 4, 8)] {
+            g.cursor_row = row;
+            g.cursor_col = col;
+            g.place_image(id, 0, 1, 1, 10, 20, ImageMode::Kitty, 4, 4, 0, 0, 0, 0, 0, 0, 0);
+        }
+        g.scroll_top = 2;
+        g.scroll_bottom = 5;
+        let fixed = g.image_placements[1].clone();
+        g.scroll_up(1);
+        g.scroll_down(2);
+        let p = &g.image_placements[0];
+        assert_eq!((p.row, p.height_cells), (4, 2));
+        assert_eq!(p.visible_region(10., 20.), (0., 40., 40., (0., 0.25, 1., 0.75)));
+        assert_eq!(p.cells(10, 20), (4, 2));
+        g.scroll_up(4);
+        assert_eq!(g.image_placements, [fixed]);
+    }
+
+    #[test]
     fn region_scroll_dropping_an_image_redraws_rows_below_the_region() {
         let mut g = make_grid();
         g.cursor_row = 2;
         g.cursor_col = 0;
         // 4 rows tall, starting inside a 2..=3 region and extending below it.
-        g.place_image(1, 0, 100, 80, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 80, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.scroll_top = 2;
         g.scroll_bottom = 3;
         g.clear_dirty();
@@ -5307,11 +5283,27 @@ mod tests {
     }
 
     #[test]
+    fn partial_line_erase_only_removes_intersecting_sixels() {
+        let mut g = make_grid();
+        g.cursor_col = 5;
+        g.place_sixel(1, 20, 20, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = 7;
+        g.erase_in_line(0);
+        g.cursor_col = 4;
+        g.erase_in_line(1);
+        assert!(g.references_image(1));
+        g.cursor_col = 5;
+        g.erase_in_line(1);
+        assert!(!g.references_image(1));
+    }
+
+    #[test]
     fn sixel_removed_by_text_writes() {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 960, 720, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 0;
         g.cursor_col = 2;
         g.put_char('X');
@@ -5327,28 +5319,32 @@ mod tests {
         // Image A at (0, 5)
         g.cursor_row = 0;
         g.cursor_col = 5;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements[0].col, 5);
 
         // Image B at (10, 20) — different position, z=0
         g.cursor_row = 10;
         g.cursor_col = 20;
-        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Should NOT reuse image A's position
         assert_eq!(g.image_placements.last().unwrap().col, 20);
     }
 
     #[test]
-    fn kitty_image_removed_by_text_write() {
+    fn kitty_image_survives_text_writes_and_partial_erases() {
         let mut g = make_grid();
         g.cursor_row = 5;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements.len(), 1);
-        // Write text over the image area (z>=0 should be removed)
         g.cursor_row = 5;
         g.cursor_col = 0;
         g.put_char('X');
+        g.erase_in_line(2);
+        g.erase_in_display(0);
+        g.erase_in_display(1);
+        assert_eq!(g.image_placements.len(), 1);
+        g.erase_in_display(2);
         assert_eq!(g.image_placements.len(), 0);
     }
 
@@ -5359,7 +5355,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Overlay should survive text writes
         g.cursor_row = 0;
         g.cursor_col = 0;
@@ -5371,16 +5367,16 @@ mod tests {
     fn clear_screen_removes_overlays_keeps_scrollback() {
         let mut g = make_grid();
         // A normal image that scrolls fully into the scrollback.
-        g.place_image(1, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 20, 20, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = g.rows - 1;
         for _ in 0..g.rows {
             g.linefeed();
         }
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(2, 0, 20, 20, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 20, 20, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 3;
-        g.place_image(3, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(3, 0, 20, 20, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.erase_in_display(2);
         let ids: Vec<u32> = g.image_placements.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![1]);
@@ -5391,8 +5387,8 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Second overlay at same position should supersede first
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);

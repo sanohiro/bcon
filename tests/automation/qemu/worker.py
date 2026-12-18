@@ -304,9 +304,19 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     Path(case + ".ready").touch()
     Path(case + ".received").write_text(input())
     if case == "kitty" and check_removal:
+        display("\033[Habc\033[2;1H\033[2K\033[5;1Hupdated")
+        input()
         # Remove the placement without clearing or rewriting the surrounding text.
         display("\033_Ga=d,d=A,q=2;\033\\")
         input()
+        # Three bands. Only the first placement fits in rows 2 through 5.
+        bands = b"".join(rgb * 200 for rgb in (b"\xff\0\0", b"\0\xff\0", b"\0\0\xff"))
+        picture = "\033_Ga=T,f=24,s=10,v=60,q=2;" + base64.b64encode(bands).decode() + "\033\\"
+        display("\033[?25l\033[2;1H" + picture + "\033[4;5H" + picture + "\033[2;5r\033[S")
+        input()
+        display("\033[3T")
+        input()
+        display("\033[r\033[2J\033[H\033[?25h")
         # Yazi's Unicode Kitty driver leaves both cell counts implicit.
         pixels = (b"\xff\x00\x00" * 30 + b"\x00\x00\xff" * 30) * 40
         display("\033_Ga=T,U=1,i=42,f=24,s=60,v=40,q=2;" + base64.b64encode(pixels).decode() + "\033\\")
@@ -317,6 +327,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[0m\033[8;1H")
         input()
         display("\033_Ga=d,d=I,i=42,q=2;\033\\")
+    if case == "sixel" and check_removal:
+        display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"
+                "\033[2;1H\033Pq#42!20~\033\\\033[?1070h"
+                "\033[3;1H\033Pq#42!20~\033\\\033[4;1Hpalette")
+        input()
     if case == "alternate":
         display("\033[?1049l")
         input()

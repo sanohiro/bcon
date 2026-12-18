@@ -238,7 +238,7 @@ pub fn candidate<'a>(
         || term.copy_mode.is_some()
         || term.search.is_some()
         || term.active_progress.is_some()
-        || p.is_virtual
+        || p.is_virtual || p.clipped_top != 0 || p.clipped_bottom != 0
         || !term.placement_in_view(p)
     {
         return None;

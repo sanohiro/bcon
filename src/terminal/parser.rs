@@ -675,7 +675,7 @@ impl<'a> Perform for Performer<'a> {
             ('q', []) | ('q', [b'0'..=b'9']) => {
                 trace!("Sixel DCS started");
                 let params: Vec<u16> = params.iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_params(&params)));
+                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_registers(&params, self.grid.sixel_registers.as_ref())));
             }
             // XTGETTCAP: DCS + q Pt ST
             ('q', [b'+']) => {
@@ -728,7 +728,7 @@ impl<'a> Perform for Performer<'a> {
                 }
                 DcsHandler::Sixel(decoder) => {
                     let id = self.images.unnamed_id();
-                    if let Some(sixel_img) = decoder.finish(id) {
+                    if let Some(sixel_img) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) {
                         info!(
                             "Sixel image decode complete: {}x{} (id={})",
                             sixel_img.width, sixel_img.height, sixel_img.id
@@ -861,6 +861,13 @@ impl<'a> Performer<'a> {
             80 => {
                 // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
                 self.grid.modes.sixel_display_mode = enable;
+            }
+            1070 => {
+                if enable {
+                    self.grid.sixel_registers = None;
+                } else {
+                    self.grid.sixel_registers.get_or_insert_default();
+                }
             }
             8452 => {
                 // Sixel graphics leave the cursor to the right of the image
