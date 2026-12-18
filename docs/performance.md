@@ -6,6 +6,54 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Printable ASCII scanning
+
+Text and OSC parsing share a scanner for the first byte outside
+0x20–0x7e. On x86-64, slices of at least 64 bytes start with one
+8-byte word. This catches an early escape or UTF-8 lead byte before
+checking for AVX2. The vector path adds one with byte wraparound,
+so a single signed comparison rejects control characters, DEL and
+non-ASCII bytes. A 32-byte load ending at the slice boundary may
+overlap previously checked input. Short slices and CPUs without
+AVX2 retain the word scan. AArch64 still uses 16-byte NEON blocks.
+
+We timed the old and new scanners on an x86-64 WSL2 host with
+runtime feature detection and optimized Rust builds. Each entry
+is the median of 11 batches per version, alternating in ABBA order.
+These times measure a single prefix search on a hot buffer.
+
+| Input | Previous (ns) | AVX2 build (ns) |
+| --- | ---: | ---: |
+| 32 printable bytes | 2.47 | 2.48 |
+| 64 printable bytes | 4.80 | 3.11 |
+| 80 printable bytes | 5.89 | 3.53 |
+| 120 printable bytes | 8.91 | 3.89 |
+| 4,096 printable bytes | 300.97 | 91.07 |
+| 80 bytes, UTF-8 lead at offset 1 | 1.23 | 1.02 |
+| 80 bytes, UTF-8 lead at offset 20 | 2.07 | 2.49 |
+| 4,096 bytes, UTF-8 lead at offset 8 | 1.69 | 2.51 |
+
+Starting AVX2 at 32 bytes slowed short lines. Testing the first word
+before dispatch also avoids the vector call on very short prefixes.
+A stop shortly after that first word still costs more. Both builds
+used the same printable input with 0xe3 inserted for the mixed cases.
+
+One untraced 1024×768 llvmpipe KVM run per build compared release
+binaries against `e72cb27`. The 10,000-line ASCII burst reached its
+visible marker in 17.52 → 17.44 ms and its cursor reply in a separate
+test in 2.63 → 2.62 ms. Listing took 52.12 → 51.96 ms. Median key,
+typing and click latency moved from 12.11/13.00/13.00 ms to
+11.91/13.46/13.38 ms. Initial RSS changed from 124,908 to 125,056
+KiB and RSS after mixed output from 158,944 to 150,528 KiB. The
+benefit is local to the scanner. The end-to-end differences in this
+single comparison are inconclusive.
+
+Shared tests checked every possible byte and compared unaligned
+slices of lengths 0–128 with a bytewise reference. They ran on the
+AVX2 host and under QEMU user emulation for a Nehalem CPU without
+AVX2 and a Cortex-A53 with NEON. AArch64 also passed a Linux
+cross-check with tests enabled. Native ARM timing was not measured.
+
 ## Direct RGB decoding with AVX2 and NEON
 
 For uncompressed, chunked Kitty RGB transfers, each group of four
@@ -79,11 +127,11 @@ compiler auto-vectorization and dependency internals.
 | RGB to RGBA expansion | AVX2 or SSSE3 | NEON | [expand_rgb](../src/terminal/kitty.rs) |
 | DRM channel swap and opacity check | AVX2 | NEON | [copy_rows](../src/drm/video.rs) |
 | Ordinary wide UTF-8 | SSSE3 | NEON | [decode_wide](../src/terminal/grid.rs) |
-| Printable ASCII in text and OSC | Portable 8-byte word scan | NEON | [printable_prefix](../src/terminal/grid.rs) |
+| Printable ASCII in text and OSC | AVX2 or 8-byte word scan | NEON | [printable_prefix](../src/terminal/grid.rs) |
 
-Every explicit AVX2 operation has a NEON counterpart. Only the ASCII
-scan uses NEON without an explicit x86 SIMD implementation. On x86
-the word scan still processes eight bytes at a time.
+Every explicit AVX2 operation has a NEON counterpart. Each NEON
+operation also has an x86 SIMD implementation, including SSSE3
+for wide text.
 
 ## First draw during input enumeration
 

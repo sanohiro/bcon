@@ -632,18 +632,59 @@ impl Span {
     }
 }
 
-// Scan eight bytes per word. With the high bit set, each subtraction
-// stays in its own byte. The first non-printable lane stops the run.
 #[inline]
 pub(super) fn printable_prefix(bytes: &[u8]) -> usize {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let mut pos = 0;
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 64 {
+        // Mixed text and short escape sequences often stop in the first
+        // word even when the remaining input spans a whole row.
+        let n = printable_words(&bytes[..8]);
+        if n != 8 { return n; }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor supports AVX2 and at least 32 bytes remain.
+            return n + unsafe { printable_avx2(&bytes[n..]) };
+        }
+        return n + printable_words(&bytes[n..]);
+    }
     #[cfg(target_arch = "aarch64")]
     if bytes.len() >= 16 && crate::neon::available() {
-        // SAFETY: NEON is available. The helper only reads complete blocks.
-        pos = unsafe { crate::neon::printable_blocks(bytes) };
+        // SAFETY: NEON is available. The helper reads only complete blocks.
+        let n = unsafe { crate::neon::printable_blocks(bytes) };
+        return n + printable_words(&bytes[n..]);
     }
-    for word in bytes[pos..].chunks_exact(8) {
+    printable_words(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn printable_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(bytes.len() >= 32);
+    let last = bytes.len() - 32;
+    let mut pos = 0;
+    loop {
+        // SAFETY: pos never exceeds len - 32. No alignment is required.
+        let data = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(pos).cast()) };
+        // Wrapping addition maps printable ASCII to signed 33..=127.
+        // DEL becomes -128 and all high bytes land in -127..=0.
+        let shifted = _mm256_add_epi8(data, _mm256_set1_epi8(1));
+        let stop = _mm256_cmpgt_epi8(_mm256_set1_epi8(33), shifted);
+        let mask = _mm256_movemask_epi8(stop);
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        if pos == last { return bytes.len(); }
+        // Overlap the last block with bytes already known to be printable.
+        pos = (pos + 32).min(last);
+    }
+}
+
+// With the high bit set, each subtraction stays in its own byte.
+#[inline]
+fn printable_words(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut pos = 0;
+    for word in bytes.chunks_exact(8) {
         let bits = u64::from_le_bytes(word.try_into().unwrap());
         let low = (bits | HIGH) - 0x2020_2020_2020_2020;
         let del = (bits | HIGH) - 0x7f7f_7f7f_7f7f_7f7f;
@@ -4550,6 +4591,26 @@ mod tests {
             grid.move_cursor_to(row + 1, 1);
             grid.put_char(if row == 0 { '界' } else { 'x' });
             assert_eq!(grid.is_sparse_screen(), row < 4);
+        }
+    }
+
+    #[test]
+    fn printable_prefix_handles_unaligned_blocks_and_short_tails() {
+        let mut buf = [b'~'; 192];
+        for start in 0..32 {
+            for len in 0..=128 {
+                let bytes = &mut buf[start..start + len];
+                assert_eq!(printable_prefix(bytes), len);
+                for pos in [0, 15, 16, 31, 32, 63, 64, 95, 96, len.saturating_sub(1)] {
+                    if pos >= len { continue; }
+                    for byte in [0, 0x1b, 0x1f, b' ', 0x7f, 0x80, 0xe3, 0xff] {
+                        bytes[pos] = byte;
+                        let expected = bytes.iter().take_while(|&&b| (32..=126).contains(&b)).count();
+                        assert_eq!(printable_prefix(bytes), expected, "start={start} len={len} pos={pos}");
+                    }
+                    bytes[pos] = b'~';
+                }
+            }
         }
     }
 
