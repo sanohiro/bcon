@@ -1509,14 +1509,17 @@ impl EmojiAtlas {
 
         // 2x supersampling: rasterize at 2x logical size
         const EMOJI_RENDER_SCALE: u32 = 2;
-        let render_h = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
-        if render_h == 0 || render_h > self.width.min(self.height)
+        let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
+        if side == 0 || side > self.width.min(self.height)
             || glyph.width == 0 || glyph.height == 0 {
             return None;
         }
-        let render_w = render_h; // Keep square aspect ratio
-
-        let (w, h) = (render_w, render_h);
+        // Keep a square slot for all renderers, with transparent padding
+        // around non-square bitmap strikes. New atlas space is zero-filled.
+        let (w, h) = (side, side);
+        let longest = glyph.width.max(glyph.height) as u64;
+        let fit = |n: u32| ((n as u64 * side as u64 + longest / 2) / longest).max(1) as u32;
+        let (render_w, render_h) = (fit(glyph.width), fit(glyph.height));
         // Check if atlas has space
         if self.cursor_x + w > self.width {
             // Move to next row
@@ -1553,8 +1556,10 @@ impl EmojiAtlas {
             self.data.resize(required, 0);
         }
         let scaled_data = resized.into_raw();
-        for (row, pixels) in scaled_data.chunks_exact(w as usize * 4).enumerate() {
-            let dst = ((y as usize + row) * self.width as usize + x as usize) * 4;
+        let left = x + (w - render_w) / 2;
+        let top = y + (h - render_h) / 2;
+        for (row, pixels) in scaled_data.chunks_exact(render_w as usize * 4).enumerate() {
+            let dst = ((top as usize + row) * self.width as usize + left as usize) * 4;
             self.data[dst..dst + pixels.len()].copy_from_slice(pixels);
         }
         self.damage.add(x..x + w, y..end);
@@ -1737,6 +1742,22 @@ mod tests {
             let hit = atlas.ensure_glyph('😀', 20).unwrap();
             assert_eq!((hit.uv_x, hit.uv_y), (first.uv_x, first.uv_y));
             assert_eq!(atlas.glyphs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn non_square_bitmaps_keep_their_aspect_inside_the_emoji_slot() {
+        for (width, height, left, top) in [(2, 1, 0, 4), (1, 2, 4, 0)] {
+            let mut atlas = EmojiAtlas::new(None);
+            let glyph = EmojiGlyph { width, height, data: vec![255; 8] };
+            atlas.add_glyph(1, glyph, 8).unwrap();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let alpha = atlas.data[((y * atlas.width + x) * 4 + 3) as usize];
+                    let inside = (left..16 - left).contains(&x) && (top..16 - top).contains(&y);
+                    assert_eq!(alpha, if inside { 255 } else { 0 });
+                }
+            }
         }
     }
 
