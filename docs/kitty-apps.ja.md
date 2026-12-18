@@ -62,7 +62,7 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 [terminal-code](https://terminal-code.com/) 0.4.7 と code-server 4.132.0 で表示、入力、Ctrl+S による保存を確認しました。bcon の共有メモリとキーボードの修正が必要です。
 
 - **仮想 X サーバーを使う場合**は Debian の `xvfb` と `xauth` を用意して `xvfb-run -a tode example.py`。
-- **X11・Wayland なしで使う場合（実験中）**は、公式の既定パスにインストールした 0.4.7 で以下を Bash から実行します。同梱の描画プロセスを先に起動します。内部パスやソケット名はバージョンに依存します。
+- **X11・Wayland なしで使う場合**（実験中）は、公式の既定パスにインストールした 0.4.7 で以下を Bash から実行します。同梱の描画プロセスを先に起動します。内部パスやソケット名はバージョンに依存します。
 
 ```bash
 app="$HOME/.local/lib/tode"
