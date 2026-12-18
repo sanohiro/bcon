@@ -27,7 +27,11 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 bcon
 ```
 
-終了するには `exit` を入力します。
+終了するには、次のコマンドを実行します。
+
+```sh
+exit
+```
 
 [日本語入力とキーバインドの設定](docs/configuration.ja.md#設定ファイルの生成---init-config) · [ログイン画面から使う（systemd）](docs/installation.ja.md#systemd)
 

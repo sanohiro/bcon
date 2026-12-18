@@ -27,7 +27,11 @@ After [installation](docs/installation.md#supported-systems), we recommend runni
 bcon
 ```
 
-Type `exit` to quit.
+To exit bcon, run the following command.
+
+```sh
+exit
+```
 
 [Configure keybindings and Japanese input](docs/configuration.md#generating-a-config-file---init-config) · [Use bcon at the login prompt (systemd)](docs/installation.md#systemd)
 

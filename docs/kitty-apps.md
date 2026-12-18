@@ -18,18 +18,39 @@ If your app uses terminal names, please recognize `TERM_PROGRAM=bcon` or `bcon <
 In a Debian KVM guest, we checked both the decoder log and screen pixels.
 Multiplexers can change detection and transport.
 
-| Application | Selection | What worked |
-| --- | --- | --- |
-| [Yazi 26.9.1](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) | Unknown terminal with both protocols prefers Sixel. Known terminals get specific drivers. | Automatic Sixel. We also exercised both Kitty drivers using temporary detection overrides inside test VMs. [Measurements](performance.md#yazi-previews-and-kitty-placement) |
-| [Chafa](https://github.com/hpjansson/chafa/blob/6c19a0f/chafa/chafa-term-db.c#L689-L694) | Terminal database, environment and optional probing. | `chafa -f kitty photo.png` on 1.14.5 |
-| [timg](https://github.com/hzeller/timg/blob/a401484/src/term-query.cc#L236-L342) | Matches terminal names and XTVERSION, then checks for Sixel. | `timg -p kitty photo.jpg` on 1.6.0 |
-| [Fastfetch](https://github.com/fastfetch-cli/fastfetch/blob/0e3a118/src/logo/logo.c#L709-L729) | Automatic image selection checks terminal process names. | `fastfetch --kitty-direct "$PWD/logo.png"` on 2.40.4. The plain `--kitty` path fell back to text in this VM. |
-| [mpv](https://mpv.io/manual/stable/#video-output-drivers-kitty) | Explicit video output driver | `mpv --vo=kitty video.mp4` on 0.40.0. Prefer direct transfer with this version due to [shared name reuse](performance.md#who-removes-the-shared-memory-name). |
-| [casty](https://github.com/sanohiro/casty) | Uses Kitty graphics and recognizes bcon for local file transport. | Automatic transport and forced inline PNG in 1.5.0 |
+[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+
+## Chafa
+
+[Chafa](https://github.com/hpjansson/chafa/blob/6c19a0f/chafa/chafa-term-db.c#L689-L694) 1.14.5 uses a terminal database, environment variables and optional probes. Select Kitty explicitly with the following command.
+
+```sh
+chafa -f kitty photo.png
+```
+
+## timg
+
+[timg](https://github.com/hzeller/timg/blob/a401484/src/term-query.cc#L236-L342) 1.6.0 checks terminal names and XTVERSION before testing for Sixel. To select Kitty, run the following command.
+
+```sh
+timg -p kitty photo.jpg
+```
+
+## casty
+
+[casty](https://github.com/sanohiro/casty) 1.5.0 recognizes bcon for local file transfer. We tested automatic transfer and forced inline PNG.
+
+```sh
+casty https://example.com
+```
 
 ## mpv
 
-Start with `mpv --vo=kitty video.mp4` for direct transfer locally or over SSH.
+For local playback or SSH, start with the [Kitty output driver](https://mpv.io/manual/stable/#video-output-drivers-kitty) in mpv 0.40.0 using direct transfer.
+
+```sh
+mpv --vo=kitty video.mp4
+```
 
 For local playback as a regular user, you can also transfer frames through shared memory.
 
@@ -50,19 +71,57 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 
 ## presenterm
 
-Put `![demo](photo.png)` in `slides.md`, then run `presenterm slides.md`.
-[Protocol options](https://mfontanini.github.io/presenterm/configuration/settings.html) include `--image-protocol kitty-local` and `--image-protocol kitty-remote` for inline transfer. We tested both locally.
+Save `photo.png` next to `slides.md` and add this line to the slide.
+
+```markdown
+![demo](photo.png)
+```
+
+Open the slides with automatic detection.
+
+```sh
+presenterm slides.md
+```
+
+To select a [protocol](https://mfontanini.github.io/presenterm/configuration/settings.html), choose one of the following commands. We tested both locally.
+
+Local transfer
+
+```sh
+presenterm --image-protocol kitty-local slides.md
+```
+
+Inline transfer for SSH
+
+```sh
+presenterm --image-protocol kitty-remote slides.md
+```
 
 ## rmpc
 
-Place `cover.png` next to a track in MPD's library and run [rmpc](https://github.com/mierak/rmpc) during playback. For an MPD server on port 16600, run `MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc`. We checked cover art during playback and after stopping.
+Place `cover.png` next to a track in MPD's library and start [rmpc](https://github.com/mierak/rmpc) during playback. We checked cover art during playback and after stopping.
+
+```sh
+rmpc
+```
+
+For a local MPD server on port 16600
+
+```sh
+MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
+```
 
 ## terminal-code
 
 We verified display, typing and saving with Ctrl+S in [terminal-code](https://terminal-code.com/) 0.4.7 with code-server 4.132.0. This requires the shared memory and keyboard fixes in bcon.
 
-- **With a virtual X server**, install Debian's `xvfb` and `xauth` packages and run `xvfb-run -a tode example.py`.
-- **Without X11 or Wayland (experimental)**, start the bundled renderer first. Run the following in Bash with 0.4.7 installed in its default location. Internal paths and the socket name depend on the version.
+**With a virtual X server**, install Debian's `xvfb` and `xauth` packages first.
+
+```sh
+xvfb-run -a tode example.py
+```
+
+**Without X11 or Wayland (experimental)**, start the bundled renderer first. Run the following in Bash with 0.4.7 installed in its default location. Internal paths and the socket name depend on the version.
 
 ```bash
 # Experimental. Locate terminal-code 0.4.7 and its bundled Pixel in the default installation.
@@ -83,11 +142,20 @@ done
 tode example.py
 ```
 
-**Quit with Ctrl+Q, then Enter.** This released all shared buffers in our test. Running `tode --shutdown` from another pane with the editor still open left 40 MiB allocated by the sender.
+**Quit with Ctrl+Q, then Enter.** This released all shared buffers in our test. Requesting shutdown from another pane with the editor still open left 40 MiB allocated by the sender.
+
+```sh
+# This left shared memory allocated in testing. Prefer Ctrl+Q, then Enter.
+# tode --shutdown
+```
 
 ## Yazi
 
-Yazi 26.9.1 normally uses Sixel when you run `yazi ~/Pictures` in bcon.
+[Yazi 26.9.1](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) normally selects Sixel in bcon. We tested both Kitty drivers using temporary overrides in test VMs. [Measurements](performance.md#yazi-previews-and-kitty-placement)
+
+```sh
+yazi ~/Pictures
+```
 
 To reduce the delay between previews, change the existing `[preview]` section
 in `~/.config/yazi/yazi.toml` or add it if missing.
@@ -109,7 +177,7 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 Older bcon builds may shrink previews to one cell. This experimental
 [Yazi detection override](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93)
 also affects child shells and editors. The ID is fictitious. Never export it globally.
-Run plain `yazi` to return to normal detection.
+Start Yazi without the override to return to normal detection.
 
 This wider preview pane shows a frame from [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) using Kitty Graphics.
 
@@ -117,7 +185,7 @@ This wider preview pane shows a frame from [NASA · Aurora Australis as seen fro
 
 ## Fastfetch
 
-Display a local PNG alongside your system information.
+[Fastfetch](https://github.com/fastfetch-cli/fastfetch/blob/0e3a118/src/logo/logo.c#L709-L729) 2.40.4 checks terminal process names. Use a local PNG. The plain `--kitty` option fell back to text in our VM.
 
 ```sh
 fastfetch --kitty-direct "$PWD/logo.png"
@@ -138,32 +206,118 @@ if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ]; then
 fi
 ```
 
-Try `kimg photo.jpg` or `kfetch "$PWD/logo.png"` in a new shell.
-For the experimental Yazi override, insert `alias kyazi='env KITTY_WINDOW_ID=1 yazi'` before `fi`.
+Try these examples in a new shell.
+
+```sh
+kimg photo.jpg
+kfetch "$PWD/logo.png"
+```
+
+For the experimental Yazi override, add this line before the `fi` above.
+
+```sh
+alias kyazi='env KITTY_WINDOW_ID=1 yazi'
+```
 
 ## More viewers and editors
 
 We verified Kitty decoding and visible pixels in Debian KVM with a single PNG.
 
-| Application | Usage |
-| --- | --- |
-| kitten icat 0.41.1 | `kitten icat photo.png`. Check capabilities with `kitten icat --detect-support`. We also tested the SSH-friendly `kitten icat --transfer-mode=stream photo.png` locally. |
-| ranger 4bd20bb | Install Pillow and put `set preview_images true` and `set preview_images_method kitty` on separate lines in `~/.config/ranger/rc.conf`. Debian 1.9.4-2 requires kitty in `TERM` and rejects bcon. |
-| image.nvim | `require("image").setup({ backend = "kitty", processor = "magick_cli" })` with ImageMagick and the plugin's rendering API. |
-| snacks.nvim | Add `image = { enabled = true, force = true }` to the plugin settings and open a PNG. |
-| Überzug++ | Start the layer with `ueberzug layer -o kitty` and send an image add command. |
-| Neofetch | `neofetch --kitty "$PWD/logo.png" --config none` with kitty tools installed. |
+### kitten icat 0.41.1
+
+```sh
+kitten icat photo.png
+```
+
+Check transfer support
+
+```sh
+kitten icat --detect-support
+```
+
+We also tested inline transfer for SSH locally.
+
+```sh
+kitten icat --transfer-mode=stream photo.png
+```
+
+### ranger
+
+For [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb), install Pillow and add these settings to `~/.config/ranger/rc.conf`. Debian 1.9.4-2 requires kitty in `TERM` and rejects bcon.
+
+```text
+set preview_images true
+set preview_images_method kitty
+```
+
+### image.nvim
+
+We tested with ImageMagick and the plugin’s rendering API.
+
+```lua
+require("image").setup({ backend = "kitty", processor = "magick_cli" })
+```
+
+### snacks.nvim
+
+Add this field to the plugin settings and open a PNG.
+
+```lua
+image = { enabled = true, force = true },
+```
+
+### Überzug++
+
+Start the layer and send an image add command from the calling application.
+
+```sh
+ueberzug layer -o kitty
+```
+
+### Neofetch
+
+Install the kitty tools first.
+
+```sh
+neofetch --kitty "$PWD/logo.png" --config none
+```
 
 ## Library selection
 
 - The ratatui-image 13.0.0-rc.2 CLI automatically picked Kitty shared memory.
 - Viu 1.7.0 preferred Sixel. A diagnostic build with viuer's `use_sixel` disabled displayed Kitty images. Stock Viu has no such switch.
-- textual-image 0.14.4 preferred Sixel. Use `from textual_image.renderable import TGPImage` for Kitty in Python.
-- term-image 0.7.2 checks terminal identity after probing. We tested `from term_image.image import KittyImage` with `KittyImage.forced_support = True`. Limit this override to bcon as it skips the library's checks.
+
+### textual-image 0.14.4
+
+The default prefers Sixel. Select Kitty explicitly in Python.
+
+```python
+from rich import print
+from textual_image.renderable.tgp import Image
+
+print(Image("photo.png"))
+```
+
+### term-image 0.7.2
+
+The library checks terminal identity after probing. Limit this override to bcon because it bypasses those checks.
+
+```python
+from term_image.image import KittyImage
+
+KittyImage.forced_support = True
+KittyImage.from_file("photo.png").draw()
+```
 
 ## Troubleshooting
 
-Try `chafa -f kitty photo.png` outside tmux or Zellij. Over SSH use inline
+Try this outside tmux or Zellij.
+
+```sh
+chafa -f kitty photo.png
+```
+
+Over SSH use inline
 transport. Fastfetch's `--kitty-direct` passes a local path that bcon cannot
 open on a remote machine. For local failures check [permissions](permissions.md).
 If mpv 0.40.0 drops frames, omit `--vo-kitty-use-shm=yes`.
