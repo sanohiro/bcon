@@ -226,19 +226,10 @@ this branch, rarely used).
 Found while auditing against the kitty graphics spec (2026-12-12). Decide
 whether each is intentional before changing anything.
 
-- Printing text over a Kitty placement removes it (`remove_images_at_cell`,
-  added in af45f12; also `remove_images_at_row`). The spec says only
-  `ESC[2J` and the delete commands may remove images; text erase/overwrite
-  must not. Likely there for Sixel semantics, but it applies to Kitty
-  placements too (except C=1 overlays, virtual and z<0).
-- Partial scroll regions: the spec scrolls only images entirely inside the
-  margins and clips them at the region edge. bcon moves any placement whose
-  top row is inside the region and drops ones scrolled out of it whole.
-
-- After a Kitty image the cursor goes to column 0 of the row below it
-  (place_image, same reason as the Sixel note below). kitty leaves it on
-  the image's last row, right of the image, so `icat; echo` leaves one
-  more blank line in bcon than in kitty.
+- Ordinary placements now survive text writes and partial erases. The KVM
+  kitty case checks clipping in both directions within vertical margins.
+  C=1 overlays still use screen coordinates. Relative placements with a
+  virtual parent remain unsupported.
 - Fixed: `ESC[2J` used to keep C=1 placements. It now clears every
   on-screen image as kitty does (screen.c erase_in_display ->
   grman_clear); scrollback images and virtual placements stay. mpv sends
@@ -257,12 +248,9 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 - Cursor after an image: bcon moves to the row below the image, column 0.
   xterm leaves it on the image's last row at the starting column (the app
   prints one newline). bcon's choice avoids landing on image cells, which
-  text writes would erase (see the Kitty note above); the two go together.
+  text writes would erase. Mode 8452 places the cursor beside the last row.
 - P1 (aspect ratio macro) is ignored, as foot/WezTerm do; xterm doubles
   pixel height for P1=0/1 without raster attributes.
-- Shared color registers (?1070 reset) are not supported; every image
-  starts from the default palette (xterm's default, private registers).
-- With ?8452, an image reaching the bottom still scrolls one extra line.
 
 ## OSC: possibly intentional deviations (investigate later)
 
@@ -297,10 +285,6 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 
 - VS15 (U+FE0E) does not narrow an emoji to text presentation; it stays
   two cells and in color.
-- Combining marks on narrow cells can disappear when ligature shaping
-  draws the cell (the shaper sees only the base character).
-- Emoji bitmaps are resized to a square; non-square CBDT strikes are
-  slightly distorted.
 - Nerd Font icons are drawn at their natural size and may spill into the
   next cell with non-Mono Nerd Fonts; Powerline U+E0B8-E0D4 are drawn
   from the font, not generated to fit the cell.

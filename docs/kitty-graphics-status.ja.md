@@ -2,7 +2,7 @@
 
 bcon の [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 実装状況を他のターミナルと比較します。
 
-最終更新: 2026-03-31 (v1.3.0)
+最終更新: 2026-12-19
 
 ## 転送モード
 
@@ -82,8 +82,14 @@ bcon の [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-prot
 | 表示サイズ (`c`, `r`) | Yes | Yes | Yes | ? |
 | 相対配置 (`P`, `Q`) | Yes | Yes | Yes | No |
 
+## 文字とスクロール
+
+文字の上書きや行の消去では Kitty 画像を維持します。画像を消すには Kitty の削除コマンドか画面消去 `CSI 2 J` を使います。上下のスクロール範囲に収まる通常の画像は文字と一緒に移動し、範囲を外れた部分だけが切り取られます。境界をまたぐ画像は移動しません。
+
 ## 既知の制限
 
+- `C=1` のオーバーレイは文字がスクロールしても画面上の位置が変わりません。
+- Unicode プレースホルダーの仮想配置を相対配置の親に指定すると `ENOPARENT` を返します。
 - Z<0 画像: 画像領域上のテキスト背景が黒くなる（LCDサブピクセルレンダリングの制約、kitty でも同様）
 
 ## テストスイート

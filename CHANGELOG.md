@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
+
 ### Fixed
 
+- Preserve Kitty images during text edits and partial erases. Clip scrolling images at vertical margins and keep separate negative-z images on the same row.
+- Keep Sixel images outside a partial line erase intact.
+- Preserve the aspect ratio of non-square emoji bitmaps.
 - Avoid unnecessary display recovery when logind revokes DRM master during a VT switch. Permission errors while the seat remains active still trigger a retry.
 - Selecting from the second cell of a wide character now highlights and copies the whole character, including in scrollback.
 

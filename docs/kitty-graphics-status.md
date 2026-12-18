@@ -2,7 +2,7 @@
 
 Tracking bcon's implementation of the [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) compared to other terminals.
 
-Last updated: 2026-12-12
+Last updated: 2026-12-19
 
 ## Transfer Modes
 
@@ -90,11 +90,15 @@ Up to eight file reads can run at once across all panes. Only the requesting pan
 | Feature query (`a=q,e=`) | Yes | Yes (0.50.0+) | ? | ? |
 | Usage hints (`N`) | Ignored (allowed by spec) | Yes | ? | ? |
 
+## Text and scrolling
+
+Text writes and partial erases preserve Kitty placements. Use the Kitty delete command or clear the screen with `CSI 2 J` to remove visible images. Within vertical scrolling margins, ordinary placements move with the text and are clipped at the edge. Images spanning a margin stay in place.
+
 ## Known Limitations
 
 - Z<0 images: text background appears black over image area (LCD subpixel rendering constraint, same behavior as kitty)
 - With both `c` and `r` an image is stretched over the cells, as kitty does. The spec text describes letterboxing instead.
-- Text written over a Kitty placement removes it (Sixel semantics), and images in a partial scroll region move or vanish whole rather than being clipped. Both differ from the spec and are under review.
+- Overlays placed with `C=1` remain fixed to the screen when text scrolls.
 - A relative placement cannot use a virtual (Unicode placeholder) placement as its parent (`ENOPARENT`).
 
 ## Test Suite
