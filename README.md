@@ -6,7 +6,7 @@
 
 GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland required.
 
-**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](docs/)** · **[Japanese](README.ja.md)**
+**[Quick Start](#quick-start)** · **[Installation](docs/installation.md#supported-systems)** · **[Configuration](docs/configuration.md)** · **[Documentation](#documentation)** · **[Kitty Graphics apps](#kitty-graphics-apps-tested-in-bcon)** · **[Japanese](README.ja.md)**
 
 - **GPU-rendered text** — OpenGL ES via DRM/KMS for sharp, smooth rendering
 - **Sixel & Kitty graphics** — display images directly in your terminal
@@ -27,7 +27,11 @@ After [installation](docs/installation.md#supported-systems), we recommend runni
 bcon
 ```
 
-Type `exit` to quit.
+To exit bcon, run the following command.
+
+```sh
+exit
+```
 
 [Configure keybindings and Japanese input](docs/configuration.md#generating-a-config-file---init-config) · [Use bcon at the login prompt (systemd)](docs/installation.md#systemd)
 
@@ -76,7 +80,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Graphics
 - **Sixel Graphics**: Display images and video in terminal
-- **Kitty Graphics Protocol** supports shared memory and files locally, and direct transfers over SSH.
+- **[Kitty Graphics Protocol](docs/kitty-apps.md)** supports shared memory and files locally, and direct transfers over SSH.
 - **[Video playback with mpv](#video-playback-with-mpv)** uses Kitty graphics and optionally shared memory for local videos.
 
 ### Terminal
@@ -116,33 +120,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs
 
-## Browse the web in bcon
-
-[casty](https://github.com/sanohiro/casty) runs a full Chrome rendering engine in a bcon pane without X11 or Wayland. Headless Chrome handles JavaScript and CSS, and bcon displays the page via Kitty graphics. You can follow links with the mouse and fill in forms alongside your editor.
-
-With Node.js and unzip installed, run these commands as your regular user. The first launch downloads Chrome Headless Shell.
-
-```sh
-npm install -g @sanohiro/casty
-casty https://example.com
-```
-
-## Video playback with mpv
-
-Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
-
-```bash
-mpv --vo=kitty video.mp4
-```
-
-For local playback as a regular user, you can also transfer frames through shared memory.
-
-```bash
-mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
-```
-
-If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md#who-removes-the-shared-memory-name), use direct transfer.
-
 ## Documentation
 
 | Document | Description |
@@ -151,6 +128,8 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](docs/performance.md
 | **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
 | **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
 | **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
+| **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
+| **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
 
 ## Requirements
 
@@ -165,6 +144,64 @@ applies to your distribution. The installer picks it automatically.
 
 - **Multi-seat (DRM lease)**: Not supported. bcon uses exclusive access to the GPU.
 - **Multiple monitors**: Currently outputs to one monitor only.
+
+## Kitty Graphics apps tested in bcon
+
+Kitty Graphics is a protocol that lets applications send images to a terminal for display. bcon supports it directly, so you can view photos and videos on the Linux console without running the kitty terminal.
+
+Here are four apps we tested with Kitty Graphics in bcon. Click any screenshot to view it at full size.
+
+[Compatibility and tested versions](docs/kitty-compatibility.md) · [App setup and troubleshooting](docs/kitty-apps.md)
+
+### Browse the web in bcon
+
+[casty](https://github.com/sanohiro/casty) is a terminal web browser that runs headless Chrome without X11 or Wayland.
+
+With Node.js and unzip installed, run these commands as your regular user. The first launch downloads Chrome Headless Shell.
+
+```sh
+npm install -g @sanohiro/casty
+casty https://example.com
+```
+
+<a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
+
+### Edit code with terminal-code (experimental)
+
+[terminal-code](https://terminal-code.com/) brings the VS Code editor into the terminal using code-server.
+With a development build of bcon and terminal-code 0.4.7, try the [experimental setup without an X server](docs/kitty-apps.md#terminal-code) or run this command with Xvfb and xauth installed.
+
+```sh
+xvfb-run -a tode example.py
+```
+
+<a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="Editing a Python file in terminal-code on bcon"></a>
+
+### Display an image with Chafa
+
+Chafa is a command-line image viewer for displaying photos and illustrations in the terminal.
+
+```sh
+chafa -f kitty plot.png
+```
+
+<a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
+
+### Video playback with mpv
+
+mpv is a media player that can play music and render video directly in the terminal.
+
+Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
+
+```bash
+mpv --vo=kitty video.mp4
+```
+
+[Shared memory playback and caveats](docs/kitty-apps.md#mpv)
+
+<a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv playing footage of the aurora from the ISS"></a>
+
+Video footage courtesy of [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/)
 
 ## License
 

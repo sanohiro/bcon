@@ -627,7 +627,7 @@ class Guest:
             self.expect("tmux-close", lambda im: self.font.find(im, "abc", [1]) == (0, 1)
                         and im.crop((500, 8, 1008, 708)).getbbox() is None)
             self.keys("ret ctrl+d")
-        elif name == "fetch-logo":
+        elif name in ("fetch-logo", "fetch-kitty"):
             self.expect(name, lambda im: image_bars(im, name)
                         and self.font.find(im, "Debian"))
         elif name in ("tmux", "nvim52"):
@@ -822,6 +822,8 @@ class Guest:
                         and not has_color(im, (255, 0, 0), 1)
                         and not has_color(im, (0, 0, 255), 1))
             self.key("ret")
+            self.expect("kitty-virtual", lambda im: image_bars(im, "kitty", kitty_size=(60, 40)))
+            self.key("ret")
         if name == "alternate":
             self.expect("restored", lambda im: has_color(im, (179, 89, 206), 1000)
                         and not has_color(im, (237, 91, 63), 1000))
@@ -835,7 +837,7 @@ class Guest:
         if expected is not None and actual != expected:
             raise AssertionError(f"expected {expected!r}, got {actual!r}")
         self.ready(name + "-after")
-        if name in TUI or name in EDITORS or name in ("chafa", "timg", "kitty", "kitty-shm", "sixel", "fetch-logo", "tmux-panes"):
+        if name in TUI or name in EDITORS or name in ("chafa", "timg", "kitty", "kitty-shm", "sixel", "fetch-logo", "fetch-kitty", "tmux-panes"):
             # Exclude the status strip and mouse pointer at the upper left.
             self.expect(name + "-after", lambda im: im.crop((320, 8, 1008, 748)).getbbox() is None
                         and im.crop((8, 160, 320, 748)).getbbox() is None)
@@ -949,7 +951,7 @@ def image_bars(image, name, *, kitty_size=(32, 24)):
     # Input is a 96x48 PNG. Chafa doubles it and fastfetch uses a
     # 200x100 logo. Timg emits ESC P q twice. The second DCS restarts
     # the image and its introducer must not paint two extra pixels.
-    sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100),
+    sizes = {"sixel": (96, 48), "kitty": kitty_size, "fetch-logo": (200, 100), "fetch-kitty": (96, 48),
              "chafa": (192, 96), "timg": (96, 48)}
     # Chafa 1.18 fills the requested 20-column width.
     if name == "chafa" and image.getpixel((207, 8))[2] > 200:
@@ -1119,7 +1121,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "fetch-kitty", "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():

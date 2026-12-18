@@ -41,7 +41,7 @@ const MAX_PIXEL_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 pub const COLOR_REGISTERS: usize = 1024;
 
 /// Pixel value of a position no sixel has painted
-const HOLE: u16 = u16::MAX;
+const HOLE: u16 = COLOR_REGISTERS as u16;
 
 /// Sixel image data (after decoding)
 #[derive(Debug, Clone)]
@@ -73,8 +73,8 @@ enum State {
 ///
 /// Receives data in streaming fashion, generates SixelImage via finish() at the end.
 pub struct SixelDecoder {
-    /// Color registers (RGB)
-    palette: Vec<(u8, u8, u8)>,
+    /// Opaque RGBA registers followed by one transparent entry
+    palette: Vec<[u8; 4]>,
     /// Currently selected color register
     current_color: u16,
     /// Pixel buffer (color registers; HOLE = unpainted)
@@ -130,25 +130,26 @@ impl SixelDecoder {
     /// attributes give the aspect ratio. P2 selects the background mode.
     pub fn with_params(params: &[u16]) -> Self {
         // Default palette (VT340 compatible 16 colors + rest filled with black)
-        let mut palette = vec![(0u8, 0u8, 0u8); COLOR_REGISTERS];
+        let mut palette = vec![[0, 0, 0, 255]; COLOR_REGISTERS + 1];
+        palette[HOLE as usize] = [0; 4];
 
         // VT340 default 16 colors
-        palette[0] = (0, 0, 0); // black
-        palette[1] = (51, 51, 204); // blue
-        palette[2] = (204, 33, 33); // red
-        palette[3] = (51, 204, 51); // green
-        palette[4] = (204, 51, 204); // magenta
-        palette[5] = (51, 204, 204); // cyan
-        palette[6] = (204, 204, 51); // yellow
-        palette[7] = (135, 135, 135); // gray 50%
-        palette[8] = (68, 68, 68); // gray 25%
-        palette[9] = (84, 84, 255); // light blue
-        palette[10] = (255, 84, 84); // light red
-        palette[11] = (84, 255, 84); // light green
-        palette[12] = (255, 84, 255); // light magenta
-        palette[13] = (84, 255, 255); // light cyan
-        palette[14] = (255, 255, 84); // light yellow
-        palette[15] = (204, 204, 204); // gray 75%
+        palette[0] = [0, 0, 0, 255]; // black
+        palette[1] = [51, 51, 204, 255]; // blue
+        palette[2] = [204, 33, 33, 255]; // red
+        palette[3] = [51, 204, 51, 255]; // green
+        palette[4] = [204, 51, 204, 255]; // magenta
+        palette[5] = [51, 204, 204, 255]; // cyan
+        palette[6] = [204, 204, 51, 255]; // yellow
+        palette[7] = [135, 135, 135, 255]; // gray 50%
+        palette[8] = [68, 68, 68, 255]; // gray 25%
+        palette[9] = [84, 84, 255, 255]; // light blue
+        palette[10] = [255, 84, 84, 255]; // light red
+        palette[11] = [84, 255, 84, 255]; // light green
+        palette[12] = [255, 84, 255, 255]; // light magenta
+        palette[13] = [84, 255, 255, 255]; // light cyan
+        palette[14] = [255, 255, 84, 255]; // light yellow
+        palette[15] = [204, 204, 204, 255]; // gray 75%
 
         Self {
             palette,
@@ -292,14 +293,19 @@ impl SixelDecoder {
 
     /// Parse color command
     fn parse_color_command(&mut self) {
-        let parts: Vec<u32> = self.param_buf.split(';').map(decimal).collect();
-        let Some(&register) = parts.first() else {
-            return;
-        };
+        // Encoders such as Yazi can select a register for every pixel.
+        // Only definitions have a parameter list.
+        let (register, params) = self.param_buf.split_once(';')
+            .map_or((self.param_buf.as_str(), None), |(r, p)| (r, Some(p)));
+        let register = decimal(register);
         // DEC terminals wrap register indices.
         let color_idx = (register as usize % COLOR_REGISTERS) as u16;
         self.current_color = color_idx;
-        if let [_, pu, px, py, pz, ..] = parts[..] {
+        let Some(params) = params else { return };
+        let mut values = params.split(';').map(decimal);
+        if let (Some(pu), Some(px), Some(py), Some(pz)) =
+            (values.next(), values.next(), values.next(), values.next())
+        {
             // Color definition: #Pc;Pu;Px;Py;Pz (1 = HLS, 2 = RGB 0-100)
             let rgb = match pu {
                 1 => hls_to_rgb(px.min(360), py.min(100), pz.min(100)),
@@ -309,7 +315,7 @@ impl SixelDecoder {
                 }
                 _ => return,
             };
-            self.palette[color_idx as usize] = rgb;
+            self.palette[color_idx as usize] = [rgb.0, rgb.1, rgb.2, 255];
             trace!("Sixel: color definition #{} = {:?}", color_idx, rgb);
         }
     }
@@ -492,24 +498,21 @@ impl SixelDecoder {
             }
         };
 
-        let rgba = |idx: u16| match self.palette.get(idx as usize) {
-            Some(&(r, g, b)) => [r, g, b, 255],
-            None => [0, 0, 0, 0],
-        };
-        let mut data = Vec::with_capacity(rgba_size);
+        // Register indices wrap below HOLE. Its extra transparent entry
+        // lets us expand a row directly into packed RGBA pixels.
+        let rgba = |idx: u16| self.palette[idx as usize];
+        let mut data = Vec::with_capacity(rgba_size / 4);
         for row in 0..src_h {
             let start = (row * self.width) as usize;
             let line_start = data.len();
             let indices = &self.pixels[start..start + src_w as usize];
             if pix_h == 1 {
-                for &idx in indices {
-                    data.extend_from_slice(&rgba(idx));
-                }
+                data.extend(indices.iter().map(|&idx| rgba(idx)));
             } else {
                 for &idx in indices {
                     let pixel = rgba(idx);
                     for _ in 0..pix_h {
-                        data.extend_from_slice(&pixel);
+                        data.push(pixel);
                     }
                 }
             }
@@ -519,6 +522,7 @@ impl SixelDecoder {
             }
         }
 
+        let data = data.into_flattened();
         trace!("Sixel: decode complete {}x{} ({} bytes)", width, height, data.len());
 
         Some(SixelImage { id, width, height, data })
@@ -623,6 +627,15 @@ mod tests {
     }
 
     #[test]
+    fn last_register_and_wrapped_zero_leave_holes_transparent() {
+        // Redefining the last register must recolor earlier pixels too.
+        let img = decode(&[0, 1], b"#1023@?#1024;2;0;100;0@#1023;2;100;0;0@");
+        assert_eq!(img.data, [
+            255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255,
+        ]);
+    }
+
+    #[test]
     fn literal_columns_match_runs_for_every_sixel_mask() {
         for pattern in b'?'..=b'~' {
             for count in [2, 7, 65] {
@@ -647,7 +660,7 @@ mod tests {
             decoder.push(byte);
         }
         assert_eq!(decoder.x, MAX_IMAGE_DIMENSION);
-        assert_eq!(decoder.palette[COLOR_REGISTERS - 1], (255, 0, 0));
+        assert_eq!(decoder.palette[COLOR_REGISTERS - 1], [255, 0, 0, 255]);
     }
 
     #[test]

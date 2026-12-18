@@ -6,7 +6,7 @@
 
 Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミナルエミュレータ — X11/Wayland 不要
 
-**[Quick Start](#quick-start)** · **[インストール](docs/installation.ja.md#対応システム)** · **[設定](docs/configuration.ja.md)** · **[ドキュメント](#ドキュメント)** · **[English](README.md)**
+**[Quick Start](#quick-start)** · **[インストール](docs/installation.ja.md#対応システム)** · **[設定](docs/configuration.ja.md)** · **[ドキュメント](#ドキュメント)** · **[Kitty Graphics 対応アプリ](#bcon-で動作を確認した-kitty-graphics-対応アプリ)** · **[English](README.md)**
 
 - **GPU レンダリング** — DRM/KMS 上の OpenGL ES でシャープ＆スムーズな描画
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
@@ -27,7 +27,11 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 bcon
 ```
 
-終了するには `exit` を入力します。
+終了するには、次のコマンドを実行します。
+
+```sh
+exit
+```
 
 [日本語入力とキーバインドの設定](docs/configuration.ja.md#設定ファイルの生成---init-config) · [ログイン画面から使う（systemd）](docs/installation.ja.md#systemd)
 
@@ -76,7 +80,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### グラフィックス
 - **Sixel グラフィックス**: ターミナル内画像表示
-- **Kitty グラフィックス**で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。
+- **[Kitty グラフィックス](docs/kitty-apps.ja.md)** で、ローカルでは共有メモリやファイル、SSH 越しでは直接転送を使って画像を表示できます。
 - **[mpv で動画を再生](#mpv-で動画を再生)** できます。ローカルでは共有メモリも利用できます。
 
 ### ターミナル
@@ -114,33 +118,6 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー
 
-## bcon で Web を見る
-
-[casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) を使うと、X11 や Wayland を起動せずに、bcon のペインで Web を閲覧できます。ヘッドレス Chrome が JavaScript や CSS を含むページを描画し、bcon が Kitty graphics で表示します。マウスでリンクを開いたり、フォームに入力したりできます。
-
-Node.js と unzip を用意し、一般ユーザーで実行します。初回起動時に Chrome Headless Shell がダウンロードされます。
-
-```sh
-npm install -g @sanohiro/casty
-casty https://example.com
-```
-
-## mpv で動画を再生
-
-systemd のログインコンソールでも bcon の追加設定は不要です。直接転送はローカルでも SSH 先でも使えます。
-
-```bash
-mpv --vo=kitty video.mp4
-```
-
-同じマシンで一般ユーザーとして再生する場合は、共有メモリで画像を渡すこともできます。
-
-```bash
-mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
-```
-
-mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
-
 ## ドキュメント
 
 | ドキュメント | 内容 |
@@ -149,6 +126,8 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.m
 | **[設定リファレンス](docs/configuration.ja.md)** | 設定ファイル詳細、プリセット、フォント、Nerd Fonts |
 | **[ディスプレイ設定](docs/display-selection.ja.md)** | モニター ID、解像度、回転、画面の切替と復旧 |
 | **[キーバインド](docs/keybinds.ja.md)** | キーバインド一覧 (Default / Vim / Emacs) + コピーモード |
+| **[Kitty Graphics 対応一覧](docs/kitty-compatibility.ja.md)** | 検証バージョン、そのまま使えるアプリ、必要な指定と注意点 |
+| **[アプリ別 Kitty Graphics ガイド](docs/kitty-apps.ja.md)** | 画像・動画の表示、エディタの設定、alias、トラブル対処 |
 
 ## 動作要件
 
@@ -159,6 +138,64 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](docs/performance.m
 
 - **マルチシート (DRM リース)**: 非対応。bcon は GPU を排他的に使用します。
 - **マルチモニタ**: 現在は1つのモニタにのみ出力。
+
+## bcon で動作を確認した Kitty Graphics 対応アプリ
+
+Kitty Graphics は、アプリが端末に画像を送って表示するための仕組みです。bcon が直接対応しているので、kitty 端末を起動せずに Linux コンソール上で写真や動画を表示できます。
+
+ここでは4つのアプリを起動例とともに紹介します。画像をクリックすると拡大できます。
+
+[対応アプリ一覧と検証バージョン](docs/kitty-compatibility.ja.md) · [アプリ別の設定とトラブル対処](docs/kitty-apps.ja.md)
+
+### bcon で Web を見る
+
+[casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) は、X11 や Wayland なしで JavaScript を使ったサイトも閲覧できる、Chrome ベースの TUI ブラウザです。
+
+Node.js と unzip を用意し、一般ユーザーで実行します。初回起動時に Chrome Headless Shell がダウンロードされます。
+
+```sh
+npm install -g @sanohiro/casty
+casty https://example.com
+```
+
+<a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
+
+### terminal-code でコードを編集（実験中）
+
+[terminal-code](https://terminal-code.com/) は、code-server を使って端末内で VS Code の編集画面を操作できるツールです。
+bcon 開発版と terminal-code 0.4.7 で [X サーバーなしで起動する手順](docs/kitty-apps.ja.md#terminal-code) を試せます。Xvfb と xauth があれば、次のコマンドでも起動できます。
+
+```sh
+xvfb-run -a tode example.py
+```
+
+<a href="demo/terminal-code.png"><img src="demo/terminal-code.png" width="400" alt="bcon 上の terminal-code で Python ファイルを編集"></a>
+
+### Chafa で画像を表示
+
+Chafa は、写真やイラストを端末に表示するコマンドライン画像ビューアです。
+
+```sh
+chafa -f kitty plot.png
+```
+
+<a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
+
+### mpv で動画を再生
+
+mpv は、動画や音楽を再生でき、映像を端末に直接出力できるメディアプレーヤーです。
+
+systemd のログインコンソールでも bcon の追加設定は不要です。直接転送はローカルでも SSH 先でも使えます。
+
+```bash
+mpv --vo=kitty video.mp4
+```
+
+[共有メモリでの再生と注意点](docs/kitty-apps.ja.md#mpv)
+
+<a href="demo/mpv.png"><img src="demo/mpv.png" width="400" alt="mpv で国際宇宙ステーションから見たオーロラを再生"></a>
+
+mpv の映像の出典は [NASA · Aurora Australis as seen from ISS](https://svs.gsfc.nasa.gov/31281/) です。
 
 ## ライセンス
 

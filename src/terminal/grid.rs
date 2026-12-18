@@ -135,6 +135,13 @@ pub struct ImagePlacement {
     pub rel_v: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageCursor {
+    Below,
+    Right,
+    Stay,
+}
+
 impl ImagePlacement {
     /// Screen rows the drawn image touches: a pixel offset pushes it into the
     /// row below its cell height.
@@ -3616,9 +3623,6 @@ impl Grid {
 
     // ========== Image placement ==========
 
-    /// Place image at current cursor position
-    ///
-    /// Calculates occupied cell count and moves cursor below image.
     /// Place an image onto the grid.
     ///
     /// Return IDs whose last placement was covered at the same z-index.
@@ -3632,7 +3636,7 @@ impl Grid {
         pixel_height: u32,
         cell_width: u32,
         cell_height: u32,
-        do_not_move_cursor: bool,
+        cursor: ImageCursor,
         display_cols: u32,
         display_rows: u32,
         z_index: i32,
@@ -3656,7 +3660,7 @@ impl Grid {
             height_cells: 0,
             pixel_width,
             pixel_height,
-            overlay: do_not_move_cursor,
+            overlay: cursor == ImageCursor::Stay,
             z: z_index,
             offset_x,
             offset_y,
@@ -3689,7 +3693,7 @@ impl Grid {
             self.cursor_col,
             width_cells,
             height_cells,
-            if do_not_move_cursor { 1 } else { 0 }
+            if cursor == ImageCursor::Stay { 1 } else { 0 }
         );
 
         let mut superseded: Vec<u32> = Vec::new();
@@ -3697,7 +3701,7 @@ impl Grid {
         // the earlier one (moving or resizing it without flicker).
         self.remove_placement(id, placement_id);
 
-        if do_not_move_cursor {
+        if cursor == ImageCursor::Stay {
             // C=1: place image at cursor position, do not move cursor
             // Overlay mode: text writes don't remove this image
             // Overlay uses screen-relative row (doesn't scroll with text)
@@ -3727,13 +3731,6 @@ impl Grid {
             placement.col = new_col;
             self.push_placement(placement);
         } else {
-            // Place the image at the current cursor position (absolute row =
-            // screen row + scrollback), then advance the cursor onto the row
-            // one past the image. Landing the cursor inside the image area
-            // is destructive: the next `put_char` invokes
-            // `remove_images_at_cell`, which would discard the placement we
-            // just created (observed with `chafa -f sixel` when the prompt
-            // rewrite or a newline wrote the first cell after placement).
             let mut new_row = self.cursor_row as u64 + self.scrollback_total;
             let mut new_col = self.cursor_col;
             // Sixel video streaming dedup (z < 0 only): mpv --vo=sixel
@@ -3797,11 +3794,13 @@ impl Grid {
             placement.col = new_col;
             self.push_placement(placement);
 
-            let target_cursor_row = self.cursor_row + height_cells;
+            // Kitty and Sixel mode 8452 leave the cursor just to the right
+            // on the last row. Resolve wrapping before scrolling so a
+            // placement ending on the bottom row need not scroll twice.
+            let right = self.cursor_col + width_cells;
+            let beside = cursor == ImageCursor::Right && right < self.cols;
+            let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
             if target_cursor_row >= self.rows {
-                // Scroll so the row immediately below the image exists on
-                // screen. Placements use absolute coordinates, so scrolling
-                // after the push does not shift the image we just added.
                 let scroll_needed = target_cursor_row + 1 - self.rows;
                 let region_height = self.scroll_bottom - self.scroll_top + 1;
                 let mut remaining = scroll_needed;
@@ -3814,7 +3813,7 @@ impl Grid {
             } else {
                 self.cursor_row = target_cursor_row;
             }
-            self.cursor_col = 0;
+            self.cursor_col = if beside { right } else { 0 };
         }
 
         // The new image changes the pixels of the rows it covers. Without
@@ -3950,30 +3949,20 @@ impl Grid {
     /// it goes at the cursor, which then moves below it, or with ?8452 to
     /// its right on its last row, as xterm does.
     pub fn place_sixel(&mut self, id: u32, width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u32> {
-        let place = |grid: &mut Self, overlay| {
-            grid.place_image(id, 0, width, height, cell_w, cell_h, overlay, 0, 0,
+        let place = |grid: &mut Self, cursor| {
+            grid.place_image(id, 0, width, height, cell_w, cell_h, cursor, 0, 0,
                 0, // z=0: removed by text writes (yazi preview clear)
                 0, 0, 0, 0, 0, 0)
         };
         if self.modes.sixel_display_mode {
             let cursor = (self.cursor_row, self.cursor_col);
             (self.cursor_row, self.cursor_col) = (0, 0);
-            let superseded = place(self, true);
+            let superseded = place(self, ImageCursor::Stay);
             (self.cursor_row, self.cursor_col) = cursor;
             return superseded;
         }
-        let start_col = self.cursor_col;
-        let superseded = place(self, false);
-        if self.modes.sixel_cursor_right {
-            if let Some(p) = self.image_placements.last().filter(|p| p.id == id) {
-                let right = start_col + p.width_cells;
-                if right < self.cols {
-                    self.cursor_row = self.cursor_row.saturating_sub(1);
-                    self.cursor_col = right;
-                }
-            }
-        }
-        superseded
+        let cursor = if self.modes.sixel_cursor_right { ImageCursor::Right } else { ImageCursor::Below };
+        place(self, cursor)
     }
 
     /// Filter both screens. Returns whether the visible screen changed.
@@ -4062,10 +4051,9 @@ impl Grid {
         let mut height_changed = false;
         if let Some((w, h)) = self.image_cell_size {
             for p in &mut self.image_placements {
-                if p.is_virtual { continue; }
                 let (cols, rows) = p.cells(w, h);
                 p.width_cells = cols;
-                if self.alternate_screen.is_none() && !p.overlay && p.parent_id == 0 {
+                if !p.is_virtual && self.alternate_screen.is_none() && !p.overlay && p.parent_id == 0 {
                     height_changed |= p.height_cells != rows;
                 } else {
                     p.height_cells = rows;
@@ -5214,7 +5202,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 480/20 = 24 rows. cursor should land at row 24, not inside image.
         assert_eq!(g.cursor_row, 24);
         assert_eq!(g.cursor_col, 0);
@@ -5228,7 +5216,7 @@ mod tests {
         g.cursor_row = 30; // near bottom (40 rows)
         g.cursor_col = 0;
         // Image 24 rows tall, only 10 rows below cursor → must scroll
-        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // cursor should be at rows-1 = 39, below image
         assert_eq!(g.cursor_row, 39);
         // image placement should exist
@@ -5240,7 +5228,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 16;
         // Image exactly fills remaining rows: 24 rows, rows_below=24
-        g.place_image(1, 0, 640, 480, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 16 + 24 = 40 = rows → needs scroll
         assert_eq!(g.cursor_row, 39);
     }
@@ -5253,7 +5241,7 @@ mod tests {
         g.cursor_row = 0;
         g.cursor_col = 2;
         // Frame 1: z=-1, placed at (0,2)
-        let sup = g.place_image(1, 0, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+        let sup = g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
         assert!(sup.is_empty());
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].col, 2);
@@ -5262,7 +5250,7 @@ mod tests {
         // but same row → overlaps → dedup fires
         g.cursor_row = 0;
         g.cursor_col = 56;
-        let sup = g.place_image(2, 0, 960, 720, 10, 20, false, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+        let sup = g.place_image(2, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
         assert_eq!(sup.len(), 1); // superseded frame 1
         assert_eq!(sup[0], 1);
         assert_eq!(g.image_placements.len(), 1);
@@ -5276,14 +5264,14 @@ mod tests {
         // First chafa -f sixel at row 0
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 200/20 = 10 rows. cursor now at row 10.
         assert_eq!(g.cursor_row, 10);
         assert_eq!(g.image_placements.len(), 1);
 
         // Second chafa -f sixel at row 10 (below first)
         g.cursor_col = 2;
-        g.place_image(2, 0, 640, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Both images should coexist (different rows, no overlap)
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
@@ -5295,7 +5283,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 3;
         g.cursor_col = 0;
-        g.place_image(1, 0, 100, 60, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 60, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.clear_dirty();
         g.cursor_row = 3;
         g.put_char('X');
@@ -5309,7 +5297,7 @@ mod tests {
         g.cursor_row = 2;
         g.cursor_col = 0;
         // 4 rows tall, starting inside a 2..=3 region and extending below it.
-        g.place_image(1, 0, 100, 80, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 80, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.scroll_top = 2;
         g.scroll_bottom = 3;
         g.clear_dirty();
@@ -5323,7 +5311,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 960, 720, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 0;
         g.cursor_col = 2;
         g.put_char('X');
@@ -5339,13 +5327,13 @@ mod tests {
         // Image A at (0, 5)
         g.cursor_row = 0;
         g.cursor_col = 5;
-        g.place_image(1, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements[0].col, 5);
 
         // Image B at (10, 20) — different position, z=0
         g.cursor_row = 10;
         g.cursor_col = 20;
-        g.place_image(2, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Should NOT reuse image A's position
         assert_eq!(g.image_placements.last().unwrap().col, 20);
     }
@@ -5355,7 +5343,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 5;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements.len(), 1);
         // Write text over the image area (z>=0 should be removed)
         g.cursor_row = 5;
@@ -5371,7 +5359,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Overlay should survive text writes
         g.cursor_row = 0;
         g.cursor_col = 0;
@@ -5383,16 +5371,16 @@ mod tests {
     fn clear_screen_removes_overlays_keeps_scrollback() {
         let mut g = make_grid();
         // A normal image that scrolls fully into the scrollback.
-        g.place_image(1, 0, 20, 20, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = g.rows - 1;
         for _ in 0..g.rows {
             g.linefeed();
         }
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(2, 0, 20, 20, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 20, 20, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 3;
-        g.place_image(3, 0, 20, 20, 10, 20, false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(3, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.erase_in_display(2);
         let ids: Vec<u32> = g.image_placements.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![1]);
@@ -5403,8 +5391,8 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        g.place_image(2, 0, 200, 200, 10, 20, true, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Second overlay at same position should supersede first
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);

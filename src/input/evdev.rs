@@ -1402,8 +1402,7 @@ pub fn keysym_to_bytes_with_mods(
         return vec![0x1b, if ss3 { b'O' } else { b'[' }, suffix as u8];
     }
     if kitty_disambiguate || kitty_all_keys || (kitty_report_events && raw == keysyms::KEY_Escape) {
-        if let Some(bytes) = encode_kitty_keyboard(raw, ctrl, alt, shift, kitty_all_keys,
-            kitty_report_events, config.key_action, utf8) {
+        if let Some(bytes) = encode_kitty_keyboard(raw, ctrl, alt, shift, config, utf8) {
             return bytes;
         }
     }
@@ -1501,11 +1500,12 @@ fn encode_kitty_keyboard(
     ctrl: bool,
     alt: bool,
     shift: bool,
-    all_keys: bool,
-    report_events: bool,
-    action: KeyAction,
+    config: &KeyboardConfig,
     utf8_input: &str,
 ) -> Option<Vec<u8>> {
+    let all_keys = config.kitty_flags & 8 != 0;
+    let report_events = config.kitty_flags & 2 != 0;
+    let action = config.key_action;
     let mod_code = modifier_code(ctrl, alt, shift);
     let has_mods = mod_code > 1;
     // Disambiguate mode triggers on: Ctrl, Alt, or Ctrl+Alt (Shift alone doesn't count)
@@ -1618,6 +1618,19 @@ fn encode_kitty_keyboard(
         // Normal printable characters in all_keys mode
         if let Some(ch) = utf8_input.chars().next() {
             let code = ch.to_ascii_lowercase() as u32;
+            // Flag 16 carries the actual text separately from the key.
+            // Releases and shortcuts must not insert text in the editor.
+            if config.kitty_flags & 16 != 0 && action != KeyAction::Release
+                && !disambiguate_mods && !utf8_input.chars().any(char::is_control)
+            {
+                use std::fmt::Write;
+                let mut seq = format!("\x1b[{code};{};{}", format_mods(mod_code), ch as u32);
+                for extra in utf8_input.chars().skip(1) {
+                    let _ = write!(seq, ":{}", extra as u32);
+                }
+                seq.push('u');
+                return Some(seq.into_bytes());
+            }
             if has_mods || (report_events && action != KeyAction::Press) {
                 return Some(format!("\x1b[{};{}u", code, format_mods(mod_code)).into_bytes());
             } else {
@@ -1628,6 +1641,27 @@ fn encode_kitty_keyboard(
 
     // Not handled by Kitty protocol - fall back to legacy encoding
     None
+}
+
+#[cfg(test)]
+mod associated_text_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_code_receives_text_on_press_and_repeat_only() {
+        let mut cfg = KeyboardConfig { kitty_flags: 27, ..KeyboardConfig::default() };
+        let a = xkb::Keysym::new(97);
+        assert_eq!(keysym_to_bytes_with_mods(a, "a", false, false, false, &cfg), b"\x1b[97;1;97u");
+        assert_eq!(keysym_to_bytes_with_mods(a, "A", false, false, true, &cfg), b"\x1b[97;2;65u");
+        assert_eq!(keysym_to_bytes_with_mods(a, "a", true, false, false, &cfg), b"\x1b[97;5u");
+        cfg.key_action = KeyAction::Repeat;
+        assert_eq!(keysym_to_bytes_with_mods(a, "a\u{301}", false, false, false, &cfg), b"\x1b[97;1:2;97:769u");
+        cfg.key_action = KeyAction::Release;
+        assert_eq!(keysym_to_bytes_with_mods(a, "a", false, false, false, &cfg), b"\x1b[97;1:3u");
+        cfg.key_action = KeyAction::Press;
+        cfg.kitty_flags = 11;
+        assert_eq!(keysym_to_bytes_with_mods(a, "a", false, false, false, &cfg), b"\x1b[97u");
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,180 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Yazi previews and Kitty placement
+
+On December 17, 2026, Debian KVM on WSL2 ran the release build on
+llvmpipe at 1920×1080. Yazi 26.9.1 browsed 41 JPEGs (1920×1080 noise
+with unique color markers). We injected 40 key presses per pass, sampled
+the 600×338 preview via QMP, then checked the final selection. Counts
+are distinct requested markers observed during each pass. Sampling can
+miss brief frames. The 20 and 30 Hz passes revisited a warmed directory.
+Some runs overlapped other tests, so treat these as exploratory results.
+
+| Driver and Yazi delay | 10 Hz | 20 Hz | 30 Hz |
+| --- | ---: | ---: | ---: |
+| Automatic Sixel, 30 ms | 40 | 12 | 4 |
+| Sixel, 0 ms | 40 | 31 | 17 |
+| Unicode Kitty, 30 ms | 40 | 34 | 10 |
+| Unicode Kitty, 0 ms | 40 | 40 | 38 |
+
+All four reached the final image. At 10 Hz the median sampled blank
+interval fell from 48 ms with default Sixel to 31 ms with Unicode Kitty
+and no delay. Blank frames still occur. The application can erase the
+old preview before sending the next one. Retaining deleted pixels in the
+terminal would risk showing the wrong file. The older Kitty driver with
+individual placements showed 19/40 at 20 Hz in a separate zero-delay
+trial. Only test VMs selected drivers via environment overrides.
+
+The [Yazi Sixel encoder](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/sixel.rs#L78-L114)
+can send a register selection per pixel. Avoid collecting a vector of
+numeric fields for each one. A 600×338 synthetic stream with 130 flat
+rows and per-pixel color changes in the rest took 4.07 → 2.61 ms
+(median of 41 alternating optimized host decodes). Five thousand generated
+inputs matched the previous decoder. Input-to-visible time at 10 Hz
+remained around 80 ms with the default Yazi delay.
+
+The [Unicode driver](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/kgp.rs#L352-L429)
+omits cell counts. bcon previously shrank the image to one cell. Infer
+the dimensions from the image and cell size and update them on resize.
+A separate Fastfetch 2.40.4 check exposed an incorrect cursor report after
+ordinary Kitty placements. Follow [kitty's cursor advance](https://github.com/kovidgoyal/kitty/blob/1676cad/kitty/graphics.c#L1746-L1751)
+and [right-edge wrap](https://github.com/kovidgoyal/kitty/blob/1676cad/kitty/screen.c#L4448-L4456).
+The automatic-width PNG logo now survives alongside the OS text.
+Repeat with `tests/automation/qemu/test --only kitty fetch-kitty yazi sixel`.
+
+## December 17, 2026 media memory and input under load
+
+Compared with 89facd2 on WSL2, Debian x86-64 guests with KVM, Virtio
+VGA and llvmpipe (LLVM 19.1.7). The following measurements concern the
+terminal process. Browser, player, guest and host totals differ.
+
+### Decoding and peak memory
+
+Kitty format 100 now repairs broken PNG checksums in the owned input
+buffer and releases it before converting the decoded image to RGBA.
+Other formats accepted by the image reader also avoid the encoded copy.
+The decoder still validates dimensions and limits allocations. Two fresh
+guests per version displayed a deterministic 1920×1080 RGB PNG (seed 42,
+uncompressed DEFLATE, 4096-byte base64 chunks). The middle 1700×900
+pixels matched across all captures. Peak RSS from VmHWM was 148920 and
+148868 KiB before, 141160 and 140396 KiB after, a mean reduction of
+7.9 MiB. This deliberately large input measures temporary storage.
+Highly compressed pages should save less.
+
+Sixel now keeps opaque RGBA registers plus a transparent entry outside
+the wrapping register range. Expand into four-byte pixels by row and
+flatten the vector without a copy. The palette costs 1028 extra bytes
+per active decoder. Register redefinition, transparent holes, scaling
+and stride padding remain covered by tests. The table below is the
+median of 11 paired runs of the existing bench_sixel_decode fixture,
+each taking the median of nine decodes. The isolated module used
+rustc -O on the WSL host with logging disabled. Times include parsing.
+
+| Declared raster | Before ms | After ms | Reduction |
+| --- | ---: | ---: | ---: |
+| 640×360 | 1.230 | 1.135 | 7.7% |
+| 1000×564 | 3.016 | 2.796 | 7.3% |
+| 1920×1080 | 11.399 | 10.633 | 6.7% |
+
+Without declared dimensions the 1080p median fell from 11.359 to
+10.670 ms. A separate lookup table built at finish had a small further
+advantage in one round but duplicated the palette on every decode.
+A boxed fixed-size palette was slightly slower. A single large decode
+can still exceed the PTY processing budget.
+
+### Repeated applications
+
+At 1024×768 an idle release guest showed 124196 KiB RSS, including
+56792 KiB of LLVM and 13144 KiB of graphics libraries. A separate
+instrumented build wrapped Rust's system allocator and sampled live
+allocation sizes. At 1080p the shell had 1085 KiB live, casty about
+8860 KiB and mpv about 17535 KiB with direct transfer or 17351 KiB
+with shared memory. After exit these fell to 1135–1141 KiB. Keep the
+bounded reusable video frame. Discarding it after five seconds of
+inactivity saved about 8 MiB RSS in only one of four pauses. The first
+resume in that trial took 189 ms versus 135 ms with reuse, including
+QMP polling at a source frame rate of 12 fps.
+
+Run `tests/automation/qemu/test media-soak --cycles 10` to check
+video, still images and casty 1.5.0 in one session. A separate 20-cycle
+instrumented baseline at 1024×768 retained 53 file descriptors.
+After casty exited, live Rust storage went from 1291 KiB on cycle 1
+to 1295 KiB on cycle 20. RSS rose from 128760 KiB to 150548 KiB,
+then stayed at 150548 KiB from cycle 10 through cycle 20 and five
+seconds of rest. Resident anonymous pages increased without comparable
+growth in live allocations.
+
+In the final uninstrumented release, all 62 samples across ten cycles
+showed 53 descriptors. RSS rose from 124104 KiB idle to 130916 KiB
+after cycle 4 and stayed there through the rest sample. Another trial
+with the intermediate build reached 149728 KiB. These short runs show
+variable memory retention and cannot exclude a slow leak.
+
+### Response and presentation
+
+The final back-to-back comparison used one fresh guest per binary
+without concurrent guest tests. Run `tests/automation/qemu/compare --term bcon --only typing click preview kittyload play30 shm30 play60 cjkburst emojiburst unicode ime`.
+Each latency case has 100 QMP input-to-visible-marker samples. Timing
+includes polling and guest scheduling.
+
+| Load | Before median / p95 ms | After median / p95 ms |
+| --- | ---: | ---: |
+| Typing during scroll | 13.68 / 19.83 | 13.78 / 20.10 |
+| Clicking during scroll | 13.61 / 14.94 | 13.66 / 19.90 |
+| Sixel at 30 Hz | 13.18 / 13.83 | 13.19 / 13.84 |
+| Kitty at 60 Hz | 13.14 / 19.09 | 13.49 / 14.35 |
+
+None exceeded 50 ms in that pair. In two earlier alternating pairs
+including overlapping guest workloads and an intermediate build
+before early release of encoded bytes, two events per version exceeded
+50 ms out of 800. Click p95 ranged from 20.56 to 23.14 ms in those
+runs. Tail latency varied in both directions. No consistent improvement
+in input latency or reason to change input scheduling was established.
+
+For 10000-line Japanese and emoji bursts, the final pair measured
+18.76 → 20.07 ms and 23.99 → 24.06 ms respectively. Earlier pairs
+varied from 17.96 to 21.02 ms and 19.94 to 25.89 ms. The full Unicode,
+CJK burst, emoji burst and Mozc conversion screenshots matched pixel
+for pixel. Inspection covered mixed Latin and Japanese alignment,
+combining marks, a flag, heart and a joined emoji. A separate deterministic
+comparison of 5000 Sixel inputs with varied palette indices, aspect ratios,
+overwrites and transparent areas matched every dimension and RGBA byte.
+
+Both builds presented 120/120 and 240/240 numbered frames with direct
+mpv transfer in the final pair. One earlier baseline lost three frames
+during concurrent tests. With stock mpv 0.40.0 and shared memory at
+30 fps both builds still missed frames (113/120 and 112/120). The
+[shared name race](#who-removes-the-shared-memory-name) remains relevant.
+With `--mpv-shm-fix --only shm30 shm60 --require-playback` the final
+build saw 120/120 and 240/240 with zero Kitty errors. This control changes
+the player. No change to shared memory ownership or access rules ships
+with this work.
+
+### Browser and regression checks
+
+For casty 1.5.0 a local page repainted a deterministic 1920×1080
+noise canvas and alternated a solid 600×600 square on click. Timings
+include a 20 ms button hold, Chrome, transfer, presentation and QMP
+polling. Each guest used automatic transport followed by forced inline
+PNG. Each entry below is the median of 12 clicks, in milliseconds.
+
+| Transport | Before, first pair | After, first pair | After, reverse | Before, reverse |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 159.05 | 147.20 | 158.30 | 158.85 |
+| Inline | 197.15 | 196.25 | 195.95 | 195.25 |
+
+All 96 clicks produced the expected change. The first automatic result
+did not repeat in reverse order. Avoid claiming a browser speedup.
+
+Rust passed 361 tests with 17 ignored, including two cached shaping
+checks which also passed when run explicitly. Python passed 39 tests.
+The initial implementation passed all 51 default guest cases. After
+shortening the encoded buffer lifetime, the ten targeted guest cases,
+console-media, media-soak and the ARM64 compile check passed. Repeat
+on physical hardware and Parallels before drawing conclusions about
+display timing, GPU memory or physical input latency.
+
 ## December 17, 2026 pointer response during scrolling
 
 In 3abca08 any pending input bypassed PTY scroll batching. Moving an

@@ -4,6 +4,18 @@
 
 チェック済みは実装・試験または比較調査が終わった項目。試作で効果が得られなかった案には見送り理由を記す。実測値と制約は [性能記録](performance.md)、実行手順は [自動試験ガイド](../tests/automation/README.md) に残す。
 
+## Kitty Graphics と Sixel の互換性
+
+グラフィカルなアプリを bcon のペインで使い続けられることを目標にする。Kitty Graphics を優先し、Sixel の表示と操作も同じ環境で検証する。
+
+- [x] [自動判定と起動例](implementation-references.ja.md#kitty-graphics-の自動判定)を調査。Yazi の仮想配置、Fastfetch のカーソル位置、Sixel の色選択を改善。
+- [x] [アプリ別の動作確認](kitty-apps.ja.md)。Kitty の転送方法別の問い合わせと DA1 の応答順を KVM の通常起動・サービス起動で検証。kitten icat の転送方式判定と textual-image の二重表示を修正。
+- [ ] SSH、tmux のパススルー、Zellij で、ローカルファイルを使えないときの直接転送とプレビュー削除を実アプリで再確認する。
+- [ ] Yazi、timg、Chafa、Fastfetch、snacks.nvim の順に、端末名の偽装なしで自動選択される条件を上流で確認・提案する。正式な判定と強制指定を別々に試す。
+- [ ] kitty 本体を対照に、文字の重ね書き、部分スクロール、負の Z 順、仮想配置を親とする相対配置を画素と応答で比較する。既知の差は [実装状況](kitty-graphics-status.ja.md) に記録する。
+- [ ] Yazi の連続操作で選択と画像の一致、空白時間、最後の画像までの時間を自動計測する。mpv 再生中の casty 操作、ペイン分割、リサイズ、VT 復帰でも残像・欠落・入力遅延を測る。
+- [ ] 直接転送、ファイル、共有メモリ、SSH、tmux での機能問い合わせとフォールバックを検証する。所有権、サイズ制限、ログイン境界を維持する。
+
 ## コンソール動作と日常操作の改善
 
 [greetd・kbd・Weston の比較](implementation-references.ja.md#コンソールの追加調査) と [KVM 試験結果](tty-reliability.ja.md#ログインと入力の追加検証) を記録した。[計画 02](console-plan.ja.md#s02) のログイン共有は対応環境で自動的に有効になる。

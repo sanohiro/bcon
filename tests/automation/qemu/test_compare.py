@@ -7,6 +7,14 @@ from compare import check_key_frames, key_stages, listing_phases, measure_io, me
 
 
 class MemoryTest(unittest.TestCase):
+    def test_media_sample_targets_the_running_bcon(self):
+        guest = Mock()
+        guest.shell.return_value = "Rss: 1024 kB\n"
+        self.assertEqual(memory_kib(guest, pid="123"), {"Rss": 1024})
+        command = guest.shell.call_args.args[0]
+        self.assertTrue(command.startswith("pid=123\n"))
+        self.assertNotIn("terminal.pid", command)
+
     def test_mapping_counts_stay_separate_from_rollup(self):
         guest = Mock()
         guest.shell.return_value = (
