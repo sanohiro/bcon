@@ -26,6 +26,8 @@ Shared memory (SHM) requires the application and bcon to share access to the sam
 
 ## Chafa
 
+A command-line image viewer for displaying photos and illustrations in the terminal.
+
 [Chafa](https://github.com/hpjansson/chafa/blob/6c19a0f/chafa/chafa-term-db.c#L689-L694) 1.14.5 uses a terminal database, environment variables and optional probes. Select Kitty explicitly with the following command.
 
 ```sh
@@ -35,6 +37,8 @@ chafa -f kitty photo.png
 <a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
 
 ## timg
+
+A terminal viewer for images and videos that can also show several pictures side by side.
 
 [timg](https://github.com/hzeller/timg/blob/a401484/src/term-query.cc#L236-L342) 1.6.0 checks terminal names and XTVERSION before testing for Sixel. To select Kitty, run the following command.
 
@@ -46,6 +50,8 @@ timg -p kitty photo.jpg
 
 ## casty
 
+A terminal web browser that uses headless Chrome to render pages with JavaScript and CSS without X11 or Wayland.
+
 [casty](https://github.com/sanohiro/casty) 1.5.0 recognizes bcon for local file transfer. We tested automatic transfer and forced inline PNG.
 
 ```sh
@@ -55,6 +61,8 @@ casty https://example.com
 <a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
 
 ## mpv
+
+A media player that can play music and render video directly in the terminal.
 
 For local playback or SSH, start with the [Kitty output driver](https://mpv.io/manual/stable/#video-output-drivers-kitty) in mpv 0.40.0 using direct transfer.
 
@@ -74,6 +82,8 @@ If mpv 0.40.0 skips frames due to [shared memory name reuse](performance.md#who-
 
 ## desktui
 
+A VNC client for controlling a remote desktop from the terminal.
+
 Use shared memory between desktui 0.4.0 and bcon on the same machine. Substitute your VNC address and password file.
 
 ```sh
@@ -83,6 +93,8 @@ desktui --transfer shm --password-file .vpass 127.0.0.1:4
 <a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui showing a terminal and clock on a VNC desktop"></a>
 
 ## fzf
+
+A fuzzy finder that lets you preview files as you narrow down the results.
 
 With [fzf](https://github.com/junegunn/fzf) and `kitten icat` installed, run this in a directory containing PNG files. Use the arrow keys to change previews.
 
@@ -103,6 +115,8 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 <a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf previewing a selected waveform on the right"></a>
 
 ## presenterm
+
+A terminal presentation tool for showing Markdown slides with images.
 
 Save `photo.png` next to `slides.md` and add this line to the slide.
 
@@ -134,6 +148,8 @@ presenterm --image-protocol kitty-remote slides.md
 
 ## rmpc
 
+A music client for Music Player Daemon (MPD) that displays album art alongside the play queue.
+
 Place `cover.png` next to a track in MPD's library and start [rmpc](https://github.com/mierak/rmpc) during playback. We checked cover art during playback and after stopping.
 
 ```sh
@@ -149,6 +165,8 @@ MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 <a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="Album artwork beside the rmpc play queue"></a>
 
 ## terminal-code
+
+A tool that brings the VS Code editor into the terminal using code-server.
 
 We verified display, typing and saving with Ctrl+S in [terminal-code](https://terminal-code.com/) 0.4.7 with code-server 4.132.0. This requires the shared memory and keyboard fixes in bcon.
 
@@ -190,6 +208,8 @@ tode example.py
 
 ## Yazi
 
+A terminal file manager that previews images and documents as you move through a directory.
+
 [Yazi 26.9.1](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) normally selects Sixel in bcon. We tested both Kitty drivers using temporary overrides in test VMs. [Measurements](performance.md#yazi-previews-and-kitty-placement)
 
 ```sh
@@ -223,6 +243,8 @@ The screenshot uses a wider preview pane.
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi previewing a frame of the southern lights from the ISS"></a>
 
 ## Fastfetch
+
+A system information tool that displays OS and hardware details alongside a custom logo.
 
 [Fastfetch](https://github.com/fastfetch-cli/fastfetch/blob/0e3a118/src/logo/logo.c#L709-L729) 2.40.4 checks terminal process names. Use a local PNG. The plain `--kitty` option fell back to text in our VM.
 
@@ -270,6 +292,8 @@ We verified Kitty decoding and visible pixels in Debian KVM with a single PNG.
 
 ### kitten icat 0.41.1
 
+A command bundled with kitty that displays image files directly in the terminal.
+
 Select shared memory locally. Omit the option for automatic detection.
 
 ```sh
@@ -292,6 +316,8 @@ kitten icat --transfer-mode=stream photo.png
 
 ### ranger
 
+A file manager with Vim-style navigation and a preview pane for the selected file.
+
 For [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb), install Pillow and add these settings to `~/.config/ranger/rc.conf`. Debian 1.9.4-2 requires kitty in `TERM` and rejects bcon.
 
 ```text
@@ -303,6 +329,8 @@ set preview_images_method kitty
 
 ### image.nvim
 
+A Neovim plugin that displays images inline in documents such as Markdown files.
+
 We tested with ImageMagick and the plugin’s rendering API.
 
 ```lua
@@ -312,6 +340,8 @@ require("image").setup({ backend = "kitty", processor = "magick_cli" })
 <a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim rendering a plot inside a Markdown buffer"></a>
 
 ### snacks.nvim
+
+A collection of Neovim utilities that includes an image previewer.
 
 Add this field to the plugin settings and open a PNG.
 
@@ -323,6 +353,8 @@ image = { enabled = true, force = true },
 
 ### Überzug++
 
+A helper that lets file managers and other apps place images at specific positions in the terminal.
+
 Start the layer and send an image add command from the calling application.
 
 ```sh
@@ -332,6 +364,8 @@ ueberzug layer -o kitty
 <a href="../demo/kitty/ueberzug.png"><img src="../demo/kitty/ueberzug.png" width="400" alt="Überzug++ displaying overlapping colored curves"></a>
 
 ### Neofetch
+
+A tool that prints system details such as the OS and shell beside a logo.
 
 Install the kitty tools first.
 
@@ -345,17 +379,23 @@ neofetch --kitty "$PWD/logo.png" --config none
 
 ### ratatui-image
 
+An image widget for Ratatui, a Rust framework for terminal interfaces.
+
 The ratatui-image 13.0.0-rc.2 CLI automatically picked Kitty shared memory.
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="The ratatui-image CLI showing a plot and the detected Kitty protocol"></a>
 
 ### Viu (diagnostic build)
 
+A command-line image viewer written in Rust that displays pictures in the terminal.
+
 Viu 1.7.0 preferred Sixel. A diagnostic build with viuer's `use_sixel` disabled displayed Kitty images. Stock Viu has no such switch.
 
 <a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Waveforms displayed by a diagnostic build of Viu"></a>
 
 ### textual-image 0.14.4
+
+A Python library for adding images to terminal apps built with Textual or Rich.
 
 The default prefers Sixel. Select Kitty explicitly in Python.
 
@@ -369,6 +409,8 @@ print(Image("photo.png"))
 <a href="../demo/kitty/textual-image.png"><img src="../demo/kitty/textual-image.png" width="400" alt="Color waveforms rendered by textual-image"></a>
 
 ### term-image 0.7.2
+
+A Python library for displaying, sizing and positioning images in the terminal.
 
 The library checks terminal identity after probing. Limit this override to bcon because it bypasses those checks.
 

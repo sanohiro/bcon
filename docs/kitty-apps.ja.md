@@ -26,6 +26,8 @@ Debian の KVM ゲストで、bcon のログと実際の画面を確認しまし
 
 ## Chafa
 
+写真やイラストを端末に表示するコマンドライン画像ビューアです。
+
 Chafa 1.14.5 で Kitty Graphics を指定します。Sixel を使う場合は `-f sixels` に変更します。
 
 ```sh
@@ -35,6 +37,8 @@ chafa -f kitty photo.png
 <a href="../demo/chafa.png"><img src="../demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
 
 ## timg
+
+画像や動画を端末に表示し、複数の画像を並べて見比べられるビューアです。
 
 timg 1.6.0 で自動判定が文字ブロック表示になる場合は、Kitty Graphics を指定します。
 
@@ -46,6 +50,8 @@ timg -p kitty photo.jpg
 
 ## casty
 
+X11 や Wayland なしで JavaScript や CSS を使ったサイトも閲覧できる、Chrome ベースの TUI ブラウザです。
+
 casty 1.5.0 は自動で Kitty Graphics を使います。[インストール方法](../README.ja.md#bcon-で-web-を見る)
 
 ```sh
@@ -55,6 +61,8 @@ casty https://example.com
 <a href="../demo/casty.png"><img src="../demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
 
 ## mpv
+
+動画や音楽を再生でき、映像を端末に直接出力できるメディアプレーヤーです。
 
 mpv 0.40.0 ではローカルでも SSH 経由でも、まずは直接転送を試してください。
 
@@ -74,6 +82,8 @@ mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who
 
 ## desktui
 
+リモートのデスクトップを端末から操作できる VNC クライアントです。
+
 ローカルの bcon と desktui 0.4.0 の間で共有メモリを使います。接続先とパスワードファイルは環境に合わせてください。
 
 ```sh
@@ -83,6 +93,8 @@ desktui --transfer shm --password-file .vpass 127.0.0.1:4
 <a href="../demo/kitty/desktui.png"><img src="../demo/kitty/desktui.png" width="400" alt="desktui で VNC 接続先の端末と時計を表示"></a>
 
 ## fzf
+
+ファイル名などをあいまい検索し、候補をプレビューしながら選べるツールです。
 
 [fzf](https://github.com/junegunn/fzf) と `kitten icat` をインストールし、PNG があるディレクトリで実行します。上下キーでプレビューが切り替わります。
 
@@ -103,6 +115,8 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 <a href="../demo/kitty/fzf.png"><img src="../demo/kitty/fzf.png" width="400" alt="fzf で選択した波形の画像を右側にプレビュー"></a>
 
 ## presenterm
+
+Markdown で書いたスライドを画像付きで上映できる端末用のプレゼンテーションツールです。
 
 同じディレクトリに `photo.png` と `slides.md` を置き、スライドに次の行を追加します。
 
@@ -134,6 +148,8 @@ presenterm --image-protocol kitty-remote slides.md
 
 ## rmpc
 
+アルバムのジャケットを見ながら曲を選べる Music Player Daemon（MPD）用の音楽クライアントです。
+
 曲と同じディレクトリに `cover.png` を置き、MPD で再生中に [rmpc](https://github.com/mierak/rmpc) を起動します。再生中と停止後のジャケット表示を確認しました。
 
 ```sh
@@ -149,6 +165,8 @@ MPD_HOST=127.0.0.1 MPD_PORT=16600 rmpc
 <a href="../demo/kitty/rmpc.png"><img src="../demo/kitty/rmpc.png" width="400" alt="rmpc の再生キューとアルバムのジャケット"></a>
 
 ## terminal-code
+
+code-server を使って、端末の中で VS Code の編集画面を操作できるツールです。
 
 [terminal-code](https://terminal-code.com/) 0.4.7 と code-server 4.132.0 で表示、入力、Ctrl+S による保存を確認しました。bcon の共有メモリとキーボードの修正が必要です。
 
@@ -190,6 +208,8 @@ tode example.py
 
 ## Yazi
 
+ファイルを選ぶたびに画像や文書のプレビューが切り替わる端末用ファイルマネージャーです。
+
 Yazi 26.9.1 は [端末名と対応機能](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-adapter/src/drivers/drivers.rs#L20-L58) から表示方式を選びます。
 bcon では両方の方式を検出すると Sixel を優先します。
 
@@ -223,6 +243,8 @@ env KITTY_WINDOW_ID=1 yazi ~/Pictures
 <a href="../demo/yazi.png"><img src="../demo/yazi.png" width="400" alt="Yazi で国際宇宙ステーションから見たオーロラの静止画をプレビュー"></a>
 
 ## Fastfetch
+
+OS やハードウェアの情報を好きなロゴと一緒に表示できるツールです。
 
 Fastfetch 2.40.4 でシステム情報の横にローカルの PNG を表示します。検証環境では `--kitty` だと文字のロゴになりました。
 
@@ -270,6 +292,8 @@ command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
 
 ### kitten icat 0.41.1
 
+kitty に付属するコマンドで、画像ファイルを端末に直接表示できます。
+
 ローカルで共有メモリを指定する例です。指定を省くと自動判定します。
 
 ```sh
@@ -292,6 +316,8 @@ kitten icat --transfer-mode=stream photo.png
 
 ### ranger
 
+Vim 風のキー操作でフォルダーを移動し、ファイルの中身を確認できるファイルマネージャーです。
+
 [4bd20bb](https://github.com/ranger/ranger/tree/4bd20bb) では Pillow を用意し、`~/.config/ranger/rc.conf` に次の設定を追加します。Debian の 1.9.4-2 は `TERM` に kitty がないと表示を拒否します。
 
 ```text
@@ -303,6 +329,8 @@ set preview_images_method kitty
 
 ### image.nvim
 
+Markdown などの文書内に画像を表示できる Neovim プラグインです。
+
 ImageMagick とプラグインの描画 API で確認しました。
 
 ```lua
@@ -312,6 +340,8 @@ require("image").setup({ backend = "kitty", processor = "magick_cli" })
 <a href="../demo/kitty/image-nvim.png"><img src="../demo/kitty/image-nvim.png" width="400" alt="image.nvim で Markdown の本文にグラフを表示"></a>
 
 ### snacks.nvim
+
+画像ファイルをエディタ内でプレビューできる機能を備えた Neovim プラグイン集です。
 
 プラグインの設定に次の項目を追加し、PNG を開きます。
 
@@ -323,6 +353,8 @@ image = { enabled = true, force = true },
 
 ### Überzug++
 
+ファイルマネージャーなどのアプリから、端末の指定位置に画像を表示するためのツールです。
+
 レイヤーを起動し、呼び出し側から画像の追加命令を送ります。
 
 ```sh
@@ -332,6 +364,8 @@ ueberzug layer -o kitty
 <a href="../demo/kitty/ueberzug.png"><img src="../demo/kitty/ueberzug.png" width="400" alt="Überzug++ で色付きの曲線を重ねて表示"></a>
 
 ### Neofetch
+
+OS やシェルなどのシステム情報をロゴの横にまとめて表示するツールです。
 
 kitty のツールが必要です。
 
@@ -348,17 +382,23 @@ bcon は Kitty の画像 ID 付き問い合わせに先に返答し、その後�
 
 ### ratatui-image
 
+Rust の TUI フレームワーク Ratatui で画像を表示するためのウィジェットです。
+
 ratatui-image 13.0.0-rc.2 の CLI は自動判定で Kitty の共有メモリ転送を選択しました。
 
 <a href="../demo/kitty/ratatui-image.png"><img src="../demo/kitty/ratatui-image.png" width="400" alt="ratatui-image の CLI で曲線の画像と Kitty の判定結果を表示"></a>
 
 ### Viu（検証用ビルド）
 
+コマンド一つで端末に画像を表示できる、Rust 製の画像ビューアです。
+
 Viu 1.7.0 は Sixel を優先しました。検証用に viuer の `use_sixel` を無効にしたビルドで Kitty の表示も確認しました。通常版のオプションではありません。
 
 <a href="../demo/kitty/viu-test.png"><img src="../demo/kitty/viu-test.png" width="400" alt="Viu の検証用ビルドで波形の画像を表示"></a>
 
 ### textual-image 0.14.4
+
+Textual や Rich を使った Python アプリに画像を組み込めるライブラリです。
 
 通常は Sixel が優先されます。Python で Kitty を指定する例です。
 
@@ -372,6 +412,8 @@ print(Image("photo.png"))
 <a href="../demo/kitty/textual-image.png"><img src="../demo/kitty/textual-image.png" width="400" alt="textual-image でカラーの波形を表示"></a>
 
 ### term-image 0.7.2
+
+Python から端末に画像を表示し、表示サイズや配置を調整できるライブラリです。
 
 問い合わせ後に端末名も確認します。次の指定は対応確認を省くため、bcon 内に限定してください。
 

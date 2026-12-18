@@ -149,7 +149,7 @@ Kitty Graphics は、アプリが端末に画像を送って表示するため�
 
 ### bcon で Web を見る
 
-[casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) を使うと、X11 や Wayland を起動せずに、bcon のペインで Web を閲覧できます。ヘッドレス Chrome が JavaScript や CSS を含むページを描画し、bcon が Kitty graphics で表示します。マウスでリンクを開いたり、フォームに入力したりできます。
+[casty](https://github.com/sanohiro/casty/blob/main/README.ja.md) は、X11 や Wayland なしで JavaScript を使ったサイトも閲覧できる、Chrome ベースの TUI ブラウザです。
 
 Node.js と unzip を用意し、一般ユーザーで実行します。初回起動時に Chrome Headless Shell がダウンロードされます。
 
@@ -162,7 +162,7 @@ casty https://example.com
 
 ### terminal-code でコードを編集（実験中）
 
-[terminal-code](https://terminal-code.com/) は、code-server の編集画面を Kitty Graphics で表示します。
+[terminal-code](https://terminal-code.com/) は、code-server を使って端末内で VS Code の編集画面を操作できるツールです。
 bcon 開発版と terminal-code 0.4.7 で [X サーバーなしで起動する手順](docs/kitty-apps.ja.md#terminal-code) を試せます。Xvfb と xauth があれば、次のコマンドでも起動できます。
 
 ```sh
@@ -173,6 +173,8 @@ xvfb-run -a tode example.py
 
 ### Chafa で画像を表示
 
+Chafa は、写真やイラストを端末に表示するコマンドライン画像ビューアです。
+
 ```sh
 chafa -f kitty plot.png
 ```
@@ -180,6 +182,8 @@ chafa -f kitty plot.png
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa で色分けした立体グラフを表示"></a>
 
 ### mpv で動画を再生
+
+mpv は、動画や音楽を再生でき、映像を端末に直接出力できるメディアプレーヤーです。
 
 systemd のログインコンソールでも bcon の追加設定は不要です。直接転送はローカルでも SSH 先でも使えます。
 

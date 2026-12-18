@@ -155,7 +155,7 @@ Here are four apps we tested with Kitty Graphics in bcon. Click any screenshot t
 
 ### Browse the web in bcon
 
-[casty](https://github.com/sanohiro/casty) runs a full Chrome rendering engine in a bcon pane without X11 or Wayland. Headless Chrome handles JavaScript and CSS, and bcon displays the page via Kitty graphics. You can follow links with the mouse and fill in forms alongside your editor.
+[casty](https://github.com/sanohiro/casty) is a terminal web browser that runs headless Chrome without X11 or Wayland.
 
 With Node.js and unzip installed, run these commands as your regular user. The first launch downloads Chrome Headless Shell.
 
@@ -168,7 +168,7 @@ casty https://example.com
 
 ### Edit code with terminal-code (experimental)
 
-[terminal-code](https://terminal-code.com/) displays the code-server editor via Kitty graphics.
+[terminal-code](https://terminal-code.com/) brings the VS Code editor into the terminal using code-server.
 With a development build of bcon and terminal-code 0.4.7, try the [experimental setup without an X server](docs/kitty-apps.md#terminal-code) or run this command with Xvfb and xauth installed.
 
 ```sh
@@ -179,6 +179,8 @@ xvfb-run -a tode example.py
 
 ### Display an image with Chafa
 
+Chafa is a command-line image viewer for displaying photos and illustrations in the terminal.
+
 ```sh
 chafa -f kitty plot.png
 ```
@@ -186,6 +188,8 @@ chafa -f kitty plot.png
 <a href="demo/chafa.png"><img src="demo/chafa.png" width="400" alt="Chafa displaying a multicolored wireframe surface"></a>
 
 ### Video playback with mpv
+
+mpv is a media player that can play music and render video directly in the terminal.
 
 Direct transfer works locally and over SSH. No extra bcon configuration is needed, including on the systemd login console.
 
