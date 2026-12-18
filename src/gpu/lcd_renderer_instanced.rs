@@ -750,12 +750,53 @@ impl LcdTextRendererInstanced {
         unsafe { gl.uniform_1_i32(Some(&self.shader.u_over_video), 0); }
     }
 
+    /// Exercise the same texture format and shader as the first window draw.
+    /// Called only in a new surfaceless context with no pending instances.
+    pub(crate) fn prime(&mut self, gl: &glow::Context, mode: crate::font::freetype::LcdMode) {
+        if !gl.supported_extensions().contains("GL_EXT_texture_format_BGRA8888") { return; }
+        // SAFETY: this worker owns the current context. Release every
+        // temporary object before handing it back to the display thread.
+        unsafe {
+            let Ok(dst) = gl.create_texture() else { return };
+            let _dst = super::Cleanup::new(|| gl.delete_texture(dst));
+            let Ok(fb) = gl.create_framebuffer() else { return };
+            let _fb = super::Cleanup::new(|| {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(fb);
+            });
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            gl.bind_texture(glow::TEXTURE_2D, Some(dst));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::BGRA as i32, 1, 1, 0,
+                glow::BGRA, glow::UNSIGNED_BYTE, None);
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D, Some(dst), 0);
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE { return; }
+            let Ok(tex) = LcdGlyphAtlas::solid_texture(gl, mode) else { return };
+            let _tex = super::Cleanup::new(|| gl.delete_texture(tex));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.instances.push(Instance {
+                rect: [0., 0., 1., 1.], atlas: [1, 1, 0, 0],
+                fg: [0., 0., 0., 1.], bg: [0.; 3], lcd_disable: 0.,
+            });
+            gl.viewport(0, 0, 1, 1);
+            self.draw(gl, 1, 1);
+            crate::latency::startup_mark("worker_draw");
+            self.instances.clear();
+        }
+    }
+
     /// Upload and draw
     pub fn flush(&self, gl: &glow::Context, atlas: &LcdGlyphAtlas, width: u32, height: u32) {
         if self.instances.is_empty() {
             return;
         }
 
+        atlas.bind(gl, 0);
+        self.draw(gl, width, height);
+    }
+
+    fn draw(&self, gl: &glow::Context, width: u32, height: u32) {
         unsafe {
             gl.disable(glow::BLEND);
 
@@ -770,7 +811,6 @@ impl LcdTextRendererInstanced {
             self.shader.set_fringe_reduction(gl, self.fringe_reduction);
             self.shader.set_subpixel_bgr(gl, self.subpixel_bgr);
 
-            atlas.bind(gl, 0);
             self.shader.set_atlas_unit(gl, 0);
 
             for batch in self.instances.chunks(MAX_TEXT_QUADS) {

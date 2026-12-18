@@ -968,6 +968,11 @@ impl LcdGlyphAtlas {
         Ok(())
     }
 
+    pub(crate) fn solid_texture(gl: &glow::Context, mode: LcdMode) -> Result<glow::Texture> {
+        let format = AtlasFormat::new(mode);
+        Self::create_texture(gl, 4, 2, format, &format.empty(4)).map(|(texture, _)| texture)
+    }
+
     fn create_texture(gl: &glow::Context, atlas_width: u32, atlas_height: u32,
                       format: AtlasFormat, atlas_data: &[u8]) -> Result<(glow::Texture, u32)> {
         // A failed shelf wrap can leave the cursor beyond the last populated row.

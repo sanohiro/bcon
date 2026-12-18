@@ -3,6 +3,7 @@
 //! GBM + EGL + OpenGL ES setup
 
 use crate::drm::DrmFramebuffer;
+use crate::font::freetype::LcdMode;
 use anyhow::{anyhow, Context, Result};
 use gbm::AsRaw;
 use glow::HasContext;
@@ -30,7 +31,7 @@ impl GbmDevice {
         Ok(Self { device, prepared: None })
     }
 
-    pub fn prepare(file: std::fs::File, input_pending: &AtomicBool) -> Result<Self> {
+    pub fn prepare(file: std::fs::File, input_pending: &AtomicBool, mode: LcdMode) -> Result<Self> {
         let mut device = Self::new(file)?;
         crate::latency::startup_mark("gbm");
         let prepare = || -> Result<_> {
@@ -38,7 +39,7 @@ impl GbmDevice {
             // A scheduling hint only. The scoped join synchronizes ownership.
             // Avoid the extra context switch if input is already available.
             let renderers = if input_pending.load(Ordering::Relaxed) {
-                context.prepare_renderers()?
+                context.prepare_renderers(input_pending, mode)?
             } else {
                 None
             };
@@ -231,7 +232,7 @@ impl EglContext {
 }
 
 impl Prepared {
-    fn prepare_renderers(&self) -> Result<Option<super::Renderers>> {
+    fn prepare_renderers(&self, input_pending: &AtomicBool, mode: LcdMode) -> Result<Option<super::Renderers>> {
         let instance = self.instance.as_ref().unwrap();
         if !instance.query_string(Some(self.display), egl::EXTENSIONS)
             .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_KHR_surfaceless_context"))
@@ -247,7 +248,16 @@ impl Prepared {
             instance.get_proc_address(name).map(|p| p as *const c_void).unwrap_or(std::ptr::null())
         }) };
         crate::latency::startup_mark("worker_gles_symbols");
-        let result = super::Renderers::new(&gl);
+        let mut result = super::Renderers::new(&gl);
+        if let Ok(renderers) = &mut result {
+            // llvmpipe compiles its raster pipeline on the first draw. Hide
+            // that work only when seat enumeration still blocks presentation.
+            if input_pending.load(Ordering::Relaxed)
+                && unsafe { gl.get_parameter_string(glow::RENDERER) }.starts_with("llvmpipe")
+            {
+                renderers.text.prime(&gl, mode);
+            }
+        }
         drop(gl);
         // Never transfer a current context. On failure the caller drops both
         // the display and its objects here and retries on the main thread.

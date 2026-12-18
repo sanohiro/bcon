@@ -5,6 +5,14 @@ from startup import exec_to_pty_frame_us, summarize, summarize_launches, validat
 
 
 class StartupTest(unittest.TestCase):
+    def test_optional_worker_draw_precedes_surface_creation(self):
+        frame = dict(renderers_ready=1, worker_draw=2, gpu_ready=3,
+                     surface_start=4, submitted=5, retired=6)
+        validate_frame(frame)
+        for invalid in (dict(worker_draw=0), dict(worker_draw=4), dict(surface_start=2)):
+            with self.assertRaisesRegex(RuntimeError, "worker draw"):
+                validate_frame(frame | invalid)
+
     def test_pair_order_and_inclusive_quartiles(self):
         result = summarize({"before": [10, 40, 20], "after": [15, 10, 20]})
         self.assertEqual(result["before"], dict(q1_ms=15, median_ms=20, q3_ms=30, under_100_ms=3))

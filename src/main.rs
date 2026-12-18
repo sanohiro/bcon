@@ -2251,7 +2251,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let worker = std::thread::Builder::new().name("gbm-init".into())
             .spawn_scoped(scope, move || {
                 latency::timed(clock, "gbm_start", "gpu_ready", || {
-                    gpu::GbmDevice::prepare(gbm_file, input_pending)
+                    gpu::GbmDevice::prepare(gbm_file, input_pending, lcd_mode)
                 })
             })?;
         startup.mark("input_start");

@@ -83,6 +83,11 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert!(renderer.contains(&required), "expected {required}");
         }
         let mut tr = crate::gpu::LcdTextRendererInstanced::new(&gl)?;
+        for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal] {
+            tr.prime(&gl, mode);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), 0);
+        }
         tr.set_bg_color(0., 0., 0.);
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(0., 0., 0., 1.);

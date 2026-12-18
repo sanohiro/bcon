@@ -40,6 +40,11 @@ def upload(g, directory, args):
 def validate_frame(stages):
     if not {"submitted", "retired"} <= stages.keys():
         raise RuntimeError("no completed frame")
+    if "worker_draw" in stages:
+        worker = ("renderers_ready", "worker_draw", "gpu_ready", "surface_start")
+        if (not set(worker).issubset(stages) or
+                any(stages[a] > stages[b] for a, b in zip(worker, worker[1:]))):
+            raise RuntimeError("unexpected worker draw sequence")
     if "modeset_deferred" not in stages:
         return  # Older builds and the neutral startup path.
     # A recovery modeset has different timing boundaries. Keep its logs
