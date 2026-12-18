@@ -841,6 +841,28 @@ awk -v exe="$(readlink /proc/$pid/exe)" '
     return totals
 
 
+def pooled_latency(rows, cycles):
+    """Keep the same nearest-rank percentiles as the single 100-event cases."""
+    groups = {}
+    count = 0
+    for count, row in enumerate(rows, 1):
+        if row.get("cycles_completed") != count:
+            return {}
+        for case in ("latency", "typing", "click", "preview", "kittyload"):
+            key = "latency_ms" if case == "latency" else case + "_latency_ms"
+            if len(row.get(key, [])) == 100:
+                groups.setdefault(case, []).extend(row[key])
+    if count != cycles:
+        return {}
+    result = {}
+    for case, values in groups.items():
+        if len(values) == 100 * cycles:
+            values.sort()
+            result[case] = dict(samples=len(values), median_ms=round(statistics.median(values), 2),
+                                p95_ms=values[95 * cycles - 1], p99_ms=values[99 * cycles - 1])
+    return result
+
+
 def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None):
     path = directory / term
     path.mkdir()
@@ -940,6 +962,12 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                     print(term, "cycle", cycle, "RSS KiB", result["cycle_rss_kib"], flush=True)
                     if "difference" in result["cases"].values():
                         break
+        if (cycles > 1 and result.get("cycles_completed") == cycles
+                and any(k.endswith("latency_ms") for k in result)):
+            with (path / "cycles.jsonl").open() as log:
+                pooled = pooled_latency(map(json.loads, log), cycles)
+            if pooled:
+                result["pooled_latency"] = pooled
     except Exception as error:  # noqa: BLE001 - keep results for the other guests
         result["error"] = f"{stage}: {error}"
         (path / "error.log").write_text(traceback.format_exc())
@@ -1090,6 +1118,11 @@ def report(directory, results, cases, jobs):
         row(f"Startup · {stage} (µs from start)",
             [r.get("startup_us", {}).get(stage, "—") for r in results.values()])
     for case in cases:
+        pooled = [r.get("pooled_latency", {}).get(case) for r in results.values()]
+        if any(pooled):
+            for key, label in (("samples", "samples"), ("median_ms", "median (ms)"),
+                               ("p95_ms", "p95 (ms)"), ("p99_ms", "p99 (ms)")):
+                row(f"{case} · all cycles · {label}", [p[key] if p else "—" for p in pooled])
         if first_memory:
             for key, label in (("Rss", "RSS"), ("Heap_Size", "heap size"),
                                ("Heap_Rss", "heap RSS"), ("Heap_AnonHugePages", "heap huge pages")):

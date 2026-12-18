@@ -36,6 +36,43 @@ after. Listing and the 10,000-line burst went from 52.00/17.67 to
 mixed output it rose from 150,080 to 152,576 KiB, so the startup
 saving cannot be extrapolated to a busy session.
 
+### Input percentiles during image transfers
+
+We ran the new build on llvmpipe with one fresh guest per order and
+three cycles per guest. The worker alternates solid red and blue
+640×360 images while the host measures 100 key-to-marker intervals
+per case per cycle. Each cell below pools the raw intervals across all
+three cycles in a single guest. The terminal and PTY stay open between
+cycles. Inspect `pooled_latency` in `result.json` or the “all cycles”
+rows of the HTML report.
+
+```sh
+BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only kittyload preview --cycles 3
+BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only preview kittyload --cycles 3
+```
+
+| Run order | Kitty median / p95 / p99 (ms) | Sixel median / p95 / p99 (ms) |
+| --- | ---: | ---: |
+| Kitty first | 13.00 / 18.41 / 19.07 | 12.76 / 13.38 / 13.72 |
+| Sixel first | 12.86 / 18.28 / 18.80 | 12.79 / 13.36 / 13.71 |
+
+Individual Kitty p95 values ranged from 13.97 to 18.56 ms. The first
+100-key sample had five intervals above 16.67 ms. The remaining
+samples had seven to nine each. For 100 events the sixth slowest
+interval sets the nearest-rank p95. Of 600
+Kitty intervals, 37 took 18–20 ms. Reversing order alone did not move
+the pooled p95 out of that range. Default rates differ, with Kitty
+sending 59–60 images/s and Sixel 30.
+
+For an additional diagnostic guest we changed only the temporary copy
+of `compare_worker.py` to request 30 Hz for `kittyload` and 60 Hz
+for `preview`, then repeated the Kitty-first order for three cycles.
+Both reached the requested send rates. Kitty measured 12.73/17.88/18.94 ms
+and Sixel 12.79/13.32/13.93 ms. The difference persisted after swapping
+rates. This does not isolate protocol overhead. Kitty transfers the
+full Base64 RGB payload and the Sixel fixture encodes repeated colors
+as short runs. The measurements also include host capture time.
+
 ## Keyboard setup on December 19, 2026
 
 The font lookup worker now compiles the configured XKB keymap first.

@@ -722,8 +722,13 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and its subset `shm_open_errors` for disappearing shared-memory names.
   mpv can report zero drops even when bcon cannot open every frame.
 - `--cycles N` repeats selected timing cases in the same live terminal.
-  The gallery and `result.json` show the last cycle. The gallery also
-  compares first and last memory samples for each workload. Each completed cycle
+  The gallery and `result.json` show the last cycle. For key, typing,
+  click, Sixel preview and Kitty transfer latency, `pooled_latency` and
+  the gallery's “all cycles” rows also summarize all raw events across
+  completed runs. Each case needs 100 samples in every requested cycle.
+  The pooled p95 and p99 use nearest ranks across the combined samples.
+  The gallery compares first and last memory samples for each workload.
+  Each completed cycle
   appends all measurements, cumulative elapsed time and terminal RSS to
   `cycles.jsonl`. Each record also includes `memory_kib` for each completed
   workload. The guest reads the terminal process's `smaps_rollup` and

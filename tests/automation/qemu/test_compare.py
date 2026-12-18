@@ -3,7 +3,10 @@ import unittest
 
 from unittest.mock import Mock
 
-from compare import check_key_frames, key_stages, listing_phases, measure_io, memory_kib, scroll_frames, terminal_counters, timing_gap
+from compare import (
+    check_key_frames, key_stages, listing_phases, measure_io, memory_kib,
+    pooled_latency, scroll_frames, terminal_counters, timing_gap,
+)
 
 
 class MemoryTest(unittest.TestCase):
@@ -130,3 +133,18 @@ class TimingGapTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.results["kitty"] = invalid
                 self.assertFalse(timing_gap(self.results, "listing_ms", 1))
+
+
+class PooledLatencyTest(unittest.TestCase):
+    def test_pool_raw_keys_across_complete_cycles(self):
+        rows = [
+            dict(cycles_completed=1, latency_ms=[2] * 100, kittyload_latency_ms=[1] * 100),
+            dict(cycles_completed=2, latency_ms=[4] * 100, kittyload_latency_ms=[1] * 90 + [20] * 10),
+        ]
+        stats = pooled_latency(rows, 2)
+        self.assertEqual(stats["latency"]["median_ms"], 3)
+        self.assertEqual(stats["kittyload"], dict(samples=200, median_ms=1, p95_ms=1, p99_ms=20))
+        self.assertEqual(pooled_latency(rows, 3), {})
+        self.assertEqual(pooled_latency(rows[::-1], 2), {})
+        rows[0]["kittyload_latency_ms"].pop()
+        self.assertNotIn("kittyload", pooled_latency(rows, 2))
