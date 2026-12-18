@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Avoid unnecessary display recovery when logind revokes DRM master during a VT switch. Permission errors while the seat remains active still trigger a retry.
 - Selecting from the second cell of a wide character now highlights and copies the whole character, including in scrollback.
 
 ## [1.10.0] - 2026-12-18

@@ -153,10 +153,27 @@ def build_fault_binary():
             anyhow::bail!("injected failure");
         }
         ''' + create))
-        # Simulate a press already read by libinput but delayed behind a
-        # blocked key. The post-recovery SGR check rejects any extra press.
         path = tree / "src/main.rs"
         source = path.read_text()
+        flip = "scanout.present(&drm_device, &display_config, frame)\n            })();"
+        assert source.count(flip) == 1
+        source = source.replace(flip, """if std::fs::remove_file("/home/tester/deny-flip").is_ok() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES).into());
+                }
+                if std::path::Path::new("/home/tester/hold-flip").exists() {
+                    log::info!("holding test flip");
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while std::path::Path::new("/home/tester/hold-flip").exists() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let result = scanout.present(&drm_device, &display_config, frame);
+                    log::info!("held flip result: {result:?}");
+                    return result;
+                }
+                """ + flip)
+        # Simulate a press already read by libinput but delayed behind a
+        # blocked key. The post-recovery SGR check rejects any extra press.
         cancel = "pointer.cancel(tab_mgr.active_terminal());"
         assert source.count(cancel) == 1
         path.write_text(source.replace(cancel, """if std::fs::remove_file("/home/tester/queued-press").is_ok() {
@@ -215,7 +232,10 @@ if [[ $(tty) == /dev/tty2 ]]; then
     exec /usr/local/bin/bcon 2>bcon.log
 fi
 printf '\033[?1002h\033[?1006h\033[?25l\033[48;2;20;170;80m\033[2J\033[HSTATIC 日本語 😀'
-while IFS= read -rsn1 k; do printf %s "$k" >>keys; printf '\033[HSTATIC'; done
+while IFS= read -rsn1 k; do
+    printf %s "$k" >>keys
+    if [[ $k == g ]]; then printf '\033[H\033[7mSTATIC\033[27m'; else printf '\033[HSTATIC'; fi
+done
 EOF
 cp .bash_profile .bashrc
 sudo systemctl restart getty@tty2
@@ -230,6 +250,24 @@ sudo chvt 2""")
     if case == "gpu":
         time.sleep(.5)
         before = guest.frame("original")
+        # Lose DRM master between rendering and submitting a real flip.
+        sh("touch hold-flip")
+        guest.key("f")
+        wait_for("held flip", lambda: "holding test flip" in sh("tail bcon.log"), 5)
+        sh("sudo timeout 5 chvt 3 && sleep .3 && rm hold-flip")
+        wait_for("seat disabled", lambda: "libseat: session disabled" in sh("tail bcon.log"), 5)
+        sh("sudo chvt 2")
+        guest.expect("flip-restored", lambda im: im.tobytes() == before.tobytes())
+        log = sh("cat bcon.log")
+        assert "held flip result: Err(" in log and "os error 13" in log
+        assert "Display presentation failed" not in log
+        # The same errno on the foreground VT must still trigger recovery.
+        sh("touch deny-flip")
+        guest.key("g")
+        wait_for("foreground denial", lambda: "Display presentation failed" in sh("tail bcon.log"), 5)
+        text = (0, 0, 120, 48)
+        guest.expect("foreground-retry", lambda im: im.crop(text).tobytes() != before.crop(text).tobytes()
+                     and im.getpixel((200, 200)) == (20, 170, 80))
         sh("touch block fault")
         guest.key("b")
         wait_for("failed recreate", lambda: "delaying test context" in sh("tail bcon.log"), 8)
@@ -241,7 +279,7 @@ sudo chvt 2""")
         guest.expect("restored", lambda im: im.tobytes() == before.tobytes())
         assert sh(f"pgrep -P {pid} -x bash") == shell
         guest.key("d")
-        wait_for("post-recovery input", lambda: sh("cat keys") == "abd", 5)
+        wait_for("post-recovery input", lambda: sh("cat keys") == "afgbd", 5)
         check_drag_recovery(guest)
     elif case == "cursor":
         assert "Hardware cursor enabled" in sh("cat bcon.log")

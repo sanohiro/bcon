@@ -2721,6 +2721,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut verify_seat = None;
     let mut recovery_at = None;
     let mut recovery_delay = Duration::from_millis(100);
+
+    // logind can revoke DRM master between the event poll and the flip.
+    // Only a confirmed disable should bypass display recovery. Leave the
+    // event queued for the normal suspend, acknowledgement and resume path.
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let seat_disabled_during_present = |error: &anyhow::Error| -> Result<bool> {
+        let Some(seat) = &seat_session else { return Ok(false) };
+        if error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) != Some(libc::EACCES) {
+            return Ok(false);
+        }
+        let mut seat = seat.borrow_mut();
+        seat.dispatch()?;
+        Ok(!seat.is_active())
+    };
+
     'main_loop: loop {
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
@@ -5364,6 +5379,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue;
                 }
                 Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "seatd"))]
+                    if seat_disabled_during_present(&e)? { continue 'main_loop; }
                     log::debug!("KMS video update rejected: {e}");
                     scanout.reject(region);
                 }
@@ -8576,6 +8593,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     last_present_warning = None;
                 }
                 Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "seatd"))]
+                    if seat_disabled_during_present(&e)? { continue 'main_loop; }
                     let now = Instant::now();
                     if last_present_warning.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
                         warn!("Display presentation failed, keeping sessions active: {e}");
