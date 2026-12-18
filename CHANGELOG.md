@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Selecting from the second cell of a wide character now highlights and copies the whole character, including in scrollback.
+
 ## [1.10.0] - 2026-12-18
 
 bcon 1.10.0 improves console login, input and display recovery. Two defaults change in this release. Text uses grayscale antialiasing, and manual launches keep the current resolution. See the settings below to keep the previous behavior.

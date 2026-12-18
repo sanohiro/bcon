@@ -304,7 +304,6 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
 - Nerd Font icons are drawn at their natural size and may spill into the
   next cell with non-Mono Nerd Fonts; Powerline U+E0B8-E0D4 are drawn
   from the font, not generated to fit the cell.
-- A selection starting on the right half of a wide character skips it.
 - A full emoji atlas falls back to monochrome for the rest of the frame.
 
 ## Follow-ups from PR #30 (not started)

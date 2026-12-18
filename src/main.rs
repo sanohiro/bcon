@@ -5729,10 +5729,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let mut run_start: Option<(usize, [f32; 4])> = None;
 
             // Get selection range for this row
-            let row_selection = term
-                .selection
-                .as_ref()
-                .and_then(|sel| sel.cols_for_row(row, grid.cols()));
+            let row_selection = term.selection_cols(row);
 
             // The pane clear already filled the default background. Compact
             // rows have no custom attributes or transition glyphs.
@@ -5880,8 +5877,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     } else {
                         [1.0, 1.0, 0.0, 0.3] // Others: yellow
                     };
-                    let row_selection = term.selection.as_ref()
-                        .and_then(|sel| sel.cols_for_row(row, grid.cols()));
+                    let row_selection = term.selection_cols(row);
                     // Text quads are drawn opaque over their own background,
                     // so paint each cell with the same blend Pass 2 uses.
                     for col in start_col..clamped_end {
@@ -5935,10 +5931,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if glyph_cols == 0 { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
-            let row_selection = term
-                .selection
-                .as_ref()
-                .and_then(|s| s.cols_for_row(row, max_cols));
+            let row_selection = term.selection_cols(row);
 
             // Pre-compute search matches for this row (active pane only)
             let row_search_matches = if is_active && term.search.is_some() {
@@ -8193,11 +8186,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         effective_bg(&cell.bg)
                     };
 
-                    if let Some((sel_start, sel_end)) = term
-                        .selection
-                        .as_ref()
-                        .and_then(|s| s.cols_for_row(cursor_row, grid.cols()))
-                    {
+                    if let Some((sel_start, sel_end)) = term.selection_cols(cursor_row) {
                         if cursor_col >= sel_start && cursor_col < sel_end {
                             let a = selection_alpha;
                             bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);

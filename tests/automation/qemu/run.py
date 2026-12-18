@@ -568,7 +568,18 @@ class Guest:
             self.pointer(83, 15, "left", False)
             self.pointer(110, 38, "middle")
             self.pointer(110, 38, "middle", False)
-            expected = "dragtext"
+            # Start on the second cell of 日 and include the following Z.
+            self.pointer(243, 15, "left")
+            self.pointer(253, 15)
+            self.pointer(253, 15, "left", False)
+            self.pointer(110, 38)
+            self.expect("mouse-wide-selected", lambda im: im.getpixel((228, 8)) != (0, 0, 0)
+                        and im.getpixel((228, 8)) == im.getpixel((248, 8))
+                        and im.getpixel((218, 8)) == (0, 0, 0))
+            self.pointer(110, 38, "middle")
+            self.pointer(110, 38, "middle", False)
+            self.frame("mouse-wide")
+            expected = "dragtext日Z"
         elif name == "alternate":
             self.expect(name, lambda im: has_color(im, (237, 91, 63), 1000))
         elif name == "kitty-shm":

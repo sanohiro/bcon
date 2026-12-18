@@ -2694,6 +2694,26 @@ impl Terminal {
         }
     }
 
+    pub fn selection_cols(&self, row: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.selection.as_ref()?.cols_for_row(row, self.grid.cols())?;
+        let line = self.grid.scrollback_len() - self.scroll_offset + row;
+        Some(self.expand_wide_selection(line, start, end))
+    }
+
+    // Keep the original drag endpoints so reversing direction still works.
+    // Both highlighting and copying must include the entire touched glyph.
+    fn expand_wide_selection(&self, line: usize, mut start: usize, mut end: usize) -> (usize, usize) {
+        if start < end {
+            if start > 0 && self.line_cell(line, start).width == 0 {
+                start -= 1;
+            }
+            if end < self.grid.cols() && self.line_cell(line, end).width == 0 {
+                end += 1;
+            }
+        }
+        (start, end)
+    }
+
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
         let Some(sel) = &self.selection else { return String::new() };
@@ -2722,6 +2742,7 @@ impl Terminal {
         for row in sr..=er {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
+            let (col_start, col_end) = self.expand_wide_selection(first_line + row, col_start, col_end);
             let line_start = result.len();
             for col in col_start..col_end {
                 let cell = self.line_cell(first_line + row, col);
@@ -4304,6 +4325,31 @@ mod animation_tests {
         t.scroll_back(t.grid.scrollback_len());
         t.select_word(1, 1);
         assert_eq!(t.get_selection_text(), "abc界d");
+    }
+
+    #[test]
+    fn wide_selection_includes_either_half_on_screen_and_in_history() {
+        for glyph in ["日", "😀", "あ\u{3099}"] {
+            let mut t = Terminal::new(8, 2).unwrap();
+            t.process_output(format!("a{glyph}Z").as_bytes());
+            for history in [false, true] {
+                if history {
+                    t.process_output(b"\r\n2\r\n3");
+                    t.scroll_back(1);
+                }
+                for (anchor_col, end_col, expected, range) in [
+                    (2, 2, glyph.to_owned(), (1, 3)),
+                    (1, 1, glyph.to_owned(), (1, 3)),
+                    (2, 3, format!("{glyph}Z"), (1, 4)),
+                    (3, 2, format!("{glyph}Z"), (1, 4)),
+                    (3, 3, "Z".to_owned(), (3, 4)),
+                ] {
+                    t.selection = Some(Selection { anchor_row: 0, anchor_col, end_row: 0, end_col });
+                    assert_eq!(t.get_selection_text(), expected);
+                    assert_eq!(t.selection_cols(0), Some(range));
+                }
+            }
+        }
     }
 
     #[test]
