@@ -1,0 +1,18 @@
+Package: bcon
+Version: 1.10.0
+Architecture: amd64
+Maintainer: sanohiro <sanohiro@users.noreply.github.com>
+Depends: libc6 (>= 2.39), libdrm2, libgbm1, libegl1, libgles2, libxkbcommon0, libinput10, libudev1, libdbus-1-3, libseat1, libfontconfig1, fontconfig, libgl1-mesa-dri, fonts-dejavu-core
+Filename: pool/main/b/bcon/bcon_amd64.deb
+Size: 2544614
+MD5sum: 78a0f7bb1b83abf3be7200815478b309
+SHA1: acc091a03855094a09a72837c9d2da7f15a9220a
+SHA256: 0ac58c856515497f0adacdfae7cbc1d72a941eea836b101f72973fadf9312b17
+Section: utils
+Priority: optional
+Homepage: https://github.com/sanohiro/bcon
+Description: GPU-accelerated terminal emulator for Linux console
+ bcon brings modern terminal features directly to the Linux console.
+ GPU acceleration, True Color, Sixel/Kitty graphics, Japanese input
+ without X11/Wayland.
+

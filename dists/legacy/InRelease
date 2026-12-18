@@ -1,0 +1,37 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: bcon
+Label: bcon
+Suite: legacy
+Codename: legacy
+Architectures: amd64 arm64
+Components: main
+Description: bcon apt repository (legacy)
+Date: Fri, 18 Dec 2026 15:05:57 +0000
+MD5Sum:
+ dfdec6c809a5ab75132fa62356f1f193 821 main/binary-amd64/Packages
+ 5666efc92a2e1b62da3ba149bc1a9b3b 563 main/binary-amd64/Packages.gz
+ e304de8df78e16ca20bb777b4b935e15 821 main/binary-arm64/Packages
+ e4044cd5471aa7b2065980799cfd7031 560 main/binary-arm64/Packages.gz
+SHA256:
+ 79516470dbca8f6c20a824ada0575a932f019e2b640783558554445f9f6f6ddb 821 main/binary-amd64/Packages
+ 11f62ac3073aa6b781fb1c8644377aa9148e0c35514308cac48a404b9828da20 563 main/binary-amd64/Packages.gz
+ 5a02d381980a61eb675c12101e5494a526af85ebc626f76724bf902bc54642f3 821 main/binary-arm64/Packages
+ 3e69c6fd06b7160e5dc78429cfcdd668c8459b701e64cbb16c146a914c3f1815 560 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEF38P8zCqxTq54YJmwUQK89zeK0kFAmslS9UACgkQwUQK89ze
+K0mg5A//Sp8gdE7VExOdWLVgyzt49GUlXNiwhQWem1BFKG2xVuO7b73lyj9W4b2F
+SdGujmi9XhsAlYy7zhLbMqNfsJDkvLMSgLDGkd/j83rdal7B+OrM345gtm1UlDpC
+AtQwBgjnrU5Dg3UjsFAkaB4P0hjsQZ+q3cUBv0II/ed+HRwHBysWJM1zsHKzC8Lt
+GFaJV3V9+WHckyX5oqJb/gs7KAf37ofdBDOj82YQXyhRlQUyntYR385gkkQ1MTBb
+dj0jep4QMJRseyp9ypUJCVKLLPN3H6zGQIG/lFYRNW8JVRRHbpsFl18XSaIlCgf3
+Uy9Cm7TXVS4ejNzf7a+QqBLwV2egAqPsszgNRvBjkMGWUuM/guQ7j+1BiNuvnth/
+/cY+YYGJ8TJWUdDnWHmpo5ZGc0KqPoYh5qddIt6NcvclowqKOaDH6AoLky/6Lt/3
+Ro+QfnYhwxVZJoC+Cn7jdebx5BtoGihGsIdGDvlFaqFMCu27ERcGSzzXV5x7F2OX
+w5fH0BWSlMbmb370XiYBNG0UlPGlT56MVJGKWXFYosNDkooZD8GD3DuHVktn9NZ8
+mPuazFnHZ+JPk4tcgr95H/IeqEnkE+eS8WKz2Izlzvrg0Ji6tLAv7oHMYOLa+U5Z
+sx+oxaU2+QXnwvDy3XbcZtY6oa7ucuWMYatzjh8v2sTX9NEzukA=
+=CSlx
+-----END PGP SIGNATURE-----

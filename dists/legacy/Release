@@ -1,0 +1,18 @@
+Origin: bcon
+Label: bcon
+Suite: legacy
+Codename: legacy
+Architectures: amd64 arm64
+Components: main
+Description: bcon apt repository (legacy)
+Date: Fri, 18 Dec 2026 15:05:57 +0000
+MD5Sum:
+ dfdec6c809a5ab75132fa62356f1f193 821 main/binary-amd64/Packages
+ 5666efc92a2e1b62da3ba149bc1a9b3b 563 main/binary-amd64/Packages.gz
+ e304de8df78e16ca20bb777b4b935e15 821 main/binary-arm64/Packages
+ e4044cd5471aa7b2065980799cfd7031 560 main/binary-arm64/Packages.gz
+SHA256:
+ 79516470dbca8f6c20a824ada0575a932f019e2b640783558554445f9f6f6ddb 821 main/binary-amd64/Packages
+ 11f62ac3073aa6b781fb1c8644377aa9148e0c35514308cac48a404b9828da20 563 main/binary-amd64/Packages.gz
+ 5a02d381980a61eb675c12101e5494a526af85ebc626f76724bf902bc54642f3 821 main/binary-arm64/Packages
+ 3e69c6fd06b7160e5dc78429cfcdd668c8459b701e64cbb16c146a914c3f1815 560 main/binary-arm64/Packages.gz

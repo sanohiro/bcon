@@ -1,0 +1,18 @@
+Origin: bcon
+Label: bcon
+Suite: stable
+Codename: stable
+Architectures: amd64 arm64
+Components: main
+Description: bcon apt repository (stable)
+Date: Fri, 18 Dec 2026 15:05:56 +0000
+MD5Sum:
+ a2e05eff4d177e95aa9f9c8e7e281e27 812 main/binary-amd64/Packages
+ 772b6b1866cb1e4b422e23c480ef3b0a 561 main/binary-amd64/Packages.gz
+ 8f5d4daa7b031f070b1b5234bc49c9c1 812 main/binary-arm64/Packages
+ 07450c87b4e1dc802811b1093b664f77 558 main/binary-arm64/Packages.gz
+SHA256:
+ d0aa7c7064074e9bce961ea0789d96bce415f68b83c9a3fb2017561d17780dbd 812 main/binary-amd64/Packages
+ 9026820dd79f4986008cd2b4c386d4961179070aeccf27c59edf57fcea504eb8 561 main/binary-amd64/Packages.gz
+ ed067ea3d13a7f6837a4cf759b354ee9fe46a0cbb5b49e98017c73c9b4e5f13a 812 main/binary-arm64/Packages
+ b533cda226aa1e48f42b17f2b9211644aa4b69a63be1b4283bfa6b8097e0d07d 558 main/binary-arm64/Packages.gz
