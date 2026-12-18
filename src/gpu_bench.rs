@@ -189,9 +189,11 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                 samples[99], samples[189], samples[197]
             );
         }
+        let first = crate::gpu::Fbo::new(&gl, W, H)?;
+        check_streamed_rows(&gl, &mut tr, &atlas, &first);
+
         // Compare the same changing lines with full redraw and two distinct
         // FBOs. Read back the last frame outside the timed section.
-        let first = crate::gpu::Fbo::new(&gl, W, H)?;
         let second = first.spare(&gl)?;
         let buffers = [first, second];
         let lines: Vec<_> = (0..37).map(|i| format!("{i:02} {}", &line[..96])).collect();
@@ -306,7 +308,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                     );
                     assert_eq!(gl.get_error(), glow::NO_ERROR);
                     if mode != "redraw" {
-                        assert!(pixels == reference, "scroll by {step} changed pixels");
+                        assert!(pixels == reference, "{mode} scroll by {step} changed pixels at {count} characters");
                     } else {
                         assert!(pixels.chunks_exact(4).filter(|p| p[0] > 64).count() > 2000);
                         reference = pixels;
@@ -524,6 +526,53 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
     egl.destroy_context(display, ctx)?;
     egl.release_thread()?;
     Ok(())
+}
+
+// Each equal-sized instance upload owns one row. If a later batch replaces
+// an earlier one, the missing row stays black. No scrolling or blits here.
+fn check_streamed_rows(
+    gl: &glow::Context,
+    tr: &mut crate::gpu::LcdTextRendererInstanced,
+    atlas: &LcdGlyphAtlas,
+    target: &crate::gpu::Fbo,
+) {
+    const COLS: usize = 96;
+    const ROWS: usize = 120;
+    let (w, h) = target.size();
+    assert!(w as usize >= COLS * 10 && h as usize >= ROWS * 6);
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    target.bind(gl);
+    // Exercise queued draws within one frame and the benchmark's per-frame finish.
+    for finish in [false, true] {
+        target.clear(gl, 0., 0., 0., 1.);
+        for row in 0..ROWS {
+            tr.begin();
+            let color = if row % 2 == 0 { [1., 0., 0., 1.] } else { [0., 1., 0., 1.] };
+            for col in 0..COLS {
+                tr.push_rect((col * 10) as f32, (row * 6) as f32, 8., 5., color, atlas);
+            }
+            tr.flush(gl, atlas, w, h);
+            if finish {
+                // SAFETY: the benchmark keeps the same context current throughout.
+                unsafe { gl.finish() };
+            }
+        }
+        // SAFETY: the bound RGBA8 framebuffer and destination have the same dimensions.
+        unsafe {
+            gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixels));
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        for row in 0..ROWS {
+            let expected = if row % 2 == 0 { [255, 0, 0] } else { [0, 255, 0] };
+            // GL readback starts at the bottom. Sample inside each rectangle.
+            let y = h as usize - 1 - (row * 6 + 2);
+            for col in 0..COLS {
+                let i = (y * w as usize + col * 10 + 4) * 4;
+                assert_eq!(pixels[i..i + 3], expected, "streamed row {row}, col {col}, finish={finish}");
+            }
+        }
+    }
 }
 
 // Save the actual GLES framebuffer at native resolution, outside timed frames.

@@ -6,6 +6,7 @@
 use anyhow::{anyhow, Result};
 use glow::HasContext;
 use log::info;
+use std::cell::Cell;
 
 use crate::constants::{LCD_DEFAULT_CONTRAST, LCD_DEFAULT_GAMMA};
 use crate::font::lcd_atlas::{GlyphInfo, LcdGlyphAtlas};
@@ -275,11 +276,13 @@ struct Instance {
 }
 const _: () = assert!(std::mem::size_of::<Instance>() == 56);
 
+type InstanceBuffer = (glow::VertexArray, glow::Buffer);
+
 /// LCD text renderer using GPU instancing
 pub struct LcdTextRendererInstanced {
     shader: LcdShaderInstanced,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
+    buffers: Vec<InstanceBuffer>,
+    next_buffer: Cell<usize>,
     instances: Vec<Instance>,
     default_bg: [f32; 3],
     subpixel_bgr: bool,
@@ -293,8 +296,40 @@ pub struct LcdTextRendererInstanced {
 impl LcdTextRendererInstanced {
     pub fn new(gl: &glow::Context) -> Result<Self> {
         let shader = LcdShaderInstanced::new(gl)?;
-        let (vao, vbo) = super::vertex_buffers(gl).inspect_err(|_| shader.destroy(gl))?;
+        // On virgl, consecutive uploads to one VBO can replace data still
+        // being consumed by the host, even across glFinish. Rotate distinct
+        // names per batch. Storage is allocated only as each slot is used.
+        // SAFETY: the renderer's GL context is current during setup.
+        let virgl = unsafe { gl.get_parameter_string(glow::RENDERER) }.starts_with("virgl");
+        let count = if virgl { 16 } else { 1 };
+        let mut buffers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let buffer = Self::instance_buffer(gl).inspect_err(|_| {
+                Self::destroy_buffers(gl, &buffers);
+                shader.destroy(gl);
+            })?;
+            buffers.push(buffer);
+        }
 
+        info!("LCD instanced text renderer initialized (56 bytes per instance, {count} buffers)");
+        Ok(Self {
+            shader,
+            buffers,
+            next_buffer: Cell::new(0),
+            instances: Vec::new(),
+            default_bg: [0.0, 0.0, 0.0],
+            subpixel_bgr: false,
+            gamma: LCD_DEFAULT_GAMMA,
+            stem_darkening: 0.0,
+            contrast: LCD_DEFAULT_CONTRAST,
+            fringe_reduction: 0.1,
+            rotation: 0,
+        })
+    }
+
+    fn instance_buffer(gl: &glow::Context) -> Result<InstanceBuffer> {
+        let (vao, vbo) = super::vertex_buffers(gl)?;
+        // SAFETY: each VAO captures its own VBO with the Instance layout above.
         unsafe {
             gl.bind_vertex_array(Some(vao));
 
@@ -329,23 +364,8 @@ impl LcdTextRendererInstanced {
             gl.vertex_attrib_divisor(4, 1);
 
             gl.bind_vertex_array(None);
-
-            info!("LCD instanced text renderer initialized (56 bytes per instance)");
-
-            Ok(Self {
-                shader,
-                vao,
-                vbo,
-                instances: Vec::new(),
-                default_bg: [0.0, 0.0, 0.0],
-                subpixel_bgr: false,
-                gamma: LCD_DEFAULT_GAMMA,
-                stem_darkening: 0.0,
-                contrast: LCD_DEFAULT_CONTRAST,
-                fringe_reduction: 0.1,
-                rotation: 0,
-            })
         }
+        Ok((vao, vbo))
     }
 
     pub fn set_rotation(&mut self, rotation: u32) {
@@ -753,10 +773,12 @@ impl LcdTextRendererInstanced {
             atlas.bind(gl, 0);
             self.shader.set_atlas_unit(gl, 0);
 
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-
             for batch in self.instances.chunks(MAX_TEXT_QUADS) {
+                let slot = self.next_buffer.get();
+                let (vao, vbo) = self.buffers[slot];
+                self.next_buffer.set((slot + 1) % self.buffers.len());
+                gl.bind_vertex_array(Some(vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
                 // Fresh storage each upload: the previous draw may still read the old one.
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
                 gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
@@ -768,11 +790,18 @@ impl LcdTextRendererInstanced {
         }
     }
 
-    pub fn destroy(&self, gl: &glow::Context) {
-        unsafe {
-            gl.delete_vertex_array(self.vao);
-            gl.delete_buffer(self.vbo);
+    fn destroy_buffers(gl: &glow::Context, buffers: &[InstanceBuffer]) {
+        for &(vao, vbo) in buffers {
+            // SAFETY: only fully initialized pairs from this context are stored.
+            unsafe {
+                gl.delete_vertex_array(vao);
+                gl.delete_buffer(vbo);
+            }
         }
+    }
+
+    pub fn destroy(&self, gl: &glow::Context) {
+        Self::destroy_buffers(gl, &self.buffers);
         self.shader.destroy(gl);
     }
 }
