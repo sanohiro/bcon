@@ -162,7 +162,7 @@ casty https://example.com
 
 <a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty displaying a local bcon demo page"></a>
 
-### Edit code with terminal-code
+### Edit code with terminal-code (experimental)
 
 [terminal-code](https://terminal-code.com/) displays the code-server editor via Kitty graphics.
 With a development build of bcon and terminal-code 0.4.7, try the [experimental setup without an X server](docs/kitty-apps.md#terminal-code) or run this command with Xvfb and xauth installed.

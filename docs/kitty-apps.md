@@ -65,14 +65,21 @@ We verified display, typing and saving with Ctrl+S in [terminal-code](https://te
 - **Without X11 or Wayland (experimental)**, start the bundled renderer first. Run the following in Bash with 0.4.7 installed in its default location. Internal paths and the socket name depend on the version.
 
 ```bash
+# Experimental. Locate terminal-code 0.4.7 and its bundled Pixel in the default installation.
 app="$HOME/.local/lib/tode"
 pixel="$app/node_modules/@zenbu-labs/pixel"
+
+# Start the renderer in the background with a virtual screen, without X11 or Wayland.
 "$pixel/electron/dist/pixel" "$pixel/dist/bootstrap.js" "$app/dist/app/daemon.js" \
   --ozone-platform=headless '--screen-info={8192x8192}' </dev/null >/dev/null 2>&1 &
+
+# Wait up to about 10 seconds for the renderer’s Unix socket.
 for i in {1..100}; do
   [ -S "${XDG_STATE_HOME:-$HOME/.local/state}/tode/daemon/v0.4.7.sock" ] && break
   sleep 0.1
 done
+
+# Open the file in the editor even if the wait timed out.
 tode example.py
 ```
 

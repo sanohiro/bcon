@@ -65,14 +65,21 @@ printf '%s\n' ./*.png | fzf --layout=reverse --preview \
 - **X11・Wayland なしで使う場合**（実験中）は、公式の既定パスにインストールした 0.4.7 で以下を Bash から実行します。同梱の描画プロセスを先に起動します。内部パスやソケット名はバージョンに依存します。
 
 ```bash
+# 実験中。terminal-code 0.4.7 の既定のインストール先と同梱の Pixel を指定します。
 app="$HOME/.local/lib/tode"
 pixel="$app/node_modules/@zenbu-labs/pixel"
+
+# X11・Wayland を使わず、仮想画面で描画するプロセスをバックグラウンドで起動します。
 "$pixel/electron/dist/pixel" "$pixel/dist/bootstrap.js" "$app/dist/app/daemon.js" \
   --ozone-platform=headless '--screen-info={8192x8192}' </dev/null >/dev/null 2>&1 &
+
+# 描画プロセスの通信用ソケットができるまで、最長約10秒待ちます。
 for i in {1..100}; do
   [ -S "${XDG_STATE_HOME:-$HOME/.local/state}/tode/daemon/v0.4.7.sock" ] && break
   sleep 0.1
 done
+
+# 待ち時間を過ぎた場合も、ここでエディタの起動を試みます。
 tode example.py
 ```
 

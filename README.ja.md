@@ -156,7 +156,7 @@ casty https://example.com
 
 <a href="demo/casty.png"><img src="demo/casty.png" width="400" alt="casty でローカルの bcon デモページを表示"></a>
 
-### terminal-code でコードを編集
+### terminal-code でコードを編集（実験中）
 
 [terminal-code](https://terminal-code.com/) は、code-server の編集画面を Kitty Graphics で表示します。
 bcon 開発版と terminal-code 0.4.7 で [X サーバーなしで起動する手順](docs/kitty-apps.ja.md#terminal-code) を試せます。Xvfb と xauth があれば、次のコマンドでも起動できます。
