@@ -10,7 +10,7 @@ import time
 
 from console_media import install_console
 from package_guest import authenticate
-from run import CACHE, ROOT, machine, wait_for
+from run import CACHE, ROOT, check_flip_timeouts, machine, wait_for
 
 
 def fallback(guest, password, oom):
@@ -67,8 +67,13 @@ sudo systemctl start bcon@tty2""")
     def prompt():
         return sh(f"pgrep -P {pid} -x bcon-prompt || true").strip()
 
+    def record(*fields):
+        print(*fields, flush=True)
+        with (guest.artifacts / "soak.tsv").open("a") as output:
+            print(*fields, sep="\t", file=output)
+
     start = time.monotonic()
-    print("cycle elapsed_s rss_kib threads fds zombies pts_sessions restarts", flush=True)
+    record("cycle", "elapsed_s", "rss_kib", "threads", "fds", "zombies", "pts_sessions", "restarts")
     for i in range(cycles):
         wait_for("login prompt", prompt, 15)
         time.sleep(.4)
@@ -91,7 +96,7 @@ sudo ls /proc/{pid}/fd | wc -l
 ps -eo stat | grep -c '^Z' || true
 loginctl list-sessions --no-legend | grep -c 'pts/' || true
 systemctl show bcon@tty2 -p NRestarts --value""").split()
-        print(i+1, round(time.monotonic()-start, 2), *sample, flush=True)
+        record(i+1, round(time.monotonic()-start, 2), *sample)
         assert len(sample) == 6 and sample[-3:] == ["0"] * 3, sample
         time.sleep(max(0, start+(i+1)*interval-time.monotonic()))
 
@@ -439,9 +444,14 @@ def main():
         elif args.case == "pointer":
             pointer_checks(guest, password)
         elif args.case == "soak":
-            soak(guest, password, args.cycles, args.interval)
+            try:
+                soak(guest, password, args.cycles, args.interval)
+            finally:
+                guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager >bcon.log")
         else:
             fallback(guest, password, args.case == "oom")
+    if args.case == "soak":
+        check_flip_timeouts(folder / "bcon.log")
 
 
 if __name__ == "__main__":

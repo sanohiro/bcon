@@ -26,6 +26,14 @@ CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mou
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
+def check_flip_timeouts(log):
+    """A recovered modeset can leave a correct frame after a stalled flip."""
+    with log.open(errors="replace") as lines:
+        for line in lines:
+            if re.search(r"DRM page flips? .*?(timed out|timeout|timing out)", line):
+                raise AssertionError(f"{log}: {line.strip()}")
+
+
 def wait_for(description, check, timeout=45):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

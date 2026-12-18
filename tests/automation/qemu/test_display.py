@@ -1,12 +1,27 @@
 """Exercise the live console checks against deliberately damaged frames."""
+from pathlib import Path
+import tempfile
 import unittest
 
 from PIL import Image
 
-from run import browser_page, divider, flag_candidates, image_bars, player_frame
+from run import browser_page, check_flip_timeouts, divider, flag_candidates, image_bars, player_frame
 
 
 class DisplayTest(unittest.TestCase):
+    def test_soak_rejects_flip_timeouts_even_after_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "bcon.log"
+            log.write_text("DRM page flips unavailable, using synchronous modesets\n")
+            check_flip_timeouts(log)
+            for message in ("DRM page flip completion timed out",
+                            "DRM page flip still busy after a timeout",
+                            "DRM page flips keep timing out"):
+                with self.subTest(message=message):
+                    log.write_text(f"WARN bcon::drm::scanout] {message}\nVT acquired\n")
+                    with self.assertRaisesRegex(AssertionError, message):
+                        check_flip_timeouts(log)
+
     def test_kitty_native_and_legacy_extents_are_distinct(self):
         for w, h in ((32, 24), (32, 25), (40, 40)):
             image = Image.new("RGB", (128, 128))

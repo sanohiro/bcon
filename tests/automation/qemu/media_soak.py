@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from compare import memory_kib
-from run import CACHE, ROOT, Guest, machine
+from run import CACHE, ROOT, Guest, check_flip_timeouts, machine
 
 
 class MediaGuest(Guest):
@@ -17,7 +17,8 @@ class MediaGuest(Guest):
         fds, peak = self.shell(
             f"set -e; cd /proc/{int(self.pid)}; ls fd | wc -l; awk '/^VmHWM:/ {{print $2}}' status"
         ).split()
-        sample.update(phase=phase, fds=int(fds), peak_kib=int(peak))
+        sample.update(phase=phase, fds=int(fds), peak_kib=int(peak),
+                      elapsed_s=round(time.monotonic() - self.start, 3))
         with (self.artifacts / "memory.jsonl").open("a") as output:
             print(json.dumps(sample), file=output)
         print(phase, "RSS", sample["Rss"], "PSS", sample["Pss"], "KiB, FDs", fds, flush=True)
@@ -43,6 +44,7 @@ def main():
         guest.shell("sudo install -m755 /dev/stdin /usr/bin/bcon",
                     (ROOT / "target/release/bcon").read_bytes())
         guest.upload(installed=True)
+        guest.start = time.monotonic()
         guest.sample("idle")
         for cycle in range(1, args.cycles + 1):
             guest.cycle = cycle
@@ -52,6 +54,7 @@ def main():
                 guest.sample(f"{cycle}-{name}-exit")
         time.sleep(5)
         guest.sample("rest")
+    check_flip_timeouts(folder / "bcon.log")
 
 
 if __name__ == "__main__":

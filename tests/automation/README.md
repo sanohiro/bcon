@@ -111,7 +111,8 @@ mpv and casty interactions in a single release build on KVM. Each cycle
 checks video stepping, still image changes, browser form submission,
 history and return to a clean console. The VM directory contains
 `memory.jsonl` with bcon RSS, PSS, per-mapping totals, peak RSS in KiB
-and file descriptor counts during use and after exit. Screenshots show
+and file descriptor counts during use and after exit. `elapsed_s` counts
+seconds since the start of sampling. Screenshots show
 the last cycle. Compare the trend after warm-up since memory retained by
 the allocator or graphics driver can outlive individual applications.
 
@@ -152,6 +153,10 @@ Keep these fault tests inside the guest.
 | `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
 | `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
+
+The login soak saves each completed cycle in `soak.tsv` and the service
+journal in `bcon.log`. Both login and media soaks check the log for DRM
+page flip timeouts, including cases where a modeset restored the image.
 
 For a day of repeated logins, use
 `tests/automation/qemu/test console-recovery soak --cycles 1000 --interval 86.4`.
