@@ -361,6 +361,24 @@ returning to the green ready marker. Keep application downloads in preparation.
 Software rendering is suitable for these functional checks. Measure GPU performance,
 flicker and physical monitor behavior separately on hardware.
 
+### Release regression
+
+Run this on a KVM host before every release, after the main regression suite,
+mixed workload and console recovery checks, and before Mac validation.
+
+```bash
+tests/automation/qemu/test issue58
+```
+
+This runs the [#58](https://github.com/sanohiro/bcon/issues/58) subset of
+`display-stress` with a locked release build. It requires KVM and checks the
+VGA memory size via QMP. Each case boots with a 1280×800 preferred mode and
+`video=1920x1080`. Both `auto` and explicit `1920x1080` must show content at
+1080p, survive three VT round trips and accept keyboard input. Inspect
+`input.png` and `input-bcon.png` under both Bochs case directories in the
+printed artifact folder. A successful initial modeset alone can miss a failed
+first page flip.
+
 ## Virtual KMS tests
 
 Run these from the repository root after preparing the application guest.

@@ -1,30 +1,40 @@
 """Exercise kernel console modes, fallback drivers and interrupted monitor changes."""
+import argparse
 import os
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from PIL import Image
+
 from display import chord, connectors, dimensions, send_keys, terminal
 from run import CACHE, ROOT, machine, wait_for
 
 
-def boot_cases(folder):
+def check_frame(case, label, expected):
+    with Image.open(case / f"{label}.png") as frame:
+        if frame.size != expected:
+            raise AssertionError(f"{case.name}/{label} expected {expected}, got {frame.size}")
+
+
+def boot_cases(folder, *, issue58=False):
     # Directly boot the guest's own matching kernel and initrd with video=.
     # Neither the cached disk nor the host boot configuration is changed.
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         source = folder / "bochs"
         source.mkdir()
-        with machine(source, display=(1280, 800), bochs=True) as guest:
+        with machine(source, display=(1280, 800), bochs=True, require_kvm=issue58) as guest:
             cmdline = guest.shell("cat /proc/cmdline").strip()
             kernel, initrd = (Path(tmp) / name for name in ("vmlinuz", "initrd.img"))
             for path in kernel, initrd:
                 path.write_bytes(guest.shell(f"sudo cat /boot/{path.name}-$(uname -r)", binary=True))
-            guest.upload()
-            guest.case("vt")
-            guest.case("geometry")
-            guest.case("mouse")
-            print("PASS Bochs VGA, VT and software pointer", flush=True)
+            if not issue58:
+                guest.upload()
+                guest.case("vt")
+                guest.case("geometry")
+                guest.case("mouse")
+                print("PASS Bochs VGA, VT and software pointer", flush=True)
 
         # Issue #58. A successful initial modeset can still be followed by
         # ENOMEM on the first flip. Check actual content and subsequent flips.
@@ -37,24 +47,39 @@ def boot_cases(folder):
                 ("1024x768", "current", (1024, 768), False),
                 ("1920x1080", "123x456", (1920, 1080), False),
                 ("1024x768", "1920x1080@60", (1920, 1080), False)]:
+            if issue58 and not bochs:
+                continue
             case = folder / (("bochs-" if bochs else "") + f"{initial}-{choice}")
             case.mkdir()
             boot = kernel, initrd, f"{cmdline} video={initial}"
-            with machine(case, display=(1280, 800), bochs=bochs, kernel_boot=boot) as guest:
+            with machine(case, display=(1280, 800), bochs=bochs, kernel_boot=boot,
+                         require_kvm=issue58) as guest:
+                if issue58:
+                    # Check the actual VGA memory BAR, not just the requested QEMU options.
+                    bars = [region["size"] for bus in guest.qmp("query-pci")
+                            for device in bus["devices"] if device["class_info"]["class"] == 0x0300
+                            for region in device["regions"] if region["bar"] == 0]
+                    if bars != [16 * 1024 * 1024]:
+                        raise RuntimeError(f"Expected 16 MiB VGA, got BAR sizes {bars}")
+                    guest.shell("grep -q bochs /sys/class/graphics/fb0/name && "
+                                "grep -qx 1920,1080 /sys/class/graphics/fb0/virtual_size")
+                    print("KVM enabled, Bochs 16 MiB, fbcon 1920x1080", flush=True)
                 before = guest.frame("console").size
                 assert before == tuple(map(int, initial.split("x"))), before
                 guest.shell(f"printf '\\n[display]\\nresolution = \"{choice}\"\\n' >>.config/bcon/config.toml")
-                guest.upload()
-                assert guest.frame().size == expected
+                guest.upload(release=issue58)
+                check_frame(case, "boot", expected)
                 if choice == "123x456":
                     guest.shell("grep -q 'unavailable display.resolution' bcon.log")
                 if choice.endswith("@60"):
                     guest.shell("grep -q 'Display mode: 1920x1080 @ 60Hz' bcon.log")
                 guest.case("vt")
-                assert guest.frame().size == expected
+                for attempt in range(3):
+                    check_frame(case, f"vt-{attempt}", expected)
                 guest.display = expected
                 guest.case("input")
-                assert guest.frame().size == expected
+                check_frame(case, "input", expected)
+                check_frame(case, "input-after", expected)
                 print("PASS", case.name, initial, choice, expected, flush=True)
 
 
@@ -160,9 +185,18 @@ def uefi(folder):
 
 
 def main():
-    subprocess.run(["cargo", "build", "--locked", "--target-dir", ROOT / "target"], cwd=ROOT, check=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--issue58", action="store_true", help="Run only the release KVM 1080p checks")
+    args = parser.parse_args()
+    build = ["cargo", "build", "--locked", "--target-dir", ROOT / "target"]
+    if args.issue58:
+        build.append("--release")
+    subprocess.run(build, cwd=ROOT, check=True)
     folder = Path(tempfile.mkdtemp(prefix="display-stress-", dir=CACHE))
     print(folder, flush=True)
+    if args.issue58:
+        boot_cases(folder, issue58=True)
+        return
     dual = folder / "dual"
     dual.mkdir()
     with machine(dual, display=(800, 1280), outputs=2) as guest:

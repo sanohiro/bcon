@@ -128,9 +128,10 @@ class Guest:
     def enable_kitty_shm(self):
         """Compatibility hook for casty's runner. Shared memory works by default."""
 
-    def upload(self, *, installed=False):
+    def upload(self, *, installed=False, release=False):
         if not installed:
-            subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target/debug/bcon"], check=True)
+            profile = "release" if release else "debug"
+            subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target" / profile / "bcon"], check=True)
         for name in ("start.sh", "worker.py", "scenarios.py", "touchpad.py"):
             shutil.copy(HERE / name, self.tmp / name)
         shutil.copy(HERE.parent / "kitty-shm-login.py", self.tmp)
@@ -1009,7 +1010,7 @@ def virgl_environment(tmp, display):
 @contextmanager
 def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 768),
             virgl=False, audio=False, guest_cls=Guest, outputs=1, bochs=False,
-            edid=True, kernel_boot=None, ovmf=None, virtio_tablet=False):
+            edid=True, kernel_boot=None, ovmf=None, virtio_tablet=False, require_kvm=False):
     with tempfile.TemporaryDirectory(prefix="bcon-") as directory:
         tmp = Path(directory)
         if base is None:
@@ -1027,7 +1028,8 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
             adapter += ",id=bcon_gpu"
         if not edid:
             adapter += ",edid=off"
-        cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",
+        chipset = "q35,accel=kvm" if require_kvm else "q35,accel=kvm:tcg"
+        cmd = ["qemu-system-x86_64", "-machine", chipset, "-cpu", "max", "-smp", "4", "-m", "4096",
                "-display", "sdl,gl=on" if virgl else "none", "-vga", "none",
                "-device", f"{adapter},xres={display[0]},yres={display[1]}",
                "-device", "qemu-xhci", "-device", "virtio-tablet-pci" if virtio_tablet else "usb-tablet",
@@ -1055,13 +1057,15 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
             guest.display = display
             try:
                 guest.connect()
+                if require_kvm and not guest.qmp("query-kvm")["enabled"]:
+                    raise RuntimeError("KVM is required")
                 yield guest
             finally:
                 with suppress(Exception):
                     guest.frame("last")
                 if not provision and hasattr(guest, "ssh") and vm.poll() is None:
                     with suppress(Exception):
-                        (artifacts / "bcon.log").write_text(guest.shell("cat bcon.log"))
+                        (artifacts / "bcon.log").write_text(guest.shell("if test -f bcon.log; then cat bcon.log; fi"))
                     with suppress(Exception):
                         (artifacts / "pad.log").write_text(guest.shell("cat pad.log 2>/dev/null || true"))
                         journal = guest.shell("sudo journalctl -b -u getty@tty2 --no-pager")
