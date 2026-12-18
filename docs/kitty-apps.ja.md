@@ -233,9 +233,9 @@ image_delay = 0
 env KITTY_WINDOW_ID=1 yazi ~/Pictures
 ```
 
-これは [Yazi の端末判定](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93) を利用した実験用の指定です。
-`1` は実際の kitty ウィンドウ ID ではありません。Yazi から開くエディタやシェルにも引き継がれるため、シェル全体には export しないでください。
-通常の起動方法で元の判定に戻ります。[連続切り替えの実測結果（英語）](performance.md#yazi-previews-and-kitty-placement)
+[Yazi の端末判定](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93)を利用して Kitty Graphics を有効にしています。ほかのアプリにも影響するため、この環境変数は Yazi の起動時だけ指定してください。
+
+[連続切り替えの実測結果（英語）](performance.md#yazi-previews-and-kitty-placement)
 
 画面例ではプレビュー欄を広げています。
 

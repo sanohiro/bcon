@@ -233,10 +233,7 @@ To try Kitty Graphics previews, start Yazi with the following command.
 env KITTY_WINDOW_ID=1 yazi ~/Pictures
 ```
 
-This experimental
-[Yazi detection override](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93)
-also affects child shells and editors. The ID is fictitious. Never export it globally.
-Start Yazi without the override to return to normal detection.
+This setting enables Kitty Graphics through [Yazi’s terminal detection](https://github.com/sxyazi/yazi/blob/v26.9.1/yazi-emulator/src/brand.rs#L51-L93). Set it only when launching Yazi because it can affect other applications.
 
 The screenshot uses a wider preview pane.
 
