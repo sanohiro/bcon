@@ -6,6 +6,113 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## First draw during input enumeration
+
+While the seat is opening devices, the surfaceless EGL worker now draws
+one pixel on llvmpipe using the selected glyph format. This lets the
+software rasterizer compile the text pipeline before it receives the
+window surface. The worker skips the draw if input is ready, the driver
+is different or the necessary BGRA target is unavailable. No USB device
+is skipped and presentation still waits for the keyboard.
+
+We alternated release builds against `456291d` in 1024×768 KVM guests
+on WSL2 with `--echo-delay-ms 0`, excluding round zero. Times are
+medians in ms. All five saved marker pairs matched pixel for pixel.
+
+| Condition | Pairs | First marker | Earlier | Launch to echo | RSS change (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm llvmpipe, USB, traced | 14 | 110.46 → 104.85 | 13 | 126.22 → 119.19 | +188 |
+| Warm llvmpipe, USB, tracing off | 10 | 107.06 → 105.63 | 7 | 122.10 → 119.72 | +66 |
+| Cold llvmpipe, USB | 10 | 456.63 → 450.99 | 7 | 471.32 → 465.69 | +74 |
+| Warm llvmpipe, virtio | 10 | 85.26 → 88.52 | 3 | 100.05 → 103.23 | +96 |
+| Warm virgl on D3D12, USB | 10 | 145.40 → 142.58 | 8 | 179.19 → 175.48 | +10 |
+
+For traced warm USB starts on llvmpipe, the tablet open still took
+56.25 ms. The worker draw took 5.00 ms. Frame start to text drawn
+fell from 5.30 to 0.30 ms and input ready to frame retirement fell
+from 14.14 to 10.65 ms, improving in all 14 pairs. Guest CPU time
+rose from 90 to 100 ms at 10 ms resolution. No worker draw occurred
+in the last three conditions. Their timing differences include normal
+launch variation. An earlier trial preparing the cursor buffer while
+waiting barely changed cursor setup after modeset (2.41 → 2.36 ms)
+and made the first marker later, so we removed it.
+
+One separate untraced llvmpipe run per build measured key, typing and
+click medians of 11.96/13.27/13.23 ms before and 12.00/13.64/13.43 ms
+after. Listing and the 10,000-line burst took 50.93/17.33 ms before
+and 52.66/17.78 ms after. Initial RSS was 125,064 → 124,864 KiB and
+RSS after mixed output was 153,560 → 149,888 KiB. Both runs showed
+240/240 video frames at 640 px with zero Kitty errors. Uncompressed
+Kitty input p95 was 18.04 → 18.36 ms, with both senders at 60 Hz.
+
+The first mixed-output comparison showed an emoji median of 3.45 →
+9.97 ms over five batches. Reversing build order and pooling 25
+batches per kind across five cycles gave 3.90 → 3.97 ms for ANSI,
+3.26 → 3.33 ms for CJK and 3.67 → 3.67 ms for emoji.
+
+## Bytes processed during Kitty input
+
+With `BCON_LATENCY=1`, the comparison now pairs each host response
+with the guest's first visible change after dispatch. This can be an
+image update. Only the host observes the actual color marker.
+`pty_bytes` counts focused output parsed after transmission, including
+the last parser batch. It does not count bytes already parsed before
+the key or measure the kernel queue length.
+
+On warm llvmpipe we sent 640×360 RGB at 60 Hz and measured 100 keys
+in each of three cycles. A direct frame carries 921,600 Base64 bytes
+plus headers. The worker writes the whole frame before waiting for
+another key. Here are per-group medians in ms except for the byte count.
+
+| Host response | Keys | Parsed bytes | Queue | Send | Echo | Render | Swap | Flip |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Within 16.67 ms | 276 | 51 | 0.37 | 0.64 | 0.19 | 0.12 | 1.67 | 0.13 |
+| Over 16.67 ms | 24 | 858,175 | 0.34 | 0.76 | 4.27 | 0.21 | 1.73 | 3.35 |
+
+Of the 31 keys with more than 850,000 bytes, 17 exceeded 16.67 ms.
+Only seven of the other 269 did. Large transfers and flip timing both
+matter. The continuous image test cannot attribute the entire delay to
+decoding, and no terminal can display a response the client has yet to
+write.
+
+Before adding the byte counter, we tried three reader changes under
+the same load. Each row pools 300 presses. All sent 59–60 images/s.
+We kept the original reader because none improved p95.
+
+| Trial | Median / p95 / p99 (ms) | Over 16.67 ms |
+| --- | ---: | ---: |
+| Baseline | 12.97 / 18.57 / 19.32 | 33 |
+| Fill larger read buffers during RGB | 12.85 / 18.76 / 19.17 | 45 |
+| Retry transient gaps up to eight times | 12.97 / 18.60 / 19.10 | 29 |
+| Start the scroll reader on input during RGB | 13.06 / 18.77 / 19.26 | 25 |
+
+We then varied the sender in temporary copies of `compare_worker.py`.
+The default fixture remains unchanged. Each guest ran three cycles at
+59–60 images/s with the byte counter enabled. For the smaller image
+we also moved the host color probe to (150, 100).
+
+| Payload | Base64 bytes/frame | Median / p95 / p99 (ms) | Over 16.67 ms |
+| --- | ---: | ---: | ---: |
+| 640×360 direct RGB | 921,600 | 13.14 / 18.90 / 19.67 | 24/300 |
+| 320×180 direct RGB | 230,400 | 12.84 / 13.56 / 13.93 | 0/300 |
+| 640×360 RGB with zlib | 4,052–4,056 | 13.19 / 13.98 / 14.81 | 1/300 |
+
+Both 640×360 image regions matched pixel for pixel for each color.
+Clients that control encoding can use Kitty's existing `o=z` support
+for compressible RGB. In `kitty_frame`, compress the raw pixels before
+Base64 encoding and include the compression field in the first header.
+
+```python
+import zlib
+data = base64.b64encode(zlib.compress(pixel * (640 * 360), 1)).decode("ascii")
+header = "a=T,f=24,o=z,s=640,v=360,C=1,q=2," if pos == 0 else ""
+```
+
+Both colors were pre-encoded. These solid images compress unusually
+well. The comparison excludes encoding cost and cannot predict live
+video latency. The terminal cannot retroactively compress a frame
+already on the PTY.
+
 ## Streaming vertex buffers on December 19, 2026
 
 UI rectangles, curly underlines, images and emoji now allocate vertex
