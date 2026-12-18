@@ -6,6 +6,36 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Streaming vertex buffers on December 19, 2026
+
+UI rectangles, curly underlines, images and emoji now allocate vertex
+storage at the first upload. Each upload already replaces the buffer.
+This skips 44, 224, 4 and 64 KiB respectively at creation. The index
+buffers stay resident. UI drawing now reuses the indices in batches of
+256 rectangles. An offscreen test draws a shadow at rectangle 256 and
+checks that the foreground at 257 appears over it.
+
+We alternated release builds against `7f4bc21` in warm 1024×768 KVM
+guests on WSL2 with the USB tablet, tracing and immediate key echo.
+Medians exclude round zero. Both saved marker pairs matched exactly.
+
+| Backend | Pairs | RSS before → after (KiB) | Lower RSS | Marker (ms) | Echo (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 14 | 117,598 → 117,292 | 12 | 113.12 → 108.50 | 14.42 → 14.34 |
+| virgl on D3D12 | 10 | 90,790 → 90,690 | 6 | 145.99 → 150.29 | 32.34 → 32.27 |
+
+First PTY frame retirement improved in six llvmpipe pairs and four virgl
+pairs. The guest CPU median moved from 90 to 100 ms on llvmpipe and
+90 to 80 ms on virgl, at 10 ms resolution. The benefit measured here
+is lower startup memory. Timing varied in both directions.
+
+One separate llvmpipe run per build measured median key, typing and
+click latency of 11.98/13.41/13.38 ms before and 11.88/13.28/13.28 ms
+after. Listing and the 10,000-line burst went from 52.00/17.67 to
+51.75/17.61 ms. Initial RSS fell from 125,316 to 124,860 KiB. After
+mixed output it rose from 150,080 to 152,576 KiB, so the startup
+saving cannot be extrapolated to a busy session.
+
 ## Keyboard setup on December 19, 2026
 
 The font lookup worker now compiles the configured XKB keymap first.

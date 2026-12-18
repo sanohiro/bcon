@@ -46,6 +46,7 @@
 - [x] foot と差のある初回表示と RSS を、フォント、描画初期化、子プロセス起動に分けて調べる。tonari-shell の起動とバイナリサイズ削減の手法も検討する。
   - PTY 作成まで約7ms。並列の入力・フォント・GBM が約223ms、初回描画完了が約520ms。tonari-shell と同様に LTO・単一コード生成単位・strip を使用。[最適化レベル変更と実測](performance.md#trials-left-out-of-the-defaults)では配布用バイナリが増大したため見送り。
 - [ ] 大量出力前でも QEMU・llvmpipe で RSS 約128 MiB（130,888 KiB）だった点を調べ、起動直後の常駐量を減らす。空のシェルで再計測し、共有ライブラリ、ドライバー、フォント、描画バッファ、bcon 固有のヒープを PSS と private ページで分ける。実 GPU とも比較する。
+  - 2026-12-19 の起動試験では、[グレースケールの字形を1チャンネルで保存](performance.md#grayscale-glyph-storage-on-december-19-2026)して llvmpipe の RSS 中央値が610 KiB減少。漢字1,280字を表示する試験では4,100 KiB減少した。別の比較で[頂点バッファの初期確保を省略](performance.md#streaming-vertex-buffers-on-december-19-2026)し、起動時の RSS 中央値が llvmpipe で306 KiB、virgl で100 KiB減少。大量出力後の削減は未確認。
   - [初回の直接描画と再測定](performance.md#direct-drawing-and-input-under-load)で、llvmpipe の起動時 RSS は3.9〜4.0 MiB、PSS は3.9〜4.0 MiB減少。初回表示も約66〜164ms短縮。virgl の起動時 RSS 差は192 KiB。部分描画が必要になった時点でバッファを確保するため、使用中の常駐量は引き続き測る。
   - [起動直後のマッピング別集計](performance.md#release-measurements)を追加。llvmpipe は RSS 129,968 KiB、virgl は92,224 KiB。うち LLVM がそれぞれ56,788 KiB、40,660 KiB。GPU 側の割り当てはゲスト計測外。ヒープの用途別分析と削減は継続する。
 - [x] 色付きログと絵文字混在で foot に遅れる要因を調べる。align と align-llm の Rust 実装も参考にする。

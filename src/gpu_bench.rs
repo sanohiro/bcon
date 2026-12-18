@@ -86,6 +86,25 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         tr.set_bg_color(0., 0., 0.);
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(0., 0., 0., 1.);
+        // The shadow fills the first index buffer. Its foreground must
+        // still draw on top in the next batch.
+        let mut ui = crate::gpu::UiRenderer::new(&gl)?;
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        ui.begin();
+        for _ in 0..255 {
+            ui.push_rounded_rect(0., 0., 16., 16., 1., [1., 0., 0., 1.]);
+        }
+        ui.push_shadow_rounded_rect(32., 0., 16., 16., 1., [0., 1., 0., 1.],
+            4., [0., 0., 1., 1.]);
+        ui.flush(&gl, W, H);
+        for (x, expected) in [(8, [255, 0, 0]), (52, [0, 0, 255]), (40, [0, 255, 0])] {
+            let mut pixel = [0; 4];
+            gl.read_pixels(x, H as i32 - 8, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixel));
+            assert_eq!(pixel[..3], expected, "UI batch at x={x}");
+        }
+        ui.destroy(&gl);
+
         let line = "ABCDEFGHIJ0123456789".repeat(5);
         let mut check_upload = |mode| -> anyhow::Result<LcdGlyphAtlas> {
             let font = crate::font::atlas::load_system_font()?;
