@@ -10,7 +10,7 @@
 | アプリ | 用途 | 検証版 | bcon での動作 | Kitty で使うには | コメント |
 | --- | --- | --- | --- | --- | --- |
 | casty | Web ブラウザー | 1.5.0 | そのまま Kitty | `casty https://example.com` | 自動で Kitty を使用。 |
-| kitten icat | 画像ビューア | 0.41.1 | そのまま Kitty | `kitten icat photo.png` | 転送方式も自動判定。 |
+| kitten icat | 画像ビューア | 0.41.1 | そのまま Kitty | `kitten icat --transfer-mode=memory photo.png` | ローカルの共有メモリを指定。省略時は自動判定。 |
 | presenterm | スライド表示 | 0.16.1 | そのまま Kitty | `presenterm slides.md` | 明示する場合は `presenterm --image-protocol kitty-local slides.md`。 |
 | rmpc | 音楽プレーヤー | 0.12.0 | そのまま Kitty | `rmpc` | MPD とジャケット画像が必要。 |
 | fzf | ファイル検索 | 0.76.0 | 引数指定 | [画像プレビューのコマンド](kitty-apps.ja.md#fzf) | kitten icat 0.41.1 と併用。 |
@@ -42,7 +42,7 @@
 | --- | --- | --- | --- | --- | --- |
 | tdf | PDF ビューア | 0.5.0 | そのまま Kitty | `tdf demo.pdf` | 共有メモリで表示。`j` で次ページを確認。 |
 | mddog | Markdown ビューア | 1.16.0 | そのまま Kitty | `mdd demo.md` | 文書内の相対パスの PNG を表示。 |
-| desktui | VNC クライアント | 0.4.0 | そのまま Kitty | `desktui --password-file .vpass 127.0.0.1:4` | ゲスト内の VNC サーバーに接続し、表示とキー入力を確認。 |
+| desktui | VNC クライアント | 0.4.0 | そのまま Kitty | `desktui --transfer shm --password-file .vpass 127.0.0.1:4` | ゲスト内の VNC サーバーに接続し、表示とキー入力を確認。 |
 | Chawan | Web ブラウザー | 0.5.4 | 画像の読み込みを有効化 | `cha -o buffer.images=true URL` | Kitty を自動選択。`-o display.image-mode=kitty` でも確認。 |
 | gnuplot | グラフ描画 | 6.0.2 | 引数指定 | `gnuplot -e "set term kittycairo size 600,360; plot sin(x)"` | `kittygd` でも確認。 |
 | Broot | ファイラー | 1.63.0 | そのまま Sixel | `broot --conf kitty.toml photos` | `kitty.toml` に `kitty_graphics_display = "direct"` と記入。画像を選んで Ctrl+→。環境変数 `BROOT_GRAPHICS_PROTOCOL=kitty` だけでは文字ブロックになった。 |

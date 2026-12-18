@@ -18,7 +18,9 @@ Kitty Graphics 対応アプリを開発されている方へ。bcon でも画像
 
 Debian の KVM ゲストで、bcon のログと実際の画面を確認しました。
 
-[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+
+共有メモリ（SHM）はアプリと bcon が同じ共有メモリにアクセスできる場合に使えます。SSH 先からは直接転送を使ってください。ファイル転送と共有メモリ転送は別の方式です。
 
 ## Chafa
 
@@ -60,9 +62,26 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 
 mpv 0.40.0 では[共有メモリ名の再利用（英語）](performance.md#who-removes-the-shared-memory-name)でフレームが欠ける場合があります。その場合は直接転送を使ってください。
 
+## desktui
+
+ローカルの bcon と desktui 0.4.0 の間で共有メモリを使います。接続先とパスワードファイルは環境に合わせてください。
+
+```sh
+desktui --transfer shm --password-file .vpass 127.0.0.1:4
+```
+
 ## fzf
 
 [fzf](https://github.com/junegunn/fzf) と `kitten icat` をインストールし、PNG があるディレクトリで実行します。上下キーでプレビューが切り替わります。
+
+ローカルでは共有メモリを使えます。
+
+```sh
+printf '%s\n' ./*.png | fzf --layout=reverse --preview \
+  'kitten icat --clear --transfer-mode=memory --stdin=no --place="${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES}@0x0" {}'
+```
+
+SSH 経由では直接転送を使います。
 
 ```sh
 printf '%s\n' ./*.png | fzf --layout=reverse --preview \
@@ -85,7 +104,7 @@ presenterm slides.md
 
 [画像方式](https://mfontanini.github.io/presenterm/configuration/settings.html)を指定する場合は、次のどちらかを選びます。両方ともローカルで確認しました。
 
-ローカル転送
+ローカルのファイルを使った転送
 
 ```sh
 presenterm --image-protocol kitty-local slides.md
@@ -195,28 +214,34 @@ fastfetch --kitty-direct "$PWD/logo.png"
 
 ## Bash・Zsh の alias
 
-頻繁に使うものだけ `~/.bashrc` または `~/.zshrc` に追加できます。元のコマンドはそのまま使えます。
+ローカルの bcon で、普段のコマンド名のまま Kitty Graphics を使う設定例です。使いたいものだけ `~/.bashrc` または `~/.zshrc` に追加してください。alias の名前はお好みで変更できます。
+
+Fastfetch にはローカルの PNG を指定します。mpv は共有メモリを使いますが、[mpv 0.40.0 ではコマ落ちを確認しました](performance.md#december-15-2026-console-transfers)。このバージョンでは alias から `--vo-kitty-use-shm=yes` を外してください。
 
 ```sh
-if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ]; then
-    alias kimg='timg -p kitty'
-    alias kchafa='chafa -f kitty'
-    alias kmpv='mpv --vo=kitty'
-    alias kfetch='fastfetch --kitty-direct'
+if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    alias timg='timg -p kitty'
+    alias chafa='chafa -f kitty'
+    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
+    if [ -r "$HOME/Pictures/logo.png" ]; then
+        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
+    fi
 fi
 ```
 
-新しいシェルで試します。
+新しいシェルでの使用例
 
 ```sh
-kimg photo.jpg
-kfetch "$PWD/logo.png"
+timg photo.jpg
+chafa photo.png
+mpv video.mp4
+fastfetch
 ```
 
-Yazi の実験用指定を使う場合は、上の `fi` の直前に次の行を追加します。
+一度だけ alias を使わずに起動するには、コマンドの前に `command` を付けます。
 
 ```sh
-alias kyazi='env KITTY_WINDOW_ID=1 yazi'
+command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
 ```
 
 ## ビューアとエディタ
@@ -225,8 +250,10 @@ alias kyazi='env KITTY_WINDOW_ID=1 yazi'
 
 ### kitten icat 0.41.1
 
+ローカルで共有メモリを指定する例です。指定を省くと自動判定します。
+
 ```sh
-kitten icat photo.png
+kitten icat --transfer-mode=memory photo.png
 ```
 
 転送方式の確認

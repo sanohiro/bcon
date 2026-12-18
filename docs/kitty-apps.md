@@ -18,7 +18,9 @@ If your app uses terminal names, please recognize `TERM_PROGRAM=bcon` or `bcon <
 In a Debian KVM guest, we checked both the decoder log and screen pixels.
 Multiplexers can change detection and transport.
 
-[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+[Chafa](#chafa) · [timg](#timg) · [casty](#casty) · [mpv](#mpv) · [desktui](#desktui) · [fzf](#fzf) · [presenterm](#presenterm) · [rmpc](#rmpc) · [terminal-code](#terminal-code) · [Yazi](#yazi) · [Fastfetch](#fastfetch)
+
+Shared memory (SHM) requires the application and bcon to share access to the same memory objects. Use inline transfer over SSH. File transfer and shared memory are separate modes.
 
 ## Chafa
 
@@ -60,9 +62,26 @@ mpv --vo=kitty --vo-kitty-use-shm=yes video.mp4
 
 If mpv 0.40.0 skips frames due to [shared memory name reuse](performance.md#who-removes-the-shared-memory-name), use direct transfer.
 
+## desktui
+
+Use shared memory between desktui 0.4.0 and bcon on the same machine. Substitute your VNC address and password file.
+
+```sh
+desktui --transfer shm --password-file .vpass 127.0.0.1:4
+```
+
 ## fzf
 
 With [fzf](https://github.com/junegunn/fzf) and `kitten icat` installed, run this in a directory containing PNG files. Use the arrow keys to change previews.
+
+Use shared memory locally.
+
+```sh
+printf '%s\n' ./*.png | fzf --layout=reverse --preview \
+  'kitten icat --clear --transfer-mode=memory --stdin=no --place="${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES}@0x0" {}'
+```
+
+Use inline transfer over SSH.
 
 ```sh
 printf '%s\n' ./*.png | fzf --layout=reverse --preview \
@@ -85,7 +104,7 @@ presenterm slides.md
 
 To select a [protocol](https://mfontanini.github.io/presenterm/configuration/settings.html), choose one of the following commands. We tested both locally.
 
-Local transfer
+Local file transfer
 
 ```sh
 presenterm --image-protocol kitty-local slides.md
@@ -195,28 +214,34 @@ fastfetch --kitty-direct "$PWD/logo.png"
 
 ## Bash and Zsh aliases
 
-Add the aliases you want to `~/.bashrc` or `~/.zshrc`.
+To default to Kitty Graphics under the usual command names in a local bcon shell, add the aliases you want to `~/.bashrc` or `~/.zshrc`. Feel free to rename them.
+
+Choose a local PNG for Fastfetch. The mpv alias uses shared memory. [We observed dropped frames with mpv 0.40.0](performance.md#december-15-2026-console-transfers), so omit `--vo-kitty-use-shm=yes` on that version.
 
 ```sh
-if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ]; then
-    alias kimg='timg -p kitty'
-    alias kchafa='chafa -f kitty'
-    alias kmpv='mpv --vo=kitty'
-    alias kfetch='fastfetch --kitty-direct'
+if [ "${TERM_PROGRAM:-}" = bcon ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    alias timg='timg -p kitty'
+    alias chafa='chafa -f kitty'
+    alias mpv='mpv --vo=kitty --vo-kitty-use-shm=yes'
+    if [ -r "$HOME/Pictures/logo.png" ]; then
+        alias fastfetch='fastfetch --kitty-direct "$HOME/Pictures/logo.png"'
+    fi
 fi
 ```
 
-Try these examples in a new shell.
+Examples in a new shell
 
 ```sh
-kimg photo.jpg
-kfetch "$PWD/logo.png"
+timg photo.jpg
+chafa photo.png
+mpv video.mp4
+fastfetch
 ```
 
-For the experimental Yazi override, add this line before the `fi` above.
+To bypass an alias for one invocation, prefix the program name with `command`.
 
 ```sh
-alias kyazi='env KITTY_WINDOW_ID=1 yazi'
+command mpv --vo=kitty --vo-kitty-use-shm=no video.mp4
 ```
 
 ## More viewers and editors
@@ -225,8 +250,10 @@ We verified Kitty decoding and visible pixels in Debian KVM with a single PNG.
 
 ### kitten icat 0.41.1
 
+Select shared memory locally. Omit the option for automatic detection.
+
 ```sh
-kitten icat photo.png
+kitten icat --transfer-mode=memory photo.png
 ```
 
 Check transfer support

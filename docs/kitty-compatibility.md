@@ -10,7 +10,7 @@
 | Application | Purpose | Tested version | In bcon | How to use Kitty | Comments |
 | --- | --- | --- | --- | --- | --- |
 | casty | Web browser | 1.5.0 | Kitty by default | `casty https://example.com` | Selects Kitty automatically. |
-| kitten icat | Image viewer | 0.41.1 | Kitty by default | `kitten icat photo.png` | Also detects the transfer method. |
+| kitten icat | Image viewer | 0.41.1 | Kitty by default | `kitten icat --transfer-mode=memory photo.png` | Local shared memory. Omit the option for automatic detection. |
 | presenterm | Slide viewer | 0.16.1 | Kitty by default | `presenterm slides.md` | To select Kitty explicitly, run `presenterm --image-protocol kitty-local slides.md`. |
 | rmpc | Music player | 0.12.0 | Kitty by default | `rmpc` | Requires MPD and cover art. |
 | fzf | File finder | 0.76.0 | Pass a flag | [Image preview command](kitty-apps.md#fzf) | Tested with kitten icat 0.41.1. |
@@ -42,7 +42,7 @@
 | --- | --- | --- | --- | --- | --- |
 | tdf | PDF viewer | 0.5.0 | Kitty by default | `tdf demo.pdf` | Shared memory. Verified the next page with `j`. |
 | mddog | Markdown viewer | 1.16.0 | Kitty by default | `mdd demo.md` | Displayed a PNG linked by a relative path. |
-| desktui | VNC client | 0.4.0 | Kitty by default | `desktui --password-file .vpass 127.0.0.1:4` | Verified display and keyboard input with a VNC server inside the guest. |
+| desktui | VNC client | 0.4.0 | Kitty by default | `desktui --transfer shm --password-file .vpass 127.0.0.1:4` | Verified display and keyboard input with a VNC server inside the guest. |
 | Chawan | Web browser | 0.5.4 | Enable image loading | `cha -o buffer.images=true URL` | Selected Kitty automatically. Also tested `-o display.image-mode=kitty`. |
 | gnuplot | Plotting | 6.0.2 | Command option | `gnuplot -e "set term kittycairo size 600,360; plot sin(x)"` | Also tested `kittygd`. |
 | Broot | File manager | 1.63.0 | Sixel by default | `broot --conf kitty.toml photos` | Put `kitty_graphics_display = "direct"` in `kitty.toml`. Select an image and press Ctrl+Right. Setting only `BROOT_GRAPHICS_PROTOCOL=kitty` produced block characters. |
