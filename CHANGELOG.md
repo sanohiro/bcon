@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-18
+
+bcon 1.10.0 improves console login, input and display recovery. Two defaults change in this release. Text uses grayscale antialiasing, and manual launches keep the current resolution. See the settings below to keep the previous behavior.
+
 ### Added
 
 - Share the service login across tabs and splits automatically on supported systems. The last pane closes the login.
@@ -15,15 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Overlap GPU and input initialization at startup and present terminal content on the first modeset.
 - Text now uses grayscale antialiasing by default to avoid colored edges on scaled displays. Set `render_mode = "lcd"` under `[font]` to keep LCD subpixel rendering. The default font size remains 16 px.
 - Manual launches now keep the active resolution unless configured otherwise. The login service still uses `auto`. To keep automatic selection for manual launches, set `resolution = "auto"` under `[display]`.
 
 ### Fixed
 
+- Restore idle virtual displays after VT switches and output recovery. Prevent missing or duplicated rows during scrolling on virgl, including on Parallels.
+- Correct Kitty Graphics virtual placements used by Yazi previews and improve keyboard text reporting. See the [application compatibility guide](https://github.com/sanohiro/bcon/blob/v1.10.0/docs/kitty-compatibility.md) for tested commands.
 - Keep hardware pointer movement responsive during continuous terminal output. Preserve complete wheel steps split into small increments and accumulate fractional scrolls in the notification panel.
 - End mouse drags at the last reported position when the display or input focus is lost. Keep partial scrolls, clicks and touchpad gestures from carrying over to another target.
 - Fall back to a software pointer if the display driver stops accepting cursor updates.
-
 - Restore the native VT login when the bcon service reaches its start limit. Keep normal stops and automatic retries separate.
 - Return to the login terminal when rootless bcon loses both seat device access and DRM control after a logind restart. This ends the affected shells.
 - Rebuild the OpenGL ES context and repaint panes after runtime EGL context loss on a usable display. Log pane and tab creation errors.
@@ -42,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prevent the service and an alternate automatic login provider such as kmscon from accepting the same input on one VT. Release the service's private input method at logout.
 - Register the primary service login on its VT and seat, including on Fedora and openSUSE with the RPM SELinux policy. Local power operations follow the system policy.
 - Thin strokes are easier to see on light backgrounds. Dense bold CJK characters retain more space between strokes.
+
+### Known limitations
+
+- With mpv 0.40.0 on virgl, Kitty shared memory playback can drop frames. For direct transfer, run `mpv --vo=kitty --vo-kitty-use-shm=no video.mp4`.
 
 ## [1.9.1] - 2026-12-16
 
