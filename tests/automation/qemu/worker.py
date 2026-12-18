@@ -40,7 +40,7 @@ def check_paste():
 
 def run(case, *, check_removal=False):
     display("\033[2J\033[H")
-    if case == "input":
+    if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
     elif case in ("events", "split-drag", "receiver", "ime-timeout"):

@@ -2689,6 +2689,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut next_master_retry = Instant::now();
     let mut cursor_restore_pending = !initial_drm_master;
     let mut present_retry = None;
+    let mut virtual_repaint = None;
     let mut last_present_warning = None;
     use drm::output::Request;
     let mut display_request = None;
@@ -3174,6 +3175,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Skip most processing if we don't have DRM master (VT switched away)
         if !restore.master {
+            virtual_repaint = None;
             if Instant::now() >= next_master_retry {
                 next_master_retry = Instant::now() + Duration::from_millis(250);
                 if let Some(vt) = vt_switcher.as_ref().filter(|vt| vt.is_focused()) {
@@ -3526,6 +3528,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             if let Some(request) = display_request.take() {
                 let confirming = request == Request::Confirm;
+                // A probe on VT return can turn Resume into Reconfigure or Recover.
+                let restoring_output = matches!(request, Request::Resume | Request::Reconfigure | Request::Recover);
                 let reverting = trial_until.is_some() && request == Request::Restore;
                 let target = if reverting { trial_origin.as_ref() } else { previous_output.as_ref() };
                 let avoid_failed = request == Request::Recover && failed_modes.active(Instant::now());
@@ -3607,7 +3611,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     pointer.cancel(term);
                     if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
                     display_config = next;
-                    if preview || trial_until.is_some() || output_retry.is_some() || matches!(request, Request::Recover | Request::Resume | Request::Reconfigure) {
+                    // A virtual display can still be resizing when KMS accepts
+                    // the first flip after a modeset. Present again once, even
+                    // for an idle terminal, without delaying input or that flip.
+                    virtual_repaint = (restoring_output && last_connector_snapshot.iter().any(|s| {
+                        s.handle == display_config.connector_handle
+                            && s.interface == ::drm::control::connector::Interface::Virtual
+                    })).then(|| Instant::now() + Duration::from_millis(200));
+                    if preview || trial_until.is_some() || output_retry.is_some() || restoring_output {
                         input_since = latency::monotonic_usec().unwrap_or(0);
                         pending_input.retain(|event| matches!(event, input::evdev::InputEvent::Key(k)
                             if input::evdev::check_vt_switch(k).is_some()
@@ -3667,7 +3678,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     output_delay = Duration::from_millis(250);
                     needs_redraw = true;
                     continue 'main_loop;
-                } else if matches!(request, Request::Recover | Request::Resume | Request::Reconfigure) {
+                } else if restoring_output {
                     trial_until = None;
                     trial_origin = None;
                     if output_retry.is_none() { warn!("No usable display, waiting for reconnection"); }
@@ -5098,6 +5109,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // Keep the existing timer cadence for IME events, key repeats and overlays.
+        if virtual_repaint.is_some_and(|at| Instant::now() >= at) {
+            virtual_repaint = None;
+            // An unchanged video overlay can otherwise skip the flip entirely.
+            tab_mgr.active_terminal_mut().mark_all_dirty();
+            needs_redraw = true;
+        }
         if present_retry.is_some_and(|at| Instant::now() >= at) {
             present_retry = None;
             needs_redraw = true;
@@ -5223,7 +5240,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(at) = verify_seat { deadline = deadline.min(at); }
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
-                         trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
+                         trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, virtual_repaint,
+                         scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
             }

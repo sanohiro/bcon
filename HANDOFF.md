@@ -1,5 +1,24 @@
 # Agent Handoff
 
+## No active task
+
+## Parallels display recovery
+
+Branch `fix/parallels-display-recovery` from c4ed1b2. On 2026-12-18
+both main and v1.9.1 reproduced black captures on fixed 1080p VT return
+and incorrect virgl scroll pixels. Virtual connectors get one extra
+presentation 200 ms after resume, reconfiguration or recovery. The text
+renderer rotates 16 buffers on virgl. See [offscreen GPU timing](tests/automation/README.md#offscreen-gpu-timing).
+
+On the Parallels ARM64 guest the initial fix passed six idle 1080p
+returns before input, 50 virgl runs and all 57 adapted VT cases,
+including 120 paced scroll frames and a two-minute stress test.
+Rust passed (370, 17 ignored), plus 14 optional tests with llvmpipe and
+57 Python tests. Review extended the repaint to automatic probe fallback
+and marked terminal content dirty to prevent an unchanged overlay from
+skipping the flip. Physical hardware, direct scanout and the KVM issue58
+release gate remain untested. No release requested.
+
 ## Pointer response during output
 
 Same branch as pointer recovery. See [performance](docs/performance.md#december-17-2026-pointer-response-during-scrolling)
