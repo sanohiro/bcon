@@ -1,11 +1,11 @@
 //! Opt-in timing of input latency and frame stages (`BCON_LATENCY=1`).
 //!
 //! Follows the first key of a burst through each stage until the frame that
-//! shows its echo completes its page flip, and logs one line per key:
+//! shows the next visible change completes its page flip:
 //!
 //! - queue:  libinput event timestamp -> bcon handles the key
 //! - send:   handled -> bytes written to the PTY (includes the IME round trip)
-//! - echo:   written -> the program's output arrives
+//! - echo:   written -> first visible output (can include background images)
 //! - wait:   echo arrived -> frame rendering starts
 //! - render: CPU work for the frame, up to eglSwapBuffers
 //! - swap:   eglSwapBuffers + buffer lock + page flip submission
@@ -51,6 +51,7 @@ struct Key {
     handled: Option<Instant>,
     sent: Option<Instant>,
     echo: Option<Instant>,
+    pty_bytes: usize,
 }
 
 #[derive(Default)]
@@ -140,6 +141,18 @@ pub fn sent() {
     });
 }
 
+/// Count parsed bytes, including the batch that first changes the grid.
+pub fn focused_bytes(bytes: usize) {
+    TRACKER.with(|tracker| {
+        if let Some(tracker) = tracker {
+            let key = &mut tracker.borrow_mut().key;
+            if key.sent.is_some() && key.echo.is_none() {
+                key.pty_bytes += bytes;
+            }
+        }
+    });
+}
+
 /// Output arrived from the focused pane.
 pub fn output() {
     with(|t, now| {
@@ -221,6 +234,7 @@ pub fn flip_done() {
             if let (Some(handled), Some(sent), Some(echo)) = (key.handled, key.sent, key.echo) {
                 let total = now - handled + key.queue.unwrap_or_default();
                 t.total.add(total);
+                log::info!("latency: focused PTY bytes {}", key.pty_bytes);
                 log::info!(
                     "latency: total {:.2} ms = queue {} + send {:.2} + echo {:.2} + wait {:.2} + render {:.2} + swap {:.2} + flip {:.2}",
                     ms(total),

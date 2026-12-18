@@ -307,6 +307,8 @@ def key_stages(log):
         if "IME round trip: " in line:
             us = line.split("IME round trip: ")[1].split()[0]
             stages.setdefault("ime_ms", []).append(int(us) / 1000)
+        if "latency: focused PTY bytes " in line:
+            stages.setdefault("pty_bytes", []).append(int(line.split()[-1]))
         if "latency: total " in line:
             total = line.split("latency: total ", 1)[1].split()[0]
             stages.setdefault("total_ms", []).append(float(total))
@@ -315,6 +317,13 @@ def key_stages(log):
                 if elapsed != "?":
                     stages.setdefault(stage + "_ms", []).append(float(elapsed))
     return stages
+
+
+def image_key_stages(stages, samples):
+    """Pair only complete guest stage sequences with host marker samples."""
+    if len(stages.get("total_ms", [])) != len(samples):
+        return {}
+    return {key: values for key, values in stages.items() if len(values) == len(samples)}
 
 
 def check_key_frames(log, presses):
@@ -368,13 +377,17 @@ def latency(g, name, profile=None):
     if profile is not None:
         # Exclude the Return key used to release the worker after the samples.
         log = g.shell(f"tail -c +{offset + 1} bcon.log")
-        profile["key_stages"] = key_stages(log)
-        if profile.get("frame_timing"):
-            profile["key_frames"] = check_key_frames(log, len(samples))
-        if profile.get("first_ime_ms") is not None:
-            count = len(profile["key_stages"].get("ime_ms", []))
-            if count != len(samples):
-                raise RuntimeError(f"fcitx5 handled {count}/{len(samples)} key presses")
+        if name in ("kittyload", "preview"):
+            # Background frames make the idle one-frame-per-key check invalid.
+            profile[name + "_key_stages"] = image_key_stages(key_stages(log), samples)
+        else:
+            profile["key_stages"] = key_stages(log)
+            if profile.get("frame_timing"):
+                profile["key_frames"] = check_key_frames(log, len(samples))
+            if profile.get("first_ime_ms") is not None:
+                count = len(profile["key_stages"].get("ime_ms", []))
+                if count != len(samples):
+                    raise RuntimeError(f"fcitx5 handled {count}/{len(samples)} key presses")
     g.key("ret")
     if name in ("preview", "kittyload") and len(previews) != 2:
         raise RuntimeError(f"did not observe both {name} colors")
@@ -650,7 +663,7 @@ def exercise(g, name, layout, result):
             with Image.open(g.artifacts / f"{name}.png") as frame:
                 ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
         elif name in ("latency", "typing", "click", "preview", "kittyload"):
-            profile = result if name == "latency" and result.get("key_timing") else None
+            profile = result if name in ("latency", "kittyload", "preview") and result.get("key_timing") else None
             samples = latency(g, name, profile)
             prefix = "" if name == "latency" else name + "_"
             result[prefix + "latency_ms"] = samples

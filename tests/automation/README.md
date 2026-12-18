@@ -824,6 +824,16 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and `scroll-redraw.png` pixel for pixel. The surfaceless GPU benchmark also
   compares the final RGBA pixels after 120 frames with 1, 8 and 30 rows
   per step. The 30-row case deliberately exceeds the live cutoff.
+- `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only kittyload preview --cycles 3`
+  records `kittyload_key_stages` and `preview_key_stages` for each cycle.
+  Compare each stage by index with the matching host `*_latency_ms`
+  list. `pty_bytes` counts bytes parsed for the focused pane after
+  key transmission through the batch that first changes its output.
+  The guest tracks the first visible output change after key
+  dispatch, which can be an image update. Only the host checks the
+  response marker. A missing guest total invalidates alignment for the
+  entire cycle of that case. Stages with missing samples are omitted.
+  The idle frame-count check does not apply to continuous image updates.
 - `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only latency`
   records bcon's key stages in `key_stages` and shows medians in the HTML
   report. Queue runs from the libinput timestamp to key handling. Send

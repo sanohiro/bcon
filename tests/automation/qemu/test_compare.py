@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from compare import (
-    check_key_frames, key_stages, listing_phases, measure_io, memory_kib,
+    check_key_frames, key_stages, image_key_stages, listing_phases, measure_io, memory_kib,
     pooled_latency, scroll_frames, terminal_counters, timing_gap,
 )
 
@@ -40,6 +40,13 @@ class ScrollFramesTest(unittest.TestCase):
 
 
 class KeyStagesTest(unittest.TestCase):
+    def test_image_response_groups_only_complete_sequences(self):
+        stages = dict(total_ms=[3, 6, 8, 9], echo_ms=[1, 2, 3, 4], queue_ms=[1, 1])
+        result = image_key_stages(stages, [13, 19, 11, 21])
+        self.assertEqual(result["echo_ms"], [1, 2, 3, 4])
+        self.assertNotIn("queue_ms", result)
+        self.assertFalse(image_key_stages(stages, [1, 2, 3]))
+
     def test_one_visible_change_per_key(self):
         frame = "INFO IME round trip: 480 us\nBCON_FRAME_US 10000\n"
         self.assertEqual(check_key_frames(frame * 101, 100), 101)
@@ -50,12 +57,14 @@ class KeyStagesTest(unittest.TestCase):
     def test_key_and_ime_samples_are_independent(self):
         stages = key_stages(
             "INFO IME round trip: 521 us\n"
+            "INFO latency: focused PTY bytes 92518\n"
             "INFO latency: total 8.4 ms = queue ? + send 0.8 + echo 1.1 + wait 0.1\n"
             "INFO IME round trip: 702 us\n"
         )
         self.assertEqual(stages["ime_ms"], [0.521, 0.702])
         self.assertEqual(stages["total_ms"], [8.4])
         self.assertEqual(stages["send_ms"], [0.8])
+        self.assertEqual(stages["pty_bytes"], [92518])
         self.assertNotIn("queue_ms", stages)
 
 

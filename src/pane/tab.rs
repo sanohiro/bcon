@@ -399,6 +399,9 @@ impl TabManager {
                     break;
                 }
             }
+            if total > 0 && pane.id == focused {
+                crate::latency::focused_bytes(total);
+            }
             pane.terminal.grid.output_changed
         };
         let pane = self.tabs[active_tab].active_pane_mut();
