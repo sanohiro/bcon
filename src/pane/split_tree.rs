@@ -242,18 +242,21 @@ impl SplitTree {
         }
         // Walk path from leaf towards root, find nearest split with matching direction
         for &nid in path.iter().rev() {
-            if let Some(Node::Split { direction, .. }) = self.get(nid) {
+            if let Some(Node::Split { direction, ratio, .. }) = self.get(nid) {
                 if *direction == target_dir {
-                    if let Some(Node::Split { ratio, .. }) = self.nodes[nid].as_mut() {
-                        let next = (*ratio + delta).clamp(0.1, 0.9);
-                        if next == *ratio { return false; }
-                        *ratio = next;
-                        return true;
-                    }
+                    return self.set_ratio(nid, *ratio + delta);
                 }
             }
         }
         false
+    }
+
+    pub(super) fn set_ratio(&mut self, id: NodeId, value: f32) -> bool {
+        let Some(Some(Node::Split { ratio, .. })) = self.nodes.get_mut(id) else { return false };
+        let next = value.clamp(0.1, 0.9);
+        if next == *ratio { return false; }
+        *ratio = next;
+        true
     }
 
     /// Collect the path of node IDs from root to a leaf with the given PaneId.

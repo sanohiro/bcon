@@ -129,6 +129,7 @@ pub enum WheelTarget {
 #[derive(Default)]
 pub struct PointerState {
     pub drag: Option<Drag>,
+    pub divider: Option<crate::pane::layout::DividerDrag>,
     pub forced_local: u8,
     pub held: Vec<MouseButton>,
     // Last coordinates in the owning pane, before any relayout or focus change.
@@ -142,7 +143,7 @@ impl PointerState {
     /// Keep routing to the original pane until the last app button is
     /// released or the local selection drag finishes.
     pub fn captured(&self) -> bool {
-        !self.held.is_empty() || self.drag.is_some()
+        !self.held.is_empty() || self.drag.is_some() || self.divider.is_some()
     }
 
     /// End only presses sent to the application. Interrupted local selections
@@ -157,6 +158,7 @@ impl PointerState {
         for button in self.held.drain(..) {
             let _ = owner.send_mouse_release(button as u8, col, row, pixels);
         }
+        self.divider = None;
         self.drag = None;
         self.forced_local = 0;
         self.clicks = Clicks::default();
@@ -192,6 +194,7 @@ impl PointerState {
 #[derive(Default)]
 pub struct Clicks {
     last: Option<(u64, usize, usize)>,
+    divider: Option<(u64, crate::pane::layout::Divider)>,
     time: u64,
     count: u8,
 }
@@ -204,12 +207,22 @@ impl Clicks {
         }
     }
 
+    fn close_in_time(&self, time: u64) -> bool {
+        time
+            .checked_sub(self.time)
+            .is_some_and(|dt| u128::from(dt) < DOUBLE_CLICK_THRESHOLD_MS * 1000)
+    }
+
+    pub fn press_divider(&mut self, stream: u64, time: u64, drag: &mut crate::pane::layout::DividerDrag) {
+        let key = (stream, drag.divider);
+        drag.center_on_click = self.divider == Some(key) && self.close_in_time(time);
+        *self = Self { time, divider: (!drag.center_on_click).then_some(key), ..Self::default() };
+    }
+
     pub fn press(&mut self, stream: u64, time: u64, col: usize, row: usize) -> u8 {
         let key = (stream, col, row);
-        let close = time
-            .checked_sub(self.time)
-            .is_some_and(|dt| u128::from(dt) < DOUBLE_CLICK_THRESHOLD_MS * 1000);
-        self.count = if self.last == Some(key) && close {
+        self.divider = None;
+        self.count = if self.last == Some(key) && self.close_in_time(time) {
             self.count % 3 + 1
         } else {
             1

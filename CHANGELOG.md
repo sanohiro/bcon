@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Drag a pane divider to preview a new split, release to apply, press Escape to cancel or double-click to restore equal sizes.
+- Show directional resize cursors on pane dividers and support OSC 22 `ew-resize` and `ns-resize` pointers.
 - Switch between recently focused panes in the current tab with the optional `toggle_last_pane` binding.
 - Scroll horizontally or vertically over the tab bar to switch tabs, stopping at the first and last tabs.
 - Navigate OSC 1337 SetMark cursor-line bookmarks using the existing previous and next prompt bindings.

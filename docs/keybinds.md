@@ -124,6 +124,8 @@ select_left = []
 
 ## Mouse controls
 
+- Drag the gap between panes with the left mouse button. The blue guide previews the new divider. Release to resize or press `Esc` to cancel. Double-click to make that split even. These operations preserve keyboard focus and respect the minimum pane size.
+- During a drag, three-finger swipes and pinch gestures cannot switch tabs or change the font size.
 - Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
 - With `mouse.hide_when_typing = true`, printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it.
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.

@@ -366,6 +366,12 @@ sudo chvt 2""")
     # suppressed until the initial display is active.
     wait_for("initial display", lambda: "display active" in sh("cat bcon.log"), 10)
 
+    def click(button="left"):
+        for down in (True, False):
+            guest.qmp("input-send-event", events=[{"type": "btn", "data": {
+                "button": button, "down": down}}])
+            time.sleep(.025)
+
     def state():
         sh(": >state")
         guest.key("a")
@@ -454,6 +460,31 @@ sudo chvt 2""")
             ("2", "M"), ("0", "m"), ("64", "M"), ("2", "m")], repr(reports)
         assert state()[0] == right
         print("PASS drag owns additional buttons and wheel until the last release", flush=True)
+
+        # Drag the gap, not an application cell. The preview must not reflow
+        # the PTY. Escape cancels without reaching either application.
+        before = state()
+        guest.pointer(640, 160)
+        guest.expect("resize-hover", lambda im: white_pixels(im, (630, 150, 650, 170)) == 39)
+        for cancel in (True, False):
+            guest.pointer(640, 160, "left")
+            sh(f": >events.{left}; : >events.{right}")
+            guest.pointer(800, 160)
+            guest.expect("resize-preview", lambda im: any(
+                im.getpixel((x, 320))[:3] == (102, 153, 255) for x in range(797, 804)))
+            assert sh(f"stty size </proc/{right}/fd/0").strip() == f"{before[1]} {before[2]}"
+            if cancel:
+                guest.key("esc")
+            guest.pointer(800, 160, "left", False)
+            after = state()
+            assert after[:2] == before[:2] and (after == before if cancel else after[2] < before[2])
+            assert not sh(f"cat events.{left} events.{right}"), "divider drag leaked to a PTY"
+        guest.expect("resized", lambda im: im.getpixel((800, 320))[:3] == (76, 76, 89))
+        click()
+        click()
+        assert state() == before, "double-click did not restore equal panes"
+        guest.expect("resize-reset", lambda im: im.getpixel((640, 320))[:3] == (76, 76, 89))
+        print("PASS divider preview, Escape, resize, reset and PTY isolation", flush=True)
 
         # Remove the PS/2 mouse first. The USB tablet must keep the cursor
         # visible until it too is unplugged. Replug without sending motion.
@@ -629,12 +660,6 @@ sudo chvt 2""")
         guest.key("z")
         guest.key("ctrl", "pgup")
     guest.pointer(33, 18)
-
-    def click(button="left"):
-        for down in (True, False):
-            guest.qmp("input-send-event", events=[{"type": "btn", "data": {
-                "button": button, "down": down}}])
-            time.sleep(.025)
 
     box = (8, 8, 80, 28)
     before = guest.frame("before-click").crop(box).tobytes()

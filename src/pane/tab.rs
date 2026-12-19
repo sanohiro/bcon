@@ -173,6 +173,22 @@ impl Tab {
         if self.zoomed_pane.is_some() { return false; }
         let mut tree = self.tree.clone();
         if !tree.resize_ratio(self.active_pane, delta, direction) { return false; }
+        self.apply_resize(tree, available, min_w, min_h)
+    }
+
+    pub fn grab_divider(&self, x: f32, y: f32, cell_w: f32, cell_h: f32) -> Option<layout::DividerDrag> {
+        if self.zoomed_pane.is_some() { return None; }
+        self.layout.grab(&self.tree, x, y, cell_w, cell_h)
+    }
+
+    pub fn resize_divider(&mut self, drag: layout::DividerDrag, available: PaneRect, min_w: f32, min_h: f32) -> bool {
+        if self.zoomed_pane.is_some() || !drag.valid(&self.layout) { return false; }
+        let mut tree = self.tree.clone();
+        if !drag.apply(&mut tree) { return false; }
+        self.apply_resize(tree, available, min_w, min_h)
+    }
+
+    fn apply_resize(&mut self, tree: SplitTree, available: PaneRect, min_w: f32, min_h: f32) -> bool {
         let mut next = layout::Layout::default();
         next.update(&tree, available);
         if next.tiles == self.layout.tiles { return false; }
@@ -684,6 +700,49 @@ mod navigation_tests {
         tab.close_active_pane(area);
         assert!(tab.layout.dividers.is_empty());
         assert_eq!(tab.layout.tiles, [(PaneId(0), area)]);
+    }
+
+    #[test]
+    fn divider_drag_tracks_the_grabbed_gap_not_the_focused_pane() {
+        let area = PaneRect::new(10., 20., 809., 609.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        tab.focus(PaneId(0));
+        assert!(tab.grab_divider(409., 300., 10., 20.).is_none());
+        assert!(tab.grab_divider(419., 300., 10., 20.).is_none());
+        assert!(tab.grab_divider(200., 324., 10., 20.).is_none());
+        let mut click = tab.grab_divider(410., 50., 10., 20.).unwrap();
+        assert!(!click.motion(412., 80.));
+        assert!(!tab.resize_divider(click, area, 10., 20.));
+        let mut drag = tab.grab_divider(450., 327., 10., 20.).unwrap();
+        assert!(!drag.motion(800., 327.));
+        assert!(drag.motion(200., 427.));
+        assert_eq!(drag.guide(), PaneRect::new(419., 423., 400., 3.));
+        assert_eq!(tab.layout.dividers[1].y, 324.);
+        assert!(tab.resize_divider(drag, area, 10., 20.));
+        assert_eq!(tab.layout.dividers[1].y, 424.);
+        assert_eq!(tab.active_pane, PaneId(0));
+        assert_eq!(tab.active_pane().rect.width, 400.);
+    }
+
+    #[test]
+    fn divider_drag_respects_nested_cells_and_rejects_stale_geometry() {
+        let area = PaneRect::new(0., 0., 309., 300.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Horizontal, area);
+        let mut drag = tab.grab_divider(154., 100., 20., 16.).unwrap();
+        assert!(drag.motion(900., 100.));
+        assert!(tab.resize_divider(drag, area, 20., 16.));
+        assert_eq!(tab.layout.tile(PaneId(1)).unwrap().width, 20.);
+        assert_eq!(tab.layout.tile(PaneId(2)).unwrap().width, 20.);
+        let mut drag = tab.grab_divider(255., 100., 20., 16.).unwrap();
+        assert!(drag.motion(154., 100.));
+        tab.relayout(PaneRect::new(0., 0., 409., 300.));
+        assert!(!tab.resize_divider(drag, area, 20., 16.));
+        assert!(tab.toggle_zoom());
+        assert!(tab.grab_divider(tab.layout.dividers[0].x, 100., 20., 16.).is_none());
     }
 
     #[test]

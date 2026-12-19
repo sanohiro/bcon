@@ -3442,6 +3442,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let has_split = tab_mgr.active_tab().pane_count() > 1;
         let can_swap = has_split && !tab_mgr.is_zoomed();
+        if pointer.divider.take_if(|drag| !can_swap || !drag.valid(&tab_mgr.active_tab().layout)).is_some() {
+            pointer.clicks = Default::default();
+            needs_redraw = true;
+        }
         if let Some((_, deadline)) = pending_swap.take_if(|(id, until)| {
             !can_swap || *id != tab_mgr.active_pane_id() || *until <= Instant::now()
                 || !restore.master || trial_until.is_some()
@@ -3975,7 +3979,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !pending_input.is_empty() {
                 // A hardware-only cursor move needs no terminal frame. Keep
                 // batching PTY bursts while the cursor moves independently.
-                cursor_only = !had_input && hw_cursor.is_some() && pointer.drag.is_none()
+                cursor_only = !had_input && hw_cursor.is_some() && pointer.drag.is_none() && pointer.divider.is_none()
                     && !term.mouse_mode_enabled() && url_menu.is_none() && !notification_panel_open
                     && pending_input.iter().all(|event| matches!(event,
                         input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
@@ -4120,6 +4124,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if raw.action == input::KeyAction::Press {
                         key_owners.remove(&raw.keycode);
                         search_keys.remove(&raw.keycode);
+                        if !input::is_modifier_keysym(raw.keysym) && pointer.divider.take().is_some() {
+                            pointer.clicks = Default::default();
+                            needs_redraw = true;
+                            if raw.keysym == xkbcommon::xkb::keysyms::KEY_Escape {
+                                evdev_kb.cancel_repeat();
+                                continue;
+                            }
+                        }
                     }
                     // Check for VT switch key combination (Ctrl+Alt+Fn)
                     // In KD_GRAPHICS mode, kernel doesn't see keypresses, so we must handle this
@@ -4897,6 +4909,40 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = false;
                     (mouse_x, mouse_y) = (x, y);
                 }
+                // A divider owns the pointer until release. Only the guide
+                // moves during the drag, avoiding PTY reflow on each sample.
+                if let Some(mut drag) = pointer.divider.take() {
+                    match mouse {
+                        input::MouseEvent::Cancel => {
+                            pointer.cancel(term);
+                            needs_redraw = true;
+                        }
+                        input::MouseEvent::ButtonRelease { button: input::MouseButton::Left, x, y } => {
+                            if drag.motion(*x as f32, *y as f32) { pointer.clicks = Default::default(); }
+                            if tab_mgr.active_tab_mut().resize_divider(drag, available_rect, cell_w, cell_h) {
+                                tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                                    pane.terminal.mark_all_dirty();
+                                }
+                            }
+                            needs_redraw = true;
+                            continue 'main_loop;
+                        }
+                        _ => {
+                            if let input::MouseEvent::Move { x, y } = mouse {
+                                if drag.motion(*x as f32, *y as f32) {
+                                    pointer.clicks = Default::default();
+                                    needs_redraw = true;
+                                }
+                            } else if matches!(mouse, input::MouseEvent::ButtonPress { .. }) {
+                                pointer.clicks = Default::default();
+                                drag.center_on_click = false;
+                            }
+                            pointer.divider = Some(drag);
+                        }
+                    }
+                    continue;
+                }
                 // Only a local selection press can continue a click sequence.
                 // Buttons consumed by a divider, tab, link or PTY interrupt it.
                 let previous_clicks = if matches!(mouse, input::MouseEvent::ButtonPress { .. }) {
@@ -4998,9 +5044,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // the pointer, while click alone changes keyboard focus.
                 let pane_at = |x: f64, y: f64| pane_hit_rects.iter()
                     .find(|(_, r)| r.contains(x as f32, y as f32));
-                if let input::MouseEvent::ButtonPress { x, y, .. } = mouse {
+                if let input::MouseEvent::ButtonPress { button, x, y, stream, time } = mouse {
                     if multi_pane_mouse && !captured {
-                        let Some(&(pid, _)) = pane_at(*x, *y) else { continue };
+                        let Some(&(pid, _)) = pane_at(*x, *y) else {
+                            if *button == input::MouseButton::Left {
+                                pointer.divider = tab_mgr.active_tab().grab_divider(*x as f32, *y as f32, cell_w, cell_h);
+                                if let Some(drag) = &mut pointer.divider {
+                                    pointer.clicks = previous_clicks;
+                                    pointer.clicks.press_divider(*stream, *time, drag);
+                                    needs_redraw = true;
+                                }
+                                term = tab_mgr.active_terminal_mut();
+                            }
+                            continue;
+                        };
                         if pid != current_active_pid {
                             tab_mgr.active_tab_mut().focus(pid);
                             redraw_for_focus_change(tab_mgr.active_tab_mut());
@@ -5507,9 +5564,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             } else {
                 tab.zoomed_pane.or_else(|| tab.pane_at(mouse_x as f32, mouse_y as f32))
             };
-            let shape = owner.and_then(|id| tab.panes.get(&id))
-                .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default();
-            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
+            use terminal::pointer_shape::PointerShape;
+            let divider = pointer.divider.as_ref().map(|drag| &drag.divider).or_else(|| {
+                if owner.is_some() || url_menu.is_some() || notification_panel_open || tab.zoomed_pane.is_some() {
+                    return None;
+                }
+                tab.layout.divider_at(mouse_x as f32, mouse_y as f32)
+            });
+            let shape = match divider.map(|d| d.direction) {
+                Some(pane::Direction::Horizontal) => PointerShape::EwResize,
+                Some(pane::Direction::Vertical) => PointerShape::NsResize,
+                None => owner.and_then(|id| tab.panes.get(&id))
+                    .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default(),
+            };
+            let physical_shape = shape.for_cursor_plane(display_config.rotation);
+            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != physical_shape && !cursor.set_shape(physical_shape)) {
                 hw_cursor = None;
                 needs_redraw = true;
             }
@@ -7657,6 +7726,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             unsafe { gl.enable(glow::BLEND); }
         }
         startup.mark("screen_blit");
+
+        if let Some(drag) = &pointer.divider {
+            let guide = drag.guide();
+            text_renderer.begin();
+            text_renderer.push_rect(guide.x, guide.y, guide.width, guide.height, UI_TAB_INDICATOR, &glyph_atlas);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
 
         // The inline composition and the candidate list must render the
         // same grapheme, including variation selectors and joiners.
