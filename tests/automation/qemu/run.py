@@ -478,7 +478,7 @@ class Guest:
             self.keys("ctrl+shift+v")
             self.words(name + "-bracket", "Bracket")
             self.keys("ctrl+shift+v")
-            expected = "a\rb\rc\rd\x1b[200~a\r\nb\nc\rd\x1b[201~"
+            expected = "a\rb\rc\rd   Z\x1b[200~a\r\nb\nc\rd   \x1b[201~"
         elif name == "drag-history":
             self.words(name, "row089")
             self.pointer(63, 738, "left")

@@ -93,6 +93,7 @@ scroll_on_input = false
 paste_on_middle_click = false
 ```
 
+- 通常の貼り付けと bracketed paste では、タブと改行以外の制御文字を空白に置き換えます。通常の貼り付けでは LF と CRLF を Enter に変換し、bracketed paste では改行をそのまま送ります。
 - `confirm_multiline_paste` の既定は `false` です。有効にすると、通常の貼り付けに CR または LF が含まれるとき、末尾の改行だけでも送信を保留します。同じペインで5秒以内に同じ内容をもう一度貼り付けると送信します。Esc で中止できます。初回から bracketed paste が有効な場合と、検索欄への貼り付けは対象外です。確認中にクリップボードの内容、前景プロセスグループ、bracketed paste モードが変わると再確認します。
 - `scroll_on_input` の既定は `true` です。`false` にすると、履歴を読んでいる間に入力や貼り付けをしても末尾に戻りません。入力はアプリに届きます。
 - `paste_on_middle_click` の既定は `true` です。無効にしてもアプリへのマウスイベント通知は維持されます。

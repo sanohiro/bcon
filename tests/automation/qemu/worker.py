@@ -50,7 +50,7 @@ def run(case, *, check_removal=False):
         try:
             tty.setraw(0)
             if case in ("paste-bytes", "paste-confirm"):
-                data = base64.b64encode(b"a\r\nb\nc\rd").decode()
+                data = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\x7fZ").decode()
                 display(f"\033]52;c;{data}\aPlain")
             elif case == "drag-history":
                 display("\033[?2004h" + "\r\n".join(f"row{i:03}" for i in range(90)))
@@ -60,7 +60,7 @@ def run(case, *, check_removal=False):
             data = bytearray()
             while select.select([0], [], [], 8)[0]:
                 data.extend(os.read(0, 4096))
-                if case in ("paste-bytes", "paste-confirm") and data == b"a\rb\rc\rd":
+                if case in ("paste-bytes", "paste-confirm") and data == b"a\rb\rc\rd   Z":
                     value = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\xc2\x9b").decode()
                     display(f"\033[?2004h\033]52;c;{value}\a\r\nBracket")
                 if case == "kitty-pad" and data.endswith(b"\033[13u"):

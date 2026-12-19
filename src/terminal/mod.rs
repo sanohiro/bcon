@@ -1155,17 +1155,27 @@ fn single_line_paste(text: &str) -> String {
 }
 
 fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
-    if bracketed {
-        // Prevent early termination of the bracket or SIGINT in the foreground job.
-        let mut paste = String::from("\x1b[200~");
-        paste.extend(text.chars().filter(|c| !matches!(c, '\x03' | '\x1b' | '\u{009b}')));
-        paste.push_str("\x1b[201~");
-        paste.into()
-    } else if text.contains('\n') {
-        text.replace("\r\n", "\n").replace('\n', "\r").into()
-    } else {
-        text.into()
+    // Preserve word boundaries without forwarding terminal controls to the PTY.
+    let replace = |ch: char| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t');
+    if !bracketed && !text.contains(|ch| ch == '\n' || replace(ch)) {
+        return text.into();
     }
+    let mut paste = String::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    if bracketed { paste.push_str("\x1b[200~"); }
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if !bracketed => {
+                chars.next_if_eq(&'\n');
+                paste.push('\r');
+            }
+            '\n' if !bracketed => paste.push('\r'),
+            _ if replace(ch) => paste.push(' '),
+            _ => paste.push(ch),
+        }
+    }
+    if bracketed { paste.push_str("\x1b[201~"); }
+    paste.into()
 }
 
 impl Terminal {
@@ -6683,7 +6693,13 @@ mod review_regression_tests {
     #[test]
     fn paste_byte_sequences() {
         assert_eq!(paste_payload("a\r\nb\nc\rd", false), "a\rb\rc\rd");
-        assert_eq!(paste_payload("a\r\nb\nc\x03\x1b\u{9b}", true), "\x1b[200~a\r\nb\nc\x1b[201~");
+        assert_eq!(paste_payload("a\r\nb\nc\x03\x1b\u{9b}", true), "\x1b[200~a\r\nb\nc   \x1b[201~");
+        for ch in ('\0'..='\u{9f}').filter(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+            let text = format!("日{ch}本\t語");
+            assert_eq!(paste_payload(&text, false), "日 本\t語");
+            assert_eq!(paste_payload(&text, true), "\x1b[200~日 本\t語\x1b[201~");
+        }
+        assert!(matches!(paste_payload("plain\t日本", false), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
