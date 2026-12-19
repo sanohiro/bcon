@@ -326,12 +326,14 @@ sudo chvt 2""")
     print("PASS", case, flush=True)
 
 
-def pointer_checks(guest, password, tabs_only=False):
+def pointer_checks(guest, password, case):
     """Check real libinput end events, including unplug before finger lift."""
     from console_sleep import suspend
     sh = guest.shell
-    if tabs_only:
+    if case == "tabs":
         sh("touch long_titles")
+    elif case == "routing":
+        sh("mkdir -p .config/bcon; printf '[mouse]\nhide_when_typing = true\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
@@ -342,13 +344,14 @@ if [[ $(tty) == /dev/tty2 ]]; then
 fi
 printf '\033[?25l\033[?1002h\033[?1006h\033[2J\033[HPOINTER'
 stty raw -echo
+if [[ -e routing ]]; then printf '\033[?1003h'; exec 3>>events.$$; else exec 3>>events; fi
 if [[ -e long_titles ]]; then printf '\033]2;abcdefghijklmnopqrstuvwxyz1234567890\a'; fi
 echo $$ >>pids
 while IFS= read -rsn1 k; do
     if [[ $k == p ]]; then printf '\033[?1016h'; continue; fi
     if [[ $k == c ]]; then printf '\033[?1016l'; continue; fi
     if [[ $k == z ]]; then printf '\033[?1002l'; continue; fi
-    if [[ $k == a ]]; then echo "$$ $(stty size)" >>state; else printf %s "$k" >>events; fi
+    if [[ $k == a ]]; then echo "$$ $(stty size)" >>state; else printf %s "$k" >&3; fi
 done
 EOF
 cp .bash_profile .bashrc
@@ -368,7 +371,48 @@ sudo chvt 2""")
         wait_for("focused PTY and dimensions", lambda: sh("cat state").strip(), 6)
         return tuple(map(int, sh("cat state").split()))
 
-    if tabs_only:
+    if case == "routing":
+        # Send no absolute motion with the wheel. Motion would also unhide
+        # the cursor and mask failures on a stationary mouse.
+        box = (290, 240, 310, 260)
+        guest.pointer(300, 250)
+        guest.expect("shown", lambda im: im.crop(box).getextrema()[0][1] > 200)
+        left = state()[0]
+        guest.expect("typing", lambda im: im.crop(box).getextrema()[0][1] < 50)
+        for down in (True, False):
+            guest.qmp("input-send-event", events=[{"type": "btn", "data": {
+                "button": "wheel-up", "down": down}}])
+        wait_for("wheel report", lambda: "<64;" in sh(f"cat events.{left}"), 5)
+        guest.expect("wheel", lambda im: im.crop(box).getextrema()[0][1] > 200)
+        print("PASS stationary wheel after typing", flush=True)
+
+        guest.key("ctrl", "shift", "ret")
+        wait_for("split", lambda: int(sh("wc -l <pids")) == 2, 6)
+        right = state()[0]
+        assert right != left
+        guest.pointer(950, 180)
+        sh(f": >events.{left}; : >events.{right}")
+        guest.pointer(150, 160)
+        guest.pointer(250, 160)
+        reports = sh(f"cat events.{left}")
+        cols = list(map(int, re.findall(r'\x1b\[<35;(\d+);\d+M', reports)))
+        assert len(cols) >= 2 and 1 < cols[0] < cols[-1], repr(reports)
+        assert not sh(f"cat events.{right}") and state()[0] == right
+        print("PASS hover follows the pane under the pointer without taking focus", flush=True)
+        sh(f": >events.{left}; : >events.{right}")
+        for down in (True, False):
+            guest.pointer(640, 160, "left", down)
+        assert not sh(f"cat events.{left} events.{right}"), "divider leaked to a PTY"
+        guest.pointer(880, 200, "left")
+        guest.pointer(150, 160)
+        guest.pointer(150, 160, "left", False)
+        assert not sh(f"cat events.{left}")
+        reports = sh(f"cat events.{right}")
+        assert "<32;1;" in reports and reports.endswith("m"), repr(reports)
+        print("PASS drag remains in the original pane", flush=True)
+        return
+
+    if case == "tabs":
         w, h = guest.frame().size
         count = w // 200 + 2
         for i in range(2, count + 1):
@@ -516,7 +560,7 @@ sudo chvt 2""")
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["fallback", "oom", "soak", "auth", "shared-auth", "getty", "logind", "limits", "gpu", "pointer", "tabs", "cursor"])
+    parser.add_argument("case", choices=["fallback", "oom", "soak", "auth", "shared-auth", "getty", "logind", "limits", "gpu", "pointer", "routing", "tabs", "cursor"])
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--interval", type=float, default=0)
     args = parser.parse_args()
@@ -536,8 +580,8 @@ def main():
             if fault:
                 guest.shell("sudo install -m755 /dev/stdin /usr/local/bin/bcon", fault)
             rootless(guest, password, args.case)
-        elif args.case in ("pointer", "tabs"):
-            pointer_checks(guest, password, args.case == "tabs")
+        elif args.case in ("pointer", "routing", "tabs"):
+            pointer_checks(guest, password, args.case)
         elif args.case == "soak":
             try:
                 soak(guest, password, args.cycles, args.interval)

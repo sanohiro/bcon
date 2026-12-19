@@ -4826,6 +4826,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let destination = match mouse {
                     input::MouseEvent::Move { x, y } if !more_motion => Some((*x, *y)),
                     input::MouseEvent::ButtonPress { x, y, .. } if mouse_hidden => Some((*x, *y)),
+                    // A zero axis event only ends a finger scroll.
+                    input::MouseEvent::Scroll { x, y, notches, .. }
+                        if mouse_hidden && *notches != 0.0 => Some((*x, *y)),
                     _ => None,
                 };
                 if let Some((x, y)) = destination {
@@ -4932,20 +4935,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                // Multi-pane: switch focus on click in a different pane
+                // The divider belongs to neither pane. Hover and wheel follow
+                // the pointer, while click alone changes keyboard focus.
+                let pane_at = |x: f64, y: f64| pane_hit_rects.iter()
+                    .find(|(_, r)| r.contains(x as f32, y as f32));
                 if let input::MouseEvent::ButtonPress { x, y, .. } = mouse {
                     if multi_pane_mouse {
-                        let clicked = pane_hit_rects.iter()
-                            .find(|(_, r)| r.contains(*x as f32, *y as f32))
-                            .map(|(id, _)| *id);
-                        if let Some(pid) = clicked {
-                            if pid != current_active_pid {
-                                let _ = term;
-                                tab_mgr.active_tab_mut().focus(pid);
-                                redraw_for_focus_change(tab_mgr.active_tab_mut());
-                                needs_redraw = true;
-                                continue 'main_loop;
-                            }
+                        let Some(&(pid, _)) = pane_at(*x, *y) else { continue };
+                        if pid != current_active_pid {
+                            tab_mgr.active_tab_mut().focus(pid);
+                            redraw_for_focus_change(tab_mgr.active_tab_mut());
+                            needs_redraw = true;
+                            continue 'main_loop;
                         }
                     }
                 }
@@ -5045,13 +5046,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw |= !report_to_app && *button == input::MouseButton::Left;
                     }
                     input::MouseEvent::Move { x, y } => {
-                        // Account for terminal margin when converting to cell coordinates
-                        let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
-                        let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
-
                         // A local selection drag (including Shift-forced) takes
                         // precedence over reporting motion to the app.
                         if let Some(drag) = &mut pointer.drag {
+                            let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
+                            let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
                             // A horizontal selection in the first/last row must not
                             // scroll. Arm only in the outer quarter of a cell.
                             let y = *y - mouse_offset_y;
@@ -5065,17 +5064,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 drag.motion(row.min(last_row), col.min(last_col), inside, now);
                                 needs_redraw |= drag.update(term, now);
                             }
-                        } else if term.mouse_mode_enabled() && pointer.forced_local == 0 {
-                            // Send move event if mouse mode is enabled
-                            let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
-                            pointer.position = (col.min(last_col), row.min(last_row), pixel_coords);
-                            let _ = term.send_mouse_move(
-                                col.min(last_col),
-                                row.min(last_row),
-                                pointer.held.last().map(|b| *b as u8),
-                                mouse_mods.bits(),
-                                pixel_coords,
-                            );
+                        } else if pointer.forced_local == 0 {
+                            let report = |target: &terminal::Terminal, ox: f64, oy: f64| {
+                                let col = (((*x - ox).max(0.0) / cell_w as f64) as usize)
+                                    .min(target.grid.cols().saturating_sub(1));
+                                let row = (((*y - oy).max(0.0) / cell_h as f64) as usize)
+                                    .min(target.grid.rows().saturating_sub(1));
+                                let pixels = sgr_pixel_coords(target, *x, *y, ox, oy);
+                                let _ = target.send_mouse_move(col, row,
+                                    pointer.held.last().map(|b| *b as u8), mouse_mods.bits(), pixels);
+                                (col, row, pixels)
+                            };
+                            if multi_pane_mouse && pointer.held.is_empty() {
+                                let Some((pid, rect)) = pane_at(*x, *y) else { continue };
+                                let target = &tab_mgr.active_tab().panes[pid].terminal;
+                                if target.mouse_mode_enabled() {
+                                    report(target, rect.x as f64, rect.y as f64);
+                                }
+                                term = tab_mgr.active_terminal_mut();
+                            } else if term.mouse_mode_enabled() {
+                                pointer.position = report(term, mouse_offset_x, mouse_offset_y);
+                            }
                         }
                     }
                     input::MouseEvent::ButtonRelease { button, x, y } => {
@@ -5134,8 +5143,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     input::MouseEvent::Scroll { axis, finger, lines, notches, x, y, stream } => {
                         let (mouse_offset_x, mouse_offset_y, target) = if multi_pane_mouse {
-                            let Some((pid, rect)) = pane_hit_rects.iter()
-                                .find(|(_, r)| r.contains(*x as f32, *y as f32)) else { continue };
+                            let Some((pid, rect)) = pane_at(*x, *y) else { continue };
                             term = &mut tab_mgr.active_tab_mut().panes.get_mut(pid).unwrap().terminal;
                             (rect.x as f64, rect.y as f64, *pid)
                         } else { (mouse_offset_x, mouse_offset_y, current_active_pid) };
