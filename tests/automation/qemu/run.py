@@ -281,8 +281,48 @@ class Guest:
                         and divider(im, 632, 65, 695))
 
             self.expect(name, preview)
-            self.keys("j j j j")
-            self.expect("yazi-last", lambda im: preview(im, True))
+            def image_counts():
+                log = self.shell("grep -E 'image decode complete|Image texture uploaded' bcon.log || true")
+                return {key: log.count(label) for key, label in (
+                    ("sixel_decodes", "Sixel image decode complete"),
+                    ("kitty_decodes", "Kitty image decode complete"),
+                    ("texture_uploads", "Image texture uploaded"))}
+
+            before = image_counts()
+            highlight = self.frame().getpixel((500, 38))
+            # Keep observations, not full screenshots, while waiting for
+            # the fifth row and the matching image to appear together.
+            samples = []
+            for step in range(4):
+                sent = time.monotonic()
+                self.qmp("send-key", keys=[{"type": "qcode", "data": "j"}],
+                         **{"hold-time": 15})
+                while True:
+                    time.sleep(0.01)
+                    im = self.frame()
+                    now = time.monotonic()
+                    selected = im.getpixel((500, 118)) == highlight
+                    blank = im.crop((638, 48, 734, 76)).convert("L").getextrema()[1] < 40
+                    samples.append((now, selected and blank, selected and preview(im)))
+                    if step < 3 and now - sent >= 0.04:
+                        break
+                    if step == 3 and selected and preview(im, True):
+                        break
+                    if now - sent > 8:
+                        im.save(self.artifacts / "yazi-stalled.png")
+                        raise TimeoutError("reverse.png after rapid navigation")
+            im.save(self.artifacts / "yazi-last.png")
+            # Attribute each sampled blank to the interval until the next
+            # capture. Text previews on intermediate rows are intentional.
+            blank_time = sum(end - start for (start, blank, _), (end, _, _)
+                             in zip(samples, samples[1:]) if blank)
+            report = dict(last_key_ms=round((now - sent) * 1000, 1),
+                          samples=len(samples),
+                          blank_on_last_ms=round(blank_time * 1000, 1),
+                          old_on_last=sum(old for _, _, old in samples))
+            report.update({k: n - before[k] for k, n in image_counts().items()})
+            (self.artifacts / "yazi-rapid.json").write_text(json.dumps(report) + "\n")
+            print("Yazi rapid navigation", report, flush=True)
             self.keys("k")
             self.expect("yazi-text", lambda im: self.font.find(im, "preview") == (63, 1)
                         and im.crop((638, 48, 734, 76)).convert("L").getextrema()[1] < 40)

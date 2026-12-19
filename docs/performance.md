@@ -6,6 +6,96 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Repeated output and image updates
+
+We compared optimized builds against `90848ea` in fresh 1024×768 KVM
+guests with llvmpipe. Each [probe](../tests/automation/README.md) sent
+100 groups and waited for a status reply after each group. The cursor
+was hidden. The flip count includes another 100 ms after the final reply.
+
+| Workload | Flips before | Flips after | Exchange before (ms) | Exchange after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Clear a blank line and erase 12 cells | 53 | 0 | 32.76 | 4.80 |
+| Rewrite the same status and return to column one | 49 | 0 | 16.35 | 5.79 |
+
+A literal overwrite must match the glyph, width and rendition. The
+terminal checks final cursor motion at the end of each PTY batch.
+Synchronized updates keep their own frame boundaries. Erases preserve
+background, prompt, wrap and image handling. A changed background
+still repaints the line.
+
+### Image copies and uploads
+
+Kitty composition reads disjoint rows directly and uses slice copies
+for overwrite mode. A 1920×1080 RGBA overwrite avoids an 8,294,400-byte
+scratch buffer. A local optimized Rust loop compared staging and copying
+each row against copying directly. Median time per overwrite across
+11 alternating batches dropped from 39.2 to 17.1 µs at 640×360 and
+from 517 to 159 µs at 1920×1080. This measures CPU copies alone.
+
+Editing an existing frame reuses its canvas. Appending a frame still
+preserves the base. A cached texture can accept a rectangle only when
+its revision and frame match the predecessor of that edit. Skipped
+edits, replacement textures and unsupported row strides fall back to
+a full upload. In the Kitty guest case the 20×12 patch covers 960
+of 9,600 RGBA bytes. The test checks every output pixel, allowing
+for linear filtering at the edges. The two image passes share stable
+Z order until placement synchronization or resize.
+
+We also ran `--only click --cycles 3` twice per build, reversing build
+order for the second pair. The final build with the ES 2 fallback was
+then measured for six cycles. Each cycle includes 100 button presses
+and verifies matching releases while the guest scrolls about 3,780
+lines per second. Percentiles below pool the individual samples.
+
+| Build | Clicks | Median (ms) | p95 (ms) | p99 (ms) | Above 17 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `90848ea` | 600 | 13.48 | 15.34 | 19.70 | 27 |
+| First optimized build | 600 | 13.27 | 18.74 | 20.04 | 39 |
+| Final build | 600 | 13.29 | 18.85 | 19.38 | 42 |
+
+The final build had no samples between 16 and 18 ms. Its first three
+cycles had p95 values of 19.06, 18.85 and 19.27 ms. The next three
+measured 13.82, 14.33 and 13.78 ms in the same guest. A small change
+in the share of slower samples moves the 95th percentile between
+these groups.
+
+We recorded every QMP capture time in another 100-click run per
+binary. The baseline needed three captures for seven clicks and
+the final binary needed three for three clicks. All remaining clicks
+took two captures. Only the three-capture samples exceeded 17 ms.
+On the final binary their median second and third captures finished
+at 13.84 and 20.05 ms. This explains the size of the step in the
+reported latency. It does not identify why the marker missed the
+second capture or separate guest delays from host scheduling.
+We kept the input scheduler unchanged. Compare `click_capture_counts`
+with `click_latency_ms` in future runs and check hardware separately.
+
+### Rapid Yazi navigation
+
+The debug KVM test presses j four times about 40 ms apart. It waits
+for both the highlight on `reverse.png` and the reversed color bars.
+Two runs observed 48.6 and 48.7 ms from the last key to that capture.
+Once the final row was selected, the preview area was blank for an
+estimated 31.6 and 31.9 ms. Each blank observation counts until the
+next sample. No sample showed the first image on the last selection.
+
+The focused run logged one Sixel decode and one texture upload between
+the initial and final images. There was no duplicate transfer to drop
+in this sequence. The guest log placed the upload 2 ms after the final
+decode message. Sampling includes application work, guest presentation
+and host screen capture. It cannot isolate physical display latency.
+The runner records these observations in `yazi-rapid.json`.
+
+### Input under load
+
+In a single mixed run, median key, typing under load and click delays
+went from 11.88/13.51/13.35 to 12.16/13.63/13.46 ms. Click p95 was
+14.18/14.07 ms at 3,781/3,778 lines per second. The listing took
+55.32/55.94 ms and the ASCII flood took 2.47/2.52 ms. RSS after the
+flood was 153,072/150,376 KiB. These small differences do not establish
+a general throughput or latency improvement.
+
 ## Image work, software rendering and IME updates
 
 ### Image lifetime and redraws

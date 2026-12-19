@@ -335,7 +335,7 @@ def check_key_frames(log, presses):
     return frames
 
 
-def latency(g, name, profile=None):
+def latency(g, name, profile=None, *, captures=None):
     if profile is not None:
         offset = int(g.shell("stat -c %s bcon.log"))
     if name == "click":
@@ -354,9 +354,11 @@ def latency(g, name, profile=None):
             ])
         else:
             g.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 30})
+        attempts = 0
         while True:
             frame = g.frame()
             elapsed = time.perf_counter() - start
+            attempts += 1
             if has_color(frame, target, 1000):
                 break
             if elapsed > 5:
@@ -371,6 +373,8 @@ def latency(g, name, profile=None):
             if rgb in ((255, 0, 0), (0, 0, 255)) and rgb not in previews:
                 previews.add(rgb)
                 frame.save(g.artifacts / f"{name}-{len(previews)}.png")
+        if captures is not None:
+            captures.append(attempts)
         samples.append(round(1000 * elapsed, 2))
         time.sleep(0.07)
     frame.save(g.artifacts / f"{name}.png")
@@ -664,7 +668,11 @@ def exercise(g, name, layout, result):
                 ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
         elif name in ("latency", "typing", "click", "preview", "kittyload"):
             profile = result if name in ("latency", "kittyload", "preview") and result.get("key_timing") else None
-            samples = latency(g, name, profile)
+            # One more screen capture can move a sample across the p95 boundary.
+            captures = [] if name == "click" else None
+            samples = latency(g, name, profile, captures=captures)
+            if captures is not None:
+                result["click_capture_counts"] = captures
             prefix = "" if name == "latency" else name + "_"
             result[prefix + "latency_ms"] = samples
             result[prefix + "median_ms"] = round(statistics.median(samples), 2)

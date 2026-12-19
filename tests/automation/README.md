@@ -344,9 +344,9 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `kitty-shm` | Run the login probe, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
-| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts and a 20×12 update inside an existing 60×40 frame. |
 | `fetch-kitty` (opt-in) | Run `tests/automation/qemu/test --only fetch-kitty` to check the PNG logo and adjacent Debian text after Fastfetch queries the cursor position. |
-| `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
+| `yazi` | Inspect the preview divider, press j four times in quick succession and require both the fifth selection and its reversed image. Record the sampled blank duration, stale previews, decodes, texture uploads and time from the last key in `yazi-rapid.json`. Move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
 | `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, check the dividers, run commands in both sides of a split and close the right pane. |
 | `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions, their seam and the empty margins. |
 | `casty` | Click an input on a local page, submit a form, verify the HTTP request, go back and forward and check the displayed page colors. |
@@ -678,8 +678,10 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   transfer pass reuses a single 1×1 image across all 100 requests.
   The remaining passes check a failed put (`missing`), edits and copies
   to an inactive frame (`animation`) and status requests with 128
-  virtual placements (`registry`). Setup and cleanup are outside the
-  measurement window. All eight frame counts must be zero.
+  virtual placements (`registry`). Two more passes clear an already empty
+  line with EL and ECH (`erase`) and rewrite the same status followed by
+  carriage return (`repeat`). Setup and cleanup are outside the measurement
+  window. All ten frame counts must be zero.
   Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.
@@ -909,6 +911,9 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   the achieved rows per second alongside each timing. The mouse test
   measures left button press to visible response. It requires a matching
   SGR release before the next press. Both tests record 100 samples.
+  Each entry in `click_capture_counts` counts screen reads up to and
+  including the first matching image for the corresponding entry in
+  `click_latency_ms`. These reads can sample the same guest frame.
 - `scroll` counts distinct frame markers captured during 120 updates paced
   at 60 Hz, four new lines per update. This is a lower bound on observed
   updates. `flood` reports the median of three 10,000-line bursts of 70 ASCII
