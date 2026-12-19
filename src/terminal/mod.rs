@@ -3481,6 +3481,12 @@ impl Terminal {
         if self.grid.modes.mouse_mode == grid::MouseMode::None {
             return Ok(());
         }
+        let button = if self.grid.modes.mouse_mode == grid::MouseMode::X10 {
+            // X10 has neither modifier bits nor wheel/extended buttons.
+            let code = button & !0x1c;
+            if code > 2 { return Ok(()); }
+            code
+        } else { button };
         self.grid.last_motion_report.set(None);
         self.send_mouse_event(button, col, row, pixel_coords, true)
     }
@@ -3497,6 +3503,7 @@ impl Terminal {
         if self.grid.modes.mouse_mode == grid::MouseMode::None {
             return Ok(());
         }
+        if self.grid.modes.mouse_mode == grid::MouseMode::X10 { return Ok(()); }
         self.grid.last_motion_report.set(None);
 
         if self.grid.modes.mouse_sgr || self.grid.modes.mouse_sgr_pixels {
@@ -6879,6 +6886,22 @@ mod review_regression_tests {
         assert_eq!(t.scroll_offset, 0);
         assert_eq!(t.grid.cell(0, 0).ch(), '3');
         assert_eq!(t.grid.cell(2, 0).ch(), '5');
+    }
+
+    #[test]
+    fn x10_tracking_is_distinct_from_normal_and_drag_tracking() {
+        let mut t = term(10, 4, b"\x1b[?1003;1006h");
+        t.grid.output_changed = false;
+        for mode in [9, 1000, 1002, 1003, 9] {
+            feed(&mut t, format!("\x1b[?{mode}h").as_bytes());
+            for m in [9, 1000, 1002, 1003] {
+                assert_eq!(t.grid.is_mode_set(m), Some(m == mode));
+            }
+            assert_eq!(t.grid.is_mode_set(1006), Some(true));
+        }
+        feed(&mut t, b"\x1b[?9l");
+        assert!(!t.mouse_mode_enabled());
+        assert!(!t.grid.output_changed);
     }
 
     #[test]

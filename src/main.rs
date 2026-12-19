@@ -5228,7 +5228,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 col.min(last_col),
                                 row.min(last_row),
                                 pixel_coords,
-                            ).is_ok() {
+                            ).is_ok() && term.grid.modes.mouse_mode != terminal::grid::MouseMode::X10 {
                                 pointer.held.retain(|held| held != button);
                                 pointer.held.push(*button);
                             }

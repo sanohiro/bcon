@@ -553,11 +553,15 @@ class Guest:
             self.shell("sudo modprobe uinput && sudo python3 touchpad.py tap")
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
             self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+shift+p")
+            self.words("x10", "Xclick")
+            for button in ("right", "wheel-up"):
+                self.pointer(103, 98, button)
+                self.pointer(103, 98, button, False)
             expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M"
                         "\033[<16;10;5M\033[<16;10;5m\033[<10;10;5M\033[<10;10;5m\033[<80;10;5M"
                         "\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
-                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10")
+                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10\033[<2;10;5M")
         elif name == "ime-timeout":
             # Stop the guest daemon only after both input contexts are ready.
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))

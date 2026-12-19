@@ -149,11 +149,13 @@ def run(case, *, check_removal=False):
             data = bytearray()
             while not data.endswith(b"\r"):
                 data.extend(os.read(0, 256))
+                if case == "events" and data.endswith(b"\x10"):
+                    display("\033[?9h\033[2;1HXclick")
                 if case in ("split-drag", "receiver") and data.endswith((b"a", b"b")):
                     Path(case + ".focused").touch()
             Path(case + ".received").write_bytes(data[:-1])
         finally:
-            display("\033[?1006l\033[?1000l")
+            display("\033[?9l\033[?1006l\033[?1000l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
     elif case == "sized-text":

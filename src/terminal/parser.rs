@@ -1002,10 +1002,11 @@ impl<'a> Performer<'a> {
             }
 
             // === Mouse Tracking (mutually exclusive) ===
-            1000 | 1002 | 1003 => {
+            9 | 1000 | 1002 | 1003 => {
                 use super::grid::MouseMode;
                 let requested = match mode {
-                        1000 => MouseMode::X10,         // X10 compatibility (button press only)
+                        9 => MouseMode::X10,
+                        1000 => MouseMode::Normal,
                         1002 => MouseMode::ButtonEvent, // Report button press/release/motion with button
                         1003 => MouseMode::AnyEvent,    // Report all motion events
                         _ => unreachable!(),

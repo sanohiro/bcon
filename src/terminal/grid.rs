@@ -1134,7 +1134,7 @@ pub struct TerminalModes {
     pub delete_sends_del: bool,
     /// Bracketed paste mode (?2004)
     pub bracketed_paste: bool,
-    /// Mouse mode (?1000=X10, ?1002=button, ?1003=all events)
+    /// Mouse mode (?9=X10, ?1000=normal, ?1002=button, ?1003=all events)
     pub mouse_mode: MouseMode,
     /// SGR mouse mode (?1006) - extended coordinate format
     pub mouse_sgr: bool,
@@ -1427,8 +1427,10 @@ pub enum MouseMode {
     /// Mouse tracking disabled
     #[default]
     None,
-    /// X10 mode (?1000) - button press only
+    /// X10 mode (?9) - primary button presses only
     X10,
+    /// Normal tracking (?1000) - presses and releases
+    Normal,
     /// Button event mode (?1002) - press/release/drag
     ButtonEvent,
     /// Any event mode (?1003) - includes movement
@@ -3811,7 +3813,8 @@ impl Grid {
             8 => Some(self.modes.auto_repeat),
             1037 => Some(self.modes.delete_sends_del),
             25 => Some(self.modes.cursor_visible),
-            1000 => Some(self.modes.mouse_mode == MouseMode::X10),
+            9 => Some(self.modes.mouse_mode == MouseMode::X10),
+            1000 => Some(self.modes.mouse_mode == MouseMode::Normal),
             1002 => Some(self.modes.mouse_mode == MouseMode::ButtonEvent),
             1003 => Some(self.modes.mouse_mode == MouseMode::AnyEvent),
             1004 => Some(self.modes.send_focus_events),
