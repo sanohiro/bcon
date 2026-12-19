@@ -6,6 +6,7 @@
 pub mod layout;
 pub mod split_tree;
 pub mod tab;
+pub mod tab_bar;
 
 use crate::terminal::Terminal;
 

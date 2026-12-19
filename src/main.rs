@@ -2720,7 +2720,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Track previous overlay state to force full FBO clear when overlays disappear
     let mut pane_hit_rects = Vec::new();
-    let mut tab_hit_rects = Vec::new();
+    let mut tab_bar = pane::tab_bar::TabBar::default();
     let mut previous_layout = Vec::new();
     let mut edit_history = None;
     // Allocate lazily and cap the automatic RGBA8 cache at 8 MiB.
@@ -2890,17 +2890,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pending_input.retain(|event| !matches!(event,
                 input::evdev::InputEvent::Mouse(input::MouseEvent::Gesture(..))));
             mouse_pane = Some(current_active_pid);
-        }
-        tab_hit_rects.clear();
-        if tab_bar_visible {
-            let mut x = 0.0;
-            for (i, tab) in tab_mgr.tabs.iter().enumerate() {
-                let digits = (i + 1).ilog10() as usize + 1;
-                let title_len = if tab.title.is_empty() { 4 + digits } else { tab.title.chars().count() };
-                let width = ((digits + 1 + title_len + 4) as f32 * cell_w).min(200.0);
-                tab_hit_rects.push((i, x, x + width));
-                x += width + 1.0;
-            }
         }
 
         // Borrow the active terminal for this iteration.
@@ -4913,13 +4902,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Tab bar click: switch tab
                 if let input::MouseEvent::ButtonPress { button, x, y, .. } = mouse {
-                    if *button == input::MouseButton::Left && !tab_hit_rects.is_empty() {
+                    if *button == input::MouseButton::Left && tab_bar_visible {
                         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
                         if *y as f32 >= tab_bar_y {
-                            if let Some(idx) = tab_hit_rects.iter()
-                                .find(|(_, xs, xe)| (*x as f32) >= *xs && (*x as f32) < *xe)
-                                .map(|(i, _, _)| *i)
-                            {
+                            if let Some(idx) = tab_bar.hit(*x as f32) {
                                 // Drop term borrow before accessing tab_mgr
                                 let _ = term;
                                 needs_redraw |= tab_mgr.select_tab(idx);
@@ -5319,14 +5305,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         });
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none() && !display_paused);
         if visible_changed { startup.mark("pty_change"); }
-        // Update tab title from active pane's window title (OSC 0/2)
-        for tab in &mut tab_mgr.tabs {
-            let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
-            if tab.title != title {
-                tab.title = title.to_owned();
-                needs_redraw |= tab_bar_visible;
-            }
-        }
+        needs_redraw |= tab_bar.update(&tab_mgr, screen_w, cell_w);
         let same_pane = tab_mgr.active_pane_id() == current_active_pid;
         let term = tab_mgr.active_terminal_mut();
 
@@ -5840,28 +5819,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             Vec::new()
         };
-        // Capture tab bar info (title, is_active, x_start, x_end) when 2+ tabs
-        // Each tab width is content-based (text width + padding), max 200px
-        let tab_bar_info: Vec<(String, bool, f32, f32)> = if tab_mgr.tab_count() > 1 {
-            let pad = cell_w * 2.0; // padding on each side
-            let sep_w = 1.0_f32; // separator width
-            let mut x = 0.0_f32;
-            tab_mgr.tabs.iter().enumerate().map(|(i, tab)| {
-                let label = if tab.title.is_empty() {
-                    format!("{}:Tab {}", i + 1, i + 1)
-                } else {
-                    format!("{}:{}", i + 1, tab.title)
-                };
-                let text_w = label.chars().count() as f32 * cell_w;
-                let tab_w = (text_w + pad * 2.0).min(200.0);
-                let x_start = x;
-                let x_end = x + tab_w;
-                x = x_end + sep_w;
-                (label, i == tab_mgr.active_tab, x_start, x_end)
-            }).collect()
-        } else {
-            Vec::new()
-        };
+        let tab_bar_info = &tab_bar.items;
         frame_layout.clear();
         let tab = tab_mgr.active_tab();
         for pane in tab.panes.values() {
@@ -8250,7 +8208,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Pass 2: Rounded tab backgrounds via UiRenderer (SDF shader)
             ui_renderer.begin();
-            for (_, is_active, x_start, x_end) in &tab_bar_info {
+            for (_, is_active, x_start, x_end) in tab_bar_info {
                 if *is_active {
                     let tab_w = x_end - x_start;
                     ui_renderer.push_rounded_rect(
@@ -8264,7 +8222,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Pass 3: Active indicator line + text labels
             text_renderer.begin();
-            for (_, is_active, x_start, x_end) in &tab_bar_info {
+            for (_, is_active, x_start, x_end) in tab_bar_info {
                 if *is_active {
                     let tab_w = x_end - x_start;
                     text_renderer.push_rect(
@@ -8277,8 +8235,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Text labels with per-character background (LCD renderer handles bg natively)
             let ascent = glyph_atlas.ascent;
             let text_baseline_y = tab_bar_y + (tab_bar_h + ascent) * 0.5;
-            for (label, is_active, x_start, x_end) in &tab_bar_info {
-                let tab_w = x_end - x_start;
+            for (display_title, is_active, x_start, _) in tab_bar_info {
                 let fg = if *is_active {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
@@ -8289,20 +8246,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     rgb(tab_bar_bg)
                 };
-                let pad = cell_w;
-                let max_chars = ((tab_w - pad * 2.0) / cell_w).floor().max(0.0) as usize;
-                // Cut by display width: wide (CJK) glyphs advance two cells.
-                let mut used = 0;
-                let display_title: String = label.chars().take_while(|&ch| {
-                    used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                    used <= max_chars
-                }).collect();
-                let text_x = x_start + pad;
+                let text_x = x_start + cell_w;
                 for ch in display_title.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
                 text_renderer.push_text_with_bg(
-                    &display_title, text_x, text_baseline_y.round(),
+                    display_title, text_x, text_baseline_y.round(),
                     fg, char_bg, &glyph_atlas,
                 );
             }

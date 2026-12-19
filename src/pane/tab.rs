@@ -14,7 +14,6 @@ pub struct Tab {
     pub active_pane: PaneId,
     focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
-    pub title: String,
 }
 
 impl Tab {
@@ -29,7 +28,6 @@ impl Tab {
             active_pane: pane_id,
             focus_serial: 0,
             zoomed_pane: None,
-            title: String::new(),
         }
     }
 
