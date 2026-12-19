@@ -1444,6 +1444,7 @@ pub struct KeyboardConfig {
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
     pub delete_sends_del: bool,
+    pub linefeed_newline: bool,
     /// modifyOtherKeys level (0=off, 1=most, 2=all)
     pub modify_other_keys: u8,
     /// Kitty keyboard protocol flags
@@ -1571,6 +1572,12 @@ pub fn keysym_to_bytes_with_mods(
         {
             return format!("\x1b[27;{mod_code};{code}~").into_bytes();
         }
+    }
+
+    // LNM affects legacy Return only. Negotiated reports above already
+    // encode the key, including a distinct keypad Enter when requested.
+    if config.linefeed_newline && matches!(raw, keysyms::KEY_Return | keysyms::KEY_KP_Enter) {
+        return if alt && !ctrl { b"\x1b\r\n".to_vec() } else { b"\r\n".to_vec() };
     }
 
     // Shift+Tab is back-tab (CBT) in xterm.
@@ -1979,6 +1986,26 @@ mod kitty_encoding_tests {
             kitty_flags: 1, // disambiguate escape codes
             ..KeyboardConfig::default()
         }
+    }
+
+    #[test]
+    fn newline_mode_only_expands_legacy_return() {
+        let send = |sym, alt, cfg| {
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), "", false, alt, false, &cfg)
+        };
+        let on = KeyboardConfig { linefeed_newline: true, ..Default::default() };
+        for key in [keysyms::KEY_Return, keysyms::KEY_KP_Enter] {
+            assert_eq!(send(key, false, Default::default()), b"\r");
+            assert_eq!(send(key, false, on), b"\r\n");
+            assert_eq!(send(key, true, on), b"\x1b\r\n");
+            assert_eq!(send(key, false, KeyboardConfig { key_action: KeyAction::Repeat, ..on }), b"\r\n");
+            assert!(send(key, false, KeyboardConfig { key_action: KeyAction::Release, ..on }).is_empty());
+        }
+        let kitty = KeyboardConfig { kitty_flags: 8, ..on };
+        assert_eq!(send(keysyms::KEY_Return, false, kitty), b"\x1b[13u");
+        assert_eq!(send(keysyms::KEY_KP_Enter, false, kitty), b"\x1b[57414u");
+        let modified = KeyboardConfig { modify_other_keys: 2, ..on };
+        assert_eq!(send(keysyms::KEY_Return, true, modified), b"\x1b[27;3;13~");
     }
 
     #[test]

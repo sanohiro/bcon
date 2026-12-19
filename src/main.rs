@@ -1251,6 +1251,7 @@ fn write_key(
         mods_super,
         application_cursor_keys: term.grid.modes.application_cursor_keys,
         delete_sends_del: term.grid.modes.delete_sends_del,
+        linefeed_newline: term.grid.modes.linefeed_newline,
         modify_other_keys: term.grid.keyboard.modify_other_keys,
         kitty_flags: term.grid.keyboard.kitty_flags,
         key_action: action,

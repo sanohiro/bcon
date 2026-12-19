@@ -506,7 +506,7 @@ class Guest:
                 self.words(label, label)
                 self.qmp("send-key", keys=[{"type": "qcode", "data": "a"}], **{"hold-time": 800})
                 time.sleep(1)
-                self.keys("delete ret")
+                self.keys("ret delete")
             expected = "ok"
         elif name == "kitty-keys":
             self.words(name, "alternate")

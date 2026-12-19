@@ -105,19 +105,19 @@ def run(case, *, check_removal=False):
         try:
             tty.setraw(0)
             reports = []
-            for text in ("\033[?8l\033[?1037hdisabled", "\033[?8h\033[?1037lenabled"):
+            for text in ("\033[?8l\033[?1037h\033[20hdisabled", "\033[?8h\033[?1037l\033[20lenabled"):
                 display("\033[2J\033[H" + text)
                 if not reports:
                     Path(case + ".ready").touch()
                 data = bytearray()
-                while not data.endswith(b"\r") and select.select([0], [], [], 5)[0]:
+                while not data.endswith(b"\x7f" if not reports else b"\033[3~") and select.select([0], [], [], 5)[0]:
                     data.extend(os.read(0, 256))
                 reports.append(bytes(data))
             disabled, enabled = reports
-            ok = disabled == b"a\x7f\r" and enabled.startswith(b"aa") and enabled.lstrip(b"a") == b"\033[3~\r"
+            ok = disabled == b"a\r\n\x7f" and enabled.startswith(b"aa") and enabled.lstrip(b"a") == b"\r\033[3~"
             Path(case + ".received").write_text("ok" if ok else repr(reports))
         finally:
-            display("\033[?8h\033[?1037l")
+            display("\033[?8h\033[?1037l\033[20l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
     elif case == "kitty-keys":
