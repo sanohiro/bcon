@@ -1105,6 +1105,10 @@ class Guest:
             self.key("ret")
             self.expect("kitty-crop", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, green)])
             self.key("ret")
+            self.expect("kitty-strip", lambda im: self.font.find(im, "strip")
+                        and im.crop((8, 8, 68, 15)).getcolors(1) == [(420, red)]
+                        and im.getpixel((8, 15)) == black)
+            self.key("ret")
         if name == "sixel":
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]

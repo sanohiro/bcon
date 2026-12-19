@@ -7483,15 +7483,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Z-order pass 1: Images with z < 0 (below text) ===
         // Kitty stacks placements by z; equal z keeps the order they came in.
         let by_z = term.placements_by_z();
-        image_renderer.begin();
-        for placement in by_z.clone() {
-            if reuse_edit || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
-                continue;
-            }
+        let queue_placement = |image_renderer: &mut gpu::ImageRenderer, placement: &terminal::grid::ImagePlacement| {
+            if reuse_edit || promoted.is_some() || placement.is_virtual { return; }
             if term.images.get(placement.id).is_none() {
-                continue;
+                return;
             }
-            let pane_rows = view_rows;
             let display_row = if placement.overlay {
                 placement.row as isize
             } else {
@@ -7499,15 +7495,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let scroll_offset = term.scroll_offset as u64;
                 (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
             };
-            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
-                continue;
+            if display_row + (placement.covered_rows() as isize) <= 0 || display_row >= view_rows as isize {
+                return;
             }
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
+            let (offset, draw_w, draw_h, uv) = placement.visible_region(cell_w, cell_h);
             let y = if placement.overlay { view_top } else { margin_y }
                 + display_row as f32 * cell_h + offset;
-            image_renderer.draw_uv(key, [x, y, draw_w, draw_h], (u0, v0, u1, v1), Some(placement.source_rect()));
+            image_renderer.draw_uv(key, [x, y, draw_w, draw_h], uv, Some(placement.source_rect()));
+        };
+        image_renderer.begin();
+        for placement in by_z.clone().filter(|p| p.z < 0) {
+            queue_placement(&mut image_renderer, placement);
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
@@ -7536,30 +7536,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
             image_renderer.draw_uv(key, [x, y, w, h], (u0, v0, u1, v1), None);
         }
-        for placement in by_z {
-            if reuse_edit || promoted.is_some() || placement.is_virtual || placement.z < 0 {
-                continue;
-            }
-            if term.images.get(placement.id).is_none() {
-                continue;
-            }
-            let pane_rows = view_rows;
-            let display_row = if placement.overlay {
-                placement.row as isize
-            } else {
-                let scrollback_total = grid.scrollback_total();
-                let scroll_offset = term.scroll_offset as u64;
-                (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
-            };
-            if display_row + (placement.height_cells as isize) <= 0 || display_row >= pane_rows as isize {
-                continue;
-            }
-            let key = gpu::image_key(pane_num, placement.id);
-            let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
-            let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
-            let y = if placement.overlay { view_top } else { margin_y }
-                + display_row as f32 * cell_h + offset;
-            image_renderer.draw_uv(key, [x, y, draw_w, draw_h], (u0, v0, u1, v1), Some(placement.source_rect()));
+        for placement in by_z.filter(|p| p.z >= 0) {
+            queue_placement(&mut image_renderer, placement);
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.

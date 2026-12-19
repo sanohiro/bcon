@@ -3072,7 +3072,7 @@ impl Grid {
                 if p.overlay || p.is_virtual {
                     return true;
                 }
-                p.row + p.height_cells as u64 > min_visible_abs
+                p.row + p.covered_rows() as u64 > min_visible_abs
             });
         } else {
             // Partial scroll region: adjust images within region using absolute coords
