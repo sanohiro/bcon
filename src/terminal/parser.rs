@@ -950,7 +950,10 @@ impl<'a> Performer<'a> {
             }
             1015 => {
                 // URXVT mouse encoding: CSI Cb ; Cx ; Cy M (decimal)
-                self.grid.modes.mouse_urxvt = enable;
+                if self.grid.modes.mouse_urxvt != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_urxvt = enable;
+                }
             }
             80 => {
                 // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
@@ -1011,17 +1014,26 @@ impl<'a> Performer<'a> {
                     if enable { "h" } else { "l" },
                     new_mode
                 );
-                self.grid.modes.mouse_mode = new_mode;
+                if self.grid.modes.mouse_mode != new_mode {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_mode = new_mode;
+                }
             }
             1006 => {
                 // SGR Extended Mouse Mode
                 // Uses CSI < Pb ; Px ; Py M/m format (supports coordinates > 223)
-                self.grid.modes.mouse_sgr = enable;
+                if self.grid.modes.mouse_sgr != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_sgr = enable;
+                }
             }
             1016 => {
                 // SGR-Pixels Mouse Mode
                 // Like 1006 but reports pixel coordinates instead of cell coordinates
-                self.grid.modes.mouse_sgr_pixels = enable;
+                if self.grid.modes.mouse_sgr_pixels != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_sgr_pixels = enable;
+                }
             }
 
             // === Modern Extensions ===

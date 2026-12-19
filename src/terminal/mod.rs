@@ -1030,9 +1030,6 @@ type PreviewKey = (grid::ImagePlacement, (u64, u32), usize);
 
 /// Terminal emulator
 pub struct Terminal {
-    /// Last motion report (col, row, button code): like xterm, motion within
-    /// the same cell is not reported again.
-    last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
     /// Character grid
     pub grid: Grid,
     /// VT parser
@@ -1207,7 +1204,6 @@ impl Terminal {
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
-            last_motion_report: Default::default(),
             apc_state: ApcState::Normal,
             apc_buffer: Vec::new(),
             cell_width,
@@ -3414,7 +3410,7 @@ impl Terminal {
         if self.grid.modes.mouse_mode == grid::MouseMode::None {
             return Ok(());
         }
-        self.last_motion_report.set(None);
+        self.grid.last_motion_report.set(None);
         self.send_mouse_event(button, col, row, pixel_coords, true)
     }
 
@@ -3430,7 +3426,7 @@ impl Terminal {
         if self.grid.modes.mouse_mode == grid::MouseMode::None {
             return Ok(());
         }
-        self.last_motion_report.set(None);
+        self.grid.last_motion_report.set(None);
 
         if self.grid.modes.mouse_sgr || self.grid.modes.mouse_sgr_pixels {
             // SGR/SGR-Pixels format uses original button with lowercase 'm'
@@ -3464,17 +3460,17 @@ impl Terminal {
             None => 35,        // motion only
         };
 
-        if !self.motion_report_changed((col, row, cb)) {
+        // Compare positions in the units the application receives. Pixel
+        // motion within a cell matters, subpixel jitter at one pixel does not.
+        let (x, y) = pixel_coords.map_or((col, row), |(x, y)| (x as usize, y as usize));
+        if !self.motion_report_changed((x, y, cb)) {
             return Ok(());
         }
         self.send_mouse_event(cb, col, row, pixel_coords, true)
     }
 
-    /// Whether a motion report differs from the previous one. SGR-Pixels
-    /// reports sub-cell positions, so every sample counts there.
     fn motion_report_changed(&self, report: (usize, usize, u8)) -> bool {
-        let previous = self.last_motion_report.replace(Some(report));
-        self.grid.modes.mouse_sgr_pixels || previous != Some(report)
+        self.grid.last_motion_report.replace(Some(report)) != Some(report)
     }
 
     /// Get cell for display row (considering scroll_offset)
@@ -6510,6 +6506,17 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn restarting_mouse_tracking_reports_the_first_position_again() {
+        let mut t = term(10, 4, b"\x1b[?1003h");
+        for sequence in [b"\x1b[?1003l\x1b[?1003h".as_slice(), b"\x1b[?1006h", b"\x1b[?1006l", b"\x1b[?1015h"] {
+            assert!(t.motion_report_changed((2, 1, 35)));
+            assert!(!t.motion_report_changed((2, 1, 35)));
+            feed(&mut t, sequence);
+        }
+        assert!(t.motion_report_changed((2, 1, 35)));
+    }
+
+    #[test]
     fn motion_is_reported_once_per_cell() {
         let mut t = term(10, 4, b"\x1b[?1003h\x1b[?1006h");
         let reported: Vec<bool> = [(1, 1, 35), (1, 1, 35), (2, 1, 35), (2, 1, 35), (2, 1, 32)]
@@ -6520,9 +6527,12 @@ mod review_regression_tests {
         assert!(t.motion_report_changed((2, 1, 32)));
         t.send_mouse_release(0, 2, 1, None).unwrap();
         assert!(t.motion_report_changed((2, 1, 32)));
-        // SGR-Pixels reports every sample.
+        // SGR-Pixels starts a new sequence even for numerically identical coordinates.
         feed(&mut t, b"\x1b[?1016h");
         assert!(t.motion_report_changed((2, 1, 32)));
+        assert!(!t.motion_report_changed((2, 1, 32)));
+        assert!(t.motion_report_changed((3, 1, 32)));
+        assert!(t.motion_report_changed((3, 1, 36)));
     }
 
     #[test]

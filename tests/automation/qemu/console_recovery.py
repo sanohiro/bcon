@@ -342,6 +342,8 @@ printf '\033[?25l\033[?1002h\033[?1006h\033[2J\033[HPOINTER'
 stty raw -echo
 echo $$ >>pids
 while IFS= read -rsn1 k; do
+    if [[ $k == p ]]; then printf '\033[?1016h'; continue; fi
+    if [[ $k == c ]]; then printf '\033[?1016l'; continue; fi
     if [[ $k == z ]]; then printf '\033[?1002l'; continue; fi
     if [[ $k == a ]]; then echo "$$ $(stty size)" >>state; else printf %s "$k" >>events; fi
 done
@@ -427,6 +429,19 @@ sudo chvt 2""")
     col, row = positions[-1]
     assert reports.endswith(f"\x1b[<0;{col};{row}m"), repr(reports)
     print("PASS ordered drag and final release", flush=True)
+    # Three samples in one pixel, followed by one in the next pixel.
+    guest.key("p")
+    sh(": >events")
+    guest.pointer(100, 100, "left")
+    for x in (103.2, 103.4, 103.6, 104.2):
+        guest.pointer(x, 100)
+    guest.pointer(104.2, 100, "left", False)
+    wait_for("pixel drag release", lambda: "m" in sh("cat events"), 6)
+    reports = sh("cat events")
+    pixels = re.findall(r"\x1b\[<32;(\d+);(\d+)M", reports)
+    assert len(pixels) == 2 and int(pixels[1][0]) == int(pixels[0][0]) + 1, repr(reports)
+    guest.key("c")
+    print("PASS distinct SGR pixel positions within one cell", flush=True)
     sh("cat >flood.py", Path(__file__).with_name("seat_buttons.py").read_bytes())
     sh(": >events; sudo python3 flood.py wheel")
     wait_for("completed wheel notches", lambda: sh("cat events").count("M") >= 2, 5)

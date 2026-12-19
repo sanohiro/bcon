@@ -1371,6 +1371,8 @@ pub struct Grid {
     // ===== Grouped state =====
     /// Terminal mode flags
     pub modes: TerminalModes,
+    /// Last coordinates and button/modifier code in the current mouse protocol.
+    pub(super) last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
     pub(super) visible: bool,
     pub(super) saved_scroll: Option<bool>,
     pub(super) saved_visibility: Option<bool>,
@@ -1507,6 +1509,7 @@ impl Grid {
             pointers: Default::default(),
             color_stack: VecDeque::new(),
             modes: TerminalModes::new(),
+            last_motion_report: Default::default(),
             visible: true,
             saved_scroll: None,
             saved_visibility: None,
@@ -1987,6 +1990,7 @@ impl Grid {
         self.keyboard.modify_other_keys = 0;
 
         // Reset mouse modes
+        self.last_motion_report.set(None);
         self.modes.mouse_mode = MouseMode::None;
         self.modes.mouse_sgr = false;
         self.modes.mouse_sgr_pixels = false;
