@@ -43,8 +43,8 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ./bcon.nix { bconSrc = cfg.src; };
-      defaultText = literalExpression "pkgs.callPackage ./bcon.nix { bconSrc = config.programs.bcon.src; }";
+      default = pkgs.callPackage ./bcon.nix { bconSrc = ../.; };
+      defaultText = literalExpression "pkgs.callPackage ./bcon.nix { bconSrc = ../.; }";
       description = "The bcon package to run.";
     };
 
