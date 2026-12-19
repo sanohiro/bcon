@@ -502,6 +502,24 @@ class Guest:
             expected = "\x1b[97:65;2u\x1b[51:35;2u"
         elif name == "events":
             self.words(name, "events")
+            # Hold past the 400 ms repeat delay, then unmute with a fresh press.
+            start = int(self.shell("wc -l < bcon.log")) + 1
+            def toggle_events():
+                return re.findall(r"Notifications (muted|unmuted)", self.shell(f"tail -n +{start} bcon.log"))
+
+            chord = [{"type": "qcode", "data": k} for k in ("ctrl", "shift", "m")]
+            self.qmp("input-send-event", events=[
+                {"type": "key", "data": {"key": key, "down": True}} for key in chord])
+            wait_for("mute press", toggle_events)
+            time.sleep(.7)
+            self.qmp("input-send-event", events=[
+                {"type": "key", "data": {"key": key, "down": False}} for key in reversed(chord)])
+            time.sleep(.1)
+            self.keys("ctrl+shift+m")
+            wait_for("second mute press", lambda: len(toggle_events()) >= 2)
+            actions = toggle_events()
+            if actions != ["muted", "unmuted"]:
+                raise AssertionError(f"notification toggles on hold and tap: {actions}")
             self.keys("ctrl+shift+n")
             self.expect("panel-open", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is not None)
             self.keys("ctrl+shift+n")

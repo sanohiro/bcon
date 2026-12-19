@@ -4232,12 +4232,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Copy (configurable)
                     if bindings.copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         term.copy_selection();
                         needs_redraw = true;
                         continue;
                     }
 
                     if bindings.copy_url.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         let urls = term.visible_urls();
                         if !urls.is_empty() {
                             url_menu = Some((current_active_pid, urls, 0));
@@ -4252,6 +4254,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     if bindings.copy_last_output.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         if let Some(text) = term.last_output_text() {
                             term.set_clipboard(&text);
                         }
@@ -4269,6 +4272,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Screenshot (configurable)
                     if bindings.screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         // Set screenshot flag (execute after rendering)
                         screenshot_request = Some(current_active_pid);
                         needs_redraw = true;
@@ -4277,6 +4281,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Reset terminal modes (configurable)
                     if bindings.reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         term.reset_enhanced_modes();
                         info!("Terminal modes reset by user");
                         needs_redraw = true;
@@ -4285,6 +4290,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Notification mute toggle
                     if bindings.notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         notification_muted = !notification_muted;
                         info!(
                             "Notifications {}",
@@ -4478,81 +4484,43 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue 'main_loop;
                     }
-                    if bindings.pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let matches = |keys: &config::ParsedKeybinds| keys.matches(ctrl, shift, alt, raw.keycode, keysym);
+                    let navigation = [
+                        (&bindings.pane_left, pane::NavDirection::Left),
+                        (&bindings.pane_right, pane::NavDirection::Right),
+                        (&bindings.pane_up, pane::NavDirection::Up),
+                        (&bindings.pane_down, pane::NavDirection::Down),
+                    ];
+                    if let Some((_, direction)) = navigation.into_iter().find(|(keys, _)| matches(keys)) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left, available_rect);
-                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        redraw_for_focus_change(tab_mgr.active_tab_mut());
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.pane_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right, available_rect);
-                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        redraw_for_focus_change(tab_mgr.active_tab_mut());
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.pane_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up, available_rect);
-                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        redraw_for_focus_change(tab_mgr.active_tab_mut());
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.pane_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down, available_rect);
-                        if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
-                        redraw_for_focus_change(tab_mgr.active_tab_mut());
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
-                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
+                        if tab_mgr.active_tab_mut().navigate(direction, available_rect) {
+                            if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
+                            redraw_for_focus_change(tab_mgr.active_tab_mut());
+                            needs_redraw = true;
                         }
-                        needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let resize = [
+                        (&bindings.resize_left, -0.05, pane::Direction::Horizontal),
+                        (&bindings.resize_right, 0.05, pane::Direction::Horizontal),
+                        (&bindings.resize_up, -0.05, pane::Direction::Vertical),
+                        (&bindings.resize_down, 0.05, pane::Direction::Vertical),
+                    ];
+                    if let Some((_, delta, direction)) = resize.into_iter().find(|(keys, ..)| matches(keys)) {
                         let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
-                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
+                        if tab_mgr.active_tab_mut().resize_active(delta, direction, available_rect, cell_w, cell_h) {
+                            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                                pane.terminal.mark_all_dirty();
+                            }
+                            needs_redraw = true;
                         }
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
-                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if bindings.resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term;
-                        tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
-                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
                         continue 'main_loop;
                     }
                     if bindings.zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         let _ = term;
-                        tab_mgr.active_tab_mut().toggle_zoom();
+                        if !tab_mgr.active_tab_mut().toggle_zoom() { continue 'main_loop; }
                         tab_mgr.relayout_active(available_rect);
                         if tab_mgr.is_zoomed() {
                             let cols = (available_rect.width / cell_w).floor() as usize;
@@ -4663,6 +4631,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     if bindings.copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         if term.copy_mode.is_none() {
                             term.enter_copy_mode();
                         }
@@ -4747,6 +4716,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Search mode start (configurable)
                     if bindings.search.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
                         if term.search.is_none() {
                             term.start_search();
                             info!("Search mode started");

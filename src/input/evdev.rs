@@ -814,20 +814,21 @@ impl EvdevKeyboard {
                             // The motion is in screen terms; the position is
                             // kept in panel (physical) coordinates.
                             let (dx, dy) = logical_to_physical_delta(m.dx(), m.dy(), self.rotation);
-                            self.mouse_x += dx * self.mouse_speed;
-                            self.mouse_y += dy * self.mouse_speed;
-                            // Clamp to screen bounds
-                            self.mouse_x = self.mouse_x.clamp(0.0, self.screen_width - 1.0);
-                            self.mouse_y = self.mouse_y.clamp(0.0, self.screen_height - 1.0);
+                            (self.mouse_x, self.mouse_y) = panel_position(
+                                self.mouse_x + dx * self.mouse_speed,
+                                self.mouse_y + dy * self.mouse_speed,
+                                self.screen_width, self.screen_height,
+                            );
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::MotionAbsolute(m) => {
                             // Absolute coordinates (touchpad, tablet, etc.)
-                            self.mouse_x =
-                                m.absolute_x_transformed(self.screen_width as u32) as f64;
-                            self.mouse_y =
-                                m.absolute_y_transformed(self.screen_height as u32) as f64;
+                            (self.mouse_x, self.mouse_y) = panel_position(
+                                m.absolute_x_transformed(self.screen_width as u32),
+                                m.absolute_y_transformed(self.screen_height as u32),
+                                self.screen_width, self.screen_height,
+                            );
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
@@ -1111,6 +1112,12 @@ impl EvdevKeyboard {
     }
 }
 
+// Store a bounded position even for absolute devices. Otherwise the next
+// relative motion must cross the off-screen distance before the cursor moves.
+fn panel_position(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    (x.clamp(0., (width - 1.).max(0.)), y.clamp(0., (height - 1.).max(0.)))
+}
+
 pub(crate) fn physical_to_logical_point(
     px: f64,
     py: f64,
@@ -1120,8 +1127,7 @@ pub(crate) fn physical_to_logical_point(
 ) -> (f64, f64) {
     // Absolute devices can report the outer edge or coordinates outside the
     // active area. Clamp before rotation so the inverse never becomes negative.
-    let px = px.clamp(0.0, (width - 1.0).max(0.0));
-    let py = py.clamp(0.0, (height - 1.0).max(0.0));
+    let (px, py) = panel_position(px, py, width, height);
     match rotation {
         90 => (py, width - 1.0 - px),
         180 => (width - 1.0 - px, height - 1.0 - py),
@@ -1138,6 +1144,19 @@ fn logical_to_physical_delta(dx: f64, dy: f64, rotation: u32) -> (f64, f64) {
         180 => (-dx, -dy),
         270 => (dy, -dx),
         _ => (dx, dy),
+    }
+}
+
+#[test]
+fn relative_motion_starts_at_the_visible_absolute_edge() {
+    let (w, h) = (800., 600.);
+    for (x, y, dx, dy) in [(800., 630., -0.5, -1.), (-4., -2., 0.5, 1.)] {
+        let (px, py) = panel_position(x, y, w, h);
+        for rotation in [0, 90, 180, 270] {
+            let a = physical_to_logical_point(x, y, w, h, rotation);
+            let b = physical_to_logical_point(px + dx, py + dy, w, h, rotation);
+            assert_eq!(logical_to_physical_delta(b.0 - a.0, b.1 - a.1, rotation), (dx, dy));
+        }
     }
 }
 

@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Skip pane redraws when navigation has no target, resizing cannot change the split, or zoom has only one pane.
+
 - Skip redraws for hidden text cursor movement, stationary Kitty animations and completed searches in hidden panes. Defer GPU work while the only visible pane holds a synchronized update.
 - Reuse hardware pointer shapes across OSC 22 changes and skip exporting input fences that KMS cannot use.
 - Transfer only the changed region of a Kitty image when the GL texture or retired KMS buffer is one or two edits behind. On OpenGL ES 3, transfer distant edits separately when that saves at least 512 KiB.
@@ -30,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Keep held shortcuts from repeatedly taking screenshots, resetting terminal modes, toggling mute or zoom, copying, or reopening copy and search modes.
+- Start relative mouse motion at the visible cursor position after an absolute device reports a point outside the display.
 
 - Keep scaled Kitty crops free of neighboring pixels and preserve offset image strips when scrolling.
 - Preserve translucent emoji edges during scaling and use high precision for image, emoji and UI coordinates.

@@ -166,12 +166,15 @@ impl Tab {
     }
 
     /// Toggle zoom for the active pane
-    pub fn toggle_zoom(&mut self) {
+    pub fn toggle_zoom(&mut self) -> bool {
         if self.zoomed_pane.is_some() {
             self.zoomed_pane = None;
         } else if self.panes.len() > 1 {
             self.zoomed_pane = Some(self.active_pane);
+        } else {
+            return false;
         }
+        true
     }
 
     /// Find which pane contains the given pixel coordinate
@@ -590,6 +593,22 @@ mod navigation_tests {
 
     fn terminal() -> Terminal {
         Terminal::new(40, 12).unwrap()
+    }
+
+    #[test]
+    fn unchanged_pane_commands_report_no_layout_change() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_zoom());
+        assert!(!tab.navigate(NavDirection::Right, area));
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        assert!(tab.toggle_zoom());
+        assert!(!tab.navigate(NavDirection::Right, area));
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert!(tab.toggle_zoom());
+        assert!(tab.resize_active(1., Direction::Horizontal, area, 10., 20.));
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
     }
 
     #[test]

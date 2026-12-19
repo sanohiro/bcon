@@ -298,7 +298,9 @@ impl SplitTree {
             if let Some(Node::Split { direction, .. }) = self.get(nid) {
                 if *direction == target_dir {
                     if let Some(Node::Split { ratio, .. }) = self.nodes[nid].as_mut() {
-                        *ratio = (*ratio + delta).clamp(0.1, 0.9);
+                        let next = (*ratio + delta).clamp(0.1, 0.9);
+                        if next == *ratio { return false; }
+                        *ratio = next;
                         return true;
                     }
                 }
