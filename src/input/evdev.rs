@@ -1626,7 +1626,7 @@ fn encode_kitty_keyboard(
     }
 
     // Flag 4 extends an existing CSI-u report. It never turns text into a report.
-    if all_keys || disambiguate_mods {
+    if all_keys || disambiguate_mods || (report_events && action == KeyAction::Release) {
         if let Some(keys) = config.alternate.filter(|_| {
             char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(raw)))
                 .is_some_and(|c| !c.is_control())
@@ -2078,6 +2078,9 @@ mod modifier_state_tests {
         assert_eq!(send(30, 65, "A", true, 4, KeyAction::Press), b"A");
         assert_eq!(send(30, 65, "A", true, 15, KeyAction::Press), b"\x1b[97:65;2u");
         assert_eq!(send(4, 35, "#", true, 31, KeyAction::Repeat), b"\x1b[51:35;2:2;35u");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Press), b"#");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Repeat), b"#");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Release), b"\x1b[51;2:3u");
         assert_eq!(send(4, 35, "#", true, 31, KeyAction::Release), b"\x1b[51:35;2:3u");
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let de = ModifierState::new(xkb::Keymap::new_from_names(

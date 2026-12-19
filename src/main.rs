@@ -1209,6 +1209,11 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
 }
 
 fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent) {
+    match raw.action {
+        input::KeyAction::Press => term.grid.keyboard.note_press(raw.keycode),
+        input::KeyAction::Release if !term.grid.keyboard.take_release(raw.keycode) => return,
+        _ => {}
+    }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
         raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super);
 }
@@ -2480,6 +2485,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     startup.mark("glyph_atlas");
     // Text shaper for ligature support (rustybuzz)
+    let mut last_shaping_cursor = None;
     let mut text_shaper = font::shaper::TextShaper::new(&font_data.bytes, font_data.index);
     if text_shaper.is_some() {
         info!("Text shaper initialized (ligatures enabled)");
@@ -2636,6 +2642,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         cursor
     };
+    let mut software_shape = terminal::pointer_shape::PointerShape::default();
     let mut hw_cursor = if pending_initial_modeset { None } else { create_cursor(&display_config) };
 
     // Bell flash
@@ -2668,6 +2675,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Toast notification entries
     struct ToastEntry {
+        live: Option<std::sync::Weak<()>>,
         owner: Option<u32>,
         title: String,
         body: String,
@@ -3122,6 +3130,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         .map(|c| if c.is_control() { ' ' } else { c }).take(512).collect();
                     if !body.trim().is_empty() {
                         toast_notifications.push(ToastEntry {
+                            live: None,
                             owner: anchor.logged_in_uid(),
                             title: "Login terminal".into(),
                             body,
@@ -3408,6 +3417,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         toast_notifications.retain(|entry| entry.show_until != previous);
                     }
                     toast_notifications.push(ToastEntry {
+                        live: None,
                         owner, title: title.into(), body: body.into(), urgency,
                         show_until: deadline,
                     });
@@ -4306,6 +4316,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let deadline = Instant::now() + Duration::from_secs(4);
                         pending_swap = Some((current_active_pid, deadline));
                         toast_notifications.push(ToastEntry {
+                            live: None,
                             owner: if is_root { term.logged_in_uid() } else { None },
                             title: "Swap pane".into(),
                             body: "Choose an arrow or press Esc".into(),
@@ -4458,6 +4469,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     deadline, key: raw.keycode, released: false,
                                 });
                                 toast_notifications.push(ToastEntry {
+                                    live: None,
                                     owner: if is_root { tab_mgr.active_terminal().logged_in_uid() } else { None },
                                     title: format!("Close {} panes?", tab.panes.len()),
                                     body: "Repeat to close, Esc cancels".into(),
@@ -5240,7 +5252,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let start = len.saturating_sub(new_count);
                 for i in start..len {
                     if let Some(notif) = term.notifications.get(i) {
+                        if notif.id.is_some() && notif.live.is_none() { continue; }
                         toast_notifications.push(ToastEntry {
+                            live: notif.live.as_ref().map(std::sync::Arc::downgrade),
                             owner: if is_root { term.logged_in_uid() } else { None },
                             title: notif.title.clone(),
                             body: notif.body.clone(),
@@ -5276,7 +5290,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         {
             let now = std::time::Instant::now();
             let previous_count = toast_notifications.len();
-            toast_notifications.retain(|t| now < t.show_until);
+            toast_notifications.retain(|t| now < t.show_until
+                && t.live.as_ref().is_none_or(|token| token.strong_count() != 0));
             if toast_notifications.len() != previous_count {
                 needs_redraw = true; // Redraw to clear expired toasts
             }
@@ -5293,6 +5308,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // IME auto-switch removed - user controls via fcitx5's Ctrl+Space
 
         let _ = term;
+        if restore.master && !pending_initial_modeset {
+            let tab = tab_mgr.active_tab();
+            let hovered = tab.zoomed_pane.or_else(|| tab.pane_at(mouse_x as f32, mouse_y as f32));
+            let shape = hovered.and_then(|id| tab.panes.get(&id))
+                .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default();
+            if hw_cursor.as_ref().is_some_and(|cursor| cursor.shape != shape) {
+                // Dropping a cursor hides its plane, so retire it before installing the new buffer.
+                drop(hw_cursor.take());
+                hw_cursor = drm::HardwareCursor::with_shape(&drm_device, display_config.crtc_handle, shape);
+                let pos = display_config.cursor_position(mouse_x, mouse_y);
+                if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
+            }
+            if hw_cursor.is_none() && software_shape != shape {
+                software_shape = shape;
+                needs_redraw = true;
+            }
+        }
         // === Advance image animations ===
         {
             let now = std::time::Instant::now();
@@ -5474,6 +5506,30 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
             for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+        }
+
+        // A cursor move normally only updates the overlay. If the cursor
+        // breaks a shaping run, also refresh its old and new cached text.
+        if text_shaper.is_some() {
+            let tab = tab_mgr.active_tab_mut();
+            let term = &tab.active_pane().terminal;
+            let grid = &term.grid;
+            let col = grid.cursor_col;
+            let row = grid.cursor_row;
+            let current = (term.scroll_offset == 0 && grid.cursor_visible() && term.copy_mode.is_none()
+                && col < grid.cols() && grid.cell(row, col).ch() != ' ')
+                .then(|| (tab.active_pane, grid.scrollback_total() + row as u64, col));
+            if current != last_shaping_cursor {
+                for (id, line, _) in last_shaping_cursor.into_iter().chain(current) {
+                    if let Some(pane) = tab.panes.get_mut(&id) {
+                        let grid = &mut pane.terminal.grid;
+                        if let Some(row) = line.checked_sub(grid.scrollback_total()) {
+                            grid.mark_dirty(row as usize);
+                        }
+                    }
+                }
+                last_shaping_cursor = current;
+            }
         }
 
         // Drop the active terminal borrow before rendering
@@ -6181,7 +6237,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             let split_backgrounds = mixed_bg_rows[row] || !row_search_matches.is_empty();
 
-            let shaped_map = text_shaper.as_mut().map(|shaper| shaper.shape_row(source));
+            let cursor_col = (is_active && term.scroll_offset == 0 && grid.cursor_visible()
+                && term.copy_mode.is_none() && grid.cursor_row == row)
+                .then_some(grid.cursor_col);
+            let shaped_map = text_shaper.as_mut().map(|shaper| {
+                shaper.shape_row(source, cursor_col, row_selection, &row_search_matches)
+            });
             // Compact ASCII has uniform colors and no decorations. Submit
             // shaped glyphs directly until a font fallback is required.
             let mut first_col = 0;
@@ -8563,7 +8624,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     // scissor below clips the result to the cursor block.
                                     let shaped = text_shaper.as_mut()
                                         .filter(|_| cell.width == 1 && cell.ch() != ' ')
-                                        .map(|shaper| shaper.shape_line(grid, cursor_row));
+                                        .map(|shaper| shaper.shape_row(
+                                            grid.display_row(cursor_row, 0).unwrap(), Some(cursor_col),
+                                            term.selection_cols(cursor_row),
+                                            &term.get_search_matches_for_display_row(cursor_row),
+                                        ));
                                     draw_block_text(
                                         &mut text_renderer, &glyph_atlas, grid, shaped,
                                         BlockText {
@@ -8641,44 +8706,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Draw software mouse cursor (only when hardware cursor is unavailable)
         if hw_cursor.is_none() && !pending_initial_modeset {
-            let cursor_size = 8.0_f32;
-            let mx = mouse_x as f32;
-            let my = mouse_y as f32;
             text_renderer.begin();
-            let outline_color = [0.0, 0.0, 0.0, 0.9];
-            let fill_color = [1.0, 1.0, 1.0, 0.9];
-            text_renderer.push_rect(
-                mx - cursor_size / 2.0 - 1.0,
-                my - 2.0,
-                cursor_size + 2.0,
-                4.0,
-                outline_color,
-                &glyph_atlas,
-            );
-            text_renderer.push_rect(
-                mx - 2.0,
-                my - cursor_size / 2.0 - 1.0,
-                4.0,
-                cursor_size + 2.0,
-                outline_color,
-                &glyph_atlas,
-            );
-            text_renderer.push_rect(
-                mx - cursor_size / 2.0,
-                my - 1.0,
-                cursor_size,
-                2.0,
-                fill_color,
-                &glyph_atlas,
-            );
-            text_renderer.push_rect(
-                mx - 1.0,
-                my - cursor_size / 2.0,
-                2.0,
-                cursor_size,
-                fill_color,
-                &glyph_atlas,
-            );
+            software_shape.draw(|x, y, w, h, white| {
+                let color = if white { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+                text_renderer.push_rect(
+                    mouse_x.round() as f32 + x as f32, mouse_y.round() as f32 + y as f32,
+                    w as f32, h as f32, color, &glyph_atlas,
+                );
+            });
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 

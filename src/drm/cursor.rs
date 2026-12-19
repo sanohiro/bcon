@@ -102,6 +102,7 @@ const DEFAULT_CURSOR_SIZE: u32 = 64;
 /// The display controller composites this over the framebuffer at scanout,
 /// so cursor movement is independent of the GPU rendering pipeline.
 pub struct HardwareCursor {
+    pub shape: PointerShape,
     handle: u32,
     size: u32,
     device_fd: std::fs::File,
@@ -110,11 +111,17 @@ pub struct HardwareCursor {
     hotspot: i32,
 }
 
+use crate::terminal::pointer_shape::PointerShape;
+
 impl HardwareCursor {
     /// Create a hardware cursor with a crosshair image.
     ///
     /// Returns `None` if the driver doesn't support hardware cursors.
     pub fn new(device: &Device, crtc_handle: crtc::Handle) -> Option<Self> {
+        Self::with_shape(device, crtc_handle, PointerShape::default())
+    }
+
+    pub fn with_shape(device: &Device, crtc_handle: crtc::Handle, shape: PointerShape) -> Option<Self> {
         // Query cursor size from driver (fallback to 64x64)
         let size = [drm::DriverCapability::CursorWidth, drm::DriverCapability::CursorHeight]
             .into_iter().map(|cap| device.get_driver_capability(cap).ok()
@@ -197,7 +204,7 @@ impl HardwareCursor {
         // mapping size checked above cover all rows, including padding.
         let pixels =
             unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
-        render_crosshair(pixels, size, stride);
+        render_shape(pixels, size, stride, shape);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
@@ -233,6 +240,7 @@ impl HardwareCursor {
         );
 
         Some(Self {
+            shape,
             handle: create.handle,
             size,
             device_fd,
@@ -338,74 +346,34 @@ fn destroy_dumb(fd: i32, handle: u32) {
 }
 
 // ============================================================================
-// Crosshair rendering
+// Cursor rendering
 // ============================================================================
 
-/// Render a crosshair cursor into an ARGB8888 pixel buffer.
-///
-/// The crosshair has:
-/// - Black outline (1px border) for visibility on light backgrounds
-/// - White fill for visibility on dark backgrounds
-fn render_crosshair(pixels: &mut [u32], size: u32, stride: usize) {
-    let s = size as i32;
-    let center = s / 2;
-    let arm_len = 5; // pixels from center
-    let thickness = 1; // half-thickness of the arms
-
-    // Clear to fully transparent
-    for p in pixels.iter_mut() {
-        *p = 0x00000000;
-    }
-
-    let set = |pixels: &mut [u32], x: i32, y: i32, argb: u32| {
-        if x >= 0 && x < s && y >= 0 && y < s {
-            pixels[y as usize * stride + x as usize] = argb;
+fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape) {
+    let size = size as i32;
+    pixels.fill(0);
+    shape.draw(|x, y, w, h, white| {
+        let x = size / 2 + x;
+        let y = size / 2 + y;
+        for row in y.max(0)..(y + h).min(size) {
+            for col in x.max(0)..(x + w).min(size) {
+                pixels[row as usize * stride + col as usize] = if white { 0xffffffff } else { 0xff000000 };
+            }
         }
-    };
-
-    let white: u32 = 0xFFFFFFFF; // ARGB: fully opaque white
-    let black: u32 = 0xE0000000; // ARGB: mostly opaque black
-
-    // Draw horizontal arm with outline
-    for dx in -arm_len..=arm_len {
-        let x = center + dx;
-        // Black outline (top and bottom of arm)
-        set(pixels, x, center - thickness - 1, black);
-        set(pixels, x, center + thickness + 1, black);
-        // White fill
-        for dy in -thickness..=thickness {
-            set(pixels, x, center + dy, white);
-        }
-    }
-
-    // Draw vertical arm with outline
-    for dy in -arm_len..=arm_len {
-        let y = center + dy;
-        // Black outline (left and right of arm)
-        set(pixels, center - thickness - 1, y, black);
-        set(pixels, center + thickness + 1, y, black);
-        // White fill
-        for dx in -thickness..=thickness {
-            set(pixels, center + dx, y, white);
-        }
-    }
-
-    // Outline at arm tips
-    set(pixels, center - arm_len - 1, center, black);
-    set(pixels, center + arm_len + 1, center, black);
-    set(pixels, center, center - arm_len - 1, black);
-    set(pixels, center, center + arm_len + 1, black);
+    });
 }
 
 #[test]
 fn cursor_respects_padded_scanlines() {
-    let mut tight = [0; 16 * 16];
-    let mut padded = [0; 24 * 16];
-    render_crosshair(&mut tight, 16, 16);
-    render_crosshair(&mut padded, 16, 24);
-    assert_eq!(padded[8 * 24 + 8], 0xFFFFFFFF);
-    for (row, reference) in padded.chunks_exact(24).zip(tight.chunks_exact(16)) {
-        assert_eq!(&row[..16], reference);
-        assert_eq!(&row[16..], &[0; 8]);
+    for shape in PointerShape::ALL {
+        let mut tight = [0; 64 * 64];
+        let mut padded = [0; 72 * 64];
+        render_shape(&mut tight, 64, 64, shape);
+        render_shape(&mut padded, 64, 72, shape);
+        assert_eq!(padded[32 * 72 + 32], 0xffffffff);
+        for (row, reference) in padded.chunks_exact(72).zip(tight.chunks_exact(64)) {
+            assert_eq!(&row[..64], reference);
+            assert_eq!(&row[64..], &[0; 8]);
+        }
     }
 }

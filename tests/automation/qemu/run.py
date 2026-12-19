@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -463,6 +463,19 @@ class Guest:
             self.pointer(13, 10, "left", False)
             self.keys("ctrl+shift+v")
             expected = "ok"
+        elif name == "kitty-state":
+            def toast(im, error):
+                red, _, blue = im.getpixel((im.width - 40, im.height - 40))
+                return red > blue if error else blue > red
+            self.expect(name, lambda im: has_color(im, (17, 153, 221), 1000) and toast(im, False))
+            self.key("ret")
+            self.expect(name + "-update", lambda im: not has_color(im, (17, 153, 221), 1000)
+                        and toast(im, True) and not im.crop((im.width - 160, im.height - 130,
+                                                            im.width - 24, im.height - 90)).getbbox())
+            self.key("ret")
+            self.expect(name + "-close", lambda im: not im.crop((im.width - 160, im.height - 80,
+                                                               im.width - 24, im.height - 20)).getbbox())
+            self.key("ret")
         elif name == "kitty-keys":
             self.words(name, "alternate")
             self.keys("shift+a shift+3")

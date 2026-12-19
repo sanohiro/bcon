@@ -11,7 +11,6 @@ fn kitty_indexed_refresh_cost() {
             if alpha { [1, 127].repeat(1920 * 1080) } else { vec![1; 1920 * 1080] }, alpha);
         let palette = t.indexed_palette();
         let mut image = TerminalImage::new(1, 1920, 1080, pixels.colorize(&palette));
-        pixels.colored_with = Some(Box::new(palette));
         image.indexed = Some(pixels);
         eprintln!("alpha={alpha} reserved={}", image_byte_size(&image));
         t.images.insert(image);
@@ -32,6 +31,7 @@ fn kitty_indexed_refresh_cost() {
                 assert!(t.images.get(1).unwrap().data.chunks_exact(4).all(|px| px == want));
             }
             times.sort();
+            assert_eq!(dirty, if index == 1 { 21 } else { 0 });
             eprintln!("alpha={alpha} index={index} median={:?} dirty={dirty}/21", times[10]);
         }
     }

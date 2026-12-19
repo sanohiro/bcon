@@ -82,6 +82,7 @@ pub struct KittyFrame {
 /// Kitty graphics image (with animation support)
 #[derive(Debug)]
 pub struct KittyImage {
+    pub transient: bool,
     pub id: u32,
     pub width: u32,
     pub height: u32,
@@ -111,6 +112,7 @@ pub struct KittyImage {
 /// Frame data result from a=f action
 #[derive(Debug)]
 pub struct KittyFrameData {
+    pub transient: bool,
     /// Image ID
     pub image_id: u32,
     /// Frame number (1-based)
@@ -264,6 +266,7 @@ impl Default for KittyTransmission {
 /// Kitty command parameters
 #[derive(Debug, Default)]
 pub struct KittyParams {
+    pub transient: bool,
     /// Action (a)
     pub action: KittyAction,
     /// Format (f)
@@ -626,9 +629,7 @@ impl KittyDecoder {
                     "e" => {
                         self.params.feature = value.chars().next();
                     }
-                    // Usage hints may be ignored (spec: "The terminal is also
-                    // free to ignore the hint").
-                    "N" => {}
+                    "N" => self.params.transient = value.parse::<u32>().unwrap_or(0) & 1 != 0,
                     "t" => {
                         self.params.transmission = match value {
                             "d" => KittyTransmission::Direct,
@@ -850,6 +851,7 @@ impl KittyDecoder {
 
         if params.action == KittyAction::Frame {
             return Ok(KittyDecodeResult::Frame(KittyFrameData {
+                transient: params.transient,
                 image_id: id,
                 frame_number: params.frame_number,
                 width,
@@ -868,6 +870,7 @@ impl KittyDecoder {
         trace!("Kitty: decoded image {}x{} (id={})", width, height, id);
 
         Ok(KittyDecodeResult::Image(KittyImage {
+            transient: params.transient,
             id,
             width,
             height,

@@ -805,6 +805,8 @@ impl<'a> Perform for Performer<'a> {
         match cmd {
             "0" | "1" | "2" => self.handle_osc_title(params),
             "4" => self.handle_osc_4(params),
+            "22" => self.handle_pointer_shape(params.get(1).copied().unwrap_or_default()),
+            "21" | "30001" | "30101" => self.handle_color_control(params),
             "7" => self.handle_osc_7(params),
             "8" => self.handle_osc_8(params),
             "10" | "11" | "12" => self.handle_dynamic_colors(params),
@@ -1249,6 +1251,114 @@ impl<'a> Performer<'a> {
         self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
     }
 
+    fn handle_pointer_shape(&mut self, spec: &[u8]) {
+        use super::pointer_shape::PointerShape;
+        let screen = self.grid.is_alternate_screen() as usize;
+        let stack = &mut self.grid.pointers[screen];
+        if let Some(names) = spec.strip_prefix(b"?") {
+            self.pty_response.extend_from_slice(b"\x1b]22;");
+            for (i, name) in names.split(|&b| b == b',').enumerate() {
+                if i != 0 { self.pty_response.push(b','); }
+                let result = match name {
+                    b"__current__" => stack.last().copied().map_or("0", PointerShape::name),
+                    b"__default__" | b"__grabbed__" => PointerShape::default().name(),
+                    _ if PointerShape::parse(name).is_some() => "1",
+                    _ => "0",
+                };
+                self.pty_response.extend_from_slice(result.as_bytes());
+            }
+            self.pty_response.extend_from_slice(self.osc_st.as_bytes());
+        } else if spec.starts_with(b"<") {
+            stack.pop();
+        } else if let Some(names) = spec.strip_prefix(b">") {
+            for shape in names.split(|&b| b == b',').filter_map(PointerShape::parse) {
+                if stack.len() == 16 { stack.remove(0); }
+                stack.push(shape);
+            }
+        } else {
+            let name = spec.strip_prefix(b"=").unwrap_or(spec);
+            if name.is_empty() {
+                stack.clear();
+            } else if let Some(shape) = PointerShape::parse(name) {
+                stack.pop();
+                stack.push(shape);
+            }
+        }
+    }
+
+    fn handle_color_control(&mut self, params: &[&[u8]]) {
+        let grid = &mut self.grid;
+        let before = (grid.colors, grid.custom_palette);
+        let theme = grid.theme_report();
+        match params[0] {
+            b"30001" => {
+                if grid.color_stack.len() == 16 {
+                    grid.color_stack.pop_front();
+                }
+                grid.color_stack.push_back(before);
+                return;
+            }
+            b"30101" => {
+                let Some(saved) = grid.color_stack.pop_back() else { return };
+                (grid.colors, grid.custom_palette) = saved;
+            }
+            _ => {
+                use std::fmt::Write;
+                let mut reply = String::new();
+                for field in &params[1..] {
+                    let mut parts = field.splitn(2, |&b| b == b'=');
+                    let name = parts.next().unwrap_or_default();
+                    let value = parts.next();
+                    let index = std::str::from_utf8(name).ok()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u8>().ok());
+                    let (slot, current) = match name {
+                        b"foreground" => (&mut grid.colors.fg, grid.default_colors.fg),
+                        b"background" => (&mut grid.colors.bg, grid.default_colors.bg),
+                        b"cursor" => (&mut grid.colors.cursor, grid.default_colors.cursor),
+                        _ => {
+                            let Some(i) = index else {
+                                if value == Some(b"?") {
+                                    let key = base64_simd::STANDARD.encode_to_string(name);
+                                    let _ = write!(reply, ";unknown={}", key.trim_end_matches('='));
+                                }
+                                continue;
+                            };
+                            let rgb = grid.get_palette_color(i);
+                            (&mut grid.custom_palette[i as usize], rgb)
+                        }
+                    };
+                    match value {
+                        Some(b"?") => {
+                            let (r, g, b) = slot.unwrap_or(current);
+                            let key = std::str::from_utf8(name).unwrap_or_default();
+                            let _ = write!(reply, ";{key}=rgb:{r:02x}/{g:02x}/{b:02x}");
+                        }
+                        None | Some(b"") => *slot = None,
+                        Some(spec) => {
+                            if let Some(rgb) = parse_osc_color(spec) {
+                                *slot = Some(rgb);
+                            }
+                        }
+                    }
+                }
+                if !reply.is_empty() {
+                    self.pty_response.extend_from_slice(b"\x1b]21");
+                    self.pty_response.extend_from_slice(reply.as_bytes());
+                    self.pty_response.extend_from_slice(self.osc_st.as_bytes());
+                }
+            }
+        }
+        if before != (grid.colors, grid.custom_palette) {
+            if grid.modes.theme_updates && theme != grid.theme_report() {
+                self.pty_response.extend_from_slice(grid.theme_report());
+            }
+            grid.palette_changed = true;
+            grid.output_changed = true;
+            grid.mark_all_dirty();
+        }
+    }
+
     /// OSC 10/11/12 (foreground, background, cursor color). As in xterm,
     /// each further parameter applies to the next color: `10;?;?` queries
     /// the foreground and the background.
@@ -1304,6 +1414,8 @@ impl<'a> Performer<'a> {
                 trace!("Shell integration: prompt started");
                 if self.grid.shell.output[1].is_none() { self.grid.shell.output[0] = None; }
                 self.grid.mark_prompt();
+                let prompt = self.grid.shell.pending_prompt;
+                self.grid.shell.commands.retain(|cmd| Some(cmd[0]) != prompt);
             }
             "B" => {
                 // Prompt ended, command input starts
@@ -1329,7 +1441,14 @@ impl<'a> Performer<'a> {
                     exit_code
                 );
                 if self.grid.shell.output[0].is_some() && self.grid.shell.output[1].is_none() {
-                    self.grid.shell.output[1] = Some(position);
+                    let shell = &mut self.grid.shell;
+                    shell.output[1] = Some(position);
+                    if let (Some(prompt), Some(start)) = (shell.pending_prompt.take(), shell.output[0]) {
+                        if prompt <= start && start <= position {
+                            if shell.commands.len() == 256 { shell.commands.pop_front(); }
+                            shell.commands.push_back([prompt, start, position]);
+                        }
+                    }
                 }
                 self.grid.shell.last_exit_code = exit_code;
                 self.grid.shell.command_row = None;
@@ -1450,6 +1569,7 @@ impl<'a> Performer<'a> {
         }
         debug!("OSC 9 notification received");
         self.push_notification(Notification {
+            live: None,
             id: None,
             title,
             body: String::new(),
@@ -1477,7 +1597,7 @@ impl<'a> Performer<'a> {
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
-                    "i" if value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
+                    "i" if !value.is_empty() && value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
                         id = Some(value.to_owned());
                     }
                     "d" => done = value != "0",
@@ -1503,6 +1623,7 @@ impl<'a> Performer<'a> {
             "close" => {
                 if let Some(close_id) = id {
                     self.pending_notifications.remove(&close_id);
+                    self.retire_notification(&close_id);
                 }
                 return;
             }
@@ -1519,7 +1640,9 @@ impl<'a> Performer<'a> {
         };
 
         // Chunks without an id cannot be continued, so each stands alone.
-        let key = id.clone().unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
+        // The empty string cannot collide with an explicit ID.
+        if id.is_none() && !done { return; }
+        let key = id.clone().unwrap_or_default();
         const MAX_PENDING: usize = 32;
         if !self.pending_notifications.contains_key(&key) && self.pending_notifications.len() >= MAX_PENDING {
             if let Some(oldest) = self.pending_notifications.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone()) {
@@ -1527,6 +1650,7 @@ impl<'a> Performer<'a> {
             }
         }
         let entry = self.pending_notifications.entry(key.clone()).or_insert_with(|| Notification {
+            live: id.as_ref().map(|_| std::sync::Arc::new(())),
             id: id.clone(),
             title: String::new(),
             body: String::new(),
@@ -1560,12 +1684,19 @@ impl<'a> Performer<'a> {
         self.push_notification(notif);
     }
 
+    fn retire_notification(&mut self, id: &str) {
+        if let Some(old) = self.notifications.iter_mut().rev().find(|n| n.id.as_deref() == Some(id)) {
+            old.live = None;
+        }
+    }
+
     /// Push a notification to the history list (capped at MAX_NOTIFICATIONS)
     fn push_notification(&mut self, notif: Notification) {
         if !*self.notifications_enabled {
             return;
         }
         self.grid.output_changed = true;
+        if let Some(id) = &notif.id { self.retire_notification(id); }
         self.notifications.push_back(notif);
         *self.notification_seq += 1;
         if self.notifications.len() > super::MAX_NOTIFICATIONS {

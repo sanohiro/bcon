@@ -12,6 +12,7 @@ use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
 pub mod parser;
+pub mod pointer_shape;
 pub mod pty;
 pub mod sixel;
 pub mod session_image;
@@ -36,6 +37,9 @@ const MAX_NOTIFICATIONS: usize = 100;
 /// Notification from OSC 9 / OSC 99
 #[derive(Debug, Clone)]
 pub struct Notification {
+    /// A toast holds only a weak reference. Closing or replacing this ID
+    /// invalidates the visible toast without losing the history entry.
+    pub live: Option<std::sync::Arc<()>>,
     /// OSC 99 identifier (i= parameter)
     pub id: Option<String>,
     /// Title (OSC 99 p=title / OSC 9 message)
@@ -365,6 +369,7 @@ struct ImagePatch {
 /// Generic image data (shared by Sixel, Kitty)
 #[derive(Debug)]
 pub struct TerminalImage {
+    transient: bool,
     // A client can replace an image under the same Kitty ID.
     revision: u64,
     // Previous GPU contents required for an incremental upload.
@@ -401,6 +406,7 @@ pub struct TerminalImage {
 /// Source pixels of an indexed color image (Kitty f=8/16)
 #[derive(Debug)]
 pub struct IndexedPixels {
+    used: [u64; 4],
     /// One index byte per pixel, or index + alpha byte pairs
     pub data: Vec<u8>,
     pub has_alpha: bool,
@@ -413,19 +419,35 @@ pub type IndexedPalette = [[u8; 3]; 256];
 
 impl IndexedPixels {
     pub fn new(data: Vec<u8>, has_alpha: bool) -> Self {
-        Self { data, has_alpha, colored_with: None }
+        Self { data, has_alpha, colored_with: None, used: [0; 4] }
     }
 
     /// Color the indices with `palette` into RGBA.
-    fn colorize(&self, palette: &IndexedPalette) -> Vec<u8> {
-        let step = if self.has_alpha { 2 } else { 1 };
-        self.data
-            .chunks_exact(step)
-            .flat_map(|px| {
-                let [r, g, b] = palette[px[0] as usize];
-                [r, g, b, if self.has_alpha { px[1] } else { 255 }]
-            })
-            .collect()
+    fn colorize(&mut self, palette: &IndexedPalette) -> Vec<u8> {
+        let step = 1 + usize::from(self.has_alpha);
+        let mut rgba = Vec::with_capacity(self.data.len() / step * 4);
+        for px in self.data.chunks_exact(step) {
+            let i = px[0] as usize;
+            self.used[i / 64] |= 1 << (i % 64);
+            let [r, g, b] = palette[i];
+            rgba.extend_from_slice(&[r, g, b, if self.has_alpha { px[1] } else { 255 }]);
+        }
+        self.colored_with = Some(Box::new(*palette));
+        rgba
+    }
+
+    fn refresh(&mut self, palette: &IndexedPalette, rgba: &mut [u8]) -> bool {
+        let Some(old) = self.colored_with.as_mut() else { return false };
+        if !old.iter().zip(palette).enumerate().any(|(i, (a, b))|
+            a != b && self.used[i / 64] & (1 << (i % 64)) != 0
+        ) { return false; }
+        for (src, dst) in self.data.chunks_exact(1 + usize::from(self.has_alpha))
+            .zip(rgba.chunks_exact_mut(4))
+        {
+            dst[..3].copy_from_slice(&palette[src[0] as usize]);
+        }
+        **old = *palette;
+        true
     }
 }
 
@@ -452,6 +474,7 @@ impl TerminalImage {
             width,
             height,
             data,
+            transient: false,
             revision: next_image_revision(),
             patch: None,
             placeholder_visible: std::cell::Cell::new(false),
@@ -722,13 +745,16 @@ impl ImageRegistry {
         }
     }
 
-    /// Evict the oldest image without a placement, or failing that the
-    /// oldest image. Returns false when the registry is empty.
+    /// Prefer unplaced transient images. Keep insertion order for I= lookup
+    /// and do not demote a visible image based on a usage hint.
     fn evict_one(&mut self) -> bool {
         let victim = self
             .images
             .values()
-            .min_by_key(|i| (self.placed.contains(&i.id), i.seq))
+            .min_by_key(|i| {
+                let placed = self.placed.contains(&i.id);
+                (placed, placed || !i.transient, i.seq)
+            })
             .map(|i| i.id);
         let Some(id) = victim else {
             return false;
@@ -833,6 +859,8 @@ impl ImageRegistry {
                 image.frames[number as usize - 2] = updated;
             }
         }
+        // Eviction operates on whole animations, including composited frames.
+        image.transient |= frame.transient;
         let current = number == image.current_frame + 1;
         self.enforce_limits();
         Ok(current)
@@ -2434,11 +2462,8 @@ impl Terminal {
         let mut changed = false;
         for image in self.images.images.values_mut() {
             let Some(pixels) = image.indexed.as_mut() else { continue };
-            if pixels.colored_with.as_deref() == Some(&palette) {
-                continue;
-            }
-            image.data = pixels.colorize(&palette);
-            pixels.colored_with = Some(Box::new(palette));
+            if !pixels.refresh(&palette, &mut image.data) { continue; }
+            image.revision = next_image_revision();
             self.dirty_image_ids.insert(image.id);
             changed = true;
         }
@@ -2477,11 +2502,11 @@ impl Terminal {
                 let mut term_img =
                     TerminalImage::new(kitty_img.id, kitty_img.width, kitty_img.height, kitty_img.data);
                 term_img.number = number;
+                term_img.transient = kitty_img.transient;
                 if let Some(has_alpha) = kitty_img.indexed {
                     let mut pixels = IndexedPixels::new(std::mem::take(&mut term_img.data), has_alpha);
                     let palette = self.indexed_palette();
                     term_img.data = pixels.colorize(&palette);
-                    pixels.colored_with = Some(Box::new(palette));
                     term_img.indexed = Some(pixels);
                 }
                 let img_id = term_img.id;
@@ -2917,7 +2942,12 @@ impl Terminal {
 
     pub fn last_output_text(&self) -> Option<String> {
         if self.grid.is_alternate_screen() { return None; }
-        let [Some(start), Some(end)] = self.grid.shell.output else { return None };
+        let [start, end] = if self.scroll_offset > 0 {
+            self.grid.command_at_prompt(self.scroll_offset)?
+        } else {
+            let [Some(start), Some(end)] = self.grid.shell.output else { return None };
+            [start, end]
+        };
         let oldest = self.oldest_history_line();
         if start >= end || start.0 < oldest || end.0 >= self.grid.scrollback_total() + self.grid.rows() as u64 {
             return None;
@@ -5418,6 +5448,7 @@ mod animation_tests {
         let color = [200, 100, 50, 255];
         images
             .store_frame(kitty::KittyFrameData {
+                transient: false,
                 image_id: 42,
                 frame_number: 0,
                 width: 1,
@@ -6981,6 +7012,123 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn notification_lifetimes_follow_pane_and_id() {
+        let mut t = term(10, 3, b"\x1b]99;i=job;start\x07");
+        let other = term(10, 3, b"\x1b]99;i=job;start\x07");
+        let mut pending = term(10, 3, b"\x1b]99;i=_auto_0:d=0;start\x07");
+        feed(&mut pending, b"\x1b]99;;anonymous\x07");
+        assert_eq!(pending.notifications.back().unwrap().title, "anonymous");
+        assert!(pending.pending_notifications.contains_key("_auto_0"));
+        let token = |t: &Terminal| std::sync::Arc::downgrade(t.notifications.back().unwrap().live.as_ref().unwrap());
+        let first = token(&t);
+        feed(&mut t, b"\x1b]99;i=job;done\x07");
+        assert!(first.upgrade().is_none());
+        let second = token(&t);
+        feed(&mut t, b"\x1b]99;;anonymous\x07\x1b]99;i=job:p=close;\x07");
+        assert!(second.upgrade().is_none());
+        assert!(token(&other).upgrade().is_some());
+        assert_eq!(t.notifications.back().unwrap().title, "anonymous");
+    }
+
+    #[test]
+    fn batch_colors_share_slots_and_do_not_repaint_queries() {
+        let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]21;foreground=?;1=?;nonsense=?\x07");
+        assert_eq!(t.replies.take(), b"\x1b]21;foreground=rgb:10/20/30;1=rgb:aa/bb/cc;unknown=bm9uc2Vuc2U\x07");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1b]30001\x07\x1b]21;background=#ffffff;background=#000000;background=#ffffff;1=#123456;cursor=#121212\x07");
+        assert_eq!(t.replies.take(), b"\x1b[?997;2n");
+        assert_eq!(t.grid.get_palette_color(1), (18, 52, 86));
+        feed(&mut t, b"\x1b]30001\x07\x1b]21;1;cursor\x07\x1b]30101\x07");
+        assert_eq!(t.grid.colors.cursor, Some((18, 18, 18)));
+        feed(&mut t, b"\x1b]30101\x07");
+        assert_eq!(t.replies.take(), b"\x1b[?997;1n");
+        assert_eq!(t.grid.get_palette_color(1), (170, 187, 204));
+        assert_eq!(t.grid.colors.cursor, None);
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]30101\x07");
+        assert!(!t.grid.output_changed);
+        for _ in 0..20 { feed(&mut t, b"\x1b]30001\x07"); }
+        assert_eq!(t.grid.color_stack.len(), 16);
+        assert!(term(8, 3, b"").grid.color_stack.is_empty());
+        t.grid.reset();
+        assert!(t.grid.color_stack.is_empty());
+    }
+
+    #[test]
+    fn pointer_queries_are_passive_and_screen_local() {
+        let mut t = term(10, 3, b"\x1b]22;text\x07\x1b]22;>pointer,wait\x07\x1b]22;<\x07");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]22;?__current__,__default__,text,bogus\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1b]22;pointer,crosshair,1,0\x1b\\");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1b[?1049h\x1b]22;?__current__\x07\x1b]22;wait\x07\x1b[?1049l\x1b]22;<\x07");
+        assert_eq!(t.replies.take(), b"\x1b]22;0\x07");
+        assert_eq!(t.grid.pointer_shape().name(), "text");
+        t.grid.reset();
+        assert!(t.grid.pointers.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn indexed_refresh_reuses_rgba_and_ignores_unused_colors() {
+        let mut t = term(8, 3, b"\x1b_Ga=t,i=7,f=16,s=1,v=1,q=2;AX8=\x1b\\");
+        let ptr = t.images.get(7).unwrap().data.as_ptr();
+        t.dirty_image_ids.clear();
+        feed(&mut t, b"\x1b]21;2=#112233\x07");
+        assert!(t.dirty_image_ids.is_empty());
+        feed(&mut t, b"\x1b]21;1=#123456\x07");
+        assert!(t.dirty_image_ids.contains(&7));
+        assert_eq!(t.images.get(7).unwrap().data.as_ptr(), ptr);
+        assert_eq!(t.images.get(7).unwrap().data, [18, 52, 86, 127]);
+    }
+
+    #[test]
+    fn unplaced_previews_are_evicted_first() {
+        let mut t = term(8, 3, b"\x1b_Ga=t,i=1,f=24,s=1,v=1;AAAA\x1b\\");
+        for id in 2..100 {
+            feed(&mut t, format!("\x1b_Ga=t,i={id},N=1,f=24,s=1,v=1;AAAA\x1b\\").as_bytes());
+        }
+        t.images.placed.insert(2);
+        for _ in 3..100 { assert!(t.images.evict_one()); }
+        assert!(t.images.contains(1) && t.images.contains(2));
+        assert!(t.images.evict_one());
+        assert!(t.images.contains(2));
+    }
+
+    #[test]
+    fn past_output_tracks_prompt_across_reflow() {
+        let mut t = term(12, 3, b"\x1b]133;A\x07$ one\r\n\x1b]133;C\x07abcdefghi\r\n\x1b]133;D\x07\x1b]133;A\x07$ two\r\n\x1b]133;C\x07two\r\n\x1b]133;D\x07\x1b]133;A\x07$ ");
+        assert_eq!(t.last_output_text().as_deref(), Some("two\n"));
+        t.scroll_offset = t.grid.prompt_offset(0, true);
+        assert_eq!(t.last_output_text().as_deref(), Some("abcdefghi\n"));
+        t.resize(6, 3);
+        t.scroll_offset = t.grid.scrollback_len();
+        assert_eq!(t.last_output_text().as_deref(), Some("abcdefghi\n"));
+        t.scroll_offset -= 1;
+        assert_eq!(t.last_output_text(), None);
+        feed(&mut t, b"\x1b[3J");
+        assert_eq!(t.grid.command_at_prompt(1), None);
+        assert!(t.grid.shell.commands.iter().all(|cmd| cmd[0].0 >= t.grid.scrollback_total()));
+    }
+
+    #[test]
+    fn evicted_prompts_never_copy_the_newest_command() {
+        let mut t = term(12, 2, b"");
+        t.grid = grid::Grid::with_scrollback(12, 2, 4);
+        for i in 0..260 {
+            feed(&mut t, format!("\x1b]133;A\x07$ {i}\r\n\x1b]133;C\x07value{i}\r\n\x1b]133;D\x07").as_bytes());
+        }
+        assert!(t.grid.shell.commands.len() <= 256);
+        t.scroll_offset = t.grid.prompt_offset(0, true);
+        assert_eq!(t.last_output_text().as_deref(), Some("value259\n"));
+        t.scroll_offset = t.grid.prompt_offset(t.scroll_offset, true);
+        assert_eq!(t.last_output_text().as_deref(), Some("value258\n"));
+        t.scroll_offset = t.grid.scrollback_len();
+        assert_eq!(t.last_output_text(), None);
+    }
+
+    #[test]
     fn osc_99_follows_the_kitty_notification_spec() {
         // Chunks concatenate; base64 payloads decode.
         let t = term(10, 3, b"\x1b]99;i=1:d=0;Hello \x1b\\\x1b]99;i=1:d=0;world\x1b\\\x1b]99;i=1:p=body:e=1;Ym9keTsgMQ==\x1b\\");
@@ -7161,7 +7309,7 @@ fn shaping_follows_display_rows_through_history() {
     grid.scroll_up(1);
     let source = grid.display_row(0, 1).unwrap();
     assert!(source.ascii().is_some());
-    assert_eq!(shaper.shape_row(source), expected);
+    assert_eq!(shaper.shape_row(source, None, None, &[]), expected);
     assert!(source.ascii().is_some());
-    assert_eq!(shaper.shape_row(grid.display_row(1, 1).unwrap()), vec![None; 20]);
+    assert_eq!(shaper.shape_row(grid.display_row(1, 1).unwrap(), None, None, &[]), vec![None; 20]);
 }

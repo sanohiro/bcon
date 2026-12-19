@@ -1188,6 +1188,9 @@ pub struct ShellState {
     pub last_exit_code: Option<i32>,
     /// Absolute row and column of OSC 133 C and D, with an exclusive end.
     pub(super) output: [Option<(u64, usize)>; 2],
+    pub(super) pending_prompt: Option<(u64, usize)>,
+    // Prompt, OSC 133 C and exclusive D. Reflow remaps all three together.
+    pub(super) commands: VecDeque<[(u64, usize); 3]>,
 }
 
 /// Keyboard protocol state
@@ -1205,9 +1208,23 @@ pub struct KeyboardState {
     /// Kitty keyboard protocol stack (for nested push/pop)
     /// Max depth: 256 (per Kitty spec)
     pub kitty_stack: Vec<u32>,
+    // Only physical presses delivered past the IME can have a matching release.
+    reported_keys: std::collections::HashSet<u32>,
 }
 
 impl KeyboardState {
+    pub fn note_press(&mut self, code: u32) {
+        if self.kitty_flags & 2 != 0 {
+            self.reported_keys.insert(code);
+        } else {
+            self.reported_keys.remove(&code);
+        }
+    }
+
+    pub fn take_release(&mut self, code: u32) -> bool {
+        self.reported_keys.remove(&code) && self.kitty_flags & 2 != 0
+    }
+
     /// Push current flags onto stack and set new flags
     pub fn kitty_push(&mut self, flags: u32) {
         // Stack limit per Kitty spec
@@ -1256,7 +1273,7 @@ impl DefaultColors {
 }
 
 /// Dynamic colors (OSC 10/11/12)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DynamicColors {
     /// OSC 10 foreground color (RGB, None = use default)
     pub fg: Option<(u8, u8, u8)>,
@@ -1338,7 +1355,9 @@ pub struct Grid {
 
     // ===== Custom 256-color palette (OSC 4) =====
     /// Custom color palette overrides (None = use default)
-    custom_palette: [Option<(u8, u8, u8)>; 256],
+    pub(super) custom_palette: [Option<Rgb>; 256],
+    pub(super) pointers: [Vec<super::pointer_shape::PointerShape>; 2],
+    pub(super) color_stack: VecDeque<(DynamicColors, [Option<Rgb>; 256])>,
 
     // ===== Grouped state =====
     /// Terminal mode flags
@@ -1475,6 +1494,8 @@ impl Grid {
             window_title: None,
             title_stack: Vec::new(),
             custom_palette: [None; 256],
+            pointers: Default::default(),
+            color_stack: VecDeque::new(),
             modes: TerminalModes::new(),
             sixel_registers: None,
             just_reset: false,
@@ -1863,6 +1884,12 @@ impl Grid {
     // move of just part of the screen. Never copy unrelated replacement rows.
     fn discard_moved_output(&mut self, top: usize, bottom: usize) {
         if self.is_alternate_screen() { return; }
+        let first = self.scrollback_total + top as u64;
+        let after = self.scrollback_total + bottom as u64 + 1;
+        self.shell.commands.retain(|&[(prompt, _), _, end]| prompt >= after || end <= (first, 0));
+        if self.shell.pending_prompt.is_some_and(|(r, _)| (first..after).contains(&r)) {
+            self.shell.pending_prompt = None;
+        }
         if let [Some((start, _)), end] = self.shell.output {
             let last = end.map_or(u64::MAX, |(row, col)| row.saturating_sub(u64::from(col == 0)));
             if start <= self.scrollback_total + bottom as u64 && last >= self.scrollback_total + top as u64 {
@@ -1875,7 +1902,17 @@ impl Grid {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
             self.cells[self.cursor_row].prompt = true;
+            self.shell.pending_prompt = Some((self.scrollback_total + self.cursor_row as u64, 0));
         }
+    }
+
+    pub(super) fn command_at_prompt(&self, offset: usize) -> Option<[(u64, usize); 2]> {
+        let index = self.scrollback.len().checked_sub(offset)?;
+        if !self.scrollback.get(index)?.prompt { return None; }
+        let top = self.scrollback_total.checked_sub(offset as u64)?;
+        self.shell.commands.iter().rev().find_map(|&[(r, _), start, end]| {
+            (r == top).then_some([start, end])
+        })
     }
 
     pub fn prompt_offset(&self, offset: usize, previous: bool) -> usize {
@@ -1919,6 +1956,8 @@ impl Grid {
         // Reset Kitty keyboard protocol
         self.keyboard.kitty_flags = 0;
         self.keyboard.kitty_stack.clear();
+        self.keyboard.reported_keys.clear();
+        self.pointers = Default::default();
         self.keyboard.modify_other_keys = 0;
 
         // Reset mouse modes
@@ -2751,6 +2790,8 @@ impl Grid {
         self.scrollback_wrapped.shrink_to(32);
         // Placements are anchored to absolute rows; drop the ones now gone.
         let first_screen_row = self.scrollback_total;
+        self.shell.commands.retain(|cmd| cmd[0].0 >= first_screen_row);
+        self.shell.pending_prompt = self.shell.pending_prompt.filter(|&(r, _)| r >= first_screen_row);
         self.image_placements.retain(|p| {
             p.overlay || p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
         });
@@ -3926,8 +3967,10 @@ impl Grid {
         }
     }
 
-    /// Check if in alternate screen
-    #[allow(dead_code)]
+    pub fn pointer_shape(&self) -> super::pointer_shape::PointerShape {
+        self.pointers[self.is_alternate_screen() as usize].last().copied().unwrap_or_default()
+    }
+
     pub fn is_alternate_screen(&self) -> bool {
         self.alternate_screen.is_some()
     }
@@ -4382,7 +4425,9 @@ impl Grid {
 
         if !reflowed {
             if !self.is_alternate_screen() {
-                for pos in &mut self.shell.output {
+                let limit = self.scrollback_total + new_rows as u64;
+                self.shell.commands.retain(|cmd| cmd.iter().all(|&(r, c)| r < limit && c <= new_cols));
+                for pos in self.shell.output.iter_mut().chain([&mut self.shell.pending_prompt]) {
                     if pos.is_some_and(|(r, c)| r >= self.scrollback_total + new_rows as u64 || c > new_cols) {
                         *pos = None;
                     }
@@ -4505,6 +4550,19 @@ impl Grid {
             self.shell.output[1].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
         ];
         let mut new_marks = [None; 10];
+        // Visit historical endpoints once, even with a long scrollback.
+        let mut history = self.shell.commands.iter().flatten().copied().map(Some)
+            .chain([self.shell.pending_prompt]).collect::<Vec<_>>();
+        let mut ordered = Vec::new();
+        for (index, mark) in history.iter_mut().enumerate() {
+            if let Some((row, col)) = mark.take() {
+                if let Some(row) = row.checked_sub(oldest_line) {
+                    ordered.push((row as usize, col, index));
+                }
+            }
+        }
+        ordered.sort_unstable();
+        let mut ordered = ordered.into_iter().peekable();
         // Most scrollback precedes all cursor and viewport marks.
         let first_mark = marks.iter().flatten().map(|&(r, _)| r).min().unwrap_or(0);
 
@@ -4571,6 +4629,18 @@ impl Grid {
                 content_end = content_end.max(dest.saturating_add(p.covered_rows()));
             }
 
+            while let Some((row, col, i)) = ordered.next_if(|&(row, _, _)| row < end) {
+                if row < start { continue; }
+                if i % 3 == 0 {
+                    history[i] = Some((oldest_line + reflowed_rows.len() as u64, 0));
+                } else if let Some(index) = logical.cell_index(row, col) {
+                    let chunk = starts.partition_point(|&s| s <= index).saturating_sub(1);
+                    let col = index - starts[chunk];
+                    if col <= new_cols {
+                        history[i] = Some((oldest_line + (reflowed_rows.len() + chunk) as u64, col));
+                    }
+                }
+            }
             // A position maps to the output row holding its source cell.
             if end > first_mark {
                 // The cursor may stay just past a full row (pending wrap).
@@ -4655,6 +4725,14 @@ impl Grid {
                 (r < self.scrollback.len() + new_rows).then_some((r, c))
             });
         }
+        for pos in &mut history {
+            *pos = pos.filter(|&(r, _)| (lost..screen_start + new_rows).contains(&((r - oldest_line) as usize)));
+        }
+        self.shell.pending_prompt = history.pop().flatten();
+        self.shell.commands = history.chunks_exact(3).filter_map(|cmd| match cmd {
+            &[Some(prompt), Some(start), Some(end)] => Some([prompt, start, end]),
+            _ => None,
+        }).collect();
         for (pos, mapped) in self.shell.output.iter_mut().zip(&new_marks[8..]) {
             *pos = mapped.filter(|&(r, _)| r >= lost && r < screen_start + new_rows)
                 .map(|(r, c)| (oldest_line + r as u64, c));
@@ -5755,4 +5833,21 @@ mod tests {
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);
     }
+}
+
+#[test]
+fn releases_require_matching_pane_and_negotiated_press() {
+    let mut a = KeyboardState::default();
+    let mut b = KeyboardState::default();
+    a.note_press(4);
+    a.kitty_push(3);
+    b.kitty_push(3);
+    assert!(!a.take_release(4));
+    a.note_press(4);
+    assert!(!b.take_release(4));
+    assert!(a.take_release(4));
+    assert!(!a.take_release(4));
+    a.note_press(4);
+    a.kitty_pop(1);
+    assert!(!a.take_release(4));
 }

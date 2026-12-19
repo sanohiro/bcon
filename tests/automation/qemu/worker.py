@@ -83,6 +83,21 @@ def run(case, *, check_removal=False):
             display("\033[<u" if case == "kitty-pad" else "\033[?2004l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
+    elif case == "kitty-state":
+        previous = termios.tcgetattr(0)
+        try:
+            tty.setraw(0)
+            display("\033]30001\a\033]21;1=#1199dd\a\033[41m" + " " * 20 + "\033[0m")
+            display("\033]99;i=job;Started\a")
+            Path(case + ".ready").touch()
+            os.read(0, 1)
+            display("\033]30101\a\033]99;i=job:u=2;Failed\a")
+            os.read(0, 1)
+            display("\033]99;i=job:p=close;\a")
+            os.read(0, 1)
+        finally:
+            termios.tcsetattr(0, termios.TCSANOW, previous)
+        return
     elif case == "kitty-keys":
         import re
         import select

@@ -35,6 +35,8 @@ pub struct ShapedGlyph {
     pub cell_span: u8,
 }
 
+const RUN_START: u32 = 1 << 23;
+
 type Row = Vec<Option<ShapedGlyph>>;
 // The bounded maps compare complete keys even on a hash collision.
 // Separate storage lets callers borrow a hit without copying the row.
@@ -99,17 +101,23 @@ impl<'a> TextShaper<'a> {
     ///
     /// Returns one slot per column, ready for the renderer.
     pub fn shape_line(&mut self, grid: &Grid, row: usize) -> &[Option<ShapedGlyph>] {
-        self.shape_row(grid.display_row(row, 0).unwrap())
+        self.shape_row(grid.display_row(row, 0).unwrap(), None, None, &[])
     }
 
-    pub(crate) fn shape_row(&mut self, source: DisplayRow<'_>) -> &[Option<ShapedGlyph>] {
+    pub(crate) fn shape_row(
+        &mut self,
+        source: DisplayRow<'_>,
+        cursor: Option<usize>,
+        selection: Option<(usize, usize)>,
+        matches: &[(usize, usize, usize)],
+    ) -> &[Option<ShapedGlyph>] {
         let cols = source.len();
 
         // Key by regular-face text and cell widths
         // so moving a line during scrolling or reflow cannot produce a stale hit.
         let cacheable = cols <= 1024;
         self.row_key.clear();
-        if cacheable {
+        {
             // Unicode scalars use 21 bits. Pack width in the high byte so the
             // whole row can be hashed as a contiguous slice of integers.
             if let Some(ascii) = source.ascii() {
@@ -122,6 +130,34 @@ impl<'a> TextShaper<'a> {
                         .map(|cell| regular_char(cell) as u32 | ((cell.width as u32) << 24)),
                 );
             }
+            // A spare bit marks a break before this column. Cache by the
+            // resulting runs, independent of the actual highlight colors.
+            let mut split = |col: usize| {
+                if let Some(key) = self.row_key.get_mut(col) {
+                    *key |= RUN_START;
+                }
+            };
+            if source.ascii().is_none() {
+                for (col, pair) in source.cells().windows(2).enumerate() {
+                    if pair[0].fg != pair[1].fg || pair[0].attrs != pair[1].attrs {
+                        split(col + 1);
+                    }
+                }
+            }
+            if let Some(col) = cursor {
+                split(col);
+                split(col + 1);
+            }
+            if let Some((start, end)) = selection {
+                split(start);
+                split(end);
+            }
+            for &(start, end, _) in matches {
+                split(start);
+                split(end);
+            }
+        }
+        if cacheable {
             if let Some(&index) = self.rows.index.get(&self.row_key) {
                 return &self.rows.glyphs[index];
             }
@@ -165,6 +201,9 @@ impl<'a> TextShaper<'a> {
     fn push_cell(&mut self, col: usize, ch: char, width: u8) {
         let visible = width != 0 && !matches!(ch, ' ' | '\0');
         if visible && width == 1 && self.supports(ch) {
+            if self.row_key.get(col).is_some_and(|key| key & RUN_START != 0) {
+                self.flush_segment(col);
+            }
             self.buffer.add(ch, col as u32);
         } else {
             self.flush_segment(col);
@@ -426,5 +465,44 @@ fn combining_cells_and_braille_split_single_scalar_runs() {
     assert_eq!(grid.cell(0, 2).grapheme.as_str(), "x\u{323}");
     for (col, expected) in "x   x".chars().enumerate() {
         assert_eq!(regular_char(grid.cell(0, col)), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a local font or BCON_FONT"]
+fn ligature_boundaries_match_individual_glyph_pixels() {
+    use super::fontconfig::FontData;
+    use super::freetype::{FaceSource, FtFont, HintingMode, LcdFilterMode, LcdMode};
+    use crate::terminal::grid::Color;
+
+    let bytes = std::rc::Rc::new(crate::load_test_font().unwrap());
+    let font = FtFont::load(
+        FaceSource::Memory(FontData { bytes: bytes.clone(), index: 0 }),
+        20, LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light,
+    ).unwrap();
+    let pixels = |row: &[Option<ShapedGlyph>]| row.iter().map(|glyph| {
+        glyph.map(|g| font.rasterize_glyph_id(g.glyph_id.into()).unwrap().bitmap)
+    }).collect::<Vec<_>>();
+    let mut shaper = TextShaper::new(&bytes, 0).unwrap();
+    for pair in ["->", "==", "!="] {
+        let mut grid = Grid::new(2, 1);
+        let mut styled = Grid::new(2, 1);
+        let mut expected = Vec::new();
+        for ch in pair.chars() {
+            grid.put_char(ch);
+            styled.put_char(ch);
+            styled.set_fg(Color::Indexed(1));
+            let mut single = Grid::new(1, 1);
+            single.put_char(ch);
+            expected.extend(pixels(shaper.shape_line(&single, 0)));
+        }
+        let source = grid.display_row(0, 0).unwrap();
+        let normal = pixels(shaper.shape_line(&grid, 0));
+        eprintln!("{pair} differs from isolated glyphs: {}", normal != expected);
+        assert_eq!(pixels(shaper.shape_row(source, Some(1), None, &[])), expected);
+        assert_eq!(pixels(shaper.shape_row(source, None, Some((0, 1)), &[])), expected);
+        assert_eq!(pixels(shaper.shape_row(source, None, None, &[(1, 2, 0)])), expected);
+        assert_eq!(pixels(shaper.shape_line(&styled, 0)), expected);
+        assert_eq!(pixels(shaper.shape_line(&grid, 0)), normal);
     }
 }
