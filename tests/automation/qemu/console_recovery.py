@@ -526,8 +526,20 @@ sudo chvt 2""")
         assert state()[0] == right
         print("PASS cursor visibility across pointer removal and reconnect", flush=True)
 
-        sh("sed -i '/hide_when_typing/a hide_after_ms = 650' .config/bcon/config.toml")
+        # Keep one writer open across two valid TOML fragments. The first
+        # fragment alone would reset the mouse and pane bindings to defaults.
+        during = sh("""set -e
+cfg=.config/bcon/config.toml
+sed '/hide_when_typing/a hide_after_ms = 650' "$cfg" >next.toml
+exec 4>"$cfg"
+head -n 3 next.toml >&4
+sleep .5
+grep 'Config file change detected' bcon.log || true
+tail -n +4 next.toml >&4
+exec 4>&-""")
+        assert not during.strip(), f"reloaded incomplete settings: {during}"
         wait_for("idle hide enabled", lambda: "Config reload complete" in sh("cat bcon.log"), 5)
+        print("PASS config reload waits for the writer to close", flush=True)
         idle_box = (890, 240, 910, 260)
         guest.pointer(900, 250, "left")
         time.sleep(.85)
