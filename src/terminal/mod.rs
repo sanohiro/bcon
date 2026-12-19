@@ -521,12 +521,6 @@ pub struct ImageRegistry {
     placed: std::collections::HashSet<u32>,
 }
 
-/// The row a placement stores for `screen_row`: overlays (C=1) keep
-/// screen-relative rows, others absolute ones.
-fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: u64) -> u64 {
-    if placement.overlay { screen_row } else { screen_row + scrollback }
-}
-
 fn image_byte_size(image: &TerminalImage) -> usize {
     image.data.capacity()
         + image.frames.iter().map(|f| f.data.capacity()).sum::<usize>()
@@ -1904,7 +1898,7 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         let col = self.grid.cursor_col;
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1915,7 +1909,7 @@ impl Terminal {
                         let screen_row = params.y.saturating_sub(1) as u64;
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -1932,7 +1926,7 @@ impl Terminal {
                         let screen_row = params.y.saturating_sub(1) as u64;
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                         });
                     }
@@ -1948,7 +1942,7 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         let z = params.z_index;
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells
                               && p.z == z)
@@ -2141,8 +2135,8 @@ impl Terminal {
             height_cells: 0,
             pixel_width: width,
             pixel_height: height,
-            // Rows count the same way as the parent's (screen or absolute);
-            // the cursor never moves for a relative placement.
+            // Inherits the parent's C=1 flag; the cursor never moves for a
+            // relative placement.
             overlay: parent_overlay,
             z: spec.z,
             offset_x: spec.cell_x,
@@ -3184,11 +3178,7 @@ impl Terminal {
         if p.is_virtual {
             return true;
         }
-        let top = if p.overlay {
-            p.row as i64
-        } else {
-            p.row as i64 - self.grid.scrollback_total() as i64 + self.scroll_offset as i64
-        };
+        let top = p.row as i64 - self.grid.scrollback_total() as i64 + self.scroll_offset as i64;
         top + p.covered_rows() as i64 > 0 && top < self.grid.rows() as i64
     }
 
@@ -3215,7 +3205,7 @@ impl Terminal {
             return None;
         }
         let image = self.images.get(p.id)?;
-        let top = if p.overlay { p.row } else { p.row.checked_sub(self.grid.scrollback_total())? };
+        let top = p.row.checked_sub(self.grid.scrollback_total())?;
         let top = usize::try_from(top).ok()?;
         let height = (p.offset_y as f32 + p.draw_size(cell_w, cell_h).1) / cell_h;
         let end = top.saturating_add(height.ceil() as usize).saturating_add(1);
@@ -4719,7 +4709,11 @@ mod review_regression_tests {
         assert!(!t.images.contains(sixel));
         assert_eq!(t.grid.image_placements.len(), 1);
         let p = &t.grid.image_placements[0];
-        assert_eq!((p.id, p.row, p.col), (4, 2, 0));
+        // C=1 images are anchored to their line of text: the line below
+        // "ij" after the reflow, which is absolute row 4 (screen row 3).
+        assert_eq!((p.id, p.row, p.col), (4, 4, 0));
+        assert_eq!(p.row - t.grid.scrollback_total(), 3);
+        assert_eq!(row_text(&t, 2).trim_end(), "ij");
         feed(&mut t, b"\x1b_Ga=p,i=5,q=2\x1b\\");
         assert!(t.grid.references_image(5));
     }
