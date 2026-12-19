@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Scroll vertically over the tab bar to switch tabs, stopping at the first and last tabs.
 - Navigate OSC 1337 SetMark cursor-line bookmarks using the existing previous and next prompt bindings.
 - Set and clear horizontal tab stops with CTC and restore eight-column spacing with DECST8C.
 - Recognize legacy synchronized output delimiters `DCS = 1 s ST` and `DCS = 2 s ST` alongside DEC mode 2026.
@@ -40,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore focus to the most recently used pane in the expanding split when closing a pane.
+- Keep tabs visible and clickable when long titles overflow the screen, and account for wide characters in tab widths.
+- Keep pointer activity on the tab bar out of terminal applications while preserving drag releases.
 - Preserve Super-modified application keys when a shorter terminal binding exists. A held key no longer triggers a different configured shortcut when modifiers change.
 - Report the first mouse position after tracking or encoding changes and avoid duplicate SGR pixel motion reports.
 
