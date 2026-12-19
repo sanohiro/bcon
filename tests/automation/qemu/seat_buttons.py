@@ -33,6 +33,15 @@ if sys.argv[1:] == ["motion"]:
         print(load, int(start*1e6), int(time.monotonic()*1e6))
         time.sleep(.2)
     Path("load").unlink()
+    # Push past the right edge, then keep moving outwards. The application
+    # still receives motion, but the hardware cursor should stay put.
+    for label, delta, count in (("seek", 30, 150), ("edge", 1, 250), ("return", -1, 100)):
+        start = time.monotonic()
+        for i in range(count):
+            os.write(fd, struct.pack("llHHi", 0, 0, 2, 0, delta) + struct.pack("llHHi", 0, 0, 0, 0, 0))
+            time.sleep(max(0, start + (i + 1)*.001 - time.monotonic()))
+        print(label, int(start*1e6), int(time.monotonic()*1e6))
+        time.sleep(.2)
     os.close(fd)
     sys.exit()
 

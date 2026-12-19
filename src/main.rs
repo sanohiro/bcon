@@ -4865,19 +4865,36 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
 
                 let input::evdev::InputEvent::Mouse(ref mouse) = event else { continue };
-                if mouse_hidden && matches!(mouse, input::MouseEvent::Move { .. } | input::MouseEvent::ButtonPress { .. }) {
+                // Display only the last position in a motion burst. Keep all
+                // samples below for selection, hit testing and PTY reports.
+                let more_motion = matches!(pending_input.front(),
+                    Some(input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
+                let destination = match mouse {
+                    input::MouseEvent::Move { x, y } if !more_motion => Some((*x, *y)),
+                    input::MouseEvent::ButtonPress { x, y, .. } if mouse_hidden => Some((*x, *y)),
+                    _ => None,
+                };
+                if let Some((x, y)) = destination {
+                    let pos = display_config.cursor_position(x, y);
+                    // KMS rounds after rotation. The software overlay rounds
+                    // in logical coordinates, which differs at half pixels.
+                    let (old, new) = if hw_cursor.is_some() {
+                        (display_config.cursor_position(mouse_x, mouse_y), pos)
+                    } else {
+                        ((mouse_x, mouse_y), (x, y))
+                    };
+                    if mouse_hidden || old.0.round() != new.0.round() || old.1.round() != new.1.round() {
+                        if !drm::HardwareCursor::position(&mut hw_cursor, pos, mouse_hidden) {
+                            needs_redraw = true;
+                        }
+                    }
                     mouse_hidden = false;
-                    let pos = display_config.cursor_position(mouse_x, mouse_y);
-                    if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+                    (mouse_x, mouse_y) = (x, y);
                 }
                 if matches!(mouse, input::MouseEvent::ButtonPress { .. }) && url_menu.take().is_some() {
                     needs_redraw = true;
                     continue;
                 }
-                // The app receives every motion sample. Only the last consecutive
-                // position can be displayed by the hardware cursor.
-                let more_motion = matches!(pending_input.front(),
-                    Some(input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
                 // Notification panel mouse handling (modal)
                 if notification_panel_open {
                     let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
@@ -4920,15 +4937,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Scroll outside panel: close panel
                                 notification_panel_open = false;
                                 needs_redraw = true;
-                            }
-                            continue;
-                        }
-                        input::MouseEvent::Move { x, y, .. } => {
-                            mouse_x = *x;
-                            mouse_y = *y;
-                            if !more_motion {
-                                let pos = display_config.cursor_position(mouse_x, mouse_y);
-                                if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
                             }
                             continue;
                         }
@@ -5103,13 +5111,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 mouse_mods.bits(),
                                 pixel_coords,
                             );
-                        }
-                        mouse_x = *x;
-                        mouse_y = *y;
-                        // Hardware cursor: update position directly (no frame render needed)
-                        if !more_motion {
-                            let pos = display_config.cursor_position(mouse_x, mouse_y);
-                            if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
                         }
                     }
                     input::MouseEvent::ButtonRelease { button, x, y } => {
