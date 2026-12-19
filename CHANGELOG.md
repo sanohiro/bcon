@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Jump between matching brackets with `%` in copy mode, including nested pairs in scrollback and Japanese brackets.
+- Accept literal absolute paths in OSC 7 and quoted or unquoted OSC 9;9 working directory reports for the copy-path fallback.
 - Support application control of key repeat (DECARM) and legacy Delete reporting (private mode 1037), including mode queries and save/restore.
 - Reorder tabs by dragging or with the optional `move_tab_left` and `move_tab_right` bindings.
 - Detach a running pane into a new tab or join a single-pane tab to the left neighbor with the optional `detach_pane`, `join_tab_right` and `join_tab_down` bindings.
@@ -32,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Mark a background tab with an amber underline on a visual bell until selected. Bells on the current tab still flash the screen.
+- Replace pasted control characters other than tabs and line breaks with spaces in plain and bracketed paste.
+- Read OSC titles, links and other text payloads without allocating a parameter for every embedded semicolon.
 - Stop preliminary DRM device checks at the first suitable monitor and defer EDID reads to display setup.
 - Reuse the retained framebuffer when reconnecting a display at the same size. Share the screen copy shader across size changes.
 - Skip separate blink wakeups for hidden or steady cursors and panes without blinking text.
@@ -65,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep Sixel and anonymous Kitty graphics visible when a Kitty transmission claims the same image ID.
 - Send CRLF for legacy Return and keypad Enter when an application enables newline mode (CSI 20 h).
 - Reject configuration FIFOs without waiting for a writer, preserving the current settings on reload.
 - Keep NOTIFY_SOCKET out of terminal sessions and send STOPPING=1 on orderly shutdown after readiness, including for abstract Unix sockets.
