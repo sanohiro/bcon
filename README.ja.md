@@ -101,7 +101,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### 画面分割 & タブ
 - **ペイン分割**の既定キーは、右に分割が `Ctrl+Shift+Enter`、下に分割が `Ctrl+Shift+D` です。
-- **ペイン移動**は `Ctrl+Shift+矢印`、隣のペインとの位置交換は `Ctrl+Shift+X` → `矢印` です。[プリセット別のキー一覧](docs/keybinds.ja.md)
+- **ペイン移動**は `Ctrl+Shift+矢印`、隣のペインとの位置交換は `Ctrl+Shift+P` → `矢印` です。[プリセット別のキー一覧](docs/keybinds.ja.md)
 - **ペインリサイズ**: キーボードショートカットで分割比を調整
 - **ペインズーム**: アクティブペインをフルスクリーンに拡大/復元
 - **タブ**: 複数タブ、タブバー表示

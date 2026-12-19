@@ -23,7 +23,7 @@ English | **[Japanese](keybinds.ja.md)**
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
-| Swap Panes | `Ctrl+Shift+X` then `Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
+| Swap Panes | `Ctrl+Shift+P` then `Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
@@ -56,7 +56,7 @@ searches report an error if a logical line exceeds 1 MiB of UTF-8.
 
 ## Swap panes
 
-Press `Ctrl+Shift+X` and choose a neighbor with an arrow within four
+Press `Ctrl+Shift+P` and choose a neighbor with an arrow within four
 seconds. Hold or release `Ctrl+Shift` between the two keys. Press `Esc`
 to cancel. Focus follows the moved pane and the split ratios stay fixed.
 With a single pane or while zoomed, the prefix goes to the application.

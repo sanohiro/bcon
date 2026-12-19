@@ -736,7 +736,7 @@ impl KeybindConfig {
             pane_right: vec!["ctrl+shift+right".to_string()],
             pane_up: vec!["ctrl+shift+up".to_string()],
             pane_down: vec!["ctrl+shift+down".to_string()],
-            swap_pane: vec!["ctrl+shift+x".to_string()],
+            swap_pane: vec!["ctrl+shift+p".to_string()],
             swap_left: Vec::new(),
             swap_right: Vec::new(),
             swap_up: Vec::new(),
@@ -2308,19 +2308,23 @@ resolution = "auto"
     }
 
     #[test]
-    fn presets_leave_alt_shift_arrows_to_applications() {
+    fn presets_distinguish_swap_and_display_keys_and_preserve_application_shortcuts() {
         use xkbcommon::xkb::keysyms;
         for preset in [KeybindConfig::default_preset(), KeybindConfig::vim_preset(),
                        KeybindConfig::emacs_preset()] {
-            assert_eq!(preset.swap_pane, ["ctrl+shift+x"]);
+            assert_eq!(preset.swap_pane, ["ctrl+shift+p"]);
             assert!([&preset.swap_left, &preset.swap_right, &preset.swap_up, &preset.swap_down]
                 .iter().all(|keys| keys.is_empty()));
             let table = toml::Value::try_from(preset).unwrap();
             for (action, keys) in table.as_table().unwrap() {
                 for key in keys.as_array().unwrap() {
                     let binding = ParsedKeybind::parse(key.as_str().unwrap());
-                    assert_eq!(binding.matches(true, true, false, 45, keysyms::KEY_X),
-                               action == "swap_pane", "Ctrl+Shift+X conflict with {action}");
+                    assert_eq!(binding.matches(true, true, false, 25, keysyms::KEY_P),
+                               action == "swap_pane", "Ctrl+Shift+P conflict with {action}");
+                    assert_eq!(binding.matches(true, true, true, 25, keysyms::KEY_P),
+                               action == "display_next", "Ctrl+Alt+Shift+P conflict with {action}");
+                    assert!(!binding.matches(true, true, false, 45, keysyms::KEY_X),
+                            "{action} took Ctrl+Shift+X");
                     for (code, sym) in [(105, keysyms::KEY_Left), (106, keysyms::KEY_Right),
                                         (103, keysyms::KEY_Up), (108, keysyms::KEY_Down)] {
                         assert!(!binding.matches(false, true, true, code, sym), "{action} took {sym}");

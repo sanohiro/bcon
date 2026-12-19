@@ -23,7 +23,7 @@
 | 下に分割 | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | ペインを垂直分割 |
 | ペイン閉じる | `Ctrl+Shift+W` | 同左 | `Alt+Shift+W` | アクティブペインを閉じる |
 | ペイン移動 | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | ペイン間のフォーカス移動 |
-| ペイン交換 | `Ctrl+Shift+X` → `矢印` | 同左 | 同左 | フォーカスを保ったまま隣のペインと位置を交換 |
+| ペイン交換 | `Ctrl+Shift+P` → `矢印` | 同左 | 同左 | フォーカスを保ったまま隣のペインと位置を交換 |
 | ペインリサイズ | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | アクティブペインのリサイズ |
 | ペインズーム | `Ctrl+Shift+Z` | 同左 | 同左 | ペインズーム切替 |
 | 新規タブ | `Ctrl+Shift+T` | 同左 | 同左 | 新しいタブを開く |
@@ -54,7 +54,7 @@
 
 ## ペインを交換する
 
-分割中に `Ctrl+Shift+X` を押し、4秒以内に矢印で交換先を選びます。
+分割中に `Ctrl+Shift+P` を押し、4秒以内に矢印で交換先を選びます。
 `Ctrl+Shift` は押したままでも、離しても構いません。`Esc` で取り消します。
 分割比は変わらず、移動したペインにフォーカスが残ります。
 ペインが1つのときやズーム中は開始キーをアプリに渡します。

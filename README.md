@@ -103,7 +103,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Split Panes & Tabs
 - **Split panes** to the right with `Ctrl+Shift+Enter` or below with `Ctrl+Shift+D`.
-- **Move between panes** with `Ctrl+Shift+Arrow` and swap positions with `Ctrl+Shift+X` then `Arrow`. See [shortcuts by preset](docs/keybinds.md).
+- **Move between panes** with `Ctrl+Shift+Arrow` and swap positions with `Ctrl+Shift+P` then `Arrow`. See [shortcuts by preset](docs/keybinds.md).
 - **Pane Resize**: Adjust split ratios with keyboard shortcuts
 - **Pane Zoom**: Toggle zoom to expand active pane to full screen
 - **Tabs**: Multiple tabs with tab bar display

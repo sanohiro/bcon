@@ -455,10 +455,10 @@ class Guest:
             self.pointer(103, 98, "wheel-up", False)
             self.shell("sudo modprobe uinput && sudo python3 touchpad.py tap")
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
-            self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+shift+x")
+            self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+shift+p")
             expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
-                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x18")
+                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10")
         elif name == "ime-timeout":
             # Stop the guest daemon only after both input contexts are ready.
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
@@ -489,20 +489,20 @@ class Guest:
 
             self.expect("swap-before", lambda im: marker(im, False))
             # The application keeps modified arrows even with an adjacent pane.
-            self.keys("alt+shift+left alt+shift+right alt+shift+up alt+shift+down")
+            self.keys("alt+shift+left alt+shift+right alt+shift+up alt+shift+down ctrl+shift+x")
             def prompt(im):
                 # Only the swap toast has a second line of text.
                 return im.crop((716, 722, 1004, 742)).convert("L").getextrema()[1] > 130
 
-            self.keys("ctrl+shift+x")
+            self.keys("ctrl+shift+p")
             self.expect("swap-prompt", prompt)
             self.key("esc")
             self.expect("swap-cancel", lambda im: not prompt(im) and marker(im, False))
-            self.keys("ctrl+shift+x")
+            self.keys("ctrl+shift+p")
             self.key("left")
             self.expect("swap-left", lambda im: marker(im, True) and not marker(im, False))
             # Keep both modifiers pressed between the prefix and direction.
-            for code, down in [("ctrl", True), ("shift", True), ("x", True), ("x", False),
+            for code, down in [("ctrl", True), ("shift", True), ("p", True), ("p", False),
                                ("right", True), ("right", False), ("shift", False), ("ctrl", False)]:
                 key = {"type": "qcode", "data": code}
                 self.qmp("input-send-event", events=[
@@ -534,7 +534,7 @@ class Guest:
             self.key("ctrl", "d")
             self.expect("drag-restored", lambda im: self.font.find(im, "events")
                         and im.crop((512, 100, 513, 600)).getbbox() is None)
-            if received != "\033[1;4D\033[1;4C\033[1;4A\033[1;4Bkmbx":
+            if received != "\033[1;4D\033[1;4C\033[1;4A\033[1;4B\x18kmbx":
                 raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
             expected = "a\033[<0;10;5M\033[<0;10;5m\033[<64;10;5M"
         elif name == "geometry":
