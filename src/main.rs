@@ -3418,9 +3418,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if now.duration_since(last_blink_toggle).as_millis() >= CURSOR_BLINK_INTERVAL_MS as u128 {
             cursor_blink_visible = !cursor_blink_visible;
             last_blink_toggle = now;
-            let active = tab_mgr.active_terminal();
-            needs_redraw |= active.grid.cursor.blink && active.grid.cursor_visible()
-                && active.scroll_offset == 0 && active.copy_mode.is_none();
+            needs_redraw |= tab_mgr.active_terminal().cursor_blinks_in_view();
         }
         if now.duration_since(last_text_blink) >= Duration::from_millis(CURSOR_BLINK_INTERVAL_MS) {
             text_blink_visible = !text_blink_visible;
@@ -4197,7 +4195,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
 
-                    if !cursor_blink_visible && term.grid.cursor.blink {
+                    if !cursor_blink_visible && term.cursor_blinks_in_view() {
                         echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
                     last_blink_toggle = Instant::now();

@@ -377,11 +377,26 @@ def workload(name):
         with raw():
             display("\033[?1000h\033[?1006h")
             try:
+                timed = Path("frame-timing").exists()
+                if timed:
+                    display("\033[?12h\033[?25l")
                 Path("keys.ready").touch()
+                if timed:
+                    # The first key resets blink phase. No PTY echo or
+                    # visible cursor can justify a frame for the second.
+                    for key in (b"j", b"k"):
+                        if not select.select([0], [], [], 4)[0] or os.read(0, 1) != key:
+                            raise RuntimeError("missing hidden cursor key")
+                        time.sleep(.15)
+                        if key == b"j":
+                            start = time.monotonic_ns() // 1000
+                    end = time.monotonic_ns() // 1000
+                    display("\033[?12l\033[?25h")
                 buf = bytearray()
                 while not buf.endswith(b"\r") and select.select([0], [], [], 4)[0]:
                     buf.extend(os.read(0, 256))
-                return buf.removesuffix(b"\r").decode()
+                data = buf.removesuffix(b"\r").decode()
+                return [data, start, end] if timed else data
             finally:
                 display("\033[?1006l\033[?1000l")
     if name == "probe":

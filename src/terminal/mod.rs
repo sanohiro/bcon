@@ -3812,6 +3812,12 @@ impl Terminal {
         Some((p.clone(), image.scanout_key(), top))
     }
 
+    /// A timer tick and a key resetting the blink phase affect the same cursor.
+    pub fn cursor_blinks_in_view(&self) -> bool {
+        self.grid.cursor.blink && self.grid.cursor_visible()
+            && self.scroll_offset == 0 && self.copy_mode.is_none()
+    }
+
     pub fn mark_visible_blinking_rows(&mut self) -> bool {
         if self.grid.no_blink_at == Some(self.scroll_offset) {
             return false;

@@ -686,6 +686,11 @@ def exercise(g, name, layout, result):
             starts = [tuple(map(int, line.split())) for line in output.splitlines()]
             g.key("ret")
         elif name == "keys":
+            if result.get("frame_timing"):
+                g.key("j")
+                time.sleep(.55)
+                g.key("k")
+                time.sleep(.15)
             g.keys(
                 "up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a"
             )
@@ -830,6 +835,14 @@ def exercise(g, name, layout, result):
             return "difference"
         return "measured" if result[name]["seen"] and not value["status"] else "difference"
     if name == "keys":
+        if result.get("frame_timing"):
+            value, start, end = value
+            log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
+            flips, _ = scroll_frames(log, start, end)
+            count = sum(start <= t <= end for t in flips)
+            result["hidden_key_frames"] = count
+            if not flips or count:
+                raise RuntimeError(f"hidden cursor input caused {count} frames")
         result["keys"] = value
         ok = value == (
             "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
