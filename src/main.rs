@@ -1730,6 +1730,7 @@ fn main() -> Result<()> {
         (pane::NavDirection::Up, config::ParsedKeybinds::parse(&keys.swap_up)),
         (pane::NavDirection::Down, config::ParsedKeybinds::parse(&keys.swap_down)),
     ];
+    let mut kb_swap_pane = config::ParsedKeybinds::parse(&cfg.keybinds.swap_pane);
     let mut kb_swap = swap_keys(&cfg.keybinds);
     let mut kb_pane_left = config::ParsedKeybinds::parse(&cfg.keybinds.pane_left);
     let mut kb_pane_right = config::ParsedKeybinds::parse(&cfg.keybinds.pane_right);
@@ -2654,6 +2655,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         released: bool,
     }
     let mut pending_close: Option<PendingClose> = None;
+    let mut pending_swap: Option<(pane::PaneId, Instant)> = None;
 
     // Track previous overlay state to force full FBO clear when overlays disappear
     let mut pane_hit_rects = Vec::new();
@@ -3136,6 +3138,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 compose.reset();
                 toast_notifications.clear();
                 pending_close = None;
+                pending_swap = None;
                 ime_states.clear();
                 // A quick relogin (even by the same UID) must get a fresh
                 // input method. Drop the private launchers and discard any
@@ -3179,6 +3182,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             key_owners.clear();
             search_keys.clear();
             compose.reset();
+            if let Some((_, deadline)) = pending_swap.take() {
+                toast_notifications.retain(|t| t.show_until != deadline);
+            }
             if let Some(close) = pending_close.take() {
                 toast_notifications.retain(|t| t.show_until != close.deadline);
             }
@@ -3340,6 +3346,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let can_swap = tab_mgr.active_tab().pane_count() > 1 && !tab_mgr.is_zoomed();
+        if let Some((_, deadline)) = pending_swap.take_if(|(id, until)| {
+            !can_swap || *id != tab_mgr.active_pane_id() || *until <= Instant::now()
+                || !restore.master || trial_until.is_some()
+        }) {
+            toast_notifications.retain(|t| t.show_until != deadline);
+            needs_redraw = true;
+        }
         let mut term = tab_mgr.active_terminal_mut();
         // Config hot-reload (Linux only)
         #[cfg(target_os = "linux")]
@@ -3384,6 +3398,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 kb_split_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_right);
                 kb_split_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_down);
                 kb_close_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_pane);
+                kb_swap_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.swap_pane);
                 kb_swap = swap_keys(&new_cfg.keybinds);
                 kb_pane_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_left);
                 kb_pane_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_right);
@@ -3884,6 +3899,35 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             compose_target = Some(ime_target);
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                // Keep modifier releases paired with the original key presses.
+                // Unrelated input cancels the prompt and follows normal dispatch.
+                let mut swap_direction = None;
+                if let Some((_, deadline)) = pending_swap {
+                    use input::evdev::InputEvent;
+                    use xkbcommon::xkb::keysyms;
+                    let cancel = match &event {
+                        InputEvent::Key(k) => k.is_press && !input::is_modifier_keysym(k.keysym),
+                        InputEvent::Mouse(input::MouseEvent::Move { .. }) => false,
+                        _ => true,
+                    };
+                    if cancel {
+                        pending_swap = None;
+                        toast_notifications.retain(|t| t.show_until != deadline);
+                        needs_redraw = true;
+                        if let InputEvent::Key(k) = &event {
+                            if k.action == input::KeyAction::Press && !k.mods_alt && Instant::now() < deadline {
+                                swap_direction = match k.keysym {
+                                    keysyms::KEY_Escape => { evdev_kb.cancel_repeat(); continue; }
+                                    keysyms::KEY_Left => Some(pane::NavDirection::Left),
+                                    keysyms::KEY_Right => Some(pane::NavDirection::Right),
+                                    keysyms::KEY_Up => Some(pane::NavDirection::Up),
+                                    keysyms::KEY_Down => Some(pane::NavDirection::Down),
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                }
                 if let Some(close) = &mut pending_close {
                     use input::evdev::InputEvent;
                     match &event {
@@ -4220,10 +4264,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if let Some(&(direction, _)) = kb_swap.iter()
-                        .find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
-                    {
+                    if can_swap && kb_swap_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action != input::KeyAction::Press { continue; }
+                        evdev_kb.cancel_repeat();
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        pending_swap = Some((current_active_pid, deadline));
+                        toast_notifications.push(ToastEntry {
+                            owner: if is_root { term.logged_in_uid() } else { None },
+                            title: "Swap pane".into(),
+                            body: "Choose an arrow or press Esc".into(),
+                            urgency: 0, show_until: deadline,
+                        });
+                        needs_redraw = true;
+                        continue;
+                    }
+                    if let Some(direction) = swap_direction.or_else(|| {
+                        kb_swap.iter().find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
+                            .map(|(direction, _)| *direction)
+                    }) {
+                        if raw.action != input::KeyAction::Press { continue; }
+                        evdev_kb.cancel_repeat();
                         pointer.cancel(term);
                         if tab_mgr.active_tab_mut().swap_active(direction, available_rect) {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);

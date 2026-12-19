@@ -23,7 +23,7 @@ English | **[Japanese](keybinds.ja.md)**
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
-| Swap Panes | `Alt+Shift+Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
+| Swap Panes | `Ctrl+Shift+X` then `Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
@@ -56,10 +56,22 @@ searches report an error if a logical line exceeds 1 MiB of UTF-8.
 
 ## Swap panes
 
-`Alt+Shift+Arrow` keeps the split ratios and moves the focused pane.
-Swapping does nothing while zoomed or if there is no neighbor in that
-direction. Customize `swap_left`, `swap_right`, `swap_up` and `swap_down`
-under `[keybinds]`. An empty array `[]` unbinds that direction.
+Press `Ctrl+Shift+X` and choose a neighbor with an arrow within four
+seconds. Hold or release `Ctrl+Shift` between the two keys. Press `Esc`
+to cancel. Focus follows the moved pane and the split ratios stay fixed.
+With a single pane or while zoomed, the prefix goes to the application.
+The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
+
+Set `swap_pane` under `[keybinds]` to change the prefix or use `[]` to
+disable it. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
+and `swap_down` are unbound by default. Remove any explicit bindings
+such as `alt+shift+left` from older settings to release those keys.
+
+```toml
+[keybinds]
+swap_pane = "ctrl+shift+g"
+swap_right = "alt+shift+l"
+```
 
 ## Virtual consoles
 

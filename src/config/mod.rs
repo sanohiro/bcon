@@ -431,6 +431,9 @@ pub struct KeybindConfig {
     /// Navigate pane down
     #[serde(deserialize_with = "deserialize_keybind")]
     pub pane_down: Vec<String>,
+    /// Start a pane swap and wait for an arrow key.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_pane: Vec<String>,
     /// Exchange positions with the pane to the left.
     #[serde(deserialize_with = "deserialize_keybind")]
     pub swap_left: Vec<String>,
@@ -733,10 +736,11 @@ impl KeybindConfig {
             pane_right: vec!["ctrl+shift+right".to_string()],
             pane_up: vec!["ctrl+shift+up".to_string()],
             pane_down: vec!["ctrl+shift+down".to_string()],
-            swap_left: vec!["alt+shift+left".to_string()],
-            swap_right: vec!["alt+shift+right".to_string()],
-            swap_up: vec!["alt+shift+up".to_string()],
-            swap_down: vec!["alt+shift+down".to_string()],
+            swap_pane: vec!["ctrl+shift+x".to_string()],
+            swap_left: Vec::new(),
+            swap_right: Vec::new(),
+            swap_up: Vec::new(),
+            swap_down: Vec::new(),
             resize_left: vec!["ctrl+shift+alt+left".to_string()],
             resize_right: vec!["ctrl+shift+alt+right".to_string()],
             resize_up: vec!["ctrl+shift+alt+up".to_string()],
@@ -801,6 +805,7 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
             swap_left: pane.swap_left,
             swap_right: pane.swap_right,
             swap_up: pane.swap_up,
@@ -855,6 +860,7 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
             swap_left: pane.swap_left,
             swap_right: pane.swap_right,
             swap_up: pane.swap_up,
@@ -907,6 +913,7 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
             swap_left: pane.swap_left,
             swap_right: pane.swap_right,
             swap_up: pane.swap_up,
@@ -933,6 +940,7 @@ struct PaneTabKeybinds {
     pane_right: Vec<String>,
     pane_up: Vec<String>,
     pane_down: Vec<String>,
+    swap_pane: Vec<String>,
     swap_left: Vec<String>,
     swap_right: Vec<String>,
     swap_up: Vec<String>,
@@ -2297,6 +2305,29 @@ resolution = "auto"
             toml::from_str("[display]\nrotation = 90\nresolution = \"1920x1080@60\"").unwrap();
         assert_eq!(new.display.resolution.as_deref(), Some("1920x1080@60"));
         assert_eq!(new.display.normalized_rotation(), 90);
+    }
+
+    #[test]
+    fn presets_leave_alt_shift_arrows_to_applications() {
+        use xkbcommon::xkb::keysyms;
+        for preset in [KeybindConfig::default_preset(), KeybindConfig::vim_preset(),
+                       KeybindConfig::emacs_preset()] {
+            assert_eq!(preset.swap_pane, ["ctrl+shift+x"]);
+            assert!([&preset.swap_left, &preset.swap_right, &preset.swap_up, &preset.swap_down]
+                .iter().all(|keys| keys.is_empty()));
+            let table = toml::Value::try_from(preset).unwrap();
+            for (action, keys) in table.as_table().unwrap() {
+                for key in keys.as_array().unwrap() {
+                    let binding = ParsedKeybind::parse(key.as_str().unwrap());
+                    assert_eq!(binding.matches(true, true, false, 45, keysyms::KEY_X),
+                               action == "swap_pane", "Ctrl+Shift+X conflict with {action}");
+                    for (code, sym) in [(105, keysyms::KEY_Left), (106, keysyms::KEY_Right),
+                                        (103, keysyms::KEY_Up), (108, keysyms::KEY_Down)] {
+                        assert!(!binding.matches(false, true, true, code, sym), "{action} took {sym}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

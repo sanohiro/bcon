@@ -23,7 +23,7 @@
 | 下に分割 | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | ペインを垂直分割 |
 | ペイン閉じる | `Ctrl+Shift+W` | 同左 | `Alt+Shift+W` | アクティブペインを閉じる |
 | ペイン移動 | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | ペイン間のフォーカス移動 |
-| ペイン交換 | `Alt+Shift+矢印` | 同左 | 同左 | フォーカスを保ったまま隣のペインと位置を交換 |
+| ペイン交換 | `Ctrl+Shift+X` → `矢印` | 同左 | 同左 | フォーカスを保ったまま隣のペインと位置を交換 |
 | ペインリサイズ | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | アクティブペインのリサイズ |
 | ペインズーム | `Ctrl+Shift+Z` | 同左 | 同左 | ペインズーム切替 |
 | 新規タブ | `Ctrl+Shift+T` | 同左 | 同左 | 新しいタブを開く |
@@ -54,7 +54,22 @@
 
 ## ペインを交換する
 
-`Alt+Shift+矢印` で分割比を維持したまま隣のペインと入れ替えます。ズーム中と指定方向にペインがない場合は移動しません。`[keybinds]` の `swap_left`、`swap_right`、`swap_up`、`swap_down` で変更できます。空配列 `[]` でその方向の割り当てを解除できます。
+分割中に `Ctrl+Shift+X` を押し、4秒以内に矢印で交換先を選びます。
+`Ctrl+Shift` は押したままでも、離しても構いません。`Esc` で取り消します。
+分割比は変わらず、移動したペインにフォーカスが残ります。
+ペインが1つのときやズーム中は開始キーをアプリに渡します。
+`Alt+Shift+矢印` は分割中もアプリに渡します。
+
+`[keybinds]` の `swap_pane` で開始キーを変更できます。`[]` で無効にできます。
+方向ごとの直接操作は既定で未割り当てです。`swap_left`、`swap_right`、
+`swap_up`、`swap_down` に個別に割り当てられます。
+以前の設定に `alt+shift+left` などを明示している場合は、その割り当てを削除してください。
+
+```toml
+[keybinds]
+swap_pane = "ctrl+shift+g"
+swap_right = "alt+shift+l"
+```
 
 ## 仮想コンソールの切替
 
