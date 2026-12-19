@@ -84,6 +84,19 @@ impl Plane {
         })
     }
 
+    // Exporting a sync file also exports the GBM buffer. Do neither for
+    // a plane without IN_FENCE_FD or a rejected TEST_ONLY request.
+    fn attach_fence(
+        &self,
+        req: &mut AtomicModeReq,
+        export: impl FnOnce() -> Option<OwnedFd>,
+    ) -> Option<OwnedFd> {
+        let input = self.input?;
+        let fence = export()?;
+        req.add_raw_property(self.id.into(), input, fence.as_raw_fd() as u64);
+        Some(fence)
+    }
+
     fn place(
         &self,
         req: &mut AtomicModeReq,
@@ -383,7 +396,7 @@ impl Atomic {
         config: &DisplayConfig,
         base: Fb,
         layer: Option<(Region, Fb)>,
-        fence: Option<&OwnedFd>,
+        export: impl FnOnce() -> Option<OwnedFd>,
     ) -> io::Result<Option<OwnedFd>> {
         let mut req = AtomicModeReq::new();
         let region = layer.map(|v| v.0);
@@ -441,9 +454,8 @@ impl Atomic {
                 return Err(err);
             }
         }
-        if let (Some(input), Some(fence)) = (rendered.input, fence) {
-            req.add_raw_property(rendered.id.into(), input, fence.as_raw_fd() as u64);
-        }
+        // The raw descriptor in the request must survive the commit.
+        let _acquire = rendered.attach_fence(&mut req, export);
         let release = self.commit(device, req)?;
         if region != self.active {
             log::info!(
@@ -463,7 +475,7 @@ impl Atomic {
         device: &Device,
         region: Region,
         fb: Fb,
-        fence: Option<&OwnedFd>,
+        export: impl FnOnce() -> Option<OwnedFd>,
     ) -> io::Result<Option<OwnedFd>> {
         if self.active != Some(region) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -475,9 +487,8 @@ impl Atomic {
         };
         let mut req = AtomicModeReq::new();
         req.add_raw_property(plane.id.into(), plane.fb, u32::from(fb) as u64);
-        if let (Some(input), Some(fence)) = (plane.input, fence) {
-            req.add_raw_property(plane.id.into(), input, fence.as_raw_fd() as u64);
-        }
+        // The raw descriptor in the request must survive the commit.
+        let _acquire = plane.attach_fence(&mut req, export);
         self.commit(device, req)
     }
 
@@ -607,9 +618,18 @@ fn vkms_plane_transitions() -> anyhow::Result<()> {
         } else {
             base
         };
+        // Hide the optional input property for the primary-only commit.
+        let input = kms.primary.input;
+        if layout.is_none() { kms.primary.input = None; }
+        let mut exported = false;
         let release = kms
-            .submit(&device, &config, fb, region, Some(&acquire))?
+            .submit(&device, &config, fb, region, || {
+                exported = true;
+                Some(acquire.try_clone().unwrap())
+            })?
             .expect("release fence");
+        assert_eq!(exported, layout.is_some());
+        kms.primary.input = input;
         for fd in [release.as_raw_fd(), device.as_raw_fd()] {
             let mut p = libc::pollfd {
                 fd,
@@ -641,7 +661,9 @@ fn vkms_plane_transitions() -> anyhow::Result<()> {
         height: size.1,
     };
     let err = kms
-        .submit(&device, &config, base, Some((invalid, image)), None)
+        .submit(&device, &config, base, Some((invalid, image)), || {
+            panic!("exported a fence before accepting the layout")
+        })
         .unwrap_err();
     // Some kernels report insufficient plane space instead of EINVAL.
     // Only EINVAL is stable enough to cache until a modeset.

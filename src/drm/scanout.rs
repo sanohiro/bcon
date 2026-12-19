@@ -344,12 +344,11 @@ impl Scanout {
             "video plane changed"
         );
         frame.set_terminal_format(device, region)?;
-        let fence = frame.bo.as_ref().and_then(read_fence);
         let release = self.atomic.as_ref().unwrap().update_terminal(
             device,
             region,
             frame.fb,
-            fence.as_ref(),
+            || frame.bo.as_ref().and_then(read_fence),
         )?;
         // The previous frame must retain ownership on commit failure.
         frame.video = self.current.as_mut().unwrap().video.take();
@@ -441,8 +440,9 @@ impl Scanout {
                 .as_mut()
                 .filter(|a| layer.is_some() || a.needed())
             {
-                let fence = frame.bo.as_ref().and_then(read_fence);
-                match atomic.submit(device, config, frame.fb, layer, fence.as_ref()) {
+                match atomic.submit(device, config, frame.fb, layer, || {
+                    frame.bo.as_ref().and_then(read_fence)
+                }) {
                     Ok(release) => {
                         self.pending = Some(Pending {
                             frame,
