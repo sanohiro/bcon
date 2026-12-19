@@ -3582,8 +3582,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         scanout.invalidate_route();
                         display_request = Some(if trial_until.is_some() { Request::Restore } else { Request::Reconfigure });
                     }
-                    if let Some(old) = &mut trial_origin { old.disconnected(&changes); }
-                    if previous_output.as_mut().is_some_and(|old| old.disconnected(&changes)) {
+                    if let Some(old) = &mut trial_origin { old.disconnected(&changes, &invalidated); }
+                    if previous_output.as_mut().is_some_and(|old| old.disconnected(&changes, &invalidated)) {
                         previous_output = None;
                     }
                 }

@@ -583,6 +583,31 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_monitor_invalidates_a_saved_preview_without_unplugging_it() {
+        use crate::drm::output::RestoreTarget;
+        let original = screen(1, 77);
+        let mut profiles = Profiles::new(&Default::default(), DisplayStartup::Manual,
+            std::slice::from_ref(&original));
+        let config = DisplayConfig {
+            connector_handle: original.handle,
+            crtc_handle: std::num::NonZeroU32::new(3).unwrap().into(),
+            mode: mode(1920, 1080),
+            width: 1920, height: 1080, rotation: 90, hdr: Default::default(),
+        };
+        let mut target = RestoreTarget::new(&config, false);
+        for serial in [78, 77] {
+            let old = [original.clone()];
+            let new = [original.clone(), screen(2, serial)];
+            let changes = crate::drm::hotplug::detect_changes(&old, &new);
+            let invalidated = profiles.update(&new, &changes);
+            assert_eq!(invalidated.contains(&original.handle), serial == 77);
+            assert!(!target.disconnected(&changes, &invalidated));
+            assert_eq!(target.matches(&config), serial != 77);
+            profiles.identify(&old);
+        }
+    }
+
+    #[test]
     fn history_is_local_and_dies_on_replacement() {
         let a = screen(1, 77);
         let b = screen(2, 78);

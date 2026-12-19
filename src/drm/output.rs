@@ -136,8 +136,14 @@ impl RestoreTarget {
         self.mode = None;
     }
 
-    pub fn disconnected(&mut self, changes: &super::hotplug::ConnectorChanges) -> bool {
-        if changes.mode_changed.contains(&self.connector) { self.forget_mode(); }
+    /// Keep the port for rollback but drop its timing and rotation even
+    /// when a second monitor made the old profile ambiguous without unplugging.
+    pub fn disconnected(
+        &mut self,
+        changes: &super::hotplug::ConnectorChanges,
+        invalidated: &std::collections::HashSet<drm::control::connector::Handle>,
+    ) -> bool {
+        if invalidated.contains(&self.connector) { self.forget_mode(); }
         if changes
             .disconnected
             .iter()
