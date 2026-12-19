@@ -70,6 +70,12 @@ if sys.argv[1:] == ["wheel"]:
         os.write(second, struct.pack("llHHi", 0, 0, 0, 0, 0))
         time.sleep(.04)
     time.sleep(.2)
+    # Two isolated half-notches should not combine into a third report.
+    for _ in range(2):
+        os.write(second, struct.pack("llHHi", 0, 0, 2, 11, 60)
+                 + struct.pack("llHHi", 0, 0, 0, 0, 0))
+        time.sleep(.75)
+    assert Path("events").read_bytes().count(b"M") == 2, "stale wheel fraction"
     os.close(second)
     sys.exit()
 

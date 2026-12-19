@@ -496,6 +496,7 @@ pub struct EvdevKeyboard {
     // A device switch must not carry fractional scroll or click counts.
     stream: u64,
     source: Option<(LibinputDevice, PointerSource)>,
+    last_wheel_us: Option<u64>,
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
@@ -595,6 +596,7 @@ impl EvdevKeyboard {
             mouse_config: mouse_config.clone(),
             stream: 0,
             source: None,
+            last_wheel_us: None,
             gesture: None,
             rotation: 0,
         })
@@ -863,6 +865,14 @@ impl EvdevKeyboard {
                                 _ => PointerSource::Continuous,
                             };
                             let finger = source == PointerSource::Finger;
+                            // Unlike finger scrolling, a wheel has no stop event.
+                            // Split bursts by device time, even in a delayed dispatch.
+                            if source == PointerSource::Wheel {
+                                let now = scroll.time_usec();
+                                if self.last_wheel_us.replace(now).is_some_and(|last| now.wrapping_sub(last) > 500_000) {
+                                    self.source = None;
+                                }
+                            }
                             let stream = self.pointer_stream(scroll.device(), source);
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
