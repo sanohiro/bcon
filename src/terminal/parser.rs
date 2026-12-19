@@ -339,6 +339,7 @@ impl<'a> Perform for Performer<'a> {
                     _ => {}
                 }
             }
+            ('w', [b'$']) if param0 == 1 => self.pty_response.extend_from_slice(self.grid.cursor_report().as_bytes()),
             ('w', [b'$']) if param0 == 2 => self.grid.report_tab_stops(self.pty_response),
             // DEC printer and locator status. Ordinary mouse tracking is not a DEC locator.
             ('n', [b'?']) if param0 == 15 => self.pty_response.extend_from_slice(b"\x1b[?13n"),

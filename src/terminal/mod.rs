@@ -992,7 +992,7 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
-    DcsTabs { escape: bool },
+    DcsPresentation { cursor: bool, escape: bool },
     DcsSync { enable: bool, escape: bool },
     DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
@@ -1906,9 +1906,10 @@ impl Terminal {
                         self.clear_control_buffer();
                         self.apc_state = ApcState::Escape;
                     } else if (0x40..=0x7E).contains(&byte) {
-                        if byte == b't' && self.apc_buffer == b"2$" {
+                        if byte == b't' && matches!(self.apc_buffer.as_slice(), b"1$" | b"2$") {
+                            let cursor = self.apc_buffer[0] == b'1';
                             self.apc_buffer.clear();
-                            self.apc_state = ApcState::DcsTabs { escape: false };
+                            self.apc_state = ApcState::DcsPresentation { cursor, escape: false };
                         } else if byte == b's' && matches!(self.apc_buffer.as_slice(), b"=1" | b"=2") {
                             self.apc_state = ApcState::DcsSync {
                                 enable: self.apc_buffer[1] == b'1', escape: false,
@@ -1936,10 +1937,14 @@ impl Terminal {
                         self.apc_state = ApcState::DiscardDcs;
                     }
                 }
-                // DECRSPS: replace the stops only after a complete, valid string.
-                ApcState::DcsTabs { escape } => {
+                // DECRSPS: restore the cursor or tabs only after a complete, valid string.
+                ApcState::DcsPresentation { cursor, escape } => {
                     if (!escape && byte == 0x9c) || (escape && byte == b'\\') {
-                        self.grid.restore_tab_stops(&self.apc_buffer);
+                        if cursor {
+                            self.grid.restore_cursor_report(&self.apc_buffer);
+                        } else {
+                            self.grid.restore_tab_stops(&self.apc_buffer);
+                        }
                         self.clear_control_buffer();
                         self.apc_state = ApcState::Normal;
                     } else if escape {
@@ -1947,8 +1952,8 @@ impl Terminal {
                         self.apc_state = ApcState::Escape;
                         i -= 1;
                     } else if byte == 0x1b {
-                        self.apc_state = ApcState::DcsTabs { escape: true };
-                    } else if (byte.is_ascii_digit() || byte == b'/') && self.apc_buffer.len() < 65536 {
+                        self.apc_state = ApcState::DcsPresentation { cursor, escape: true };
+                    } else if byte.is_ascii_graphic() && self.apc_buffer.len() < if cursor { 128 } else { 65536 } {
                         self.apc_buffer.push(byte);
                     } else {
                         self.clear_control_buffer();
@@ -5047,6 +5052,42 @@ mod animation_tests {
         assert_eq!(t.replies.take(), b"\x1b[0;3;42m\x1b[0;3;31;42m\x1b[0m");
         assert_eq!(t.grid.pen_sgr(), "0;4:3;38;2;8;9;10");
         assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
+    fn xterm_cursor_report_roundtrips_pending_wrap_and_charset() {
+        let mut t = Terminal::new(18, 5).unwrap();
+        feed_output(&mut t, b"\x1b[1$w");
+        assert_eq!(t.replies.take(), b"\x1bP1$u1;1;1;@;@;@;0;2;L;BBAA\x1b\\");
+        feed_output(&mut t, b"\x1b[2;4r\x1b[?6h\x1b[1;18H\x1b[1;4;5;7m\x1b[1\"q\x1b)0\x0eX");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[1$w");
+        let mut restore = t.replies.take();
+        assert_eq!(restore, b"\x1bP1$u2;18;1;O;A;I;1;2;L;B0AA\x1b\\");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        restore[4] = b't';
+        feed_output(&mut t, b"\x1b[?6l\x1b[0;31m\x1b[2\"q\x0f\x1b)B");
+        for byte in restore { feed_output(&mut t, &[byte]); }
+        assert_eq!(t.grid.pen_sgr(), "0;1;5;7;4;31");
+        assert!(t.grid.protected() && t.grid.origin_mode());
+        feed_output(&mut t, b"q");
+        assert_eq!(t.grid.cell(2, 0).grapheme, "─");
+        assert_eq!(t.grid.cursor_col, 1);
+    }
+
+    #[test]
+    fn xterm_invalid_or_cancelled_cursor_restore_is_atomic() {
+        let mut t = Terminal::new(18, 5).unwrap();
+        let valid = b"\x1bP1$t2;3;1;A;@;@;0;2;L;BBAA";
+        feed_output(&mut t, valid);
+        feed_output(&mut t, b"\x18\x1bP1$t3;4;1;O;A;A;1;2;L;B0AX\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 0));
+        assert_eq!(t.grid.pen_sgr(), "0");
+        feed_output(&mut t, valid);
+        feed_output(&mut t, b"\x9c");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 2));
+        assert_eq!(t.grid.pen_sgr(), "0;1");
     }
 
     #[test]

@@ -3361,6 +3361,55 @@ impl Grid {
         for stop in stops.iter_mut().skip(8).step_by(8) { *stop = true; }
     }
 
+    /// DECCIR uses physical coordinates, including when DECOM is set.
+    pub(super) fn cursor_report(&self) -> String {
+        let bit = |attr, value| if self.pen.attrs.contains(attr) { value } else { 0 };
+        let rendition = 0x40u8 | bit(CellAttrs::BOLD, 1) | bit(CellAttrs::UNDERLINE, 2)
+            | bit(CellAttrs::BLINK, 4) | bit(CellAttrs::INVERSE, 8);
+        let protection = 0x40u8 | bit(CellAttrs::PROTECTED, 1);
+        let pending = self.modes.auto_wrap && self.cursor_col == self.cols;
+        let flags = 0x40u8 | u8::from(self.modes.origin_mode) | (u8::from(pending) << 3);
+        let code = |cs| match cs { Charset::Ascii => 'B', Charset::DecSpecial => '0' };
+        format!("\x1bP1$u{};{};1;{};{};{};{};2;L;{}{}AA\x1b\\",
+            self.cursor_row + 1, (self.cursor_col + 1).min(self.cols),
+            rendition as char, protection as char, flags as char,
+            self.active_charset, code(self.charset_g0), code(self.charset_g1))
+    }
+
+    pub(super) fn restore_cursor_report(&mut self, data: &[u8]) {
+        // Validate every field before changing the live cursor. The UTF-8 grid
+        // supports GL shifts between G0 and G1 and fixed Latin-1 G2/G3 slots.
+        let mut parts = data.split(|&b| b == b';');
+        let fields: [_; 10] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+        let [row, col, b"1", [rend @ 0x40..=0x4f], [protect @ 0x40..=0x41],
+            [flags @ (0x40 | 0x41 | 0x48 | 0x49)], [gl @ (b'0' | b'1')], b"2", b"L",
+            [g0 @ (b'B' | b'0'), g1 @ (b'B' | b'0'), b'A', b'A']] = fields else { return };
+        if parts.next().is_some() { return; }
+        let position = |field: &[u8], limit| {
+            if !field.iter().all(u8::is_ascii_digit) { return None; }
+            let n = std::str::from_utf8(field).ok()?.parse::<usize>().ok()?;
+            (1..=limit).contains(&n).then(|| n - 1)
+        };
+        let Some(row) = position(row, self.rows) else { return };
+        let Some(col) = position(col, self.cols) else { return };
+        let origin = flags & 1 != 0;
+        if origin && !(self.scroll_top..=self.scroll_bottom).contains(&row) { return; }
+        if flags & 8 != 0 && col + 1 != self.cols { return; }
+        self.cursor_row = row;
+        self.cursor_col = if flags & 8 != 0 && self.modes.auto_wrap { self.cols } else { col };
+        self.modes.origin_mode = origin;
+        self.pen.attrs.set(CellAttrs::BOLD, rend & 1 != 0);
+        self.pen.attrs.set(CellAttrs::BLINK, rend & 4 != 0);
+        self.pen.attrs.set(CellAttrs::INVERSE, rend & 8 != 0);
+        self.pen.attrs.set(CellAttrs::PROTECTED, protect & 1 != 0);
+        self.set_underline_style(if rend & 2 != 0 { UnderlineStyle::Single } else { UnderlineStyle::None });
+        self.active_charset = gl - b'0';
+        let charset = |c| if c == b'0' { Charset::DecSpecial } else { Charset::Ascii };
+        self.charset_g0 = charset(*g0);
+        self.charset_g1 = charset(*g1);
+        self.zwj_cursor = None;
+    }
+
     pub(super) fn report_tab_stops(&self, reply: &mut Vec<u8>) {
         reply.extend_from_slice(b"\x1bP2$u");
         let mut first = true;
@@ -3378,6 +3427,7 @@ impl Grid {
         let mut stops = vec![false; self.cols];
         if !data.is_empty() {
             for field in data.split(|&b| b == b'/') {
+                if !field.iter().all(u8::is_ascii_digit) { return; }
                 let Ok(text) = std::str::from_utf8(field) else { return };
                 let Ok(col) = text.parse::<usize>() else { return };
                 if col == 0 { return; }
