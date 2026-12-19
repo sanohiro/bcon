@@ -1413,7 +1413,7 @@ def machine(artifacts, provision=None, *, base=None, seed=None, display=(1024, 7
         cmd = ["qemu-system-x86_64", "-machine", chipset, "-cpu", "max", "-smp", "4", "-m", "4096",
                "-display", "sdl,gl=on" if virgl else "none", "-vga", "none",
                "-device", f"{adapter},xres={display[0]},yres={display[1]}",
-               "-device", "qemu-xhci", "-device", "virtio-tablet-pci" if virtio_tablet else "usb-tablet",
+               "-device", "qemu-xhci", "-device", "virtio-tablet-pci" if virtio_tablet else "usb-tablet,id=bcon_tablet",
                "-no-reboot",
                "-nic", network + "hostfwd=tcp:127.0.0.1:0-:22",
                "-drive", f"file={disk},if=virtio,format=qcow2",

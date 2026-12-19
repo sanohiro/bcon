@@ -497,6 +497,7 @@ pub struct EvdevKeyboard {
     screen_height: f64,
     /// Mouse speed multiplier
     mouse_speed: f64,
+    pointers: usize,
     confirm_keyboards: usize,
     keyboards: Vec<LibinputDevice>,
     typing_keyboard: bool,
@@ -600,6 +601,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            pointers: 0,
             confirm_keyboards: 0,
             keyboards: Vec::new(),
             typing_keyboard: false,
@@ -640,6 +642,10 @@ impl EvdevKeyboard {
             speed.max(0.1)
         };
         self.logical_mouse()
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        self.pointers != 0
     }
 
     pub fn can_confirm_display(&self) -> bool {
@@ -961,6 +967,9 @@ impl EvdevKeyboard {
                     DeviceEvent::Added(ev) => {
                         let mut device = ev.device();
                         debug!("Input device added: {:?}", device.name());
+                        if device.has_capability(input::DeviceCapability::Pointer) {
+                            self.pointers += 1;
+                        }
                         if device.has_capability(input::DeviceCapability::Keyboard)
                             && device.keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards += 1;
@@ -978,6 +987,9 @@ impl EvdevKeyboard {
                     DeviceEvent::Removed(ev) => {
                         debug!("Input device removed: {:?}", ev.device().name());
                         let removed = ev.device();
+                        if removed.has_capability(input::DeviceCapability::Pointer) {
+                            self.pointers = self.pointers.saturating_sub(1);
+                        }
                         // Some backends emit a normal gesture end immediately
                         // before removal, even with fingers still down.
                         events.retain(|event| !matches!(event,
@@ -1073,6 +1085,7 @@ impl EvdevKeyboard {
     pub fn suspend(&mut self) {
         self.retry_resume = None;
         self.typing_keyboard = false;
+        self.pointers = 0;
         self.confirm_keyboards = 0;
         info!("Suspending libinput");
         self.keyboards.clear();

@@ -2687,6 +2687,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut screenshot_job: Option<std::thread::JoinHandle<Result<()>>> = None;
 
     let mut mouse_hidden = false;
+    let mut pointer_present = false;
     let mut url_menu: Option<(pane::PaneId, Vec<String>, usize)> = None;
     let url_page = |height: u32, cell_h: f32| ((height as f32 / cell_h) as usize).saturating_sub(2).clamp(1, 9);
     // Notification panel state
@@ -3810,6 +3811,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
         }
+        // Check the whole batch. Replacing one pointer while another is
+        // attached must not reveal a cursor hidden by keyboard input.
+        let had_pointer = pointer_present;
+        pointer_present = evdev_keyboard.as_ref().is_some_and(|kb| kb.has_pointer());
+        if !pointer_present && !mouse_hidden {
+            mouse_hidden = true;
+            if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
+        } else if pointer_present && !had_pointer && mouse_hidden {
+            mouse_hidden = false;
+            let pos = display_config.cursor_position(mouse_x, mouse_y);
+            if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+        }
         // Drain libinput first so hotplug can flush duplicate kernel bytes
         // before any input is forwarded to a PTY.
         let read_tty = evdev_keyboard.is_none()
@@ -4836,7 +4849,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if mouse_hidden && *notches != 0.0 => Some((*x, *y)),
                     _ => None,
                 };
-                if let Some((x, y)) = destination {
+                if let Some((x, y)) = destination.filter(|_| pointer_present) {
                     let pos = display_config.cursor_position(x, y);
                     // KMS rounds after rotation. The software overlay rounds
                     // in logical coordinates, which differs at half pixels.
@@ -8875,10 +8888,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     notify_ready();
                     startup.mark("initial_cursor_start");
                     hw_cursor = create_cursor(&display_config);
-                    mouse_hidden = false;
                     startup.mark("initial_cursor_created");
-                    let pos = display_config.cursor_position(mouse_x, mouse_y);
-                    if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
+                    if mouse_hidden {
+                        if let Some(cursor) = &hw_cursor { cursor.hide(); }
+                    } else {
+                        let pos = display_config.cursor_position(mouse_x, mouse_y);
+                        if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
+                    }
                     startup.mark("initial_cursor_done");
                     return Ok(());
                 }

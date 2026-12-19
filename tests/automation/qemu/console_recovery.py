@@ -410,6 +410,19 @@ sudo chvt 2""")
         reports = sh(f"cat events.{right}")
         assert "<32;1;" in reports and reports.endswith("m"), repr(reports)
         print("PASS drag remains in the original pane", flush=True)
+
+        # Remove the PS/2 mouse first. The USB tablet must keep the cursor
+        # visible until it too is unplugged. Replug without sending motion.
+        guest.pointer(300, 250)
+        sh("sudo modprobe -r psmouse; sudo udevadm settle")
+        guest.expect("tablet-only", lambda im: im.crop(box).getextrema()[0][1] > 200)
+        guest.qmp("device_del", id="bcon_tablet")
+        wait_for("no pointing device", lambda: not sh("ls /dev/input/mouse* 2>/dev/null || true").strip(), 8)
+        guest.expect("no-pointer", lambda im: im.crop(box).getextrema()[0][1] < 50)
+        guest.qmp("device_add", driver="usb-tablet", id="replacement")
+        guest.expect("pointer-back", lambda im: im.crop(box).getextrema()[0][1] > 200)
+        assert state()[0] == right
+        print("PASS cursor visibility across pointer removal and reconnect", flush=True)
         return
 
     if case == "tabs":
