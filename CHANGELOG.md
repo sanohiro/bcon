@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Reorder tabs by dragging or with the optional `move_tab_left` and `move_tab_right` bindings.
+- Detach a running pane into a new tab or join a single-pane tab to the left neighbor with the optional `detach_pane`, `join_tab_right` and `join_tab_down` bindings.
 - Switch the focused split between horizontal and vertical layouts with the optional `toggle_split_orientation` binding.
 - Hide the pointer after a configurable idle interval with `mouse.hide_after_ms` (disabled by default).
 - Render joined emoji in tab titles with the configured emoji font. Mark clipped tab titles with an ellipsis and keep grapheme clusters intact when shortening labels and notifications.
@@ -29,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
 
 ### Changed
+
+- Scroll overflowing tab bars only far enough to show the active tab. Skip hidden titles when the visible range is independent of title widths.
 
 - Filter reduced images independently on each axis in GLES, up to an 8×8 texel footprint.
 - Combine queued DRM change notifications for the active card and ignore changes known to come from a different device.

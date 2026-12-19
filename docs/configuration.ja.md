@@ -108,6 +108,9 @@ paste_on_middle_click = false
 | `move_tab_left = "ctrl+alt+pageup"` | 現在のタブを左に1つ移動します。 |
 | `move_tab_right = "ctrl+alt+pagedown"` | 現在のタブを右に1つ移動します。左右とも端で止まります。 |
 | `toggle_split_orientation = "ctrl+alt+o"` | 選択中のペインを含む一番内側の分割を、比率を保って左右配置と上下配置で切り替えます。拡大中は変更しません。 |
+| `detach_pane = "ctrl+alt+t"` | 分割中のペインを、実行中のプロセスとスクロール履歴を保ったまま右隣の新しいタブに移します。 |
+| `join_tab_right = "ctrl+alt+h"` | 現在のタブが単一ペインなら、左隣のタブで選択中のペインの右側に移します。 |
+| `join_tab_down = ["ctrl+alt+j"]` | 同じ条件で下側に移します。どちらの結合操作も分割できる広さが必要です。サービスモードでは双方の全ペインで同じログイン UID を確認できる場合に限ります。 |
 
 ## アプリへのキー情報の送信
 
