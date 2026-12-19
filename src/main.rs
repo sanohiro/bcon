@@ -3316,8 +3316,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let now = Instant::now();
             let mut until = next_master_retry;
             for pane in tab_mgr.tabs.iter().flat_map(|t| t.panes.values()) {
-                if pane.terminal.file_pending() {
-                    until = until.min(now + Duration::from_millis(4));
+                if let Some(at) = pane.terminal.file_wait(&mut idle_fds, now) {
+                    until = until.min(at);
                 } else if pane.terminal.has_buffered_output() {
                     until = now;
                 }
@@ -5626,8 +5626,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for (index, tab) in tab_mgr.tabs.iter().enumerate() {
                 for pane in tab.panes.values() {
                     if pane.terminal.search_pending() { deadline = now; }
-                    if pane.terminal.file_pending() {
-                        deadline = deadline.min(now + Duration::from_millis(4));
+                    if let Some(at) = pane.terminal.file_wait(&mut idle_fds, now) {
+                        deadline = deadline.min(at);
                     } else if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
                     if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
                     if index == tab_mgr.active_tab && tab.zoomed_pane.is_none_or(|id| pane.id == id) {

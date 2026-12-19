@@ -767,6 +767,10 @@ class Guest:
             self.expect(name, lambda im: has_color(im, (237, 91, 63), 1000))
         elif name == "kitty-shm":
             self.expect(name, lambda im: image_bars(im, "kitty"))
+            samples = sorted(map(int, self.shell("cat file-replies-ns").split()))
+            assert len(samples) == 32
+            (self.artifacts / "file-replies-ns.txt").write_text(" ".join(map(str, samples)))
+            print("Kitty file reply ms p50/p95", samples[15] / 1e6, samples[30] / 1e6, flush=True)
             start = int(self.shell("wc -l < bcon.log")) + 1
             self.key("ret")
             self.expect("kitty-shm-recovered", lambda im: bars(im.crop((8, 8, 40, 32)),

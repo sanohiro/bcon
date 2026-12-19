@@ -159,7 +159,8 @@ def run(case, *, check_removal=False):
         import tempfile
 
         if case == "kitty-shm":
-            subprocess.run([sys.executable, "kitty-shm-login.py"], check=True)
+            subprocess.run([sys.executable, "kitty-shm-login.py"], check=True,
+                           env=dict(os.environ, BCON_TEST_FILE_TIMING="1"))
         else:
             check_paste()
         display("\033[2J\033[H")
