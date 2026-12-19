@@ -2,6 +2,12 @@
 
 English | **[Japanese](keybinds.ja.md)**
 
+Configured shortcuts require the exact Ctrl, Shift and Alt combination.
+Adding Super leaves the key available to the application. For example,
+Ctrl+0 resets the font, while Super+Ctrl+0 can reach a Kitty keyboard
+protocol application. Changing modifiers during key repeat does not
+start a different configured shortcut.
+
 ## Default Keybinds
 
 | Action | Default | Vim | Emacs | Description |

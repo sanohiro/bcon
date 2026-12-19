@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reuse multiple matching image textures within a frame under the existing cache limits. Batch background clears across disjoint rows.
+- Avoid redundant frames at scrollback and selection boundaries. Compute a copy-mode half-page move in one step.
+
 - Reuse LCD text shader uniforms until the viewport, rotation or rendering settings change.
 
 - Restore software pointer damage per back buffer on stable text screens. Skip empty image passes and off-pane quads before normal texture uploads.
@@ -36,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Preserve Super-modified application keys when a shorter terminal binding exists. A held key no longer triggers a different configured shortcut when modifiers change.
+- Report the first mouse position after tracking or encoding changes and avoid duplicate SGR pixel motion reports.
 
 - Keep directional pane focus and swaps on adjacent edges, including asymmetric splits.
 - Discard stale high-resolution wheel fractions after more than 500 ms of wheel inactivity.

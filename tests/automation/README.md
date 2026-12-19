@@ -211,7 +211,7 @@ Keep these fault tests inside the guest.
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
 | `gpu` | In a temporary debug build, switch VTs just before a real page flip. Check that losing DRM master during the switch skips display recovery while a foreground EACCES retries the frame. Force a one-shot swap failure and block context recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
 | `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
-| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps across device changes and pauses, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
+| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, distinct SGR pixel positions during a drag, partial high-resolution wheel steps across device changes and pauses, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
 
 The login soak saves each completed cycle in `soak.tsv` and the service
@@ -484,13 +484,15 @@ command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
 the shell test only. The worker reads the pasted result after shell exit.
 
 Run `tests/automation/qemu/test --only kitty-pad paste-bytes drag-history mouse`
-to check Super and keypad press/release reports, raw plain and bracketed
+to check Super+Ctrl+0 alongside the Ctrl+0 binding, keypad press/release reports, raw plain and bracketed
 paste bytes, stationary edge scrolling, and ordinary horizontal selections.
 The drag case checks every copied line, including those outside the viewport.
 
 Set `BCON_TEST_DAMAGE_PNG=damage.png` when running the ignored `bench_gpu_text`
 test to save the updated region in blue for each ASCII edit. The test compares
 the full RGBA target with a fresh repaint before adding the tint.
+The test replaces four textures of different sizes over eight frames,
+verifies all replacement pixels and expects only four allocations.
 It also checks clipped image quads and restores all five software pointer
 shapes at the center and edges. The pointer timings include the background
 copy and GL completion only. Run `tests/automation/qemu/test console-recovery cursor`
@@ -820,8 +822,9 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
 - `keys` compares key sequences and SGR mouse coordinates against one wheel
   report per notch. Terminals may scale wheel events. With
   `BCON_FRAME_TIMING=1`, the bcon worker also reads two keys with echo
-  disabled and a hidden blinking cursor. The second key resets the blink
-  phase and must leave `hidden_key_frames` at zero. `ime` checks the
+  disabled and a hidden blinking cursor. Between them, three Shift+PageDown
+  presses try to scroll past the live edge. The scroll attempts and the
+  second key must leave `hidden_key_frames` at zero. `ime` checks the
   preedit, conversion and committed text from the same Ctrl+Space sequence.
   Compositor IME integration and terminal bindings both affect this result.
 - `clipboard`, `tmux` and `nvim52` exercise OSC 52 and compare the actual paste.
