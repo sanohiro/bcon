@@ -3765,6 +3765,9 @@ impl Terminal {
         if p.is_virtual {
             return true;
         }
+        // Relative placements can start beyond the right edge. Keep column
+        // cols itself: a pane may have a partial cell after its last column.
+        if p.col > grid.cols() { return false; }
         let top = if p.overlay {
             p.row as i64
         } else {
@@ -4657,6 +4660,26 @@ mod animation_tests {
         assert!(t.animation_deadline().is_some());
         t.images.get(1).unwrap().placeholder_visible.set(false);
         assert!(t.animation_deadline().is_none());
+    }
+
+    #[test]
+    fn relative_animation_beyond_the_right_edge_waits_for_its_parent() {
+        let mut t = Terminal::new(8, 2).unwrap();
+        t.set_cell_size(8, 16);
+        t.images.insert(animated(&[10, 10], 0, AnimationState::Running));
+        feed_output(&mut t, b"\x1b_Ga=t,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed_output(&mut t, b"\x1b[1;7H\x1b_Ga=p,i=2,p=1,C=1,q=2\x1b\\");
+        feed_output(&mut t, b"\x1b_Ga=p,i=1,p=2,P=2,Q=1,H=5,q=2\x1b\\");
+        let child_col = |t: &Terminal| t.grid.image_placements.iter().find(|p| p.id == 1).unwrap().col;
+        assert_eq!(child_col(&t), 11);
+        let due = t.images.get(1).unwrap().last_frame_time + std::time::Duration::from_secs(1);
+        assert!(t.animation_deadline().is_none());
+        assert!(!t.advance_animations(due));
+        feed_output(&mut t, b"\x1b[H\x1b_Ga=p,i=2,p=1,C=1,q=2\x1b\\");
+        assert_eq!(child_col(&t), 5);
+        assert!(t.animation_deadline().is_some());
+        assert!(t.advance_animations(due));
+        assert_eq!(t.images.get(1).unwrap().current_frame, 1);
     }
 
     #[test]
