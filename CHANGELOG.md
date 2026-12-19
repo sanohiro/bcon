@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support X10 press-only mouse tracking (DECSET 9) and XTGETTCAP queries for 70 modified navigation key combinations.
+- Accept OSC 777 desktop notifications and Kitty shell working directory reports through OSC 7.
+
 - Jump between matching brackets with `%` in copy mode, including nested pairs in scrollback and Japanese brackets.
 - Accept literal absolute paths in OSC 7 and quoted or unquoted OSC 9;9 working directory reports for the copy-path fallback.
 - Support application control of key repeat (DECARM) and legacy Delete reporting (private mode 1037), including mode queries and save/restore.
@@ -69,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Keep copy-mode movement on whole characters and follow words across wrapped lines and scrollback.
+- Preserve narrow characters when an emoji selector cannot fit, and resize trailing erase backgrounds without wrapping blank padding into new lines.
+- Keep Sixel images visible during Kitty graphics deletion and round Sixel RGB percentages and grayscale lightness to the nearest channel value.
+- Parse file URI paths without query strings or fragments and keep ConEmu commands from generating spurious notifications.
 
 - Keep Sixel and anonymous Kitty graphics visible when a Kitty transmission claims the same image ID.
 - Send CRLF for legacy Return and keypad Enter when an application enables newline mode (CSI 20 h).

@@ -139,7 +139,7 @@ def run(case, *, check_removal=False):
         return
     elif case in ("events", "split-drag", "receiver", "ime-timeout"):
         if case == "receiver":
-            display("\033]777;notify;Build ready;done\007\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
+            display("\033]777;notify;Build ready;\007\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("Input events > ")
         previous = termios.tcgetattr(0)
         try:

@@ -60,3 +60,24 @@ bcon では `file://` 形式に限ってパーセントエスケープを復号�
 - QEMU の通常構成で61件、virgl で `split-drag`、`row-damage`、`kitty`、`sixel`、`ime-search`、`word-search`、`paste-confirm` の7件が成功した。
 - 変更前と比較した入力、分割、IME、文字、画像の18画面は RGB 全画素が一致した。新しいベル表示は別にタブの下線色を検査した。
 - リリース版で問い合わせ15種類がすべて応答し、それぞれ再描画は0フレームだった。物理ディスプレイ上の遅延や消費電力は測定していない。
+
+## 追加調査と取り込み
+
+同じ Rio のリビジョンを使い、初回調査後の bcon ae6b006 から以下を順に検証した。
+
+1. [マウス送信](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/frontends/rioterm/src/screen/mod.rs#L3518-L3534) と [モード管理](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/mod.rs#L14733-L14829) を照合した。[X10](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-X10-compatibility-mode) は主ボタン3個の押下だけを修飾なしで送る。通常の 1000 から 9 に切り替えても解放やホイールが混入しないようにし、座標形式は独立して扱う。
+2. [絵文字の幅変更](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/mod.rs#L12746-L12779) を調べた。1列画面や折り返し禁止の右端で、幅を広げられない場合に元の文字をそのまま残す。表示が変わらないときは再描画しない。
+3. [vi の文字移動](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/vi_mode.rs#L78-L111) と [単語移動](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/vi_mode.rs#L338-L377) を参考に、コピー時の左右移動で全角文字の後半や折り返し用の空きを飛ばす。履歴を含む w と b は空白区切りを維持し、画面幅で分かれた単語をたどれる。
+4. [通知](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/performer/handler.rs#L1064-L1094) と [作業ディレクトリ](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/performer/osc.rs#L285-L326) を比較した。OSC 777 の通知を既存のミュートや発生元への移動に接続し、OSC 9 の進捗や予約コマンドと区別した。OSC 7 の kitty-shell-cwd は記号をそのまま残し、file URI はクエリとフラグメントを除いてから復号する。報告されたパスはコピー時の補助情報として扱う。
+5. [画像削除](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/mod.rs#L6056-L6100) から、送信時の ID 衝突対策だけでは Kitty の一括削除で Sixel も消えることを再現した。削除、再配置、親画像の参照時に画像の種類と名前を確認する。
+6. [行幅の変更](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/mod.rs#L8745-L8780) と [行末の処理](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/crosswords/grid/row.rs#L195-L207) を調べた。通常画面、代替画面、圧縮した履歴で、背景色だけの行末を縮小時に余分な行へ送らず、拡大時には残っている背景色を延ばす。端末内で同じ属性になる末尾の空白と消去領域は区別しない。縮小時にすべて消えた背景を復元するための情報は追加していない。
+7. [端末機能の問い合わせ](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/performer/handler.rs#L2068-L2151) を比較し、方向キー、Home、End、Insert、Delete、Page Up、Page Down と修飾の組み合わせ70通りを XTGETTCAP で回答する。従来のキー送信処理を共有し、ショートカットは変更していない。
+8. [読み取り境界の検査](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/performer/parser/fastpath_tests.rs#L146-L188) を参考に、日本語、画像、通知、進捗、問い合わせを混ぜた入力を1バイトずつ、一括、固定シードの32通りの分割で比較する。セル、折り返し、カーソル、応答、各種イベントと画像配置を検査する。
+9. [Sixel の基準画像](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/ansi/sixel.rs#L865-L915) 3枚を bcon のデコーダーに通した。各画像は64×64で、RGB成分の差は最大1だった。[色の変換](https://github.com/raphamorim/rio/blob/1653514e5964a7c4fefacd7247fc152e84f40779/rio-vt/src/ansi/sixel.rs#L648-L661) に合わせて RGB の百分率と無彩色の明度を四捨五入すると、3枚とも RGBA が完全一致した。比較は手元の Rio ソースで行い、リポジトリには独立した最小入力のテストを追加した。
+
+### 追加検証
+
+- Rust 単体554件、CLI 2件、Python 49件が成功した。既定で除外される20件は未実行。
+- QEMU 通常構成61件と virgl 6件が成功した。通知のテスト入力はペイン交換の2行目と見分けられるように1行に揃えた。通常構成の比較対象18画面で変更前と RGB が一致した。
+- リリース版で問い合わせ15種類の再描画はすべて0フレームだった。実機での描画速度の比較は行っていない。
+- 最後の色変換修正後に通常構成で画像・動画・分割関連8件、virgl で Sixel と分割の2件を再実行して成功した。どちらも Kitty 一括削除前後の Sixel 領域96×48ピクセルが一致した。
