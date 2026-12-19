@@ -502,8 +502,10 @@ to check for trails across buffer swaps after hardware cursor failure.
 The standalone `kitty` case checks alpha blending in reverse image ID order
 and reveals the lower layer by deleting the higher one. It also reduces two
 240×80 images to 60×20. A pattern with 25% white coverage must produce gray.
-Alternating opaque red and transparent blue pairs must produce half-intensity
-red on black.
+Opaque red and transparent blue alternate in pairs and as single columns.
+Both halves must produce half-intensity red on black. Additional fixtures
+check 4× reduction on each axis alone and 8× reduction on both axes using
+different colors to detect stale frames.
 
 Run `tests/automation/qemu/test --only row-damage` to compare eight
 dense edits against a full repaint. This includes cursor jumps, Japanese text,

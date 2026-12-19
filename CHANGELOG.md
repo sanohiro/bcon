@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Reduce aliasing when the GLES image renderer shrinks both dimensions below half size.
+- Filter reduced images independently on each axis in GLES, up to an 8×8 texel footprint.
+- Combine queued DRM change notifications for the active card and ignore changes known to come from a different device.
 - Holding a tab navigation shortcut stops at the first or last tab. Press it again to wrap.
 - Reverse direction in a tab bar, notification list or URL picker without losing the first wheel step to a previous partial step.
 - Closing the active tab returns to the most recently used open tab, including when its last shell exits.
@@ -46,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep fully transparent pixels from tinting adjacent colors during image scaling.
+- Pause animations placed beyond the right edge until a placement comes back into view.
 - Keep extra mouse buttons and wheel reports in the original pane during a drag across a split.
 - Start a fresh selection after a triple click, another button press or dragging out of a cell and back.
 - Keep the original pane's pointer shape during a drag and use the default pointer over modal controls.

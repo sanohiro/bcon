@@ -42,6 +42,51 @@ QEMU の `kitty` で 240×80 を 60×20 に縮小し、全1,200画素を検査�
 | [キーリピート前のイベント回収](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/backends/native/meta-seat-impl.c#L383-L404)、[スクロール終了](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/backends/native/meta-seat-impl.c#L1285-L1303) | bcon も libinput の解放を処理した後でリピートを生成し、指を離した軸だけスクロールの端数を消す。 |
 | [ClutterText のレイアウト再利用](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/clutter/clutter/pango/clutter-text.c#L1050-L1158) | bcon のタブバーはタイトル、選択、画面幅、セル幅から表示文字とクリック範囲を再利用する。端末本文はセルとグリフアトラスで管理するため、汎用テキストレイアウトのキャッシュを重ねない。 |
 
-## 確認範囲
+## 初回の確認範囲
 
 Rust の単体498件と統合1件が成功し、20件は既定の除外対象。Python 49件、QEMU 60件、VirGL の `kitty`、`mouse`、`planes`、`split-drag`、`row-damage` が成功した。入力の変更ごとにリリースビルドで `console-recovery pointer` と `console-recovery routing` を実行した。通常描画、VirGL とも QEMU 上での確認。
+
+## 再調査で取り込んだ変更
+
+前節は初回の `9dc0789` までの記録。再調査では同じ Mutter の版を参照し、画像の縮小条件、描画が不要なときのタイマー、DRM の再検出を調べた。
+
+### 透明な画素の色が隣に混ざる場合
+
+Cogl は [アルファ乗算済みの色を既定にする](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/cogl/cogl/cogl-texture.c#L156-L176)。[変換の実装](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/cogl/cogl/cogl-bitmap-conversion.c#L235-L262) も確認した。bcon は Kitty のフレーム差し替え、部分編集、KMS 転送で元データを共有する。そこで元の RGBA とアップロード形式を維持し、GLES の補間時に各テクセルを透明度で重み付けした。通常の線形補間でアルファが0または1になる場所は追加の読み出しを省く。
+
+初回のテストは赤と透明な青を2列ずつ置いていた。各サンプルの中では同じ色だけを読んでいたため、透明な色が混ざる不具合を検出できなかった。右半分だけ1列ごとに色を変えると、黒背景に縮小した右半分で RGB (64, 0, 64) が出た。修正後は画像全体で赤が127か128、緑と青が0になった。通常描画と VirGL で確認した。
+
+### 縦横の縮小率が違う場合と高倍率の縮小
+
+[Mutter の縮小率判定](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/compositor/meta-shaped-texture.c#L773-L801) と [縮小用バッファの生成](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/compositor/meta-texture-mipmap.c#L174-L208) を再確認した。初回の bcon は両軸が2倍を超えるときに限り4か所を読んだ。例えば横幅だけを4分の1にする場合、白と黒が半分ずつでも全1,200画素が白になった。
+
+bcon は Kitty で縦横を別々に指定できるので、各軸の縮小率から独立に1〜4か所を選ぶ。片軸だけ4分の1にするときは2か所、縦横とも8分の1なら16か所になる。各サンプルは元の切り抜き範囲に制限する。テストでは3種類の出力色を変え、前のフレームで次の検査が通らないようにした。
+
+| 元画像と表示 | 通常描画の全画素 | VirGL の全画素 |
+|---|---|---|
+| 白の縦縞 240×20 → 60×20 | (128, 128, 128) | (127, 127, 127) |
+| 緑の横縞 60×80 → 60×20 | (0, 128, 0) | (0, 127, 0) |
+| 青の市松 480×160 → 60×20 | (0, 0, 128) | (0, 0, 127) |
+
+上限は8×8テクセル相当。任意の比率で厳密な面積平均を求めるものではなく、特に8倍を超える縮小では周期模様が残り得る。半透明の境界では1か所につき追加で最大4テクセル読む。縮小画像の品質を優先した変更で、実機 GPU 上の時間は未計測。
+
+### 画面外のアニメーション
+
+[表示先ごとの可視性](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/compositor/meta-surface-actor-wayland.c#L102-L140) と [描画領域があるときの更新](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/clutter/clutter/clutter-stage-view.c#L1034-L1050) を参照した。bcon は従来、通常の画像配置の上下だけを判定した。8列のペインで親の5列右にある子画像が列番号11（0始まり）にあっても更新期限を予約していた。
+
+画像が右端を完全に越え、同じ画像に別の可視配置もない場合は、期限を設定せずフレームを進めない。親の移動で子が列番号5に戻ると、経過時間が長くても1フレームだけ進める。末尾の余白に部分表示できる列番号8は対象に残す。仮想配置は既存のプレースホルダーの可視性判定を使う。
+
+### DRM の接続変更
+
+Mutter は [udev の通知](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/backends/meta-udev.c#L365-L384) から [対象デバイスとコネクターを絞り込む](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/backends/native/meta-kms.c#L185-L217)。bcon は開いている DRM デバイスの番号と通知の番号が両方判明し、異なる場合だけその通知を除外する。番号が分からない通知や HOTPLUG 属性のない change も処理する。
+
+bcon は対象カードの全コネクターを一度に調べる。既に届いた通知を1回に最大64件まで読み、対象があればまとめて再検出を要求する。追加の待ち時間は設けない。単体テストでは他のカード、不明な通知元、65件の連続通知を確認した。QEMU の `burst_hotplug` では VT を切り替えている間に33回の変更通知を送り、復帰後の出力とマウス座標を確認した。物理 GPU 複数台での着脱は未確認。
+
+### 今回見送ったもの
+
+- [Clutter の連続移動の統合](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/clutter/clutter/clutter-stage.c#L812-L842) を PTY 報告にも広げると、同じセル内で別のピクセルを通過した記録が消える。bcon はカーソル表示の移動だけをまとめる。
+- [KMS 更新の統合](https://github.com/GNOME/mutter/blob/41875922dabba1b03afd2edf3a5b5da8ad02ef9a/src/backends/native/meta-kms-update.c#L1158-L1175) は各プレーンと完了通知を管理する。bcon は単一出力でフリップの完了を確認してから次の提出に進む。未完了の提出を増やす案は、物理出力での入力遅延を確認できるまで保留する。
+
+### 再調査の確認範囲
+
+Rust の単体500件と統合1件が成功し、20件は既定の除外対象。Python 49件、QEMU 60件、VirGL の `kitty`、`sixel`、`planes`、`split-drag`、`row-damage`、`video`、表示復旧5件が成功した。変更前と同じ入力を使った Kitty の18画面は、通常描画と VirGL の各環境で以前の RGB 全画素と一致した。
