@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from compare import (
     check_key_frames, key_stages, image_key_stages, listing_phases, measure_io, memory_kib,
-    pooled_latency, scroll_frames, terminal_counters, timing_gap,
+    pooled_latency, scroll_frames, terminal_counters, timing_gap, touchpad_samples,
 )
 
 
@@ -28,6 +28,18 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(memory["Rss"], 2048)
         self.assertEqual(memory["Mapping_LLVM"], {"rss": 1024, "pss": 400, "private": 80})
         self.assertEqual(memory["Mapping_Heap"]["rss"], memory["Heap_Rss"])
+
+
+class TouchpadTest(unittest.TestCase):
+    def test_first_report_is_timed_and_missing_or_reversed_gestures_are_visible(self):
+        samples = touchpad_samples(
+            [(0, -4), (20_000_000, 4), (40_000_000, -12), (60_000_000, 12)],
+            [(1_500_000, 64), (3_000_000, 64), (42_000_000, 65), (60_000_000, 65)],
+        )
+        self.assertEqual(samples[0], dict(step=-4, reports=2, wrong_direction=0, first_ms=1.5))
+        self.assertEqual(samples[1], dict(step=4, reports=0, wrong_direction=0, first_ms=None))
+        self.assertEqual(samples[2]["wrong_direction"], 1)
+        self.assertEqual(samples[3], dict(step=12, reports=1, wrong_direction=0, first_ms=0))
 
 
 class ScrollFramesTest(unittest.TestCase):
@@ -129,6 +141,11 @@ class TimingGapTest(unittest.TestCase):
             result["burst_ms"] = 5
         self.assertFalse(timing_gap(self.results, "burst_ms", 1))
         self.assertIn("-30.0% vs foot", timing_gap(self.results, "listing_ms", 1))
+
+    def test_no_ranking_for_different_scroll_thresholds(self):
+        for result in self.results.values():
+            result["touchpad_4_median_ms"] = result["listing_ms"]
+        self.assertFalse(timing_gap(self.results, "touchpad_4_median_ms", 1))
 
     def test_no_terminal_ranking_for_separate_pty(self):
         for result in self.results.values():

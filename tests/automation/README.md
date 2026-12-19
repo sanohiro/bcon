@@ -588,6 +588,7 @@ tests/automation/qemu/compare --functional --jobs 4
 
 # Timing only. For repeated measurements add --repeat 3.
 tests/automation/qemu/compare --bench
+tests/automation/qemu/compare --only touchpad
 
 # Compare the scrolled frame with a full redraw and check Unicode widths
 tests/automation/qemu/check scroll
@@ -914,6 +915,18 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   Each entry in `click_capture_counts` counts screen reads up to and
   including the first matching image for the corresponding entry in
   `click_latency_ms`. These reads can sample the same guest frame.
+- `--only touchpad` measures the time from the first two-finger motion
+  submitted through guest uinput to the first complete SGR wheel report
+  read by the foreground application. Both timestamps use the same guest
+  monotonic clock. It includes gesture recognition and the distance
+  needed to produce a wheel step. It excludes display response and
+  physical device latency. Run separately from `--bench` with one job.
+  The fixture alternates directions for 20 gestures at each speed,
+  moving 0.4 or 1.2 mm per sample with a 12 ms pause. Each gesture has
+  17 movements and a lift. The JSON records the first delay, report
+  count and wrong-direction count per gesture. Missing or reversed
+  gestures fail the check. Scroll multipliers and thresholds vary, so
+  compare the number of reports as well as the median and p95.
 - `scroll` counts distinct frame markers captured during 120 updates paced
   at 60 Hz, four new lines per update. This is a lower bound on observed
   updates. `flood` reports the median of three 10,000-line bursts of 70 ASCII

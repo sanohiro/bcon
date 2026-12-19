@@ -21,10 +21,10 @@ def event(kind, code, value):
     os.write(fd, struct.pack("llHHi", 0, 0, kind, code, value))
 
 
-def swipe(start, step):
+def swipe(start, step, frames=36):
     event(EV_KEY, BTN_TOUCH, 1)
     event(EV_KEY, BTN_DOUBLE, 1)
-    for i in range(36):
+    for i in range(frames):
         for slot in range(2):
             event(EV_ABS, SLOT, slot)
             if not i:
@@ -33,6 +33,8 @@ def swipe(start, step):
             event(EV_ABS, MT_Y, start + i*step)
         event(EV_ABS, X, 450)
         event(EV_ABS, Y, start + i*step)
+        if i == 1:
+            first_motion = time.monotonic_ns()
         event(0, 0, 0)
         time.sleep(.012)
     event(EV_KEY, BTN_TOUCH, 0)
@@ -41,6 +43,7 @@ def swipe(start, step):
         event(EV_ABS, SLOT, slot)
         event(EV_ABS, TRACK, -1)
     event(0, 0, 0)
+    return first_motion
 
 
 def gesture(pinch):
@@ -86,7 +89,13 @@ for axis, maximum in [(X, 1100), (Y, 700), (SLOT, 4), (MT_X, 1100), (MT_Y, 700),
 fcntl.ioctl(fd, 0x405c5503, struct.pack("4H80sI", 3, 1, 1, 1, b"bcon test touchpad", 0))
 fcntl.ioctl(fd, 0x5501)
 time.sleep(1.3)
-if "swipe" in sys.argv or "pinch" in sys.argv:
+if "response" in sys.argv:
+    for i in range(40):
+        step = (4 if i < 20 else 12) * (-1 if i % 2 == 0 else 1)
+        start = swipe(350, step, frames=18)
+        print(start, step)
+        time.sleep(.16)
+elif "swipe" in sys.argv or "pinch" in sys.argv:
     gesture("pinch" in sys.argv)
 elif "tap" in sys.argv:
     event(EV_KEY, BTN_TOUCH, 1)

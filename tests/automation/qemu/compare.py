@@ -29,6 +29,7 @@ CASES = (
     "latency",
     "typing",
     "click",
+    "touchpad",
     "scroll",
     "flood",
     "burst",
@@ -92,6 +93,7 @@ def upload(g, term, result, warm):
             "start.sh",
             "scenarios.py",
             "compare_worker.py",
+            "touchpad.py",
             "playback.py",
             "desktop.sh",
             "-C",
@@ -601,6 +603,21 @@ def edit(g, name, bcon):
     return bool(split and g.font.find(edited, "riginal", range(3)))
 
 
+def touchpad_samples(starts, events):
+    """Measure first PTY report per gesture, keeping empty and reversed gestures visible."""
+    samples = []
+    for i, (start, step) in enumerate(starts):
+        end = starts[i + 1][0] if i + 1 < len(starts) else float("inf")
+        reports = [(t, code) for t, code in events if start <= t < end]
+        samples.append({
+            "step": step,
+            "reports": len(reports),
+            "wrong_direction": sum(code != (64 if step < 0 else 65) for _, code in reports),
+            "first_ms": round((reports[0][0] - start) / 1e6, 3) if reports else None,
+        })
+    return samples
+
+
 def exercise(g, name, layout, result):
     command(g, name)
     ok = None
@@ -610,6 +627,11 @@ def exercise(g, name, layout, result):
         )
         if name in RATES:
             result[name] = capture(g, name)
+        elif name == "touchpad":
+            g.pointer(380, 280)
+            output = g.shell("sudo modprobe uinput && sudo python3 touchpad.py response")
+            starts = [tuple(map(int, line.split())) for line in output.splitlines()]
+            g.key("ret")
         elif name == "keys":
             g.keys(
                 "up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a"
@@ -778,6 +800,16 @@ def exercise(g, name, layout, result):
             [11, 2],
             [3, 6],
         ]
+    if name == "touchpad":
+        samples = result["touchpad_samples"] = touchpad_samples(starts, value)
+        ok = len(samples) == 40 and all(s["reports"] and not s["wrong_direction"] for s in samples)
+        for step in (4, 12):
+            group = [s for s in samples if abs(s["step"]) == step]
+            result[f"touchpad_{step}_reports"] = sum(s["reports"] for s in group)
+            times = sorted(s["first_ms"] for s in group if s["reports"])
+            if len(times) == 20:
+                result[f"touchpad_{step}_median_ms"] = round(statistics.median(times), 2)
+                result[f"touchpad_{step}_p95_ms"] = times[18]
     if name in ("click", "typing"):
         result[name + "_lines_s"] = value
     if name == "idle":
@@ -1010,7 +1042,9 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
 
 def timing_gap(results, key, jobs):
     """Show elapsed time against the fastest peer only for complete sequential data."""
-    if key == "drain_ms":  # Independent of the terminal being compared.
+    # Drain bypasses the terminal. Touchpad delays depend on how much
+    # motion each client consumes per wheel report.
+    if key == "drain_ms" or key.startswith("touchpad_"):
         return ""
     if jobs != 1 or "bcon" not in results or len(results) < 2 or not key.endswith("_ms"):
         return ""
@@ -1083,6 +1117,10 @@ def report(directory, results, cases, jobs):
         ("buffered_partial", "Partial buffered listings / 11"),
         ("bdir_ms", "10k files via bdir (ms)"),
         ("bdir_partial", "Partial bdir listings / 11"),
+        *((f"touchpad_{step}_{stat}_ms", f"Two-finger {step / 10} mm/sample to PTY, {stat} (ms)")
+          for step in (4, 12) for stat in ("median", "p95")),
+        *((f"touchpad_{step}_reports", f"Wheel reports over 20 gestures at {step / 10} mm/sample")
+          for step in (4, 12)),
         ("typing_lines_s", "Rows/s during typing"),
         ("click_lines_s", "Rows/s during clicks"),
         ("startup_ms", "Launch to PTY worker (ms)"),
@@ -1262,14 +1300,14 @@ def main():
     parser.add_argument("--reverse-even", action="store_true", help="reverse the terminal order in even rounds")
     parser.add_argument("--term", nargs="+", choices=TERMS, default=DEFAULT_TERMS)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
+    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "touchpad", "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
     timing = ("idle", "latency", "typing", "click", "scroll", "listing", "syncls", "buffered", "bdir", "flood", "burst", "mixed", "cjkburst", "emojiburst")
     group.add_argument("--playback", action="store_const", const=("play30", "play60", "small60"), dest="only")
     group.add_argument("--bench", action="store_const", const=timing, dest="only")
     group.add_argument(
         "--functional",
         action="store_const",
-        const=[c for c in CASES if c not in timing and c not in RATES and c not in ("preview", "kittyload")],
+        const=[c for c in CASES if c not in timing and c not in RATES and c not in ("preview", "kittyload", "touchpad")],
         dest="only",
     )
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
@@ -1299,11 +1337,11 @@ def main():
         parser.error("run HD playback separately on the larger display")
     if args.warm and args.term != ["bcon"]:
         parser.error("--warm requires --term bcon")
-    if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload") for c in args.only):
+    if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload", "touchpad") for c in args.only):
         parser.error("use --functional for parallel runs, or --jobs 1 for timing")
     if args.cycles < 1:
         parser.error("cycles must be positive")
-    if args.cycles > 1 and set(args.only) - {*timing, *RATES, "preview", "kittyload"}:
+    if args.cycles > 1 and set(args.only) - {*timing, *RATES, "preview", "kittyload", "touchpad"}:
         parser.error("use --cycles with --bench, --playback or individual timing cases")
     if args.repeat < 1:
         parser.error("repeat must be positive")

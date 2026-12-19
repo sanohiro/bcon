@@ -254,6 +254,28 @@ def unmute_hda():
 
 def workload(name):
     display("\033[0m\033[2J\033[H")
+    if name == "touchpad":
+        # Record completed SGR wheel reports in the same clock as uinput.
+        with raw():
+            display("\033[?1000h\033[?1006h")
+            events = []
+            partial = b""
+            try:
+                Path("touchpad.ready").touch()
+                while select.select([0], [], [], 30)[0]:
+                    partial += os.read(0, 4096)
+                    now = time.monotonic_ns()
+                    while b"M" in partial:
+                        report, partial = partial.split(b"M", 1)
+                        match = re.fullmatch(rb"\x1b\[<(64|65);\d+;\d+", report)
+                        if not match:
+                            raise ValueError(report)
+                        events.append((now, int(match[1])))
+                    if partial == b"\r":
+                        return events
+                raise TimeoutError("touchpad stream")
+            finally:
+                display("\033[?1006l\033[?1000l")
     if name in RATES:
         clip(Path("motion.y4m"), RATES[name], *HD.get(name, (640, 360)))
         player = "./mpv-test" if Path("mpv-test").is_file() else "mpv"

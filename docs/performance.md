@@ -6,6 +6,91 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 19, 2026 input response across six terminals
+
+We ran bcon `dc2a95d`, kitty 0.41.1, WezTerm 20240203, Ghostty 1.4.0,
+foot 1.21.0 and Alacritty 0.15.1 in separate x86-64 KVM guests at
+1024×768 with software rendering. bcon used DRM/KMS. The other five
+used a running Weston compositor. bcon, foot and Alacritty had 100×37
+cells, WezTerm 100×39, kitty and Ghostty 102×40. These results include
+the whole virtual display path. They cannot isolate renderer speed or
+predict physical display latency.
+
+We ran `compare --functional --jobs 4` separately. All 33 bcon checks
+passed. For timing we ran `compare --bench` sequentially in pairs
+(bcon/kitty, foot/Alacritty, WezTerm/Ghostty). We excluded an interrupted
+first run. Each input case measured 100 events from injection until a
+changed color strip appeared in a QMP capture. Loaded cases sent 32
+lines per batch at up to 120 Hz. Every click required a matching release.
+Times are median / p95 in milliseconds. The two throughput figures are
+rows/s during typing and clicking. The scroll column counts captured
+updates out of 120, a lower bound. The final columns give median time
+to see a 10,000-file listing and to see the marker after a key triggered
+10,000 lines of Japanese text, each over 11 samples.
+
+| Terminal | Idle key | Loaded key | Loaded click | Rows/s | Scroll | Listing (ms) | Japanese (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bcon | 11.77 / 12.81 | 13.3 / 19.36 | 13.32 / 13.87 | 3773 / 3777 | 120 | 55.92 | 17.53 |
+| kitty | 33.8 / 34.86 | 46.72 / 52.86 | 42.63 / 52.98 | 3473 / 3477 | 81 | 80.46 | 40.08 |
+| WezTerm | 36.0 / 36.77 | 37.78 / 43.76 | 37.77 / 44.6 | 3625 / 3627 | 102 | 70.26 | 69.99 |
+| Ghostty | 46.78 / 47.84 | 68.02 / 80.16 | 64.16 / 82.29 | 3627 / 3628 | 112 | 95.22 | 81.14 |
+| foot | 17.12 / 18.23 | 19.01 / 24.56 | 19.09 / 26.57 | 3762 / 3763 | 120 | 68.12 | 39.23 |
+| Alacritty | 17.33 / 18.24 | 22.72 / 31.99 | 20.71 / 32.48 | 3733 / 3738 | 120 | 68.47 | 39.91 |
+
+Each terminal completed all 100 key and click samples per case. We
+excluded emoji burst times because the cell checks differed on kitty,
+WezTerm and Alacritty. bcon's last scrolled frame matched a full redraw pixel for pixel.
+Its plain listing showed partial output in all 11 runs. Synchronized
+output showed none. The first visible launch marker took 487 ms for
+bcon and 232 ms for foot. The latter excludes compositor startup.
+An earlier [scroll batching trial](#scroll-batching-trial) and the
+[PTY read experiments](#separating-buffering-from-display-updates)
+found no consistent advantage from extending the wait or using a short
+settle timer. Retain immediate input handling during output.
+
+### Two-finger response
+
+The [touchpad comparison](../tests/automation/README.md) uses
+`tests/automation/qemu/compare --only touchpad`. It measures the first
+motion to the first complete wheel report received by the application,
+including libinput recognition and each terminal's movement threshold.
+It does not time pixels. The guest moves the contacts every 12 ms,
+17 times per gesture, alternating directions between gestures. Each
+terminal delivered all 40 gestures without a wrong-direction report.
+The timing columns are median / p95 in milliseconds. Counts are mean
+wheel reports per gesture over 20 attempts at each speed.
+
+| Terminal | 0.4 mm/sample | Reports | 1.2 mm/sample | Reports |
+| --- | ---: | ---: | ---: | ---: |
+| bcon | 85.48 / 85.773 | 3.0 | 36.77 / 36.938 | 12.0 |
+| kitty | 122.38 / 147.296 | 2.0 | 43.06 / 49.86 | 9.0 |
+| WezTerm | 49.38 / 49.823 | 13.0 | 25.0 / 25.4 | 15.0 |
+| Ghostty | 49.23 / 49.406 | 26.0 | 24.95 / 25.204 | 92.85 |
+| foot | 61.21 / 61.502 | 8.0 | 24.72 / 24.878 | 28.0 |
+| Alacritty | 110.04 / 110.819 | 2.0 | 49.17 / 49.252 | 8.0 |
+
+A shorter delay can come with much larger scroll distances. In a
+separate bcon build we tried emitting the first vertical step at half
+a unit, subtracting that step from the accumulator and keeping the
+usual threshold for subsequent steps. Against a fresh control, median
+delay fell from 85.44 to 61.11 ms and from 36.75 to 24.62 ms. Straight
+gestures still sent 3 and 12 reports respectively.
+
+We also moved both contacts five times by 0.6 mm and immediately
+retraced the path before lifting them. Over 20 such gestures the
+prototype delivered 60 reports compared with 20 on the control.
+The prototype sent one step out and two back, the control one back.
+Even with the same net movement, a program can act on each step.
+We kept the original threshold. These synthetic reversals also show why
+a return to the starting position cannot guarantee zero reports.
+
+A candidate for local history is [kitty's pixel scrolling](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.pixel_scroll).
+A fractional offset could move the viewport before a whole line has
+accumulated while retaining discrete SGR events in applications.
+Test selection hit positions, wide characters, images, direction changes
+and alignment after lift before adopting this approach. The comparison
+above measures application reporting only.
+
 ## Repeated output and image updates
 
 We compared optimized builds against `90848ea` in fresh 1024×768 KVM
