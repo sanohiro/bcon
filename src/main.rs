@@ -1192,13 +1192,24 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             // Enter: Execute search
             xkbcommon::xkb::keysyms::KEY_Return
             | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                term.execute_search();
-                term.scroll_to_current_match();
+                if !term.submit_search() { return; }
                 // If in copy mode, end search and move cursor to match position
                 if term.copy_mode.is_some() {
                     term.copy_mode_goto_current_match();
                     term.end_search();
                 }
+            }
+            xkbcommon::xkb::keysyms::KEY_Up => term.recall_search(true),
+            xkbcommon::xkb::keysyms::KEY_Down => term.recall_search(false),
+            xkbcommon::xkb::keysyms::KEY_i | xkbcommon::xkb::keysyms::KEY_I if ctrl => {
+                search.ignore_case = !search.ignore_case;
+                search.clear_matches();
+                query_edited = true;
+            }
+            xkbcommon::xkb::keysyms::KEY_r | xkbcommon::xkb::keysyms::KEY_R if ctrl => {
+                search.regex = !search.regex;
+                search.clear_matches();
+                query_edited = true;
             }
             // Backspace: Delete one character
             xkbcommon::xkb::keysyms::KEY_BackSpace => {
@@ -7273,9 +7284,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             use unicode_width::UnicodeWidthStr;
             let query_x = padding + cell_w;
             let cols = ((screen_w as f32 - padding * 2.0) / cell_w) as usize;
-            let count = (!search.matches.is_empty()).then(|| {
-                format!("{}/{}", search.current_match + 1, search.matches.len())
-            });
+            let mut status = Vec::new();
+            if search.ignore_case { status.push("Ignore case".to_string()); }
+            if search.regex { status.push("Regex".to_string()); }
+            if let Some(error) = search.error {
+                status.push(error.to_string());
+            } else if !search.matches.is_empty() {
+                status.push(format!("{}/{}", search.current_match + 1, search.matches.len()));
+            }
+            let count = (!status.is_empty()).then(|| status.join("  "))
+                .filter(|label| label.len() + preedit.text().width() + 3 <= cols);
             let reserved = count.as_ref().map_or(0, |text| text.len() + 1)
                 + preedit.text().width();
             let budget = cols.saturating_sub(reserved + 2);

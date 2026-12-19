@@ -121,11 +121,23 @@ fn copy_view_top(grid: &Grid, scroll_offset: usize) -> u64 {
     grid.scrollback_total().saturating_sub(scroll_offset as u64)
 }
 
+#[derive(Default, PartialEq)]
+struct SearchEntry {
+    query: String,
+    ignore_case: bool,
+    regex: bool,
+}
+
 /// Search state
 pub struct SearchState {
     pub generation: u64,
     /// Search query
     pub query: String,
+    pub ignore_case: bool,
+    pub regex: bool,
+    pub error: Option<&'static str>,
+    history_index: Option<usize>,
+    draft: SearchEntry,
     /// Ordered (start_row, start_col, end_row, exclusive_end_col) ranges.
     /// row is absolute row including scrollback (0 = start of scrollback
     /// when the search ran; see `first_line`)
@@ -147,6 +159,11 @@ impl SearchState {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             query: String::new(),
+            ignore_case: false,
+            regex: false,
+            error: None,
+            history_index: None,
+            draft: SearchEntry::default(),
             matches: VecDeque::new(),
             removed_matches: 0,
             current_match: 0,
@@ -154,8 +171,13 @@ impl SearchState {
         }
     }
 
+    fn entry(&self) -> SearchEntry {
+        SearchEntry { query: self.query.clone(), ignore_case: self.ignore_case, regex: self.regex }
+    }
+
     /// Forget the matches of the previous query while it is being edited.
     pub fn clear_matches(&mut self) {
+        self.error = None;
         self.matches.clear();
         self.removed_matches = 0;
         self.current_match = 0;
@@ -910,6 +932,7 @@ pub struct Terminal {
     cell_height: u32,
     /// Search state (None = search mode OFF)
     pub search: Option<SearchState>,
+    search_history: VecDeque<SearchEntry>,
     /// Copy mode state (None = normal mode)
     pub copy_mode: Option<CopyModeState>,
     /// Allow OSC 52 queries from applications in this pane.
@@ -1008,6 +1031,7 @@ impl Terminal {
             cell_width,
             cell_height,
             search: None,
+            search_history: VecDeque::new(),
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
             current_directory: None,
@@ -1442,6 +1466,7 @@ impl Terminal {
             self.scroll_offset = 0;
             self.selection = None;
             self.search = None;
+            self.search_history.clear();
             self.copy_mode = None;
         }
     }
@@ -3197,6 +3222,40 @@ impl Terminal {
         self.search = Some(SearchState::new());
     }
 
+    pub fn recall_search(&mut self, older: bool) {
+        let Some(search) = &mut self.search else { return };
+        let end = self.search_history.len();
+        let current = search.history_index.unwrap_or(end);
+        if (older && current == 0) || (!older && current == end) { return; }
+        if current == end { search.draft = search.entry(); }
+        let index = if older { current - 1 } else { current + 1 };
+        search.history_index = (index < end).then_some(index);
+        let entry = self.search_history.get(index).unwrap_or(&search.draft);
+        search.query.clone_from(&entry.query);
+        search.regex = entry.regex;
+        search.ignore_case = entry.ignore_case;
+        search.clear_matches();
+        self.grid.mark_all_dirty();
+    }
+
+    /// Only explicit, valid submissions enter this pane's in-memory history.
+    pub fn submit_search(&mut self) -> bool {
+        self.execute_search();
+        let Some(search) = &mut self.search else { return false };
+        if search.error.is_some() { return false; }
+        search.history_index = None;
+        let entry = search.entry();
+        if !entry.query.is_empty() && self.search_history.back() != Some(&entry) {
+            if self.search_history.len() >= 50 { self.search_history.pop_front(); }
+            self.search_history.push_back(entry);
+        }
+        if search.matches.is_empty() && !search.query.is_empty() {
+            search.error = Some("No matches");
+        }
+        self.scroll_to_current_match();
+        true
+    }
+
     pub fn search_generation(&self) -> Option<u64> {
         self.search.as_ref().map(|s| s.generation)
     }
@@ -3378,6 +3437,18 @@ impl Terminal {
         s.first_line = first_line;
         let query = s.query.as_str();
         if query.is_empty() { return; }
+        let pattern = if s.regex || s.ignore_case {
+            let source = if s.regex { query.to_owned() } else { regex::escape(query) };
+            match regex::RegexBuilder::new(&source).case_insensitive(s.ignore_case)
+                .size_limit(2 * 1024 * 1024).build()
+            {
+                Ok(re) => Some(re),
+                Err(_) => {
+                    s.error = Some("Invalid or oversized pattern");
+                    return;
+                }
+            }
+        } else { None };
         let mut line = String::new();
         let mut columns = Vec::new();
         // Byte offsets of row starts in the current logical line.
@@ -3388,16 +3459,31 @@ impl Terminal {
             rows.push((line.len(), row));
             self.grid.search_line(row, &mut line, &mut columns);
             let continues = row + 1 < total && self.grid.line_wrapped(row);
-            // Bound temporary storage even for a single unbroken stream.
-            if continues && line.len() < 8192 + query.len() { continue; }
-            let mut offset = 0;
-            while let Some(index) = line[offset..].find(query) {
-                let start = offset + index;
-                let last = start + query.len() - 1;
+            // Anchors and variable-length patterns need a complete logical line.
+            if pattern.is_some() && line.len() > 1024 * 1024 {
+                s.clear_matches();
+                s.error = Some("Line too long for pattern search");
+                return;
+            }
+            if continues && (pattern.is_some() || line.len() < 8192 + query.len()) { continue; }
+            let mut record = |start: usize, last: usize| {
                 let first = rows.partition_point(|&(pos, _)| pos <= start) - 1;
                 let end = rows.partition_point(|&(pos, _)| pos <= last) - 1;
                 s.matches.push_back((rows[first].1, columns[start].0, rows[end].1, columns[last].1));
-                offset = start + step;
+            };
+            if let Some(re) = &pattern {
+                // A regex end anchor refers to visible text, not right-side padding.
+                let text = if s.regex { line.trim_end_matches(' ') } else { &line };
+                for m in re.find_iter(text).filter(|m| !m.is_empty()) {
+                    record(m.start(), m.end() - 1);
+                }
+            } else {
+                let mut offset = 0;
+                while let Some(index) = line[offset..].find(query) {
+                    let start = offset + index;
+                    record(start, start + query.len() - 1);
+                    offset = start + step;
+                }
             }
             if continues {
                 // Only incomplete matches can cross the next boundary.
@@ -4736,6 +4822,60 @@ mod animation_tests {
         let resized = rss();
         feed_output(&mut term, b"\x1b[3J");
         eprintln!("history search {search:?}, resize {resize:?}, RSS KiB {before} {after} {resized} {}", rss());
+    }
+
+    #[test]
+    fn pattern_search_tracks_wide_cells_wraps_and_invalid_queries() {
+        let mut t = Terminal::new(6, 4).unwrap();
+        t.process_output("A.日本語12".as_bytes());
+        t.start_search();
+        t.append_search_text("a.");
+        t.execute_search();
+        assert!(t.search.as_ref().unwrap().matches.is_empty());
+        t.search.as_mut().unwrap().ignore_case = true;
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 0, 0, 2)]);
+        let search = t.search.as_mut().unwrap();
+        search.regex = true;
+        search.query = r"^a\.日本語\d+$".into();
+        assert!(t.submit_search());
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 0, 1, 4)]);
+        t.search.as_mut().unwrap().query = "(".into();
+        assert!(!t.submit_search());
+        assert!(t.search.as_ref().unwrap().error.is_some());
+        assert_eq!(t.search_history.len(), 1);
+        t.end_search();
+        t.start_search();
+        t.recall_search(true);
+        let search = t.search.as_mut().unwrap();
+        assert!(search.regex && search.ignore_case);
+        search.query = "^".into();
+        assert!(t.submit_search());
+        assert!(t.search.as_ref().unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn search_history_restores_draft_and_stays_in_one_pane() {
+        let mut t = Terminal::new(12, 2).unwrap();
+        t.start_search();
+        for i in 0..55 {
+            t.search.as_mut().unwrap().query = format!("ログ{i}");
+            assert!(t.submit_search());
+        }
+        assert!(t.submit_search());
+        assert_eq!(t.search_history.len(), 50);
+        assert_eq!(t.search_history[0].query, "ログ5");
+        t.end_search();
+        t.start_search();
+        t.append_search_text("draft");
+        t.recall_search(true);
+        assert_eq!(t.search.as_ref().unwrap().query, "ログ54");
+        t.recall_search(false);
+        assert_eq!(t.search.as_ref().unwrap().query, "draft");
+        let mut other = Terminal::new(12, 2).unwrap();
+        other.start_search();
+        other.recall_search(true);
+        assert!(other.search.as_ref().unwrap().query.is_empty());
     }
 
     #[test]

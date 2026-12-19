@@ -825,8 +825,17 @@ class Guest:
                 self.expect("search-match", lambda im: sum(
                     n for n, (r, g, b) in im.crop((8, 8, 68, 28)).getcolors(1200)
                     if r > g + 25 and g > b + 25) > 100)
+                submitted = self.frame().crop((8, 740, 78, 768))
             self.key("esc")
             self.expect("search-exit", lambda im: im.crop((8, im.height - 24, 88, im.height - 4)).getbbox() is None)
+            if name == "ime-search":
+                self.keys("ctrl+shift+f up")
+                self.expect("search-recall", lambda im: im.crop((8, 740, 78, 768)) == submitted)
+                self.keys("down ctrl+i ctrl+r b u i l d dot dot ret")
+                self.expect("search-pattern", lambda im: sum(
+                    n for n, (r, g, b) in im.crop((98, 8, 168, 28)).getcolors(1400)
+                    if r > g + 25 and g > b + 25) > 300)
+                self.key("esc")
             self.key("a")
             expected = "a"
         elif name == "ime":
