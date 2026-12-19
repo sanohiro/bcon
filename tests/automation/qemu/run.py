@@ -1136,7 +1136,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "drag-history", "paste-bytes", "paste-confirm"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "key-modes", "drag-history", "paste-bytes", "paste-confirm"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")

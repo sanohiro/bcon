@@ -485,6 +485,8 @@ Shift+A and Shift+3 in raw Kitty keyboard reports and copy Japanese
 command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
 the shell test only. The worker reads the pasted result after shell exit.
 
+Run `tests/automation/qemu/test --only key-modes input` to hold A for 800 ms with DECARM off and on, check Delete in both legacy modes, and verify that the next input starts with an empty line.
+
 Run `tests/automation/qemu/test --only kitty-pad paste-bytes drag-history mouse`
 to check Super+Ctrl+0 alongside the Ctrl+0 binding, keypad press/release reports, raw plain and bracketed
 paste bytes, stationary edge scrolling, and ordinary horizontal selections.
