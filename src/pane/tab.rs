@@ -128,7 +128,19 @@ impl Tab {
 
     /// Navigate to an adjacent pane
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
-        if let Some(target) = self.neighbor(direction) {
+        self.focus_target(self.neighbor(direction), available)
+    }
+
+    pub fn toggle_last_pane(&mut self, available: PaneRect) -> bool {
+        let previous = self.panes.values()
+            .filter(|pane| pane.id != self.active_pane)
+            .max_by_key(|pane| pane.last_focus)
+            .map(|pane| pane.id);
+        self.focus_target(previous, available)
+    }
+
+    fn focus_target(&mut self, target: Option<PaneId>, available: PaneRect) -> bool {
+        if let Some(target) = target {
             self.focus(target);
             if self.zoomed_pane.is_some() {
                 self.zoomed_pane = Some(target);
@@ -613,6 +625,27 @@ mod navigation_tests {
 
     fn terminal() -> Terminal {
         Terminal::new(40, 12).unwrap()
+    }
+
+    #[test]
+    fn previous_pane_tracks_live_ids_across_swap_zoom_and_close() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_last_pane(area));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        tab.focus(PaneId(0));
+        assert!(tab.swap_active(NavDirection::Right, area));
+        assert!(tab.toggle_zoom());
+        for id in [PaneId(2), PaneId(0)] {
+            assert!(tab.toggle_last_pane(area));
+            assert_eq!(tab.active_pane, id);
+            assert_eq!(tab.zoomed_pane, Some(id));
+            assert_eq!(tab.active_pane().rect, area);
+        }
+        tab.close_pane(PaneId(2), area).unwrap();
+        assert!(tab.toggle_last_pane(area));
+        assert_eq!(tab.active_pane, PaneId(1));
     }
 
     #[test]

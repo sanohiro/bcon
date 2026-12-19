@@ -333,7 +333,7 @@ def pointer_checks(guest, password, case):
     if case == "tabs":
         sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n' >.config/bcon/config.toml; touch long_titles")
     elif case == "routing":
-        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n' >.config/bcon/config.toml; touch routing")
+        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n[keybinds]\ntoggle_last_pane = \"ctrl+shift+r\"\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
@@ -393,6 +393,9 @@ sudo chvt 2""")
         guest.pointer(301, 250)
         left = int(sh("cat pids"))
         sh(f": >events.{left}")
+        guest.key("ctrl", "shift", "r")
+        wait_for("unsplit binding forwarded", lambda: sh(f"od -An -tx1 events.{left}").strip() == "12", 5)
+        sh(f": >events.{left}")
         guest.qmp("send-key", keys=[{"type": "qcode", "data": "b"}], **{"hold-time": 500})
         time.sleep(.65)
         held = sh(f"cat events.{left}")
@@ -410,6 +413,10 @@ sudo chvt 2""")
         wait_for("split", lambda: int(sh("wc -l <pids")) == 2, 6)
         right = state()[0]
         assert right != left
+        for expected in (left, right):
+            guest.key("ctrl", "shift", "r")
+            assert state()[0] == expected
+        print("PASS previous pane binding switches input back and forth", flush=True)
         guest.pointer(950, 180)
         sh(f": >events.{left}; : >events.{right}")
         guest.pointer(150, 160)

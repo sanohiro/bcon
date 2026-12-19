@@ -1199,7 +1199,7 @@ bindings! {
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
     close_pane, swap_pane, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
-    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab,
+    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane,
 }
 
 #[test]
@@ -1215,6 +1215,7 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.copy_path.bindings.is_empty());
         assert!(defaults.paste_single_line.bindings.is_empty());
         assert!(defaults.toggle_last_tab.bindings.is_empty());
+        assert!(defaults.toggle_last_pane.bindings.is_empty());
         keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
         keys.copy.clear();
         let bindings = Bindings::new(&keys);
@@ -3439,7 +3440,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        let can_swap = tab_mgr.active_tab().pane_count() > 1 && !tab_mgr.is_zoomed();
+        let has_split = tab_mgr.active_tab().pane_count() > 1;
+        let can_swap = has_split && !tab_mgr.is_zoomed();
         if let Some((_, deadline)) = pending_swap.take_if(|(id, until)| {
             !can_swap || *id != tab_mgr.active_pane_id() || *until <= Instant::now()
                 || !restore.master || trial_until.is_some()
@@ -4513,9 +4515,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         (&bindings.pane_up, pane::NavDirection::Up),
                         (&bindings.pane_down, pane::NavDirection::Down),
                     ];
-                    if let Some((_, direction)) = navigation.into_iter().find(|(keys, _)| raw.matches_binding(keys)) {
+                    let direction = navigation.into_iter().find(|(keys, _)| raw.matches_binding(keys));
+                    if direction.is_some() || (has_split && raw.matches_binding(&bindings.toggle_last_pane)) {
                         let _ = term;
-                        if tab_mgr.active_tab_mut().navigate(direction, available_rect) {
+                        let moved = match direction {
+                            Some((_, dir)) => tab_mgr.active_tab_mut().navigate(dir, available_rect),
+                            None if raw.action == input::KeyAction::Press => {
+                                evdev_kb.cancel_repeat();
+                                tab_mgr.active_tab_mut().toggle_last_pane(available_rect)
+                            }
+                            None => continue,
+                        };
+                        if moved {
                             if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
                             redraw_for_focus_change(tab_mgr.active_tab_mut());
                             needs_redraw = true;
