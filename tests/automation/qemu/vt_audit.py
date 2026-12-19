@@ -192,6 +192,7 @@ def worker():
             result["foot/" + name] = receive(b"\033[15~")
             os.write(1, b"\033[?66l\033[?1000l\033[?1006l\033[?1l\033[?1049l")
     for flags in FLAGS:
+        reports_release = flags & 2 and bool(result["query/kitty"])
         os.write(1, f"\033[>{flags}u".encode())
         try:
             for key in KEYS:
@@ -200,7 +201,7 @@ def worker():
                 # A terminal reply can overtake pending physical input. Fence
                 # each chord with a separate F5 on the same keyboard stream.
                 marker = rb"\033\[15(?:;1(?::1)?)?~"
-                if flags & 2:
+                if reports_release:
                     marker += rb"\033\[15;1:3~"
                 data = bytearray()
                 while not (match := re.search(marker + rb"\Z", data)):
@@ -213,7 +214,7 @@ def worker():
                 result["keys/" + index] = value
             # Without event reporting, the F5 press completes the sample.
             # Let QMP release it before the next mode can report releases.
-            if not flags & 2:
+            if not reports_release:
                 time.sleep(.25)
         finally:
             os.write(1, b"\033[<u")
@@ -226,6 +227,8 @@ def guest_probe(directory, term, extensions=None):
     path = directory / term
     path.mkdir()
     base = compare.EXTRA_GUI if term in compare.EXTRA_TERMS else compare.GUI
+    if term == "tabby":
+        base = compare.TABBY_GUI
     with compare.machine(path, base=base, display=(1024, 768)) as g:
         info = {}
         if extensions:
@@ -255,6 +258,7 @@ def guest_probe(directory, term, extensions=None):
             raise RuntimeError(data["error"])
         result = data["value"]
         version = {"ghostty": "ghostty +version", "bcon": "./bcon --version",
+                   "tabby": "cat tabby.version",
                    "foot": compare.foot_command() + " --version",
                    "kitty": compare.kitty_command() + " --version"}
         result["version"] = g.shell(version[term]).splitlines()[0]
@@ -265,7 +269,7 @@ def guest_probe(directory, term, extensions=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pty", type=Path, help="write VT results from a fresh, disposable terminal")
-    parser.add_argument("--reference", choices=["ghostty", "kitty", "foot"], default="ghostty")
+    parser.add_argument("--reference", choices=["ghostty", "kitty", "foot", "tabby"], default="ghostty")
     args = parser.parse_args()
     if args.pty:
         saved = termios.tcgetattr(0)
@@ -278,13 +282,15 @@ if __name__ == "__main__":
     else:
         import compare
         compare.prepare()
+        if args.reference == "tabby":
+            compare.prepare_tabby()
         if args.reference in compare.EXTRA_TERMS:
             compare.prepare_extra()
         subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", "target"],
                        cwd=compare.ROOT, check=True)
         directory = Path(tempfile.mkdtemp(prefix="vt-audit-", dir=compare.CACHE))
         print(directory, flush=True)
-        group = args.reference if args.reference != "ghostty" else None
+        group = {"tabby": "foot", "foot": "foot", "kitty": "kitty"}.get(args.reference)
         a, b = [guest_probe(directory, term, group) for term in ("bcon", args.reference)]
         print(f"{len(a) - 2} probes", a["version"], b["version"])
         for name in a:

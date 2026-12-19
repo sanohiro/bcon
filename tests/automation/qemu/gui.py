@@ -114,3 +114,33 @@ sudo apt-get clean
 sudo systemctl poweroff --no-block""", package.read_bytes(), timeout=900)
             g.vm.wait(timeout=120)
         layer.replace(RIO_GUI)
+
+
+TABBY_GUI = CACHE / "gui-tabby-1.0.238.qcow2"
+TABBY_SHA = "5ea2b9aa84f2b5cdcb98cb7e94bd3d92de48c96254a98b52bf2d1f30a52d1d1c"
+
+
+def prepare_tabby():
+    if TABBY_GUI.exists():
+        return
+    with tempfile.TemporaryDirectory(dir=CACHE) as directory:
+        tmp = Path(directory)
+        package = tmp / "tabby-1.0.238.deb"
+        fetch("https://github.com/Eugeny/tabby/releases/download/v1.0.238/"
+              "tabby-1.0.238-linux-x64.deb", package)
+        if hashlib.sha256(package.read_bytes()).hexdigest() != TABBY_SHA:
+            raise RuntimeError("Checksum mismatch for Tabby")
+        layer = tmp / TABBY_GUI.name
+        with machine(tmp, provision=layer, base=GUI) as g:
+            g.shell("""set -eu
+cat >tabby.deb
+sudo apt-get update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libatk-bridge2.0-0 libgtk-3-0 libasound2t64 libnss3 libnotify4 libsecret-1-0 libxtst6
+dpkg-deb -x tabby.deb .
+dpkg-deb -f tabby.deb Version >tabby.version
+rm tabby.deb
+sudo apt-get clean
+sudo systemctl poweroff --no-block""", package.read_bytes(), timeout=900)
+            g.vm.wait(timeout=120)
+        layer.replace(TABBY_GUI)

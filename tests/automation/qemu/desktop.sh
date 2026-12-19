@@ -77,6 +77,36 @@ TOML
             if [[ -f $icd ]]; then export VK_DRIVER_FILES="$icd"; break; fi
         done
         exec rio -e "$cmd" ;;
+    tabby)
+        mkdir -p .config/tabby
+        cat >.config/tabby/config.yaml <<YAML
+version: 8
+enableWelcomeTab: false
+enableAnalytics: false
+recoverTabs: false
+appearance:
+  tabsLocation: bottom
+terminal:
+  profile: local:probe
+  font: "$font"
+  fontSize: 16.61
+  linePadding: 0.5
+  frontend: xterm
+  minimumContrastRatio: 1
+  background: colorScheme
+  colorScheme:
+    name: Probe
+    background: '#000000'
+    foreground: '#ffffff'
+profiles:
+  - id: local:probe
+    type: local
+    name: Probe
+    options:
+      command: "$cmd"
+      cwd: "$HOME"
+YAML
+        exec ./opt/Tabby/tabby --ozone-platform=wayland ;;
     foot)
         if [[ -x "$HOME/foot-build/foot" ]]; then
             export TERMINFO="$HOME/foot-build"

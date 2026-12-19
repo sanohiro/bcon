@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 
+from gui import TABBY_GUI, TABBY_SHA, prepare_tabby
 from gui import GUI, EXTRA_GUI, EXTRA_TERMS, RIO_GUI, prepare, prepare_extra, prepare_rio
 from playback import capture, complete_playback, HD, RATES, SECONDS, SHARED, valid_audio
 from PIL import Image, ImageChops
@@ -22,7 +23,7 @@ from screen import Font, bars, video
 
 PASTES = {"clipboard": "bcon-52", "tmux": "tmux52", "nvim52": "nvim52"}
 DEFAULT_TERMS = ("bcon", "kitty", "wezterm", "ghostty", *EXTRA_TERMS)
-TERMS = (*DEFAULT_TERMS, "rio")
+TERMS = (*DEFAULT_TERMS, "rio", "tabby")
 CASES = (
     "probe",
     "idle",
@@ -146,6 +147,12 @@ def upload(g, term, result, warm):
         time.sleep(0.002)
     result["visible_ms"] = round(1000 * (time.perf_counter() - start), 2)
     result["warm"] = warm
+    if term == "tabby":
+        # Give the terminal focus after the first fit in Weston kiosk mode.
+        time.sleep(.6)
+        g.pointer(250, 160, "left")
+        g.pointer(250, 160, "left", False)
+        g.pointer(1000, 747)
     if term == "wezterm":
         wait_for(
             "initial window",
@@ -575,6 +582,12 @@ def interact(g, name):
             g.keys("ctrl+p r")
 
             def split(im):
+                # Dark themes can have a low-luminance divider. Require a
+                # shell prompt in each half before accepting that layout.
+                screen = normalized(im, g.layout)
+                if all(g.font.find(screen.crop((x, 0, x + 500, 740)), "tester", range(1, 5))
+                       for x in (0, 500)):
+                    return True
                 pane = im.crop((470, 150, 550, 600)).convert("L")
                 return any(pane.crop((x, 0, x + 1, 450)).getextrema()[0] > 50 for x in range(80))
 
@@ -958,6 +971,9 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
     try:
         display = (2048, 1152) if set(cases).intersection(HD) else (1024, 768)
         base = EXTRA_GUI if term in EXTRA_TERMS else GUI
+        if term == "tabby":
+            base = TABBY_GUI
+            result["tabby_sha256"] = TABBY_SHA
         if term == "rio":
             base = RIO_GUI
         with machine(path, base=base, display=display, virgl=virgl, audio="hda60" in cases) as g:
@@ -974,6 +990,7 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                 {
                     "bcon": "./bcon --version",
                     "rio": "rio --version",
+                    "tabby": "cat tabby.version",
                     "foot": foot_command() + " --version",
                     "alacritty": "alacritty --version",
                     "kitty": kitty_command() + " --version",
@@ -1371,6 +1388,8 @@ def main():
     prepare()
     if set(args.term).intersection(EXTRA_TERMS):
         prepare_extra()
+    if "tabby" in args.term:
+        prepare_tabby()
     if "rio" in args.term:
         prepare_rio()
     mpv_path = None

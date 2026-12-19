@@ -382,6 +382,8 @@ or layout changes intentionally, review the frames before adjusting a check.
 
 | Cases | Actions and assertions |
 | --- | --- |
+| `paste-confirm` (opt-in) | Reload the multiline confirmation setting, verify the prompt and Esc cancellation, then check the exact confirmed bytes and bracketed paste bypass. |
+| `word-search`, `path-paste` | Check whole-word highlighting, single-line paste, and copying a reported directory containing delimiters. |
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
 | `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. |
@@ -658,11 +660,22 @@ Ghostty 1.4.0 Debian package from mkasberg/ghostty-ubuntu. Both GitHub
 artifacts have pinned SHA-256 digests in `qemu/gui.py`. Prepare one image
 at a time. Selecting foot or Alacritty creates a second cached layer
 (`gui-foot-alacritty.qcow2`) over `gui.qcow2` with both Debian packages.
-If rebuilding the GUI base, rebuild its dependent layer too. Normal runs
+Selecting Tabby creates a separate `gui-tabby-1.0.238.qcow2` layer with
+the SHA-256 checked Linux x64 package. The profile uses xterm.js Canvas
+on Wayland with 10×20 cells. The memory sampler covers only the main
+process, so omit Electron from total-memory comparisons. See the
+[Tabby measurements and limitations](../../docs/tabby-terminal.ja.md).
+If rebuilding the GUI base, rebuild its dependent layers too. Normal runs
 use offline overlays with no host display or input.
 
 ```sh
-# All comparisons, one VM at a time
+# Optional Tabby comparisons and PTY responses
+tests/automation/qemu/compare --term tabby bcon --functional --jobs 2
+tests/automation/qemu/compare --term tabby bcon --bench
+tests/automation/qemu/compare --term tabby bcon --only touchpad
+python3 tests/automation/qemu/vt_audit.py --reference tabby
+
+# Default comparisons, one VM at a time
 tests/automation/qemu/compare
 
 # Parallel functional run, up to four 4 GiB guests
