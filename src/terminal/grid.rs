@@ -1130,6 +1130,8 @@ pub struct TerminalModes {
     pub auto_wrap: bool,
     /// Application cursor keys mode (DECCKM, ?1)
     pub application_cursor_keys: bool,
+    pub auto_repeat: bool,
+    pub delete_sends_del: bool,
     /// Bracketed paste mode (?2004)
     pub bracketed_paste: bool,
     /// Mouse mode (?1000=X10, ?1002=button, ?1003=all events)
@@ -1169,6 +1171,7 @@ impl TerminalModes {
         Self {
             cursor_visible: true,
             auto_wrap: true,
+            auto_repeat: true,
             ..Default::default()
         }
     }
@@ -1374,6 +1377,8 @@ pub struct Grid {
     /// Last coordinates and button/modifier code in the current mouse protocol.
     pub(super) last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
     pub(super) visible: bool,
+    pub(super) saved_repeat: Option<bool>,
+    pub(super) saved_delete: Option<bool>,
     pub(super) saved_scroll: Option<bool>,
     pub(super) saved_visibility: Option<bool>,
     /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
@@ -1511,6 +1516,8 @@ impl Grid {
             modes: TerminalModes::new(),
             last_motion_report: Default::default(),
             visible: true,
+            saved_repeat: None,
+            saved_delete: None,
             saved_scroll: None,
             saved_visibility: None,
             sixel_registers: None,
@@ -3703,6 +3710,10 @@ impl Grid {
         self.modes.theme_updates = false;
         self.modes.alternate_scroll = false;
         self.modes.visibility_updates = false;
+        self.modes.auto_repeat = true;
+        self.modes.delete_sends_del = false;
+        self.saved_repeat = None;
+        self.saved_delete = None;
         self.saved_scroll = None;
         self.saved_visibility = None;
         self.modes.size_updates = false;
@@ -3797,6 +3808,8 @@ impl Grid {
             5 => Some(self.modes.reverse_video),
             6 => Some(self.modes.origin_mode),
             7 => Some(self.modes.auto_wrap),
+            8 => Some(self.modes.auto_repeat),
+            1037 => Some(self.modes.delete_sends_del),
             25 => Some(self.modes.cursor_visible),
             1000 => Some(self.modes.mouse_mode == MouseMode::X10),
             1002 => Some(self.modes.mouse_mode == MouseMode::ButtonEvent),

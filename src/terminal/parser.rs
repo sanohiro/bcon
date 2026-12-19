@@ -343,6 +343,8 @@ impl<'a> Perform for Performer<'a> {
             ('s' | 'r', [b'?']) => {
                 for mode in params.iter().filter_map(|p| p.first().copied()) {
                     let (saved, current) = match mode {
+                        8 => (&mut self.grid.saved_repeat, self.grid.modes.auto_repeat),
+                        1037 => (&mut self.grid.saved_delete, self.grid.modes.delete_sends_del),
                         1007 => (&mut self.grid.saved_scroll, self.grid.modes.alternate_scroll),
                         2033 => (&mut self.grid.saved_visibility, self.grid.modes.visibility_updates),
                         _ => continue,
@@ -929,6 +931,7 @@ impl<'a> Performer<'a> {
                 // When set, text wraps to next line at right margin
                 self.grid.modes.auto_wrap = enable;
             }
+            8 => self.grid.modes.auto_repeat = enable, // DECARM
             25 => {
                 // DECTCEM: Text Cursor Enable Mode
                 // When set, cursor is visible
@@ -1049,6 +1052,7 @@ impl<'a> Performer<'a> {
             }
             45 => self.grid.modes.reverse_wrap = enable,
             1007 => self.grid.modes.alternate_scroll = enable,
+            1037 => self.grid.modes.delete_sends_del = enable,
             2031 => self.grid.modes.theme_updates = enable,
             2033 => {
                 if enable && !self.grid.modes.visibility_updates {

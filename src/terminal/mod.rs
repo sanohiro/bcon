@@ -6295,6 +6295,22 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn keyboard_modes_are_passive_and_reset_with_the_terminal() {
+        let mut t = term(10, 3, b"");
+        t.grid.output_changed = false;
+        let query = b"\x1b[?8$p\x1b[?1037$p";
+        feed(&mut t, query);
+        assert_eq!(t.replies.take(), b"\x1b[?8;1$y\x1b[?1037;2$y");
+        feed(&mut t, b"\x1b[?8l\x1b[?1037h\x1b[?8;1037s\x1b[?8h\x1b[?1037l\x1b[?8;1037r");
+        feed(&mut t, query);
+        assert_eq!(t.replies.take(), b"\x1b[?8;2$y\x1b[?1037;1$y");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1bc\x1b[?8;1037r");
+        feed(&mut t, query);
+        assert_eq!(t.replies.take(), b"\x1b[?8;1$y\x1b[?1037;2$y");
+    }
+
+    #[test]
     fn foot_visibility_and_scroll_modes_are_passive() {
         let mut t = term(10, 3, b"");
         t.grid.output_changed = false;

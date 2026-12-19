@@ -1112,6 +1112,10 @@ impl EvdevKeyboard {
         self.repeating = None;
     }
 
+    pub fn cancel_key_repeat(&mut self, keycode: u32) {
+        self.repeating.take_if(|(_, event)| event.keycode == keycode);
+    }
+
     pub fn next_repeat(&self) -> Option<Instant> {
         self.repeating.as_ref().map(|(at, _)| *at)
     }
@@ -1439,6 +1443,7 @@ pub struct KeyboardConfig {
     pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
+    pub delete_sends_del: bool,
     /// modifyOtherKeys level (0=off, 1=most, 2=all)
     pub modify_other_keys: u8,
     /// Kitty keyboard protocol flags
@@ -1529,6 +1534,9 @@ pub fn keysym_to_bytes_with_mods(
     }
     if let Some((mut code, mut suffix)) = functional_key(raw) {
         let enhanced = kitty_disambiguate || kitty_report_events || kitty_all_keys;
+        if !enhanced && !has_mods && config.delete_sends_del && raw == keysyms::KEY_Delete {
+            return vec![0x7f];
+        }
         if enhanced && raw == keysyms::KEY_F3 {
             (code, suffix) = (13, '~'); // CSI R is reserved for cursor position reports.
         }
@@ -1971,6 +1979,20 @@ mod kitty_encoding_tests {
             kitty_flags: 1, // disambiguate escape codes
             ..KeyboardConfig::default()
         }
+    }
+
+    #[test]
+    fn delete_mode_keeps_modified_and_kitty_reports() {
+        let send = |shift, kitty_flags, key_action| {
+            let cfg = KeyboardConfig { delete_sends_del: true, kitty_flags, key_action, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(keysyms::KEY_Delete), "", false, false, shift, &cfg)
+        };
+        assert_eq!(send(false, 0, KeyAction::Press), b"\x7f");
+        assert_eq!(send(false, 0, KeyAction::Repeat), b"\x7f");
+        assert!(send(false, 0, KeyAction::Release).is_empty());
+        assert_eq!(send(true, 0, KeyAction::Press), b"\x1b[3;2~");
+        assert_eq!(send(false, 1, KeyAction::Press), b"\x1b[3~");
+        assert_eq!(send(false, 3, KeyAction::Release), b"\x1b[3;1:3~");
     }
 
     #[test]

@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "key-modes", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -499,6 +499,13 @@ class Guest:
             self.expect(name + "-close", lambda im: not im.crop((im.width - 160, im.height - 80,
                                                                im.width - 24, im.height - 20)).getbbox())
             self.key("ret")
+        elif name == "key-modes":
+            for label in ("disabled", "enabled"):
+                self.words(label, label)
+                self.qmp("send-key", keys=[{"type": "qcode", "data": "a"}], **{"hold-time": 800})
+                time.sleep(1)
+                self.keys("delete ret")
+            expected = "ok"
         elif name == "kitty-keys":
             self.words(name, "alternate")
             self.keys("shift+a shift+3")

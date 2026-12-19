@@ -1256,6 +1256,7 @@ fn write_key(
     let config = input::KeyboardConfig {
         mods_super,
         application_cursor_keys: term.grid.modes.application_cursor_keys,
+        delete_sends_del: term.grid.modes.delete_sends_del,
         modify_other_keys: term.grid.keyboard.modify_other_keys,
         kitty_flags: term.grid.keyboard.kitty_flags,
         key_action: action,
@@ -4925,6 +4926,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         handle_selection_key(term, movement);
                         needs_redraw |= term.selection != previous;
                         continue;
+                    }
+
+                    // DECARM controls keys sent to this application. Local shortcuts
+                    // and the release belonging to the original press still work.
+                    if !term.grid.modes.auto_repeat {
+                        evdev_kb.cancel_key_repeat(raw.keycode);
+                        if raw.action == input::KeyAction::Repeat { continue; }
                     }
 
                     // Clear selection on non-modified key input. A modifier

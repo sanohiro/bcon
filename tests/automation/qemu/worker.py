@@ -99,6 +99,27 @@ def run(case, *, check_removal=False):
         finally:
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
+    elif case == "key-modes":
+        import select
+        previous = termios.tcgetattr(0)
+        try:
+            tty.setraw(0)
+            reports = []
+            for text in ("\033[?8l\033[?1037hdisabled", "\033[?8h\033[?1037lenabled"):
+                display("\033[2J\033[H" + text)
+                if not reports:
+                    Path(case + ".ready").touch()
+                data = bytearray()
+                while not data.endswith(b"\r") and select.select([0], [], [], 5)[0]:
+                    data.extend(os.read(0, 256))
+                reports.append(bytes(data))
+            disabled, enabled = reports
+            ok = disabled == b"a\x7f\r" and enabled.startswith(b"aa") and enabled.lstrip(b"a") == b"\033[3~\r"
+            Path(case + ".received").write_text("ok" if ok else repr(reports))
+        finally:
+            display("\033[?8h\033[?1037l")
+            termios.tcsetattr(0, termios.TCSANOW, previous)
+        return
     elif case == "kitty-keys":
         import re
         import select
