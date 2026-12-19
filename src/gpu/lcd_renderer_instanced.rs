@@ -298,9 +298,19 @@ const _: () = assert!(std::mem::size_of::<Instance>() == 56);
 
 type InstanceBuffer = (glow::VertexArray, glow::Buffer);
 
+// Uniforms belong to the linked program, including across context handoff.
+// The transient video flag is set and restored independently.
+#[derive(Clone, Copy, PartialEq)]
+struct TextUniforms {
+    viewport: (u32, u32, u32),
+    tone: [f32; 4],
+    bgr: bool,
+}
+
 /// LCD text renderer using GPU instancing
 pub struct LcdTextRendererInstanced {
     shader: LcdShaderInstanced,
+    uniforms: Cell<Option<TextUniforms>>,
     buffers: Vec<InstanceBuffer>,
     next_buffer: Cell<usize>,
     instances: Vec<Instance>,
@@ -337,6 +347,7 @@ impl LcdTextRendererInstanced {
         info!("LCD instanced text renderer initialized (56 bytes per instance, {count} buffers)");
         Ok(Self {
             shader,
+            uniforms: Cell::new(None),
             buffers,
             next_buffer: Cell::new(0),
             instances: Vec::new(),
@@ -932,16 +943,22 @@ impl LcdTextRendererInstanced {
 
             self.shader.bind(gl);
 
-            let projection =
-                shader::ortho_projection_rotated(width as f32, height as f32, self.rotation);
-            self.shader.set_projection(gl, &projection);
-            self.shader.set_gamma(gl, self.gamma);
-            self.shader.set_stem_darkening(gl, self.stem_darkening);
-            self.shader.set_contrast(gl, self.contrast);
-            self.shader.set_fringe_reduction(gl, self.fringe_reduction);
-            self.shader.set_subpixel_bgr(gl, self.subpixel_bgr);
-
-            self.shader.set_atlas_unit(gl, 0);
+            let uniforms = TextUniforms {
+                viewport: (width, height, self.rotation),
+                tone: [self.gamma, self.stem_darkening, self.contrast, self.fringe_reduction],
+                bgr: self.subpixel_bgr,
+            };
+            if self.uniforms.get() != Some(uniforms) {
+                let projection = shader::ortho_projection_rotated(width as f32, height as f32, self.rotation);
+                self.shader.set_projection(gl, &projection);
+                self.shader.set_gamma(gl, self.gamma);
+                self.shader.set_stem_darkening(gl, self.stem_darkening);
+                self.shader.set_contrast(gl, self.contrast);
+                self.shader.set_fringe_reduction(gl, self.fringe_reduction);
+                self.shader.set_subpixel_bgr(gl, self.subpixel_bgr);
+                self.shader.set_atlas_unit(gl, 0);
+                self.uniforms.set(Some(uniforms));
+            }
 
             for batch in self.instances.chunks(MAX_TEXT_QUADS) {
                 let slot = self.next_buffer.get();

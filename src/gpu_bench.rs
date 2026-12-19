@@ -636,6 +636,18 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert!((130..=175).contains(&levels[96]), "thin stroke at {size}px: {}", levels[96]);
             assert_eq!(&levels, reference.get_or_insert_with(|| levels.clone()));
         }
+        // Reuse a linked program, change tone, then restore it. The final
+        // frame must match the original ramp byte for byte.
+        for changed in [true, true, false] {
+            tr.set_gamma(if changed { 2.0 } else { crate::constants::LCD_DEFAULT_GAMMA });
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.flush(&gl, &atlas, W, H);
+            let mut strip = [0; 256 * 4];
+            gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip));
+            let levels = strip.chunks_exact(4).map(|p| p[0]);
+            assert_eq!(levels.eq(reference.as_ref().unwrap().iter().copied()), !changed);
+        }
         gl.enable(glow::DITHER);
         if let Some(path) = std::env::var_os("BCON_TEST_TEXT_PNG") {
             capture_text(&gl, std::path::Path::new(&path))?;
