@@ -93,6 +93,18 @@ vec3 linear_to_srgb(vec3 linear) {
 }
 
 void main() {
+#ifdef GRAYSCALE
+    // R8 has one coverage value. No channel reordering or fringe mixing.
+    float gray = pow(texture(u_atlas, v_uv).r, u_gamma);
+    if (u_contrast != 1.0) {
+        gray = clamp((gray - 0.5) * u_contrast + 0.5, 0.0, 1.0);
+    }
+    if (u_stem_darkening > 0.0) {
+        gray = min(gray + smoothstep(0.0, 0.5, gray) * u_stem_darkening, 1.0);
+    }
+    if (gray == 0.0) discard;
+    vec3 coverage = vec3(gray);
+#else
     vec3 coverage = texture(u_atlas, v_uv).rgb;
 
     if (u_subpixel_bgr == 1) {
@@ -119,14 +131,17 @@ void main() {
     // Empty LCD padding can overlap a neighboring stroke.
     float peak = max(max(coverage.r, coverage.g), coverage.b);
     if (peak == 0.0) discard;
+#endif
 
     // On light backgrounds, peak coverage widens verticals without
     // helping thin horizontal strokes. Use the mean for dark ink and
     // keep peak suppression for light text on dark or colored cells.
     float dark_ink = clamp(dot(v_bg_linear - v_fg_linear.rgb,
                                vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+#ifndef GRAYSCALE
     float gray = mix(peak, dot(coverage, vec3(1.0 / 3.0)), dark_ink);
     coverage = mix(coverage, vec3(gray), v_lcd_disable);
+#endif
 
     // Compensate for the loss of apparent weight in linear-light blending.
     // Favor weak samples split across rows. The curve is monotone, fixes
@@ -150,14 +165,21 @@ pub struct LcdShaderInstanced {
     pub u_gamma: glow::UniformLocation,
     pub u_stem_darkening: glow::UniformLocation,
     pub u_contrast: glow::UniformLocation,
-    pub u_fringe_reduction: glow::UniformLocation,
+    u_fringe_reduction: Option<glow::UniformLocation>,
     u_over_video: glow::UniformLocation,
-    pub u_subpixel_bgr: glow::UniformLocation,
+    u_subpixel_bgr: Option<glow::UniformLocation>,
 }
 
 impl LcdShaderInstanced {
-    pub fn new(gl: &glow::Context) -> Result<Self> {
-        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)?;
+    pub fn new(gl: &glow::Context, mode: crate::font::freetype::LcdMode) -> Result<Self> {
+        let grayscale;
+        let fragment = if mode == crate::font::freetype::LcdMode::Grayscale {
+            grayscale = LCD_FRAGMENT_SHADER.replacen("\n", "\n#define GRAYSCALE\n", 1);
+            &grayscale
+        } else {
+            LCD_FRAGMENT_SHADER
+        };
+        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], LCD_VERTEX_SHADER, fragment)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
@@ -182,11 +204,9 @@ impl LcdShaderInstanced {
         };
         let u_fringe_reduction = unsafe {
             gl.get_uniform_location(program, "u_fringe_reduction")
-                .ok_or_else(|| anyhow!("u_fringe_reduction uniform not found"))?
         };
         let u_subpixel_bgr = unsafe {
             gl.get_uniform_location(program, "u_subpixel_bgr")
-                .ok_or_else(|| anyhow!("u_subpixel_bgr uniform not found"))?
         };
 
         let u_over_video = unsafe { gl.get_uniform_location(program, "u_over_video") }
@@ -244,13 +264,13 @@ impl LcdShaderInstanced {
 
     pub fn set_fringe_reduction(&self, gl: &glow::Context, reduction: f32) {
         unsafe {
-            gl.uniform_1_f32(Some(&self.u_fringe_reduction), reduction);
+            gl.uniform_1_f32(self.u_fringe_reduction.as_ref(), reduction);
         }
     }
 
     pub fn set_subpixel_bgr(&self, gl: &glow::Context, bgr: bool) {
         unsafe {
-            gl.uniform_1_i32(Some(&self.u_subpixel_bgr), if bgr { 1 } else { 0 });
+            gl.uniform_1_i32(self.u_subpixel_bgr.as_ref(), if bgr { 1 } else { 0 });
         }
     }
 
@@ -294,8 +314,8 @@ pub struct LcdTextRendererInstanced {
 }
 
 impl LcdTextRendererInstanced {
-    pub fn new(gl: &glow::Context) -> Result<Self> {
-        let shader = LcdShaderInstanced::new(gl)?;
+    pub fn new(gl: &glow::Context, mode: crate::font::freetype::LcdMode) -> Result<Self> {
+        let shader = LcdShaderInstanced::new(gl, mode)?;
         // On virgl, consecutive uploads to one VBO can replace data still
         // being consumed by the host, even across glFinish. Rotate distinct
         // names per batch. Storage is allocated only as each slot is used.

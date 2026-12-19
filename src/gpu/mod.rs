@@ -130,13 +130,13 @@ pub struct Renderers {
 }
 
 impl Renderers {
-    pub fn new(gl: &glow::Context) -> anyhow::Result<Self> {
+    pub fn new(gl: &glow::Context, mode: crate::font::freetype::LcdMode) -> anyhow::Result<Self> {
         use anyhow::Context;
         use crate::latency::startup_mark;
 
         log::info!("Compiling GPU shaders...");
         startup_mark("lcd_start");
-        let text = LcdTextRendererInstanced::new(gl).context("Failed to initialize LCD text renderer")?;
+        let text = LcdTextRendererInstanced::new(gl, mode).context("Failed to initialize LCD text renderer")?;
         startup_mark("ui_start");
         let ui = UiRenderer::new(gl).context("Failed to initialize UI renderer")?;
         startup_mark("image_start");

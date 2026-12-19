@@ -248,7 +248,7 @@ impl Prepared {
             instance.get_proc_address(name).map(|p| p as *const c_void).unwrap_or(std::ptr::null())
         }) };
         crate::latency::startup_mark("worker_gles_symbols");
-        let mut result = super::Renderers::new(&gl);
+        let mut result = super::Renderers::new(&gl, mode);
         if let Ok(renderers) = &mut result {
             // llvmpipe compiles its raster pipeline on the first draw. Hide
             // that work only when seat enumeration still blocks presentation.

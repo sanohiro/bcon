@@ -2494,7 +2494,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         emoji: mut emoji_renderer, curly: mut curly_renderer,
     } = configure_renderers(match early_renderers {
         Some(ready) => ready,
-        None => gpu::Renderers::new(gl)?,
+        None => gpu::Renderers::new(gl, lcd_mode)?,
     }, &cfg, display_config.rotation);
     info!(
         "LCD subpixel settings: {:?} (BGR={}, gamma={:.2}, contrast={:.2}, fringe={:.2})",
@@ -3273,7 +3273,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let rebuilt = egl_context.rebuild(|egl| {
                 let fresh = gpu::GlRenderer::new(egl)?;
                 fresh.set_viewport(0, 0, display_config.width as i32, display_config.height as i32);
-                let programs = gpu::Renderers::new(fresh.gl())?;
+                let programs = gpu::Renderers::new(fresh.gl(), lcd_mode)?;
                 glyph_atlas.restore_texture(fresh.gl())?;
                 Ok((fresh, programs))
             });

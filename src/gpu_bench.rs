@@ -82,13 +82,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         if let Ok(required) = std::env::var("BCON_EXPECT_RENDERER") {
             assert!(renderer.contains(&required), "expected {required}");
         }
-        let mut tr = crate::gpu::LcdTextRendererInstanced::new(&gl)?;
-        for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal] {
-            tr.prime(&gl, mode);
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
-            assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), 0);
-        }
-        tr.set_bg_color(0., 0., 0.);
+
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(0., 0., 0., 1.);
         // The shadow fills the first index buffer. Its foreground must
@@ -111,7 +105,13 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         ui.destroy(&gl);
 
         let line = "ABCDEFGHIJ0123456789".repeat(5);
-        let mut check_upload = |mode| -> anyhow::Result<LcdGlyphAtlas> {
+        let check_upload = |mode| -> anyhow::Result<_> {
+            let mut tr = crate::gpu::LcdTextRendererInstanced::new(&gl, mode)?;
+            tr.prime(&gl, mode);
+            gl.viewport(0, 0, W as i32, H as i32);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), 0);
+            tr.set_bg_color(0., 0., 0.);
             let font = crate::font::atlas::load_system_font()?;
             let font = crate::font::freetype::FtFont::load(
                 crate::font::freetype::FaceSource::Memory(font),
@@ -163,10 +163,12 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             atlas.invalidate();
             atlas.upload_if_dirty(&gl);
             assert!(partial == read_text(&atlas), "strided upload differs from full atlas");
-            Ok(atlas)
+            Ok((atlas, tr))
         };
-        check_upload(LcdMode::Grayscale)?.destroy(&gl);
-        let mut atlas = check_upload(LcdMode::LcdHorizontal)?;
+        let (gray, gray_renderer) = check_upload(LcdMode::Grayscale)?;
+        gray.destroy(&gl);
+        gray_renderer.destroy(&gl);
+        let (mut atlas, mut tr) = check_upload(LcdMode::LcdHorizontal)?;
 
         for rows in [1, 36] {
             let mut samples = Vec::new();
@@ -613,7 +615,7 @@ fn capture_text(gl: &glow::Context, path: &std::path::Path) -> anyhow::Result<()
     use crate::font::{fontconfig::FontMatch, freetype::{FaceSource, FtFont}};
     const W: u32 = 720;
     const H: u32 = 360;
-    let mut tr = crate::gpu::LcdTextRendererInstanced::new(gl)?;
+    let mut tr = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::LcdHorizontal)?;
     // SAFETY: the current bench pbuffer covers this viewport and readback.
     unsafe {
         gl.viewport(0, 0, W as i32, H as i32);
