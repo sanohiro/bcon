@@ -93,7 +93,7 @@ const MAX_IMAGE_PLACEMENTS: usize = 4096;
 pub struct ImagePlacement {
     /// Image ID (corresponds to ImageRegistry ID)
     pub id: u32,
-    /// Placement row (absolute: cursor_row + scrollback_total at placement time, or screen-relative for overlay)
+    /// Placement row (absolute: cursor_row + scrollback_total at placement time)
     pub row: u64,
     /// Placement column (grid coordinates)
     pub col: usize,
@@ -2430,11 +2430,10 @@ impl Grid {
                 self.break_history_wrap();
                 // Like kitty, clear every image on screen, C=1 ones included,
                 // so `clear` works. Virtual placements and images already in
-                // the scrollback stay (overlays are screen-relative).
+                // the scrollback stay.
                 let first_screen_row = self.scrollback_total;
                 self.image_placements.retain(|p| {
-                    p.is_virtual
-                        || (!p.overlay && p.row + p.covered_rows() as u64 <= first_screen_row)
+                    p.is_virtual || p.row + p.covered_rows() as u64 <= first_screen_row
                 });
                 // Mark all rows dirty
                 self.mark_all_dirty();
@@ -2458,7 +2457,7 @@ impl Grid {
         // Placements are anchored to absolute rows; drop the ones now gone.
         let first_screen_row = self.scrollback_total;
         self.image_placements.retain(|p| {
-            p.overlay || p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
+            p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
         });
     }
 
@@ -2638,12 +2637,12 @@ impl Grid {
         // Adjust image placements for scroll
         if to_scrollback {
             // Full-screen scroll: increment absolute counter
-            // Non-overlay images use absolute coords, so no adjustment needed
+            // Images use absolute coords, so no adjustment needed
             self.scrollback_total += n as u64;
             // Prune images beyond max_scrollback
             let min_visible_abs = self.scrollback_total.saturating_sub(self.max_scrollback as u64);
             self.image_placements.retain(|p| {
-                if p.overlay || p.is_virtual {
+                if p.is_virtual {
                     return true;
                 }
                 p.row + p.height_cells as u64 > min_visible_abs
@@ -2654,7 +2653,7 @@ impl Grid {
             let abs_bottom = bottom as u64 + self.scrollback_total;
             let mut removed = Vec::new();
             self.image_placements.retain_mut(|p| {
-                if p.overlay || p.is_virtual {
+                if p.is_virtual {
                     return true;
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
@@ -3141,7 +3140,7 @@ impl Grid {
         let abs_bottom = bottom as u64 + self.scrollback_total;
         let mut removed = Vec::new();
         self.image_placements.retain_mut(|p| {
-            if p.overlay || p.is_virtual {
+            if p.is_virtual {
                 return true;
             }
             if p.row >= abs_top && p.row <= abs_bottom {
@@ -3704,8 +3703,8 @@ impl Grid {
         if cursor == ImageCursor::Stay {
             // C=1: place image at cursor position, do not move cursor
             // Overlay mode: text writes don't remove this image
-            // Overlay uses screen-relative row (doesn't scroll with text)
-            let new_row = self.cursor_row as u64;
+            // Anchored to the text (absolute row) like kitty, so it scrolls with it
+            let new_row = self.cursor_row as u64 + self.scrollback_total;
             let new_col = self.cursor_col;
             let new_row_end = new_row + height_cells as u64;
             let new_col_end = new_col + width_cells;
@@ -3820,8 +3819,7 @@ impl Grid {
         // this a pane that prints nothing after the image (yazi's preview,
         // `img2sixel; sleep`) is never redrawn and the image stays unseen.
         if let Some(p) = self.image_placements.last() {
-            let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
-            self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+            self.mark_image_rows_dirty(&[(p.row, p.covered_rows())]);
         }
 
         // A covered placement can share its pixel data with another placement.
@@ -3994,8 +3992,7 @@ impl Grid {
         self.image_placements.retain(|p| {
             let keep = p.is_virtual || p.id != id || p.placement_id != placement_id;
             if !keep {
-                let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
-                removed.push((top, p.covered_rows()));
+                removed.push((p.row, p.covered_rows()));
             }
             keep
         });
@@ -4024,7 +4021,7 @@ impl Grid {
         // Delete placements that are completely outside the visible area
         let screen_bottom_abs = self.scrollback_total + self.rows as u64;
         self.image_placements.retain(|p| {
-            if p.overlay || p.is_virtual {
+            if p.is_virtual {
                 return true;
             }
             p.row < screen_bottom_abs
@@ -4053,7 +4050,7 @@ impl Grid {
             for p in &mut self.image_placements {
                 let (cols, rows) = p.cells(w, h);
                 p.width_cells = cols;
-                if !p.is_virtual && self.alternate_screen.is_none() && !p.overlay && p.parent_id == 0 {
+                if !p.is_virtual && self.alternate_screen.is_none() && p.parent_id == 0 {
                     height_changed |= p.height_cells != rows;
                 } else {
                     p.height_cells = rows;
@@ -4129,10 +4126,10 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bottom = new_rows.saturating_sub(1);
 
-        // The saved main screen is resized on restore. Screen-relative
-        // overlays and virtual definitions do not follow text reflow.
+        // The saved main screen is resized on restore. Virtual definitions
+        // do not follow text reflow.
         if !reflowed && new_rows < old_rows {
-            self.image_placements.retain(|p| p.is_virtual || p.overlay || p.parent_id != 0
+            self.image_placements.retain(|p| p.is_virtual || p.parent_id != 0
                 || p.row < self.scrollback_total + new_rows as u64);
         }
         if reflowed || new_rows < old_rows {
@@ -4163,7 +4160,7 @@ impl Grid {
         // A width change that touches only blank padding needs no line
         // reconstruction. Reject cuts through wide cells or styled spans.
         if !height_changed && new_cols > 0 && new_rows == self.rows && self.scrollback.len() <= self.max_scrollback
-            && self.image_placements.iter().all(|p| p.overlay || p.is_virtual || p.parent_id != 0 || p.col < new_cols)
+            && self.image_placements.iter().all(|p| p.is_virtual || p.parent_id != 0 || p.col < new_cols)
             && !self.scrollback_wrapped.iter().chain(&self.wrapped_lines).any(|&v| v)
             && self.scrollback.iter().chain(&self.cells).all(|row| {
                 if let Some(cells) = row.cells.get() {
@@ -4196,7 +4193,7 @@ impl Grid {
         // End of the current image block in source and destination rows.
         let (mut source_end, mut dest_end) = (0usize, 0usize);
         for (i, p) in placements.iter_mut().enumerate() {
-            if p.overlay || p.is_virtual || p.parent_id != 0 { continue; }
+            if p.is_virtual || p.parent_id != 0 { continue; }
             if let Some(row) = p.row.checked_sub(oldest_line) {
                 anchors.push((row as usize, i));
             } else if let Some((w, h)) = self.image_cell_size {
@@ -4369,7 +4366,7 @@ impl Grid {
         self.scrollback_total = oldest_line + screen_start as u64;
         let retained_start = self.scrollback_total - self.scrollback.len() as u64;
         placements.retain(|p| {
-            p.is_virtual || p.overlay || p.parent_id != 0
+            p.is_virtual || p.parent_id != 0
                 || (p.row + p.covered_rows() as u64 > retained_start
                     && p.row < self.scrollback_total + new_rows as u64)
         });
@@ -5384,6 +5381,52 @@ mod tests {
         g.erase_in_display(2);
         let ids: Vec<u32> = g.image_placements.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn overlay_scrolls_with_the_text_and_goes_with_ed3() {
+        let mut g = make_grid();
+        // Some history first, so absolute and screen rows differ.
+        g.cursor_row = g.rows - 1;
+        for _ in 0..3 {
+            g.linefeed();
+        }
+        assert_eq!(g.scrollback_total(), 3);
+        g.cursor_col = 0;
+        g.place_image(1, 0, 20, 20, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // The row is absolute, like a normal placement's.
+        let row = (g.rows - 1) as u64 + 3;
+        assert_eq!(g.image_placements[0].row, row);
+        g.linefeed();
+        g.linefeed();
+        let p = &g.image_placements[0];
+        assert_eq!(p.row, row);
+        assert_eq!(p.row - g.scrollback_total(), (g.rows - 3) as u64);
+        // Scrolled into the scrollback it is still there, until ED 3.
+        for _ in 0..g.rows {
+            g.linefeed();
+        }
+        assert_eq!(g.image_placements.len(), 1);
+        g.erase_in_display(3);
+        assert!(g.image_placements.is_empty());
+    }
+
+    #[test]
+    fn overlay_scrolls_off_with_its_scroll_region() {
+        let mut g = make_grid();
+        g.cursor_row = g.rows - 1;
+        for _ in 0..3 {
+            g.linefeed();
+        }
+        g.set_scroll_region(2, 10);
+        g.cursor_row = 5;
+        g.cursor_col = 0;
+        g.place_image(1, 0, 20, 20, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(g.image_placements[0].row, 3 + 5);
+        g.scroll_up(2);
+        assert_eq!(g.image_placements[0].row, 3 + 3);
+        g.scroll_up(10);
+        assert!(g.image_placements.is_empty());
     }
 
     #[test]

@@ -5695,11 +5695,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let scrollback_total = grid.scrollback_total();
             let scroll_offset = term.scroll_offset as u64;
             grid.image_placements.iter().filter(|p| p.z < 0 && !p.is_virtual).filter_map(|p| {
-                let display_row = if p.overlay {
-                    p.row as isize
-                } else {
-                    (p.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
-                };
+                let display_row =
+                    (p.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize;
                 if display_row < 0 || display_row >= grid.rows() as isize {
                     return None;
                 }
@@ -7046,9 +7043,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 continue;
             }
             let pane_rows = grid.rows();
-            let display_row = if placement.overlay {
-                placement.row as isize
-            } else {
+            let display_row = {
                 let scrollback_total = grid.scrollback_total();
                 let scroll_offset = term.scroll_offset as u64;
                 (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
@@ -7102,9 +7097,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 continue;
             }
             let pane_rows = grid.rows();
-            let display_row = if placement.overlay {
-                placement.row as isize
-            } else {
+            let display_row = {
                 let scrollback_total = grid.scrollback_total();
                 let scroll_offset = term.scroll_offset as u64;
                 (placement.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize

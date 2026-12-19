@@ -254,11 +254,7 @@ pub fn candidate<'a>(
     {
         return None;
     }
-    let row = if p.overlay {
-        p.row
-    } else {
-        p.row.checked_sub(grid.scrollback_total())?
-    };
+    let row = p.row.checked_sub(grid.scrollback_total())?;
     let x = left + p.col as f32 * cw + p.offset_x as f32;
     let y = top + row as f32 * ch + p.offset_y as f32;
     if x < 0. || y < 0. || x.fract() != 0. || y.fract() != 0. {
