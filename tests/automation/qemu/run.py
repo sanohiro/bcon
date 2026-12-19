@@ -1466,6 +1466,7 @@ def guest_units(artifacts):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--virgl", action="store_true", help="use offscreen SDL GL scanout and virgl capture")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only", nargs="+", choices=(*CASES, "paste-confirm", "fetch-kitty", "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
@@ -1475,6 +1476,8 @@ def main():
     artifacts = Path(tempfile.mkdtemp(prefix="run-", dir=CACHE))
     print(artifacts, flush=True)
     if args.guest_unit:
+        if args.virgl:
+            parser.error("--virgl requires display tests")
         return guest_units(artifacts)
     result = {
         "cases": {},
@@ -1486,7 +1489,7 @@ def main():
         subprocess.run(["cargo", "build", "--locked", "--target-dir", ROOT / "target"],
                        cwd=ROOT, check=True)
         stage = "boot"
-        with machine(artifacts) as guest:
+        with machine(artifacts, virgl=args.virgl) as guest:
             guest.upload()
             result["sha256"] = hashlib.sha256((guest.tmp / "bcon").read_bytes()).hexdigest()
             result["kvm"] = guest.qmp("query-kvm")["enabled"]

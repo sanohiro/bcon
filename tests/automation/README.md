@@ -537,8 +537,9 @@ comparison excludes common foreground rendering. Both exclude vblank.
 The alternating-frame test measures preparation only. It compares forcing
 an upload with reusing the retired buffer, flips between distinct images
 and checks that a late alpha rejection invalidates partially written pixels.
-The patch comparison writes a 64×40 region of a retired image or uploads the
-entire image. Both paths include DMA synchronization and dirty notification.
+The patch comparison writes one 64×40 region or two opposite 64×40 corners
+of a retired image. Each case also times a full upload of the same changes.
+All paths include DMA synchronization and dirty notification.
 The live test waits for cursor installation because the initial modeset
 discovers planes only after rendering its first GL frame.
 
@@ -549,7 +550,7 @@ video framebuffer should change on frames 1, 5 and 8. Only the terminal
 framebuffer should change on frames 2 and 7. Both should change on
 frames 3 and 6. Frames 8–10 compare the combined subtitle planes with
 the GL cursor fallback and verify removal. See `subtitle-*.png`.
-Frames 11–15 compare every pixel after three disjoint edits, a transparent
+Frames 11–15 compare every pixel after edits in opposite corners and the interior, a transparent
 edit at the lower right that requires GL and a return to opaque scanout.
 Inspect `patch-*.png` for the reconstructed image area.
 The cursor test changes all five OSC 22 shapes twice. It checks the
@@ -611,6 +612,13 @@ tests/automation/qemu/compare --term bcon --virgl --only shm30
 
 Run all three with `tests/automation/qemu/check virgl`. This group is
 opt-in because the host needs a supported GPU and matching modules.
+
+Run `tests/automation/qemu/test --virgl --only planes kitty` to check the
+vertical orientation of direct scanout, GL composition and transitions.
+The capture hook follows the flip argument to QEMU's `egl_fb_blit` for
+both the counter row and full frames. This requires an interposable blit
+symbol for bottom-up sources, as in Debian's modular QEMU 11.1.3.
+Without a blit callback the capture assumes a top-down source.
 
 The guest runs bcon on virtio-vga-gl. Only the QEMU process uses the
 offscreen SDL driver and the capture library compiled in its temporary
