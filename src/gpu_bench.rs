@@ -334,26 +334,9 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                             }
                             let start_row = (37 - step + offset) % 37;
                             let n = step.min(37 - start_row);
-                            dst.clear_region(
-                                &gl,
-                                0.,
-                                (8 + start_row * 20) as f32,
-                                W as f32,
-                                (n * 20) as f32,
-                                0,
-                                black,
-                            );
-                            if n < step {
-                                dst.clear_region(
-                                    &gl,
-                                    0.,
-                                    8.,
-                                    W as f32,
-                                    ((step - n) * 20) as f32,
-                                    0,
-                                    black,
-                                );
-                            }
+                            let first = (0., (8 + start_row * 20) as f32, W as f32, (n * 20) as f32);
+                            let wrap = (n < step).then_some((0., 8., W as f32, ((step - n) * 20) as f32));
+                            dst.clear_regions(&gl, std::iter::once(first).chain(wrap), 0, black);
                             37 - step
                         } else {
                             dst.clear(&gl, 0., 0., 0., 1.);

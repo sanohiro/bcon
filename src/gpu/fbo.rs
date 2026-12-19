@@ -67,6 +67,12 @@ struct Blitter {
 /// whole pixels, on a physical framebuffer of `width` x `height`.
 pub fn scissor_logical(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
                        rotation: u32, width: u32, height: u32) {
+    unsafe { gl.enable(glow::SCISSOR_TEST); }
+    set_scissor(gl, (x, y, w, h), rotation, width, height);
+}
+
+fn set_scissor(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
+               rotation: u32, width: u32, height: u32) {
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (x1, y1) = ((x+w).ceil() as i32, (y+h).ceil() as i32);
     let (w, h) = (x1-x0, y1-y0);
@@ -78,7 +84,6 @@ pub fn scissor_logical(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
         _ => (x0, fh - y1, w, h),
     };
     unsafe {
-        gl.enable(glow::SCISSOR_TEST);
         gl.scissor(sx, sy, sw, sh);
     }
 }
@@ -196,13 +201,20 @@ impl Fbo {
         }
     }
 
-    /// Clear a logical pane rectangle in physical framebuffer coordinates.
-    pub fn clear_region(&self, gl: &glow::Context, x: f32, y: f32, w: f32, h: f32,
-                        rotation: u32, color: (f32, f32, f32)) {
-        scissor_logical(gl, (x, y, w, h), rotation, self.width, self.height);
+    /// Clear disjoint logical regions of the bound pane without toggling
+    /// the scissor or setting the same clear color between bands.
+    pub fn clear_regions(&self, gl: &glow::Context, regions: impl IntoIterator<Item = (f32, f32, f32, f32)>,
+                         rotation: u32, color: (f32, f32, f32)) {
+        let mut regions = regions.into_iter();
+        let Some(first) = regions.next() else { return };
+        // SAFETY: the caller owns the current GL context and bound target.
         unsafe {
+            gl.enable(glow::SCISSOR_TEST);
             gl.clear_color(color.0, color.1, color.2, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            for rect in std::iter::once(first).chain(regions) {
+                set_scissor(gl, rect, rotation, self.width, self.height);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             gl.disable(glow::SCISSOR_TEST);
         }
     }

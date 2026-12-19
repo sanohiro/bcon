@@ -6031,14 +6031,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
-                while let Some(first) = rows.next() {
+                let bands = std::iter::from_fn(|| {
+                    let first = rows.next()?;
                     let mut end = first + 1;
                     while rows.next_if_eq(&end).is_some() { end += 1; }
-                    fbo.clear_region(gl, rect.x, rect.y + first as f32 * cell_h, rect.width,
-                        (end - first) as f32 * cell_h, display_config.rotation, bg_color);
-                }
+                    Some((rect.x, rect.y + first as f32 * cell_h, rect.width, (end - first) as f32 * cell_h))
+                });
+                fbo.clear_regions(gl, bands, display_config.rotation, bg_color);
             } else {
-                fbo.clear_region(gl, rect.x, rect.y, rect.width, rect.height, display_config.rotation, bg_color);
+                fbo.clear_regions(gl, [(rect.x, rect.y, rect.width, rect.height)], display_config.rotation, bg_color);
             }
         }
 
