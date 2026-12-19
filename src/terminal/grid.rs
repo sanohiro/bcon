@@ -1103,6 +1103,7 @@ fn map_dec_special(ch: char) -> char {
 /// Per VT220 spec, saves: position, pen, charset, origin mode, auto-wrap
 #[derive(Debug, Clone)]
 struct SavedCursor {
+    cols: usize,
     row: usize,
     col: usize,
     pen: Pen,
@@ -1323,6 +1324,7 @@ pub struct Grid {
     // ===== DEC saved cursor (ESC 7/8) =====
     /// Saved cursor state (DECSC/DECRC) - separate from SCOSC (CSI s/u)
     saved_dec_cursor: Option<SavedCursor>,
+    inactive_alt_cursor: Option<SavedCursor>,
 
     // ===== Window title (OSC 0/2) =====
     /// Window title (stored for tmux/status line queries)
@@ -1465,6 +1467,7 @@ impl Grid {
             active_charset: 0,
             tab_stops,
             saved_dec_cursor: None,
+            inactive_alt_cursor: None,
             window_title: None,
             title_stack: Vec::new(),
             custom_palette: [None; 256],
@@ -2056,7 +2059,6 @@ impl Grid {
 
         let base_grapheme = &self.cell(row, col).grapheme;
         if base_grapheme.is_empty()
-            || *base_grapheme == " "
             || base_grapheme.len() + combining.len_utf8() > MAX_GRAPHEME_BYTES
         {
             return;
@@ -3416,6 +3418,7 @@ impl Grid {
     /// Saves position, pen, charset, origin mode, auto-wrap per VT220 spec
     pub fn save_dec_cursor(&mut self) {
         self.saved_dec_cursor = Some(SavedCursor {
+            cols: self.cols,
             row: self.cursor_row,
             col: self.cursor_col,
             pen: self.pen.clone(),
@@ -3431,7 +3434,11 @@ impl Grid {
     pub fn restore_dec_cursor(&mut self) {
         if let Some(saved) = self.saved_dec_cursor.clone() {
             self.cursor_row = saved.row.min(self.rows - 1);
-            self.cursor_col = saved.col.min(self.cols - 1);
+            self.cursor_col = if saved.auto_wrap && saved.cols == self.cols && saved.col == self.cols {
+                self.cols
+            } else {
+                saved.col.min(self.cols - 1)
+            };
             self.pen = saved.pen;
             self.charset_g0 = saved.charset_g0;
             self.charset_g1 = saved.charset_g1;
@@ -3712,11 +3719,11 @@ impl Grid {
             ),
         };
         self.alternate_screen = Some(saved);
+        self.saved_dec_cursor = self.inactive_alt_cursor.take();
         // Clear screen and reset state for alternate buffer
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
-        self.cursor_row = 0;
-        self.cursor_col = 0;
+        // 1049 inherits the active position, including pending wrap.
         self.pen = Pen::default();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -3728,6 +3735,7 @@ impl Grid {
     pub fn leave_alternate_screen(&mut self) {
         self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
+            self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
             // Damage and pending scroll copies belong to the alternate screen.
@@ -3795,6 +3803,7 @@ impl Grid {
             ),
         };
         self.alternate_screen = Some(saved);
+        self.saved_dec_cursor = self.inactive_alt_cursor.take();
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
         self.cursor_row = 0;
@@ -3809,6 +3818,7 @@ impl Grid {
     pub fn leave_alternate_screen_1047(&mut self) {
         self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
+            self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
             // Damage and pending scroll copies belong to the alternate screen.
@@ -4585,6 +4595,7 @@ impl Grid {
         (self.cursor_row, self.cursor_col) = screen_pos((new_cursor_row, new_cursor_col));
         if let (Some(saved), Some(pos)) = (&mut self.saved_dec_cursor, new_saved_dec) {
             (saved.row, saved.col) = screen_pos(pos);
+            saved.cols = new_cols;
         }
         if let (Some(saved), Some(pos)) = (&mut self.saved_cursor, new_saved) {
             *saved = screen_pos(pos);

@@ -65,6 +65,8 @@ cargo test --manifest-path "$up/Cargo.toml" --release --locked \
 
 ### bcon
 
+以下は圧縮後のコード。調査時の d7afa02 で比較する場合は、最後の `s.matches.allocated_bytes()` を `s.matches.capacity() * std::mem::size_of::<(usize, usize, usize, usize)>()` に置き換える。
+
 ```rust
 #[test]
 fn alacritty_bcon_search() {
@@ -94,7 +96,7 @@ fn alacritty_bcon_search() {
             "{query} first {first:?}, p50 {:?}, {} matches {} bytes",
             times[4],
             s.matches.len(),
-            s.matches.capacity() * std::mem::size_of::<(usize, usize, usize, usize)>()
+            s.matches.allocated_bytes()
         );
         t.end_search();
     }

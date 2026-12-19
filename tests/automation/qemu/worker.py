@@ -43,6 +43,46 @@ def run(case, *, check_removal=False):
     if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
+    elif case in ("paste-bytes", "drag-history", "kitty-pad"):
+        import select
+        previous = termios.tcgetattr(0)
+        try:
+            tty.setraw(0)
+            if case == "paste-bytes":
+                data = base64.b64encode(b"a\r\nb\nc\rd").decode()
+                display(f"\033]52;c;{data}\aPlain")
+            elif case == "drag-history":
+                display("\033[?2004h" + "\r\n".join(f"row{i:03}" for i in range(90)))
+            else:
+                display("\033[>11ukeypad")
+            Path(case + ".ready").touch()
+            data = bytearray()
+            while select.select([0], [], [], 8)[0]:
+                data.extend(os.read(0, 4096))
+                if case == "paste-bytes" and data == b"a\rb\rc\rd":
+                    value = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\xc2\x9b").decode()
+                    display(f"\033[?2004h\033]52;c;{value}\a\r\nBracket")
+                if case == "kitty-pad" and data.endswith(b"\033[13u"):
+                    break
+                if data.endswith(b"\033[201~"):
+                    break
+            if case == "kitty-pad":
+                # Start after the sentinel release. A modifier from the
+                # preceding paste can still be held when this PTY enables flags.
+                _, sentinel, data = data.partition(b"\033[113;1:3u")
+                assert sentinel, data
+            if case == "drag-history":
+                # Release must copy more than one viewport of consecutive rows.
+                assert data.startswith(b"\033[200~") and data.endswith(b"\033[201~"), data
+                rows = data[6:-6].splitlines()
+                assert len(rows) > 37 and rows[-1] == b"row089", rows
+                assert rows == [f"row{i:03}".encode() for i in range(90 - len(rows), 90)], rows
+                data = b"ok"
+            Path(case + ".received").write_bytes(data)
+        finally:
+            display("\033[<u" if case == "kitty-pad" else "\033[?2004l")
+            termios.tcsetattr(0, termios.TCSANOW, previous)
+        return
     elif case == "kitty-keys":
         import re
         import select

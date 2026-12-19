@@ -1,5 +1,7 @@
 //! Ownership of in-progress pointer interactions on the foreground VT.
 use super::MouseButton;
+use std::time::{Duration, Instant};
+use crate::terminal::CopyModeState;
 use crate::{
     constants::DOUBLE_CLICK_THRESHOLD_MS,
     pane::PaneId,
@@ -51,9 +53,59 @@ fn history_slide_clips_without_losing_subpixel_motion() {
     assert_eq!(HistorySlide::position(0, 0.0, -1.0, 0), (0, 0.0));
 }
 
+/// A local drag keeps its anchor in history while the endpoint stays on screen.
+pub struct Drag {
+    pub selection: CopyModeState,
+    alternate: bool,
+    size: (usize, usize),
+    edge: i8,
+    next: Option<Instant>,
+}
+
+impl Drag {
+    pub fn new(term: &Terminal, row: usize, col: usize) -> Self {
+        let mut selection = CopyModeState::new(row, col);
+        selection.toggle_selection(term.grid.scrollback_total().saturating_sub(term.scroll_offset as u64));
+        Self {
+            selection, alternate: term.grid.is_alternate_screen(),
+            size: (term.grid.rows(), term.grid.cols()), edge: 0, next: None,
+        }
+    }
+
+    pub fn valid(&self, term: &Terminal) -> bool {
+        term.selection.is_some() && self.alternate == term.grid.is_alternate_screen()
+            && self.size == (term.grid.rows(), term.grid.cols())
+            && term.search.is_none() && term.copy_mode.is_none()
+    }
+
+    pub fn motion(&mut self, row: usize, col: usize, inside: bool, now: Instant) {
+        self.selection.cursor_row = row;
+        self.selection.cursor_col = col;
+        let edge = if self.alternate || !inside || self.size.0 < 2 { 0 }
+            else if row == 0 { -1 } else if row + 1 == self.size.0 { 1 } else { 0 };
+        if edge != self.edge {
+            self.edge = edge;
+            self.next = (edge != 0).then(|| now + Duration::from_millis(180));
+        }
+    }
+
+    pub fn update(&mut self, term: &mut Terminal, now: Instant) -> bool {
+        let before = term.scroll_offset;
+        if self.next.is_some_and(|at| now >= at) {
+            if self.edge < 0 { term.scroll_back(1); } else { term.scroll_forward(1); }
+            self.next = (before != term.scroll_offset).then(|| now + Duration::from_millis(40));
+        }
+        let old = term.selection;
+        term.project_drag(&self.selection);
+        old != term.selection || before != term.scroll_offset
+    }
+
+    pub fn deadline(&self) -> Option<Instant> { self.next }
+}
+
 #[derive(Default)]
 pub struct PointerState {
-    pub selecting: bool,
+    pub drag: Option<Drag>,
     pub forced_local: u8,
     pub held: Vec<MouseButton>,
     // Last coordinates in the owning pane, before any relayout or focus change.
@@ -71,7 +123,7 @@ impl PointerState {
         for button in self.held.drain(..) {
             let _ = owner.send_mouse_release(button as u8, col, row, pixels);
         }
-        self.selecting = false;
+        self.drag = None;
         self.forced_local = 0;
         self.clicks = Clicks::default();
         self.wheel_target = None;

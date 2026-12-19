@@ -111,6 +111,8 @@ select_left = []
 
 ## Mouse controls
 
+- On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
+- `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse.
 - Slide two fingers vertically to move through bcon's history pixel by pixel. Lifting your fingers aligns the nearest row. Selection, search and copy mode keep whole-row steps.
 - Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
@@ -121,6 +123,8 @@ select_left = []
 
 Turn NumLock on to type digits or off to use the navigation keys. For example, `Ctrl+PageDown` on the keypad switches to the next tab with NumLock off.
 On some keyboard layouts, holding Shift temporarily reverses NumLock.
+
+Applications that request disambiguation or all-key reporting through the Kitty keyboard protocol receive distinct keypad codes and the Super modifier.
 
 ## Custom Keybinds
 

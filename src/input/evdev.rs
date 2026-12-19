@@ -147,6 +147,9 @@ pub enum InputEvent {
 /// Raw key event to send to IME
 #[derive(Clone)]
 pub struct RawKeyEvent {
+    /// Original keypad symbol, before normalizing for local shortcuts and IME.
+    pub keypad: Option<u32>,
+    pub mods_super: bool,
     pub alternate: Option<AlternateKeys>,
     pub keysym: u32,
     /// evdev keycode (no xkb offset)
@@ -302,6 +305,7 @@ impl AlternateKeys {
 fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     let (shift, ctrl, alt) = mods.current();
     event.alternate = AlternateKeys::from_layout(mods, event.keycode, shift);
+    event.mods_super = mods.state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
     event.mods_shift = shift;
     event.mods_ctrl = ctrl;
     event.mods_alt = alt;
@@ -314,7 +318,9 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 /// computed at the initial press.
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
-    event.keysym = normalize_keypad_navigation(mods.state.key_get_one_sym(xkb_keycode).raw());
+    let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
+    event.keypad = kitty_keypad(raw).map(|_| raw);
+    event.keysym = normalize_keypad_navigation(raw);
     event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
@@ -758,6 +764,8 @@ impl EvdevKeyboard {
                         };
                         let mut raw_event = RawKeyEvent {
                             alternate: None,
+                            keypad: kitty_keypad(sym.raw()).map(|_| sym.raw()),
+                            mods_super: false,
                             time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
@@ -1326,6 +1334,7 @@ pub enum KeyAction {
 /// Terminal keyboard configuration
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyboardConfig {
+    pub mods_super: bool,
     pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
@@ -1340,6 +1349,32 @@ pub struct KeyboardConfig {
     pub kitty_flags: u32,
     /// Current key action (for event type reporting)
     pub key_action: KeyAction,
+}
+
+fn kitty_keypad(raw: u32) -> Option<u32> {
+    Some(match raw {
+        keysyms::KEY_KP_0..=keysyms::KEY_KP_9 => 57399 + raw - keysyms::KEY_KP_0,
+        keysyms::KEY_KP_Decimal => 57409,
+        keysyms::KEY_KP_Divide => 57410,
+        keysyms::KEY_KP_Multiply => 57411,
+        keysyms::KEY_KP_Subtract => 57412,
+        keysyms::KEY_KP_Add => 57413,
+        keysyms::KEY_KP_Enter => 57414,
+        keysyms::KEY_KP_Equal => 57415,
+        keysyms::KEY_KP_Separator => 57416,
+        keysyms::KEY_KP_Left => 57417,
+        keysyms::KEY_KP_Right => 57418,
+        keysyms::KEY_KP_Up => 57419,
+        keysyms::KEY_KP_Down => 57420,
+        keysyms::KEY_KP_Prior => 57421,
+        keysyms::KEY_KP_Next => 57422,
+        keysyms::KEY_KP_Home => 57423,
+        keysyms::KEY_KP_End => 57424,
+        keysyms::KEY_KP_Insert => 57425,
+        keysyms::KEY_KP_Delete => 57426,
+        keysyms::KEY_KP_Begin => 57427,
+        _ => return None,
+    })
 }
 
 /// Modifier key bitmask (xterm compatible)
@@ -1370,10 +1405,12 @@ pub fn keysym_to_bytes_with_mods(
     shift: bool,
     config: &KeyboardConfig,
 ) -> Vec<u8> {
-    let raw = normalize_keypad_navigation(sym.raw());
+    let original = sym.raw();
+    let raw = normalize_keypad_navigation(original);
     let sym = xkb::Keysym::new(raw);
-    let has_mods = ctrl || alt || shift;
-    let mod_code = modifier_code(ctrl, alt, shift);
+    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
+    let has_mods = mod_code > 1;
 
     // Kitty keyboard protocol
     // flags & 1 = disambiguate escape codes
@@ -1385,6 +1422,9 @@ pub fn keysym_to_bytes_with_mods(
     let release = config.key_action == KeyAction::Release;
     if release && !kitty_report_events {
         return Vec::new();
+    }
+    if (kitty_disambiguate || kitty_all_keys) && kitty_keypad(original).is_some() {
+        return encode_kitty_keyboard(original, ctrl, alt, shift, config, utf8).unwrap_or_default();
     }
     if let Some((mut code, mut suffix)) = functional_key(raw) {
         let enhanced = kitty_disambiguate || kitty_report_events || kitty_all_keys;
@@ -1510,10 +1550,9 @@ fn encode_kitty_keyboard(
     let all_keys = config.kitty_flags & 8 != 0;
     let report_events = config.kitty_flags & 2 != 0;
     let action = config.key_action;
-    let mod_code = modifier_code(ctrl, alt, shift);
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(config.mods_super);
     let has_mods = mod_code > 1;
-    // Disambiguate mode triggers on: Ctrl, Alt, or Ctrl+Alt (Shift alone doesn't count)
-    let disambiguate_mods = ctrl || alt;
+    let disambiguate_mods = ctrl || alt || config.mods_super;
 
     // Event type encoding: 1=press, 2=repeat, 3=release
     let event_type = match action {
@@ -1533,6 +1572,25 @@ fn encode_kitty_keyboard(
         }
     };
 
+
+    if let Some(code) = kitty_keypad(raw) {
+        let suffix = if code == 57427 { '~' } else { 'u' };
+        let text = all_keys && config.kitty_flags & 16 != 0 && action != KeyAction::Release
+            && !disambiguate_mods && !utf8_input.is_empty() && !utf8_input.chars().any(char::is_control);
+        let mut out = format!("\x1b[{code}");
+        if text || has_mods || (report_events && action != KeyAction::Press) {
+            out.push(';');
+            out.push_str(&format_mods(mod_code));
+        }
+        if text {
+            for (i, ch) in utf8_input.chars().enumerate() {
+                out.push(if i == 0 { ';' } else { ':' });
+                out.push_str(&(ch as u32).to_string());
+            }
+        }
+        out.push(suffix);
+        return Some(out.into_bytes());
+    }
 
     // === Escape key: always CSI u in disambiguate mode ===
     if raw == keysyms::KEY_Escape {
@@ -1635,7 +1693,9 @@ fn encode_kitty_keyboard(
             keysyms::KEY_Control_L => Some(57442), keysyms::KEY_Control_R => Some(57448),
             keysyms::KEY_Alt_L => Some(57443), keysyms::KEY_Alt_R => Some(57449),
             keysyms::KEY_Super_L => Some(57444), keysyms::KEY_Super_R => Some(57450),
-            keysyms::KEY_ISO_Level3_Shift => Some(57453),
+            keysyms::KEY_Hyper_L => Some(57445), keysyms::KEY_Hyper_R => Some(57451),
+            keysyms::KEY_Meta_L => Some(57446), keysyms::KEY_Meta_R => Some(57452),
+            keysyms::KEY_ISO_Level3_Shift => Some(57453), keysyms::KEY_ISO_Level5_Shift => Some(57454),
             keysyms::KEY_Caps_Lock => Some(57358), keysyms::KEY_Num_Lock => Some(57360),
             _ => None,
         };
@@ -1736,10 +1796,6 @@ mod keypad_navigation_tests {
                 application_cursor_keys: true,
                 ..KeyboardConfig::default()
             },
-            KeyboardConfig {
-                kitty_flags: 8,
-                ..KeyboardConfig::default()
-            },
         ] {
             for (keypad, dedicated) in pairs {
                 let keypad = xkb::Keysym::new(keypad);
@@ -1753,6 +1809,24 @@ mod keypad_navigation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn kitty_keypad_and_super_are_negotiated() {
+        use keysyms::*;
+        let send = |sym, text, flags, action, mods_super| {
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), text, false, false, false,
+                &KeyboardConfig { kitty_flags: flags, key_action: action, mods_super, ..Default::default() })
+        };
+        use KeyAction::*;
+        assert_eq!(send(KEY_KP_Up, "", 1, Press, false), b"\x1b[57419u");
+        assert_eq!(send(KEY_KP_9, "9", 24, Press, false), b"\x1b[57408;1;57u");
+        assert_eq!(send(KEY_KP_9, "9", 26, Release, false), b"\x1b[57408;1:3u");
+        assert_eq!(send(KEY_Super_R, "", 10, Press, true), b"\x1b[57450;9u");
+        assert_eq!(send(KEY_Super_L, "", 10, Release, false), b"\x1b[57444;1:3u");
+        assert_eq!(send(KEY_a, "a", 1, Press, true), b"\x1b[97;9u");
+        assert_eq!(send(KEY_a, "a", 0, Press, true), b"a");
+        assert_eq!(send(KEY_Left, "", 1, Press, true), b"\x1b[1;9D");
     }
 
     #[test]
@@ -1873,12 +1947,11 @@ mod kitty_encoding_tests {
     }
 
     #[test]
-    fn alt_keypad_digit_uses_utf8() {
-        // KP_1 keysym (0xffb1) is not a code point; NumLock-on UTF-8 is "1".
+    fn alt_keypad_digit_keeps_keypad_identity() {
         let cfg = config();
         assert_eq!(
             keysym_to_bytes_with_mods(xkb::Keysym::new(0xffb1), "1", false, true, false, &cfg),
-            b"\x1b[49;3u".to_vec()
+            b"\x1b[57400;3u".to_vec()
         );
     }
 
@@ -2041,6 +2114,7 @@ mod modifier_state_tests {
     fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
         let mut key = RawKeyEvent {
             alternate: None,
+            keypad: None, mods_super: false,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
@@ -2062,6 +2136,7 @@ mod modifier_state_tests {
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
             alternate: None,
+            keypad: None, mods_super: false,
             time_usec: 0,
             keysym: 0,
             keycode: 30, // KEY_A
@@ -2166,6 +2241,7 @@ mod modifier_state_tests {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
             alternate: None,
+            keypad: None, mods_super: false,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,

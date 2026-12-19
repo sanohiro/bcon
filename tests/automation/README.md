@@ -431,6 +431,15 @@ Shift+A and Shift+3 in raw Kitty keyboard reports and copy Japanese
 command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
 the shell test only. The worker reads the pasted result after shell exit.
 
+Run `tests/automation/qemu/test --only kitty-pad paste-bytes drag-history mouse`
+to check Super and keypad press/release reports, raw plain and bracketed
+paste bytes, stationary edge scrolling, and ordinary horizontal selections.
+The drag case checks every copied line, including those outside the viewport.
+
+Set `BCON_TEST_DAMAGE_PNG=damage.png` when running the ignored `bench_gpu_text`
+test to save the updated region in blue for each ASCII edit. The test compares
+the full RGBA target with a fresh repaint before adding the tint.
+
 Run `tests/automation/qemu/test --only row-damage` to compare eight
 dense edits against a full repaint. This includes cursor jumps, Japanese text,
 italic overhangs, combining marks and removing decorated text between two

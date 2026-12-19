@@ -4,6 +4,8 @@
 
 A は Alacritty 3eb1538 のアプリ、T は同版の端末コア、V は vte 0.15.0、B は bcon d7afa02。X は [xterm](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) の実装参照用スナップショット 414。実際に起動した xterm は Debian 398。動作の一致は互換性の手掛かりであり、上流の期待値すべてを bcon の仕様にはしない。
 
+以下は実装前の比較。変更後の結果は[実装と再計測](alacritty.ja.md#実装と再計測)を参照。
+
 ## 1. 出力記録 45 件をそのまま再生した結果
 
 [上流の試験](https://github.com/alacritty/alacritty/blob/3eb15387addf2861e07fbc02c3aa628725199333/alacritty_terminal/tests/ref.rs#L32-L138)は端末の出力記録、画面サイズ、履歴上限、期待グリッドを組にする。bcon の一時作業コピーにテスト関数を加え、その記録を `process_pty_output` へ渡した。入力を 8,192 バイトごとと 1 バイトごとに分割。実際の試験で使用した [記録とグリッド](https://github.com/alacritty/alacritty/tree/3eb15387addf2861e07fbc02c3aa628725199333/alacritty_terminal/tests/ref) は上流側に置いたまま使う。

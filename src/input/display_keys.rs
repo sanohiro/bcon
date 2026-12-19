@@ -89,6 +89,7 @@ mod tests {
     fn key(keycode: u32, action: KeyAction) -> RawKeyEvent {
         RawKeyEvent {
             alternate: None,
+            keypad: None, mods_super: false,
             keycode,
             action,
             time_usec: 0,

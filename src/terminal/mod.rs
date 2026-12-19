@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 mod clipboard;
+mod search_matches;
 mod file_job;
 use clipboard::Clipboard;
 pub mod grid;
@@ -141,7 +142,7 @@ pub struct SearchState {
     /// Ordered (start_row, start_col, end_row, exclusive_end_col) ranges.
     /// row is absolute row including scrollback (0 = start of scrollback
     /// when the search ran; see `first_line`)
-    pub matches: VecDeque<(usize, usize, usize, usize)>,
+    pub matches: search_matches::SearchMatches,
     /// Row highlights retain their original indices as old matches expire.
     removed_matches: usize,
     /// Keep n/N in navigation mode even if edits invalidate every hit.
@@ -168,7 +169,7 @@ impl SearchState {
             error: None,
             history_index: None,
             draft: SearchEntry::default(),
-            matches: VecDeque::new(),
+            matches: Default::default(),
             removed_matches: 0,
             submitted: false,
             stale: false,
@@ -195,12 +196,9 @@ impl SearchState {
 
     fn expire_before(&mut self, oldest: u64) {
         let evicted = oldest.saturating_sub(self.first_line);
-        while let Some(&(row, ..)) = self.matches.front() {
-            if row as u64 >= evicted { break; }
-            self.matches.pop_front();
-            self.removed_matches += 1;
-            self.current_match = self.current_match.saturating_sub(1);
-        }
+        let removed = self.matches.expire_before(evicted);
+        self.removed_matches += removed;
+        self.current_match = self.current_match.saturating_sub(removed);
     }
 
     /// Move to next match
@@ -922,6 +920,9 @@ pub struct Terminal {
     pub scroll_offset: usize,
     /// Text selection range
     pub selection: Option<Selection>,
+    // Preserve the real anchor for a subsequent Ctrl+Shift+C when only
+    // part of the mouse selection is on screen.
+    drag_anchor: Option<(u64, usize)>,
     rendered_selection: Option<Selection>,
     rendered_match: Option<usize>,
     /// Internal clipboard
@@ -981,6 +982,20 @@ pub enum PaneUser {
     Shared(std::sync::Arc<pty::session::Session>),
 }
 
+fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
+    if bracketed {
+        // Prevent early termination of the bracket or SIGINT in the foreground job.
+        let mut paste = String::from("\x1b[200~");
+        paste.extend(text.chars().filter(|c| !matches!(c, '\x03' | '\x1b' | '\u{009b}')));
+        paste.push_str("\x1b[201~");
+        paste.into()
+    } else if text.contains('\n') {
+        text.replace("\r\n", "\n").replace('\n', "\r").into()
+    } else {
+        text.into()
+    }
+}
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     pub fn new(cols: usize, rows: usize) -> Result<Self> {
@@ -1031,6 +1046,7 @@ impl Terminal {
             pending_output: 0..0,
             scroll_offset: 0,
             selection: None,
+            drag_anchor: None,
             rendered_selection: None,
             rendered_match: None,
             clipboard: Clipboard::default(),
@@ -1177,6 +1193,7 @@ impl Terminal {
             new_rows
         );
 
+        self.drag_anchor = None;
         // Static image producers may have exited. Keep the decoded pixels
         // and let the grid move their placements along with the text.
         let top = self.grid.scrollback_len().saturating_sub(self.scroll_offset);
@@ -1230,7 +1247,10 @@ impl Terminal {
         if searched {
             self.execute_search();
             if let (Some(s), Some(target)) = (&mut self.search, points[3]) {
-                s.current_match = s.matches.iter().position(|&(r, c, ..)| (r, c) == target).unwrap_or(0);
+                let index = s.matches.partition_point(|&(r, c, ..)| (r, c) < target);
+                s.current_match = if s.matches.get(index).is_some_and(|(r, c, ..)| (r, c) == target) {
+                    index
+                } else { 0 };
             }
         }
 
@@ -1476,7 +1496,7 @@ impl Terminal {
         if std::mem::take(&mut self.grid.just_reset) {
             self.kitty_decoder = None;
             self.scroll_offset = 0;
-            self.selection = None;
+            self.clear_selection();
             self.search = None;
             self.search_history.clear();
             self.copy_mode = None;
@@ -2784,6 +2804,7 @@ impl Terminal {
     /// The visible selection and the off-screen copy anchor have one lifetime.
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.drag_anchor = None;
         if let Some(cm) = &mut self.copy_mode {
             cm.selecting = false;
         }
@@ -2809,9 +2830,17 @@ impl Terminal {
         (start, end)
     }
 
+    pub fn project_drag(&mut self, drag: &CopyModeState) {
+        self.selection = drag.get_selection(&self.grid, self.scroll_offset);
+        self.drag_anchor = Some((drag.anchor_row, drag.anchor_col));
+    }
+
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
         let Some(sel) = &self.selection else { return String::new() };
+        if let Some((row, col)) = self.drag_anchor {
+            return self.anchored_text(row, col, sel.end_row, sel.end_col);
+        }
         self.selection_text(sel, self.grid.scrollback_len() - self.scroll_offset)
     }
 
@@ -2968,15 +2997,8 @@ impl Terminal {
             self.append_search_text(&text);
         } else if !text.is_empty() {
             self.scroll_to_bottom();
-            if self.grid.modes.bracketed_paste {
-                // Strip ESC and C1 CSI so pasted text cannot end the bracket early.
-                let mut paste = String::from("\x1b[200~");
-                paste.extend(text.chars().filter(|c| !matches!(c, '\x1b' | '\u{009b}')));
-                paste.push_str("\x1b[201~");
-                self.pty.write_all(paste.as_bytes())?;
-            } else {
-                self.pty.write_all(text.as_bytes())?;
-            }
+            let bytes = paste_payload(&text, self.grid.modes.bracketed_paste);
+            self.pty.write_all(bytes.as_bytes())?;
         }
         Ok(())
     }
@@ -3174,6 +3196,7 @@ impl Terminal {
             return Some(link.url.clone());
         }
 
+        let col = if cell.width == 0 { col.saturating_sub(1) } else { col };
         // Text of the whole logical line: a URL can wrap across rows.
         const MAX_ROWS: usize = 32;
         let cols = self.grid.cols();
@@ -3214,16 +3237,23 @@ impl Terminal {
             let mut search_start = 0;
             while let Some(pos) = line_text[search_start..].find(prefix) {
                 let start = search_start + pos;
-                // Find URL end
-                let end = line_text[start..]
-                    .chars()
-                    .take_while(|&c| url_chars(c))
-                    .map(|c| c.len_utf8())
-                    .sum::<usize>()
-                    + start;
+                let mut stack = Vec::new();
+                let mut end = start + prefix.len();
+                for c in line_text[end..].chars().take_while(|&c| url_chars(c)) {
+                    match c {
+                        '(' => stack.push(')'),
+                        '[' => stack.push(']'),
+                        ')' | ']' if stack.pop() != Some(c) => break,
+                        _ => {}
+                    }
+                    end += c.len_utf8();
+                }
+                let end = start + line_text[start..end].trim_end_matches(
+                    ['.', ',', ':', ';', '?', '!', '\'', '(', '[']
+                ).len();
 
                 // Check if click position is within this URL range
-                if click_byte >= start && click_byte < end {
+                if end > start + prefix.len() && click_byte >= start && click_byte < end {
                     return Some(line_text[start..end].to_string());
                 }
 
@@ -3463,7 +3493,7 @@ impl Terminal {
         let changed = self.grid.edited_from;
         if !s.submitted || changed == u64::MAX { return; }
         if !s.stale {
-            s.resume = s.matches.get(s.current_match).map(|&(r, c, ..)| (s.first_line + r as u64, c));
+            s.resume = s.matches.get(s.current_match).map(|(r, c, ..)| (s.first_line + r as u64, c));
             s.stale = true;
             s.error = None;
         }
@@ -3537,6 +3567,16 @@ impl Terminal {
         let total = self.grid.scrollback_len() + self.grid.rows();
         let step = query.chars().next().unwrap().len_utf8();
         for row in 0..total {
+            // A single ASCII byte cannot span a wrap. Compact rows need no
+            // UTF-8 byte-to-cell map, even in long logical lines.
+            if pattern.is_none() && query.len() == 1 && line.is_empty() {
+                if let Some(bytes) = self.grid.display_row(row, self.grid.scrollback_len())
+                    .and_then(|r| r.ascii())
+                {
+                    s.matches.ascii_hits(row, bytes, query.as_bytes()[0]);
+                    continue;
+                }
+            }
             rows.push((line.len(), row));
             self.grid.search_line(row, &mut line, &mut columns);
             let continues = row + 1 < total && self.grid.line_wrapped(row);
@@ -3592,7 +3632,7 @@ impl Terminal {
     /// or None when its row has left history since the search.
     fn current_match_line(&self) -> Option<(usize, usize)> {
         let s = self.search.as_ref()?;
-        let &(row, col, ..) = s.matches.get(s.current_match)?;
+        let (row, col, ..) = s.matches.get(s.current_match)?;
         let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
         Some((row.checked_sub(evicted)?, col))
     }
@@ -3635,8 +3675,7 @@ impl Terminal {
         let right = cols - usize::from(cols > 0 && self.line_cell(line, cols - 1)
             .attrs.contains(grid::CellAttrs::WIDE_SPACER));
         let mut covered = 0;
-        for i in first..past {
-            let (r, a, last, b) = s.matches[i];
+        for (i, (r, a, last, b)) in (first..past).zip(s.matches.range(first..past)) {
             let a = if r == row { a } else { 0 };
             let b = if last == row { b } else { right };
             if i == s.current_match {
@@ -3662,6 +3701,7 @@ impl Terminal {
 
     /// Enter copy mode
     pub fn enter_copy_mode(&mut self) {
+        self.drag_anchor = None;
         // Start copy mode from current cursor position
         let cursor_row = self.grid.cursor_row;
         let cursor_col = self.grid.cursor_col;
@@ -3900,24 +3940,27 @@ impl Terminal {
         }
     }
 
-    /// Copy mode: yank selection and exit
+    fn anchored_text(&self, row: u64, col: usize, end_row: usize, end_col: usize) -> String {
+        let history = self.grid.scrollback_len();
+        let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
+        let (anchor_row, anchor_col) = match row.checked_sub(oldest) {
+            Some(line) => (line as usize, col),
+            None => (0, 0),
+        };
+        let sel = Selection {
+            anchor_row,
+            anchor_col,
+            end_row: history - self.scroll_offset + end_row,
+            end_col,
+        };
+        self.selection_text(&sel, 0)
+    }
+
     pub fn copy_mode_yank(&mut self) {
         // Copy from the absolute anchor: the visible selection is clamped to
         // the screen when the anchor has scrolled out of view.
         if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting && self.selection.is_some()) {
-            let history = self.grid.scrollback_len();
-            let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
-            let (anchor_row, anchor_col) = match cm.anchor_row.checked_sub(oldest) {
-                Some(line) => (line as usize, cm.anchor_col),
-                None => (0, 0),
-            };
-            let sel = Selection {
-                anchor_row,
-                anchor_col,
-                end_row: history - self.scroll_offset + cm.cursor_row,
-                end_col: cm.cursor_col,
-            };
-            let text = self.selection_text(&sel, 0);
+            let text = self.anchored_text(cm.anchor_row, cm.anchor_col, cm.cursor_row, cm.cursor_col);
             if !text.is_empty() {
                 self.set_clipboard(&text);
             }
@@ -5330,6 +5373,88 @@ mod review_regression_tests {
         term.cell_height = 16;
         feed(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn dec_cursor_and_alternate_slots() {
+        for data in [b"1234567890\x1b7\x1b[H\x1b8x".as_slice(), b"1234567890\x1b[?1049hx\x1b[?1049la"] {
+            let t = term(10, 5, data);
+            assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 1));
+        }
+        let t = term(10, 5, b"1234567890\x1b[?1049h\x1b7\x1b[?1049l\x1b[H\x1b[?1049h\x1b8x");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 1));
+        let mut t = term(10, 5, b"\x1b[2;4H\x1b[?1049h");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 3));
+        feed(&mut t, b"\x1b[3;4H\x1b7\x1b[?1049l\x1b[?1049h\x1b8");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
+    }
+
+    #[test]
+    fn dec_slots_follow_width_changes_and_reset() {
+        let mut t = term(10, 4, b"1234567890\x1b7\x1b[H");
+        t.grid.resize(14, 4);
+        feed(&mut t, b"\x1b8x");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 11));
+        feed(&mut t, b"\x1b[?1047h\x1b[2;4H\x1b(0\x1b7\x1b[?1047l\x1b[?1047h\x1b8x");
+        assert_eq!(t.grid.cell(1, 3).ch(), '│');
+        feed(&mut t, b"\x1b[?1047l\x1b[?1049h\x1b[?1049h\x1b8");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 3));
+        feed(&mut t, b"\x1bc\x1b[?1049h\x1b8x");
+        assert_eq!(t.grid.cell(0, 0).ch(), 'x');
+    }
+
+    #[test]
+    fn balanced_auto_links_and_explicit_links() {
+        let t = term(12, 5, b"(https://example.org/a(b)).");
+        assert_eq!(t.detect_url_at(1, 1).as_deref(), Some("https://example.org/a(b)"));
+        assert_eq!(t.detect_url_at(2, 1), None);
+        let t = term(50, 2, b"https://[::1]:80/a?q=2! \x1b]8;;https://a/).\x07X");
+        assert_eq!(t.detect_url_at(0, 5).as_deref(), Some("https://[::1]:80/a?q=2"));
+        assert_eq!(t.detect_url_at(0, 24).as_deref(), Some("https://a/)."));
+        let t = term(22, 2, "https://a/日。".as_bytes());
+        assert_eq!(t.detect_url_at(0, 11).as_deref(), Some("https://a/日"));
+    }
+
+    #[test]
+    fn edge_drag_keeps_offscreen_anchor_and_stops() {
+        use crate::input::pointer::Drag;
+        use std::time::{Instant, Duration};
+        let mut t = term(5, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let now = Instant::now();
+        let mut d = Drag::new(&t, 2, 3);
+        d.motion(0, 0, true, now);
+        d.update(&mut t, now);
+        assert_eq!(t.scroll_offset, 0);
+        for n in 1..=3 {
+            d.update(&mut t, now + Duration::from_secs(n));
+        }
+        assert!(d.deadline().is_none());
+        assert_eq!(t.scroll_offset, 2);
+        assert_eq!(t.get_selection_text(), "one\ntwo\nthree\nfour\nfive");
+        d.motion(2, 1, true, now);
+        d.update(&mut t, now + Duration::from_secs(1));
+        assert_eq!(t.scroll_offset, 1);
+        d.motion(1, 1, true, now);
+        assert!(d.deadline().is_none());
+        t.clear_selection();
+        assert!(!d.valid(&t));
+    }
+
+    #[test]
+    fn combining_space_survives_copy_search_and_reflow() {
+        let mut t = term(10, 3, "ab \u{361}c".as_bytes());
+        t.grid.resize(3, 4);
+        assert_eq!(t.range_text(0, 0, 0, 1, 1), "ab \u{361}c");
+        t.start_search();
+        t.append_search_text(" \u{361}");
+        t.execute_search();
+        assert_eq!(t.search.unwrap().matches, [(0, 2, 0, 3)]);
+    }
+
+    #[test]
+    fn paste_byte_sequences() {
+        assert_eq!(paste_payload("a\r\nb\nc\rd", false), "a\rb\rc\rd");
+        assert_eq!(paste_payload("a\r\nb\nc\x03\x1b\u{9b}", true), "\x1b[200~a\r\nb\nc\x1b[201~");
     }
 
     #[test]

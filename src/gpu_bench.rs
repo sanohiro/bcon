@@ -300,6 +300,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         }
         let first = crate::gpu::Fbo::new(&gl, W, H)?;
         check_streamed_rows(&gl, &mut tr, &atlas, &first);
+        check_column_damage(&gl, &mut tr, &atlas, &first)?;
 
         // Compare the same changing lines with full redraw and two distinct
         // FBOs. Read back the last frame outside the timed section.
@@ -743,5 +744,96 @@ fn capture_text(gl: &glow::Context, path: &std::path::Path) -> anyhow::Result<()
     let mut image = image::RgbaImage::from_raw(W, H, pixels).unwrap();
     image::imageops::flip_vertical_in_place(&mut image);
     image::DynamicImage::ImageRgba8(image).to_rgb8().save(path)?;
+    Ok(())
+}
+
+// Isolate a single fixed-pitch ASCII row. Replay the entire row under a
+// scissor so neighboring glyphs can still contribute to the changed area.
+fn check_column_damage(
+    gl: &glow::Context,
+    tr: &mut crate::gpu::LcdTextRendererInstanced,
+    atlas: &LcdGlyphAtlas,
+    target: &crate::gpu::Fbo,
+) -> anyhow::Result<()> {
+    let (w, h) = target.size();
+    let cell = atlas.cell_width;
+    let cols = (w as f32 / cell) as usize;
+    let height = (atlas.cell_height.ceil() as u32 + 8).min(h);
+    let frames: Vec<_> = [(0, "1%"), (0, "100%"), (0, "9%"), (5, "9%"), (5, "")]
+        .into_iter().map(|(offset, field)| {
+            let mut row = "ABC ".repeat(cols / 4);
+            let mid = row.len() / 2;
+            row.replace_range(mid..mid + 8, "        ");
+            row.replace_range(mid + offset..mid + offset + field.len(), field);
+            row
+        }).collect();
+    let mut reference = Vec::new();
+    let mut overlay = image::RgbImage::new(w, height * frames.len() as u32);
+    for mode in ["full", "row", "columns"] {
+        target.clear(gl, 0., 0., 0., 1.);
+        let mut samples = Vec::new();
+        let mut previous = "";
+        for i in 0..220 {
+            let index = i % frames.len();
+            let row = &frames[index];
+            let start = Instant::now();
+            let (left, right) = if mode == "columns" && previous.len() == row.len() {
+                let mut diff = previous.bytes().zip(row.bytes()).enumerate()
+                    .filter_map(|(i, (a, b))| (a != b).then_some(i));
+                let first = diff.next().expect("every frame must change");
+                let last = diff.next_back().unwrap_or(first);
+                // Allow one neighboring cell for LCD filtering and overhang.
+                ((first.saturating_sub(1) as f32 * cell).floor() as u32,
+                 ((last + 2) as f32 * cell).ceil().min(w as f32) as u32)
+            } else { (0, w) };
+            let rows = if mode == "full" { h } else { height };
+            // SAFETY: render_text keeps the context current. Readback covers
+            // the entire RGBA8 target and is excluded from timings.
+            unsafe {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(left as i32, (h - rows) as i32, (right - left) as i32, rows as i32);
+                gl.clear_color(0., 0., 0., 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_text(row, 0., atlas.ascent + 4., [1.; 4], atlas);
+                tr.flush(gl, atlas, w, h);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.finish();
+                if i >= 20 { samples.push(start.elapsed()); }
+                if i < frames.len() {
+                    let mut data = vec![0; (w * h * 4) as usize];
+                    gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(&mut data));
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                    if mode == "full" {
+                        assert!(data.chunks_exact(4).any(|p| p[0] != 0));
+                        reference.push(data);
+                    } else {
+                        assert!(reference[index] == data, "damage mismatch {mode} frame {i}");
+                        if mode == "columns" {
+                            for y in 0..height {
+                                for x in 0..w {
+                                    let p = (((h - 1 - y) * w + x) * 4) as usize;
+                                    let mut rgb = image::Rgb([data[p], data[p + 1], data[p + 2]]);
+                                    if (left..right).contains(&x) {
+                                        rgb[1] = rgb[1].saturating_add(65);
+                                        rgb[2] = rgb[2].saturating_add(85);
+                                    }
+                                    overlay.put_pixel(x, i as u32 * height + y, rgb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            previous = row;
+        }
+        assert_eq!(samples.len(), 200);
+        samples.sort();
+        eprintln!("damage {mode} p50 {:?} p95 {:?}", samples[samples.len()/2], samples[samples.len()*95/100]);
+    }
+    if let Some(path) = std::env::var_os("BCON_TEST_DAMAGE_PNG") {
+        overlay.save(path)?;
+    }
     Ok(())
 }

@@ -34,6 +34,7 @@ pub const XKB_MOD_CONTROL: u32 = 0x4;
 
 /// Alt (Mod1) modifier bit
 pub const XKB_MOD_ALT: u32 = 0x8;
+pub const XKB_MOD_SUPER: u32 = 0x40;
 
 // ============================================================================
 // Rendering Constants

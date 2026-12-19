@@ -1208,6 +1208,11 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
     }
 }
 
+fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent) {
+    write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
+        raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super);
+}
+
 fn write_key(
     term: &mut terminal::Terminal,
     keysym: u32,
@@ -1217,8 +1222,10 @@ fn write_key(
     shift: bool,
     action: input::KeyAction,
     alternate: Option<input::evdev::AlternateKeys>,
+    mods_super: bool,
 ) {
     let config = input::KeyboardConfig {
+        mods_super,
         application_cursor_keys: term.grid.modes.application_cursor_keys,
         modify_other_keys: term.grid.keyboard.modify_other_keys,
         kitty_flags: term.grid.keyboard.kitty_flags,
@@ -1316,7 +1323,7 @@ fn dispatch_key(
     if let Some(ime) = ime {
         if !ime.send_key(raw) { return false; }
     } else {
-        write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
+        write_raw_key(term, raw);
     }
     if paste_key { term.note_paste_key(); }
     true
@@ -1333,7 +1340,7 @@ fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme
     if let Some(client) = &state.client {
         for event in client.poll_events() {
             if let input::ime::ImeEvent::UnhandledKey(raw) = event {
-                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
+                write_raw_key(term, &raw);
             }
         }
     }
@@ -1416,7 +1423,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 }
             }
             input::ime::ImeEvent::UnhandledKey(raw) => {
-                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
+                write_raw_key(term, &raw);
             }
             input::ime::ImeEvent::ForwardKey { keysym, state, is_release } => {
                 let utf8 = xkbcommon::xkb::keysym_to_utf8(xkbcommon::xkb::Keysym::new(keysym));
@@ -1430,7 +1437,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 }
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
-                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None);
+                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None, state & constants::XKB_MOD_SUPER != 0);
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(
@@ -3880,7 +3887,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !pending_input.is_empty() {
                 // A hardware-only cursor move needs no terminal frame. Keep
                 // batching PTY bursts while the cursor moves independently.
-                cursor_only = !had_input && hw_cursor.is_some() && !pointer.selecting
+                cursor_only = !had_input && hw_cursor.is_some() && pointer.drag.is_none()
                     && !term.mouse_mode_enabled() && !notification_panel_open
                     && pending_input.iter().all(|event| matches!(event,
                         input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
@@ -4856,7 +4863,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let report_to_app = mouse_mode && pointer.forced_local & bit == 0;
                         if report_to_app && *button == input::MouseButton::Left {
                             // The app owns this drag; drop any stale local one.
-                            pointer.selecting = false;
+                            pointer.drag = None;
                         }
 
                         // Send to PTY if mouse mode is enabled
@@ -4882,12 +4889,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 2 => {
                                     // Double click: Word selection
                                     term.select_word(clamped_row, clamped_col);
-                                    pointer.selecting = false;
+                                    pointer.drag = None;
                                 }
                                 3 => {
                                     // Triple click: Line selection
                                     term.select_line(clamped_row);
-                                    pointer.selecting = false;
+                                    pointer.drag = None;
                                 }
                                 _ => {
                                     // Single click: Start normal selection
@@ -4897,7 +4904,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                         end_row: clamped_row,
                                         end_col: clamped_col,
                                     });
-                                    pointer.selecting = true;
+                                    pointer.drag = Some(input::pointer::Drag::new(term, clamped_row, clamped_col));
                                 }
                             }
                         }
@@ -4917,15 +4924,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         // A local selection drag (including Shift-forced) takes
                         // precedence over reporting motion to the app.
-                        if pointer.selecting {
-                            // Dragging: Update selection range (a redraw only
-                            // when the end moves to another cell)
-                            if let Some(ref mut sel) = term.selection {
-                                let end = (row.min(last_row), col.min(last_col));
-                                if (sel.end_row, sel.end_col) != end {
-                                    (sel.end_row, sel.end_col) = end;
-                                    needs_redraw = true;
-                                }
+                        if let Some(drag) = &mut pointer.drag {
+                            // A horizontal selection in the first/last row must not
+                            // scroll. Arm only in the outer quarter of a cell.
+                            let y = *y - mouse_offset_y;
+                            let bottom = (last_row + 1) as f64 * cell_h as f64;
+                            let band = (cell_h as f64 * 0.25).max(1.0);
+                            let in_pane = !multi_pane_mouse || (*x >= mouse_offset_x && col <= last_col
+                                && y >= 0.0 && y < bottom);
+                            let inside = in_pane && (y < band || y >= bottom - band);
+                            let now = Instant::now();
+                            if drag.valid(term) {
+                                drag.motion(row.min(last_row), col.min(last_col), inside, now);
+                                needs_redraw |= drag.update(term, now);
                             }
                         } else if term.mouse_mode_enabled() && pointer.forced_local == 0 {
                             // Send move event if mouse mode is enabled
@@ -4972,8 +4983,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             );
                         } else if *button == input::MouseButton::Left {
                             // Left button release: Confirm selection + auto copy
-                            pointer.selecting = false;
-                            if let Some(sel) = &term.selection {
+                            if let Some(drag) = pointer.drag.take() {
+                                if drag.valid(term) {
+                                    let cm = &drag.selection;
+                                    let end = term.grid.scrollback_total().saturating_sub(term.scroll_offset as u64)
+                                        + cm.cursor_row as u64;
+                                    if (cm.anchor_row, cm.anchor_col) == (end, cm.cursor_col) {
+                                        term.clear_selection();
+                                        needs_redraw = true;
+                                    } else {
+                                        term.copy_selection();
+                                    }
+                                }
+                            } else if let Some(sel) = &term.selection {
                                 if sel.anchor_row == sel.end_row && sel.anchor_col == sel.end_col {
                                     // Clear even if the press was already displayed.
                                     term.clear_selection();
@@ -4985,7 +5007,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         // A left release also ends a local selection drag.
                         if *button == input::MouseButton::Left {
-                            pointer.selecting = false;
+                            pointer.drag = None;
                         }
                         pointer.held.retain(|held| held != button);
                     }
@@ -5009,7 +5031,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if *finger && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
                             && !term.grid.is_alternate_screen() && term.search.is_none()
                             && term.copy_mode.is_none() && term.selection.is_none()
-                            && !pointer.selecting && !term.is_synchronized_update()
+                            && pointer.drag.is_none() && !term.is_synchronized_update()
                         {
                             let clipped = history_slide.as_ref().map_or(0.0, |s| s.clipped);
                             let (top, next) = HistorySlide::position(term.scroll_offset, clipped,
@@ -5174,20 +5196,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 needs_redraw |= tab_bar_visible;
             }
         }
+        let same_pane = tab_mgr.active_pane_id() == current_active_pid;
         let term = tab_mgr.active_terminal_mut();
 
         needs_redraw |= visible_changed;
 
         if focused_changed {
             latency::output();
-            // Clear selection on new output, except during a mouse drag on
-            // the alternate screen: full-screen apps that redraw constantly
-            // (htop, tmux status) would otherwise drop a Shift+drag selection
-            // before the button is released. On the primary screen output can
-            // scroll, which would move the text under the viewport-relative
-            // selection, so it is still cleared there.
-            if term.scroll_offset == 0 && !(pointer.selecting && term.grid.is_alternate_screen()) {
+            if term.scroll_offset == 0 && pointer.drag.is_none() {
                 term.clear_selection();
+            }
+        }
+        if let Some(drag) = &mut pointer.drag {
+            if same_pane && drag.valid(term) && restore.master && !display_paused {
+                needs_redraw |= drag.update(term, Instant::now());
+            } else {
+                pointer.drag = None;
             }
         }
 
@@ -5407,6 +5431,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, virtual_repaint,
+                         pointer.drag.as_ref().and_then(|d| d.deadline()),
                          scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);

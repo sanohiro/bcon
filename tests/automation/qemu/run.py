@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "kitty-keys", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -443,6 +443,26 @@ class Guest:
             for key in "bcon":
                 self.key(key)
             expected = "bcon"
+        elif name == "kitty-pad":
+            self.words(name, "keypad")
+            self.keys("q meta_r+a kp_enter")
+            expected = ("\x1b[57450;9u\x1b[97;9u\x1b[97;9:3u\x1b[57450;1:3u"
+                        "\x1b[57414u\x1b[57414;1:3u\x1b[13u")
+        elif name == "paste-bytes":
+            self.words(name, "Plain")
+            self.keys("ctrl+shift+v")
+            self.words(name + "-bracket", "Bracket")
+            self.keys("ctrl+shift+v")
+            expected = "a\rb\rc\rd\x1b[200~a\r\nb\nc\rd\x1b[201~"
+        elif name == "drag-history":
+            self.words(name, "row089")
+            self.pointer(63, 738, "left")
+            self.pointer(13, 10)
+            time.sleep(.55)
+            self.frame(name + "-scroll")
+            self.pointer(13, 10, "left", False)
+            self.keys("ctrl+shift+v")
+            expected = "ok"
         elif name == "kitty-keys":
             self.words(name, "alternate")
             self.keys("shift+a shift+3")
@@ -955,7 +975,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "drag-history", "paste-bytes"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")
