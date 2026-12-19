@@ -456,10 +456,11 @@ impl ImageRenderer {
     /// Stage a replacement while the previous page flip is pending. Only
     /// recycle a removed image in this pane with identical texture storage.
     pub fn stage_replacement(&mut self, gl: &glow::Context, pane: u32, term: &mut crate::terminal::Terminal) {
-        let [placement] = term.grid.image_placements.as_slice() else { return };
+        if term.dirty_image_ids.is_empty() { return; }
+        let Some(placement) = term.single_visible_placement() else { return };
         let id = placement.id;
         let key = image_key(pane, id);
-        if placement.is_virtual || !term.placement_in_view(placement)
+        if placement.is_virtual
             || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
             return;
         }

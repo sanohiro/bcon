@@ -243,11 +243,7 @@ pub fn candidate<'a>(
     (cw, ch): (f32, f32),
 ) -> Option<(Region, &'a crate::terminal::TerminalImage)> {
     let grid = &term.grid;
-    let [p] = grid.image_placements.as_slice() else {
-        return None;
-    };
     if config.rotation != 0
-        || p.z < i32::MIN / 2
         || grid.modes.cursor_visible
         || term.scroll_offset != 0
         || term.is_synchronized_update()
@@ -255,9 +251,11 @@ pub fn candidate<'a>(
         || term.copy_mode.is_some()
         || term.search.is_some()
         || term.active_progress.is_some()
-        || p.is_virtual || p.clipped_top != 0 || p.clipped_bottom != 0
-        || !term.placement_in_view(p)
     {
+        return None;
+    }
+    let p = term.single_visible_placement()?;
+    if p.z < i32::MIN / 2 || p.is_virtual || p.clipped_top != 0 || p.clipped_bottom != 0 {
         return None;
     }
     let image = term.images.get(p.id)?;

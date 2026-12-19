@@ -3774,6 +3774,14 @@ impl Terminal {
         Self::in_view(&self.grid, self.scroll_offset, p)
     }
 
+    /// A retained history image does not compete for a display plane.
+    /// Stop at a second visible placement, including a possible placeholder.
+    pub fn single_visible_placement(&self) -> Option<&grid::ImagePlacement> {
+        let mut visible = self.grid.image_placements.iter().filter(|p| self.placement_in_view(p));
+        let first = visible.next()?;
+        visible.next().is_none().then_some(first)
+    }
+
     fn in_view(grid: &Grid, scroll_offset: usize, p: &grid::ImagePlacement) -> bool {
         if p.is_virtual {
             return true;
@@ -5023,6 +5031,23 @@ mod animation_tests {
         let image = t.images.get(23).unwrap();
         assert_eq!(image.upload_patches(first, true), None);
         assert_eq!(image.upload_patches(second, true), Some(([800, 728, 224, 40], None)));
+    }
+
+    #[test]
+    fn only_fully_hidden_history_placements_leave_the_video_path_available() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.set_cell_size(8, 16);
+        feed_output(&mut t, b"\x1b_Ga=T,i=1,r=2,c=1,q=2,f=24,s=1,v=1;AQID\x1b\\\x1b[S");
+        feed_output(&mut t, b"\x1b_Ga=T,i=2,C=1,q=2,f=24,s=1,v=1;BAUG\x1b\\");
+        assert!(t.single_visible_placement().is_none()); // one row of image 1 remains
+        feed_output(&mut t, b"\x1b[S");
+        assert_eq!(t.grid.image_placements.len(), 2);
+        assert_eq!(t.single_visible_placement().unwrap().id, 2);
+        t.scroll_back(1);
+        assert!(t.single_visible_placement().is_none());
+        t.scroll_to_bottom();
+        feed_output(&mut t, b"\x1b_Ga=p,i=1,U=1,c=1,r=1,q=2;\x1b\\");
+        assert!(t.single_visible_placement().is_none());
     }
 
     #[test]

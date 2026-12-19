@@ -436,6 +436,8 @@ class Guest:
                              else im.getbbox() == (508 if stage == 4 else 8, 108, 1008, 608)))
             for i in range(7):
                 self.expect(f"planes-{i}", lambda im: picture(im, i))
+                if i == 0:
+                    self.shell("grep -q 'KMS layout Some.*Direct.*release fence=true' bcon.log")
                 self.key("ret")
             # The pinned virtio guest supports direct scanout and output fences.
             # Pixels alone cannot distinguish successful promotion from fallback.

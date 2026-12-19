@@ -221,6 +221,9 @@ def run(case, *, check_removal=False):
             if i >= 5:
                 text = "guard\033[12;5Hsubtitle"
             display(delete + "\033[2J\033[H" + text + "\033[6;1H")
+            if i == 0:
+                # Leave a second placement in scrollback before the first video frame.
+                display("\033[H\033_Ga=T,i=76,f=24,s=1,v=1,q=2;AP8A\033\\\033[S\033[6;1H")
             a, b = (b"\xff\x00\x00", b"\x00\x00\xff")
             if i % 2:
                 a, b = b, a
