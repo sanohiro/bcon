@@ -2184,6 +2184,8 @@ impl Grid {
                 self.mark_edited(row);
                 self.soft_wrap();
                 let dest = self.cursor_row;
+                if self.modes.insert_mode { self.insert_chars(2); }
+                self.remove_images_at_cell(dest, 0, 2);
                 self.clear_wide_char_at(dest, 0);
                 self.clear_wide_char_at(dest, 1);
                 head.attrs.insert(CellAttrs::IS_EMOJI);
@@ -2208,6 +2210,7 @@ impl Grid {
                 *width = 2;
                 *tail_emoji = *emoji;
                 self.cursor_col = *start + 2;
+                self.remove_images_at_cell(row, col + 1, 1);
             }
             self.mark_edited(row);
             return true;
@@ -2228,6 +2231,12 @@ impl Grid {
                 let underline_style = cell.underline_style;
                 let underline_color = cell.underline_color;
                 let hyperlink = cell.hyperlink.clone();
+                // A late presentation selector claims one more column.
+                // In insert mode make room before writing the continuation.
+                if self.modes.insert_mode && self.cursor_row == row {
+                    self.insert_chars(1);
+                }
+                self.remove_images_at_cell(row, col + 1, 1);
                 self.clear_wide_char_at(row, col + 1);
                 static EMPTY: SmolStr = SmolStr::new_inline("");
                 *self.cell_mut(row, col + 1) = Cell {
@@ -5889,6 +5898,40 @@ mod tests {
             [(0, 0, 45, 20), (0, 20, 10, 20), (0, 0, 10, 20)]);
         g.erase_in_display(1);
         assert!(g.image_placements.is_empty());
+    }
+
+    #[test]
+    fn widening_grapheme_covers_the_entire_destination() {
+        for materialized in [false, true] {
+            let mut g = make_grid();
+            g.place_sixel(1, 30, 20, 10, 20);
+            g.cursor_row = 0;
+            g.put_char('❤');
+            if materialized { assert_eq!(g.cell(0, 0).width, 1); }
+            g.put_char('\u{fe0f}');
+            assert_eq!(g.cell(0, 0).width, 2);
+            assert_eq!(g.image_placements[0].source_rect(), (20, 0, 10, 20));
+        }
+        let mut g = make_grid();
+        g.cursor_row = 1;
+        g.place_sixel(1, 30, 20, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = g.cols - 1;
+        for ch in "❤️".chars() { g.put_char(ch); }
+        assert_eq!((g.cursor_row, g.cursor_col), (1, 2));
+        assert_eq!(g.image_placements[0].source_rect(), (20, 0, 10, 20));
+    }
+
+    #[test]
+    fn widening_grapheme_in_insert_mode_keeps_following_text() {
+        let mut g = make_grid();
+        for ch in "界abc".chars() { g.put_char(ch); }
+        g.cursor_col = 0;
+        g.modes.insert_mode = true;
+        for ch in "❤️".chars() { g.put_char(ch); }
+        assert_eq!(g.cell(0, 2).ch(), '界');
+        assert_eq!(g.cell(0, 3).width, 0);
+        assert_eq!(g.cell(0, 4).ch(), 'a');
     }
 
     #[test]
