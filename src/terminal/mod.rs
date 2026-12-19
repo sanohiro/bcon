@@ -916,6 +916,7 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
+    DcsSync { enable: bool, escape: bool },
     DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
     /// the SixelDecoder without touching vte, avoiding vte state bugs that
@@ -1791,7 +1792,11 @@ impl Terminal {
                         self.clear_control_buffer();
                         self.apc_state = ApcState::Escape;
                     } else if (0x40..=0x7E).contains(&byte) {
-                        if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+                        if byte == b's' && matches!(self.apc_buffer.as_slice(), b"=1" | b"=2") {
+                            self.apc_state = ApcState::DcsSync {
+                                enable: self.apc_buffer[1] == b'1', escape: false,
+                            };
+                        } else if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
                             let params = SixelDecoder::params_from_text(&self.apc_buffer);
                             self.dcs_handler = Some(DcsHandler::Sixel(
@@ -1811,6 +1816,21 @@ impl Terminal {
                         self.apc_buffer.push(byte);
                     } else {
                         self.clear_control_buffer();
+                        self.apc_state = ApcState::DiscardDcs;
+                    }
+                }
+                // Legacy BSU/ESU are empty DCS strings. Wait for the complete
+                // terminator so a cancelled sequence cannot stall presentation.
+                ApcState::DcsSync { enable, escape } => {
+                    if (!escape && byte == 0x9c) || (escape && byte == b'\\') {
+                        self.grid.set_synchronized_update(enable);
+                        self.apc_state = ApcState::Normal;
+                    } else if escape {
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
+                    } else if byte == 0x1b {
+                        self.apc_state = ApcState::DcsSync { enable, escape: true };
+                    } else {
                         self.apc_state = ApcState::DiscardDcs;
                     }
                 }
@@ -4915,6 +4935,31 @@ mod animation_tests {
         t.grid.output_changed = false;
         feed_output(&mut t, b"\x1b[?2026h\x1b[?2026l");
         assert!(!t.grid.output_changed && !t.grid.frame_complete);
+    }
+
+    #[test]
+    fn legacy_sync_commits_at_st_and_obeys_cancellation() {
+        let mut t = Terminal::new(8, 4).unwrap();
+        t.grid.output_changed = false;
+        for invalid in [b"\x1bP=1s\x18".as_slice(), b"\x1bP=1s\x1b\x1a",
+                        b"\x1bP=1sx\x1b\\", b"\x1bP=1s\x1b[0m"] {
+            feed_output(&mut t, invalid);
+            assert!(!t.is_synchronized_update());
+        }
+        for &byte in b"\x1bP=1s\x1b" {
+            feed_output(&mut t, &[byte]);
+            assert!(!t.is_synchronized_update());
+        }
+        feed_output(&mut t, b"\\");
+        assert!(t.is_synchronized_update());
+        assert!(t.grid.sync_deadline.is_some());
+        feed_output(&mut t, b"\x1bP=2s\x9c");
+        assert!(!t.is_synchronized_update() && !t.grid.frame_complete && !t.grid.output_changed);
+        feed_output(&mut t, b"\x1b[?2026hX");
+        t.grid.output_changed = false;
+        for &byte in b"\x1bP=2s\x1b\\" { feed_output(&mut t, &[byte]); }
+        assert!(t.grid.frame_complete && t.grid.output_changed);
+        assert!(!t.is_synchronized_update());
     }
 
     #[test]
