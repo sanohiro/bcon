@@ -207,3 +207,52 @@ bcon の `b9411bd` と `8a457c8` から送信と受信の処理を抜き出し�
 Rust は単体523件と統合1件が成功し、20件は既定の除外対象。Python 49件、QEMU 通常61件と virgl の split-drag、row-damage、kitty が成功した。直前の Weston 調査後の結果と、保存したスクリーンショット、分割中の変換文字列、絵文字、画像の切り出しと重ね合わせなど18枚の RGB 画素が一致した。
 
 リリース版で `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe` を実行し、端末への問い合わせや表示に影響しない画像編集など全15種類で追加描画が0フレームであることを確認した。
+
+## 2026-12-20 全体の再点検
+
+対象は [gamescope f4e3e13](https://github.com/ValveSoftware/gamescope/tree/f4e3e13c24109a44177348c9c5db33ab89535168) のソースとテスト。bcon の比較開始点は `af7a9ea`。今回は履歴の差分に限定せず、入力から表示までの経路に加え、設定ファイル、画面の識別、子プロセス、スリープ、録画、拡張機能も調べた。
+
+### 取り込んだ変更
+
+1. **設定保存の途中で既定値に戻る問題**　[gamescope の設定監視](https://github.com/ValveSoftware/gamescope/blob/f4e3e13c24109a44177348c9c5db33ab89535168/src/steamcompmgr.cpp#L10709-L10748)を参考にした。Linux で通常のファイルを上書きすると、書き込みの途中にも変更通知が届く。`[display]` だけでも正しい TOML として読めるため、構文検査だけでは途中の内容が反映される。[ConfigWatcher](../src/config/mod.rs) は書き込み用のファイルを閉じたときに反映し、名前変更、削除、リンク作成、親ディレクトリの作成も検出する。イベントがあふれた場合はパスがなくても読み直す。同時に複数の書き手が開くファイルの一貫性までは保証しない。
+2. **画像の再生間隔**　[固定周期の時刻計算](https://github.com/ValveSoftware/gamescope/blob/f4e3e13c24109a44177348c9c5db33ab89535168/src/Utils/VBlankSchedule.h#L49-L70)と[遅延を含むテスト](https://github.com/ValveSoftware/gamescope/blob/f4e3e13c24109a44177348c9c5db33ab89535168/tests/test_utils_vblank_schedule.cpp#L73-L100)を参考にした。[Kitty 画像](../src/terminal/mod.rs)では次のコマの表示時間の半分未満の遅れを予定時刻から吸収する。これは bcon で選んだ境界。長い中断後は現在時刻に合わせ、コマ飛ばしやループ回数の消費を避ける。20 ms、間隔ゼロ、30 ms の並びで毎回2 ms遅れても100周の予定時刻がずれないこと、30秒の中断後に次のコマが10 ms表示されることを仮想時刻で検証した。
+3. **点滅の待機**　[待機ループ](https://github.com/ValveSoftware/gamescope/blob/f4e3e13c24109a44177348c9c5db33ab89535168/src/waitable.h)から bcon のタイマーを再点検した。打鍵はカーソルの位相だけを変えるため、文字とカーソルの点滅時刻が別々になり得る。[メインループ](../src/main.rs)では、点滅文字がないことを確認した表示範囲や点滅しないカーソルのために待機を打ち切らない。内容やスクロール位置が変わると再確認する。終了要求などの確認用に従来の最大530 msの待機上限を残した。
+4. **HDR 能力の診断**　[gamescope の EDID 処理](https://github.com/ValveSoftware/gamescope/blob/f4e3e13c24109a44177348c9c5db33ab89535168/src/edid.cpp#L85-L109)と[Linux DRM の CTA 解析](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_edid.c)を参照。[bcon の診断](../src/drm/hdr.rs)で拡張タグとリビジョンを区別し、データブロックの末尾が詳細タイミング領域に食い込んだ拡張は除外する。別の正常な拡張の PQ・HLG 対応情報は残す。最低輝度は同じ記述子の最大輝度から復号する。最大800 nit、最小の符号値51なら0.32 nit。符号値ゼロは未指定とする。出力モードやトーンマッピングは変更していない。
+
+### ほかに確認した経路
+
+以下のパスは gamescope の上記リビジョンを指す。
+
+| 分野 | 照合した実装 | 判断 |
+| --- | --- | --- |
+| 文字・画像・色 | `src/shaders/composite.h`、`colorimetry.h`、FSR・NIS・SGSR、`color_helpers.cpp` | 合成済みの画面に拡大や鮮鋭化を施すと、実寸の字形や画像の切り出し境界にも作用する。bcon では文字を表示寸法で描き、画像ごとに補間範囲を制限する。 |
+| GPU 資源と完了順序 | `BufferMemo.cpp`、`Timeline.cpp`、`Utils/CommitQueue.h`、`layer/present_timing.hpp` | 複数クライアントが渡すバッファの所有権と提示順序を管理する仕組み。bcon は表示中と切り替え待ちのバッファを保持し、出力切り替え時に古い完了イベントを破棄している。 |
+| 画面・復帰 | `Backends/DRMBackend.cpp`、`logind_sleep.cpp`、`refresh_rate.h`、`mode_list_file.cpp` | bcon は seat と VT の所有状態を確認し再検出する。実機での VRR や休止復帰の比較が必要な変更は保留。通常の描画を常時垂直同期タイマーで起こす理由もない。 |
+| 入力とフォーカス | `LibInputHandler.cpp`、`InputEmulation.cpp`、`ime.cpp`、`focus_placement.h`、`x11cursor.cpp` | 位置と入力先を分離する考え方は既存のペイン操作で使っている。ドラッグ中の所有権、タブレット再接続、ホイール操作、左右ペインの配送を QEMU で再確認した。 |
+| 子プロセスと一時ファイル | `Apps/gamescopereaper.cpp`、`Utils/Process.cpp`、`Utils/TempFiles.cpp` | PTY の終了待ち、シグナル復元、一時ファイルからの保存は実装済み。ゲーム終了時の子孫一括終了をペインの終了に適用すると、独立して動くセッションに影響する。 |
+| 録画と拡張 | `pipewire.cpp`、`Script/Script.cpp`、`scripts/`、`protocol/`、`layer/` | 録画バッファの再交渉、Lua フック、Wayland プロトコル、Vulkan の提示時刻通知は対応する利用側が必要。今回の変更に常駐処理や依存を追加していない。 |
+
+### 検証
+
+- Rust 単体530件と統合1件、Python 49件、QEMU 通常61件、virgl 3件が成功した。Rust で既定の除外20件のうち、LCD 描画、和文太字、字形キャッシュ、履歴表示など8件を別途実行して成功した。
+- `console-recovery routing` で同じ書き込み用ファイルを開いたまま、設定を二分して0.5秒間隔で保存した。書き込み途中は再読込がなく、完了後はドラッグ中のポインターが残り、ボタンを離した後に隠れた。ホイールで再表示され、一括置換でタイマーを解除すると表示に戻った。
+- 変更前後18枚の RGB 画素が一致し、リリース版の `probe` は全15種類で追加描画が0フレームだった。
+
+`tests/automation/qemu/compare --term bcon --only idle latency typing click scroll burst mixed` を前後各1回、別々のゲストで順に実行した。両方ともスクロール120更新を観測し、最終画面は全面再描画と一致した。負荷中の打鍵画面は背景の出力カウンターが1つずれており、差分はその桁の範囲内だった。
+
+| 項目 | 変更前 | 変更後 |
+| --- | ---: | ---: |
+| 起動から PTY ワーカーまで | 83.67 ms | 159.04 ms |
+| 打鍵 p50 / p95 / p99 | 12.14 / 13.55 / 16.61 ms | 12.29 / 13.21 / 23.08 ms |
+| 負荷中の打鍵 p50 / p95 | 13.59 / 19.46 ms | 13.75 / 19.42 ms |
+| クリック p50 / p95 | 13.64 / 14.39 ms | 13.63 / 14.12 ms |
+| 1万行の表示マーカーまで | 17.72 ms | 17.95 ms |
+| ANSI / CJK / 絵文字各1万行の解析 | 3.64 / 3.24 / 3.63 ms | 3.56 / 3.32 / 3.57 ms |
+| 混合出力後の RSS | 166,140 KiB | 161,804 KiB |
+| アイドル CPU | 0.0% | 0.0% |
+
+通常の応答の中央値は近く、アイドル CPU の計測値では起床回数の差を判別できなかった。実機の消費電力、HDR パネルの発光、入力から発光までの時間は未測定。
+
+初回の起動時間と打鍵 p99 の増加を確認するため、`--only latency` で新版、旧版の順に再測定した。旧版 → 新版で起動は92.20 → 99.96 ms、打鍵 p50 / p95 / p99 は12.25 / 13.30 / 14.01 → 12.18 / 12.94 / 13.10 ms。初回の打鍵 p99 の悪化は再現しなかった。起動は2回とも新版が遅く、差は75.37 msから7.76 msに縮まった。測定数が少なく、変更による差かは判断できない。
+
+追加した `routing` の設定保存テストを旧版でも実行した。書き込みを止めた0.5秒間に2回の再読み込みを検出して意図どおり失敗した。
