@@ -1077,6 +1077,8 @@ class Guest:
                 high <= 32 for _, high in ImageChops.difference(
                     im.crop((8, 8, 68, 48)), expected_patch).getextrema()))
             self.key("ret")
+            self.expect("kitty-promoted", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, (0, 0, 255))])
+            self.key("ret")
         if name == "sixel":
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]

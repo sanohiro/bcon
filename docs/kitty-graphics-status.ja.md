@@ -49,7 +49,9 @@ bcon の [Kitty Graphics Protocol](https://sw.kovidgoyal.net/kitty/graphics-prot
 | 行指定 | `d=y/Y` | Yes | Yes | Yes | No |
 | Z-index指定 | `d=z/Z` | Yes | Yes | Yes | No |
 | ID範囲 | `d=r/R` | Yes | Yes | Yes | No |
-| アニメーションフレーム | `d=f/F` | Yes | Yes | Yes (no-op) | No |
+| アニメーションフレーム | `d=f/F` | Yes | Yes | Yes | No |
+
+bcon は `r` で指定した1フレームだけを削除します。省略時は先頭、末尾を超える場合は最後を対象にします。残り1枚で d=f を送ると画像は残り、d=F では配置ごと削除します。
 
 ## 画像管理
 

@@ -2104,7 +2104,6 @@ impl Terminal {
         match action {
             KittyAction::Delete => {
                 let before = self.grid.image_placements.len();
-                let mut reset_frame = false;
                 self.images.video_spare = Vec::new();
                 // Default delete target is 'a' (all) per Kitty Graphics spec
                 let target = params.delete_target.unwrap_or('a');
@@ -2205,16 +2204,8 @@ impl Terminal {
                         }
                     }
                     'f' | 'F' => {
-                        // Delete animation frames
-                        // For now, remove all extra frames from the image
-                        if let Some(image) = self.images.get_mut(id) {
-                            reset_frame = image.current_frame != 0
-                                && self.grid.image_placements.iter().any(|p| p.id == id);
-                            image.frames.clear();
-                            image.current_frame = 0;
-                            image.animation_state = AnimationState::Stopped;
-                            self.images.enforce_limits();
-                            self.dirty_image_ids.insert(id);
+                        if params.id != 0 || number != 0 {
+                            self.delete_kitty_frame(id, params.frame_number, free_data);
                         }
                     }
                     _ => {}
@@ -2223,7 +2214,7 @@ impl Terminal {
                 for id in placed_ids {
                     self.images.remove(id);
                 }
-                if reset_frame || self.grid.image_placements.len() != before {
+                if self.grid.image_placements.len() != before {
                     self.grid.output_changed = true;
                     self.grid.mark_images_dirty();
                 }
@@ -2329,6 +2320,38 @@ impl Terminal {
         if Self::image_visible(&self.grid, self.scroll_offset, image) {
             self.grid.output_changed = true;
             self.grid.mark_images_dirty();
+        }
+    }
+
+    fn delete_kitty_frame(&mut self, id: u32, number: u32, free: bool) {
+        let Some(image) = self.images.images.get_mut(&id) else { return };
+        if image.frames.is_empty() {
+            if free {
+                self.grid.retain_image_placements(|other| other != id);
+                self.images.remove(id);
+            }
+            return;
+        }
+
+        // Each stored frame is already a complete canvas. Promote the next
+        // one without compositing it again when deleting the root.
+        let index = number.clamp(1, image.total_frames()) - 1;
+        let removed = image.frames.remove(index.saturating_sub(1) as usize);
+        let released = if index == 0 {
+            image.root_gap = removed.gap;
+            std::mem::replace(&mut image.data, removed.data)
+        } else {
+            removed.data
+        };
+        self.images.total_bytes -= released.capacity();
+        for (i, frame) in image.frames.iter_mut().enumerate().skip(index.saturating_sub(1) as usize) {
+            frame.number = i as u32 + 2;
+        }
+        if image.current_frame > index {
+            image.current_frame -= 1;
+        } else if image.current_frame == index {
+            image.current_frame = index.min(image.total_frames() - 1);
+            self.current_frame_changed(id, None);
         }
     }
 
@@ -6921,6 +6944,49 @@ mod review_regression_tests {
         // A query for f=8 succeeds.
         feed(&mut t, b"\x1b_Ga=q,i=12,f=8,s=1,v=1;AQ==\x1b\\");
         assert_eq!(replies(&t), ["\x1b_Gi=12;OK\x1b\\"]);
+    }
+
+    #[test]
+    fn kitty_delete_frame_preserves_other_canvases_and_only_repaints_visible_changes() {
+        let mut t = term(8, 4, b"\x1b_Ga=T,i=9,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=f,i=9,f=24,s=1,v=1,z=55,q=2;AP8A\x1b\\");
+        feed(&mut t, b"\x1b_Ga=f,i=9,f=24,s=1,v=1,z=66,q=2;AAD/\x1b\\");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b_Ga=d,d=f,i=9,r=2,q=2\x1b\\");
+        let img = t.images.get(9).unwrap();
+        assert_eq!(img.total_frames(), 2);
+        assert_eq!(img.frames[0].number, 2);
+        assert_eq!(img.frames[0].gap, 66);
+        assert_eq!(t.images.total_bytes, image_byte_size(img));
+        assert!(!t.grid.output_changed);
+        let key = img.scanout_key();
+        feed(&mut t, b"\x1b_Ga=d,d=F,i=9,r=1,q=2\x1b\\");
+        let img = t.images.get(9).unwrap();
+        assert_ne!(key, img.scanout_key());
+        assert_eq!(img.current_frame_data(), [0, 0, 255, 255]);
+        assert_eq!(img.root_gap, 66);
+        assert!(t.grid.output_changed);
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b_Ga=d,d=f,i=9,q=2\x1b\\");
+        assert!(t.images.get(9).is_some() && !t.grid.output_changed);
+        feed(&mut t, b"\x1b_Ga=d,d=F,i=9,q=2\x1b\\");
+        assert!(t.images.get(9).is_none() && t.grid.image_placements.is_empty());
+        assert_eq!(t.images.total_bytes, 0);
+    }
+
+    #[test]
+    fn kitty_delete_frame_renumbers_a_running_animation_by_image_number() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,I=7,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        for _ in 0..3 { feed(&mut t, b"\x1b_Ga=f,I=7,f=24,s=1,v=1,q=2;AP8A\x1b\\"); }
+        feed(&mut t, b"\x1b_Ga=a,I=7,c=3,s=3,q=2\x1b\\");
+        let id = t.images.newest_with_number(7).unwrap();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b_Ga=d,d=f,I=7,q=2\x1b\\");
+        assert_eq!(t.images.get(id).unwrap().current_frame, 1);
+        assert!(t.images.get(id).unwrap().is_animating());
+        feed(&mut t, b"\x1b_Ga=d,d=f,I=7,r=99,q=2\x1b\\");
+        assert_eq!(t.images.get(id).unwrap().total_frames(), 2);
+        assert!(!t.grid.output_changed);
     }
 
     #[test]

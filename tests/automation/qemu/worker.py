@@ -430,7 +430,12 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033_Ga=f,i=44,r=1,x=10,y=10,f=24,s=20,v=12,q=2;"
                 + base64.b64encode(b"\0\xff\0" * 240).decode() + "\033\\")
         input()
-        display("\033_Ga=d,d=I,i=44,q=2;\033\\\033[?25h")
+        for pixel in (b"\0\xff\0", b"\0\0\xff"):
+            display("\033_Ga=f,i=44,f=24,s=60,v=40,q=2;"
+                    + base64.b64encode(pixel * 2400).decode() + "\033\\")
+        display("\033_Ga=d,d=f,i=44,r=2,q=2;\033\\\033_Ga=d,d=f,i=44,r=1,q=2;\033\\")
+        input()
+        display("\033_Ga=d,d=F,i=44,q=2;\033\\\033[?25h")
     if case == "sixel" and check_removal:
         display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"
                 "\033[2;1H\033Pq#42!20~\033\\\033[?1070h"

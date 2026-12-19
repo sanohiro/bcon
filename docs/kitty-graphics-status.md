@@ -51,7 +51,9 @@ Up to eight file reads can run at once across all panes. Only the requesting pan
 | By z-index | `d=z/Z` | Yes | Yes | Yes | No |
 | At cell with z-index | `d=q/Q` | Yes | Yes | ? | No |
 | By ID range | `d=r/R` | Yes | Yes | Yes | No |
-| Animation frames | `d=f/F` | Yes | Yes | Yes (no-op) | No |
+| Animation frames | `d=f/F` | Yes | Yes | Yes | No |
+
+bcon deletes the single frame selected by `r`. Omitting it selects the first frame. An out-of-range number selects the last. With one frame left, d=f leaves the image intact and d=F removes it with its placements.
 
 ## Image Management
 
