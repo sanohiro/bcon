@@ -552,6 +552,12 @@ the GL cursor fallback and verify removal. See `subtitle-*.png`.
 Frames 11–15 compare every pixel after three disjoint edits, a transparent
 edit at the lower right that requires GL and a return to opaque scanout.
 Inspect `patch-*.png` for the reconstructed image area.
+The cursor test changes all five OSC 22 shapes twice. It checks the
+256×256 VKMS cursor plane at the original position, compares artwork
+between cycles and verifies that bcon allocates each shape once. The
+terminal and video framebuffer IDs must remain unchanged. The atomic
+probe masks the primary input fence property on one commit and checks
+that rejected layouts also skip fence export.
 Yazi then opens, leaves and revisits a 360×680 Sixel preview.
 The runner checks that a trailing synchronized update keeps the image
 on its plane and that Yazi can still process input and exit.
@@ -789,14 +795,19 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   virtual placements (`registry`). Two more passes clear an already empty
   line with EL and ECH (`erase`) and rewrite the same status followed by
   carriage return (`repeat`). Setup and cleanup are outside the measurement
-  window. All ten frame counts must be zero.
+  window. Two passes exercise cursor moves with the text cursor hidden
+  (`hidden`) and a Kitty animation with one timed frame and a gapless
+  root (`stationary`). All twelve frame counts must be zero.
   Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.
   `chafa`, `timg` and `sixel` explicitly request Sixel. `video` and `mpv`
   explicitly request Kitty graphics. A blank frame is specific to that path.
 - `keys` compares key sequences and SGR mouse coordinates against one wheel
-  report per notch. Terminals may scale wheel events. `ime` checks the
+  report per notch. Terminals may scale wheel events. With
+  `BCON_FRAME_TIMING=1`, the bcon worker also reads two keys with echo
+  disabled and a hidden blinking cursor. The second key resets the blink
+  phase and must leave `hidden_key_frames` at zero. `ime` checks the
   preedit, conversion and committed text from the same Ctrl+Space sequence.
   Compositor IME integration and terminal bindings both affect this result.
 - `clipboard`, `tmux` and `nvim52` exercise OSC 52 and compare the actual paste.

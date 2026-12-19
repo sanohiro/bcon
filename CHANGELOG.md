@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Skip redraws for hidden text cursor movement, stationary Kitty animations and completed searches in hidden panes. Defer GPU work while the only visible pane holds a synchronized update.
+- Reuse hardware pointer shapes across OSC 22 changes and skip exporting input fences that KMS cannot use.
 - Transfer only the changed region of a Kitty image when the GL texture or retired KMS buffer is one or two edits behind.
 - Reuse retired KMS buffers for alternating images and skip repeated attempts to display unchanged transparent pixels on opaque planes.
 - Wake the event loop when a Kitty file transfer finishes, preserving command order and the existing timeout.
