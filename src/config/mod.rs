@@ -1069,7 +1069,22 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
 /// [`merge_value`] before coercing the merged tree back into [`Config`] —
 /// this preserves field-level missing-vs-present semantics across layers.
 fn parse_layer(path: &std::path::Path) -> Result<toml::Value> {
-    let content = std::fs::read_to_string(path)?;
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    // Reload runs on the display thread. Opening a FIFO can block before fstat.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // BCON_CONFIG=/dev/null selects built-in defaults, including via symlink.
+    if meta.file_type().is_char_device() && meta.rdev() == libc::makedev(1, 3) {
+        return Ok(toml::Value::Table(Default::default()));
+    }
+    anyhow::ensure!(meta.is_file(), "expected a regular configuration file or /dev/null");
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
     Ok(toml::from_str(&content)?)
 }
 
@@ -1969,6 +1984,17 @@ pub fn detect_nerd_font_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_requires_a_regular_file_but_allows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        std::fs::write(dir.path().join("target"), "value = 42").unwrap();
+        assert_eq!(parse_layer(&path).unwrap()["value"].as_integer(), Some(42));
+        assert!(parse_layer(std::path::Path::new("/dev/null")).unwrap().as_table().unwrap().is_empty());
+        assert!(parse_layer(dir.path()).is_err());
+    }
 
     #[test]
     fn keybind_plus_key_can_be_written_literally() {
