@@ -12,7 +12,7 @@ use log::{debug, info};
 use super::device::Device;
 use super::hdr::{self, HdrCapabilities};
 
-pub(super) fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
+pub(crate) fn parse_resolution(value: &str) -> Option<((u16, u16), Option<u32>)> {
     fn number(s: &str) -> Option<u32> {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;

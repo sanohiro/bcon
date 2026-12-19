@@ -980,6 +980,8 @@ OPTIONS:
     --safe-mode             Keep the console mode and disable optional KMS planes
     --list-modes            List connected DRM outputs and modes, then exit
     --backend=MODE          Backend selection: auto | seatd | vt
+    --check-config          Validate configuration without starting bcon
+    --list-keybinds         List effective shortcut assignments
     --init-config[=ARG]     Generate config file (see below)
     -f, --force             Overwrite config file without confirmation
     --test-shaper           Test font shaping (debug mode)
@@ -1563,6 +1565,11 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("bcon {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    let list_keys = args.iter().any(|a| a == "--list-keybinds");
+    if list_keys || args.iter().any(|a| a == "--check-config") {
+        return config::Config::inspect(list_keys);
     }
 
     info!("bcon starting...");
@@ -2647,6 +2654,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         show_until: std::time::Instant,
     }
     let mut toast_notifications: Vec<ToastEntry> = Vec::new();
+    let mut reload_deadline = None;
     struct PendingClose {
         active: pane::PaneId,
         panes: Vec<pane::PaneId>,
@@ -3361,7 +3369,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if config_watchers.iter().any(|watcher| watcher.check_reload()) {
                 config_watchers = config::ConfigWatcher::loaded_layers();
                 info!("Config file change detected, reloading...");
-                let Some(new_cfg) = config::Config::reload() else {
+                let owner = if is_root { term.logged_in_uid() } else { None };
+                let mut notify_reload = |title: &str, body: &str, urgency| {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    if let Some(previous) = reload_deadline.replace(deadline) {
+                        toast_notifications.retain(|entry| entry.show_until != previous);
+                    }
+                    toast_notifications.push(ToastEntry {
+                        owner, title: title.into(), body: body.into(), urgency,
+                        show_until: deadline,
+                    });
+                };
+                needs_redraw = true;
+                let Ok((new_cfg, warnings)) = config::Config::reload() else {
+                    notify_reload("Config not applied", "Run bcon --check-config", 2);
                     warn!("Keeping previous configuration after reload failure");
                     continue 'main_loop;
                 };
@@ -3421,17 +3442,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                if new_cfg.display.rotation != cfg.display.rotation
+                let restart_display = new_cfg.display.rotation != cfg.display.rotation
                     || new_cfg.display.resolution != cfg.display.resolution
                     || new_cfg.display.outputs != cfg.display.outputs
-                    || new_cfg.display.primary != cfg.display.primary {
+                    || new_cfg.display.primary != cfg.display.primary;
+                if restart_display {
                     warn!("Display profiles changed. Restart bcon to apply.");
                 }
                 profiles.settings.prefer_external = new_cfg.display.prefer_external;
                 cfg = new_cfg;
 
+                let title = if warnings > 0 { "Config reloaded with warnings" } else { "Config reloaded" };
+                let body = if restart_display { "Restart for display changes" }
+                    else if warnings > 0 { "Run bcon --check-config" }
+                    else { "Live settings updated" };
+                notify_reload(title, body, u8::from(warnings > 0));
                 info!("Config reload complete");
-                needs_redraw = true;
                 continue 'main_loop;
             }
         }

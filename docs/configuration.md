@@ -42,6 +42,22 @@ BCON_CONFIG="$HOME/test.toml" bcon
 
 If bcon can load that file, it uses only that file. To try the built-in defaults alone, run `BCON_CONFIG=/dev/null bcon`.
 
+## Check settings and shortcuts
+
+```bash
+bcon --check-config
+bcon --list-keybinds
+BCON_CONFIG="$HOME/test.toml" bcon --check-config
+```
+
+Both commands read the settings for the current invocation without opening a console. Use `BCON_CONFIG=/etc/bcon/config.toml` to check the system file alone. The list includes inherited shortcuts and shows `[]` for unbound actions.
+
+Invalid TOML, type errors, unknown fields, unsupported key names and invalid display rotation or resolution formats cause a nonzero exit. The check does not probe connected monitors. Duplicate shortcuts and conflicts with VT switching (`Ctrl+Alt+F1` through `F12`, including Shift) produce warnings on stderr and allow the configuration to load. Some shortcuts apply only in certain modes.
+
+bcon compares its own bindings at startup, on reload and in both commands. It recognizes aliases and modifier order. It does not read Emacs, Vim or tmux settings. The Vim and Emacs presets configure bcon itself.
+
+When a watched file changes, a brief notice reports success, warnings or failure. On error bcon keeps the previous settings. Run `bcon --check-config` with the same configuration for details. Shortcuts update immediately on a successful reload. Display profile changes require a restart.
+
 ## Japanese input
 
 [Set up Fcitx5](installation.md#japanese-input) and set `ime = true` under `[terminal]`. The `jp` preset already enables it.

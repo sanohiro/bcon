@@ -1105,8 +1105,12 @@ pub fn check_vt_switch(event: &RawKeyEvent) -> Option<u16> {
         return None;
     }
 
-    // Map F1-F12 to VT 1-12
-    match event.keycode {
+    vt_for_function_key(event.keycode)
+}
+
+// Shared with config diagnostics so a reserved shortcut is never missed.
+pub(crate) fn vt_for_function_key(keycode: u32) -> Option<u16> {
+    match keycode {
         KEY_F1 => Some(1),
         KEY_F2 => Some(2),
         KEY_F3 => Some(3),

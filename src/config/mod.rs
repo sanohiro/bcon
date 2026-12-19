@@ -5,7 +5,10 @@
 
 #![allow(dead_code)]
 
-use anyhow::{Context, Result};
+mod diagnostics;
+use diagnostics::Diagnostics;
+
+use anyhow::Result;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -987,11 +990,8 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
 /// [`merge_value`] before coercing the merged tree back into [`Config`] —
 /// this preserves field-level missing-vs-present semantics across layers.
 fn parse_layer(path: &std::path::Path) -> Result<toml::Value> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read config layer: {}", path.display()))?;
-    let value: toml::Value = toml::from_str(&content)
-        .with_context(|| format!("Failed to parse config layer: {}", path.display()))?;
-    Ok(value)
+    let content = std::fs::read_to_string(path)?;
+    Ok(toml::from_str(&content)?)
 }
 
 /// Where `Config::write_config_with_preset` should write the generated file.
@@ -1105,43 +1105,49 @@ impl Config {
     ///    later layer. See [`Config::load_layers`] for the
     ///    pure form used by tests.
     pub fn load() -> Self {
-        Self::load_checked().0
+        let (cfg, diagnostics) = Self::load_checked();
+        diagnostics.log();
+        cfg
     }
 
-    pub fn reload() -> Option<Self> {
-        let (cfg, valid) = Self::load_checked();
-        valid.then_some(cfg)
+    pub fn reload() -> Result<(Self, usize), ()> {
+        let (cfg, diagnostics) = Self::load_checked();
+        diagnostics.log();
+        if diagnostics.errors.is_empty() {
+            Ok((cfg, diagnostics.warnings.len()))
+        } else {
+            Err(())
+        }
     }
 
-    fn load_checked() -> (Self, bool) {
-        let mut valid = true;
-        if let Ok(p) = std::env::var("BCON_CONFIG") {
-            let path = std::path::Path::new(&p);
-            if path.exists() {
-                match Self::load_from_file(&p) {
-                    Ok(c) => {
-                        info!("BCON_CONFIG override (bypassing layered merge): {}", p);
-                        return (c, true);
-                    }
-                    Err(e) => warn!("BCON_CONFIG load failed ({}): {}", p, e),
+    fn load_checked() -> (Self, Diagnostics) {
+        let mut diagnostics = Diagnostics::default();
+        if let Some(p) = std::env::var_os("BCON_CONFIG") {
+            let path = PathBuf::from(p);
+            match parse_layer(&path).and_then(|value| {
+                let cfg = value.clone().try_into::<Config>()?;
+                diagnostics.check_fields(&path, &value, &cfg);
+                Ok(cfg)
+            }) {
+                Ok(cfg) => {
+                    info!("BCON_CONFIG override (bypassing layered merge): {}", path.display());
+                    return diagnostics.finish(cfg);
                 }
-            } else {
-                warn!("BCON_CONFIG points to non-existent path: {}", p);
+                Err(e) => diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display())),
             }
-            valid = false;
         }
 
         let user_path = dirs::config_dir().map(|d| d.join("bcon").join("config.toml"));
         Self::load_layers(
             std::path::Path::new(Self::SYSTEM_CONFIG_PATH),
             user_path.as_deref(),
-            valid,
+            diagnostics,
         )
     }
 
     #[cfg(test)]
     fn load_layered_from_paths(system: &std::path::Path, user: Option<&std::path::Path>) -> Self {
-        Self::load_layers(system, user, true).0
+        Self::load_layers(system, user, Diagnostics::default()).0
     }
 
     // Keep valid lower layers on startup, but never grant additional access
@@ -1149,36 +1155,26 @@ impl Config {
     fn load_layers(
         system: &std::path::Path,
         user: Option<&std::path::Path>,
-        mut valid: bool,
-    ) -> (Self, bool) {
-        let default_cfg = Self::default();
-        // Config::default() is TOML-serializable by construction; failure here
-        // would be a programming error in a Default impl, not a runtime input
-        // problem, so we panic instead of warn-and-fall-back.
-        let mut merged: toml::Value = toml::Value::try_from(&default_cfg)
+        mut diagnostics: Diagnostics,
+    ) -> (Self, Diagnostics) {
+        let mut result = Self::default();
+        let mut merged = toml::Value::try_from(&result)
             .expect("Config::default must serialize cleanly");
-
-        let mut result = default_cfg;
         for path in Some(system).into_iter().chain(user) {
             if matches!(path.try_exists(), Ok(false)) { continue; }
             let layer = parse_layer(path).and_then(|value| {
                 let mut candidate = merged.clone();
-                merge_value(&mut candidate, value);
+                merge_value(&mut candidate, value.clone());
                 let config = candidate.clone().try_into::<Config>()?;
+                diagnostics.check_fields(path, &value, &config);
                 Ok((candidate, config))
             });
             match layer {
                 Ok((value, config)) => { merged = value; result = config; }
-                Err(e) => {
-                    valid = false;
-                    warn!("Skipping invalid configuration {}: {e}", path.display());
-                }
+                Err(e) => diagnostics.errors.push(format!("{}: {e:#}", path.display())),
             }
         }
-        if !valid {
-            result.security.allow_kitty_remote = false;
-        }
-        (result, valid)
+        diagnostics.finish(result)
     }
 
     /// Serialize `Config::default()` to a TOML string suitable for installation
@@ -1193,15 +1189,6 @@ impl Config {
     pub fn default_template() -> String {
         toml::to_string_pretty(&Self::default())
             .expect("Config::default must serialize")
-    }
-
-    /// Load settings from specified path
-    fn load_from_file(path: &str) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file: {}", path))?;
-        let config: Config = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file: {}", path))?;
-        Ok(config)
     }
 
     /// Write a config template to disk for the given target and preset list.
@@ -1620,6 +1607,12 @@ pub struct ParsedKeybind {
     pub key: String,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+enum KeyTarget {
+    Code(u32),
+    Sym(u32),
+}
+
 impl ParsedKeybind {
     pub fn parse(s: &str) -> Self {
         let mut lowercase = s.to_lowercase();
@@ -1632,11 +1625,11 @@ impl ParsedKeybind {
 
         for part in parts {
             match part {
-                "ctrl" | "control" => result.ctrl = true,
-                "shift" => result.shift = true,
-                "alt" => result.alt = true,
+                "ctrl" | "control" if !result.ctrl => result.ctrl = true,
+                "shift" if !result.shift => result.shift = true,
+                "alt" if !result.alt => result.alt = true,
                 other if !other.is_empty() && result.key.is_empty() => result.key = other.to_owned(),
-                _ => { warn!("Invalid key binding: {s}"); return Self::default(); }
+                _ => return Self::default(),
             }
         }
 
@@ -1649,88 +1642,95 @@ impl ParsedKeybind {
             return false;
         }
 
-        // Determine keycode/keysym from key name
-        // Special keys use keysym, normal keys use keycode
-        match self.key.as_str() {
-            // Alphabet (evdev keycode)
-            "a" => keycode == 30,
-            "b" => keycode == 48,
-            "c" => keycode == 46,
-            "d" => keycode == 32,
-            "e" => keycode == 18,
-            "f" => keycode == 33,
-            "g" => keycode == 34,
-            "h" => keycode == 35,
-            "i" => keycode == 23,
-            "j" => keycode == 36,
-            "k" => keycode == 37,
-            "l" => keycode == 38,
-            "m" => keycode == 50,
-            "n" => keycode == 49,
-            "o" => keycode == 24,
-            "p" => keycode == 25,
-            "q" => keycode == 16,
-            "r" => keycode == 19,
-            "s" => keycode == 31,
-            "t" => keycode == 20,
-            "u" => keycode == 22,
-            "v" => keycode == 47,
-            "w" => keycode == 17,
-            "x" => keycode == 45,
-            "y" => keycode == 21,
-            "z" => keycode == 44,
-            // Numbers
-            "0" => keycode == 11,
-            "1" => keycode == 2,
-            "2" => keycode == 3,
-            "3" => keycode == 4,
-            "4" => keycode == 5,
-            "5" => keycode == 6,
-            "6" => keycode == 7,
-            "7" => keycode == 8,
-            "8" => keycode == 9,
-            "9" => keycode == 10,
-            // Punctuation (evdev keycode, not keysym: Shift changes the keysym but not the key)
-            "bracketleft" | "[" => keycode == 26,
-            "bracketright" | "]" => keycode == 27,
-            "backslash" | "\\" => keycode == 43,
-            // Special keys (evdev keycode)
-            "space" => keycode == 57,
-            "plus" | "=" => keycode == 13,
-            "minus" | "-" => keycode == 12,
-            "enter" | "return" => keycode == 28,
-            "tab" => keycode == 15,
-            "escape" | "esc" => keycode == 1,
-            "backspace" => keycode == 14,
-            "insert" | "ins" => keycode == 110,
-            "delete" | "del" => keycode == 111,
-            "printscreen" | "print" | "prtsc" | "sysrq" => keycode == 99,
-            "scrolllock" => keycode == 70,
-            "pause" | "break" => keycode == 119,
-            // Function keys
-            "f1" => keycode == 59,
-            "f2" => keycode == 60,
-            "f3" => keycode == 61,
-            "f4" => keycode == 62,
-            "f5" => keycode == 63,
-            "f6" => keycode == 64,
-            "f7" => keycode == 65,
-            "f8" => keycode == 66,
-            "f9" => keycode == 67,
-            "f10" => keycode == 68,
-            "f11" => keycode == 87,
-            "f12" => keycode == 88,
-            // Navigation keys (use keysym)
-            "pageup" => keysym == 0xff55,   // XK_Page_Up
-            "pagedown" => keysym == 0xff56, // XK_Page_Down
-            "home" => keysym == 0xff50,     // XK_Home
-            "end" => keysym == 0xff57,      // XK_End
-            "up" => keysym == 0xff52,       // XK_Up
-            "down" => keysym == 0xff54,     // XK_Down
-            "left" => keysym == 0xff51,     // XK_Left
-            "right" => keysym == 0xff53,    // XK_Right
-            _ => false,
+        match self.target() {
+            Some(KeyTarget::Code(code)) => keycode == code,
+            Some(KeyTarget::Sym(sym)) => keysym == sym,
+            None => false,
         }
+    }
+
+    fn target(&self) -> Option<KeyTarget> {
+        use KeyTarget::*;
+        Some(match self.key.as_str() {
+            // Alphabet (evdev keycode)
+            "a" => Code(30),
+            "b" => Code(48),
+            "c" => Code(46),
+            "d" => Code(32),
+            "e" => Code(18),
+            "f" => Code(33),
+            "g" => Code(34),
+            "h" => Code(35),
+            "i" => Code(23),
+            "j" => Code(36),
+            "k" => Code(37),
+            "l" => Code(38),
+            "m" => Code(50),
+            "n" => Code(49),
+            "o" => Code(24),
+            "p" => Code(25),
+            "q" => Code(16),
+            "r" => Code(19),
+            "s" => Code(31),
+            "t" => Code(20),
+            "u" => Code(22),
+            "v" => Code(47),
+            "w" => Code(17),
+            "x" => Code(45),
+            "y" => Code(21),
+            "z" => Code(44),
+            // Numbers
+            "0" => Code(11),
+            "1" => Code(2),
+            "2" => Code(3),
+            "3" => Code(4),
+            "4" => Code(5),
+            "5" => Code(6),
+            "6" => Code(7),
+            "7" => Code(8),
+            "8" => Code(9),
+            "9" => Code(10),
+            // Punctuation (evdev keycode, not keysym: Shift changes the keysym but not the key)
+            "bracketleft" | "[" => Code(26),
+            "bracketright" | "]" => Code(27),
+            "backslash" | "\\" => Code(43),
+            // Special keys (evdev keycode)
+            "space" => Code(57),
+            "plus" | "=" => Code(13),
+            "minus" | "-" => Code(12),
+            "enter" | "return" => Code(28),
+            "tab" => Code(15),
+            "escape" | "esc" => Code(1),
+            "backspace" => Code(14),
+            "insert" | "ins" => Code(110),
+            "delete" | "del" => Code(111),
+            "printscreen" | "print" | "prtsc" | "sysrq" => Code(99),
+            "scrolllock" => Code(70),
+            "pause" | "break" => Code(119),
+            // Function keys
+            "f1" => Code(59),
+            "f2" => Code(60),
+            "f3" => Code(61),
+            "f4" => Code(62),
+            "f5" => Code(63),
+            "f6" => Code(64),
+            "f7" => Code(65),
+            "f8" => Code(66),
+            "f9" => Code(67),
+            "f10" => Code(68),
+            "f11" => Code(87),
+            "f12" => Code(88),
+            // Navigation keys (use keysym)
+            "pageup" => Sym(0xff55),   // XK_Page_Up
+            "pagedown" => Sym(0xff56), // XK_Page_Down
+            "home" => Sym(0xff50),     // XK_Home
+            "end" => Sym(0xff57),      // XK_End
+            "up" => Sym(0xff52),       // XK_Up
+            "down" => Sym(0xff54),     // XK_Down
+            "left" => Sym(0xff51),     // XK_Left
+            "right" => Sym(0xff53),    // XK_Right
+            _ => return None,
+        })
     }
 }
 
@@ -2200,7 +2200,8 @@ resolution = "auto"
         let cfg = Config::load_layered_from_paths(&system_path, Some(&user_path));
 
         assert!(!cfg.security.allow_kitty_remote);
-        assert!(!Config::load_layers(&system_path, Some(&user_path), true).1);
+        let (_, report) = Config::load_layers(&system_path, Some(&user_path), Diagnostics::default());
+        assert!(!report.errors.is_empty());
         // System layer's font.size must win because the user layer was skipped.
         assert!(
             (cfg.font.size - 20.0).abs() < f32::EPSILON,
