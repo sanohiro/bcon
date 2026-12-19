@@ -548,7 +548,7 @@ pub fn is_regional_indicator(c: char) -> bool {
     (0x1F1E6..=0x1F1FF).contains(&cp)
 }
 
-/// Color emoji bitmap
+/// Premultiplied RGBA for filtering, including both COLR rasterizers.
 #[derive(Debug)]
 pub struct EmojiGlyph {
     pub width: u32,
@@ -1025,7 +1025,7 @@ impl EmojiLoader {
         (data.get(start..end)?.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(start..end)
     }
 
-    fn decode_png_auto_size(&self, png_data: &[u8]) -> Option<EmojiGlyph> {
+    fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
         use image::io::Reader as ImageReader;
         use std::io::Cursor;
 
@@ -1044,7 +1044,17 @@ impl EmojiLoader {
             }
         };
 
-        let rgba = img.to_rgba8();
+        // PNG stores straight color. A transparent texel must contribute
+        // neither black nor its hidden RGB to a Lanczos filter footprint.
+        let mut rgba = img.into_rgba8();
+        for pixel in rgba.chunks_exact_mut(4) {
+            let a = u16::from(pixel[3]);
+            if a != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
+                }
+            }
+        }
         let width = rgba.width();
         let height = rgba.height();
 
@@ -1256,7 +1266,7 @@ impl EmojiLoader {
     }
 
     fn bitmap(&self, glyph_id: u16) -> Option<EmojiGlyph> {
-        self.decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
+        Self::decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
     }
 
     fn has_v1_paint(&self, id: u16) -> bool {
@@ -1270,18 +1280,9 @@ impl EmojiLoader {
     // Share the original bytes with rustybuzz and render only on atlas misses.
     fn render_colrv1(&self, id: u16, size: f32) -> Option<EmojiGlyph> {
         let face = sigilbuzz::Face::parse_bytes(&self.data, self.face_index).ok()?;
-        let mut pix = sigilbuzz_render::Rasterizer::new()
+        let pix = sigilbuzz_render::Rasterizer::new()
             .rasterize_colrv1_glyph(&face, id, 0, size, &[])
             .ok()?;
-        // The emoji shader expects straight RGBA, like the PNG decoder.
-        for pixel in pix.data.chunks_exact_mut(4) {
-            let a = u16::from(pixel[3]);
-            if a != 0 && a != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
         Some(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data })
     }
 
@@ -1555,7 +1556,18 @@ impl EmojiAtlas {
         if required > self.data.len() {
             self.data.resize(required, 0);
         }
-        let scaled_data = resized.into_raw();
+        let mut scaled_data = resized.into_raw();
+        // The emoji shader expects straight RGBA, so undo premultiplication after filtering.
+        for pixel in scaled_data.chunks_exact_mut(4) {
+            let a = u16::from(pixel[3]);
+            if a == 0 {
+                pixel[..3].fill(0);
+            } else if a != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
         let left = x + (w - render_w) / 2;
         let top = y + (h - render_h) / 2;
         for (row, pixels) in scaled_data.chunks_exact(render_w as usize * 4).enumerate() {
@@ -1743,6 +1755,32 @@ mod tests {
             assert_eq!((hit.uv_x, hit.uv_y), (first.uv_x, first.uv_y));
             assert_eq!(atlas.glyphs.len(), 1);
         }
+    }
+
+    #[test]
+    fn invisible_png_colors_cannot_tint_resized_emoji() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let image = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 0]).unwrap();
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let glyph = EmojiLoader::decode_png_auto_size(bytes.get_ref()).unwrap();
+        let mut atlas = EmojiAtlas::new(None);
+        atlas.add_glyph(1, glyph, 8).unwrap();
+        let mut edges = 0;
+        for pixel in atlas.data.chunks_exact(4) {
+            if (1..255).contains(&pixel[3]) {
+                assert_eq!(&pixel[..3], &[255, 0, 0]);
+                edges += 1;
+            }
+        }
+        assert!(edges > 0);
+    }
+
+    #[test]
+    fn translucent_palette_edges_do_not_apply_coverage_twice() {
+        let mut atlas = EmojiAtlas::new(None);
+        let glyph = EmojiGlyph { width: 1, height: 1, data: vec![128, 0, 0, 128] };
+        atlas.add_glyph(1, glyph, 8).unwrap();
+        assert_eq!(&atlas.data[..4], &[255, 0, 0, 128]);
     }
 
     #[test]
