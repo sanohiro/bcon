@@ -8639,6 +8639,27 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn xterm_stream_attributes_skip_unoccupied_line_ends() {
+        let mut t = term(6, 3, b"A B\x1b[1;1;3;6;7$r");
+        feed(&mut t, b"\x1b[1;1;1;3#|\x1b[1;4;1;6#|\x1b[2;1;3;6#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;7m\x1b[0m\x1b[0m");
+        feed(&mut t, b"\x1b[2*x\x1b[1;1;3;6;7$r\x1b[#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;7m");
+    }
+
+    #[test]
+    fn xterm_dcs_modifier_and_extent_reports_follow_current_settings() {
+        let mut t = term(8, 3, b"\x1b[>4;2m\x1b[2*x");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1bP$q>4m\x1b\\\x1bP$q*x\x1b\\\x1bP$q*|\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1bP1$r>4;2m\x1b\\\x1bP1$r2*x\x1b\\\x1bP1$r3*|\x1b\\");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b[!p\x1bP$q>4m\x1b\\\x1bP$q*x\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1bP1$r>4;0m\x1b\\\x1bP1$r0*x\x1b\\");
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;

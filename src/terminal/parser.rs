@@ -2062,6 +2062,7 @@ impl<'a> Performer<'a> {
             "m" => {
                 Some(format!("\x1bP1$r{}m\x1b\\", self.grid.pen_sgr()))
             }
+            ">4m" => Some(format!("\x1bP1$r>4;{}m\x1b\\", self.grid.modify_other_keys())),
             "*x" => Some(format!("\x1bP1$r{}*x\x1b\\", self.grid.attribute_extent)),
             "*|" => Some(format!("\x1bP1$r{}*|\x1b\\", self.grid.rows())),
             // DECSTBM (scroll region)

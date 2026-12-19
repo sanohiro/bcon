@@ -4125,6 +4125,12 @@ impl Grid {
             let stream = self.attribute_extent != 2;
             let mut start = if stream && row > rows.start { 0 } else { cols.start };
             let mut end = if stream && row + 1 < rows.end { self.cols } else { cols.end };
+            // Compact rows do not distinguish typed trailing spaces from padding.
+            // Follow the same content boundary as reflow, keeping interior spaces.
+            if stream {
+                end = end.min(row_content_len(self.screen_row(row)));
+                if start >= end { continue; }
+            }
             if start > 0 && self.cell(row, start).width == 0 { start -= 1; }
             if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
             let mut changed = false;
