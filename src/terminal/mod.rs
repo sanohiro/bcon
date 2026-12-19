@@ -872,12 +872,30 @@ enum ApcState {
 /// Fractional wheel motion belongs to the target pane and reporting mode.
 #[derive(Default)]
 pub struct WheelRemainder {
+    finger_started: bool,
     tracking: bool,
     vertical: f64,
     horizontal: f64,
 }
 
 impl WheelRemainder {
+    /// Advance only the first vertical finger report. Carry the borrowed
+    /// fraction into subsequent samples, including direction changes.
+    pub fn finger_steps(&mut self, amount: f64) -> i32 {
+        let steps = self.steps(crate::input::ScrollAxis::Vertical, amount, true);
+        if amount == 0.0 {
+            self.finger_started = false;
+        } else if steps != 0 {
+            self.finger_started = true;
+        } else if !self.finger_started && self.vertical.abs() >= 0.5 {
+            self.finger_started = true;
+            let first = self.vertical.signum();
+            self.vertical -= first;
+            return first as i32;
+        }
+        steps
+    }
+
     pub fn steps(&mut self, axis: crate::input::ScrollAxis, amount: f64, tracking: bool) -> i32 {
         use crate::input::ScrollAxis;
         if self.tracking != tracking {
@@ -4031,6 +4049,16 @@ impl Terminal {
 #[cfg(test)]
 mod wheel_tests {
     use super::WheelRemainder;
+
+    #[test]
+    fn finger_first_report_borrows_only_once() {
+        for sign in [-1., 1.] {
+            let mut w = WheelRemainder::default();
+            let steps: Vec<_> = [0.4, 0.1, 0.5, 0.5, 0.5, 0., -0.5, 0.5, 0.]
+                .map(|n| w.finger_steps(sign * n) * sign as i32).into();
+            assert_eq!(steps, [0, 1, 0, 0, 1, 0, -1, 1, 0]);
+        }
+    }
     use crate::input::ScrollAxis::{Horizontal, Vertical};
 
     #[test]

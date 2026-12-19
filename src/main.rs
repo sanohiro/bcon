@@ -5050,7 +5050,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             continue;
                         }
                         let amount = if use_mouse_wheel { *notches } else { *lines };
-                        let steps = pointer.wheel(Some(target), *stream).steps(*axis, amount, use_mouse_wheel);
+                        let wheel = pointer.wheel(Some(target), *stream);
+                        let steps = if *finger && use_mouse_wheel && *axis == input::ScrollAxis::Vertical {
+                            wheel.finger_steps(amount)
+                        } else {
+                            wheel.steps(*axis, amount, use_mouse_wheel)
+                        };
                         if steps != 0 && use_mouse_wheel {
                             let pixel = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             let button = match (axis, steps > 0) {

@@ -1626,7 +1626,7 @@ fn encode_kitty_keyboard(
     }
 
     // Flag 4 extends an existing CSI-u report. It never turns text into a report.
-    if config.kitty_flags & 4 != 0 && (all_keys || disambiguate_mods) {
+    if all_keys || disambiguate_mods {
         if let Some(keys) = config.alternate.filter(|_| {
             char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(raw)))
                 .is_some_and(|c| !c.is_control())
@@ -1634,7 +1634,7 @@ fn encode_kitty_keyboard(
             use std::fmt::Write;
             let mut out = format!("\x1b[{}", keys.unshifted);
             let shifted = keys.shifted.filter(|_| shift);
-            if shifted.is_some() || keys.physical.is_some() {
+            if config.kitty_flags & 4 != 0 && (shifted.is_some() || keys.physical.is_some()) {
                 out.push(':');
                 if let Some(c) = shifted { let _ = write!(out, "{c}"); }
                 if let Some(c) = keys.physical { let _ = write!(out, ":{c}"); }
@@ -2068,6 +2068,13 @@ mod modifier_state_tests {
             };
             keysym_to_bytes_with_mods(xkb::Keysym::new(sym), text, false, false, shift, &cfg)
         };
+        assert_eq!(send(4, 35, "#", true, 8, KeyAction::Press), b"\x1b[51;2u");
+        let cfg = KeyboardConfig {
+            alternate: AlternateKeys::from_layout(&us, 3, true),
+            kitty_flags: 1, ..Default::default()
+        };
+        assert_eq!(keysym_to_bytes_with_mods(xkb::Keysym::new(64), "\0", true, false, true, &cfg),
+            b"\x1b[50;6u");
         assert_eq!(send(30, 65, "A", true, 4, KeyAction::Press), b"A");
         assert_eq!(send(30, 65, "A", true, 15, KeyAction::Press), b"\x1b[97:65;2u");
         assert_eq!(send(4, 35, "#", true, 31, KeyAction::Repeat), b"\x1b[51:35;2:2;35u");
