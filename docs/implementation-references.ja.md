@@ -10,6 +10,8 @@
 
 [6 端末のソース再調査と bcon の変更](terminal-review.ja.md) では Windows Terminal、Alacritty、Ghostty、Kitty、foot、Tabby を順に確認し、画像・全角文字の編集、同期描画、貼り付けの修正を記録した。
 
+[WezTerm、iTerm2、VTE の追加調査](terminal-review-extra.ja.md) には絵文字の幅変更、履歴の目印、水平タブ、文字の反復に関する確認と変更を記録した。
+
 ## コンソールで問題が起きたときの切り分け
 
 | 症状 | 最初に見るもの | 次に読む箇所 |

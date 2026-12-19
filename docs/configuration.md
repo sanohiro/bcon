@@ -70,6 +70,16 @@ The shell must emit OSC 133 C before output and D at completion. The action copi
 
 In scrollback, put a command's prompt at the top of the view and use the same binding. This also requires OSC 133 A at the start of each prompt. Each pane tracks up to 256 completed ranges and remaps them when lines reflow. If no retained range matches the top row, the clipboard stays unchanged.
 
+## Mark a line in scrollback
+
+Run this command on the primary screen to mark the current line. Use it before printing a long log to find its beginning later.
+
+```sh
+printf '\033]1337;SetMark\007'
+```
+
+Once the line enters scrollback, use `previous_prompt` and `next_prompt` to visit both marks and OSC 133 prompts. Both actions are unbound by default. Marks leave the command output copy range unchanged and expire with their rows.
+
 ## Paste and scroll behavior
 
 This example changes all three defaults. Edit existing entries in place or add missing settings to the corresponding sections.
@@ -116,7 +126,7 @@ size = 16.0                          # Font size in px (default: 16.0)
 render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
-# Optional OSC 133 prompt navigation, unbound by default
+# Optional OSC 133 prompt and SetMark navigation, unbound by default
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
 # copy_last_output = "ctrl+shift+o"

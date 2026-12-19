@@ -657,7 +657,8 @@ class Guest:
                            for box, area in [((8, 28, 38, 48), 600), ((8, 48, 18, 68), 200)])
 
             self.expect(name, lambda im: block(im) and wide_edits(im)
-                        and self.font.find(im, "after", [3]) == (4, 3))
+                        and self.font.find(im, "after", [3]) == (4, 3)
+                        and self.font.find(im, "tabs", [4]) == (8, 4))
             self.shell("touch move-cursor")
             self.expect(name + "-restored", lambda im: not block(im) and wide_edits(im)
                         and self.font.find(im, "日本語", [0]) == (0, 0))
@@ -1100,6 +1101,14 @@ class Guest:
                 self.expect("sixel-" + stage, lambda im: self.font.find(im, stage, [2])
                             and [im.getpixel((x, 10)) for x in (13, 23, 33, 43)] == colors)
                 self.key("ret")
+            # Wait for the first frame before sending VS16. Only the
+            # rightmost ten pixels of the original red strip should survive.
+            self.expect("sixel-narrow", lambda im: im.crop((18, 8, 38, 14)).getcolors(1) == [(120, red)])
+            self.shell("touch sixel-widen")
+            self.expect("sixel-wide", lambda im: self.font.find(im, "widened", [2])
+                        and im.crop((28, 8, 38, 14)).getcolors(1) == [(60, red)]
+                        and im.crop((18, 8, 28, 14)).getcolors(1) != [(60, red)])
+            self.key("ret")
         if name == "alternate":
             self.expect("restored", lambda im: has_color(im, (179, 89, 206), 1000)
                         and not has_color(im, (237, 91, 63), 1000))

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Navigate OSC 1337 SetMark cursor-line bookmarks using the existing previous and next prompt bindings.
+- Set and clear horizontal tab stops with CTC and restore eight-column spacing with DECST8C.
 - Recognize legacy synchronized output delimiters `DCS = 1 s ST` and `DCS = 2 s ST` alongside DEC mode 2026.
 - Toggle Unicode whole-word matching with Ctrl+W in search. Optional actions can copy the working directory (including OSC 7 and OSC 1337 CurrentDir reports), paste as a single line, or switch to the last tab.
 - Configure multiline paste confirmation, middle-click paste and automatic scrolling on input. Existing defaults are unchanged.
@@ -20,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve following characters in insert mode and clear covered Sixel pixels when a presentation selector widens a glyph.
+- Ignore REP before the first printed character at startup or after a full reset.
 - Move scrolling Sixel pixels with inserted and deleted characters. Preserve the erase background when edits split a wide character.
 - Delete only the requested Kitty animation frame, preserving the other frames and their timing.
 - Ask again if the clipboard, foreground process group or bracketed paste mode changes during paste confirmation.

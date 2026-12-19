@@ -335,7 +335,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     elif case == "wide-cursor":
         display("\033[4;1H界after\033[4;1H\033[4h❤")
         display("\ufe0f\033[4l\033[H日本語\033[2;1H界\033[3;1H界\033[48;2;17;153;221m"
-                "\033[2;2H\033[@\033[3;1H\033[P\033[0m\033[2 q\033[1;3H")
+                "\033[2;2H\033[@\033[3;1H\033[P\033[0m"
+                "\033[5;1H\033[5W\033[?5W\ttabs\033[2 q\033[1;3H")
         Path(case + ".ready").touch()
         while not Path("move-cursor").exists():
             time.sleep(.05)
@@ -448,6 +449,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                 "\033[1;2H\033[@\033[3;1Hinserted")
         input()
         display("\033[1;2H\033[2P\033[3;1Hdeleted ")
+        input()
+        display("\033[?25l\033[2J\033[H\033Pq#1;2;100;0;0!30~\033\\\033[H❤")
+        while not Path("sixel-widen").exists():
+            time.sleep(.02)
+        display("\ufe0f\033[3;1Hwidened\033[?25h")
         input()
     if case == "alternate":
         display("\033[?1049l")
