@@ -542,6 +542,33 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert_eq!(gl.get_error(), glow::NO_ERROR);
             assert_eq!(pixel, rgba);
         }
+        // Replace several pane-scoped textures together, reversing the order
+        // of their dimensions. Every new ID must fully replace the old pixels.
+        renderer.invalidate_all(&gl);
+        let before = renderer.allocations;
+        for frame in 0..8u32 {
+            renderer.sync_textures(&gl, |_, _| None);
+            renderer.begin();
+            for slot in 0..4u32 {
+                let size = 64 * (1 + if frame % 2 == 0 { slot } else { 3 - slot });
+                let id = 100 + frame * 4 + slot;
+                let rgba = [frame as u8 * 20, slot as u8 * 60, 100, 255];
+                term.images.insert(TerminalImage::new(id, size, 64, rgba.repeat(size as usize * 64)));
+                renderer.draw_uv(crate::gpu::image_key(slot, id),
+                    [slot as f32 * 64., 0., 64., 64.], (0., 0., 1., 1.), None);
+            }
+            renderer.flush(&gl, W, H, &term.images);
+            renderer.discard_retired(&gl);
+            let mut pixels = vec![0; 256 * 64 * 4];
+            gl.read_pixels(0, H as i32 - 64, 256, 64, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixels));
+            for (i, p) in pixels.chunks_exact(4).enumerate() {
+                assert_eq!(p, [frame as u8 * 20, (i % 256 / 64) as u8 * 60, 100, 255]);
+            }
+        }
+        let allocations = renderer.allocations - before;
+        eprintln!("replacement texture allocations {allocations}");
+        assert_eq!(allocations, 4);
         renderer.destroy(&gl);
         check_image_edits(&gl, W, H)?;
         // A fully covered glyph or solid rule must reach black even on white.

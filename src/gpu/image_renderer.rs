@@ -182,16 +182,18 @@ struct DrawCall {
 /// Texture keys are u64 to support multiple panes with independent image ID spaces.
 /// Use `image_key(pane_id, image_id)` to generate unique keys.
 pub struct ImageRenderer {
+    #[cfg(test)]
+    pub(crate) allocations: usize,
     shader: ImageShader,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     /// Texture cache (key -> (texture, last_access_generation))
     textures: HashMap<u64, CachedTexture>,
-    /// Bytes in active textures, excluding the retired allocation.
+    /// Bytes in active and retired textures combined.
     texture_bytes: usize,
-    /// At most one retired allocation, available only during this render.
-    retired: Option<CachedTexture>,
+    /// Removed IDs are reusable only during this render, within both cache limits.
+    retired: Vec<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
     frame_start: u64,
@@ -255,13 +257,15 @@ impl ImageRenderer {
             info!("ImageRenderer initialized (max texture {max_texture_size})");
 
             Ok(Self {
+                #[cfg(test)]
+                allocations: 0,
                 shader,
                 vao,
                 vbo,
                 ebo,
                 textures: HashMap::new(),
                 texture_bytes: 0,
-                retired: None,
+                retired: Vec::new(),
                 generation: 0,
                 frame_start: 0,
                 draw_queue: Vec::new(),
@@ -287,9 +291,25 @@ impl ImageRenderer {
                 image.width, image.height, self.max_texture_size);
             return;
         }
-        while self.textures.len() >= MAX_CACHED_TEXTURES
+        if let Some(slot) = self.retired.iter().position(|entry|
+            entry.size == (image.width, image.height) && entry.bytes == bytes)
+        {
+            // The next bind must replace every pixel, even across panes and
+            // when the new frame has a sparse update with a matching serial.
+            let mut entry = self.retired.swap_remove(slot);
+            entry.uploaded = None;
+            entry.dirty = true;
+            self.textures.insert(key, entry);
+            return;
+        }
+        while self.textures.len() + self.retired.len() >= MAX_CACHED_TEXTURES
             || self.texture_bytes + bytes > MAX_TEXTURE_BYTES
         {
+            if let Some(entry) = self.retired.pop() {
+                self.texture_bytes -= entry.bytes;
+                unsafe { gl.delete_texture(entry.texture); }
+                continue;
+            }
             let Some((&oldest, _)) = self
                 .textures
                 .iter()
@@ -312,18 +332,6 @@ impl ImageRenderer {
             }
         }
 
-        if let Some(mut entry) = self.retired.take() {
-            if entry.size == (image.width, image.height) && entry.bytes == bytes {
-                // flush uploads all pixels before the first draw of this key.
-                // No old image ID or placement survives the transfer.
-                entry.uploaded = None;
-                entry.dirty = true;
-                self.texture_bytes += bytes;
-                self.textures.insert(key, entry);
-                return;
-            }
-            unsafe { gl.delete_texture(entry.texture); }
-        }
         unsafe {
             let texture = match gl.create_texture() {
                 Ok(t) => t,
@@ -335,6 +343,8 @@ impl ImageRenderer {
 
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
 
+            #[cfg(test)]
+            { self.allocations += 1; }
             // Upload as RGBA texture
             crate::latency::video(crate::latency::VideoStage::Upload, || gl.tex_image_2d(
                 glow::TEXTURE_2D,
@@ -526,7 +536,7 @@ impl ImageRenderer {
     pub fn sync_textures(&mut self, gl: &glow::Context, state: impl Fn(u32, u32) -> Option<bool>) {
         debug_assert_eq!(
             self.texture_bytes,
-            self.textures.values().map(|entry| entry.bytes).sum::<usize>()
+            self.textures.values().chain(&self.retired).map(|entry| entry.bytes).sum::<usize>()
         );
         self.frame_start = self.generation;
         self.discard_retired(gl);
@@ -535,19 +545,15 @@ impl ImageRenderer {
                 entry.dirty |= changed;
                 true
             } else {
-                self.texture_bytes -= entry.bytes;
-                if self.retired.is_none() {
-                    self.retired = Some(*entry);
-                } else {
-                    unsafe { gl.delete_texture(entry.texture); }
-                }
+                self.retired.push(*entry);
                 false
             }
         });
     }
 
     pub fn discard_retired(&mut self, gl: &glow::Context) {
-        if let Some(entry) = self.retired.take() {
+        for entry in self.retired.drain(..) {
+            self.texture_bytes -= entry.bytes;
             unsafe { gl.delete_texture(entry.texture); }
         }
     }
