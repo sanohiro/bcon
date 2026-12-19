@@ -1,11 +1,5 @@
 """Measure search and history materialization in a disposable copy of bcon."""
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-
-ROOT = Path(__file__).resolve().parents[2]
+from terminal_probe import run_probe
 
 # Count reserved Cell vector storage only. This excludes the compact rows,
 # text returned to the caller, and any nested heap allocations.
@@ -70,23 +64,5 @@ fn ghost_history_cost() {
 """
 
 
-def main():
-    with tempfile.TemporaryDirectory() as directory:
-        target = Path(directory)
-        shutil.copytree(ROOT / "src", target / "src")
-        for name in ("Cargo.toml", "Cargo.lock"):
-            shutil.copy2(ROOT / name, target / name)
-        for name, source in (("grid.rs", GRID), ("mod.rs", PROBE)):
-            with (target / "src/terminal" / name).open("a") as stream:
-                stream.write(source)
-        env = dict(os.environ, SHELL="/bin/sh")
-        env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
-        subprocess.run(
-            ["cargo", "test", "--release", "--locked", "--manifest-path", target / "Cargo.toml",
-             "--bin", "bcon", "ghost_history_cost", "--", "--nocapture"],
-            check=True, env=env, cwd=ROOT,
-        )
-
-
 if __name__ == "__main__":
-    main()
+    run_probe("ghost_history_cost", {"grid.rs": GRID, "mod.rs": PROBE})

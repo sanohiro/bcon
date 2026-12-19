@@ -12,6 +12,23 @@ reported for review since the two terminals intentionally differ.
 See the [pinned revision and probe commands](../../docs/alacritty-probes.ja.md)
 and [expected differences](../../docs/alacritty-vt.ja.md).
 
+## Kitty comparison
+
+After preparing the [GUI guest](#comparing-terminals-in-the-background),
+run `python3 tests/automation/qemu/vt_audit.py --reference kitty` to include
+graphics, text sizing, color and pointer queries. The audit disables Kitty
+shortcuts so key sequences reach the worker. Regular comparisons retain them.
+The guest uses Debian's kitty by default. Set `BCON_COMPARE_KITTY_TXZ` to
+the path of a verified official Linux x86-64 archive to test a different
+version in disposable guests. The comparison records its SHA-256 digest.
+The touchpad samples include both the first report and the first report
+matching the direction of the current gesture.
+
+Run `python3 tests/automation/kitty_indexed.py` on the host to measure
+indexed image refresh costs with used and unused palette entries.
+See the [results](../../docs/kitty-terminal.ja.md) and
+[pinned archive and commands](../../docs/kitty-terminal-probes.ja.md).
+
 ## Ghostty comparison
 
 Prepare the [GUI guest](#comparing-terminals-in-the-background) first.

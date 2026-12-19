@@ -36,10 +36,13 @@ class TouchpadTest(unittest.TestCase):
             [(0, -4), (20_000_000, 4), (40_000_000, -12), (60_000_000, 12)],
             [(1_500_000, 64), (3_000_000, 64), (42_000_000, 65), (60_000_000, 65)],
         )
-        self.assertEqual(samples[0], dict(step=-4, reports=2, wrong_direction=0, first_ms=1.5))
-        self.assertEqual(samples[1], dict(step=4, reports=0, wrong_direction=0, first_ms=None))
+        self.assertEqual(samples[0], dict(step=-4, reports=2, wrong_direction=0, first_ms=1.5, first_correct_ms=1.5))
+        self.assertEqual(samples[1], dict(step=4, reports=0, wrong_direction=0, first_ms=None, first_correct_ms=None))
         self.assertEqual(samples[2]["wrong_direction"], 1)
-        self.assertEqual(samples[3], dict(step=12, reports=1, wrong_direction=0, first_ms=0))
+        self.assertIsNone(samples[2]["first_correct_ms"])
+        late = touchpad_samples([(0, 4)], [(1000000, 64), (5000000, 65)])[0]
+        self.assertEqual((late["first_ms"], late["first_correct_ms"]), (1, 5))
+        self.assertEqual(samples[3], dict(step=12, reports=1, wrong_direction=0, first_ms=0, first_correct_ms=0))
 
 
 class ScrollFramesTest(unittest.TestCase):

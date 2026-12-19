@@ -83,7 +83,13 @@ TOML
         exec alacritty -o window.padding.x=8 -o window.padding.y=8 -o font.offset.y=1 -o "font.normal.family='$font'" -o 'font.size=12.0' \
             -o "colors.primary.background='#000000'" -o "colors.primary.foreground='#ffffff'" -e "$cmd" ;;
     kitty)
-        exec kitty --config NONE -o linux_display_server=wayland -o "font_family=$font" -o font_size=12 -o hide_window_decorations=yes -o background=#000000 -o foreground=#ffffff "$cmd" ;;
+        if [[ -x "$HOME/kitty-build/bin/kitty" ]]; then
+            export PATH="$HOME/kitty-build/bin:$PATH"
+        fi
+        extra=()
+        # The VT audit sends Ctrl+Shift+/ which opens scrollback search.
+        if [[ -e audit-kitty ]]; then extra=(-o clear_all_shortcuts=yes); fi
+        exec kitty --config NONE "${extra[@]}" -o linux_display_server=wayland -o "font_family=$font" -o font_size=12 -o hide_window_decorations=yes -o background=#000000 -o foreground=#ffffff "$cmd" ;;
     ghostty)
         export GTK_IM_MODULE=fcitx
         exec ghostty --gtk-single-instance=false --window-decoration=false --font-family="$font" --font-size=12 --background=000000 --foreground=ffffff --shell-integration=none -e "$cmd" ;;

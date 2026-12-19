@@ -60,7 +60,16 @@ CASES = (
 )
 
 
+def kitty_command():
+    return "$HOME/kitty-build/bin/kitty" if os.getenv("BCON_COMPARE_KITTY_TXZ") else "kitty"
+
+
 def upload(g, term, result, warm):
+    if term == "kitty" and os.getenv("BCON_COMPARE_KITTY_TXZ"):
+        archive = Path(os.environ["BCON_COMPARE_KITTY_TXZ"]).read_bytes()
+        result["kitty_sha256"] = hashlib.sha256(archive).hexdigest()
+        g.shell("mkdir kitty-build && tar -xJf - -C kitty-build", archive)
+        del archive
     if term == "bcon" and os.getenv("BCON_FRAME_TIMING") == "1":
         g.shell("touch frame-timing")
         result["frame_timing"] = True
@@ -609,10 +618,13 @@ def touchpad_samples(starts, events):
     for i, (start, step) in enumerate(starts):
         end = starts[i + 1][0] if i + 1 < len(starts) else float("inf")
         reports = [(t, code) for t, code in events if start <= t < end]
+        expected = 64 if step < 0 else 65
+        first_correct = next((t for t, code in reports if code == expected), None)
         samples.append({
             "step": step,
+            "first_correct_ms": round((first_correct - start) / 1e6, 3) if first_correct is not None else None,
             "reports": len(reports),
-            "wrong_direction": sum(code != (64 if step < 0 else 65) for _, code in reports),
+            "wrong_direction": sum(code != expected for _, code in reports),
             "first_ms": round((reports[0][0] - start) / 1e6, 3) if reports else None,
         })
     return samples
@@ -953,7 +965,7 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                     "rio": "rio --version",
                     "foot": "foot --version",
                     "alacritty": "alacritty --version",
-                    "kitty": "kitty --version",
+                    "kitty": kitty_command() + " --version",
                     "ghostty": "ghostty +version",
                     "wezterm": "./squashfs-root/AppRun --version",
                 }[term]

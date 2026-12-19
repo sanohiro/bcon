@@ -107,8 +107,47 @@ def probe():
     return result
 
 
+def kitty_extensions():
+    """Exercise replies and cursor effects without reading clipboard or user data."""
+    for name, command in {
+        "rgb": "a=q,i=31,s=1,v=1,f=24;AAAA",
+        "place": "a=q,i=32,e=T,U=1,C=1,z=-1",
+        "frame": "a=q,i=33,e=f,r=1,X=1",
+        "compose": "a=q,i=34,e=c,C=1",
+        "indexed": "a=q,i=35,e=T,f=8,N=1",
+        "delete": "a=q,i=36,e=d,d=R",
+        "relative": "a=q,i=37,e=p,P=1,Q=2,H=-1,V=1",
+        "quiet": "a=q,i=38,s=1,v=1,f=24,q=2;AAAA",
+        "upload": "a=t,i=39,s=1,v=1,f=24;AAAA",
+        "show": "a=p,i=39,p=2,C=1",
+        "remove": "a=d,d=I,i=39",
+        "removed": "a=p,i=39",
+    }.items():
+        yield name, ESC + "_G" + command + ST
+    for name, data in {
+        "colors": "21;foreground=?;background=?;cursor=?;1=?",
+        "pointer": "22;?__current__", "pointer-shapes": "22;?pointer,wait",
+        "size": "66;w=3;abc", "scale": "66;s=2;A",
+        "narrow": "66;w=1;日", "wide": "66;w=2;A",
+        "fraction": "66;n=1:d=2:w=1;ab",
+    }.items():
+        yield name, CSI + "H" + ESC + "]" + data + ST + CSI + "6n"
+    yield "cursors", CSI + "> q"
+    for name in ("name", "version", "allow_hyperlinks", "font_size", "background", "foreground"):
+        yield name, ESC + "P+q" + ("kitty-query-" + name).encode().hex() + ST
+    for mode in (1, 2, 3, 4, 5):
+        yield f"underline-{mode}", f"{CSI}4:{mode}m{ESC}P$qm{ST}{CSI}0m"
+    yield "stack", (ESC + "]30001" + ST + ESC + "]11;#abcdef" + ST +
+                    ESC + "]30101" + ST + ESC + "]11;?" + ST + ESC + "]111" + ST)
+
+
 def worker():
     result = probe()
+    if Path("audit-kitty").exists():
+        for name, seq in kitty_extensions():
+            os.write(1, (seq + CSI + "5n").encode())
+            result["kitty/" + name] = receive(b"\033[0n")
+        os.write(1, RESET.encode())
     for flags in FLAGS:
         os.write(1, f"\033[>{flags}u".encode())
         try:
@@ -138,13 +177,15 @@ def worker():
     return result
 
 
-def guest_probe(directory, term):
+def guest_probe(directory, term, extensions=False):
     import compare
 
     path = directory / term
     path.mkdir()
     with compare.machine(path, base=compare.GUI, display=(1024, 768)) as g:
         info = {}
+        if extensions:
+            g.shell("touch audit-kitty")
         compare.upload(g, term, info, False)
         g.shell("cat >vt_audit.py", Path(__file__).read_bytes())
         compare.command(g, "vt-audit")
@@ -159,7 +200,9 @@ def guest_probe(directory, term):
         if "error" in data:
             raise RuntimeError(data["error"])
         result = data["value"]
-        result["version"] = g.shell("ghostty +version" if term == "ghostty" else "./bcon --version").splitlines()[0]
+        version = {"ghostty": "ghostty +version", "bcon": "./bcon --version",
+                   "kitty": compare.kitty_command() + " --version"}
+        result["version"] = g.shell(version[term]).splitlines()[0]
         (directory / (term + ".json")).write_text(json.dumps(result, indent=2, ensure_ascii=False))
         return result
 
@@ -167,6 +210,7 @@ def guest_probe(directory, term):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pty", type=Path, help="write VT results from a fresh, disposable terminal")
+    parser.add_argument("--reference", choices=["ghostty", "kitty"], default="ghostty")
     args = parser.parse_args()
     if args.pty:
         saved = termios.tcgetattr(0)
@@ -182,7 +226,7 @@ if __name__ == "__main__":
                        cwd=compare.ROOT, check=True)
         directory = Path(tempfile.mkdtemp(prefix="vt-audit-", dir=compare.CACHE))
         print(directory, flush=True)
-        a, b = [guest_probe(directory, term) for term in ("bcon", "ghostty")]
+        a, b = [guest_probe(directory, term, args.reference == "kitty") for term in ("bcon", args.reference)]
         print(f"{len(a) - 2} probes", a["version"], b["version"])
         for name in a:
             if a[name] != b[name]:
