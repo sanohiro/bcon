@@ -26,7 +26,7 @@ for i in range(16):
     if i >= 11:
         # Three disjoint edits cross both retired buffers. Then force GL
         # with transparent pixels at the bottom right and restore opacity.
-        x, y = (982, 493) if i >= 14 else (120 + (i - 11) * 25, 80 + (i - 11) * 9)
+        x, y = {11: (0, 0), 13: (170, 98)}.get(i, (982, 493))
         color = bytes([i, 210, 40, 0 if i == 14 else 255])
         data = base64.b64encode(color * 18 * 7).decode()
         display(f"\033_Ga=f,q=2,i=77,r=1,X=1,x={x},y={y},f=32,s=18,v=7;{data}\033\\")

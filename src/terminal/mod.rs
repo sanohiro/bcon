@@ -466,8 +466,11 @@ fn next_image_revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(crate) type UploadPatches = ([u32; 4], Option<[u32; 4]>);
+
 impl TerminalImage {
-    pub(crate) fn patch_since(&self, uploaded: Option<(u64, u32)>) -> Option<[u32; 4]> {
+    #[cfg(test)]
+    fn patch_since(&self, uploaded: Option<(u64, u32)>) -> Option<[u32; 4]> {
         self.upload_patches(uploaded, false).map(|(rect, _)| rect)
     }
 
@@ -475,7 +478,7 @@ impl TerminalImage {
         &self,
         uploaded: Option<(u64, u32)>,
         split: bool,
-    ) -> Option<([u32; 4], Option<[u32; 4]>)> {
+    ) -> Option<UploadPatches> {
         let patch = self.patch.as_ref()?;
         if patch.after != self.scanout_key() { return None; }
         if Some(patch.before) == uploaded { return Some((patch.rect, None)); }
@@ -492,7 +495,7 @@ impl TerminalImage {
         let width = (x + w).max(a + c) - left;
         let height = (y + h).max(b + d) - top;
         let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
-        // A second GLES call only paid off consistently for large gaps.
+        // Share the conservative GLES split threshold with scanout uploads.
         const MIN_SAVED_PIXELS: u64 = 512 * 1024 / 4;
         if split && area(width, height) >= area(w, h) + area(c, d) + MIN_SAVED_PIXELS {
             return Some((previous.rect, Some(patch.rect)));

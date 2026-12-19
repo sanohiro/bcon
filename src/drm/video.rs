@@ -83,7 +83,7 @@ impl Video {
         })
     }
 
-    pub fn upload(&mut self, rgba: &[u8], fresh: bool, patch: Option<[u32; 4]>) -> Result<bool> {
+    pub fn upload(&mut self, rgba: &[u8], fresh: bool, patch: Option<crate::terminal::UploadPatches>) -> Result<bool> {
         let r = self.region;
         let (x, y) = if r.layout == Layout::Above {
             (0, 0)
@@ -99,17 +99,16 @@ impl Video {
                 && start + (r.height as usize - 1) * self.stride + bytes <= self.pixels.len(),
             "bad image bounds"
         );
-        let [left, top, width, height] = patch.unwrap_or([0, 0, r.width, r.height]);
+        // Validate both rectangles before opening the DMA write interval.
+        let (first, second) = patch.unwrap_or(([0, 0, r.width, r.height], None));
+        let mut rects = std::iter::once(first).chain(second);
         ensure!(
-            width > 0 && height > 0 && width <= r.width && height <= r.height
-                && left <= r.width - width && top <= r.height - height
-                && (!fresh || patch.is_none()),
+            (!fresh || patch.is_none()) && rects.clone().all(|[left, top, width, height]| {
+                width > 0 && height > 0 && width <= r.width && height <= r.height
+                    && left <= r.width - width && top <= r.height - height
+            }),
             "bad image patch"
         );
-        let start = start + top as usize * self.stride + left as usize * 4;
-        let offset = top as usize * bytes + left as usize * 4;
-        let width = width as usize * 4;
-        let rgba = &rgba[offset..offset + (height as usize - 1) * bytes + width];
         sync(&self.dma, 2)?;
         if fresh {
             // Direct scanout is limited to a black canvas. Clear the
@@ -117,7 +116,13 @@ impl Video {
             self.pixels.fill(0);
         }
         let opaque = crate::latency::video(crate::latency::VideoStage::Upload, || {
-            copy_rows(&mut self.pixels[start..], self.stride, rgba, bytes, width)
+            rects.all(|[left, top, width, height]| {
+                let dst = start + top as usize * self.stride + left as usize * 4;
+                let offset = top as usize * bytes + left as usize * 4;
+                let width = width as usize * 4;
+                let src = &rgba[offset..offset + (height as usize - 1) * bytes + width];
+                copy_rows(&mut self.pixels[dst..], self.stride, src, bytes, width)
+            })
         });
         sync(&self.dma, 2 | 4)?;
         if opaque {

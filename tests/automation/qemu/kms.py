@@ -148,7 +148,7 @@ def live_terminal(guest, directory):
                 pair.append(current)
             if i in (12, 13) and current != pair[i % 2]:
                 raise AssertionError(f"frame {i} did not reuse retired buffer")
-            x, y = (982, 493) if i >= 14 else (120 + (i - 11) * 25, 80 + (i - 11) * 9)
+            x, y = {11: (0, 0), 13: (170, 98)}.get(i, (982, 493))
             expected.paste((0, 0, 0) if i == 14 else (i, 210, 40), (x, y, x + 18, y + 7))
             actual = read_layers(guest, current).crop((8, 108, 1008, 608))
             actual.save(directory / f"patch-{i}.png")

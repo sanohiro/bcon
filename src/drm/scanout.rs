@@ -217,7 +217,7 @@ impl Scanout {
         image: &crate::terminal::TerminalImage,
     ) -> Option<Video> {
         let patch = self.spare.as_ref().filter(|v| v.region == region)
-            .and_then(|v| image.patch_since(v.source));
+            .and_then(|v| image.upload_patches(v.source, true));
         self.prepare_pixels(device, config, region, image.current_frame_data(), patch, Some(image.scanout_key()))
     }
 
@@ -227,7 +227,7 @@ impl Scanout {
         config: &DisplayConfig,
         region: Region,
         pixels: &[u8],
-        patch: Option<[u32; 4]>,
+        patch: Option<crate::terminal::UploadPatches>,
         source: Option<(u64, u32)>,
     ) -> Option<Video> {
         if source.is_some() && self.transparent == source {
@@ -870,24 +870,33 @@ fn vkms_video_reuse() -> Result<()> {
         let next = scanout.prepare_pixels(&device, &config, region, &pixels, None, Some(old)).unwrap();
         assert_eq!(scanout.upload_attempts - attempts, 2);
         assert_eq!(next.source, Some(old));
-        // Compare the same retired allocation, including DMA synchronization
-        // and dirty notification. Only pixels inside the patch change.
+        // Compare the same retired allocation including DMA synchronization
+        // and dirty notification. Opposite corners span the entire buffer.
         let mut next = next;
-        let mut samples = [Vec::new(), Vec::new()];
-        for partial in [false, true, true, false] {
-            let patch = partial.then_some([32, 32, 64, 40]);
-            for _ in 0..8 {
-                pixels[(32 * region.width as usize + 32) * 4] ^= 255;
-                let start = Instant::now();
-                assert!(next.upload(&pixels, false, patch)?);
-                samples[partial as usize].push(start.elapsed().as_nanos());
+        let first = [0, 0, 64, 40];
+        let last = [region.width - 64, region.height - 40, 64, 40];
+        for second in [None, Some(last)] {
+            let mut samples = [Vec::new(), Vec::new()];
+            for partial in [false, true, true, false] {
+                let patch = partial.then_some((first, second));
+                for _ in 0..8 {
+                    pixels[0] ^= 255;
+                    if second.is_some() {
+                        let end = pixels.len() - 4;
+                        pixels[end] ^= 255;
+                    }
+                    let start = Instant::now();
+                    assert!(next.upload(&pixels, false, patch)?);
+                    samples[partial as usize].push(start.elapsed().as_nanos());
+                }
             }
+            let median = samples.map(|mut times| {
+                times.sort_unstable();
+                (times[7] + times[8]) as f64 / 2000.0
+            });
+            let label = if second.is_some() { "corners" } else { "patch" };
+            eprintln!("KMS {layout:?} {label} median us: full {}, partial {}", median[0], median[1]);
         }
-        let median = samples.map(|mut times| {
-            times.sort_unstable();
-            (times[7] + times[8]) as f64 / 2000.0
-        });
-        eprintln!("KMS {layout:?} patch median us: full {}, partial {}", median[0], median[1]);
         scanout.spare = Some(next);
         scanout.reject(region);
         assert!(!scanout.can_reuse_video(owner, region, key));
