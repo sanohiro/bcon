@@ -150,6 +150,7 @@ pub struct RawKeyEvent {
     /// Original keypad symbol, before normalizing for local shortcuts and IME.
     pub keypad: Option<u32>,
     pub mods_super: bool,
+    pub repeat_chord_changed: bool,
     pub alternate: Option<AlternateKeys>,
     pub keysym: u32,
     /// evdev keycode (no xkb offset)
@@ -170,6 +171,19 @@ pub struct RawKeyEvent {
     pub mods_ctrl: bool,
     /// Mod1/Alt active in the XKB effective state (honors xkb_options swaps)
     pub mods_alt: bool,
+}
+
+impl RawKeyEvent {
+    /// Configured bindings use Ctrl, Shift and Alt only. A repeat must
+    /// still match the original press, even though PTY text follows XKB.
+    pub fn matches_binding(&self, keys: &crate::config::ParsedKeybinds) -> bool {
+        !self.mods_super && !self.repeat_chord_changed
+            && keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, self.keycode, self.keysym)
+    }
+
+    fn chord(&self) -> (u32, bool, bool, bool, bool) {
+        (self.keysym, self.mods_ctrl, self.mods_shift, self.mods_alt, self.mods_super)
+    }
 }
 
 /// XKB-derived modifier state.
@@ -317,6 +331,7 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 /// Ctrl+A and then releasing Ctrl has to repeat "a", not the stale "\x01"
 /// computed at the initial press.
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
+    let pressed = event.chord();
     let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
     let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
     event.keypad = kitty_keypad(raw).map(|_| raw);
@@ -324,6 +339,7 @@ fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
+    event.repeat_chord_changed = pressed != event.chord();
 }
 
 // A diagonal two-finger drag often includes sideways drift. Keep intentional
@@ -767,7 +783,7 @@ impl EvdevKeyboard {
                         let mut raw_event = RawKeyEvent {
                             alternate: None,
                             keypad: kitty_keypad(sym.raw()).map(|_| sym.raw()),
-                            mods_super: false,
+                            mods_super: false, repeat_chord_changed: false,
                             time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
@@ -2153,7 +2169,7 @@ mod modifier_state_tests {
     fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
         let mut key = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false,
+            keypad: None, mods_super: false, repeat_chord_changed: false,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
@@ -2175,23 +2191,27 @@ mod modifier_state_tests {
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false,
+            keypad: None, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
-            keysym: 0,
+            keysym: keysyms::KEY_a,
             keycode: 30, // KEY_A
             xkb_state: 0,
             utf8: Default::default(),
             is_press: true,
             action: KeyAction::Repeat,
             mods_shift: false,
-            mods_ctrl: false,
+            mods_ctrl: true,
             mods_alt: false,
         };
         refresh_repeat(&mut event, &mods);
         assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("\x01", true));
 
+        let ctrl_a = crate::config::ParsedKeybinds::parse(&["ctrl+a".into()]);
+        let plain_a = crate::config::ParsedKeybinds::parse(&["a".into()]);
+        assert!(event.matches_binding(&ctrl_a));
         release(&mut mods, KEY_LEFTCTRL);
         refresh_repeat(&mut event, &mods);
+        assert!(!event.matches_binding(&plain_a));
         assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("a", false));
         assert_eq!(event.keysym, keysyms::KEY_a);
     }
@@ -2280,7 +2300,7 @@ mod modifier_state_tests {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false,
+            keypad: None, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,

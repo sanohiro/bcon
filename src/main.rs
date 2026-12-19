@@ -4025,7 +4025,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         toast_notifications.retain(|t| t.show_until != deadline);
                         needs_redraw = true;
                         if let InputEvent::Key(k) = &event {
-                            if k.action == input::KeyAction::Press && !k.mods_alt && Instant::now() < deadline {
+                            if k.action == input::KeyAction::Press && !k.mods_alt && !k.mods_super && Instant::now() < deadline {
                                 swap_direction = match k.keysym {
                                     keysyms::KEY_Escape => { evdev_kb.cancel_repeat(); continue; }
                                     keysyms::KEY_Left => Some(pane::NavDirection::Left),
@@ -4042,7 +4042,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     use input::evdev::InputEvent;
                     match &event {
                         InputEvent::Key(k) if !k.is_press || input::is_modifier_keysym(k.keysym)
-                            || bindings.paste.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                            || k.matches_binding(&bindings.paste) => {}
                         InputEvent::Mouse(input::MouseEvent::ButtonRelease { .. }
                             | input::MouseEvent::Move { .. }
                             | input::MouseEvent::ButtonPress { button: input::MouseButton::Middle, .. }) => {}
@@ -4203,11 +4203,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let shift = raw.mods_shift;
 
                     let ctrl = raw.mods_ctrl;
-                    let alt = raw.mods_alt;
                     let keysym = raw.keysym;
 
-                    let previous = bindings.previous_prompt.matches(ctrl, shift, alt, raw.keycode, keysym);
-                    if previous || bindings.next_prompt.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let previous = raw.matches_binding(&bindings.previous_prompt);
+                    if previous || raw.matches_binding(&bindings.next_prompt) {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
                             term.scroll_offset = offset;
@@ -4218,27 +4217,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     // Scroll up (configurable)
-                    if bindings.scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.scroll_up) {
                         term.scroll_back((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
                     // Scroll down (configurable)
-                    if bindings.scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.scroll_down) {
                         term.scroll_forward((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
 
                     // Copy (configurable)
-                    if bindings.copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.copy) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         term.copy_selection();
                         needs_redraw = true;
                         continue;
                     }
 
-                    if bindings.copy_url.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.copy_url) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let urls = term.visible_urls();
                         if !urls.is_empty() {
@@ -4247,13 +4246,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue;
                     }
-                    if bindings.copy_path.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.copy_path) {
                         if raw.action == input::KeyAction::Press && !term.copy_path() {
                             term.grid.bell_triggered = true;
                         }
                         continue;
                     }
-                    if bindings.copy_last_output.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.copy_last_output) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if let Some(text) = term.last_output_text() {
                             term.set_clipboard(&text);
@@ -4262,8 +4261,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Paste (configurable)
-                    let single_line = bindings.paste_single_line.matches(ctrl, shift, alt, raw.keycode, keysym);
-                    if single_line || bindings.paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let single_line = raw.matches_binding(&bindings.paste_single_line);
+                    if single_line || raw.matches_binding(&bindings.paste) {
                         if raw.action == input::KeyAction::Press {
                             needs_redraw |= paste(term, single_line, &mut pending_paste, &mut toast_notifications);
                         }
@@ -4271,7 +4270,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Screenshot (configurable)
-                    if bindings.screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.screenshot) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         // Set screenshot flag (execute after rendering)
                         screenshot_request = Some(current_active_pid);
@@ -4280,7 +4279,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Reset terminal modes (configurable)
-                    if bindings.reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.reset_terminal) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         term.reset_enhanced_modes();
                         info!("Terminal modes reset by user");
@@ -4289,7 +4288,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Notification mute toggle
-                    if bindings.notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.notification_mute) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         notification_muted = !notification_muted;
                         info!(
@@ -4306,7 +4305,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Notification panel toggle (configurable)
                     // Modal overlay — opens even during copy mode (higher z-order)
-                    if bindings.notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.notification_panel) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         pointer.cancel(term);
                         evdev_kb.cancel_gesture();
@@ -4389,7 +4388,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
-                    if bindings.split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.split_right) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4412,7 +4411,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.split_down) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4435,7 +4434,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.close_pane) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         if !tab_mgr.close_active_pane(available_rect) {
@@ -4453,7 +4452,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if can_swap && bindings.swap_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if can_swap && raw.matches_binding(&bindings.swap_pane) {
                         if raw.action != input::KeyAction::Press { continue; }
                         evdev_kb.cancel_repeat();
                         let deadline = Instant::now() + Duration::from_secs(4);
@@ -4469,7 +4468,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     if let Some(direction) = swap_direction.or_else(|| {
-                        bindings.swap.iter().find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
+                        bindings.swap.iter().find(|(_, keys)| raw.matches_binding(keys))
                             .map(|(direction, _)| *direction)
                     }) {
                         if raw.action != input::KeyAction::Press { continue; }
@@ -4484,14 +4483,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue 'main_loop;
                     }
-                    let matches = |keys: &config::ParsedKeybinds| keys.matches(ctrl, shift, alt, raw.keycode, keysym);
                     let navigation = [
                         (&bindings.pane_left, pane::NavDirection::Left),
                         (&bindings.pane_right, pane::NavDirection::Right),
                         (&bindings.pane_up, pane::NavDirection::Up),
                         (&bindings.pane_down, pane::NavDirection::Down),
                     ];
-                    if let Some((_, direction)) = navigation.into_iter().find(|(keys, _)| matches(keys)) {
+                    if let Some((_, direction)) = navigation.into_iter().find(|(keys, _)| raw.matches_binding(keys)) {
                         let _ = term;
                         if tab_mgr.active_tab_mut().navigate(direction, available_rect) {
                             if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
@@ -4506,7 +4504,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         (&bindings.resize_up, -0.05, pane::Direction::Vertical),
                         (&bindings.resize_down, 0.05, pane::Direction::Vertical),
                     ];
-                    if let Some((_, delta, direction)) = resize.into_iter().find(|(keys, ..)| matches(keys)) {
+                    if let Some((_, delta, direction)) = resize.into_iter().find(|(keys, ..)| raw.matches_binding(keys)) {
                         let _ = term;
                         if tab_mgr.active_tab_mut().resize_active(delta, direction, available_rect, cell_w, cell_h) {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -4517,7 +4515,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue 'main_loop;
                     }
-                    if bindings.zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.zoom_pane) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let _ = term;
                         if !tab_mgr.active_tab_mut().toggle_zoom() { continue 'main_loop; }
@@ -4536,7 +4534,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.new_tab) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4558,7 +4556,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.close_tab) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         let tab = tab_mgr.active_tab();
@@ -4603,18 +4601,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if bindings.toggle_last_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.toggle_last_tab) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         needs_redraw |= tab_mgr.toggle_last_tab();
                         continue 'main_loop;
                     }
-                    if bindings.next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.next_tab) {
                         let _ = term;
                         needs_redraw |= tab_mgr.next_tab();
                         continue 'main_loop;
                     }
-                    if bindings.prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.prev_tab) {
                         let _ = term;
                         needs_redraw |= tab_mgr.prev_tab();
                         continue 'main_loop;
@@ -4622,7 +4620,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Copy mode start (configurable)
                     // Pane bindings take priority (Vim uses Ctrl+Shift+J for down).
-                    if bindings.ime_toggle.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.ime_toggle) {
                         if raw.action == input::KeyAction::Press {
                             cfg.terminal.ime = !cfg.terminal.ime;
                             needs_redraw = true;
@@ -4630,7 +4628,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue;
                     }
-                    if bindings.copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.copy_mode) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if term.copy_mode.is_none() {
                             term.enter_copy_mode();
@@ -4715,7 +4713,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Search mode start (configurable)
-                    if bindings.search.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if raw.matches_binding(&bindings.search) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if term.search.is_none() {
                             term.start_search();
@@ -4747,11 +4745,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Font size increase (configurable)
                     // Font size change (increase / decrease / reset)
-                    let font_size_change = if bindings.font_increase.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let font_size_change = if raw.matches_binding(&bindings.font_increase) {
                         Some(font_size_delta + 2)
-                    } else if bindings.font_decrease.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    } else if raw.matches_binding(&bindings.font_decrease) {
                         Some(font_size_delta - 2)
-                    } else if bindings.font_reset.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    } else if raw.matches_binding(&bindings.font_reset) {
                         Some(0)
                     } else {
                         None
@@ -4795,7 +4793,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             (&bindings.select_end, SelectionMove::End),
                         ]
                         .into_iter()
-                        .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
+                        .find(|(kb, _)| raw.matches_binding(kb))
                         .map(|(_, movement)| movement)
                     };
 

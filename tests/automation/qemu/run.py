@@ -453,8 +453,11 @@ class Guest:
             expected = "bcon"
         elif name == "kitty-pad":
             self.words(name, "keypad")
-            self.keys("q meta_r+a kp_enter")
+            # Ctrl+0 alone resets the font. Super+Ctrl+0 belongs to the PTY.
+            self.keys("q meta_r+a meta_r+ctrl+0 kp_enter")
             expected = ("\x1b[57450;9u\x1b[97;9u\x1b[97;9:3u\x1b[57450;1:3u"
+                        "\x1b[57450;9u\x1b[57442;13u\x1b[48;13u\x1b[48;13:3u"
+                        "\x1b[57442;9:3u\x1b[57450;1:3u"
                         "\x1b[57414u\x1b[57414;1:3u\x1b[13u")
         elif name in ("paste-bytes", "paste-confirm"):
             self.words(name, "Plain")

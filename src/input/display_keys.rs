@@ -53,13 +53,7 @@ impl DisplayKeys {
             return false;
         }
         for (action, binding) in &self.bindings {
-            if binding.matches(
-                key.mods_ctrl,
-                key.mods_shift,
-                key.mods_alt,
-                key.keycode,
-                key.keysym,
-            ) {
+            if key.matches_binding(binding) {
                 if self.captured.is_empty() {
                     self.hold = Some((now + Duration::from_secs(2), *action));
                 }
@@ -89,7 +83,7 @@ mod tests {
     fn key(keycode: u32, action: KeyAction) -> RawKeyEvent {
         RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false,
+            keypad: None, mods_super: false, repeat_chord_changed: false,
             keycode,
             action,
             time_usec: 0,
@@ -140,6 +134,10 @@ mod tests {
             assert_eq!(keys.deadline(), None);
             keys.reset();
         }
+        let mut extra = key(31, KeyAction::Press);
+        extra.mods_super = true;
+        assert!(!keys.event(&extra, t));
+        assert_eq!(keys.deadline(), None);
         for mask in 0..7 {
             let mut k = key(31, KeyAction::Press);
             k.mods_alt = mask & 1 != 0;
