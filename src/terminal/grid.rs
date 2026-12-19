@@ -785,6 +785,28 @@ impl Row {
         }))[byte as usize])
     }
 
+    /// Resize without reflow. Extend only plain background padding, never
+    /// the attributes or link of the last printed character.
+    fn resize_columns(&mut self, cols: usize) {
+        if self.cells.get().is_none() && self.spans.last().is_none_or(|s| s.end() <= cols) {
+            if let Some(Span::Styled { end, pen, .. }) = self.spans.last_mut() {
+                if *end == self.ascii.len() && self.ascii.last() == Some(&b' ')
+                    && *pen == (Pen { bg: pen.bg, ..Pen::default() })
+                {
+                    *end = cols;
+                }
+            }
+            self.ascii.resize(cols, b' ');
+        } else {
+            // Cutting a span requires materializing the original row.
+            let fill = trailing_fill(self).cloned().unwrap_or_default();
+            self.resize(cols, fill);
+            if let Some(last) = self.last_mut().filter(|c| c.width == 2) {
+                *last = Cell::empty();
+            }
+        }
+    }
+
     fn blank(cols: usize) -> Self {
         Self { ascii: vec![b' '; cols], ..Self::default() }
     }
@@ -4569,15 +4591,7 @@ impl Grid {
             }
             self.cells.resize_with(new_rows, Row::default);
             for row in &mut self.cells {
-                // A cut through a span needs the original dense representation.
-                if row.cells.get().is_none() && row.spans.last().is_none_or(|s| s.end() <= new_cols) {
-                    row.ascii.resize(new_cols, b' ');
-                } else {
-                    row.resize(new_cols, Cell::default());
-                    if let Some(last) = row.last_mut().filter(|c| c.width == 2) {
-                        *last = Cell::empty();
-                    }
-                }
+                row.resize_columns(new_cols);
             }
             self.cols = new_cols;
             self.rows = new_rows;
@@ -4663,11 +4677,7 @@ impl Grid {
             })
         {
             for row in self.scrollback.iter_mut().chain(&mut self.cells) {
-                if let Some(cells) = row.cells.get_mut() {
-                    cells.resize_with(new_cols, Cell::default);
-                } else {
-                    row.ascii.resize(new_cols, b' ');
-                }
+                row.resize_columns(new_cols);
             }
             self.cols = new_cols;
             return false;
@@ -4990,12 +5000,18 @@ impl LogicalLine {
 /// Re-wrap a logical line's cells to fit within `new_cols` columns.
 /// Returns a Vec of rows, each row is a Vec<Cell> of exactly `new_cols` length.
 fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
-    // Trim trailing empty cells from the logical line
-    let content_len = row_content_len(cells).max(anchor_end);
+    // A uniform background-only suffix fills the remainder of the final
+    // row. It must not create extra rows when the pane gets narrower.
+    let fill = trailing_fill(cells);
+    let content_len = if let Some(fill) = fill {
+        cells.iter().rposition(|c| c != fill).map_or(0, |i| i + 1)
+    } else {
+        row_content_len(cells)
+    }.max(anchor_end);
 
     if content_len == 0 {
         // Empty line -> single empty row
-        return (vec![vec![Cell::default(); new_cols]], vec![0]);
+        return (vec![vec![fill.cloned().unwrap_or_default(); new_cols]], vec![0]);
     }
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
@@ -5060,9 +5076,15 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
         }
     }
 
-    // Push the last row
+    if let Some(fill) = fill {
+        current_row[col..].fill(fill.clone());
+    }
     rows.push(current_row);
     (rows, starts)
+}
+
+fn trailing_fill(cells: &[Cell]) -> Option<&Cell> {
+    cells.last().filter(|c| c.bg != Color::Default && **c == (Cell { bg: c.bg, ..Cell::default() }))
 }
 
 /// Count the number of meaningful (non-empty) cells from the start of a row.
@@ -5714,6 +5736,53 @@ mod tests {
         grid.put_char('X');
         assert_eq!(grid.cell(1, 3).ch(), 'h');
         assert_eq!(grid.cell(2, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn resize_keeps_erase_background_without_wrapping_blank_padding() {
+        for text in ["", "ab", "abcdefg", "日abcde"] {
+            let mut g = Grid::with_scrollback(10, 4, 20);
+            put_str(&mut g, text);
+            g.set_bg(Color::Indexed(4));
+            g.erase_in_line(0);
+            g.set_bg(Color::Default);
+            g.carriage_return();
+            g.linefeed();
+            put_str(&mut g, "next");
+            let original = g.screen_row(0).to_vec();
+            g.resize(5, 4);
+            let last = usize::from(text.len() > 5);
+            assert_eq!(g.scrollback_len(), 0);
+            assert!(!g.is_line_wrapped(last));
+            assert_eq!(g.cell(last, 4).bg, Color::Indexed(4));
+            assert_eq!(g.cell(last + 1, 0).ch(), 'n');
+            g.resize(10, 4);
+            assert_eq!(g.screen_row(0), original);
+            g.resize(14, 4);
+            assert_eq!(g.cell(0, 13).bg, Color::Indexed(4));
+        }
+    }
+
+    #[test]
+    fn resize_extends_background_on_alternate_screen_and_compact_history() {
+        let mut g = Grid::with_scrollback(8, 2, 20);
+        g.set_bg(Color::Indexed(5));
+        g.erase_in_line(0);
+        g.scroll_up(1);
+        g.resize(6, 2);
+        assert!(g.history_is_compact(0));
+        g.resize(12, 2);
+        assert!(g.history_is_compact(0));
+        assert_eq!(g.history_cell(0, 11).unwrap().bg, Color::Indexed(5));
+        g.enter_alternate_screen();
+        g.set_bg(Color::Indexed(6));
+        g.erase_in_line(0);
+        g.resize(16, 2);
+        assert_eq!(g.cell(0, 15).bg, Color::Indexed(6));
+        g.cursor_col = 15;
+        g.put_char('a');
+        g.resize(17, 2);
+        assert_eq!(g.cell(0, 16).bg, Color::Default);
     }
 
     #[test]
