@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, RawFd};
 
 use drm::control::connector;
 
@@ -21,11 +21,13 @@ pub enum HotplugEvent {
 /// udev-based hotplug monitor for DRM devices
 pub struct HotplugMonitor {
     socket: udev::MonitorSocket,
+    card: Option<libc::dev_t>,
 }
 
 impl HotplugMonitor {
     /// Create a new hotplug monitor for DRM subsystem
-    pub fn new() -> Result<Self> {
+    pub fn new(device: &super::Device) -> Result<Self> {
+        let card = nix::sys::stat::fstat(device.as_fd().as_raw_fd()).ok().map(|s| s.st_rdev);
         let socket = udev::MonitorBuilder::new()
             .context("Failed to create udev monitor builder")?
             .match_subsystem("drm")
@@ -34,7 +36,7 @@ impl HotplugMonitor {
             .context("Failed to start udev monitor")?;
 
         info!("DRM hotplug monitor initialized");
-        Ok(Self { socket })
+        Ok(Self { socket, card })
     }
 
     /// Get the raw file descriptor for polling
@@ -46,17 +48,38 @@ impl HotplugMonitor {
     ///
     /// Returns Some(HotplugEvent) if a hotplug event occurred.
     pub fn poll(&mut self) -> Option<HotplugEvent> {
-        // Iterate over available events (non-blocking due to MonitorSocket)
-        for event in self.socket.iter() {
-            // Some drivers report a connector change without HOTPLUG=1.
-            // Reprobe, but let the actual connector state decide whether to switch.
-            if event.action().is_some_and(|a| a == "change") {
-                debug!("DRM change: {:?}", event.devpath().to_string_lossy());
-                return Some(HotplugEvent::ConnectorChanged);
-            }
-        }
-        None
+        // Some drivers omit HOTPLUG=1 or the device number on connectors.
+        // An unknown origin still requires a fresh snapshot.
+        let events = self.socket.iter().map(|event| {
+            (event.action().is_some_and(|a| a == "change"), event.devnum())
+        });
+        let changes = pending_changes(self.card, events);
+        if changes == 0 { return None; }
+        debug!("Reprobing connectors after {changes} DRM changes");
+        Some(HotplugEvent::ConnectorChanged)
     }
+}
+
+// A probe reads the current state of every connector on this card, so only
+// one probe is needed for a queued burst. Bound work before returning to input.
+fn pending_changes(card: Option<libc::dev_t>, events: impl Iterator<Item = (bool, Option<libc::dev_t>)>) -> usize {
+    events.take(64).filter(|&(change, origin)| {
+        change && card.zip(origin).is_none_or(|(active, source)| active == source)
+    }).count()
+}
+
+#[test]
+fn drm_changes_share_a_probe_but_do_not_starve_input_or_cross_cards() {
+    let active = Some(1);
+    let other = Some(2);
+    assert_eq!(pending_changes(active, [(false, active), (true, other)].into_iter()), 0);
+    assert_eq!(pending_changes(None, [(true, other)].into_iter()), 1);
+    let mut batch = [(true, active), (true, other), (true, None), (true, active)].into_iter();
+    assert_eq!(pending_changes(active, &mut batch), 3);
+    assert_eq!(pending_changes(active, batch), 0);
+    let mut flood = std::iter::repeat_n((true, active), 65);
+    assert_eq!(pending_changes(active, &mut flood), 64);
+    assert_eq!(pending_changes(active, flood), 1);
 }
 
 /// Snapshot of connector state for comparison

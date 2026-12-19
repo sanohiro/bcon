@@ -2056,7 +2056,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Initialize DRM hotplug monitor (Linux only)
     #[cfg(target_os = "linux")]
-    let mut hotplug_monitor = match drm::HotplugMonitor::new() {
+    let mut hotplug_monitor = match drm::HotplugMonitor::new(&drm_device) {
         Ok(m) => Some(m),
         Err(e) => {
             info!("Hotplug monitor unavailable: {}", e);
