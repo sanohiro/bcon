@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "kitty-keys", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -443,6 +443,10 @@ class Guest:
             for key in "bcon":
                 self.key(key)
             expected = "bcon"
+        elif name == "kitty-keys":
+            self.words(name, "alternate")
+            self.keys("shift+a shift+3")
+            expected = "\x1b[97:65;2u\x1b[51:35;2u"
         elif name == "events":
             self.words(name, "events")
             self.keys("ctrl+shift+n")
@@ -722,6 +726,7 @@ class Guest:
             self.compose(name, (18, 0))
             self.key("ret")
             self.expect(name+"-echo", lambda im: self.font.find(im, "日本語", [1]) == (0, 1))
+            self.keys("ctrl+shift+o")
             for key in "false":
                 self.key(key)
             self.key("ret")
@@ -739,6 +744,9 @@ class Guest:
                     key = "spc"
                 self.key(key)
             self.key("ret")
+            self.shell(f"timeout 5 sh -c 'until test -e {name}.paste; do sleep .1; done'")
+            self.key("ctrl", "shift", "v")
+            expected = "日本語"
         elif name == "tmux-panes":
             self.words(name, "west", "east")
             self.keys("ctrl+b left a b c")

@@ -58,6 +58,16 @@ bcon compares its own bindings at startup, on reload and in both commands. It re
 
 When a watched file changes, a brief notice reports success, warnings or failure. On error bcon keeps the previous settings. Run `bcon --check-config` with the same configuration for details. Shortcuts update immediately on a successful reload. Display profile changes require a restart.
 
+## Copy the last command output
+
+Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
+
+The shell must emit OSC 133 C before output and D at completion. The action copies text between these marks from the current pane, joining soft wraps and preserving line breaks. The clipboard stays unchanged for an empty or incomplete range, on the alternate screen, or if the start has left scrollback. The action reads the retained cells, so later edits within the range can change what gets copied. Starting a new command replaces the previous marks.
+
+## Keyboard reports to applications
+
+Applications can request alternate keys with flag 4 of the Kitty Keyboard Protocol. For keys already reported as CSI u, bcon can include the shifted symbol and the corresponding physical US-layout key. This requires no shortcut configuration. Flag 4 alone keeps ordinary text input unchanged.
+
 ## Japanese input
 
 [Set up Fcitx5](installation.md#japanese-input) and set `ime = true` under `[terminal]`. The `jp` preset already enables it.
@@ -78,6 +88,7 @@ render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 # Optional OSC 133 prompt navigation, unbound by default
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
+# copy_last_output = "ctrl+shift+o"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]

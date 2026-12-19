@@ -1147,6 +1147,67 @@ fn new_term_setup(
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
 }
 
+// Both startup and live reload build a complete binding set before installing it.
+macro_rules! bindings {
+    ($($action:ident),* $(,)?) => {
+        struct Bindings {
+            $($action: config::ParsedKeybinds,)*
+            swap: [(pane::NavDirection, config::ParsedKeybinds); 4],
+        }
+
+        impl Bindings {
+            fn new(keys: &config::KeybindConfig) -> Self {
+                use config::ParsedKeybinds;
+                use pane::NavDirection::*;
+                // Exhaustive so new config actions cannot be silently omitted.
+                // DisplayKeys handles hold durations and pending releases.
+                let config::KeybindConfig {
+                    $($action,)*
+                    swap_left, swap_right, swap_up, swap_down,
+                    display_next: _, display_restore: _, display_safe: _,
+                } = keys;
+                Self {
+                    $($action: ParsedKeybinds::parse($action),)*
+                    swap: [
+                        (Left, ParsedKeybinds::parse(swap_left)),
+                        (Right, ParsedKeybinds::parse(swap_right)),
+                        (Up, ParsedKeybinds::parse(swap_up)),
+                        (Down, ParsedKeybinds::parse(swap_down)),
+                    ],
+                }
+            }
+        }
+    };
+}
+
+bindings! {
+    copy, copy_last_output, paste, screenshot, search,
+    copy_mode, font_increase, font_decrease, font_reset, previous_prompt,
+    next_prompt, scroll_up, scroll_down, select_left, select_right,
+    select_up, select_down, select_home, select_end, reset_terminal,
+    ime_toggle, notification_panel, notification_mute, split_right, split_down,
+    close_pane, swap_pane, pane_left, pane_right, pane_up,
+    pane_down, resize_left, resize_right, resize_up, resize_down,
+    zoom_pane, new_tab, close_tab, next_tab, prev_tab,
+}
+
+#[test]
+fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
+    for mut keys in [
+        config::KeybindConfig::default(),
+        config::KeybindConfig::vim_preset(),
+        config::KeybindConfig::emacs_preset(),
+    ] {
+        assert!(Bindings::new(&keys).copy_last_output.bindings.is_empty());
+        keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
+        keys.copy.clear();
+        let bindings = Bindings::new(&keys);
+        assert!(bindings.copy.bindings.is_empty());
+        assert!(bindings.copy_last_output.matches(true, true, false, 24, b'o' as u32));
+        assert!(bindings.copy_last_output.matches(false, false, true, 21, b'y' as u32));
+    }
+}
+
 fn write_key(
     term: &mut terminal::Terminal,
     keysym: u32,
@@ -1155,12 +1216,14 @@ fn write_key(
     alt: bool,
     shift: bool,
     action: input::KeyAction,
+    alternate: Option<input::evdev::AlternateKeys>,
 ) {
     let config = input::KeyboardConfig {
         application_cursor_keys: term.grid.modes.application_cursor_keys,
         modify_other_keys: term.grid.keyboard.modify_other_keys,
         kitty_flags: term.grid.keyboard.kitty_flags,
         key_action: action,
+        alternate,
     };
     let bytes = input::keysym_to_bytes_with_mods(
         xkbcommon::xkb::Keysym::new(keysym),
@@ -1183,7 +1246,7 @@ fn write_key(
 fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
     let mut query_edited = false;
     if let Some(ref mut search) = term.search {
-        let has_matches = !search.matches.is_empty();
+        let submitted = search.submitted;
 
         match keysym {
             // Escape: End search
@@ -1222,14 +1285,9 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             }
             // n / N: Move between matches (only after search executed)
             xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
-                if has_matches =>
+                if submitted =>
             {
-                if shift {
-                    search.prev_match();
-                } else {
-                    search.next_match();
-                }
-                term.scroll_to_current_match();
+                term.navigate_search(shift);
             }
             // Normal character: Add to query
             _ => {
@@ -1258,7 +1316,7 @@ fn dispatch_key(
     if let Some(ime) = ime {
         if !ime.send_key(raw) { return false; }
     } else {
-        write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+        write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
     }
     if paste_key { term.note_paste_key(); }
     true
@@ -1275,7 +1333,7 @@ fn reset_pane_ime(term: &mut terminal::Terminal, state: &mut input::ime::PaneIme
     if let Some(client) = &state.client {
         for event in client.poll_events() {
             if let input::ime::ImeEvent::UnhandledKey(raw) = event {
-                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
             }
         }
     }
@@ -1358,7 +1416,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 }
             }
             input::ime::ImeEvent::UnhandledKey(raw) => {
-                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action);
+                write_key(term, raw.keysym, &raw.utf8, raw.mods_ctrl, raw.mods_alt, raw.mods_shift, raw.action, raw.alternate);
             }
             input::ime::ImeEvent::ForwardKey { keysym, state, is_release } => {
                 let utf8 = xkbcommon::xkb::keysym_to_utf8(xkbcommon::xkb::Keysym::new(keysym));
@@ -1372,7 +1430,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 }
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
-                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action);
+                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None);
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(
@@ -1705,53 +1763,7 @@ fn main() -> Result<()> {
     }
 
     // Parse keybinds (multiple keys per action supported)
-    let mut kb_copy = config::ParsedKeybinds::parse(&cfg.keybinds.copy);
-    let mut kb_paste = config::ParsedKeybinds::parse(&cfg.keybinds.paste);
-    let mut kb_screenshot = config::ParsedKeybinds::parse(&cfg.keybinds.screenshot);
-    let mut kb_search = config::ParsedKeybinds::parse(&cfg.keybinds.search);
-    let mut kb_copy_mode = config::ParsedKeybinds::parse(&cfg.keybinds.copy_mode);
-    let mut kb_font_increase = config::ParsedKeybinds::parse(&cfg.keybinds.font_increase);
-    let mut kb_font_decrease = config::ParsedKeybinds::parse(&cfg.keybinds.font_decrease);
-    let mut kb_font_reset = config::ParsedKeybinds::parse(&cfg.keybinds.font_reset);
-    let mut kb_previous_prompt = config::ParsedKeybinds::parse(&cfg.keybinds.previous_prompt);
-    let mut kb_next_prompt = config::ParsedKeybinds::parse(&cfg.keybinds.next_prompt);
-    let mut kb_scroll_up = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_up);
-    let mut kb_scroll_down = config::ParsedKeybinds::parse(&cfg.keybinds.scroll_down);
-    let mut kb_select_left = config::ParsedKeybinds::parse(&cfg.keybinds.select_left);
-    let mut kb_select_right = config::ParsedKeybinds::parse(&cfg.keybinds.select_right);
-    let mut kb_select_up = config::ParsedKeybinds::parse(&cfg.keybinds.select_up);
-    let mut kb_select_down = config::ParsedKeybinds::parse(&cfg.keybinds.select_down);
-    let mut kb_select_home = config::ParsedKeybinds::parse(&cfg.keybinds.select_home);
-    let mut kb_select_end = config::ParsedKeybinds::parse(&cfg.keybinds.select_end);
-    let mut kb_reset_terminal = config::ParsedKeybinds::parse(&cfg.keybinds.reset_terminal);
-    let mut kb_ime_toggle = config::ParsedKeybinds::parse(&cfg.keybinds.ime_toggle);
-    let mut kb_notification_panel = config::ParsedKeybinds::parse(&cfg.keybinds.notification_panel);
-    let mut kb_notification_mute = config::ParsedKeybinds::parse(&cfg.keybinds.notification_mute);
-    // Pane/tab keybinds
-    let mut kb_split_right = config::ParsedKeybinds::parse(&cfg.keybinds.split_right);
-    let mut kb_split_down = config::ParsedKeybinds::parse(&cfg.keybinds.split_down);
-    let mut kb_close_pane = config::ParsedKeybinds::parse(&cfg.keybinds.close_pane);
-    let swap_keys = |keys: &config::KeybindConfig| [
-        (pane::NavDirection::Left, config::ParsedKeybinds::parse(&keys.swap_left)),
-        (pane::NavDirection::Right, config::ParsedKeybinds::parse(&keys.swap_right)),
-        (pane::NavDirection::Up, config::ParsedKeybinds::parse(&keys.swap_up)),
-        (pane::NavDirection::Down, config::ParsedKeybinds::parse(&keys.swap_down)),
-    ];
-    let mut kb_swap_pane = config::ParsedKeybinds::parse(&cfg.keybinds.swap_pane);
-    let mut kb_swap = swap_keys(&cfg.keybinds);
-    let mut kb_pane_left = config::ParsedKeybinds::parse(&cfg.keybinds.pane_left);
-    let mut kb_pane_right = config::ParsedKeybinds::parse(&cfg.keybinds.pane_right);
-    let mut kb_pane_up = config::ParsedKeybinds::parse(&cfg.keybinds.pane_up);
-    let mut kb_pane_down = config::ParsedKeybinds::parse(&cfg.keybinds.pane_down);
-    let mut kb_resize_left = config::ParsedKeybinds::parse(&cfg.keybinds.resize_left);
-    let mut kb_resize_right = config::ParsedKeybinds::parse(&cfg.keybinds.resize_right);
-    let mut kb_resize_up = config::ParsedKeybinds::parse(&cfg.keybinds.resize_up);
-    let mut kb_resize_down = config::ParsedKeybinds::parse(&cfg.keybinds.resize_down);
-    let mut kb_zoom_pane = config::ParsedKeybinds::parse(&cfg.keybinds.zoom_pane);
-    let mut kb_new_tab = config::ParsedKeybinds::parse(&cfg.keybinds.new_tab);
-    let mut kb_close_tab = config::ParsedKeybinds::parse(&cfg.keybinds.close_tab);
-    let mut kb_next_tab = config::ParsedKeybinds::parse(&cfg.keybinds.next_tab);
-    let mut kb_prev_tab = config::ParsedKeybinds::parse(&cfg.keybinds.prev_tab);
+    let mut bindings = Bindings::new(&cfg.keybinds);
 
     // Shaper test mode: log font shaping results
     let test_shaper = args.iter().any(|a| a == "--test-shaper");
@@ -3400,53 +3412,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue 'main_loop;
                 };
 
-                // Re-parse keybinds
-                kb_copy = config::ParsedKeybinds::parse(&new_cfg.keybinds.copy);
-                kb_paste = config::ParsedKeybinds::parse(&new_cfg.keybinds.paste);
+                bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
                 }
-                kb_screenshot = config::ParsedKeybinds::parse(&new_cfg.keybinds.screenshot);
-                kb_search = config::ParsedKeybinds::parse(&new_cfg.keybinds.search);
-                kb_copy_mode = config::ParsedKeybinds::parse(&new_cfg.keybinds.copy_mode);
-                kb_font_increase = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_increase);
-                kb_font_decrease = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_decrease);
-                kb_font_reset = config::ParsedKeybinds::parse(&new_cfg.keybinds.font_reset);
-                kb_previous_prompt = config::ParsedKeybinds::parse(&new_cfg.keybinds.previous_prompt);
-                kb_next_prompt = config::ParsedKeybinds::parse(&new_cfg.keybinds.next_prompt);
-                kb_scroll_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_up);
-                kb_scroll_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.scroll_down);
-                kb_select_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_left);
-                kb_select_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_right);
-                kb_select_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_up);
-                kb_select_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_down);
-                kb_select_home = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_home);
-                kb_select_end = config::ParsedKeybinds::parse(&new_cfg.keybinds.select_end);
-                kb_reset_terminal = config::ParsedKeybinds::parse(&new_cfg.keybinds.reset_terminal);
-                kb_ime_toggle = config::ParsedKeybinds::parse(&new_cfg.keybinds.ime_toggle);
-                kb_notification_panel =
-                    config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_panel);
-                kb_notification_mute =
-                    config::ParsedKeybinds::parse(&new_cfg.keybinds.notification_mute);
-                // Pane/tab keybinds
-                kb_split_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_right);
-                kb_split_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_down);
-                kb_close_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_pane);
-                kb_swap_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.swap_pane);
-                kb_swap = swap_keys(&new_cfg.keybinds);
-                kb_pane_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_left);
-                kb_pane_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_right);
-                kb_pane_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_up);
-                kb_pane_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_down);
-                kb_resize_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.resize_left);
-                kb_resize_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.resize_right);
-                kb_resize_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.resize_up);
-                kb_resize_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.resize_down);
-                kb_zoom_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.zoom_pane);
-                kb_new_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.new_tab);
-                kb_close_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_tab);
-                kb_next_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.next_tab);
-                kb_prev_tab = config::ParsedKeybinds::parse(&new_cfg.keybinds.prev_tab);
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
                         pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
@@ -3988,7 +3957,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if k.keycode == close.key { close.released = true; }
                         }
                         InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
-                            || kb_close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                            || bindings.close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
                         _ => {
                             toast_notifications.retain(|t| t.show_until != close.deadline);
                             pending_close = None;
@@ -4099,8 +4068,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let alt = raw.mods_alt;
                     let keysym = raw.keysym;
 
-                    let previous = kb_previous_prompt.matches(ctrl, shift, alt, raw.keycode, keysym);
-                    if previous || kb_next_prompt.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let previous = bindings.previous_prompt.matches(ctrl, shift, alt, raw.keycode, keysym);
+                    if previous || bindings.next_prompt.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
                             term.scroll_offset = offset;
@@ -4111,34 +4080,41 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     // Scroll up (configurable)
-                    if kb_scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.scroll_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         term.scroll_back((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
                     // Scroll down (configurable)
-                    if kb_scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.scroll_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         term.scroll_forward((term.grid.rows() / 2).max(1));
                         needs_redraw = true;
                         continue;
                     }
 
                     // Copy (configurable)
-                    if kb_copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.copy.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         term.copy_selection();
                         needs_redraw = true;
                         continue;
                     }
 
+                    if bindings.copy_last_output.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if let Some(text) = term.last_output_text() {
+                            term.set_clipboard(&text);
+                        }
+                        continue;
+                    }
+
                     // Paste (configurable)
-                    if kb_paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term.paste_clipboard();
                         needs_redraw = true;
                         continue;
                     }
 
                     // Screenshot (configurable)
-                    if kb_screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.screenshot.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         // Set screenshot flag (execute after rendering)
                         screenshot_request = Some(current_active_pid);
                         needs_redraw = true;
@@ -4146,7 +4122,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Reset terminal modes (configurable)
-                    if kb_reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.reset_terminal.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         term.reset_enhanced_modes();
                         info!("Terminal modes reset by user");
                         needs_redraw = true;
@@ -4154,7 +4130,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Notification mute toggle
-                    if kb_notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.notification_mute.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         notification_muted = !notification_muted;
                         info!(
                             "Notifications {}",
@@ -4170,7 +4146,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Notification panel toggle (configurable)
                     // Modal overlay — opens even during copy mode (higher z-order)
-                    if kb_notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.notification_panel.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         pointer.cancel(term);
                         evdev_kb.cancel_gesture();
@@ -4253,7 +4229,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
-                    if kb_split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.split_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4276,7 +4252,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.split_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4299,7 +4275,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.close_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         if !tab_mgr.close_active_pane(available_rect) {
@@ -4317,7 +4293,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if can_swap && kb_swap_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if can_swap && bindings.swap_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action != input::KeyAction::Press { continue; }
                         evdev_kb.cancel_repeat();
                         let deadline = Instant::now() + Duration::from_secs(4);
@@ -4332,7 +4308,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
                     if let Some(direction) = swap_direction.or_else(|| {
-                        kb_swap.iter().find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
+                        bindings.swap.iter().find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
                             .map(|(direction, _)| *direction)
                     }) {
                         if raw.action != input::KeyAction::Press { continue; }
@@ -4347,7 +4323,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue 'main_loop;
                     }
-                    if kb_pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Left, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
@@ -4355,7 +4331,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_pane_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.pane_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Right, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
@@ -4363,7 +4339,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_pane_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.pane_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Up, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
@@ -4371,7 +4347,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_pane_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.pane_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().navigate(pane::NavDirection::Down, available_rect);
                         if tab_mgr.is_zoomed() { tab_mgr.resize_terminals_to_rects(cell_w, cell_h); }
@@ -4379,7 +4355,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.resize_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -4389,7 +4365,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.resize_right.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Horizontal, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -4399,7 +4375,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.resize_up.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().resize_active(-0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -4409,7 +4385,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.resize_down.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().resize_active(0.05, pane::Direction::Vertical, available_rect, cell_w, cell_h);
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -4419,7 +4395,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.zoom_pane.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.active_tab_mut().toggle_zoom();
                         tab_mgr.relayout_active(available_rect);
@@ -4437,7 +4413,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.new_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
@@ -4459,7 +4435,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.close_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
                         let tab = tab_mgr.active_tab();
@@ -4503,7 +4479,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.next_tab();
                         // Mark all panes dirty so FBO is fully re-rendered
@@ -4513,7 +4489,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
-                    if kb_prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
                         tab_mgr.prev_tab();
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
@@ -4525,7 +4501,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Copy mode start (configurable)
                     // Pane bindings take priority (Vim uses Ctrl+Shift+J for down).
-                    if kb_ime_toggle.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.ime_toggle.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if raw.action == input::KeyAction::Press {
                             cfg.terminal.ime = !cfg.terminal.ime;
                             needs_redraw = true;
@@ -4533,7 +4509,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue;
                     }
-                    if kb_copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.copy_mode.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if term.copy_mode.is_none() {
                             term.enter_copy_mode();
                         }
@@ -4617,7 +4593,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Search mode start (configurable)
-                    if kb_search.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    if bindings.search.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if term.search.is_none() {
                             term.start_search();
                             info!("Search mode started");
@@ -4648,11 +4624,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Font size increase (configurable)
                     // Font size change (increase / decrease / reset)
-                    let font_size_change = if kb_font_increase.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    let font_size_change = if bindings.font_increase.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         Some(font_size_delta + 2)
-                    } else if kb_font_decrease.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    } else if bindings.font_decrease.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         Some(font_size_delta - 2)
-                    } else if kb_font_reset.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                    } else if bindings.font_reset.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         Some(0)
                     } else {
                         None
@@ -4688,12 +4664,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         None
                     } else {
                         [
-                            (&kb_select_left, SelectionMove::Left),
-                            (&kb_select_right, SelectionMove::Right),
-                            (&kb_select_up, SelectionMove::Up),
-                            (&kb_select_down, SelectionMove::Down),
-                            (&kb_select_home, SelectionMove::Home),
-                            (&kb_select_end, SelectionMove::End),
+                            (&bindings.select_left, SelectionMove::Left),
+                            (&bindings.select_right, SelectionMove::Right),
+                            (&bindings.select_up, SelectionMove::Up),
+                            (&bindings.select_down, SelectionMove::Down),
+                            (&bindings.select_home, SelectionMove::Home),
+                            (&bindings.select_end, SelectionMove::End),
                         ]
                         .into_iter()
                         .find(|(kb, _)| kb.matches(ctrl, shift, alt, raw.keycode, keysym))
@@ -6133,7 +6109,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // selection and search highlights were drawn in earlier passes.
             // Keep shaping the complete line for ligatures, but skip trailing
             // spaces in the glyph loop and skip blank lines entirely.
-            let plain = if term.scroll_offset == 0 { grid.plain_row(row) } else { None };
+            let Some(source) = grid.display_row(row, term.scroll_offset) else { continue };
+            let plain = source.ascii();
             let glyph_cols = plain.map_or(max_cols, |bytes| bytes.trim_ascii_end().len());
             if glyph_cols == 0 { continue; }
 
@@ -6150,13 +6127,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             let split_backgrounds = mixed_bg_rows[row] || !row_search_matches.is_empty();
 
-            // Build shaped glyph map for this row (ligature detection)
-            // Only shape when not scrolling back (scroll_offset == 0)
-            let shaped_map = if term.scroll_offset == 0 {
-                text_shaper.as_mut().map(|shaper| shaper.shape_line(grid, row))
-            } else {
-                None
-            };
+            let shaped_map = text_shaper.as_mut().map(|shaper| shaper.shape_row(source));
             // Compact ASCII has uniform colors and no decorations. Submit
             // shaped glyphs directly until a font fallback is required.
             let mut first_col = 0;

@@ -59,6 +59,7 @@ if [[ ! -f comparison && ${1:-} != installed ]]; then
 [keybinds]
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
+copy_last_output = "ctrl+shift+o"
 KEYS
 fi
 echo 'return {{ "saghen/blink.cmp", opts = { fuzzy = { implementation = "lua" } } }}' >.config/nvim/lua/plugins/fuzzy.lua

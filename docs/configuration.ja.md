@@ -58,6 +58,16 @@ TOML の構文や型の誤り、存在しない設定項目、未対応のキー
 
 監視中の設定ファイルを保存すると、画面に反映結果が短く表示されます。エラー時は直前の設定を維持します。原因は同じ設定で `bcon --check-config` を実行すると確認できます。再読み込みに成功するとキーの変更はすぐに反映されます。画面プロファイルの変更には再起動が必要です。
 
+## 直前のコマンド出力をコピーする
+
+使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+o"` などを追加します。全プリセットで既定は未割り当てです。`bcon --check-config` で割り当ての重複を確認できます。
+
+シェルが出力開始時に OSC 133 C、完了時に D を送る必要があります。現在のペインでこの区間のテキストをコピーし、自動折り返しをつなぎ、明示的な改行を残します。空の区間、終了前、代替画面、開始位置が履歴から消えた場合はクリップボードを変更しません。保持されているセルを読むため、後で同じ範囲が編集されるとコピー内容も変わります。新しいコマンドの開始時に前回の印を置き換えます。
+
+## アプリへのキー情報の送信
+
+Kitty Keyboard Protocol のフラグ 4 を要求したアプリには、CSI u で報告する文字キーに Shift 後の文字や US 配列での物理キー情報を付けます。ショートカットの設定は不要です。フラグ 4 だけで通常の文字入力がエスケープシーケンスに変わることはありません。
+
 ## 日本語入力
 
 [Fcitx5 を設定](installation.ja.md#japanese-input)し、`[terminal]` に `ime = true` を指定します。`jp` プリセットでは設定済みです。
@@ -78,6 +88,7 @@ render_mode = "grayscale"           # 既定値。サブピクセル描画には
 # OSC 133 のプロンプト間を移動。既定では割り当てなし
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
+# copy_last_output = "ctrl+shift+o"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]

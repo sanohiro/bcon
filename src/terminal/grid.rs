@@ -600,6 +600,18 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayRow<'a>(&'a Row);
+
+impl<'a> DisplayRow<'a> {
+    pub fn ascii(self) -> Option<&'a [u8]> {
+        (self.0.cells.get().is_none() && self.0.spans.is_empty()).then_some(&self.0.ascii)
+    }
+
+    pub fn cells(self) -> &'a [Cell] { self.0.as_slice() }
+    pub fn len(self) -> usize { self.0.cells.get().map_or(self.0.ascii.len(), Vec::len) }
+}
+
 /// Most lines in a fast text stream reach history before they are displayed.
 /// Store ASCII bytes with spans for styled runs and Unicode symbols.
 /// A slice reader or an overlapping write can request a dense cell array.
@@ -1169,6 +1181,8 @@ pub struct ShellState {
     pub command_row: Option<usize>,
     /// Last command exit code
     pub last_exit_code: Option<i32>,
+    /// Absolute row and column of OSC 133 C and D, with an exclusive end.
+    pub(super) output: [Option<(u64, usize)>; 2],
 }
 
 /// Keyboard protocol state
@@ -1350,6 +1364,8 @@ pub struct Grid {
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
+    /// Earliest absolute row edited during this PTY batch, independent of paint damage.
+    pub(super) edited_from: u64,
     // The last viewport checked and found to contain no blinking text.
     pub(super) no_blink_at: Option<usize>,
     // Some only after a reusable frame. Until the renderer copies it,
@@ -1470,6 +1486,7 @@ impl Grid {
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
             text_dirty: true,
+            edited_from: u64::MAX,
             no_blink_at: None,
             ansi_palette: None,
         }
@@ -1482,6 +1499,7 @@ impl Grid {
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
         self.ansi_palette = palette;
         self.default_colors = default_colors;
+        self.edited_from = 0;
         self.just_reset = true;
     }
 
@@ -1607,6 +1625,13 @@ impl Grid {
             self.invalidate_text();
             self.dirty_rows[row] = true;
         }
+    }
+
+    // Painting the cursor, selection or a blink must not invalidate searches.
+    #[inline]
+    fn mark_edited(&mut self, row: usize) {
+        self.edited_from = self.edited_from.min(self.scrollback_total + row as u64);
+        self.mark_dirty(row);
     }
 
     /// Mark all rows as dirty
@@ -1798,6 +1823,18 @@ impl Grid {
 
     // ShellState
     #[inline]
+    // Absolute anchors survive normal history scrolling, but not a destructive
+    // move of just part of the screen. Never copy unrelated replacement rows.
+    fn discard_moved_output(&mut self, top: usize, bottom: usize) {
+        if self.is_alternate_screen() { return; }
+        if let [Some((start, _)), end] = self.shell.output {
+            let last = end.map_or(u64::MAX, |(row, col)| row.saturating_sub(u64::from(col == 0)));
+            if start <= self.scrollback_total + bottom as u64 && last >= self.scrollback_total + top as u64 {
+                self.shell.output = [None; 2];
+            }
+        }
+    }
+
     pub fn mark_prompt(&mut self) {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
@@ -2018,7 +2055,7 @@ impl Grid {
         // NFC normalization
         let normalized: String = combined.nfc().collect();
         self.cell_mut(row, col).grapheme = SmolStr::new(&normalized);
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Add ZWJ or Variation Selector to previous cell's grapheme
@@ -2052,7 +2089,7 @@ impl Grid {
                 *tail_emoji = *emoji;
                 self.cursor_col = *start + 2;
             }
-            self.mark_dirty(row);
+            self.mark_edited(row);
             return true;
         }
 
@@ -2088,7 +2125,7 @@ impl Grid {
                 self.cursor_col = (col + 2).min(self.cols);
             }
         }
-        self.mark_dirty(row);
+        self.mark_edited(row);
         true
     }
 
@@ -2125,7 +2162,7 @@ impl Grid {
                 && merge(&mut self.cell_mut(row, col).grapheme, ch)
         };
         if merged {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
         merged
     }
@@ -2193,7 +2230,7 @@ impl Grid {
         }
         if used > 0 {
             self.cursor_col = col;
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
         }
         used
     }
@@ -2235,7 +2272,7 @@ impl Grid {
         if written != 0 {
             self.last_char = bytes[written - 1] as char;
             self.cursor_col += written;
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
         }
         written
     }
@@ -2321,7 +2358,7 @@ impl Grid {
                 // Advance cursor past the widened cell
                 self.cursor_col = (col + 2).min(self.cols);
             }
-            self.mark_dirty(row);
+            self.mark_edited(row);
             return;
         }
 
@@ -2392,7 +2429,7 @@ impl Grid {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
             *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
             self.soft_wrap();
         }
 
@@ -2486,7 +2523,7 @@ impl Grid {
         self.last_char = ch;
 
         // Mark row as dirty
-        self.mark_dirty(self.cursor_row);
+        self.mark_edited(self.cursor_row);
     }
 
     // ========== Cursor movement ==========
@@ -2578,7 +2615,7 @@ impl Grid {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
                     self.remove_images_at_cell(row, 0, self.cols);
-                    self.mark_dirty(row);
+                    self.mark_edited(row);
                 }
             }
             1 => {
@@ -2587,7 +2624,7 @@ impl Grid {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
                     self.remove_images_at_cell(row, 0, self.cols);
-                    self.mark_dirty(row);
+                    self.mark_edited(row);
                 }
                 self.erase_in_line(1);
             }
@@ -2599,6 +2636,8 @@ impl Grid {
                 for row in &mut self.cells {
                     row.reset(self.cols, self.pen.bg);
                 }
+                self.edited_from = self.edited_from.min(self.scrollback_total);
+                self.discard_moved_output(0, self.rows - 1);
                 // Clear all wrapped flags
                 self.wrapped_lines.make_contiguous().fill(false);
                 self.break_history_wrap();
@@ -2682,7 +2721,7 @@ impl Grid {
         }
 
         // Mark row as dirty
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Clear row with current background color
@@ -2759,6 +2798,9 @@ impl Grid {
 
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
+        if !to_scrollback { self.discard_moved_output(top, bottom); }
+        let first = if to_scrollback { self.rows } else { top };
+        self.edited_from = self.edited_from.min(self.scrollback_total + first as u64);
         if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
         if to_scrollback {
             // The history limit can be reduced after the grid is created.
@@ -2875,6 +2917,14 @@ impl Grid {
         self.scrollback_wrapped.push_back(wrapped);
     }
 
+    pub(crate) fn display_row(&self, row: usize, offset: usize) -> Option<DisplayRow<'_>> {
+        if row < offset {
+            self.scrollback.get(self.scrollback.len().checked_sub(offset - row)?).map(DisplayRow)
+        } else {
+            self.cells.get(row - offset).map(DisplayRow)
+        }
+    }
+
     pub(crate) fn plain_row(&self, row: usize) -> Option<&[u8]> {
         let row = &self.cells[row];
         (row.cells.get().is_none() && row.spans.is_empty()).then_some(&row.ascii)
@@ -2946,8 +2996,10 @@ impl Grid {
     /// Line feed (LF)
     pub fn linefeed(&mut self) {
         self.cancel_pending_wrap();
-        // Explicit newline -> mark current row as not wrapped
-        self.wrapped_lines[self.cursor_row] = false;
+        // Breaking a logical line changes search results even without new ink.
+        if std::mem::take(&mut self.wrapped_lines[self.cursor_row]) {
+            self.edited_from = self.edited_from.min(self.scrollback_total + self.cursor_row as u64);
+        }
         if self.cursor_row == self.scroll_bottom {
             // Scroll if at bottom of scroll region
             self.scroll_up(1);
@@ -3004,6 +3056,8 @@ impl Grid {
     /// Screen alignment pattern (DECALN, ESC # 8): fill the screen with
     /// 'E', reset the margins and home the cursor
     pub fn screen_alignment(&mut self) {
+        self.discard_moved_output(0, self.rows - 1);
+        self.edited_from = self.edited_from.min(self.scrollback_total);
         self.break_history_wrap();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -3140,6 +3194,7 @@ impl Grid {
         }
 
         // Move rows from start+n to bottom to start
+        self.discard_moved_output(start, bottom);
         self.rotate_rows(start, bottom, n);
 
         // Clear bottom (using current background)
@@ -3150,7 +3205,7 @@ impl Grid {
 
         // Mark affected rows as dirty
         for row in start..=bottom {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
     }
 
@@ -3195,7 +3250,7 @@ impl Grid {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Insert characters (CSI @ / ICH)
@@ -3241,7 +3296,7 @@ impl Grid {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Erase characters (CSI X / ECH)
@@ -3274,13 +3329,14 @@ impl Grid {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Scroll down (CSI T / SD)
     /// Scroll down n lines (blank lines enter from top)
     /// Scrolls within scroll region if set
     pub fn scroll_down(&mut self, n: usize) {
+        self.edited_from = self.edited_from.min(self.scrollback_total + self.scroll_top as u64);
         self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
@@ -3291,6 +3347,7 @@ impl Grid {
         }
 
         // Shift rows down within scroll region
+        self.discard_moved_output(top, bottom);
         self.rotate_rows(top, bottom, bottom + 1 - top - n);
 
         // Fill top with spaces (using current background)
@@ -3607,6 +3664,7 @@ impl Grid {
 
     /// Switch to alternate screen buffer (?1049 set)
     pub fn enter_alternate_screen(&mut self) {
+        self.edited_from = self.edited_from.min(self.scrollback_total);
         if self.alternate_screen.is_some() {
             return; // Already in alternate screen
         }
@@ -3654,6 +3712,7 @@ impl Grid {
 
     /// Return to main screen buffer (?1049 reset)
     pub fn leave_alternate_screen(&mut self) {
+        self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
@@ -3691,6 +3750,7 @@ impl Grid {
 
     /// Switch to alternate screen without cursor save (?1047 set)
     pub fn enter_alternate_screen_1047(&mut self) {
+        self.edited_from = self.edited_from.min(self.scrollback_total);
         if self.alternate_screen.is_some() {
             return;
         }
@@ -3733,6 +3793,7 @@ impl Grid {
     /// Return from alternate screen (?1047 reset)
     /// Clears alternate screen before switching back (per xterm spec)
     pub fn leave_alternate_screen_1047(&mut self) {
+        self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
@@ -3780,6 +3841,7 @@ impl Grid {
         }
 
         // Shift down
+        self.discard_moved_output(self.cursor_row, bottom);
         self.rotate_rows(self.cursor_row, bottom, bottom + 1 - self.cursor_row - n);
 
         // Clear inserted rows (using current background)
@@ -3790,7 +3852,7 @@ impl Grid {
 
         // Mark affected rows as dirty
         for row in self.cursor_row..=bottom {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
     }
 
@@ -4212,6 +4274,13 @@ impl Grid {
         }
 
         if !reflowed {
+            if !self.is_alternate_screen() {
+                for pos in &mut self.shell.output {
+                    if pos.is_some_and(|(r, c)| r >= self.scrollback_total + new_rows as u64 || c > new_cols) {
+                        *pos = None;
+                    }
+                }
+            }
             let lost = self.scrollback_total - self.scrollback.len() as u64 - oldest;
             for mark in positions {
                 *mark = mark.and_then(|(r, c)| {
@@ -4325,8 +4394,10 @@ impl Grid {
             self.saved_cursor.map(|(row, col)| (history_len + row, col)),
             Some((history_len, 0)),
             positions[0], positions[1], positions[2], positions[3],
+            self.shell.output[0].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
+            self.shell.output[1].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
         ];
-        let mut new_marks = [None; 8];
+        let mut new_marks = [None; 10];
         // Most scrollback precedes all cursor and viewport marks.
         let first_mark = marks.iter().flatten().map(|&(r, _)| r).min().unwrap_or(0);
 
@@ -4402,6 +4473,13 @@ impl Grid {
                     let col = index - starts[chunk];
                     // A cursor in blank padding can land exactly at the new
                     // margin. Only preserve wrap after an actual full row.
+                    if i >= 8 {
+                        if col <= new_cols {
+                            *new_mark = Some((reflowed_rows.len() + chunk, col));
+                        }
+                        *mark = None;
+                        continue;
+                    }
                     if i >= 4 && col >= new_cols { continue; }
                     let wrap = i == 0 && col == new_cols
                         && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
@@ -4469,6 +4547,10 @@ impl Grid {
                 let r = r.checked_sub(lost)?;
                 (r < self.scrollback.len() + new_rows).then_some((r, c))
             });
+        }
+        for (pos, mapped) in self.shell.output.iter_mut().zip(&new_marks[8..]) {
+            *pos = mapped.filter(|&(r, _)| r >= lost && r < screen_start + new_rows)
+                .map(|(r, c)| (oldest_line + r as u64, c));
         }
         self.scrollback_total = oldest_line + screen_start as u64;
         let retained_start = self.scrollback_total - self.scrollback.len() as u64;

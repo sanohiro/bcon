@@ -338,6 +338,9 @@ pub struct KeybindConfig {
     /// Copy (default: "ctrl+shift+c")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy: Vec<String>,
+    /// Copy the last completed OSC 133 output. Unbound by default.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_last_output: Vec<String>,
     /// Paste (default: "ctrl+shift+v")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub paste: Vec<String>,
@@ -777,6 +780,7 @@ impl KeybindConfig {
         let pane = Self::default_pane_keybinds();
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
+            copy_last_output: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
@@ -832,6 +836,7 @@ impl KeybindConfig {
         pane.close_pane = vec!["alt+shift+w".to_string()];
         Self {
             copy: vec!["ctrl+shift+w".to_string()],
+            copy_last_output: Vec::new(),
             paste: vec!["ctrl+shift+y".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
@@ -885,6 +890,7 @@ impl KeybindConfig {
         let pane = Self::vim_pane_keybinds();
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
+            copy_last_output: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],

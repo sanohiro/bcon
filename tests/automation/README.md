@@ -414,8 +414,15 @@ regression. The pinned virtio guest must show the expected pixels, enter
 direct scanout and return to GPU composition with a release fence. Check
 `planes-*.png` alongside the KMS layout transitions in `bcon.log`.
 
+Run `tests/automation/qemu/test --only kitty-keys bash zsh` to check
+Shift+A and Shift+3 in raw Kitty keyboard reports and copy Japanese
+command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
+the shell test only. The worker reads the pasted result after shell exit.
+
 Run `tests/automation/qemu/test --only row-damage` to compare eight
-dense edits, including cursor jumps and Japanese text, against a full repaint.
+dense edits against a full repaint. This includes cursor jumps, Japanese text,
+italic overhangs, combining marks and removing decorated text between two
+unchanged rows.
 The same terminal then switches to a sparse prompt for eight more edits.
 The second comparison checks shrinking text, colored Japanese glyphs and
 the adjacent rows after direct back buffer reuse.

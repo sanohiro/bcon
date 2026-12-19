@@ -147,6 +147,7 @@ pub enum InputEvent {
 /// Raw key event to send to IME
 #[derive(Clone)]
 pub struct RawKeyEvent {
+    pub alternate: Option<AlternateKeys>,
     pub keysym: u32,
     /// evdev keycode (no xkb offset)
     pub keycode: u32,
@@ -259,12 +260,48 @@ impl ModifierState {
     }
 }
 
+/// Printable key identities carried across asynchronous IME forwarding.
+#[derive(Debug, Clone, Copy)]
+pub struct AlternateKeys {
+    unshifted: u32,
+    shifted: Option<u32>,
+    physical: Option<u32>,
+}
+
+impl AlternateKeys {
+    fn from_layout(mods: &ModifierState, code: u32, shift: bool) -> Option<Self> {
+        // evdev positions on the standard PC-101 layout.
+        let physical = match code {
+            2..=13 => b"1234567890-="[(code - 2) as usize],
+            16..=27 => b"qwertyuiop[]"[(code - 16) as usize],
+            30..=41 => b"asdfghjkl;'`"[(code - 30) as usize],
+            43..=53 => b"\\zxcvbnm,./"[(code - 43) as usize],
+            57 => b' ',
+            _ => return None,
+        } as u32;
+        let key = xkb::Keycode::new(code + 8);
+        let group = mods.state.key_get_layout(key);
+        let symbol = |level| {
+            let [sym] = mods.keymap.key_get_syms_by_level(key, group, level) else { return None };
+            let cp = xkb::keysym_to_utf32(*sym);
+            char::from_u32(cp).filter(|c| !c.is_control()).map(|_| cp)
+        };
+        let unshifted = symbol(0)?;
+        Some(Self {
+            unshifted,
+            shifted: if shift { symbol(1).filter(|&c| c != unshifted) } else { None },
+            physical: (physical != unshifted).then_some(physical),
+        })
+    }
+}
+
 /// Refresh a key event's modifier flags from the current XKB state.
 ///
 /// Used for both the initial press and generated repeats so a repeat can
 /// never carry a stale Ctrl/Alt value from when the key was first pressed.
 fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     let (shift, ctrl, alt) = mods.current();
+    event.alternate = AlternateKeys::from_layout(mods, event.keycode, shift);
     event.mods_shift = shift;
     event.mods_ctrl = ctrl;
     event.mods_alt = alt;
@@ -720,6 +757,7 @@ impl EvdevKeyboard {
                             KeyState::Released => KeyAction::Release,
                         };
                         let mut raw_event = RawKeyEvent {
+                            alternate: None,
                             time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
@@ -1288,6 +1326,7 @@ pub enum KeyAction {
 /// Terminal keyboard configuration
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyboardConfig {
+    pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
     /// modifyOtherKeys level (0=off, 1=most, 2=all)
@@ -1526,6 +1565,35 @@ fn encode_kitty_keyboard(
         }
         // No modifiers and not all_keys and not release: use legacy encoding
         return None;
+    }
+
+    // Flag 4 extends an existing CSI-u report. It never turns text into a report.
+    if config.kitty_flags & 4 != 0 && (all_keys || disambiguate_mods) {
+        if let Some(keys) = config.alternate.filter(|_| {
+            char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(raw)))
+                .is_some_and(|c| !c.is_control())
+        }) {
+            use std::fmt::Write;
+            let mut out = format!("\x1b[{}", keys.unshifted);
+            let shifted = keys.shifted.filter(|_| shift);
+            if shifted.is_some() || keys.physical.is_some() {
+                out.push(':');
+                if let Some(c) = shifted { let _ = write!(out, "{c}"); }
+                if let Some(c) = keys.physical { let _ = write!(out, ":{c}"); }
+            }
+            let text = config.kitty_flags & 16 != 0 && all_keys && action != KeyAction::Release
+                && !disambiguate_mods && !utf8_input.is_empty() && !utf8_input.chars().any(char::is_control);
+            if text || has_mods || (report_events && action != KeyAction::Press) {
+                let _ = write!(out, ";{}", format_mods(mod_code));
+            }
+            if text {
+                for (i, c) in utf8_input.chars().enumerate() {
+                    let _ = write!(out, "{}{}", if i == 0 { ';' } else { ':' }, c as u32);
+                }
+            }
+            out.push('u');
+            return Some(out.into_bytes());
+        }
     }
 
     // === Ctrl+key, Alt+key combinations in disambiguate mode ===
@@ -1917,6 +1985,50 @@ mod modifier_state_tests {
             .expect("failed to build test keymap")
     }
 
+    #[test]
+    fn kitty_alternate_keys_follow_layout_shift_and_event_flags() {
+        let us = ModifierState::new(test_keymap(false));
+        let send = |code, sym, text, shift, flags, action| {
+            let cfg = KeyboardConfig {
+                alternate: AlternateKeys::from_layout(&us, code, shift),
+                kitty_flags: flags, key_action: action, ..Default::default()
+            };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), text, false, false, shift, &cfg)
+        };
+        assert_eq!(send(30, 65, "A", true, 4, KeyAction::Press), b"A");
+        assert_eq!(send(30, 65, "A", true, 15, KeyAction::Press), b"\x1b[97:65;2u");
+        assert_eq!(send(4, 35, "#", true, 31, KeyAction::Repeat), b"\x1b[51:35;2:2;35u");
+        assert_eq!(send(4, 35, "#", true, 31, KeyAction::Release), b"\x1b[51:35;2:3u");
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let de = ModifierState::new(xkb::Keymap::new_from_names(
+            &context, "", "", "de", "", None, xkb::COMPILE_NO_FLAGS).unwrap());
+        let cfg = KeyboardConfig {
+            alternate: AlternateKeys::from_layout(&de, 21, false),
+            kitty_flags: 15, ..Default::default()
+        };
+        assert_eq!(keysym_to_bytes_with_mods(xkb::Keysym::new(122), "z", false, false, false, &cfg),
+            b"\x1b[122::121u");
+    }
+
+    #[test]
+    fn kitty_alternate_keys_keep_layout_levels_separate_from_text() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let report = |layout: &str, code, shift, text: &str| {
+            let mods = ModifierState::new(xkb::Keymap::new_from_names(
+                &context, "", "", layout, "", None, xkb::COMPILE_NO_FLAGS).unwrap());
+            let cfg = KeyboardConfig {
+                alternate: AlternateKeys::from_layout(&mods, code, shift),
+                kitty_flags: 31, ..Default::default()
+            };
+            let key = xkb::utf32_to_keysym(text.chars().next().unwrap() as u32);
+            keysym_to_bytes_with_mods(key, text, false, false, shift, &cfg)
+        };
+        // Shift+2 is double quote on JIS. German AltGr+E produces a euro.
+        assert_eq!(report("jp", 3, true, "\""), b"\x1b[50:34;2;34u");
+        assert_eq!(report("de", 18, false, "€"), b"\x1b[101;1;8364u");
+        assert_eq!(report("de", 21, true, "Z"), b"\x1b[122:90:121;2;90u");
+    }
+
     fn press(mods: &mut ModifierState, evdev_code: u32) {
         mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Down);
     }
@@ -1928,6 +2040,7 @@ mod modifier_state_tests {
     #[test]
     fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
         let mut key = RawKeyEvent {
+            alternate: None,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
@@ -1948,6 +2061,7 @@ mod modifier_state_tests {
         press(&mut mods, KEY_LEFTCTRL);
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
+            alternate: None,
             time_usec: 0,
             keysym: 0,
             keycode: 30, // KEY_A
@@ -2051,6 +2165,7 @@ mod modifier_state_tests {
     fn applying_mods_refreshes_alt_on_repeats() {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
+            alternate: None,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,

@@ -43,6 +43,23 @@ def run(case, *, check_removal=False):
     if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
+    elif case == "kitty-keys":
+        import re
+        import select
+        previous = termios.tcgetattr(0)
+        try:
+            tty.setraw(0)
+            display("\033[>13ualternate keys")
+            Path(case + ".ready").touch()
+            data = bytearray()
+            while not data.endswith(b"\033[13u") and select.select([0], [], [], 4)[0]:
+                data.extend(os.read(0, 256))
+            # Ignore standalone modifier reports. Check printable keys in order.
+            Path(case + ".received").write_bytes(b"".join(re.findall(rb"\x1b\[[0-9]+:[0-9:]+;[0-9]+u", data)))
+        finally:
+            display("\033[<u")
+            termios.tcsetattr(0, termios.TCSANOW, previous)
+        return
     elif case in ("events", "split-drag", "receiver", "ime-timeout"):
         if case == "receiver":
             display("\033]9;Build ready\007\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
@@ -165,6 +182,10 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         (directory / f".{case}rc").write_text(hooks)
         Path(case + ".ready").touch()
         subprocess.run(args, env=dict(os.environ, ZDOTDIR=str(directory), STARSHIP_CONFIG=str(starship)), check=True)
+        # Verify the saved output in the PTY, outside the interactive shell.
+        if check_removal:
+            Path(case + ".paste").touch()
+            Path(case + ".received").write_text(input())
         return
     elif case == "tmux-panes":
         Path(case + ".ready").touch()
@@ -214,12 +235,19 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         return
     elif case == "row-damage":
         rows = [f"line {n:02} 日本語" for n in range(34)]
+        # Exercise ink crossing a cell edge on both unchanged neighbours
+        # and on the edited line, including removal of the old decorations.
+        rows[15] += "  \033[3;4mfgj_ -> e\u0301\033[m"
+        rows[17] += "  \033[3;53mÅÉ fff ==\033[m"
+        rows[16] += "  \033[4:3m消去 g\u0323\033[m"
         display("\033[2 q" + "\r\n".join(rows))
         Path(case + ".ready").touch()
         for n, row in enumerate((16, 16, 16, 16, 2, 29, 28, 28)):
             while not Path(f"edit-{n}").exists():
                 time.sleep(.02)
             rows[row] = f"edit{n} 日本語"
+            if n in (0, 2):
+                rows[row] += "  \033[3;4;48;5;25mÅf\u0301gj_ 罫線\033[m"
             display(f"\033[{row + 1};1H\033[K{rows[row]}")
         while not Path("repaint").exists():
             time.sleep(.02)

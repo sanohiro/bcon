@@ -1274,11 +1274,14 @@ impl<'a> Performer<'a> {
             return;
         }
 
+        if self.grid.is_alternate_screen() { return; }
+        let position = (self.grid.scrollback_total() + self.grid.cursor_row as u64, self.grid.cursor_col);
         let marker = std::str::from_utf8(params[1]).unwrap_or("");
         match marker {
             "A" => {
                 // Prompt started (fresh line)
                 trace!("Shell integration: prompt started");
+                if self.grid.shell.output[1].is_none() { self.grid.shell.output[0] = None; }
                 self.grid.mark_prompt();
             }
             "B" => {
@@ -1288,6 +1291,7 @@ impl<'a> Performer<'a> {
             "C" => {
                 // Command started (user pressed enter)
                 trace!("Shell integration: command execution started");
+                self.grid.shell.output = [Some(position), None];
                 self.grid.shell.command_row = Some(self.grid.cursor_row);
             }
             "D" => {
@@ -1303,6 +1307,9 @@ impl<'a> Performer<'a> {
                     "Shell integration: command finished, exit_code={:?}",
                     exit_code
                 );
+                if self.grid.shell.output[0].is_some() && self.grid.shell.output[1].is_none() {
+                    self.grid.shell.output[1] = Some(position);
+                }
                 self.grid.shell.last_exit_code = exit_code;
                 self.grid.shell.command_row = None;
             }

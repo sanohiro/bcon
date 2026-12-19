@@ -88,6 +88,7 @@ mod tests {
     use super::*;
     fn key(keycode: u32, action: KeyAction) -> RawKeyEvent {
         RawKeyEvent {
+            alternate: None,
             keycode,
             action,
             time_usec: 0,

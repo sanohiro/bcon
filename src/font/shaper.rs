@@ -6,7 +6,7 @@
 //! Since terminals use fixed-width grids, shaping only affects
 //! **glyph selection** (positions are fixed to cell grid).
 
-use crate::terminal::grid::{Cell, CellAttrs, Grid};
+use crate::terminal::grid::{Cell, CellAttrs, DisplayRow, Grid};
 use log::debug;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -99,7 +99,11 @@ impl<'a> TextShaper<'a> {
     ///
     /// Returns one slot per column, ready for the renderer.
     pub fn shape_line(&mut self, grid: &Grid, row: usize) -> &[Option<ShapedGlyph>] {
-        let cols = grid.cols();
+        self.shape_row(grid.display_row(row, 0).unwrap())
+    }
+
+    pub(crate) fn shape_row(&mut self, source: DisplayRow<'_>) -> &[Option<ShapedGlyph>] {
+        let cols = source.len();
 
         // Key by regular-face text and cell widths
         // so moving a line during scrolling or reflow cannot produce a stale hit.
@@ -108,12 +112,12 @@ impl<'a> TextShaper<'a> {
         if cacheable {
             // Unicode scalars use 21 bits. Pack width in the high byte so the
             // whole row can be hashed as a contiguous slice of integers.
-            if let Some(ascii) = grid.plain_row(row) {
+            if let Some(ascii) = source.ascii() {
                 self.row_key
                     .extend(ascii.iter().map(|&b| b as u32 | (1 << 24)));
             } else {
                 self.row_key.extend(
-                    grid.screen_row(row)
+                    source.cells()
                         .iter()
                         .map(|cell| regular_char(cell) as u32 | ((cell.width as u32) << 24)),
                 );
@@ -126,26 +130,25 @@ impl<'a> TextShaper<'a> {
                 return self.cache_row(key, shaped);
             }
         }
-        self.shape_uncached(grid, row, cacheable)
+        self.shape_uncached(source, cacheable)
     }
 
     // Keep plan lookup and glyph fallback out of the row-cache hit path.
     #[inline(never)]
     fn shape_uncached(
         &mut self,
-        grid: &Grid,
-        row: usize,
+        source: DisplayRow<'_>,
         cacheable: bool,
     ) -> &[Option<ShapedGlyph>] {
-        let cols = grid.cols();
+        let cols = source.len();
         self.result_buf.clear();
         self.result_buf.resize(cols, None);
-        if let Some(ascii) = grid.plain_row(row) {
+        if let Some(ascii) = source.ascii() {
             for (col, &byte) in ascii.iter().enumerate() {
                 self.push_cell(col, char::from(byte), 1);
             }
         } else {
-            for (col, cell) in grid.screen_row(row).iter().enumerate() {
+            for (col, cell) in source.cells().iter().enumerate() {
                 self.push_cell(col, regular_char(cell), cell.width);
             }
         }
@@ -338,7 +341,7 @@ fn cached_segments_match_uncached_at_different_columns() {
         }
         let mut reference = TextShaper::new(&data, 0).unwrap();
         // Bypass both row and segment caches. The reference has no row key.
-        let expected = reference.shape_uncached(&grid, 0, false);
+        let expected = reference.shape_uncached(grid.display_row(0, 0).unwrap(), false);
         assert_eq!(shaper.shape_line(&grid, 0), expected);
         assert_eq!(shaper.shape_line(&grid, 0), expected);
     }
@@ -401,7 +404,7 @@ fn styled_cells_split_regular_runs_on_cache_hits() {
         grid.reset_attrs();
         grid.put_char('x');
         let mut reference = TextShaper::new(&data, 0).unwrap();
-        let expected = reference.shape_uncached(&grid, 0, false);
+        let expected = reference.shape_uncached(grid.display_row(0, 0).unwrap(), false);
         for _ in 0..2 {
             let actual = shaper.shape_line(&grid, 0);
             assert_eq!(actual, expected);
