@@ -2994,6 +2994,11 @@ impl Grid {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn history_is_compact(&self, row: usize) -> bool {
+        self.scrollback[row].cells.get().is_none()
+    }
+
     pub(super) fn history_cell(&self, row: usize, col: usize) -> Option<&Cell> {
         self.scrollback.get(row)?.read_cell(col)
     }

@@ -5222,6 +5222,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         for pane in tab_mgr.tabs.iter_mut().flat_map(|tab| tab.panes.values_mut()) {
             let term = &mut pane.terminal;
+            needs_redraw |= term.advance_search();
             if std::mem::take(&mut term.grid.bell_triggered) && cfg.terminal.bell == "visual" {
                 needs_redraw = true;
                 bell_flash_until =
@@ -5443,6 +5444,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             for (index, tab) in tab_mgr.tabs.iter().enumerate() {
                 for pane in tab.panes.values() {
+                    if pane.terminal.search_pending() { deadline = now; }
                     if pane.terminal.file_pending() {
                         deadline = deadline.min(now + Duration::from_millis(4));
                     } else if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
@@ -7507,7 +7509,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let mut status = Vec::new();
             if search.ignore_case { status.push("Ignore case".to_string()); }
             if search.regex { status.push("Regex".to_string()); }
-            if let Some(error) = search.error {
+            if search.pending() {
+                status.push("Searching…".to_string());
+            } else if let Some(error) = search.error {
                 status.push(error.to_string());
             } else if !search.matches.is_empty() {
                 status.push(format!("{}/{}", search.current_match + 1, search.matches.len()));

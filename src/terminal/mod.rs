@@ -129,8 +129,28 @@ struct SearchEntry {
     regex: bool,
 }
 
+#[derive(Default)]
+enum SearchAction {
+    #[default]
+    Submit,
+    Navigate { resume: Option<(u64, usize)>, previous: bool },
+    Reflow { target: Option<(usize, usize)> },
+}
+
+#[derive(Default)]
+struct SearchWork {
+    pattern: Option<regex::Regex>,
+    action: SearchAction,
+    moves: isize,
+    next: usize,
+    line: String,
+    columns: Vec<(usize, usize)>,
+    rows: Vec<(usize, usize)>,
+}
+
 /// Search state
 pub struct SearchState {
+    work: Option<Box<SearchWork>>,
     pub generation: u64,
     /// Search query
     pub query: String,
@@ -159,6 +179,7 @@ pub struct SearchState {
 impl SearchState {
     pub fn new() -> Self {
         Self {
+            work: None,
             generation: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -183,8 +204,11 @@ impl SearchState {
         SearchEntry { query: self.query.clone(), ignore_case: self.ignore_case, regex: self.regex }
     }
 
-    /// Forget the matches of the previous query while it is being edited.
+    pub fn pending(&self) -> bool { self.work.is_some() }
+
+    /// Forget both partial and complete results when the query changes.
     pub fn clear_matches(&mut self) {
+        self.work = None;
         self.error = None;
         self.matches.clear();
         self.removed_matches = 0;
@@ -1263,13 +1287,14 @@ impl Terminal {
                 });
         }
         if searched {
-            self.execute_search();
-            if let (Some(s), Some(target)) = (&mut self.search, points[3]) {
-                let index = s.matches.partition_point(|&(r, c, ..)| (r, c) < target);
-                s.current_match = if s.matches.get(index).is_some_and(|(r, c, ..)| (r, c) == target) {
-                    index
-                } else { 0 };
-            }
+            // Keep a pending submission alive across a font or pane resize.
+            let action = if self.search_pending() {
+                SearchAction::Submit
+            } else {
+                SearchAction::Reflow { target: points[3] }
+            };
+            self.begin_search(action);
+            self.search_slice();
         }
 
         // Resize PTY last — sends SIGWINCH to child, which may
@@ -2897,18 +2922,27 @@ impl Terminal {
         let mut result = String::new();
         let cols = self.grid.cols();
 
+        let mut text = String::new();
+        let mut columns = Vec::new();
         for row in sr..=er {
             let col_start = if row == sr { sc } else { 0 };
             let col_end = if row == er { ec.min(cols) } else { cols };
-            let (col_start, col_end) = self.expand_wide_selection(first_line + row, col_start, col_end);
             let line_start = result.len();
-            for col in col_start..col_end {
-                let cell = self.line_cell(first_line + row, col);
-                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
-                    continue;
-                }
-                if !cell.grapheme.is_empty() {
-                    result.push_str(&cell.grapheme);
+            let index = first_line + row;
+            if let Some(line) = self.grid.display_row(index, self.grid.scrollback_len())
+                .filter(|_| col_start < col_end)
+            {
+                if let Some(bytes) = line.ascii() {
+                    result.push_str(std::str::from_utf8(&bytes[col_start..col_end]).unwrap());
+                } else {
+                    // Select every grapheme intersecting the range, even when
+                    // only its continuation was selected. Never expand history.
+                    text.clear();
+                    columns.clear();
+                    self.grid.search_line(index, &mut text, &mut columns);
+                    let start = columns.partition_point(|&(_, end)| end <= col_start);
+                    let end = columns.partition_point(|&(start, _)| start < col_end);
+                    result.push_str(&text[start..end]);
                 }
             }
             if row == er || !self.grid.line_wrapped(first_line + row) {
@@ -3316,7 +3350,8 @@ impl Terminal {
 
     /// Only explicit, valid submissions enter this pane's in-memory history.
     pub fn submit_search(&mut self) -> bool {
-        self.execute_search();
+        self.begin_search(SearchAction::Submit);
+        self.search_slice();
         let Some(search) = &mut self.search else { return false };
         if search.error.is_some() { return false; }
         search.history_index = None;
@@ -3325,6 +3360,7 @@ impl Terminal {
             if self.search_history.len() >= 50 { self.search_history.pop_front(); }
             self.search_history.push_back(entry);
         }
+        if search.pending() { return false; }
         if search.matches.is_empty() && !search.query.is_empty() {
             search.error = Some("No matches");
         }
@@ -3510,6 +3546,21 @@ impl Terminal {
         s.expire_before(oldest);
         let changed = self.grid.edited_from;
         if !s.submitted || changed == u64::MAX { return; }
+        if let Some(work) = &mut s.work {
+            // Edits ahead of the scan will be read normally. Revisit a
+            // changed logical line if any part of it has already been read.
+            if changed >= s.first_line + work.next as u64 { return; }
+            let mut row = (changed.saturating_sub(oldest) as usize)
+                .min(self.grid.scrollback_len() + self.grid.rows());
+            while row > 0 && self.grid.line_wrapped(row - 1) { row -= 1; }
+            work.next = (oldest + row as u64).saturating_sub(s.first_line) as usize;
+            work.line.clear();
+            work.columns.clear();
+            work.rows.clear();
+            let keep = s.matches.partition_point(|&(r, ..)| r < work.next);
+            s.matches.truncate(keep);
+            return;
+        }
         if !s.stale {
             s.resume = s.matches.get(s.current_match).map(|(r, c, ..)| (s.first_line + r as u64, c));
             s.stale = true;
@@ -3532,22 +3583,15 @@ impl Terminal {
 
     pub fn navigate_search(&mut self, previous: bool) {
         let Some(s) = self.search.as_mut() else { return };
+        if let Some(work) = &mut s.work {
+            work.moves = work.moves.saturating_add(if previous { -1 } else { 1 });
+            return;
+        }
         if s.stale {
             let resume = s.resume;
-            self.execute_search();
-            let s = self.search.as_mut().unwrap();
-            if s.matches.is_empty() {
-                if s.error.is_none() { s.error = Some("No matches"); }
-                return;
-            }
-            let pos = |&(r, c, ..): &(usize, usize, usize, usize)| (s.first_line + r as u64, c);
-            s.current_match = match (resume, previous) {
-                (Some(at), true) => s.matches.partition_point(|m| pos(m) < at)
-                    .checked_sub(1).unwrap_or(s.matches.len() - 1),
-                (Some(at), false) => s.matches.partition_point(|m| pos(m) <= at) % s.matches.len(),
-                (None, true) => s.matches.len() - 1,
-                (None, false) => 0,
-            };
+            self.begin_search(SearchAction::Navigate { resume, previous });
+            self.advance_search();
+            return;
         } else if previous {
             s.prev_match();
         } else {
@@ -3556,8 +3600,37 @@ impl Terminal {
         self.scroll_to_current_match();
     }
 
-    /// Execute search (search entire scrollback + grid)
+    /// Synchronous reference for tests and throughput measurements.
+    #[cfg(test)]
     pub fn execute_search(&mut self) {
+        self.begin_search(SearchAction::Submit);
+        self.scan_search(None);
+    }
+
+    pub fn search_pending(&self) -> bool {
+        self.search.as_ref().is_some_and(SearchState::pending)
+    }
+
+    /// Run between input dispatches. Only request a frame on completion.
+    pub fn advance_search(&mut self) -> bool {
+        let Some(work) = self.search.as_ref().and_then(|s| s.work.as_ref()) else { return false };
+        let keep_view = matches!(work.action, SearchAction::Reflow { .. }) && work.moves == 0;
+        self.search_slice();
+        if self.search_pending() { return false; }
+        self.grid.mark_all_dirty();
+        let s = self.search.as_mut().unwrap();
+        if s.error.is_none() && !keep_view {
+            if s.matches.is_empty() { s.error = Some("No matches"); }
+            self.scroll_to_current_match();
+            if self.copy_mode.is_some() {
+                self.copy_mode_goto_current_match();
+                self.end_search();
+            }
+        }
+        true
+    }
+
+    fn begin_search(&mut self, action: SearchAction) {
         self.grid.mark_all_dirty();
         let first_line = self.oldest_history_line();
         let Some(s) = &mut self.search else { return };
@@ -3578,17 +3651,43 @@ impl Terminal {
             }
         } else { None };
         s.submitted = true;
-        let mut line = String::new();
-        let mut columns = Vec::new();
-        // Byte offsets of row starts in the current logical line.
-        let mut rows = Vec::new();
-        let total = self.grid.scrollback_len() + self.grid.rows();
+        s.work = Some(Box::new(SearchWork { pattern, action, ..Default::default() }));
+    }
+
+    fn search_slice(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+        self.scan_search(Some(deadline));
+    }
+
+    fn scan_search(&mut self, deadline: Option<std::time::Instant>) {
+        let oldest = self.oldest_history_line();
+        let Some(s) = &mut self.search else { return };
+        let Some(mut work) = s.work.take() else { return };
+        let query = s.query.as_str();
+        let evicted = oldest.saturating_sub(s.first_line) as usize;
+        let total = self.grid.scrollback_len() + self.grid.rows() + evicted;
         let step = query.chars().next().unwrap().len_utf8();
-        for row in 0..total {
+        if work.rows.first().is_some_and(|&(_, row)| row < evicted) {
+            work.line.clear();
+            work.rows.clear();
+            work.columns.clear();
+            work.next = evicted;
+        }
+        let start = work.next.max(evicted);
+        let SearchWork { pattern, line, columns, rows, .. } = &mut *work;
+        for row in start..total {
+            if row > start && (row - start) % 32 == 0
+                && deadline.is_some_and(|at| std::time::Instant::now() >= at)
+            {
+                work.next = row;
+                s.work = Some(work);
+                return;
+            }
+            let index = row - evicted;
             // A single ASCII byte cannot span a wrap. Compact rows need no
             // UTF-8 byte-to-cell map, even in long logical lines.
             if pattern.is_none() && query.len() == 1 && line.is_empty() {
-                if let Some(bytes) = self.grid.display_row(row, self.grid.scrollback_len())
+                if let Some(bytes) = self.grid.display_row(index, self.grid.scrollback_len())
                     .and_then(|r| r.ascii())
                 {
                     s.matches.ascii_hits(row, bytes, query.as_bytes()[0]);
@@ -3596,8 +3695,8 @@ impl Terminal {
                 }
             }
             rows.push((line.len(), row));
-            self.grid.search_line(row, &mut line, &mut columns);
-            let continues = row + 1 < total && self.grid.line_wrapped(row);
+            self.grid.search_line(index, line, columns);
+            let continues = row + 1 < total && self.grid.line_wrapped(index);
             // Anchors and variable-length patterns need a complete logical line.
             if pattern.is_some() && line.len() > 1024 * 1024 {
                 s.clear_matches();
@@ -3610,9 +3709,9 @@ impl Terminal {
                 let end = rows.partition_point(|&(pos, _)| pos <= last) - 1;
                 s.matches.push_back((rows[first].1, columns[start].0, rows[end].1, columns[last].1));
             };
-            if let Some(re) = &pattern {
+            if let Some(re) = pattern.as_ref() {
                 // A regex end anchor refers to visible text, not right-side padding.
-                let text = if s.regex { line.trim_end_matches(' ') } else { &line };
+                let text = if s.regex { line.trim_end_matches(' ') } else { line.as_str() };
                 for m in re.find_iter(text).filter(|m| !m.is_empty()) {
                     record(m.start(), m.end() - 1);
                 }
@@ -3632,13 +3731,32 @@ impl Terminal {
                 columns.drain(..cut);
                 let discard = rows.partition_point(|&(pos, _)| pos <= cut) - 1;
                 rows.drain(..discard);
-                for (pos, _) in &mut rows { *pos = pos.saturating_sub(cut); }
+                for (pos, _) in rows.iter_mut() { *pos = pos.saturating_sub(cut); }
             } else {
                 line.clear();
                 columns.clear();
                 rows.clear();
             }
         }
+        if s.matches.is_empty() { return; }
+        if let SearchAction::Reflow { target: Some(target) } = work.action {
+            let index = s.matches.partition_point(|&(r, c, ..)| (r, c) < target);
+            if s.matches.get(index).is_some_and(|(r, c, ..)| (r, c) == target) {
+                s.current_match = index;
+            }
+        }
+        if let SearchAction::Navigate { resume, previous } = work.action {
+            let pos = |&(r, c, ..): &(usize, usize, usize, usize)| (s.first_line + r as u64, c);
+            s.current_match = match (resume, previous) {
+                (Some(at), true) => s.matches.partition_point(|m| pos(m) < at)
+                    .checked_sub(1).unwrap_or(s.matches.len() - 1),
+                (Some(at), false) => s.matches.partition_point(|m| pos(m) <= at) % s.matches.len(),
+                (None, true) => s.matches.len() - 1,
+                (None, false) => 0,
+            };
+        }
+        let len = s.matches.len();
+        s.current_match = (s.current_match + work.moves.rem_euclid(len as isize) as usize) % len;
     }
 
     /// Absolute row of the oldest history line
@@ -5338,6 +5456,49 @@ mod review_regression_tests {
             feed(&mut t, &[cancel]);
             assert!(replies(&t).is_empty());
         }
+    }
+
+    #[test]
+    fn output_during_search_rechecks_only_the_affected_suffix() {
+        let mut t = term(4, 80, b"hit\r\nhit");
+        t.start_search();
+        t.append_search_text("hit");
+        t.begin_search(SearchAction::Submit);
+        t.scan_search(Some(std::time::Instant::now()));
+        feed(&mut t, b"\x1b[2;1H---\x1b[50;1Hhit");
+        assert!(t.search_pending());
+        while t.search_pending() { t.advance_search(); }
+        let hits = &t.search.as_ref().unwrap().matches;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.get(1), Some((49, 0, 49, 3)));
+    }
+
+    #[test]
+    fn search_yields_resumes_and_discards_edited_queries() {
+        let mut t = term(4, 80, "abcd".repeat(70).as_bytes());
+        t.start_search();
+        t.append_search_text("da");
+        t.begin_search(SearchAction::Submit);
+        t.scan_search(Some(std::time::Instant::now()));
+        assert!(t.search_pending());
+        t.navigate_search(true);
+        while t.search_pending() { t.advance_search(); }
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 69);
+        assert_eq!(t.search.as_ref().unwrap().current_match, 68);
+        t.begin_search(SearchAction::Submit);
+        t.scan_search(Some(std::time::Instant::now()));
+        t.append_search_text("z");
+        assert!(!t.advance_search());
+        assert!(t.search.as_ref().unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn copy_intersects_wide_cells_without_expanding_history() {
+        let t = term(10, 2, "\x1b[31mABC\x1b[m日😀\r\nb\r\nc".as_bytes());
+        assert_eq!(t.grid.scrollback_len(), 1);
+        assert_eq!(t.range_text(0, 0, 4, 0, 6), "日😀");
+        assert_eq!(t.range_text(0, 0, 0, 1, 1), "ABC日😀\nb");
+        assert!(t.grid.history_is_compact(0));
     }
 
     #[test]
