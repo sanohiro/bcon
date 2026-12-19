@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep search, IME composition, copy status and notification controls above the tab strip. Match notification clicks and page steps to the visible rows.
+- Keep the selected IME candidate visible when a large font leaves too little room for the entire page.
+- Hide the pointer when the last pointing device disconnects and show it again on reconnect.
 - Deliver hover reports to the pane under the pointer, ignore divider clicks and keep drags with their original application.
 - Reveal the pointer on scroll after typing and preserve split ratios during zoom.
 - Restore focus to the most recently used pane in the expanding split when closing a pane.
