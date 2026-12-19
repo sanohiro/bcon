@@ -548,6 +548,12 @@ sudo chvt 2""")
     assert first != second
     normal = gesture("swipe")
     assert normal[0] == first
+    guest.pointer(80, 120, "left")
+    assert gesture("swipe") == normal, "swipe stole an application drag"
+    hold("pinch")
+    guest.pointer(80, 120, "left", False)
+    assert release() == normal, "pinch started during a drag changed the font"
+    print("PASS application drag excludes swipe and interrupted pinch", flush=True)
     assert gesture("swipe turn") == normal, "vertical swipe turned into a tab switch"
     assert gesture("swipe unplug") == normal
     enlarged = gesture("pinch")

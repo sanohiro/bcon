@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevent swipe and pinch gestures during a drag from changing tabs or font size.
 - Keep fully transparent pixels from tinting adjacent colors during image scaling.
 - Pause animations placed beyond the right edge until a placement comes back into view.
 - Keep extra mouse buttons and wheel reports in the original pane during a drag across a split.

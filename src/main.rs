@@ -3919,8 +3919,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Action::Safe => Request::Safe,
                 });
             }
-            if notification_panel_open || url_menu.is_some() {
-                // A gesture begun over a modal overlay must not finish in a terminal.
+            if notification_panel_open || url_menu.is_some() || pointer.captured() {
+                // A gesture begun during a grab or over an overlay must not
+                // finish in a terminal after the owner releases the pointer.
                 evdev_kb.cancel_gesture();
                 pending_input.retain(|event| !matches!(event,
                     input::evdev::InputEvent::Mouse(input::MouseEvent::Gesture(..))));
@@ -5273,6 +5274,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         term = tab_mgr.active_terminal_mut();
                     }
                     input::MouseEvent::Gesture(action, _) => {
+                        // A button press can precede this gesture in the same batch.
+                        if captured { continue; }
                         match action {
                             input::GestureAction::SwipeNextTab => {
                                 let _ = term;
