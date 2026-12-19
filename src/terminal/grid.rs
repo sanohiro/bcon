@@ -526,6 +526,7 @@ bitflags! {
         /// Blank padding before a wide character that wrapped to the next
         /// row. It is not text: reflow drops it.
         const WIDE_SPACER = 0b0100_0000_0000;
+        const SIZED_TEXT = 1 << 12; // OSC 66 width differs from the natural advance
     }
 }
 
@@ -1140,6 +1141,8 @@ pub struct TerminalModes {
     pub synchronized_update: bool,
     pub reverse_wrap: bool,
     pub theme_updates: bool,
+    pub alternate_scroll: bool,
+    pub visibility_updates: bool,
     pub size_updates: bool,
     /// Origin mode (DECOM, ?6) - cursor addressing relative to scroll region
     pub origin_mode: bool,
@@ -1261,6 +1264,7 @@ pub struct DefaultColors {
     pub fg: Rgb,
     pub bg: Rgb,
     pub cursor: Rgb,
+    pub selection_bg: Rgb,
 }
 
 impl DefaultColors {
@@ -1268,7 +1272,7 @@ impl DefaultColors {
         let rgb = |(r, g, b): (f32, f32, f32)| {
             ((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8)
         };
-        Self { fg: rgb(fg), bg: rgb(bg), cursor: rgb(cursor) }
+        Self { fg: rgb(fg), bg: rgb(bg), cursor: rgb(cursor), selection_bg: rgb(bg) }
     }
 }
 
@@ -1281,6 +1285,8 @@ pub struct DynamicColors {
     pub bg: Option<(u8, u8, u8)>,
     /// OSC 12 cursor color (RGB, None = use default)
     pub cursor: Option<(u8, u8, u8)>,
+    pub selection_bg: Option<Rgb>,
+    pub selection_fg: Option<Rgb>,
 }
 
 /// Character grid
@@ -1362,6 +1368,9 @@ pub struct Grid {
     // ===== Grouped state =====
     /// Terminal mode flags
     pub modes: TerminalModes,
+    pub(super) visible: bool,
+    pub(super) saved_scroll: Option<bool>,
+    pub(super) saved_visibility: Option<bool>,
     /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
     pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
@@ -1497,6 +1506,9 @@ impl Grid {
             pointers: Default::default(),
             color_stack: VecDeque::new(),
             modes: TerminalModes::new(),
+            visible: true,
+            saved_scroll: None,
+            saved_visibility: None,
             sixel_registers: None,
             just_reset: false,
             frame_complete: false,
@@ -1507,7 +1519,7 @@ impl Grid {
             shell: ShellState::default(),
             keyboard: KeyboardState::default(),
             colors: DynamicColors::default(),
-            default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255) },
+            default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255), selection_bg: (0, 0, 0) },
             wrapped_lines: vec![false; rows].into(),
             row_pool: Vec::new(),
             pending_scroll: None,
@@ -1524,7 +1536,9 @@ impl Grid {
     pub fn reset(&mut self) {
         let palette = self.ansi_palette;
         let default_colors = self.default_colors;
+        let visible = self.visible;
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
+        self.visible = visible;
         self.ansi_palette = palette;
         self.default_colors = default_colors;
         self.edited_from = 0;
@@ -1578,6 +1592,10 @@ impl Grid {
             }
         }
         found
+    }
+
+    pub fn visibility_report(&self) -> &'static [u8] {
+        if self.visible { b"\x1b[?999;1n" } else { b"\x1b[?999;2n" }
     }
 
     /// Classify the pane background, ignoring transient reverse video.
@@ -2498,6 +2516,25 @@ impl Grid {
             }
         };
 
+        self.put_glyph(ch, emoji, char_width, None);
+    }
+
+    pub(super) fn put_sized_text(&mut self, text: &str, width: usize) {
+        use unicode_segmentation::UnicodeSegmentation;
+        if text.chars().any(char::is_control) { return; }
+        if matches!(width, 1 | 2) && text.len() <= MAX_GRAPHEME_BYTES
+            && text.graphemes(true).count() == 1
+        {
+            let ch = text.chars().next().unwrap();
+            self.zwj_cursor = None;
+            self.put_glyph(ch, is_emoji_presentation(ch as u32), width, Some(text));
+        } else {
+            // Preserve text when the requested layout cannot fit one Cell.
+            for ch in text.chars() { self.put_char(ch); }
+        }
+    }
+
+    fn put_glyph(&mut self, ch: char, emoji: bool, char_width: usize, forced: Option<&str>) {
         // Wrap at right edge (only if auto_wrap is enabled)
         if self.cursor_col >= self.cols {
             if self.modes.auto_wrap {
@@ -2536,6 +2573,9 @@ impl Grid {
         let fg = self.pen.fg;
         let bg = self.pen.bg;
         let mut attrs = self.pen.attrs;
+        if forced.is_some_and(|text| unicode_width::UnicodeWidthStr::width(text) != char_width) {
+            attrs.insert(CellAttrs::SIZED_TEXT);
+        }
         let underline_style = self.pen.underline_style;
         let underline_color = self.pen.underline_color;
 
@@ -2553,7 +2593,7 @@ impl Grid {
             return;
         };
         let line = &mut self.cells[row];
-        let compact = self.current_hyperlink.is_none() && line.can_append(col);
+        let compact = forced.is_none() && self.current_hyperlink.is_none() && line.can_append(col);
         let symbol = compact && !ch.is_ascii() && self.pen == Pen::default();
         if compact && ch.is_ascii() {
             line.write_ascii(col, &[ch as u8], &self.pen);
@@ -2568,7 +2608,7 @@ impl Grid {
         } else {
             self.clear_wide_char_at(row, col);
             self.cells[row][col] = Cell {
-                grapheme: char_to_smolstr(ch),
+                grapheme: forced.map_or_else(|| char_to_smolstr(ch), SmolStr::new),
                 fg,
                 bg,
                 attrs,
@@ -2880,17 +2920,56 @@ impl Grid {
         }
         let abs_row = row as u64 + self.scrollback_total;
         let col_end = col.saturating_add(width);
+        let Some((cw, ch)) = self.image_cell_size else { return };
+        let overlaps = |p: &ImagePlacement| {
+            !p.overlay && p.is_sixel && abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                && col < p.col + p.width_cells && col_end > p.col
+        };
+        let Some(first) = self.image_placements.iter().position(overlaps) else { return };
+        // Replace each intersecting placement in place in the stacking order.
+        // Appending all strips at the end would cover newer overlapping images.
         let mut removed = Vec::new();
-        self.image_placements.retain(|p| {
-            if p.overlay || !p.is_sixel {
-                return true;
+        let mut count = self.image_placements.len();
+        let mut fragments = Vec::with_capacity(count - first);
+        for p in self.image_placements.drain(first..) {
+            if !overlaps(&p) {
+                fragments.push(p);
+                continue;
             }
-            let img_row_end = p.row + p.height_cells as u64;
-            let img_col_end = p.col + p.width_cells;
-            let keep = abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col;
-            if !keep { removed.push((p.row, p.covered_rows())); }
-            keep
-        });
+            removed.push((p.row, p.covered_rows()));
+            count -= 1;
+            // The four remaining strips share one texture. Crop in source
+            // pixels so the last partial cell is never stretched.
+            let (x, y, w, h) = p.source_rect();
+            let r = (abs_row - p.row) as usize;
+            let left = col.saturating_sub(p.col);
+            let right = (col_end - p.col).min(p.width_cells);
+            let before = fragments.len();
+            for (dx, dy, cols, rows) in [
+                (0, 0, p.width_cells, r),
+                (0, r + 1, p.width_cells, p.height_cells - r - 1),
+                (0, r, left, 1),
+                (right, r, p.width_cells - right, 1),
+            ] {
+                if cols == 0 || rows == 0 { continue; }
+                let sx = (dx as u32).saturating_mul(cw);
+                let sy = (dy as u32).saturating_mul(ch);
+                if sx >= w || sy >= h { continue; }
+                fragments.push(ImagePlacement {
+                    row: p.row + dy as u64, col: p.col + dx,
+                    width_cells: cols, height_cells: rows,
+                    src_x: x + sx, src_y: y + sy,
+                    src_w: (cols as u32).saturating_mul(cw).min(w - sx),
+                    src_h: (rows as u32).saturating_mul(ch).min(h - sy),
+                    ..p.clone()
+                });
+            }
+            if count + fragments.len() - before > MAX_IMAGE_PLACEMENTS {
+                fragments.truncate(before);
+            }
+            count += fragments.len() - before;
+        }
+        self.image_placements.extend(fragments);
         self.mark_image_rows_dirty(&removed);
     }
 
@@ -3445,6 +3524,7 @@ impl Grid {
         let n = n.min(self.cols - col);
 
         if self.already_blank(row, col, col + n) { return; }
+        self.remove_images_at_cell(row, col, n);
         self.output_changed = true;
 
         // Handle wide character at start position
@@ -3588,6 +3668,10 @@ impl Grid {
         // Reset modes
         self.modes.reverse_wrap = false;
         self.modes.theme_updates = false;
+        self.modes.alternate_scroll = false;
+        self.modes.visibility_updates = false;
+        self.saved_scroll = None;
+        self.saved_visibility = None;
         self.modes.size_updates = false;
         self.modes.insert_mode = false;
         self.modes.origin_mode = false;
@@ -3690,7 +3774,9 @@ impl Grid {
             1049 => Some(self.alternate_screen.is_some()),
             2004 => Some(self.modes.bracketed_paste),
             45 => Some(self.modes.reverse_wrap),
+            1007 => Some(self.modes.alternate_scroll),
             2031 => Some(self.modes.theme_updates),
+            2033 => Some(self.modes.visibility_updates),
             2048 => Some(self.modes.size_updates),
             2026 => Some(self.modes.synchronized_update),
             80 => Some(self.modes.sixel_display_mode),
@@ -4065,6 +4151,7 @@ impl Grid {
             rel_h: 0,
             rel_v: 0,
         };
+        if placement.is_sixel { self.image_cell_size = Some((cell_width, cell_height)); }
         let (width_cells, height_cells) = placement.cells(cell_width, cell_height);
         (placement.width_cells, placement.height_cells) = (width_cells, height_cells);
 
@@ -5674,7 +5761,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_image_by_text_redraws_the_rows_it_covered() {
+    fn cropping_an_image_by_text_redraws_the_rows_it_covered() {
         let mut g = make_grid();
         g.cursor_row = 3;
         g.cursor_col = 0;
@@ -5682,7 +5769,7 @@ mod tests {
         g.clear_dirty();
         g.cursor_row = 3;
         g.put_char('X');
-        assert!(g.image_placements.is_empty());
+        assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 4, 5]);
     }
 
@@ -5735,11 +5822,33 @@ mod tests {
         assert!(g.references_image(1));
         g.cursor_col = 5;
         g.erase_in_line(1);
+        assert_eq!(g.image_placements[0].source_rect(), (10, 0, 10, 20));
+        g.erase_in_line(2);
         assert!(!g.references_image(1));
     }
 
     #[test]
-    fn sixel_removed_by_text_writes() {
+    fn sixel_erase_keeps_layer_order_and_partial_edge_pixels() {
+        let mut g = make_grid();
+        g.place_sixel(1, 45, 55, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = 3;
+        g.place_sixel(2, 10, 20, 10, 20);
+        g.cursor_row = 1;
+        g.cursor_col = 1;
+        g.erase_chars(1);
+        assert_eq!(g.image_placements.last().unwrap().id, 2);
+        assert_eq!(g.image_placements[1].source_rect(), (0, 40, 45, 15));
+        assert_eq!(g.image_placements[3].source_rect(), (20, 20, 25, 20));
+        g.erase_in_display(0);
+        assert_eq!(g.image_placements.iter().map(|p| p.source_rect()).collect::<Vec<_>>(),
+            [(0, 0, 45, 20), (0, 20, 10, 20), (0, 0, 10, 20)]);
+        g.erase_in_display(1);
+        assert!(g.image_placements.is_empty());
+    }
+
+    #[test]
+    fn sixel_cropped_by_text_writes() {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
@@ -5747,8 +5856,9 @@ mod tests {
         g.cursor_row = 0;
         g.cursor_col = 2;
         g.put_char('X');
-        // z=0 image removed by text write (yazi preview clear)
-        assert_eq!(g.image_placements.len(), 0);
+        assert_eq!(g.image_placements.len(), 2);
+        assert_eq!(g.image_placements[0].source_rect(), (0, 20, 960, 700));
+        assert_eq!(g.image_placements[1].source_rect(), (10, 0, 950, 20));
     }
 
     // ---- z>=0 dedup (kitty/yazi) ----

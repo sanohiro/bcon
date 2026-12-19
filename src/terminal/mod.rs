@@ -1373,6 +1373,7 @@ impl Terminal {
     pub fn process_pty_output(&mut self, budget: usize) -> Result<usize> {
         if budget == 0 { return Ok(0); }
         self.grid.frame_complete = false;
+        let colors = self.grid.colors;
         if self.file_pending() {
             self.poll_file();
             if self.grid.output_changed { self.grid.defer_sync_redraw(); }
@@ -1425,6 +1426,12 @@ impl Terminal {
             }
         }
         self.update_search_after_output();
+        if self.selection.is_some() && (colors.selection_fg != self.grid.colors.selection_fg
+            || colors.selection_bg != self.grid.colors.selection_bg)
+        {
+            self.grid.output_changed = true;
+            self.grid.mark_all_dirty();
+        }
         if std::mem::take(&mut self.grid.palette_changed) {
             self.refresh_indexed_images();
         }
@@ -1904,7 +1911,7 @@ impl Terminal {
                         self.cell_height,
                     );
                     for old_id in superseded {
-                        if !self.images.unnamed.contains(&old_id) { continue; }
+                        if !self.images.unnamed.contains(&old_id) || self.grid.references_image(old_id) { continue; }
                         self.images.remove(old_id);
                         self.dirty_image_ids.insert(old_id);
                     }
@@ -2794,6 +2801,15 @@ fn compose_frames(
 }
 
 impl Terminal {
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.grid.visible != visible {
+            self.grid.visible = visible;
+            if self.grid.modes.visibility_updates {
+                self.write_response(self.grid.visibility_report());
+            }
+        }
+    }
+
     /// Write terminal response to PTY (DSR, device attributes, etc.)
     /// Uses write_all to ensure complete delivery
     fn write_response(&self, data: &[u8]) {
@@ -3009,7 +3025,7 @@ impl Terminal {
     }
 
     /// Double click: word selection
-    pub fn select_word(&mut self, row: usize, col: usize) {
+    pub fn select_word(&mut self, row: usize, col: usize, delimiters: &str, quoted: bool) {
         let cols = self.grid.cols();
 
         // Get cell at click position
@@ -3029,18 +3045,45 @@ impl Terminal {
 
         let base_cell = self.display_cell(row, click_col);
 
-        // Don't select if whitespace/empty cell
-        if base_cell.grapheme.is_empty() || base_cell.grapheme == " " {
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        if quoted {
+            let mut start = row;
+            while start > 0 && self.grid.line_wrapped(first + start - 1) { start -= 1; }
+            let mut end = row;
+            while end + 1 < self.grid.rows() && self.grid.line_wrapped(first + end) { end += 1; }
+            let mut open = None;
+            let mut escaped = false;
+            for pos in start * cols..(end + 1) * cols {
+                let cell = self.display_cell(pos / cols, pos % cols);
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) { continue; }
+                let ch = cell.ch();
+                if escaped { escaped = false; continue; }
+                if ch == '\\' { escaped = true; continue; }
+                if !matches!(ch, '"' | '\'') { continue; }
+                match open {
+                    None => open = Some((ch, pos)),
+                    Some((quote, left)) if ch == quote => {
+                        if left + 1 < pos && (left..=pos).contains(&(row * cols + click_col)) {
+                            self.selection = Some(Selection {
+                                anchor_row: (left + 1) / cols, anchor_col: (left + 1) % cols,
+                                end_row: (pos - 1) / cols, end_col: (pos - 1) % cols,
+                            });
+                            self.copy_selection();
+                            return;
+                        }
+                        open = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let is_word_boundary = |g: &str| g.is_empty() || g == " " || g == "\t"
+            || g.chars().next().is_some_and(|ch| delimiters.contains(ch));
+        if is_word_boundary(&base_cell.grapheme) {
             self.clear_selection();
             return;
         }
 
-        // Word boundary detection: treat everything except whitespace as word (simple version)
-        fn is_word_boundary(grapheme: &str) -> bool {
-            grapheme.is_empty() || grapheme == " " || grapheme == "\t"
-        }
-
-        let first = self.grid.scrollback_len() - self.scroll_offset;
         let in_word = |r, c| {
             let cell = self.display_cell(r, c);
             cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)
@@ -3319,6 +3362,70 @@ impl Terminal {
             }
         }
 
+        Self::url_ranges(&line_text).into_iter()
+            .find(|range| range.contains(&click_byte)).map(|range| line_text[range].to_owned())
+    }
+
+    pub fn visible_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut text = String::new();
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        let end = first + self.grid.rows();
+        // Include the rest of a wrapped URL crossing the viewport. Bound the
+        // extra work just as for a mouse click on a very long logical line.
+        let mut start = first;
+        while start > 0 && first - start < 32 && self.grid.line_wrapped(start - 1) {
+            start -= 1;
+        }
+        let mut limit = end;
+        while limit < self.grid.scrollback_len() + self.grid.rows() && limit - end < 32
+            && self.grid.line_wrapped(limit - 1)
+        {
+            limit += 1;
+        }
+        let (mut left, mut right) = (0, 0);
+        let mut targets = Vec::new();
+        for line in start..limit {
+            let visible = (first..end).contains(&line);
+            if line == first { left = text.len(); }
+            for col in 0..self.grid.cols() {
+                let cell = self.line_cell(line, col);
+                if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) { continue; }
+                if let Some(link) = &cell.hyperlink {
+                    if visible && targets.last().is_none_or(|&(_, url)| url != link.url.as_str()) {
+                        targets.push((text.len(), link.url.as_str()));
+                    }
+                    text.push(' ');
+                } else if cell.grapheme.is_empty() {
+                    text.push(' ');
+                } else {
+                    text.push_str(&cell.grapheme);
+                }
+            }
+            if visible { right = text.len(); }
+            if line + 1 < limit && self.grid.line_wrapped(line) { continue; }
+            let mut links = std::mem::take(&mut targets);
+            for range in Self::url_ranges(&text) {
+                if range.start < right && range.end > left {
+                    links.push((range.start, &text[range]));
+                }
+            }
+            links.sort_by_key(|&(pos, _)| pos);
+            for (_, url) in links {
+                if !seen.contains(url) {
+                    seen.insert(url.to_owned());
+                    urls.push(url.to_owned());
+                }
+            }
+            left = 0;
+            text.clear();
+        }
+        urls
+    }
+
+    fn url_ranges(line_text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
         // Search for URL pattern (simple regex-like match)
         let url_starts = ["http://", "https://", "file://"];
         let url_chars =
@@ -3343,16 +3450,12 @@ impl Terminal {
                     ['.', ',', ':', ';', '?', '!', '\'', '(', '[']
                 ).len();
 
-                // Check if click position is within this URL range
-                if end > start + prefix.len() && click_byte >= start && click_byte < end {
-                    return Some(line_text[start..end].to_string());
-                }
-
-                search_start = start + prefix.len();
+                if end > start + prefix.len() { ranges.push(start..end); }
+                search_start = end.max(start + prefix.len());
             }
         }
-
-        None
+        ranges.sort_by_key(|r| r.start);
+        ranges
     }
 
     /// Copy URL to clipboard
@@ -5342,7 +5445,7 @@ mod animation_tests {
         t.execute_search();
         assert_eq!(t.search.as_ref().unwrap().matches, [(0, 2, 1, 2)]);
         t.scroll_back(t.grid.scrollback_len());
-        t.select_word(1, 1);
+        t.select_word(1, 1, "", false);
         assert_eq!(t.get_selection_text(), "abc界d");
     }
 
@@ -5667,6 +5770,75 @@ mod review_regression_tests {
         term.cell_height = 16;
         feed(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn foot_visibility_and_scroll_modes_are_passive() {
+        let mut t = term(10, 3, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[?998n\x1b[?2033;1007h\x1b[?2033h");
+        assert_eq!(t.replies.take(), b"\x1b[?999;1n\x1b[?999;1n");
+        t.set_visible(false);
+        t.set_visible(false);
+        feed(&mut t, b"\x1b[?1007;2033s\x1b[?1007;2033l");
+        assert!(!t.grid.modes.alternate_scroll);
+        assert_eq!(t.replies.take(), b"\x1b[?999;2n");
+        feed(&mut t, b"\x1b[?1007;2033r\x1b[?1007$p");
+        assert!(t.grid.modes.alternate_scroll);
+        assert_eq!(t.replies.take(), b"\x1b[?999;2n\x1b[?1007;1$y");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1bc\x1b[?998n");
+        assert_eq!(t.replies.take(), b"\x1b[?999;2n");
+        assert!(!t.grid.modes.alternate_scroll);
+    }
+
+    #[test]
+    fn foot_selection_colors_and_queries() {
+        let mut t = term(10, 3, b"abc");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]17;#123456\x07\x1b]19;#abcdef\x07\x1b]17;?\x07\x1b]19;?\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1b]17;rgb:1212/3434/5656\x07\x1b]19;rgb:abab/cdcd/efef\x1b\\");
+        assert!(!t.grid.output_changed);
+        t.select_word(0, 1, "", false);
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]30001\x07\x1b]117\x07\x1b]119\x07");
+        assert!(t.grid.output_changed);
+        assert!(t.grid.colors.selection_fg.is_none() && t.grid.colors.selection_bg.is_none());
+        feed(&mut t, b"\x1b]30101\x07");
+        assert_eq!(t.grid.colors.selection_bg, Some((18, 52, 86)));
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]19;?\x07");
+        assert!(!t.grid.output_changed);
+    }
+
+    #[test]
+    fn foot_width_in_wrap_and_copy() {
+        let mut t = term(6, 4, "12345\x1b]66;w=2;A\x07\x1b]66;w=1;日\x07\x1b]66;w=1;👩‍💻\x07".as_bytes());
+        assert_eq!(t.grid.cell(1, 0).width, 2);
+        assert_eq!(t.grid.cell(1, 2).width, 1);
+        assert_eq!(t.grid.cell(1, 3).grapheme, "👩‍💻");
+        t.select_word(1, 1, "", false);
+        assert_eq!(t.get_selection_text(), "12345A日👩‍💻");
+        t.grid.resize(12, 4);
+        assert_eq!(t.grid.cell(0, 5).width, 2);
+        feed(&mut t, b"\x1b]66;w=3;abc\x07\x1b]66;s=2;X\x07");
+        assert_eq!(t.grid.cell(0, 11).ch(), 'c');
+        assert_eq!(t.grid.cell(1, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn foot_urls_and_word_selection() {
+        let t = term(11, 7, b"https://abc.def https://abc.def\r\n\x1b]8;;file:///tmp/a\x07https://text\x1b]8;;\x07");
+        assert_eq!(t.visible_urls(), ["https://abc.def", "file:///tmp/a"]);
+        let mut clipped = term(10, 2, b"https://example.com/abc");
+        assert_eq!(clipped.visible_urls(), ["https://example.com/abc"]);
+        clipped.scroll_back(1);
+        assert_eq!(clipped.visible_urls(), ["https://example.com/abc"]);
+        let mut t = term(8, 4, "\"/tmp/日本 語\"".as_bytes());
+        t.select_word(0, 6, "/", false);
+        assert_eq!(t.get_selection_text(), "日本");
+        t.select_word(1, 2, "/", true);
+        assert_eq!(t.get_selection_text(), "/tmp/日本 語");
     }
 
     #[test]
@@ -6089,7 +6261,7 @@ mod review_regression_tests {
     fn double_click_selects_the_word_shown_in_history() {
         let mut t = term(10, 2, b"abc defgh\r\nx\r\nlongword");
         t.scroll_offset = 1;
-        t.select_word(0, 5);
+        t.select_word(0, 5, "", false);
         let sel = t.selection.unwrap();
         assert_eq!((sel.anchor_col, sel.end_col), (4, 8));
     }

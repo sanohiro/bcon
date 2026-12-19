@@ -62,6 +62,10 @@ When a watched file changes, a brief notice reports success, warnings or failure
 
 Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
 
+Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left or Right to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched.
+
+Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, a non-modifier key hides the pointer unless dragging. Moving or clicking restores it.
+
 The shell must emit OSC 133 C before output and D at completion. The action copies text between these marks from the current pane, joining soft wraps and preserving line breaks. The clipboard stays unchanged for an empty or incomplete range, on the alternate screen, or if the start has left scrollback. The action reads the retained cells, so later edits within the range can change what gets copied. At the bottom of the terminal, the last output remains available until the next command starts.
 
 In scrollback, put a command's prompt at the top of the view and use the same binding. This also requires OSC 133 A at the start of each prompt. Each pane tracks up to 256 completed ranges and remaps them when lines reflow. If no retained range matches the top row, the clipboard stays unchanged.
@@ -91,6 +95,7 @@ render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
 # copy_last_output = "ctrl+shift+o"
+# copy_url = "ctrl+shift+g"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]
@@ -109,6 +114,9 @@ xkb_layout = "us"            # XKB keyboard layout
 xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 
 [mouse]
+word_delimiters = ""
+select_quoted = false
+hide_when_typing = false
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)
 

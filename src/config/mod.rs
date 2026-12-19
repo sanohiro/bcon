@@ -236,6 +236,9 @@ pub struct MouseConfig {
     pub natural_scroll: bool,
     /// Disable touchpad while typing (default: true)
     pub disable_while_typing: bool,
+    pub hide_when_typing: bool,
+    pub word_delimiters: String,
+    pub select_quoted: bool,
 }
 
 impl Default for MouseConfig {
@@ -245,6 +248,9 @@ impl Default for MouseConfig {
             tap_to_click: true,
             natural_scroll: false,
             disable_while_typing: true,
+            hide_when_typing: false,
+            word_delimiters: String::new(),
+            select_quoted: false,
         }
     }
 }
@@ -341,6 +347,9 @@ pub struct KeybindConfig {
     /// Copy the last completed OSC 133 output. Unbound by default.
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy_last_output: Vec<String>,
+    /// Show a numbered list of visible URLs for copying.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_url: Vec<String>,
     /// Paste (default: "ctrl+shift+v")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub paste: Vec<String>,
@@ -781,6 +790,7 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
@@ -837,6 +847,7 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+w".to_string()],
             copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
             paste: vec!["ctrl+shift+y".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
@@ -891,6 +902,7 @@ impl KeybindConfig {
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
             copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],

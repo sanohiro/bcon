@@ -431,6 +431,21 @@ impl LcdTextRendererInstanced {
         self.instances.len()
     }
 
+    /// Keep OSC 66 glyphs inside the assigned cells, including under a block cursor.
+    pub(crate) fn fit_text_width(&mut self, start: usize, origin: f32, width: f32) {
+        let glyphs = &mut self.instances[start..];
+        let left = glyphs.iter().map(|g| g.rect[0]).fold(f32::INFINITY, f32::min);
+        let right = glyphs.iter().map(|g| g.rect[0] + g.rect[2]).fold(f32::NEG_INFINITY, f32::max);
+        if right <= left { return; }
+        let scale = width / (right - left);
+        for glyph in glyphs {
+            let x = origin + (glyph.rect[0] - left) * scale;
+            glyph.rect[0] = x.round();
+            glyph.rect[2] = (x + glyph.rect[2] * scale).round() - glyph.rect[0];
+            glyph.lcd_disable = 1.0;
+        }
+    }
+
     // A shaped glyph can start several cells before its source column.
     // Split unscaled glyphs in submission order at real background
     // changes. Keep both the original pixel origin and the half-texel UVs.

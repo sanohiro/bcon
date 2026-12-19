@@ -14,7 +14,7 @@ use std::str::FromStr;
 // Hidden cells and cells with another style split regular shaping runs.
 // Treat them as spaces in both the regular-face run and its cache key.
 fn regular_char(cell: &Cell) -> char {
-    if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN) {
+    if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT) {
         ' '
     } else {
         let ch = cell.ch();

@@ -337,6 +337,23 @@ impl<'a> Perform for Performer<'a> {
                     _ => {}
                 }
             }
+            ('n', [b'?']) if param0 == 998 => {
+                self.pty_response.extend_from_slice(self.grid.visibility_report());
+            }
+            ('s' | 'r', [b'?']) => {
+                for mode in params.iter().filter_map(|p| p.first().copied()) {
+                    let (saved, current) = match mode {
+                        1007 => (&mut self.grid.saved_scroll, self.grid.modes.alternate_scroll),
+                        2033 => (&mut self.grid.saved_visibility, self.grid.modes.visibility_updates),
+                        _ => continue,
+                    };
+                    if action == 's' {
+                        *saved = Some(current);
+                    } else if let Some(enable) = *saved {
+                        self.handle_decset(mode, enable);
+                    }
+                }
+            }
             ('n', [b'?']) if param0 == 996 => {
                 self.pty_response.extend_from_slice(self.grid.theme_report());
             }
@@ -810,6 +827,33 @@ impl<'a> Perform for Performer<'a> {
             "7" => self.handle_osc_7(params),
             "8" => self.handle_osc_8(params),
             "10" | "11" | "12" => self.handle_dynamic_colors(params),
+            "17" | "19" | "117" | "119" => {
+                let bg = cmd.ends_with("17");
+                let grid = &mut self.grid;
+                let (slot, default) = if bg {
+                    (&mut grid.colors.selection_bg, grid.default_colors.selection_bg)
+                } else {
+                    (&mut grid.colors.selection_fg, grid.colors.fg.unwrap_or(grid.default_colors.fg))
+                };
+                if cmd.len() == 3 {
+                    *slot = None;
+                } else if let Some(&spec) = params.get(1) {
+                    if spec == b"?" {
+                        let (r, g, b) = slot.unwrap_or(default);
+                        let reply = format!("\x1b]{cmd};{}{}", x11_rgb(r, g, b), self.osc_st);
+                        self.pty_response.extend_from_slice(reply.as_bytes());
+                    } else if let Some(rgb) = parse_osc_color(spec) {
+                        *slot = Some(rgb);
+                    }
+                }
+            }
+            "66" if params.len() >= 3 => {
+                let width = std::str::from_utf8(params[1]).unwrap_or_default().split(':')
+                    .find_map(|s| s.strip_prefix("w=")?.parse().ok()).unwrap_or(0);
+                if let Ok(text) = std::str::from_utf8(&osc_rest(params, 2)) {
+                    self.grid.put_sized_text(text, width);
+                }
+            }
             "52" => self.handle_osc_52(params),
             "104" => self.handle_osc_104(params),
             "110" | "111" | "112" => self.set_dynamic_color(cmd.as_bytes()[2] - b'0' + 10, None),
@@ -974,7 +1018,14 @@ impl<'a> Performer<'a> {
                 self.grid.modes.bracketed_paste = enable;
             }
             45 => self.grid.modes.reverse_wrap = enable,
+            1007 => self.grid.modes.alternate_scroll = enable,
             2031 => self.grid.modes.theme_updates = enable,
+            2033 => {
+                if enable && !self.grid.modes.visibility_updates {
+                    self.pty_response.extend_from_slice(self.grid.visibility_report());
+                }
+                self.grid.modes.visibility_updates = enable;
+            }
             2048 => {
                 if enable && !self.grid.modes.size_updates {
                     self.pty_response.extend_from_slice(
@@ -1315,6 +1366,8 @@ impl<'a> Performer<'a> {
                     let (slot, current) = match name {
                         b"foreground" => (&mut grid.colors.fg, grid.default_colors.fg),
                         b"background" => (&mut grid.colors.bg, grid.default_colors.bg),
+                        b"selection_background" => (&mut grid.colors.selection_bg, grid.default_colors.selection_bg),
+                        b"selection_foreground" => (&mut grid.colors.selection_fg, grid.colors.fg.unwrap_or(grid.default_colors.fg)),
                         b"cursor" => (&mut grid.colors.cursor, grid.default_colors.cursor),
                         _ => {
                             let Some(i) = index else {
@@ -1349,7 +1402,9 @@ impl<'a> Performer<'a> {
                 }
             }
         }
-        if before != (grid.colors, grid.custom_palette) {
+        if before.0.fg != grid.colors.fg || before.0.bg != grid.colors.bg
+            || before.0.cursor != grid.colors.cursor || before.1 != grid.custom_palette
+        {
             if grid.modes.theme_updates && theme != grid.theme_report() {
                 self.pty_response.extend_from_slice(grid.theme_report());
             }

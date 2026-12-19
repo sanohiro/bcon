@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -730,6 +730,26 @@ class Guest:
             self.shell(f"tail -n +{start} bcon.log | grep -q 'shm_open failed:'")
         elif name in ("sixel", "kitty"):
             self.expect(name, lambda im: image_bars(im, name))
+        elif name == "sized-text":
+            def ink(im, col):
+                x = 8 + col * 10
+                return im.crop((x, 8, x + 10, 28)).getbbox() is not None
+            self.expect(name, lambda im: [ink(im, c) for c in range(7)] ==
+                        [True, True, False, True, False, False, True])
+            self.pointer(10, 36, "left")
+            self.pointer(54, 36)
+            self.pointer(54, 36, "left", False)
+            self.pointer(90, 65)
+            self.expect("selection-colors", lambda im: im.getpixel((11, 32)) == (17, 34, 51)
+                        and im.getpixel((33, 36)) == (255, 0, 0))
+        elif name == "url-copy":
+            self.words(name, "Label")
+            self.key("ctrl", "shift", "g")
+            self.expect("url-menu", lambda im: has_color(im, (15, 20, 31), 3000))
+            self.key("esc")
+            self.words("url-cancel", "Label")
+            self.keys("ctrl+shift+g 1 ctrl+shift+v")
+            expected = "https://example.org/target"
         elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)

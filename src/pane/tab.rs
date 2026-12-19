@@ -369,6 +369,15 @@ impl TabManager {
             && pane.terminal.grid.frame_complete
     }
 
+    pub fn update_visibility(&mut self, displayed: bool) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            for (&id, pane) in &mut tab.panes {
+                pane.terminal.set_visible(displayed && index == self.active_tab
+                    && tab.zoomed_pane.is_none_or(|zoom| zoom == id));
+            }
+        }
+    }
+
     /// Read the focused PTY first, then rotate through peers within the frame budget.
     pub fn process_all_pty(&mut self, preserve_frames: bool) -> (bool, bool) {
         use std::time::{Duration, Instant};
@@ -587,6 +596,27 @@ mod navigation_tests {
         assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
         tab.toggle_zoom();
         assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn visibility_follows_tab_zoom_and_vt_ownership() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let id = tabs.next_pane_id();
+        tabs.active_tab_mut().split(id, terminal(), Direction::Horizontal, area);
+        let visible = |tabs: &TabManager, id| {
+            tabs.tabs[0].panes[&id].terminal.grid.visibility_report() == b"\x1b[?999;1n"
+        };
+        tabs.update_visibility(true);
+        assert!(visible(&tabs, PaneId(0)) && visible(&tabs, id));
+        tabs.active_tab_mut().toggle_zoom();
+        tabs.update_visibility(true);
+        assert!(!visible(&tabs, PaneId(0)) && visible(&tabs, id));
+        tabs.new_tab(terminal(), area);
+        tabs.update_visibility(true);
+        assert!(!visible(&tabs, id));
+        tabs.update_visibility(false);
+        assert_eq!(tabs.active_terminal_mut().grid.visibility_report(), b"\x1b[?999;2n");
     }
 
     #[test]

@@ -134,6 +134,11 @@ def run(case, *, check_removal=False):
             display("\033[?1006l\033[?1000l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
+    elif case == "sized-text":
+        display("\033]66;w=2;A\a \033]66;w=1;日\a  Z\r\n"
+                "\033]17;#112233\a\033]19;#ff0000\a  █  \r\n")
+    elif case == "url-copy":
+        display("\033]8;;https://example.org/target\aLabel\033]8;;\a\r\nPaste > ")
     elif case == "clipboard":
         data = base64.b64encode("bcon-52".encode()).decode()
         display(f"\033]52;c;{data}\aPaste > ")
@@ -388,6 +393,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         raise ValueError(case)
     Path(case + ".ready").touch()
     Path(case + ".received").write_text(input())
+    if case == "sized-text":
+        display("\033]117\a\033]119\a")
     if case == "kitty" and check_removal:
         display("\033[Habc\033[2;1H\033[2K\033[5;1Hupdated")
         input()

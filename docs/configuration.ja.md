@@ -62,6 +62,10 @@ TOML の構文や型の誤り、存在しない設定項目、未対応のキー
 
 使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+o"` などを追加します。全プリセットで既定は未割り当てです。`bcon --check-config` で割り当ての重複を確認できます。
 
+`[keybinds]` で `copy_url = "ctrl+shift+g"` のように指定すると、現在のペインで見えている URL の一覧を開けます。既定では未割り当てです。数字の 1〜9 でコピー、左右キーでページ切り替え、Esc でキャンセルします。OSC 8 のリンクは表示名よりリンク先を優先します。外部アプリは起動しません。
+
+`[mouse]` の `word_delimiters` に追加の区切り文字を指定できます。既定では空白で区切り、パスはまとめて選択できます。`select_quoted = true` で、一重または二重引用符に囲まれた部分をダブルクリックすると、引用符を除く中身を選択します。画面内で折り返した行にも対応します。`hide_when_typing = true` は文字入力時にマウスポインターを隠します。修飾キーだけの入力やドラッグ中は表示を維持し、移動またはクリックで再表示します。
+
 シェルが出力開始時に OSC 133 C、完了時に D を送る必要があります。現在のペインでこの区間のテキストをコピーし、自動折り返しをつなぎ、明示的な改行を残します。空の区間、終了前、代替画面、開始位置が履歴から消えた場合はクリップボードを変更しません。保持されているセルを読むため、後で同じ範囲が編集されるとコピー内容も変わります。最新画面では、次のコマンドが始まるまで直前の出力をコピーできます。
 
 履歴では、コピーしたいコマンドのプロンプトを画面の先頭に合わせて同じ操作をします。シェルが OSC 133 A でプロンプトの位置も知らせる必要があります。ペインごとに最大 256 件の位置を記録し、ウィンドウ幅が変わると再計算します。画面先頭に対応する記録がなければ何もコピーしません。
@@ -91,6 +95,7 @@ render_mode = "grayscale"           # 既定値。サブピクセル描画には
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
 # copy_last_output = "ctrl+shift+o"
+# copy_url = "ctrl+shift+g"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]
@@ -109,6 +114,9 @@ xkb_layout = "jp"            # XKB キーボードレイアウト
 xkb_options = "ctrl:nocaps"  # XKB オプション (Caps Lock を Ctrl に)
 
 [mouse]
+word_delimiters = ""
+select_quoted = false
+hide_when_typing = false
 speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、4K では 1.5〜2.0 推奨)
 
 [display]

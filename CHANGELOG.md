@@ -9,9 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Copy visible links with the optional `copy_url` shortcut. Configure double-click selection with `mouse.word_delimiters` and `mouse.select_quoted`, and hide the pointer with `mouse.hide_when_typing`.
+- Report pane visibility with CSI ? 998 n and DEC mode 2033. Support selection colors (OSC 17, 19, 117 and 119) and one- or two-cell widths for a single grapheme (OSC 66).
+- Translate vertical wheel steps into cursor keys when an alternate-screen application enables DEC mode 1007 without mouse reporting.
+
 - Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
 
 ### Fixed
+
+- Preserve the unaffected parts of scrolling Sixel images when writing or erasing text.
 
 - Preserve Kitty images during text edits and partial erases. Clip scrolling images at vertical margins and keep separate negative-z images on the same row.
 - Keep Sixel images outside a partial line erase intact.
