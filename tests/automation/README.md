@@ -1,5 +1,17 @@
 # Real-VT application testing
 
+## Alacritty reference recordings
+
+Run `python3 tests/automation/alacritty_ref.py --checkout /path/to/alacritty`
+as an ordinary user with Python 3.11+ and the bcon build dependencies.
+The tool builds a temporary copy of bcon and compares visible cells
+after replaying the same recording in blocks and one byte at a time.
+Set an absolute `CARGO_TARGET_DIR` to reuse the build across runs.
+A chunk-dependent result fails the run. Differences with Alacritty are
+reported for review since the two terminals intentionally differ.
+See the [pinned revision and probe commands](../../docs/alacritty-probes.ja.md)
+and [expected differences](../../docs/alacritty-vt.ja.md).
+
 ## RPM guests
 
 Run one command per distribution from the repository root. Use the same QEMU

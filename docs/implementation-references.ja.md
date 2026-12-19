@@ -6,6 +6,8 @@
 
 [Windows Terminal の実装調査と採用候補](windows-terminal.ja.md) では、文字・GPU・履歴・設定の比較、[VT と入力](windows-terminal-vt.ja.md)、[bcon での再現実験](windows-terminal-probes.ja.md) を扱う。
 
+[Alacritty の実装調査と採用候補](alacritty.ja.md) では、描画と PTY、[VT と入力の差分](alacritty-vt.ja.md)、[45 件の再生・xterm との照合・検索計測の手順](alacritty-probes.ja.md)をまとめた。
+
 ## コンソールで問題が起きたときの切り分け
 
 | 症状 | 最初に見るもの | 次に読む箇所 |
