@@ -2646,7 +2646,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_fds = Vec::new();
 
     // Mouse state
-    use input::pointer::HistorySlide;
+    use input::pointer::{HistorySlide, WheelTarget};
     let mut history_slide: Option<HistorySlide> = None;
     let mut pointer = input::pointer::PointerState::default();
     let mut mouse_x: f64 = (screen_w / 2) as f64;
@@ -2806,6 +2806,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
+        let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         available_rect = pane::PaneRect::new(
             margin_x,
             margin_y,
@@ -3989,7 +3990,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if let Some(slide) = history_slide.take_if(|s| !matches!(&event,
                     input::evdev::InputEvent::Mouse(input::MouseEvent::Scroll {
                         finger: true, stream, x, y, axis, lines, ..
-                    }) if *stream == s.stream
+                    }) if *stream == s.stream && (!tab_bar_visible || (*y as f32) < tab_bar_y)
                         && (*axis != input::ScrollAxis::Vertical || *lines != 0.0)
                         && (!multi_pane_mouse || pane_hit_rects.iter().any(|(id, r)|
                             *id == s.pane && r.contains(*x as f32, *y as f32)))
@@ -4878,7 +4879,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             continue;
                         }
                         input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, x, stream, .. } => {
-                            let steps = pointer.wheel(None, *stream)
+                            let steps = pointer.wheel(WheelTarget::Notifications, *stream)
                                 .steps(input::ScrollAxis::Vertical, *notches, true);
                             if *notches == 0.0 { continue; }
                             if (*x as f32) >= panel_x {
@@ -4900,20 +4901,34 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                // Tab bar click: switch tab
-                if let input::MouseEvent::ButtonPress { button, x, y, .. } = mouse {
-                    if *button == input::MouseButton::Left && tab_bar_visible {
-                        let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
-                        if *y as f32 >= tab_bar_y {
-                            if let Some(idx) = tab_bar.hit(*x as f32) {
-                                // Drop term borrow before accessing tab_mgr
-                                let _ = term;
-                                needs_redraw |= tab_mgr.select_tab(idx);
-                                continue 'main_loop;
+                // The tab strip owns new pointer actions. Existing drags still
+                // receive motion and release even when crossing the strip.
+                if tab_bar_visible {
+                    match mouse {
+                        input::MouseEvent::ButtonPress { button, x, y, .. } if *y as f32 >= tab_bar_y => {
+                            if *button == input::MouseButton::Left {
+                                if let Some(idx) = tab_bar.hit(*x as f32) {
+                                    needs_redraw |= tab_mgr.select_tab(idx);
+                                    continue 'main_loop;
+                                }
                             }
-                            // Clicked on tab bar but not on a tab — consume the click
                             continue;
                         }
+                        input::MouseEvent::Move { y, .. } if *y as f32 >= tab_bar_y
+                            && pointer.drag.is_none() && pointer.held.is_empty() => continue,
+                        input::MouseEvent::Scroll { axis, notches, y, stream, .. } if *y as f32 >= tab_bar_y => {
+                            if *axis == input::ScrollAxis::Vertical && pointer.drag.is_none() && pointer.held.is_empty() {
+                                let steps = pointer.wheel(WheelTarget::TabBar, *stream).steps(*axis, *notches, true);
+                                if steps != 0 {
+                                    let idx = tab_mgr.active_tab.saturating_add_signed(steps as isize)
+                                        .min(tab_mgr.tab_count() - 1);
+                                    needs_redraw |= tab_mgr.select_tab(idx);
+                                    continue 'main_loop;
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
 
@@ -5160,7 +5175,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             && term.search.is_none() && term.copy_mode.is_none() && pointer.drag.is_none();
                         let report = use_mouse_wheel || alternate;
                         let amount = if report { *notches } else { *lines };
-                        let wheel = pointer.wheel(Some(target), *stream);
+                        let wheel = pointer.wheel(WheelTarget::Pane(target), *stream);
                         let steps = if *finger && report && *axis == input::ScrollAxis::Vertical {
                             wheel.finger_steps(amount)
                         } else {

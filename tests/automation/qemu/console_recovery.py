@@ -383,6 +383,19 @@ sudo chvt 2""")
             guest.pointer(50, 100)
             guest.expect(f"tab-{i}", lambda im: im.getpixel((x, h - 1))[:3] == (102, 153, 255))
         print("PASS overflowing tab titles, hit testing and active indicator", flush=True)
+        sh(": >events")
+        for button, expected in (("right", -1), ("wheel-down", -1), ("wheel-up", -2)):
+            for down in (True, False):
+                guest.pointer(x, h - 10, button, down)
+            assert state()[0] == pids[expected], button
+        assert not sh("cat events"), "tab strip input reached the PTY"
+        guest.pointer(80, 100, "left")
+        guest.pointer(x, h - 10)
+        guest.pointer(x, h - 10, "left", False)
+        wait_for("drag release on tab strip", lambda: "m" in sh("cat events"), 6)
+        reports = sh("cat events")
+        assert re.fullmatch(r'\x1b\[<0;\d+;\d+M(?:\x1b\[<32;\d+;\d+M)+\x1b\[<0;\d+;\d+m', reports), repr(reports)
+        print("PASS tab scrolling, endpoint, PTY isolation and drag release", flush=True)
         return
 
     def gesture(op):

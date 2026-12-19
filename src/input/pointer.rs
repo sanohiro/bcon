@@ -118,6 +118,13 @@ impl Drag {
     pub fn deadline(&self) -> Option<Instant> { self.next }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WheelTarget {
+    Pane(PaneId),
+    Notifications,
+    TabBar,
+}
+
 #[derive(Default)]
 pub struct PointerState {
     pub drag: Option<Drag>,
@@ -126,7 +133,7 @@ pub struct PointerState {
     // Last coordinates in the owning pane, before any relayout or focus change.
     pub position: (usize, usize, Option<(u32, u32)>),
     pub clicks: Clicks,
-    wheel_target: Option<(Option<PaneId>, u64)>,
+    wheel_target: Option<(WheelTarget, u64)>,
     wheel: WheelRemainder,
 }
 
@@ -144,10 +151,10 @@ impl PointerState {
         self.wheel_target = None;
     }
 
-    /// None is the notification panel, which scrolls in whole entries.
-    pub fn wheel(&mut self, pane: Option<PaneId>, stream: u64) -> &mut WheelRemainder {
-        if self.wheel_target != Some((pane, stream)) {
-            self.wheel_target = Some((pane, stream));
+    /// Fractional notches belong to one device and one input target.
+    pub fn wheel(&mut self, target: WheelTarget, stream: u64) -> &mut WheelRemainder {
+        if self.wheel_target != Some((target, stream)) {
+            self.wheel_target = Some((target, stream));
             self.wheel = WheelRemainder::default();
         }
         &mut self.wheel
@@ -186,17 +193,18 @@ mod tests {
     fn partial_scroll_ends_per_axis_and_cannot_cross_devices_or_panes() {
         use super::super::ScrollAxis::{Horizontal, Vertical};
         let mut pointer = PointerState::default();
-        let wheel = pointer.wheel(Some(PaneId(1)), 1);
+        let wheel = pointer.wheel(WheelTarget::Pane(PaneId(1)), 1);
         assert_eq!(wheel.steps(Vertical, 0.75, true), 0);
         assert_eq!(wheel.steps(Horizontal, 0.75, true), 0);
         assert_eq!(wheel.steps(Vertical, 0.0, true), 0);
         assert_eq!(wheel.steps(Horizontal, 0.25, true), 1);
         assert_eq!(wheel.steps(Vertical, 0.75, true), 0);
-        assert_eq!(pointer.wheel(Some(PaneId(1)), 2).steps(Vertical, 0.75, true), 0);
-        assert_eq!(pointer.wheel(Some(PaneId(2)), 2).steps(Vertical, 0.75, true), 0);
-        assert_eq!(pointer.wheel(Some(PaneId(2)), 2).steps(Vertical, 0.25, true), 1);
-        assert_eq!(pointer.wheel(None, 2).steps(Vertical, 0.75, true), 0);
-        assert_eq!(pointer.wheel(Some(PaneId(2)), 2).steps(Vertical, 0.25, true), 0);
+        assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(1)), 2).steps(Vertical, 0.75, true), 0);
+        assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.75, true), 0);
+        assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.25, true), 1);
+        assert_eq!(pointer.wheel(WheelTarget::Notifications, 2).steps(Vertical, 0.75, true), 0);
+        assert_eq!(pointer.wheel(WheelTarget::TabBar, 2).steps(Vertical, 0.75, true), 0);
+        assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.25, true), 0);
     }
 
     #[test]
