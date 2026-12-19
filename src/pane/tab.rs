@@ -391,13 +391,18 @@ impl TabManager {
     }
 
     /// Switch to next tab
-    pub fn next_tab(&mut self) -> bool {
-        self.tabs.len() > 1 && self.select_tab((self.active_tab + 1) % self.tabs.len())
+    pub fn next_tab(&mut self, wrap: bool) -> bool {
+        let next = self.active_tab + 1;
+        self.select_tab(if wrap && next == self.tabs.len() { 0 } else { next })
     }
 
     /// Switch to previous tab
-    pub fn prev_tab(&mut self) -> bool {
-        self.tabs.len() > 1 && self.select_tab((self.active_tab + self.tabs.len() - 1) % self.tabs.len())
+    pub fn prev_tab(&mut self, wrap: bool) -> bool {
+        self.select_tab(if wrap && self.active_tab == 0 {
+            self.tabs.len().saturating_sub(1)
+        } else {
+            self.active_tab.saturating_sub(1)
+        })
     }
 
     /// A completed synchronized frame must survive until it is submitted, even
@@ -760,7 +765,7 @@ mod navigation_tests {
         let mut tabs = TabManager::new(terminal(), area);
         tabs.active_terminal_mut().grid.clear_dirty();
         assert!(!tabs.toggle_last_tab());
-        assert!(!tabs.prev_tab() && !tabs.next_tab() && !tabs.select_tab(0));
+        assert!(!tabs.prev_tab(true) && !tabs.next_tab(true) && !tabs.select_tab(0));
         assert!(!tabs.active_terminal().grid.has_dirty_rows());
         let second = tabs.new_tab(terminal(), area);
         let third = tabs.new_tab(terminal(), area);
@@ -773,6 +778,25 @@ mod navigation_tests {
         tabs.remove_tab(0);
         assert!(!tabs.toggle_last_tab());
         assert_eq!(tabs.active_pane_id(), third);
+    }
+
+    #[test]
+    fn tab_repeat_stops_without_changing_focus_or_damage_at_the_edge() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.next_tab(false));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        assert!(tabs.next_tab(true));
+        assert_eq!(tabs.active_tab, 0);
+        assert!(!tabs.prev_tab(false));
+        assert!(tabs.prev_tab(true));
+        assert_eq!(tabs.active_tab, 2);
+        assert!(tabs.prev_tab(false));
+        assert_eq!(tabs.active_tab, 1);
+        assert!(tabs.next_tab(false));
     }
 
     #[test]

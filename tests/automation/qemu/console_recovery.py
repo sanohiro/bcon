@@ -331,7 +331,7 @@ def pointer_checks(guest, password, case):
     from console_sleep import suspend
     sh = guest.shell
     if case == "tabs":
-        sh("touch long_titles")
+        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n' >.config/bcon/config.toml; touch long_titles")
     elif case == "routing":
         sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
@@ -470,6 +470,17 @@ sudo chvt 2""")
         restored_x = round(w * (count - 2.5) / (count - 1))
         guest.expect("tab-restored", lambda im: im.getpixel((restored_x, h - 1))[:3] == (102, 153, 255))
         print("PASS close returns to the most recently used surviving tab", flush=True)
+        for key, edge, wrapped in (("pgdn", pids[-1], pids[1]), ("pgup", pids[1], pids[-1])):
+            # Start one tab away and keep holding through two repeats.
+            if key == "pgup":
+                guest.key("ctrl", "pgdn")
+            guest.qmp("send-key", keys=[{"type": "qcode", "data": k} for k in ("ctrl", key)],
+                      **{"hold-time": 500})
+            time.sleep(.75)
+            assert state()[0] == edge, key
+            guest.key("ctrl", key)
+            assert state()[0] == wrapped, key
+        print("PASS held tab shortcuts stop at the edge and fresh presses wrap", flush=True)
         return
 
     def gesture(op):

@@ -34,8 +34,8 @@ start a different configured shortcut.
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
 | Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab |
-| Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
-| Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
+| Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab. Hold to stop at the last tab, press again to wrap |
+| Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab. Hold to stop at the first tab, press again to wrap |
 
 ## Jump from a notification
 

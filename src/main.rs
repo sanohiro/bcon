@@ -4625,12 +4625,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     if raw.matches_binding(&bindings.next_tab) {
                         let _ = term;
-                        needs_redraw |= tab_mgr.next_tab();
+                        needs_redraw |= tab_mgr.next_tab(raw.action == input::KeyAction::Press);
                         continue 'main_loop;
                     }
                     if raw.matches_binding(&bindings.prev_tab) {
                         let _ = term;
-                        needs_redraw |= tab_mgr.prev_tab();
+                        needs_redraw |= tab_mgr.prev_tab(raw.action == input::KeyAction::Press);
                         continue 'main_loop;
                     }
 
@@ -5255,12 +5255,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         match action {
                             input::GestureAction::SwipeNextTab => {
                                 let _ = term;
-                                needs_redraw |= tab_mgr.next_tab();
+                                needs_redraw |= tab_mgr.next_tab(true);
                                 continue 'main_loop;
                             }
                             input::GestureAction::SwipePrevTab => {
                                 let _ = term;
-                                needs_redraw |= tab_mgr.prev_tab();
+                                needs_redraw |= tab_mgr.prev_tab(true);
                                 continue 'main_loop;
                             }
                             input::GestureAction::PinchZoom(scale) => {
