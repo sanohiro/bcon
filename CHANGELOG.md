@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reduce aliasing when the GLES image renderer shrinks both dimensions below half size.
 - Holding a tab navigation shortcut stops at the first or last tab. Press it again to wrap.
 - Reverse direction in a tab bar, notification list or URL picker without losing the first wheel step to a previous partial step.
 - Closing the active tab returns to the most recently used open tab, including when its last shell exits.
@@ -45,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep extra mouse buttons and wheel reports in the original pane during a drag across a split.
+- Start a fresh selection after a triple click, another button press or dragging out of a cell and back.
 - Keep the original pane's pointer shape during a drag and use the default pointer over modal controls.
 - Ignore three-finger swipes that start vertically before turning sideways.
 - Keep mouse reports out of the application while the URL picker is open. Scroll through pages and keep the picker open at either end.
