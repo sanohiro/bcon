@@ -99,7 +99,7 @@ if [[ $(tty) == /dev/tty2 ]]; then
     if [[ -x /usr/bin/fcitx5 ]]; then
         fcitx5 -d >fcitx.log 2>&1
     fi
-    export RUST_LOG=info,bcon::terminal::parser=trace
+    export RUST_LOG=info,bcon::terminal::parser=trace,bcon::drm::cursor=debug
     python3 -m http.server 8765 --bind 127.0.0.1 --directory "$HOME/images" >http.log 2>&1 &
     echo $$ > bcon.pid
     exec "$HOME/bcon" --backend=seatd 2> bcon.log

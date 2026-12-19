@@ -103,7 +103,9 @@ const DEFAULT_CURSOR_SIZE: u32 = 64;
 /// so cursor movement is independent of the GPU rendering pipeline.
 pub struct HardwareCursor {
     pub shape: PointerShape,
-    handle: u32,
+    // Immutable cursor images belong to this DRM file and mode. Only
+    // allocate a shape when an application first requests it.
+    handles: [Option<u32>; PointerShape::ALL.len()],
     size: u32,
     device_fd: std::fs::File,
     crtc_id: u32,
@@ -118,10 +120,6 @@ impl HardwareCursor {
     ///
     /// Returns `None` if the driver doesn't support hardware cursors.
     pub fn new(device: &Device, crtc_handle: crtc::Handle) -> Option<Self> {
-        Self::with_shape(device, crtc_handle, PointerShape::default())
-    }
-
-    pub fn with_shape(device: &Device, crtc_handle: crtc::Handle, shape: PointerShape) -> Option<Self> {
         // Query cursor size from driver (fallback to 64x64)
         let size = [drm::DriverCapability::CursorWidth, drm::DriverCapability::CursorHeight]
             .into_iter().map(|cap| device.get_driver_capability(cap).ok()
@@ -129,9 +127,34 @@ impl HardwareCursor {
             .min().unwrap_or(DEFAULT_CURSOR_SIZE).min(256);
 
         let device_fd = device.dup_fd().ok()?;
-        let fd = device_fd.as_raw_fd();
-        let crtc_id: u32 = From::from(crtc_handle);
+        let mut cursor = Self {
+            shape: PointerShape::default(),
+            handles: [None; PointerShape::ALL.len()],
+            size,
+            device_fd,
+            crtc_id: crtc_handle.into(),
+            hotspot: (size / 2) as i32,
+        };
+        if !cursor.set_shape(cursor.shape) { return None; }
+        info!("Hardware cursor enabled ({}x{}, hotspot={})", size, size, cursor.hotspot);
+        Some(cursor)
+    }
 
+    /// Replacing just the BO preserves the hotspot and current position.
+    pub fn set_shape(&mut self, shape: PointerShape) -> bool {
+        if self.handles[shape as usize].is_none() {
+            let Some(handle) = self.allocate(shape) else { return false };
+            self.handles[shape as usize] = Some(handle);
+        }
+        self.shape = shape;
+        if self.show() { return true; }
+        warn!("Failed to set hardware cursor: {}", std::io::Error::last_os_error());
+        false
+    }
+
+    fn allocate(&self, shape: PointerShape) -> Option<u32> {
+        let fd = self.device_fd.as_raw_fd();
+        let size = self.size;
         // Create dumb buffer for cursor (ARGB8888)
         let mut create = DrmModeCreateDumb {
             height: size,
@@ -211,42 +234,8 @@ impl HardwareCursor {
             libc::munmap(ptr, create.size as usize);
         }
 
-        // Set cursor on CRTC via raw ioctl
-        let hotspot = (size / 2) as i32;
-        let mut cursor2 = DrmModeCursor2 {
-            flags: DRM_MODE_CURSOR_BO,
-            crtc_id,
-            x: 0,
-            y: 0,
-            width: size,
-            height: size,
-            handle: create.handle,
-            hot_x: hotspot,
-            hot_y: hotspot,
-        };
-
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_CURSOR2, &mut cursor2 as *mut _) } < 0 {
-            warn!(
-                "Failed to set hardware cursor: {}",
-                std::io::Error::last_os_error()
-            );
-            destroy_dumb(fd, create.handle);
-            return None;
-        }
-
-        info!(
-            "Hardware cursor enabled ({}x{}, hotspot={})",
-            size, size, hotspot
-        );
-
-        Some(Self {
-            shape,
-            handle: create.handle,
-            size,
-            device_fd,
-            crtc_id,
-            hotspot,
-        })
+        log::debug!("Allocated cursor shape {shape:?}");
+        Some(create.handle)
     }
 
     /// A driver can lose its cursor plane after a successful installation.
@@ -307,7 +296,7 @@ impl HardwareCursor {
 
     /// Show the cursor (re-enable with the stored buffer)
     fn show(&self) -> bool {
-        let hotspot = (self.size / 2) as i32;
+        let Some(handle) = self.handles[self.shape as usize] else { return false };
         let mut cursor2 = DrmModeCursor2 {
             flags: DRM_MODE_CURSOR_BO,
             crtc_id: self.crtc_id,
@@ -315,9 +304,9 @@ impl HardwareCursor {
             y: 0,
             width: self.size,
             height: self.size,
-            handle: self.handle,
-            hot_x: hotspot,
-            hot_y: hotspot,
+            handle,
+            hot_x: self.hotspot,
+            hot_y: self.hotspot,
         };
         unsafe {
             libc::ioctl(
@@ -331,9 +320,10 @@ impl HardwareCursor {
 
 impl Drop for HardwareCursor {
     fn drop(&mut self) {
-        // Hide cursor before destroying the buffer
-        self.hide();
-        destroy_dumb(self.device_fd.as_raw_fd(), self.handle);
+        if self.handles[self.shape as usize].is_some() { self.hide(); }
+        for handle in self.handles.into_iter().flatten() {
+            destroy_dumb(self.device_fd.as_raw_fd(), handle);
+        }
     }
 }
 

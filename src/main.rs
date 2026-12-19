@@ -5472,12 +5472,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let hovered = tab.zoomed_pane.or_else(|| tab.pane_at(mouse_x as f32, mouse_y as f32));
             let shape = hovered.and_then(|id| tab.panes.get(&id))
                 .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default();
-            if hw_cursor.as_ref().is_some_and(|cursor| cursor.shape != shape) {
-                // Dropping a cursor hides its plane, so retire it before installing the new buffer.
-                drop(hw_cursor.take());
-                hw_cursor = drm::HardwareCursor::with_shape(&drm_device, display_config.crtc_handle, shape);
-                let pos = display_config.cursor_position(mouse_x, mouse_y);
-                if !drm::HardwareCursor::position(&mut hw_cursor, pos, false) { needs_redraw = true; }
+            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
+                hw_cursor = None;
+                needs_redraw = true;
             }
             if hw_cursor.is_none() && software_shape != shape {
                 software_shape = shape;

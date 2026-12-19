@@ -39,6 +39,10 @@ for i in range(16):
             display(f"\033_G{header}q=2,m={more};{data[start:start+4096]}\033\\")
             header = ""
     display("\033[?2026l")
+for i, name in enumerate(("text", "pointer", "wait", "default", "crosshair") * 2):
+    while not Path(f"shape-{i}").exists():
+        time.sleep(.02)
+    display(f"\033]22;{name}\007")
 while not Path("start-yazi").exists():
     time.sleep(.02)
 display("\033_Ga=d,d=A,q=2;\033\\\033[2J\033[H\033[?25h")

@@ -588,7 +588,8 @@ int main(int argc, char **argv) {
     if (argc == 3) {
         check(!strcmp(ver->name, "vkms"));
         drmModeFB2 *fb = drmModeGetFB2(fd, strtoul(argv[2], NULL, 10));
-        check(fb && fb->handles[0] && fb->width == 1024 && fb->height == 768);
+        check(fb && fb->handles[0] && ((fb->width == 1024 && fb->height == 768) ||
+            (fb->width == 256 && fb->height == 256)));
         check(fb->pixel_format == DRM_FORMAT_XRGB8888 || fb->pixel_format == DRM_FORMAT_ARGB8888);
         struct drm_mode_map_dumb m = {.handle = fb->handles[0]};
         check(!drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m));

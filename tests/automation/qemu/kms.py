@@ -61,6 +61,40 @@ def read_layers(guest, planes):
     return ImageChops.add(top.convert("RGB"), background)
 
 
+def check_cursor_shapes(guest, directory, layers):
+    # This VKMS module exposes a 256px cursor centered at 512,384.
+    def cursor():
+        state = guest.shell("sudo cat /sys/kernel/debug/dri/1/state")
+        if terminal_layers(state) != layers:
+            raise AssertionError("OSC 22 changed the video or text plane")
+        for plane in re.split(r"(?m)^plane\[", state)[1:]:
+            if "crtc-pos=256x256+384+256" in plane:
+                return int(re.search(r"\n\s*fb=(\d+)", plane)[1])
+
+    def read(fb):
+        data = guest.shell(f"sudo ./probe /dev/dri/card1 {fb} | gzip -1", binary=True)
+        return gzip.decompress(data)
+
+    previous = cursor()
+    assert previous
+    shapes = {"crosshair": read(previous)}
+    for i, name in enumerate(("text", "pointer", "wait", "default", "crosshair") * 2):
+        guest.shell(f"touch shape-{i}")
+        # With a live replacement VKMS allocates the new FB before it
+        # releases the previous one. Avoid reading a just-retired ID.
+        wait_for(name, lambda: (fb := cursor()) and fb != previous, 5)
+        previous = cursor()
+        pixels = read(previous)
+        image = Image.frombytes("RGBA", (256, 256), pixels, "raw", "BGRA")
+        image.save(directory / f"cursor-{i}.png")
+        if not image.getbbox() or shapes.setdefault(name, pixels) != pixels:
+            raise AssertionError(f"missing or changed cursor artwork for {name}")
+    assert len(set(shapes.values())) == 5
+    allocations = guest.shell("grep -c 'Allocated cursor shape' bcon.log || true")
+    assert int(allocations) == 5, f"{allocations} cursor buffers for five shapes"
+    print("PASS cursor shapes, position and stable content planes", flush=True)
+
+
 def live_terminal(guest, directory):
     # Only inside this disposable guest, after both probes have released DRM.
     # Present VKMS as the first connected card to the normal seat backend.
@@ -131,6 +165,7 @@ def live_terminal(guest, directory):
     if not ImageChops.difference(pictures[8], pictures[10]).getbbox():
         raise AssertionError("missing subtitle")
     print("PASS bcon independent video and text updates, subtitles and cursor fallback", flush=True)
+    check_cursor_shapes(guest, directory, previous)
     guest.shell("touch start-yazi")
 
     def preview_visible():
