@@ -2,6 +2,7 @@
 //!
 //! Common helpers that don't fit in specialized modules.
 
+pub(crate) mod background;
 pub mod color;
 
 /// Read bounded, root-owned system data without hanging on a FIFO.

@@ -31,6 +31,7 @@ mod session;
 mod terminal;
 mod screenshot;
 mod utils;
+use utils::background::Background;
 
 use anyhow::{anyhow, Context, Result};
 use drm::profiles::DisplayStartup;
@@ -2720,7 +2721,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Screenshot flag
     let mut screenshot_request = None;
-    let mut screenshot_job: Option<std::thread::JoinHandle<Result<()>>> = None;
+    let mut screenshot_job: Option<Background<Result<()>>> = None;
 
     let mut mouse_hidden = false;
     let mut idle_hidden = false;
@@ -2786,7 +2787,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
     let mut next_ime_cleanup = Instant::now();
-    let mut pending_ime: Option<(ImeTarget, Option<u32>, std::thread::JoinHandle<input::ime::ImeAttempt>)> = None;
+    let mut pending_ime: Option<(ImeTarget, Option<u32>, Background<input::ime::ImeAttempt>)> = None;
 
     // DRM master state (for VT switching)
     let mut next_master_retry = Instant::now();
@@ -5488,8 +5489,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        if let Some((id, uid, job)) = pending_ime.take_if(|(_,_,job)| job.is_finished()) {
-            if let Ok(result) = job.join() {
+        if let Some(done) = pending_ime.as_ref().and_then(|(_, _, job)| job.completion()) {
+            let (id, uid, _) = pending_ime.take().unwrap();
+            if let Ok(result) = done {
                 if let Some(bus) = result.bus {
                     ime_buses.insert(uid, bus);
                 } else if result.client.is_err() && !ime_states.values().any(|s| s.uid == uid && s.client.as_ref().is_some_and(|ic| !ic.disconnected())) {
@@ -5629,8 +5631,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         let term = tab_mgr.active_terminal_mut();
 
-        if let Some(job) = screenshot_job.take_if(|job| job.is_finished()) {
-            match job.join() {
+        if let Some(done) = screenshot_job.as_ref().and_then(Background::completion) {
+            screenshot_job = None;
+            match done {
                 Ok(Ok(())) => {
                     bell_flash_until = Some(Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
                     needs_redraw = true;
@@ -5891,7 +5894,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
-            if pending_ime.is_some() || screenshot_job.is_some() || !pending_input.is_empty() {
+            let ime_timer = pending_ime.as_ref().is_some_and(|(_, _, job)| !job.register(&mut idle_fds));
+            let screenshot_timer = screenshot_job.as_ref().is_some_and(|job| !job.register(&mut idle_fds));
+            if ime_timer || screenshot_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
             wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
@@ -9254,7 +9259,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     if let Some(job) = screenshot_job {
-        let _ = job.join();
+        let _ = job.result.recv();
     }
 
     // Pre-shutdown: send SIGHUP to ALL child processes in parallel

@@ -1,8 +1,8 @@
 //! Keep filesystem latency off the display thread. Only the submitting pane
 //! pauses its parser, preserving the order of placement and cursor commands.
 use super::{kitty, session_image::SessionImageOpener, KittyPlacement, Terminal};
-use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::sync::mpsc::{self, TryRecvError};
+use crate::utils::background::Background;
+use std::sync::mpsc::TryRecvError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,7 @@ pub(super) struct Command {
 
 pub(super) struct Job {
     command: Command,
-    result: mpsc::Receiver<Output>,
-    wake: Option<UnixStream>,
+    worker: Background<Output>,
     deadline: Instant,
 }
 
@@ -45,8 +44,7 @@ impl Terminal {
     /// if completion raced with registration. Keep the old timer on EMFILE.
     pub fn file_wait(&self, fds: &mut Vec<libc::pollfd>, now: Instant) -> Option<Instant> {
         let job = self.file_job.as_ref()?;
-        if let Some(wake) = &job.wake {
-            fds.push(libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 });
+        if job.worker.register(fds) {
             Some(job.deadline)
         } else {
             Some(job.deadline.min(now + Duration::from_millis(4)))
@@ -65,20 +63,13 @@ impl Terminal {
             .is_ok()
         {
             let permit = Permit;
-            let (wake, signal) = UnixStream::pair().ok().unzip();
-            let (tx, result) = mpsc::channel();
-            let worker = std::thread::Builder::new()
-                .name("bcon-image".into())
-                .spawn(move || {
-                    let _permit = permit;
-                    let _ = tx.send(decode());
-                    drop(signal);
-                });
-            if worker.is_ok() {
+            if let Ok(worker) = Background::spawn("bcon-image", move || {
+                let _permit = permit;
+                decode()
+            }) {
                 self.file_job = Some(Job {
                     command,
-                    result,
-                    wake,
+                    worker,
                     deadline: Instant::now() + Duration::from_secs(5),
                 });
                 return;
@@ -89,7 +80,7 @@ impl Terminal {
 
     pub(super) fn poll_file(&mut self) {
         let Some(job) = &self.file_job else { return };
-        let result = match job.result.try_recv() {
+        let result = match job.worker.result.try_recv() {
             Ok((slot, result)) => {
                 self.image_opener = slot;
                 Some(result)
@@ -133,7 +124,7 @@ mod tests {
     #[test]
     fn completion_wakes_the_display_and_preserves_following_bytes() {
         let mut pane = Terminal::new(10, 3).unwrap();
-        let (release, blocked) = mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
         pane.start_file(request(kitty::KittyAction::Query), move || {
             blocked.recv_timeout(Duration::from_secs(2)).unwrap();
             (None, Err(kitty::FILE_READ_ERROR.into()))

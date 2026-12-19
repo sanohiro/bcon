@@ -711,33 +711,31 @@ pub fn connect_in_background(
     uid: Option<u32>,
     address: Option<String>,
     restart_user_daemon: bool,
-) -> std::io::Result<std::thread::JoinHandle<ImeAttempt>> {
-    std::thread::Builder::new()
-        .name("bcon-ime-connect".into())
-        .spawn(move || {
-            let mut bus = None;
-            let client = (|| {
-                let launching = address.is_none() || (uid.is_none() && restart_user_daemon);
-                let address = match address {
-                    Some(address) => {
-                        if uid.is_none() && restart_user_daemon {
-                            start_fcitx5(&address);
-                        }
-                        address
+) -> std::io::Result<crate::utils::background::Background<ImeAttempt>> {
+    crate::utils::background::Background::spawn("bcon-ime-connect", move || {
+        let mut bus = None;
+        let client = (|| {
+            let launching = address.is_none() || (uid.is_none() && restart_user_daemon);
+            let address = match address {
+                Some(address) => {
+                    if uid.is_none() && restart_user_daemon {
+                        start_fcitx5(&address);
                     }
-                    None => {
-                        let new_bus = start_user_bus(
-                            uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()),
-                        )?;
-                        let address = new_bus.address.clone();
-                        bus = Some(new_bus);
-                        address
-                    }
-                };
-                ImeClient::try_new(Endpoint { address, launching })
-            })();
-            ImeAttempt { bus, client }
-        })
+                    address
+                }
+                None => {
+                    let new_bus = start_user_bus(
+                        uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()),
+                    )?;
+                    let address = new_bus.address.clone();
+                    bus = Some(new_bus);
+                    address
+                }
+            };
+            ImeClient::try_new(Endpoint { address, launching })
+        })();
+        ImeAttempt { bus, client }
+    })
 }
 
 async fn preload_group_mozc(connection: &zbus::Connection) -> zbus::Result<()> {
