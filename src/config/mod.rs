@@ -505,6 +505,10 @@ pub struct KeybindConfig {
     pub toggle_last_tab: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub toggle_last_pane: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub move_tab_left: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub move_tab_right: Vec<String>,
 }
 
 /// Keybind deserializer: accepts string or array
@@ -856,6 +860,8 @@ impl KeybindConfig {
             prev_tab: pane.prev_tab,
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
         }
     }
 
@@ -917,6 +923,8 @@ impl KeybindConfig {
             prev_tab: pane.prev_tab,
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
         }
     }
 
@@ -976,6 +984,8 @@ impl KeybindConfig {
             prev_tab: pane.prev_tab,
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
         }
     }
 }

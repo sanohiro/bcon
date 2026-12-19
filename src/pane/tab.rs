@@ -327,6 +327,15 @@ impl TabManager {
         true
     }
 
+    /// Move the entire tab without changing focus history or terminal damage.
+    pub fn move_active_tab(&mut self, target: usize) -> bool {
+        if target >= self.tabs.len() || target == self.active_tab { return false; }
+        let tab = self.tabs.remove(self.active_tab);
+        self.tabs.insert(target, tab);
+        self.active_tab = target;
+        true
+    }
+
     pub fn toggle_last_tab(&mut self) -> bool {
         // This shortcut targets a specific tab. Never substitute an older
         // tab if the immediate predecessor has already closed.
@@ -849,6 +858,32 @@ mod navigation_tests {
         assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
         tab.toggle_zoom();
         assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn reordering_preserves_neighbors_zoom_and_focus_history() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let first = tabs.active_pane_id();
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        let split = tabs.split(Direction::Vertical, terminal(), area);
+        assert!(tabs.active_tab_mut().toggle_zoom());
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.move_active_tab(3));
+        assert!(!tabs.move_active_tab(2));
+        assert!(tabs.move_active_tab(0));
+        assert_eq!(tabs.active_pane_id(), split);
+        assert!(tabs.is_zoomed());
+        assert!(tabs.active_tab().panes.contains_key(&third));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        assert_eq!(tabs.tabs[1].active_pane, first);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), second);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), split);
+        assert!(tabs.close_active_tab());
+        assert_eq!(tabs.active_pane_id(), second);
     }
 
     #[test]

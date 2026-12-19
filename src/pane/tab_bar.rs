@@ -1,6 +1,41 @@
 //! Retain the same tab geometry for rendering and pointer input.
 use super::tab::TabManager;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
+
+/// A click selects immediately. Only a horizontal drag to another visible
+/// slot can move the tab. Never reuse an index after a tab was closed.
+pub struct TabDrag {
+    owner: super::PaneId,
+    count: usize,
+    source: usize,
+    start: f32,
+    pub target: Option<usize>,
+}
+
+impl TabDrag {
+    pub fn new(tabs: &TabManager, x: f32) -> Self {
+        Self {
+            owner: tabs.active_pane_id(), count: tabs.tab_count(),
+            source: tabs.active_tab, start: x, target: None,
+        }
+    }
+
+    pub fn valid(&self, tabs: &TabManager) -> bool {
+        self.owner == tabs.active_pane_id() && self.count == tabs.tab_count()
+            && self.source == tabs.active_tab
+    }
+
+    pub fn motion(&mut self, bar: &TabBar, x: f32, over_bar: bool) -> bool {
+        let target = if over_bar && (x - self.start).abs() >= 5. {
+            bar.hit(x).filter(|&idx| idx != self.source)
+        } else {
+            None
+        };
+        let changed = self.target != target;
+        self.target = target;
+        changed
+    }
+}
 
 #[derive(Default)]
 pub struct TabBar {
@@ -11,6 +46,10 @@ pub struct TabBar {
 }
 
 impl TabBar {
+    pub fn slot(&self, index: usize) -> Option<usize> {
+        index.checked_sub(self.first).filter(|&i| i < self.items.len())
+    }
+
     pub fn hit(&self, x: f32) -> Option<usize> {
         self.items.iter().position(|(_, _, l, r)| *l <= x && x < *r)
             .map(|slot| self.first + slot)
@@ -41,7 +80,7 @@ impl TabBar {
         let mut items: Vec<_> = self.titles.iter().enumerate().map(|(i, title)| {
             let n = i + 1;
             let label = if title.is_empty() { format!("{n}:Tab {n}") } else { format!("{n}:{title}") };
-            let cols: usize = label.chars().map(|c| c.width().unwrap_or(0)).sum();
+            let cols = label.width();
             let start = x;
             let end = x + ((cols + 4) as f32 * cell).min(200.);
             x = end + 1.;
@@ -66,13 +105,13 @@ impl TabBar {
             }
         }
         for (label, _, start, end) in &mut items {
-            let mut remaining = (((*end - *start) / cell) as usize).saturating_sub(2);
-            for (offset, ch) in label.char_indices() {
-                let Some(rest) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
-                    label.truncate(offset);
-                    break;
-                };
-                remaining = rest;
+            let cols = (((*end - *start) / cell) as usize).saturating_sub(2);
+            // When even the prefix barely fits, keep the tab number.
+            let digits = label.find(':').unwrap_or(0);
+            if cols <= digits + 1 {
+                label.truncate(cols.min(digits));
+            } else {
+                crate::ellipsize(label, cols);
             }
         }
         self.first = first;
@@ -118,11 +157,29 @@ mod tests {
         assert!(bar.update(&tabs, 1024, 10.));
         assert_eq!(bar.hit(1023.), Some(6));
         assert_eq!(bar.hit(1024.), None);
-        assert_eq!(bar.items[0].0, "1:日本語の端");
+        assert_eq!(bar.items[0].0, "1:日本語の…");
         tabs.active_terminal_mut().grid.window_title = Some("日本語の端末の二".into());
         assert!(!bar.update(&tabs, 1024, 10.));
         assert!(bar.update(&tabs, 1920, 10.));
         assert!(bar.items.last().unwrap().0.ends_with('二'));
+    }
+
+    #[test]
+    fn dragging_uses_visible_slots_and_rejects_stale_or_outside_drops() {
+        let mut bar = TabBar::default();
+        let mut tabs = tabs(10, "terminal");
+        bar.update(&tabs, 81, 10.);
+        let mut drag = TabDrag::new(&tabs, 61.);
+        assert!(drag.motion(&bar, 10., true));
+        assert_eq!(drag.target, Some(8));
+        assert_eq!(bar.slot(8), Some(0));
+        assert_eq!(bar.slot(0), None);
+        assert!(drag.motion(&bar, 10., false));
+        assert_eq!(drag.target, None);
+        assert!(!drag.motion(&bar, 62., true));
+        assert!(drag.valid(&tabs));
+        tabs.close_active_tab();
+        assert!(!drag.valid(&tabs));
     }
 
     #[test]

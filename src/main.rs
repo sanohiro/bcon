@@ -1199,7 +1199,7 @@ bindings! {
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
     close_pane, swap_pane, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
-    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane,
+    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
 
 #[test]
@@ -1216,6 +1216,8 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.paste_single_line.bindings.is_empty());
         assert!(defaults.toggle_last_tab.bindings.is_empty());
         assert!(defaults.toggle_last_pane.bindings.is_empty());
+        assert!(defaults.move_tab_left.bindings.is_empty());
+        assert!(defaults.move_tab_right.bindings.is_empty());
         keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
         keys.copy.clear();
         let bindings = Bindings::new(&keys);
@@ -1569,21 +1571,25 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
 /// Truncate a string to fit within `max_cols` display columns.
 /// CJK characters count as 2 columns. Appends "…" if truncated.
 fn truncate_to_width(s: &str, max_cols: usize) -> String {
-    if max_cols == 0 { return String::new(); }
-    if unicode_width::UnicodeWidthStr::width(s) <= max_cols { return s.to_owned(); }
-    let mut result = String::new();
-    let mut cols = 0;
-    for ch in s.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cols + w > max_cols.saturating_sub(1) {
-            // Reserve 1 col for ellipsis
-            result.push('\u{2026}'); // …
-            return result;
-        }
-        result.push(ch);
-        cols += w;
-    }
+    let mut result = s.to_owned();
+    ellipsize(&mut result, max_cols);
     result
+}
+
+fn ellipsize(text: &mut String, max_cols: usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if max_cols == 0 { text.clear(); return; }
+    if text.width() <= max_cols { return; }
+    let mut remaining = max_cols - 1;
+    for (offset, cluster) in text.grapheme_indices(true) {
+        let Some(rest) = remaining.checked_sub(cluster.width()) else {
+            text.truncate(offset);
+            text.push('…');
+            return;
+        };
+        remaining = rest;
+    }
 }
 
 #[test]
@@ -1591,6 +1597,9 @@ fn selection_and_titles_use_visible_columns() {
     assert_eq!(truncate_to_width("ab日", 4), "ab日");
     assert_eq!(truncate_to_width("ab日", 3), "ab…");
     assert_eq!(truncate_to_width("abc", 0), "");
+    assert_eq!(truncate_to_width("a👩‍💻bc", 4), "a👩‍💻…");
+    assert_eq!(truncate_to_width("a🇯🇵bc", 3), "a…");
+    assert_eq!(truncate_to_width("aか\u{3099}bc", 4), "aか\u{3099}…");
     let mut term = terminal::Terminal::new(6, 5).unwrap();
     term.scroll_offset = 2;
     handle_selection_key(&mut term, SelectionMove::End);
@@ -3440,6 +3449,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let has_tabs = tab_mgr.tab_count() > 1;
+        if pointer.tab.take_if(|drag| !drag.valid(&tab_mgr)).is_some() {
+            needs_redraw = true;
+        }
         let has_split = tab_mgr.active_tab().pane_count() > 1;
         let can_swap = has_split && !tab_mgr.is_zoomed();
         if pointer.divider.take_if(|drag| !can_swap || !drag.valid(&tab_mgr.active_tab().layout)).is_some() {
@@ -3979,7 +3992,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !pending_input.is_empty() {
                 // A hardware-only cursor move needs no terminal frame. Keep
                 // batching PTY bursts while the cursor moves independently.
-                cursor_only = !had_input && hw_cursor.is_some() && pointer.drag.is_none() && pointer.divider.is_none()
+                cursor_only = !had_input && hw_cursor.is_some() && !pointer.captured()
                     && !term.mouse_mode_enabled() && url_menu.is_none() && !notification_panel_open
                     && pending_input.iter().all(|event| matches!(event,
                         input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
@@ -4124,7 +4137,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if raw.action == input::KeyAction::Press {
                         key_owners.remove(&raw.keycode);
                         search_keys.remove(&raw.keycode);
-                        if !input::is_modifier_keysym(raw.keysym) && pointer.divider.take().is_some() {
+                        if !input::is_modifier_keysym(raw.keysym)
+                            && (pointer.divider.take().is_some() || pointer.tab.take().is_some())
+                        {
                             pointer.clicks = Default::default();
                             needs_redraw = true;
                             if raw.keysym == xkbcommon::xkb::keysyms::KEY_Escape {
@@ -4649,6 +4664,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
+                    let left = has_tabs && raw.matches_binding(&bindings.move_tab_left);
+                    if left || (has_tabs && raw.matches_binding(&bindings.move_tab_right)) {
+                        let index = tab_mgr.active_tab;
+                        let target = if left { index.saturating_sub(1) } else { index + 1 };
+                        needs_redraw |= tab_mgr.move_active_tab(target);
+                        continue 'main_loop;
+                    }
                     if raw.matches_binding(&bindings.toggle_last_tab) {
                         if raw.action != input::KeyAction::Press { continue; }
                         let _ = term;
@@ -4909,6 +4931,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = false;
                     (mouse_x, mouse_y) = (x, y);
                 }
+                if let Some(mut drag) = pointer.tab.take() {
+                    match mouse {
+                        input::MouseEvent::ButtonRelease { button: input::MouseButton::Left, x, y } => {
+                            needs_redraw |= drag.target.is_some();
+                            drag.motion(&tab_bar, *x as f32, *y as f32 >= tab_bar_y);
+                            if let Some(target) = drag.target {
+                                needs_redraw |= tab_mgr.move_active_tab(target);
+                                continue 'main_loop;
+                            }
+                        }
+                        input::MouseEvent::Move { x, y } => {
+                            needs_redraw |= drag.motion(&tab_bar, *x as f32, *y as f32 >= tab_bar_y);
+                            pointer.tab = Some(drag);
+                        }
+                        input::MouseEvent::Cancel => needs_redraw = true,
+                        _ => pointer.tab = Some(drag),
+                    }
+                    continue;
+                }
                 // A divider owns the pointer until release. Only the guide
                 // moves during the drag, avoiding PTY reflow on each sample.
                 if let Some(mut drag) = pointer.divider.take() {
@@ -5020,6 +5061,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if *button == input::MouseButton::Left {
                                 if let Some(idx) = tab_bar.hit(*x as f32) {
                                     needs_redraw |= tab_mgr.select_tab(idx);
+                                    pointer.tab = Some(pane::tab_bar::TabDrag::new(&tab_mgr, *x as f32));
                                     continue 'main_loop;
                                 }
                             }
@@ -5555,7 +5597,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let tab = tab_mgr.active_tab();
             // Match the owner of pointer events, even if the mouse hasn't
             // moved since an overlay opened or an application drag ended.
-            let owner = if url_menu.is_some() || notification_panel_open {
+            let owner = if url_menu.is_some() || notification_panel_open || pointer.tab.is_some() {
                 None
             } else if pointer.captured() {
                 Some(tab.active_pane)
@@ -5566,7 +5608,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             };
             use terminal::pointer_shape::PointerShape;
             let divider = pointer.divider.as_ref().map(|drag| &drag.divider).or_else(|| {
-                if owner.is_some() || url_menu.is_some() || notification_panel_open || tab.zoomed_pane.is_some() {
+                if owner.is_some() || url_menu.is_some() || notification_panel_open || pointer.tab.is_some() || tab.zoomed_pane.is_some() {
                     return None;
                 }
                 tab.layout.divider_at(mouse_x as f32, mouse_y as f32)
@@ -8363,10 +8405,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             ui_renderer.flush(gl, screen_w, screen_h);
 
-            // Pass 3: Active indicator line + text labels
+            // The drop target gets a second underline until release.
+            let drop_slot = pointer.tab.as_ref().and_then(|drag| drag.target).and_then(|i| tab_bar.slot(i));
             text_renderer.begin();
-            for (_, is_active, x_start, x_end) in tab_bar_info {
-                if *is_active {
+            for (slot, (_, is_active, x_start, x_end)) in tab_bar_info.iter().enumerate() {
+                if *is_active || drop_slot == Some(slot) {
                     let tab_w = x_end - x_start;
                     text_renderer.push_rect(
                         *x_start + 2.0, tab_bar_y + tab_bar_h - indicator_h,

@@ -331,7 +331,7 @@ def pointer_checks(guest, password, case):
     from console_sleep import suspend
     sh = guest.shell
     if case == "tabs":
-        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n' >.config/bcon/config.toml; touch long_titles")
+        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n[keybinds]\nmove_tab_left = \"ctrl+alt+pageup\"\nmove_tab_right = [\"ctrl+alt+pagedown\"]\n' >.config/bcon/config.toml; touch long_titles")
     elif case == "routing":
         sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n[keybinds]\ntoggle_last_pane = \"ctrl+shift+r\"\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
@@ -516,6 +516,32 @@ sudo chvt 2""")
             guest.expect(f"tab-{i}", lambda im: im.getpixel((x, h - 1))[:3] == (102, 153, 255))
         print("PASS overflowing tab titles, hit testing and active indicator", flush=True)
         sh(": >events")
+        # Reordering keeps keyboard focus with the tab, including when
+        # starting a drag by selecting a different tab.
+        slot = lambda i: round(w * (i + .5) / count)
+        for key, index in (("pgdn", count - 1), ("pgup", count - 2), ("pgdn", count - 1)):
+            guest.key("ctrl", "alt", key)
+            assert state()[0] == pids[-1]
+            guest.expect("move-" + key, lambda im: im.getpixel((slot(index), h - 1))[:3] == (102, 153, 255))
+        for cancel in (True, False):
+            guest.pointer(slot(1), h - 10, "left")
+            guest.pointer(slot(4), h - 10)
+            guest.expect("tab-drop", lambda im: im.getpixel((slot(4), h - 2))[:3] == (102, 153, 255))
+            if cancel:
+                guest.key("esc")
+            guest.pointer(slot(4), h - 10, "left", False)
+            assert state()[0] == pids[1]
+            target = 1 if cancel else 4
+            guest.expect(f"dropped-{target}", lambda im: im.getpixel((slot(target), h - 1))[:3] == (102, 153, 255))
+        guest.key("ctrl", "pgup")
+        assert state()[0] == pids[4], "intervening tabs lost their order"
+        guest.pointer(slot(4), h - 10, "left")
+        guest.pointer(slot(1), h - 10, "left", False)
+        assert state()[0] == pids[1]
+        for down in (True, False):
+            guest.pointer(x, h - 10, "left", down)
+        assert state()[0] == pids[-1]
+        print("PASS tab reorder, edge, drag, Escape, neighbors and PTY identity", flush=True)
         for button, expected in (("right", -1), ("wheel-down", -1), ("wheel-up", -2)):
             for down in (True, False):
                 guest.pointer(x, h - 10, button, down)

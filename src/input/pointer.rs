@@ -130,6 +130,7 @@ pub enum WheelTarget {
 pub struct PointerState {
     pub drag: Option<Drag>,
     pub divider: Option<crate::pane::layout::DividerDrag>,
+    pub tab: Option<crate::pane::tab_bar::TabDrag>,
     pub forced_local: u8,
     pub held: Vec<MouseButton>,
     // Last coordinates in the owning pane, before any relayout or focus change.
@@ -143,12 +144,13 @@ impl PointerState {
     /// Keep routing to the original pane until the last app button is
     /// released or the local selection drag finishes.
     pub fn captured(&self) -> bool {
-        !self.held.is_empty() || self.drag.is_some() || self.divider.is_some()
+        !self.held.is_empty() || self.drag.is_some() || self.divider.is_some() || self.tab.is_some()
     }
 
     /// End only presses sent to the application. Interrupted local selections
     /// must not trigger a copy like a real left-button release would.
     pub fn cancel(&mut self, owner: &Terminal) {
+        self.tab = None;
         self.wheel_target = None;
         self.focus_changed(owner);
     }
