@@ -38,23 +38,36 @@ uniform vec4 u_bounds;
 
 out vec4 frag_color;
 
-vec4 sample_image(vec2 uv) {
-    return textureLod(u_image, clamp(uv, u_bounds.xy, u_bounds.zw), 0.0);
-}
-
-vec4 weighted_sample(vec2 uv) {
-    vec4 pixel = sample_image(uv);
+vec4 premultiply(vec4 pixel) {
     return vec4(pixel.rgb * pixel.a, pixel.a);
 }
 
-void main() {
+// Keep the upload in straight RGBA for frame patches. Only mixed coverage
+// needs manual filtering: hardware linear filtering otherwise mixes RGB
+// from fully transparent neighbors before the alpha weight is applied.
+vec4 weighted_sample(vec2 uv) {
+    uv = clamp(uv, u_bounds.xy, u_bounds.zw);
+    vec4 pixel = textureLod(u_image, uv, 0.0);
+    if (pixel.a == 1.0) return pixel;
+    if (pixel.a == 0.0) return vec4(0.0);
+
+    vec2 size = vec2(textureSize(u_image, 0));
+    vec2 pos = clamp(uv * size - 0.5, floor(u_bounds.xy * size), floor(u_bounds.zw * size));
+    ivec2 lo = ivec2(floor(pos));
+    ivec2 hi = ivec2(ceil(pos));
+    vec2 f = fract(pos);
+    vec4 top = mix(premultiply(texelFetch(u_image, lo, 0)),
+                   premultiply(texelFetch(u_image, ivec2(hi.x, lo.y), 0)), f.x);
+    vec4 bottom = mix(premultiply(texelFetch(u_image, ivec2(lo.x, hi.y), 0)),
+                      premultiply(texelFetch(u_image, hi, 0)), f.x);
+    return mix(top, bottom, f.y);
+}
+
+vec4 filtered_image() {
     // The UV footprint also handles rotated, clipped and tiled placements.
     vec2 size = vec2(textureSize(u_image, 0));
     vec2 span = fwidth(v_uv) * size;
-    if (min(span.x, span.y) <= 2.0) {
-        frag_color = sample_image(v_uv);
-        return;
-    }
+    if (min(span.x, span.y) <= 2.0) return weighted_sample(v_uv);
 
     // Expand smoothly from one bilinear sample to a 4x4 box. Bound the
     // work and clamp each tap to the source crop, including on frame edits.
@@ -62,8 +75,13 @@ void main() {
     vec2 other = vec2(d.x, -d.y);
     vec4 sum = weighted_sample(v_uv - d) + weighted_sample(v_uv + d)
              + weighted_sample(v_uv - other) + weighted_sample(v_uv + other);
-    // The compositor expects straight alpha.
-    frag_color = sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a * 0.25) : vec4(0.0);
+    return sum * 0.25;
+}
+
+void main() {
+    vec4 pixel = filtered_image();
+    // Preserve the existing straight-alpha blend state.
+    frag_color = pixel.a > 0.0 ? vec4(pixel.rgb / pixel.a, pixel.a) : vec4(0.0);
 }
 "#;
 

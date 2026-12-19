@@ -467,9 +467,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=49,f=24,s=240,v=80,c=6,r=1,o=z,q=2;" + data + "\033\\")
         input()
         display("\033_Ga=d,d=I,i=49,q=2;\033\\\033[?25h")
-        # Half opaque red, half transparent blue. Each bilinear tap lands
-        # within one color. Transparent samples must not tint the result.
-        data = base64.b64encode(zlib.compress((b"\xff\0\0\xff" * 2 + b"\0\0\xff\0" * 2) * 4800)).decode()
+        # The left half of each row groups colors by pairs. On the right
+        # even a single bilinear sample mixes red with transparent blue.
+        red_pixel, clear_blue = b"\xff\0\0\xff", b"\0\0\xff\0"
+        row = (red_pixel * 2 + clear_blue * 2) * 30 + (red_pixel + clear_blue) * 60
+        data = base64.b64encode(zlib.compress(row * 80)).decode()
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=50,f=32,s=240,v=80,c=6,r=1,o=z,q=2;" + data + "\033\\")
         input()
         display("\033_Ga=d,d=I,i=50,q=2;\033\\\033[?25h")
