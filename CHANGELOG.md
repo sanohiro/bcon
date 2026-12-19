@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep scaled Kitty crops free of neighboring pixels and preserve offset image strips when scrolling.
+- Preserve translucent emoji edges during scaling and use high precision for image, emoji and UI coordinates.
+- Include keyboard modifiers in application mouse reports and forward Ctrl+click outside links when tracking is active.
+
 - Preserve following characters in insert mode and clear covered Sixel pixels when a presentation selector widens a glyph.
 - Ignore REP before the first printed character at startup or after a full reset.
 - Move scrolling Sixel pixels with inserted and deleted characters. Preserve the erase background when edits split a wide character.

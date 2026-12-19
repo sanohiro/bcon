@@ -1,0 +1,58 @@
+# gamescope の表示と入力を bcon に照らして調べた結果
+
+2026-12-19。対象は [ValveSoftware/gamescope の 87b52b0](https://github.com/ValveSoftware/gamescope/tree/87b52b06af91aaf5339264a437ea97f070793c7e)。bcon の比較開始点は `9c645bc`。Linux の直接出力を中心に、ネストした Wayland、SDL、仮想入力との差も確認した。gamescope はクライアントが描いた面を受け取る。bcon は文字や画像を生成するところから担当する。共通するのは座標、合成、表示完了、操作の対象を決める処理である。
+
+## 1. サンプリングから画面端まで
+
+- [bind_all_layers](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/rendervulkan.cpp#L4214) は等倍を含む条件でサンプラーを選び、[sampleLayerEx](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/shaders/composite.h#L182) は変換した座標とテクスチャの範囲を調べる。bcon の Kitty ではテクスチャの内側にも切り出し境界がある。GL の CLAMP_TO_EDGE だけではそこを越えて隣の色が入る。
+- [画像シェーダー](../src/gpu/image_renderer.rs) で補間の中心を指定領域の最初と最後の画素中心に制限した。画面に見えている断片で制限すると、スクロールや Unicode プレースホルダーのセル境界に継ぎ目ができる。元の切り出し領域でまとめ、タイルは画像全体を参照する。テクスチャを切り出して複製する必要はない。
+- [文字](../src/gpu/shader.rs) と同様、絵文字、画像、角丸 UI の座標も highp に統一した。半精度では 2048 を越えると隣り合う整数をすべて表せない。llvmpipe で実機の精度差は判定できない。
+- [描画順と画面外判定](../src/main.rs) を再確認すると、既存の可視判定がオフセットを考慮していても、文字の前後で別々に行う描画が残りの数画素を捨てていた。上下の描画で同じ処理を使い、[履歴からの破棄](../src/terminal/grid.rs) とも covered_rows を揃えた。文字の前後関係と同じ z の順序は維持した。
+- [FSR、NIS、SGSR、ぼかしの各パス](https://github.com/ValveSoftware/gamescope/tree/87b52b06af91aaf5339264a437ea97f070793c7e/src/shaders) は低解像度の面を拡大する用途が中心。bcon はフォントを出力サイズで描ける。全画面の鮮鋭化を加えると細線や LCD の色にまで作用するため採用しない。通常画像の縮小や動画の補間方式にも一律の変更を加えない。
+
+## 2. 透明度、文字、色
+
+[BlendLayer](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/shaders/alphamode.h) は乗算済みの色とストレートカラーを区別している。これを手掛かりに [絵文字の入力](../src/font/emoji.rs) から [GPU の合成](../src/gpu/emoji_renderer.rs) まで追跡した。
+
+| 入力 | 変更前の問題 | 変更後 |
+|---|---|---|
+| PNG | 透明画素の RGB も Lanczos の計算に参加する | 透明度を RGB に掛けてからサイズを変える |
+| COLR v0 | 合成済みの縁に GPU で再度透明度が掛かる | サイズ変更後にストレートカラーへ戻す |
+| COLR v1 | サイズ変更前に乗算を解除していた | 他の入力と同じ段階で解除する |
+
+アトラスに格納する時点の形式を揃えた。既存の sRGB テクスチャ、絵文字の彩度、文字のヒンティング、フォント選択は維持した。通常の Kitty 動画を毎フレーム CPU で同様に変換すると全画素の処理が増える。ここでの変更は絵文字の登録時だけに限定した。
+
+[色変換](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/color_helpers.cpp)、[出力 LUT の選択](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/DRMBackend.cpp#L4276)、[スクリーンショット](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/steamcompmgr.cpp#L3847)、[PipeWire](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/pipewire.cpp) も確認した。HDR や 10 bit への変更にはパネル、KMS、画面取得までの色の一致を確認する必要がある。bcon の通常の SDR パレットを変える根拠は得られなかった。[画面取得](../src/screenshot.rs) は利用者の要求時だけ行うので、常時の録画用バッファも追加しない。
+
+## 3. 入力とフォーカス
+
+- [wlserver](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/wlserver.cpp#L374) のキーボードグループ、[フォーカス移動時のキーと修飾状態](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/wlserver.cpp#L3282)、[IME](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/ime.cpp) を追った。bcon は [libinput と XKB](../src/input/evdev.rs) を使い、複数キーボードの最初の押下と最後の解放を処理する。押したキーの所有者、リピート、IME の送り先はペイン切り替えをまたぐ。フォーカスを得たアプリへキーを再送すると二重入力になり得るため、既存の所有者管理を保つ。
+- キーとマウスの境界に欠落があった。bcon は Ctrl と Shift をローカル操作に使い、[アプリ向けの報告](../src/terminal/mod.rs) に反映していなかった。[xterm のマウス仕様](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking) に合わせて Shift 4、Alt 8、Ctrl 16 を加える。マウス移動の重複判定にも含める。Ctrl＋左クリックはリンクを優先し、リンク外では追跡中のアプリへ送る。Shift による選択と中ボタンの貼り付けは維持した。
+- [直接入力の補助経路](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/LibInputHandler.cpp)、[Wayland の軸イベント](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/WaylandBackend.cpp#L3265)、[SDL](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/SDLBackend.cpp#L737)、[仮想入力](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/InputEmulation.cpp) を比較した。高精度ホイールは v120 単位で蓄積できる。bcon にはすでに軸、デバイス、ペイン別の端数管理がある。まとめて送り直すと途中の修飾キーやクリックとの順序が変わる。指の停止、部分行の履歴、スワイプとピンチのキャンセルを保持する。
+- [入力先と表示対象の選択](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/steamcompmgr.cpp#L5112)、[ウィンドウの位置](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/focus_placement.h)、[ポインター制約](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/wlserver.cpp#L3582) を [タブとペイン](../src/pane/tab.rs) と照合した。通知、ズーム、ドラッグ中の解放、カーソル形状、非表示タブの画像更新を確認した。bcon は分割矩形を管理でき、ゲーム用の相対ポインター固定や自動ワープを追加する必要はない。
+
+## 4. 表示のタイミングと GPU
+
+[DRM の完了処理](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/DRMBackend.cpp#L937) は vblank の連番と時刻を別々に読む。更新を送らなかった周期も連番に含まれる。bcon の [計測](../src/latency.rs) にも両方が残るので、[スクロールの集計](../tests/automation/qemu/compare.py) に以下を追加した。通常起動時の計測処理は増えない。
+
+- `scroll_flip_p95_ms` は隣接する KMS 時刻の差の95パーセンタイル。時刻がゼロや逆行の場合は出さない。
+- `scroll_scanout_hz` は同一出力で 500 ms 以上観測できたときの連番の増分を経過秒で割った値。32 bit の一周を扱い、カウンター停止や通常のリセットを除外する。出力変更をまたぐログは対象外。ゲスト側のイベント処理時刻と KMS 時刻は引き算しない。
+
+| 調査した経路 | bcon での判断 |
+|---|---|
+| [固定リフレッシュと VRR の起床予測](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/vblankmanager.cpp#L139)、[FIFO と表示待ち](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/steamcompmgr.cpp#L8845)、[表示時刻の通知](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/WaylandServer/SwapchainTiming.h) | 描画時間の急増には速く、減少にはゆっくり追従する設計は連続描画向き。単発のキー入力を次回の予測時刻まで寝かせる理由はない。現状は連続した複数行出力だけを期限付きで束ね、入力で待機を抜ける。 |
+| [直接表示、部分合成、全面合成](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/DRMBackend.cpp#L5161) | [動画の候補判定](../src/drm/video.rs) は等倍、画面内、不透明、回転なし等を限定し、前面、背面、直接表示を選ぶ。切り出しや透過を無条件で KMS に渡すと GL と表示が変わる。 |
+| [失敗した面配置の記録](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/DRMBackend.cpp#L3720) | [atomic](../src/drm/atomic.rs) は TEST_ONLY のレイアウト失敗だけを最大8件記録する。[scanout](../src/drm/scanout.rs) は一時的な失敗の再試行を分けている。重複したキャッシュは不要。 |
+| [バッファの所有権](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/BufferMemo.cpp)、[フェンス](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/commit.cpp)、[同期点](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Timeline.cpp) | bcon は GBM バッファを表示完了まで保持し、解放フェンスやタイムアウト時の復帰経路を持つ。GPU 処理が終わる前の再利用は避ける。外部 Wayland クライアント用の同期プロトコルは不要。 |
+| [パイプライン生成](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/rendervulkan.cpp#L1239)、[合成バッファの再利用](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/Backends/DRMBackend.cpp#L5275) | bcon は GLES プログラム、字形アトラス、行単位の差分、退避 FBO、置換画像の先行アップロードを持つ。Vulkan への移行や全組合せの事前コンパイルを支持する計測結果はない。 |
+| [カーソルの再描画](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/steamcompmgr.cpp#L11756)、[入力の待機](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/waitable.h)、[スリープ復帰](https://github.com/ValveSoftware/gamescope/blob/87b52b06af91aaf5339264a437ea97f070793c7e/src/logind_sleep.cpp) | [ハードウェアカーソル](../src/drm/cursor.rs) は連続移動の最後の位置だけを表示し、失敗時にはソフトウェアに戻る。アプリへの移動報告は別管理。VT の所有権を持たない間まで画面を制御する機能や専用の常駐入力スレッドは加えない。 |
+
+## 検証と再調査の条件
+
+1. [ゲストの画面検査](../tests/automation/qemu/run.py) で、3×3 の中央の緑だけを 60×40 に拡大。旧版では183色になり左上が RGB(189,66,0)、修正後は2,400画素とも RGB(0,255,0)。別のケースでは1行高の画像を7画素下げ、1行スクロールした後の上端を検査。消えていた60×7の赤い帯が残った。
+2. マウス追跡中のアプリが受け取る SGR 値は、Ctrl＋左が欠落から16、Alt＋右が2から10、Ctrl＋ホイール上が64から80になった。押下と解放、通常クリック、リンク、ペイン切り替え、タッチパッドも確認した。
+3. 半透明の赤のアトラス値は (128,0,0,128) から (255,0,0,128) になった。透明な青の隣で赤を拡大しても青が混ざらないことも検査した。Rust の通常テストは468件と統合1件。別途 Noto COLRv1 と Mesa のオフスクリーン描画、QEMU 用 Python 49件が成功した。
+4. QEMU/KVM と llvmpipe で標準60件が成功。Unicode 18 の幅は1,529件で差なし。その後の絵文字変更については unicode、wide-cursor、sixel、ime、sized-text を再実行し成功。日本語、旗、ハート、結合絵文字の比較で位置ずれは見られなかった。
+5. `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only scroll` で部分描画と全面再描画が一致した。今回の118件では間隔の p95 は20.277 ms、連番はすべてゼロなので Hz は出していない。これは診断機能の動作確認であり、改善率や入力遅延を示す測定ではない。
+
+調査範囲は両者に共通する表示・入力経路。gamescope の実行速度、物理パネルの色や残像、VRR、実機のキー押下から発光までの時間は測っていない。今後は実機で特定の周期に生じる遅れ、特定 GPU の面配置失敗、色の相違などの再現例が出たときに該当箇所を再調査する。
