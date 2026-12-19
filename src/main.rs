@@ -1658,6 +1658,7 @@ fn list_endpoints_do_not_request_a_frame() {
 }
 
 fn main() -> Result<()> {
+    let mut service = utils::service::Service::from_env();
     let mut startup = latency::Startup::new();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).format_timestamp_millis().init();
 
@@ -2661,10 +2662,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("All phases complete, entering main loop");
 
     // Preserve the readiness boundary when the first frame sets the mode.
-    let notify_ready = || {
-        let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Ready]);
-    };
-    if !pending_initial_modeset { notify_ready(); }
+    if !pending_initial_modeset { service.ready(); }
 
     let mut key_buf = [0u8; 256];
     let mut needs_redraw = true;
@@ -3167,7 +3165,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Check for shutdown signal (SIGTERM/SIGINT/SIGHUP)
         if drm::shutdown_requested() {
             info!("Received shutdown signal, shutting down gracefully...");
-            let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Stopping]);
             break;
         }
 
@@ -3729,7 +3726,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if pending_initial_modeset {
                         pending_initial_modeset = false;
                         startup.mark("modeset");
-                        notify_ready();
+                        service.ready();
                     }
                     if confirming {
                         previous_output = trial_origin.take();
@@ -9175,7 +9172,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     pending_initial_modeset = false;
                     startup.mark("modeset");
                     info!("Phase 1 complete (display active)");
-                    notify_ready();
+                    service.ready();
                     startup.mark("initial_cursor_start");
                     hw_cursor = create_cursor(&display_config);
                     startup.mark("initial_cursor_created");
@@ -9261,6 +9258,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Dirty flags already cleared after rendering loop (all panes)
         }
     }
+
+    drop(service);
 
     if let Some(job) = screenshot_job {
         let _ = job.result.recv();

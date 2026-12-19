@@ -4,6 +4,7 @@
 
 pub(crate) mod background;
 pub mod color;
+pub(crate) mod service;
 
 /// Read bounded, root-owned system data without hanging on a FIFO.
 pub(crate) fn trusted_text(path: &std::path::Path, follow: bool) -> Option<String> {
