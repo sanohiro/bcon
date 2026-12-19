@@ -4218,14 +4218,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     // Scroll up (configurable)
                     if raw.matches_binding(&bindings.scroll_up) {
-                        term.scroll_back((term.grid.rows() / 2).max(1));
-                        needs_redraw = true;
+                        needs_redraw |= term.scroll_back((term.grid.rows() / 2).max(1));
                         continue;
                     }
                     // Scroll down (configurable)
                     if raw.matches_binding(&bindings.scroll_down) {
-                        term.scroll_forward((term.grid.rows() / 2).max(1));
-                        needs_redraw = true;
+                        needs_redraw |= term.scroll_forward((term.grid.rows() / 2).max(1));
                         continue;
                     }
 
@@ -4233,7 +4231,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if raw.matches_binding(&bindings.copy) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         term.copy_selection();
-                        needs_redraw = true;
                         continue;
                     }
 
@@ -4632,13 +4629,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if term.copy_mode.is_none() {
                             term.enter_copy_mode();
+                            needs_redraw = true;
                         }
-                        needs_redraw = true;
                         continue;
                     }
 
                     // Key input processing in copy mode
                     if term.copy_mode.is_some() && term.search.is_none() {
+                        let before = (term.copy_mode, term.selection, term.scroll_offset);
                         match raw.keysym {
                             // Escape: Exit copy mode
                             xkbcommon::xkb::keysyms::KEY_Escape => {
@@ -4708,7 +4706,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             _ => {}
                         }
-                        needs_redraw = true;
+                        needs_redraw |= before != (term.copy_mode, term.selection, term.scroll_offset);
                         continue;
                     }
 
@@ -4721,7 +4719,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             needs_redraw = true;
                             break;
                         }
-                        needs_redraw = true;
                         continue;
                     }
 
@@ -4798,8 +4795,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     };
 
                     if let Some(movement) = selection_move {
+                        let previous = term.selection;
                         handle_selection_key(term, movement);
-                        needs_redraw = true;
+                        needs_redraw |= term.selection != previous;
                         continue;
                     }
 
@@ -5200,10 +5198,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let _ = term.write_to_pty(&[0x1b, prefix, arrow]);
                             }
                         } else if steps != 0 {
-                            let previous = term.scroll_offset;
-                            if steps > 0 { term.scroll_forward(steps as usize); }
-                            else { term.scroll_back(steps.unsigned_abs() as usize); }
-                            needs_redraw |= term.scroll_offset != previous;
+                            needs_redraw |= if steps > 0 { term.scroll_forward(steps as usize) }
+                                else { term.scroll_back(steps.unsigned_abs() as usize) };
                         }
                         term = tab_mgr.active_terminal_mut();
                     }

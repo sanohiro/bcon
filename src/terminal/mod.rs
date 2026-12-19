@@ -66,6 +66,7 @@ pub struct NotificationProgress {
 const MAX_APC_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// Copy mode state
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CopyModeState {
     /// Copy mode cursor row (display coordinates)
     pub cursor_row: usize,
@@ -3014,23 +3015,21 @@ impl Terminal {
 
     // ========== Scrollback control ==========
 
-    /// Scroll towards history (upward)
-    pub fn scroll_back(&mut self, n: usize) {
-        let max = self.grid.scrollback_len();
-        let new_offset = (self.scroll_offset + n).min(max);
-        if new_offset != self.scroll_offset {
-            self.scroll_offset = new_offset;
-            self.grid.mark_all_dirty(); // Redraw all rows when scrolling
-        }
+    /// Report whether a new viewport needs painting, including for
+    /// repeated shortcuts at either end of the scrollback.
+    fn set_scroll_offset(&mut self, offset: usize) -> bool {
+        if offset == self.scroll_offset { return false; }
+        self.scroll_offset = offset;
+        self.grid.mark_all_dirty();
+        true
     }
 
-    /// Scroll towards live (downward)
-    pub fn scroll_forward(&mut self, n: usize) {
-        let new_offset = self.scroll_offset.saturating_sub(n);
-        if new_offset != self.scroll_offset {
-            self.scroll_offset = new_offset;
-            self.grid.mark_all_dirty(); // Redraw all rows when scrolling
-        }
+    pub fn scroll_back(&mut self, n: usize) -> bool {
+        self.set_scroll_offset(self.scroll_offset.saturating_add(n).min(self.grid.scrollback_len()))
+    }
+
+    pub fn scroll_forward(&mut self, n: usize) -> bool {
+        self.set_scroll_offset(self.scroll_offset.saturating_sub(n))
     }
 
     /// User input may follow the live viewport independently of explicit navigation.
@@ -3039,10 +3038,7 @@ impl Terminal {
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        if self.scroll_offset != 0 {
-            self.scroll_offset = 0;
-            self.grid.mark_all_dirty(); // Redraw all rows when returning to live
-        }
+        self.set_scroll_offset(0);
     }
 
     // ========== Text selection & clipboard ==========
@@ -4195,27 +4191,21 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             let rows = self.grid.rows();
             let cols = self.grid.cols();
-            let max_scroll = self.grid.scrollback_len();
-
-            // Row movement
-            let new_row = (cm.cursor_row as isize + delta_row).max(0) as usize;
-
-            // Scroll back if going past top
-            if delta_row < 0 && cm.cursor_row == 0 && self.scroll_offset < max_scroll {
-                self.scroll_offset += 1;
-                self.grid.mark_all_dirty();
-            }
-            // Scroll forward if going past bottom
-            else if delta_row > 0 && cm.cursor_row >= rows - 1 && self.scroll_offset > 0 {
-                self.scroll_offset -= 1;
-                self.grid.mark_all_dirty();
+            // Consume the visible part of a page movement first. Scroll
+            // only the excess and project the selection once at the end.
+            let row = cm.cursor_row;
+            cm.cursor_row = row.saturating_add_signed(delta_row).min(rows - 1);
+            let excess = delta_row.unsigned_abs().saturating_sub(row.abs_diff(cm.cursor_row));
+            let offset = if delta_row < 0 {
+                self.scroll_offset.saturating_add(excess).min(self.grid.scrollback_len())
             } else {
-                cm.cursor_row = new_row.min(rows - 1);
+                self.scroll_offset.saturating_sub(excess)
+            };
+            if self.scroll_offset != offset {
+                self.scroll_offset = offset;
+                self.grid.mark_all_dirty();
             }
-
-            // Column movement
-            let new_col = (cm.cursor_col as isize + delta_col).max(0) as usize;
-            cm.cursor_col = new_col.min(cols - 1);
+            cm.cursor_col = cm.cursor_col.saturating_add_signed(delta_col).min(cols - 1);
 
             // Update selection if selecting
             if cm.selecting {
@@ -4272,18 +4262,12 @@ impl Terminal {
 
     /// Copy mode: move half page up
     pub fn copy_mode_page_up(&mut self) {
-        let half_page = self.grid.rows() / 2;
-        for _ in 0..half_page {
-            self.copy_mode_move(-1, 0);
-        }
+        self.copy_mode_move(-((self.grid.rows() / 2) as isize), 0);
     }
 
     /// Copy mode: move half page down
     pub fn copy_mode_page_down(&mut self) {
-        let half_page = self.grid.rows() / 2;
-        for _ in 0..half_page {
-            self.copy_mode_move(1, 0);
-        }
+        self.copy_mode_move((self.grid.rows() / 2) as isize, 0);
     }
 
     /// Copy mode: toggle selection
@@ -6767,6 +6751,35 @@ mod review_regression_tests {
         t.select_word(0, 5, "", false);
         let sel = t.selection.unwrap();
         assert_eq!((sel.anchor_col, sel.end_col), (4, 8));
+    }
+
+    #[test]
+    fn scroll_edges_and_copy_pages_preserve_the_viewport() {
+        let data = b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9";
+        let mut page = term(10, 5, data);
+        let mut single = term(10, 5, data);
+        page.grid.clear_dirty();
+        assert!(!page.scroll_forward(2));
+        assert!(!page.grid.has_dirty_rows());
+        assert!(page.scroll_back(usize::MAX));
+        page.grid.clear_dirty();
+        assert!(!page.scroll_back(1));
+        assert!(!page.grid.has_dirty_rows());
+        assert!(page.scroll_forward(usize::MAX));
+        for t in [&mut page, &mut single] {
+            t.enter_copy_mode();
+            t.copy_mode_move(-1, 0);
+            t.copy_mode_toggle_selection();
+        }
+        for direction in [-1, 1] {
+            for _ in 0..7 {
+                if direction < 0 { page.copy_mode_page_up(); } else { page.copy_mode_page_down(); }
+                for _ in 0..2 { single.copy_mode_move(direction, 0); }
+                assert_eq!(page.scroll_offset, single.scroll_offset);
+                assert!(page.selection == single.selection);
+                assert!(page.copy_mode == single.copy_mode);
+            }
+        }
     }
 
     #[test]

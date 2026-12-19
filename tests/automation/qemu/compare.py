@@ -689,6 +689,8 @@ def exercise(g, name, layout, result):
             if result.get("frame_timing"):
                 g.key("j")
                 time.sleep(.55)
+                # Repeated attempts to scroll past the live edge are no-ops.
+                g.keys("shift+pgdn shift+pgdn shift+pgdn")
                 g.key("k")
                 time.sleep(.15)
             g.keys(
