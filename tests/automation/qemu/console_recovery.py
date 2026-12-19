@@ -498,6 +498,24 @@ sudo chvt 2""")
         guest.expect("pointer-back", lambda im: im.crop(box).getextrema()[0][1] > 200)
         assert state()[0] == right
         print("PASS cursor visibility across pointer removal and reconnect", flush=True)
+
+        sh("sed -i '/hide_when_typing/a hide_after_ms = 650' .config/bcon/config.toml")
+        wait_for("idle hide enabled", lambda: "Config reload complete" in sh("cat bcon.log"), 5)
+        idle_box = (890, 240, 910, 260)
+        guest.pointer(900, 250, "left")
+        time.sleep(.85)
+        assert white_pixels(guest.frame("idle-held"), idle_box) > 40
+        guest.pointer(900, 250, "left", False)
+        assert white_pixels(guest.frame("idle-released"), idle_box) > 40
+        guest.expect("idle-hidden", lambda im: white_pixels(im, idle_box) == 0)
+        for down in (True, False):
+            guest.qmp("input-send-event", events=[{"type": "btn", "data": {
+                "button": "wheel-up", "down": down}}])
+        guest.expect("idle-wheel", lambda im: white_pixels(im, idle_box) > 40)
+        guest.expect("idle-again", lambda im: white_pixels(im, idle_box) == 0)
+        sh("sed -i '/hide_after_ms/d' .config/bcon/config.toml")
+        guest.expect("idle-disabled", lambda im: white_pixels(im, idle_box) > 40)
+        print("PASS pointer idle timeout, held drag, wheel and config reload", flush=True)
         return
 
     if case == "tabs":

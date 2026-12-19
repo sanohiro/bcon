@@ -2717,6 +2717,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut screenshot_job: Option<std::thread::JoinHandle<Result<()>>> = None;
 
     let mut mouse_hidden = false;
+    let mut idle_hidden = false;
+    let mut last_pointer_activity = Instant::now();
     let mut pointer_present = false;
     let mut url_menu: Option<(pane::PaneId, Vec<String>, usize)> = None;
     // Notification panel state
@@ -3427,6 +3429,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             display_request = Some(Request::Resume);
             cursor_restore_pending = false;
             mouse_hidden = false;
+            idle_hidden = false;
+            last_pointer_activity = Instant::now();
             if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
             let pos = display_config.cursor_position(mouse_x, mouse_y);
             if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -3798,6 +3802,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     drop(hw_cursor.take());
                     mouse_hidden = false;
+                    idle_hidden = false;
+                    last_pointer_activity = Instant::now();
                     hw_cursor = drm::HardwareCursor::new(&drm_device,display_config.crtc_handle);
                     let pos = display_config.cursor_position(mouse_x, mouse_y);
                     drm::HardwareCursor::position(&mut hw_cursor, pos, false);
@@ -3868,6 +3874,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mouse_hidden = true;
             if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
         } else if pointer_present && !had_pointer && mouse_hidden {
+            last_pointer_activity = Instant::now();
+            idle_hidden = false;
             mouse_hidden = false;
             let pos = display_config.cursor_position(mouse_x, mouse_y);
             if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -4215,11 +4223,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
-                    if cfg.mouse.hide_when_typing && !mouse_hidden && pointer.drag.is_none()
-                        && pointer.held.is_empty() && raw.is_typing()
+                    if cfg.mouse.hide_when_typing && !pointer.captured() && raw.is_typing()
+                        && (!mouse_hidden || idle_hidden)
                     {
-                        mouse_hidden = true;
-                        if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
+                        idle_hidden = false;
+                        if !mouse_hidden {
+                            mouse_hidden = true;
+                            if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
+                        }
                     }
                     if let Some((owner, urls, offset)) = &mut url_menu {
                         if *owner != current_active_pid {
@@ -4906,6 +4917,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // samples below for selection, hit testing and PTY reports.
                 let more_motion = matches!(pending_input.front(),
                     Some(input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
+                // Only pointer activity restarts the timer. A finger stop or
+                // a keyboard repeat should not bring the cursor back.
+                if matches!(mouse, input::MouseEvent::Move { .. } if !more_motion)
+                    || matches!(mouse, input::MouseEvent::ButtonPress { .. } | input::MouseEvent::ButtonRelease { .. })
+                    || matches!(mouse, input::MouseEvent::Scroll { notches, .. } if *notches != 0.)
+                {
+                    last_pointer_activity = Instant::now();
+                }
                 let destination = match mouse {
                     input::MouseEvent::Move { x, y } if !more_motion => Some((*x, *y)),
                     input::MouseEvent::ButtonPress { x, y, .. } if mouse_hidden => Some((*x, *y)),
@@ -4929,6 +4948,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     mouse_hidden = false;
+                    idle_hidden = false;
                     (mouse_x, mouse_y) = (x, y);
                 }
                 if let Some(mut drag) = pointer.tab.take() {
@@ -5593,6 +5613,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // IME auto-switch removed - user controls via fcitx5's Ctrl+Space
 
         let _ = term;
+        // Keep the idle deadline in the normal poll set. After expiry there
+        // is no timer until activity resumes. A live config change may undo
+        // an idle hide, but must not undo a hide caused by typing.
+        let mut pointer_deadline = None;
+        if restore.master && !pending_initial_modeset && pointer_present && (!mouse_hidden || idle_hidden) {
+            if cfg.mouse.hide_after_ms > 0 && !pointer.captured() && pointer.forced_local == 0 {
+                pointer_deadline = Some(last_pointer_activity + Duration::from_millis(cfg.mouse.hide_after_ms.into()));
+            }
+            let expired = pointer_deadline.take_if(|at| Instant::now() >= *at).is_some();
+            if expired != idle_hidden {
+                idle_hidden = expired;
+                mouse_hidden = expired;
+                if expired {
+                    if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
+                } else {
+                    let pos = display_config.cursor_position(mouse_x, mouse_y);
+                    if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+                }
+            }
+        }
         if restore.master && !pending_initial_modeset && !mouse_hidden {
             let tab = tab_mgr.active_tab();
             // Match the owner of pointer events, even if the mouse hasn't
@@ -5784,7 +5824,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, virtual_repaint,
-                         pointer.drag.as_ref().and_then(|d| d.deadline()),
+                         pointer_deadline, pointer.drag.as_ref().and_then(|d| d.deadline()),
                          scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);

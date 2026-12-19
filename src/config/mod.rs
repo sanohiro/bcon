@@ -241,6 +241,8 @@ pub struct MouseConfig {
     /// Disable touchpad while typing (default: true)
     pub disable_while_typing: bool,
     pub hide_when_typing: bool,
+    /// Hide a stationary pointer after this many milliseconds. Zero disables it.
+    pub hide_after_ms: u32,
     pub word_delimiters: String,
     pub select_quoted: bool,
     pub paste_on_middle_click: bool,
@@ -254,6 +256,7 @@ impl Default for MouseConfig {
             natural_scroll: false,
             disable_while_typing: true,
             hide_when_typing: false,
+            hide_after_ms: 0,
             word_delimiters: String::new(),
             select_quoted: false,
             paste_on_middle_click: true,
@@ -1511,6 +1514,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # tap_to_click = true        # Enable tap-to-click on touchpads
 # natural_scroll = false     # Enable natural (reverse) scrolling
 # disable_while_typing = true # Disable touchpad while typing
+# hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
 
 # =============================================================================
 # Display Settings (Optional)
