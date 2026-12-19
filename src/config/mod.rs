@@ -431,6 +431,18 @@ pub struct KeybindConfig {
     /// Navigate pane down
     #[serde(deserialize_with = "deserialize_keybind")]
     pub pane_down: Vec<String>,
+    /// Exchange positions with the pane to the left.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_left: Vec<String>,
+    /// Exchange positions with the pane to the right.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_right: Vec<String>,
+    /// Exchange positions with the pane above.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_up: Vec<String>,
+    /// Exchange positions with the pane below.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_down: Vec<String>,
     /// Resize pane left
     #[serde(deserialize_with = "deserialize_keybind")]
     pub resize_left: Vec<String>,
@@ -721,6 +733,10 @@ impl KeybindConfig {
             pane_right: vec!["ctrl+shift+right".to_string()],
             pane_up: vec!["ctrl+shift+up".to_string()],
             pane_down: vec!["ctrl+shift+down".to_string()],
+            swap_left: vec!["alt+shift+left".to_string()],
+            swap_right: vec!["alt+shift+right".to_string()],
+            swap_up: vec!["alt+shift+up".to_string()],
+            swap_down: vec!["alt+shift+down".to_string()],
             resize_left: vec!["ctrl+shift+alt+left".to_string()],
             resize_right: vec!["ctrl+shift+alt+right".to_string()],
             resize_up: vec!["ctrl+shift+alt+up".to_string()],
@@ -785,6 +801,10 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -835,6 +855,10 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -883,6 +907,10 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -905,6 +933,10 @@ struct PaneTabKeybinds {
     pane_right: Vec<String>,
     pane_up: Vec<String>,
     pane_down: Vec<String>,
+    swap_left: Vec<String>,
+    swap_right: Vec<String>,
+    swap_up: Vec<String>,
+    swap_down: Vec<String>,
     resize_left: Vec<String>,
     resize_right: Vec<String>,
     resize_up: Vec<String>,

@@ -44,6 +44,8 @@ def run(case, *, check_removal=False):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
     elif case in ("events", "split-drag", "receiver", "ime-timeout"):
+        if case == "receiver":
+            display("\033]9;Build ready\007\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("Input events > ")
         previous = termios.tcgetattr(0)
         try:

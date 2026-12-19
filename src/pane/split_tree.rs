@@ -134,6 +134,15 @@ impl SplitTree {
         }
     }
 
+    /// Exchange leaf contents without moving split ratios or parent links.
+    pub fn swap_leaves(&mut self, a: PaneId, b: PaneId) -> bool {
+        let (Some(first), Some(second)) = (self.find_leaf(a), self.find_leaf(b)) else {
+            return false;
+        };
+        self.nodes.swap(first, second);
+        true
+    }
+
     /// Find the NodeId of the leaf with the given PaneId
     fn find_leaf(&self, pane_id: PaneId) -> Option<NodeId> {
         self.find_leaf_recursive(self.root?, pane_id)

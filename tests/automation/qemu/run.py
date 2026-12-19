@@ -480,6 +480,23 @@ class Guest:
                         .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
             self.keys("p y t h o n 3 spc w o r k e r dot p y spc r e c e i v e r ret")
             self.shell("timeout 10 sh -c 'until test -e receiver.ready; do sleep .1; done'")
+            def marker(im, left):
+                area = im.crop((8, 8, 508, 68) if left else (516, 8, 1016, 68))
+                return has_color(area, (17, 153, 221), 1000)
+
+            self.expect("swap-before", lambda im: marker(im, False))
+            self.keys("alt+shift+left")
+            self.expect("swap-left", lambda im: marker(im, True) and not marker(im, False))
+            self.keys("alt+shift+right")
+            self.expect("swap-back", lambda im: marker(im, False) and not marker(im, True))
+            # Both keyboard and mouse navigation must reach the emitting
+            # pane without sending Enter or a mouse report to either PTY.
+            self.keys("ctrl+shift+left ctrl+shift+n")
+            self.expect("notification-target", lambda im: im.crop((850, 100, 970, 300)).getbbox())
+            self.keys("ret k ctrl+shift+left ctrl+shift+n")
+            self.pointer(880, 49, "left")
+            self.pointer(880, 49, "left", False)
+            self.keys("m")
             self.keys("ctrl+shift+left a")
             self.shell("timeout 10 sh -c 'until test -e split-drag.focused; do sleep .1; done'")
             self.pointer(103, 98)
@@ -496,7 +513,7 @@ class Guest:
             self.key("ctrl", "d")
             self.expect("drag-restored", lambda im: self.font.find(im, "events")
                         and im.crop((512, 100, 513, 600)).getbbox() is None)
-            if received != "bx":
+            if received != "kmbx":
                 raise AssertionError(f"Unexpected mouse report in new pane: {received!r}")
             expected = "a\033[<0;10;5M\033[<0;10;5m\033[<64;10;5M"
         elif name == "geometry":

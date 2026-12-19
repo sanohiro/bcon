@@ -98,6 +98,16 @@ impl Tab {
         Some(new_focus)
     }
 
+    /// Keep focus and terminal state with the pane that moves.
+    pub fn swap_active(&mut self, direction: NavDirection, available: PaneRect) -> bool {
+        if self.zoomed_pane.is_some() { return false; }
+        let rects = layout::calculate_layout(&self.tree, available);
+        let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) else { return false };
+        if !self.tree.swap_leaves(self.active_pane, target) { return false; }
+        self.relayout(available);
+        true
+    }
+
     /// Navigate to an adjacent pane
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
         let rects = layout::calculate_layout(&self.tree, available);
@@ -293,6 +303,43 @@ impl TabManager {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        true
+    }
+
+    /// A service console must never combine histories across login users.
+    fn notification_visible(active: &Terminal, pane: &Terminal, service: bool) -> bool {
+        !service || std::ptr::eq(active, pane)
+            || active.logged_in_uid().is_some_and(|uid| pane.logged_in_uid() == Some(uid))
+    }
+
+    pub fn notification_rows(&self, service: bool) -> Vec<(PaneId, &crate::terminal::Notification)> {
+        let mut rows = Vec::new();
+        for pane in self.tabs.iter().flat_map(|tab| tab.panes.values()) {
+            if !pane.terminal.notifications.is_empty()
+                && Self::notification_visible(self.active_terminal(), &pane.terminal, service)
+            {
+                rows.extend(pane.terminal.notifications.iter().map(|n| (pane.id, n)));
+            }
+        }
+        rows.sort_by_key(|(_, n)| std::cmp::Reverse(n.timestamp));
+        rows
+    }
+
+    /// Resolve the displayed notification again in case the pane closed,
+    /// its history expired, or its login changed while the panel was open.
+    pub fn visit_notification(&mut self, key: (PaneId, std::time::Instant), service: bool,
+                              available: PaneRect) -> bool {
+        let (id, timestamp) = key;
+        let Some(index) = self.tabs.iter().position(|tab| tab.panes.get(&id).is_some_and(|p| {
+            Self::notification_visible(self.active_terminal(), &p.terminal, service)
+                && p.terminal.notifications.iter().any(|n| n.timestamp == timestamp)
+        })) else { return false };
+        self.active_tab = index;
+        let tab = self.active_tab_mut();
+        tab.active_pane = id;
+        if tab.zoomed_pane.is_some() { tab.zoomed_pane = Some(id); }
+        tab.relayout(available);
+        for pane in tab.panes.values_mut() { pane.terminal.mark_all_dirty(); }
         true
     }
 
@@ -512,5 +559,53 @@ impl TabManager {
                 pane.terminal.resize_with_cells(cols, rows, cell_w as u32, cell_h as u32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    fn terminal() -> Terminal {
+        Terminal::new(40, 12).unwrap()
+    }
+
+    #[test]
+    fn exchange_keeps_focus_and_nested_split_geometry() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        let original = tab.panes[&PaneId(0)].rect;
+        let moved = tab.active_pane().rect;
+        tab.active_pane_mut().terminal.process_output(b"work");
+        assert!(!tab.swap_active(NavDirection::Down, area));
+        assert!(tab.swap_active(NavDirection::Left, area));
+        assert_eq!(tab.active_pane, PaneId(2));
+        assert_eq!(tab.active_pane().rect, original);
+        assert_eq!(tab.panes[&PaneId(0)].rect, moved);
+        assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
+        tab.toggle_zoom();
+        assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn notification_target_survives_tab_switch_and_zoom_but_not_close() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.active_terminal_mut().process_output(b"\x1b]9;build complete\x07");
+        let id = tabs.next_pane_id();
+        tabs.active_tab_mut().split(id, terminal(), Direction::Horizontal, area);
+        tabs.active_tab_mut().toggle_zoom();
+        tabs.new_tab(terminal(), area);
+        let rows = tabs.notification_rows(false);
+        let target = (rows[0].0, rows[0].1.timestamp);
+        assert!(tabs.visit_notification(target, false, area));
+        assert_eq!(tabs.active_tab, 0);
+        assert_eq!(tabs.active_tab().zoomed_pane, Some(PaneId(0)));
+        assert_eq!(tabs.active_tab().active_pane().rect, area);
+        assert!(tabs.close_active_tab());
+        assert!(!tabs.visit_notification(target, false, area));
+        assert!(tabs.notification_rows(false).is_empty());
     }
 }

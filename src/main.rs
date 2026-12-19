@@ -1724,6 +1724,13 @@ fn main() -> Result<()> {
     let mut kb_split_right = config::ParsedKeybinds::parse(&cfg.keybinds.split_right);
     let mut kb_split_down = config::ParsedKeybinds::parse(&cfg.keybinds.split_down);
     let mut kb_close_pane = config::ParsedKeybinds::parse(&cfg.keybinds.close_pane);
+    let swap_keys = |keys: &config::KeybindConfig| [
+        (pane::NavDirection::Left, config::ParsedKeybinds::parse(&keys.swap_left)),
+        (pane::NavDirection::Right, config::ParsedKeybinds::parse(&keys.swap_right)),
+        (pane::NavDirection::Up, config::ParsedKeybinds::parse(&keys.swap_up)),
+        (pane::NavDirection::Down, config::ParsedKeybinds::parse(&keys.swap_down)),
+    ];
+    let mut kb_swap = swap_keys(&cfg.keybinds);
     let mut kb_pane_left = config::ParsedKeybinds::parse(&cfg.keybinds.pane_left);
     let mut kb_pane_right = config::ParsedKeybinds::parse(&cfg.keybinds.pane_right);
     let mut kb_pane_up = config::ParsedKeybinds::parse(&cfg.keybinds.pane_up);
@@ -2626,6 +2633,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Notification panel state
     let mut notification_panel_open = false;
     let mut notification_panel_scroll: usize = 0;
+    // IDs correspond to the last displayed rows, never to mutable tab indices.
+    let mut panel_targets = Vec::new();
     let mut notification_muted = false;
 
     // Toast notification entries
@@ -3144,6 +3153,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 notification_muted = false;
                 notification_panel_scroll = 0;
+                panel_targets.clear();
                 notification_panel_open = false;
                 pointer = Default::default();
                 screenshot_request = None;
@@ -3374,6 +3384,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 kb_split_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_right);
                 kb_split_down = config::ParsedKeybinds::parse(&new_cfg.keybinds.split_down);
                 kb_close_pane = config::ParsedKeybinds::parse(&new_cfg.keybinds.close_pane);
+                kb_swap = swap_keys(&new_cfg.keybinds);
                 kb_pane_left = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_left);
                 kb_pane_right = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_right);
                 kb_pane_up = config::ParsedKeybinds::parse(&new_cfg.keybinds.pane_up);
@@ -4067,6 +4078,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         pointer.cancel(term);
                         evdev_kb.cancel_gesture();
                         notification_panel_open = !notification_panel_open;
+                        panel_targets.clear();
                         notification_panel_scroll = 0;
                         needs_redraw = true;
                         continue;
@@ -4080,8 +4092,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 notification_panel_open = false;
                                 true
                             }
+                            xkbcommon::xkb::keysyms::KEY_Return
+                            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
+                                if raw.action != input::KeyAction::Press { continue; }
+                                if let Some(&key) = panel_targets.get(notification_panel_scroll) {
+                                    evdev_kb.cancel_repeat();
+                                    if tab_mgr.visit_notification(key, is_root, available_rect) {
+                                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                                        notification_panel_open = false;
+                                    }
+                                    needs_redraw = true;
+                                    continue 'main_loop;
+                                }
+                                true
+                            }
                             xkbcommon::xkb::keysyms::KEY_Down => {
-                                let max_scroll = term.notifications.len().saturating_sub(1);
+                                let max_scroll = panel_targets.len().saturating_sub(1);
                                 if notification_panel_scroll < max_scroll {
                                     notification_panel_scroll += 1;
                                 }
@@ -4093,7 +4119,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             xkbcommon::xkb::keysyms::KEY_Page_Down => {
                                 let page = (grid_rows / 2).max(1);
-                                let max_scroll = term.notifications.len().saturating_sub(1);
+                                let max_scroll = panel_targets.len().saturating_sub(1);
                                 notification_panel_scroll =
                                     (notification_panel_scroll + page).min(max_scroll);
                                 true
@@ -4192,6 +4218,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pane.terminal.mark_all_dirty();
                         }
                         needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    if let Some(&(direction, _)) = kb_swap.iter()
+                        .find(|(_, keys)| keys.matches(ctrl, shift, alt, raw.keycode, keysym))
+                    {
+                        if raw.action != input::KeyAction::Press { continue; }
+                        pointer.cancel(term);
+                        if tab_mgr.active_tab_mut().swap_active(direction, available_rect) {
+                            tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+                                pane.terminal.mark_all_dirty();
+                            }
+                            needs_redraw = true;
+                        }
                         continue 'main_loop;
                     }
                     if kb_pane_left.matches(ctrl, shift, alt, raw.keycode, keysym) {
@@ -4590,14 +4630,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
                     let panel_x = screen_w as f32 - panel_w;
                     match mouse {
-                        input::MouseEvent::ButtonPress { button, x, .. } => {
+                        input::MouseEvent::ButtonPress { button, x, y, .. } => {
                             if *button == input::MouseButton::Left {
                                 if (*x as f32) < panel_x {
-                                    // Click outside panel: close it
                                     notification_panel_open = false;
                                     needs_redraw = true;
+                                } else {
+                                    let header = cell_h + 16.0;
+                                    let item = cell_h * 2.0 + 4.0;
+                                    let visible = ((screen_h as f32 - header - cell_h - 8.0) / item) as usize;
+                                    let row = ((*y as f32 - header) / item) as usize;
+                                    if *y as f32 >= header && row < visible {
+                                        if let Some(&key) = panel_targets.get(notification_panel_scroll + row) {
+                                            if tab_mgr.visit_notification(key, is_root, available_rect) {
+                                                tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                                                notification_panel_open = false;
+                                            }
+                                            needs_redraw = true;
+                                            continue 'main_loop;
+                                        }
+                                    }
                                 }
-                                // Clicks inside the panel are consumed (no fall-through)
                             }
                             continue;
                         }
@@ -4606,7 +4659,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 .steps(input::ScrollAxis::Vertical, *notches, true);
                             if *notches == 0.0 { continue; }
                             if (*x as f32) >= panel_x {
-                                let max_scroll = term.notifications.len().saturating_sub(1);
+                                let max_scroll = panel_targets.len().saturating_sub(1);
                                 let next = notification_panel_scroll.saturating_add_signed(steps as isize).min(max_scroll);
                                 needs_redraw |= next != notification_panel_scroll;
                                 notification_panel_scroll = next;
@@ -5038,6 +5091,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Detect new notifications and create toast entries (skip when muted)
             let current_seq = term.notification_seq;
+            needs_redraw |= notification_panel_open && current_seq > term.last_notification_seq;
             if current_seq > term.last_notification_seq && !notification_muted {
                 let new_count = (current_seq - term.last_notification_seq) as usize;
                 let now = std::time::Instant::now();
@@ -7709,7 +7763,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             );
 
             // Count badge
-            let count_text = format!("{}", term.notifications.len());
+            let notifs = tab_mgr.notification_rows(is_root);
+            let selected = panel_targets.get(notification_panel_scroll).copied();
+            panel_targets.clear();
+            panel_targets.extend(notifs.iter().map(|(id, n)| (*id, n.timestamp)));
+            notification_panel_scroll = selected.and_then(|key| panel_targets.iter().position(|k| *k == key))
+                .unwrap_or(0);
+            let count_text = notifs.len().to_string();
             for ch in count_text.chars() {
                 glyph_atlas.ensure_glyph(ch);
             }
@@ -7730,38 +7790,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Notification list
             let item_h = cell_h * 2.0 + 4.0; // timestamp+title line + body line + gap
             let max_visible = (content_h / item_h).floor() as usize;
-            let notifs = &term.notifications;
-            let total = notifs.len();
-
-            // Show newest first (reverse order)
-            let start: isize = if total == 0 {
-                -1 // Skip loop
-            } else if total > notification_panel_scroll {
-                (total - 1 - notification_panel_scroll) as isize
-            } else {
-                0
-            };
-
             let mut y = header_h;
-            let mut drawn = 0;
-            let mut idx = start;
-            while idx >= 0 && drawn < max_visible {
-                let notif = &notifs[idx as usize];
+            for (drawn, (id, notif)) in notifs.iter().skip(notification_panel_scroll)
+                .take(max_visible).enumerate()
+            {
                 let item_y = y;
 
                 // Timestamp (seconds since notification)
                 let elapsed = notif.timestamp.elapsed().as_secs();
-                let time_str = if elapsed < 60 {
+                let age = if elapsed < 60 {
                     format!("{}s", elapsed)
                 } else if elapsed < 3600 {
                     format!("{}m", elapsed / 60)
                 } else {
                     format!("{}h", elapsed / 3600)
                 };
+                let marker = if drawn == 0 { ">" } else { " " };
+                let time_str = format!("{marker} P{} {age}", id.0);
                 for ch in time_str.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
-                let time_color = [0.45, 0.45, 0.5, 1.0];
+                let time_color = if drawn == 0 { [0.46, 0.78, 1.0, 1.0] } else { [0.65, 0.65, 0.7, 1.0] };
                 text_renderer.push_text_with_bg(
                     &time_str,
                     panel_x + padding,
@@ -7819,12 +7868,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
 
                 y += item_h;
-                idx -= 1;
-                drawn += 1;
             }
 
-            // Footer: "[c]lear  [Esc]"
-            let footer_text = "[c]lear  [Esc]";
+            let footer_text = "Enter go  c clear  Esc";
             for ch in footer_text.chars() {
                 glyph_atlas.ensure_glyph(ch);
             }
@@ -7919,7 +7965,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
-        if !toast_notifications.is_empty() || term.active_progress.is_some() {
+        if !notification_panel_open && (!toast_notifications.is_empty() || term.active_progress.is_some()) {
             let toast_w = (screen_w as f32 * 0.30).min(400.0);
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
