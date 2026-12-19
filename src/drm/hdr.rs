@@ -20,14 +20,12 @@ pub struct HdrCapabilities {
     pub rec2020: bool,
     /// Display supports DCI-P3 color space
     pub dci_p3: bool,
-    /// Maximum content light level (nits), if reported
-    pub max_cll: Option<u16>,
     /// Maximum frame-average light level (nits), if reported
     pub max_fall: Option<u16>,
     /// Maximum luminance (cd/m2), if reported
     pub max_luminance: Option<u16>,
     /// Minimum luminance (0.0001 cd/m2 units), if reported
-    pub min_luminance: Option<u16>,
+    pub min_luminance: Option<u32>,
 }
 
 impl HdrCapabilities {
@@ -48,8 +46,11 @@ impl HdrCapabilities {
                 "HDR supported: HDR10={}, HLG={}, HDR10+={}, Rec2020={}, DCI-P3={}",
                 self.hdr10, self.hlg, self.hdr10_plus, self.rec2020, self.dci_p3
             );
-            if let Some(cll) = self.max_cll {
-                info!("  Max content light level: {} nits", cll);
+            if let Some(peak) = self.max_luminance {
+                info!("  Desired peak luminance: {} nits", peak);
+            }
+            if let Some(min) = self.min_luminance {
+                info!("  Desired minimum luminance: {:.4} nits", min as f64 / 10_000.0);
             }
             if let Some(fall) = self.max_fall {
                 info!("  Max frame-average light level: {} nits", fall);
@@ -95,9 +96,13 @@ pub fn parse_edid_hdr(edid: &[u8]) -> HdrCapabilities {
 
         let block = &edid[offset..offset + 128];
 
-        // CEA-861 extension tag
-        if block[0] == 0x02 || block[0] == 0x03 {
-            parse_cea_extension(block, &mut caps);
+        // CTA data block collections start at revision 3. Only commit a
+        // collection once every block fits before the detailed timings.
+        if block[0] == 0x02 && block[1] >= 3 {
+            let mut next = caps.clone();
+            if parse_cea_extension(block, &mut next) {
+                caps = next;
+            }
         }
     }
 
@@ -105,11 +110,11 @@ pub fn parse_edid_hdr(edid: &[u8]) -> HdrCapabilities {
 }
 
 /// Parse CEA-861 extension block for HDR data
-fn parse_cea_extension(block: &[u8], caps: &mut HdrCapabilities) {
+fn parse_cea_extension(block: &[u8], caps: &mut HdrCapabilities) -> bool {
     // Byte 2: DTD begin offset (data blocks end before this)
     let dtd_offset = block[2] as usize;
     if dtd_offset < 4 || dtd_offset > 127 {
-        return;
+        return false;
     }
 
     // Parse data block collection (starts at byte 4)
@@ -121,7 +126,7 @@ fn parse_cea_extension(block: &[u8], caps: &mut HdrCapabilities) {
         offset += 1;
 
         if offset + length > dtd_offset {
-            break;
+            return false;
         }
 
         let data = &block[offset..offset + length];
@@ -141,6 +146,7 @@ fn parse_cea_extension(block: &[u8], caps: &mut HdrCapabilities) {
 
         offset += length;
     }
+    true
 }
 
 /// Parse extended data block (tag 0x07)
@@ -173,7 +179,8 @@ fn parse_extended_data_block(data: &[u8], caps: &mut HdrCapabilities) {
 
 /// Parse HDR Static Metadata Data Block
 fn parse_hdr_static_metadata(data: &[u8], caps: &mut HdrCapabilities) {
-    if data.is_empty() {
+    // Both EOTF and static metadata descriptor bytes are mandatory.
+    if data.len() < 2 {
         return;
     }
 
@@ -183,8 +190,8 @@ fn parse_hdr_static_metadata(data: &[u8], caps: &mut HdrCapabilities) {
     // Bit 1: Traditional gamma - HDR luminance range
     // Bit 2: SMPTE ST 2084 (PQ) - HDR10
     // Bit 3: Hybrid Log-Gamma (HLG)
-    caps.hdr10 = (eotf & 0x04) != 0;
-    caps.hlg = (eotf & 0x08) != 0;
+    caps.hdr10 |= (eotf & 0x04) != 0;
+    caps.hlg |= (eotf & 0x08) != 0;
 
     debug!(
         "HDR EOTF support: SDR={}, HDR_gamma={}, PQ/HDR10={}, HLG={}",
@@ -196,29 +203,18 @@ fn parse_hdr_static_metadata(data: &[u8], caps: &mut HdrCapabilities) {
 
     // The static descriptor flags do not advertise HDR10+ support.
 
-    // Bytes 2+: Luminance data (if present)
-    if data.len() > 2 {
-        // Max luminance (cv = 50 * 2^(cv/32))
-        let max_lum_cv = data[2];
-        if max_lum_cv > 0 {
-            // Approximate calculation
-            let max_lum = 50.0 * 2.0_f32.powf(max_lum_cv as f32 / 32.0);
-            caps.max_luminance = Some(max_lum as u16);
-        }
+    // CTA-861 desired content luminance. Zero codes are unspecified.
+    // The minimum is relative to the peak in this same descriptor.
+    let nits = |code: u8| 50.0 * 2.0_f64.powf(f64::from(code) / 32.0);
+    if let Some(&peak) = data.get(2).filter(|&&v| v != 0) {
+        let max = nits(peak);
+        caps.max_luminance = Some(max.round() as u16);
+        caps.min_luminance = data.get(4).filter(|&&v| v != 0).map(|&v| {
+            (max * (f64::from(v) / 255.0).powi(2) * 100.0).round() as u32
+        });
     }
-
-    if data.len() > 3 {
-        // Max frame-average luminance
-        let max_fall_cv = data[3];
-        if max_fall_cv > 0 {
-            let max_fall = 50.0 * 2.0_f32.powf(max_fall_cv as f32 / 32.0);
-            caps.max_fall = Some(max_fall as u16);
-        }
-    }
-
-    if data.len() > 4 {
-        // Min luminance (in 0.0001 cd/m2 units)
-        caps.min_luminance = Some(data[4] as u16);
+    if let Some(&avg) = data.get(3).filter(|&&v| v != 0) {
+        caps.max_fall = Some(nits(avg).round() as u16);
     }
 }
 
@@ -233,13 +229,13 @@ fn parse_colorimetry(data: &[u8], caps: &mut HdrCapabilities) {
     // Bit 5: BT2020_cYCC
     // Bit 6: BT2020_YCC
     // Bit 7: BT2020_RGB
-    caps.rec2020 = (flags & 0x80) != 0 || (flags & 0x40) != 0 || (flags & 0x20) != 0;
+    caps.rec2020 |= (flags & 0x80) != 0 || (flags & 0x40) != 0 || (flags & 0x20) != 0;
 
     // Byte 1 (if present): Extended colorimetry
     if data.len() > 1 {
         let ext_flags = data[1];
         // Bit 7: DCI-P3
-        caps.dci_p3 = (ext_flags & 0x80) != 0;
+        caps.dci_p3 |= (ext_flags & 0x80) != 0;
     }
 
     debug!(
@@ -307,6 +303,50 @@ impl HdrOutputMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_extensions(blocks: &[(u8, u8, &[u8])]) -> HdrCapabilities {
+        let mut edid = vec![0; 128];
+        edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+        edid[126] = blocks.len() as u8;
+        for &(tag, revision, data) in blocks {
+            let mut block = [0; 128];
+            block[..3].copy_from_slice(&[tag, revision, 4 + data.len() as u8]);
+            block[4..4 + data.len()].copy_from_slice(data);
+            edid.extend(block);
+        }
+        for block in edid.chunks_exact_mut(128) {
+            block[127] = block[..127].iter().fold(0u8, |sum, &v| sum.wrapping_sub(v));
+        }
+        parse_edid_hdr(&edid)
+    }
+
+    #[test]
+    fn hdr_requires_a_complete_cta_collection() {
+        let pq = &[0xe3, 6, 4, 1];
+        for block in [
+            (3, 3, &pq[..]), (2, 2, pq), (2, 3, &[0xe2, 6, 4]),
+            (2, 3, &[0xe3, 6, 4, 1, 0xe2, 5]),
+        ] {
+            assert!(!with_extensions(&[block]).supports_hdr());
+            let valid = (2, 3, &[0xe3, 6, 8, 1][..]);
+            let caps = with_extensions(&[block, valid]);
+            assert!(caps.hlg && !caps.hdr10);
+        }
+    }
+
+    #[test]
+    fn hdr_decodes_luminance_and_preserves_formats_across_extensions() {
+        let pq = (2, 3, &[0xe6, 6, 4, 1, 128, 96, 51][..]);
+        let caps = with_extensions(&[pq, (2, 3, &[0xe3, 6, 8, 1])]);
+        assert!(caps.hdr10 && caps.hlg);
+        assert_eq!(caps.max_luminance, Some(800));
+        assert_eq!(caps.max_fall, Some(400));
+        assert_eq!(caps.min_luminance, Some(3200));
+        for (max, min) in [(0, 51), (128, 0)] {
+            let caps = with_extensions(&[(2, 3, &[0xe6, 6, 4, 1, max, 96, min])]);
+            assert_eq!(caps.min_luminance, None);
+        }
+    }
 
     #[test]
     fn reserved_static_bits_do_not_imply_dynamic_hdr() {
