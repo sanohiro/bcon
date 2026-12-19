@@ -381,6 +381,8 @@ pub struct TerminalImage {
     hidden_frame_edited: bool,
     // Previous GPU contents required for an incremental upload.
     patch: Option<ImagePatch>,
+    // The retired KMS buffer typically trails the next frame by two edits.
+    previous_patch: Option<ImagePatch>,
     /// Virtual placements are visible only through rendered Unicode tiles.
     pub(crate) placeholder_visible: std::cell::Cell<bool>,
     pub id: u32,
@@ -467,7 +469,22 @@ fn next_image_revision() -> u64 {
 impl TerminalImage {
     pub(crate) fn patch_since(&self, uploaded: Option<(u64, u32)>) -> Option<[u32; 4]> {
         let patch = self.patch.as_ref()?;
-        (Some(patch.before) == uploaded && patch.after == self.scanout_key()).then_some(patch.rect)
+        if patch.after != self.scanout_key() { return None; }
+        if Some(patch.before) == uploaded { return Some(patch.rect); }
+
+        let previous = self.previous_patch.as_ref()?;
+        if previous.after != patch.before || Some(previous.before) != uploaded {
+            return None;
+        }
+        // Both rectangles were clipped to the same image. Use one transfer
+        // even if the edits overlap, and fall back if they span the canvas.
+        let [x, y, w, h] = patch.rect;
+        let [a, b, c, d] = previous.rect;
+        let left = x.min(a);
+        let top = y.min(b);
+        let width = (x + w).max(a + c) - left;
+        let height = (y + h).max(b + d) - top;
+        (width < self.width || height < self.height).then_some([left, top, width, height])
     }
 
     pub(crate) fn scanout_key(&self) -> (u64, u32) {
@@ -485,6 +502,7 @@ impl TerminalImage {
             revision: next_image_revision(),
             hidden_frame_edited: false,
             patch: None,
+            previous_patch: None,
             placeholder_visible: std::cell::Cell::new(false),
             frames: Vec::new(),
             animation_state: AnimationState::Stopped,
@@ -2339,6 +2357,7 @@ impl Terminal {
         let Some(image) = self.images.images.get_mut(&id) else { return };
         let before = image.scanout_key();
         image.revision = next_image_revision();
+        image.previous_patch = image.patch.take();
         image.patch = rect.and_then(|[x, y, w, h]| {
             let width = w.min(image.width.saturating_sub(x));
             let height = h.min(image.height.saturating_sub(y));
@@ -4864,7 +4883,7 @@ mod animation_tests {
     }
 
     #[test]
-    fn partial_upload_requires_the_immediately_previous_texture() {
+    fn partial_upload_requires_contiguous_edits() {
         let mut t = Terminal::new(12, 4).unwrap();
         t.cell_width = 8;
         t.cell_height = 16;
@@ -4882,6 +4901,13 @@ mod animation_tests {
         assert_eq!(image.patch_since(Some(first)), None);
         assert_eq!(image.patch_since(Some(second)), Some([0, 0, 1, 1]));
         assert_eq!(&image.data[12..], &[1, 2, 3, 255]);
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,x=1,f=24,s=1,v=1;AQID\x1b\\");
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.patch_since(Some(second)), Some([0, 0, 2, 1]));
+        assert_eq!(image.patch_since(Some(first)), None);
+        t.current_frame_changed(23, None);
+        t.current_frame_changed(23, Some([0, 0, 1, 1]));
+        assert_eq!(t.images.get(23).unwrap().patch_since(Some(second)), None);
     }
 
     #[test]

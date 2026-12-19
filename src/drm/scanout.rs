@@ -214,7 +214,20 @@ impl Scanout {
         device: &Device,
         config: &DisplayConfig,
         region: Region,
+        image: &crate::terminal::TerminalImage,
+    ) -> Option<Video> {
+        let patch = self.spare.as_ref().filter(|v| v.region == region)
+            .and_then(|v| image.patch_since(v.source));
+        self.prepare_pixels(device, config, region, image.current_frame_data(), patch, Some(image.scanout_key()))
+    }
+
+    fn prepare_pixels(
+        &mut self,
+        device: &Device,
+        config: &DisplayConfig,
+        region: Region,
         pixels: &[u8],
+        patch: Option<[u32; 4]>,
         source: Option<(u64, u32)>,
     ) -> Option<Video> {
         if source.is_some() && self.transparent == source {
@@ -246,7 +259,7 @@ impl Scanout {
             video.source = None;
             #[cfg(test)]
             { self.upload_attempts += 1; }
-            if !video.upload(pixels, fresh)? {
+            if !video.upload(pixels, fresh, patch)? {
                 self.transparent = source;
                 self.spare = Some(video);
                 return Ok(None);
@@ -712,7 +725,7 @@ fn vkms_video_reuse() -> Result<()> {
         let mut frame = surface(hole)?;
         frame.attach(
             &device,
-            scanout.prepare(&device, &config, region, &pixels, None).unwrap(),
+            scanout.prepare_pixels(&device, &config, region, &pixels, None, None).unwrap(),
             owner,
         )?;
         scanout.present(&device, &config, frame)?;
@@ -725,7 +738,7 @@ fn vkms_video_reuse() -> Result<()> {
                 assert!(scanout.can_reuse_terminal(owner, region));
                 let old = scanout.current.as_ref().unwrap().fb;
                 pixels[0] ^= 255;
-                let next = scanout.prepare(&device, &config, region, &pixels, None).unwrap();
+                let next = scanout.prepare_pixels(&device, &config, region, &pixels, None, None).unwrap();
                 let image = next.fb.handle();
                 // Exclude common video preparation and vblank wait.
                 let start = Instant::now();
@@ -778,7 +791,7 @@ fn vkms_video_reuse() -> Result<()> {
                 if reuse {
                     scanout.update_terminal(&device, &config, redraw, owner, region, key)?;
                 } else {
-                    let mut video = scanout.prepare(&device, &config, region, &pixels, None).unwrap();
+                    let mut video = scanout.prepare_pixels(&device, &config, region, &pixels, None, None).unwrap();
                     video.source = Some(key);
                     redraw.attach(&device, video, owner)?;
                     scanout.present(&device, &config, redraw)?;
@@ -824,7 +837,7 @@ fn vkms_video_reuse() -> Result<()> {
                 if !reuse { scanout.spare.as_mut().unwrap().source = None; }
                 let attempts = scanout.upload_attempts;
                 let start = Instant::now();
-                let next = scanout.prepare(&device, &config, region, &pixels, source).unwrap();
+                let next = scanout.prepare_pixels(&device, &config, region, &pixels, None, source).unwrap();
                 samples[reuse as usize].push(start.elapsed().as_nanos());
                 assert_eq!(scanout.upload_attempts - attempts, usize::from(!reuse));
                 let handle = next.fb.handle();
@@ -848,15 +861,33 @@ fn vkms_video_reuse() -> Result<()> {
         let attempts = scanout.upload_attempts;
         *pixels.last_mut().unwrap() = 0;
         for _ in 0..8 {
-            assert!(scanout.prepare(&device, &config, region, &pixels, Some((revision, 2))).is_none());
+            assert!(scanout.prepare_pixels(&device, &config, region, &pixels, None, Some((revision, 2))).is_none());
         }
         assert_eq!(scanout.upload_attempts - attempts, 1);
         assert!(scanout.spare.as_ref().unwrap().source.is_none());
         *pixels.last_mut().unwrap() = 255;
         pixels[0] = old.1 as u8;
-        let next = scanout.prepare(&device, &config, region, &pixels, Some(old)).unwrap();
+        let next = scanout.prepare_pixels(&device, &config, region, &pixels, None, Some(old)).unwrap();
         assert_eq!(scanout.upload_attempts - attempts, 2);
         assert_eq!(next.source, Some(old));
+        // Compare the same retired allocation, including DMA synchronization
+        // and dirty notification. Only pixels inside the patch change.
+        let mut next = next;
+        let mut samples = [Vec::new(), Vec::new()];
+        for partial in [false, true, true, false] {
+            let patch = partial.then_some([32, 32, 64, 40]);
+            for _ in 0..8 {
+                pixels[(32 * region.width as usize + 32) * 4] ^= 255;
+                let start = Instant::now();
+                assert!(next.upload(&pixels, false, patch)?);
+                samples[partial as usize].push(start.elapsed().as_nanos());
+            }
+        }
+        let median = samples.map(|mut times| {
+            times.sort_unstable();
+            (times[7] + times[8]) as f64 / 2000.0
+        });
+        eprintln!("KMS {layout:?} patch median us: full {}, partial {}", median[0], median[1]);
         scanout.spare = Some(next);
         scanout.reject(region);
         assert!(!scanout.can_reuse_video(owner, region, key));

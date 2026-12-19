@@ -563,7 +563,7 @@ fn vkms_plane_transitions() -> anyhow::Result<()> {
             height: size.1,
         },
     )?;
-    assert!(video.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true)?);
+    assert!(video.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true, None)?);
     let base = device.add_framebuffer(&background, 24, 32)?;
     let alpha = device.add_framebuffer(&background, 32, 32)?;
     let image = video.fb.handle();
@@ -580,7 +580,7 @@ fn vkms_plane_transitions() -> anyhow::Result<()> {
     let dma = device.buffer_to_prime_fd(background.handle(), libc::O_CLOEXEC as u32)?;
     let acquire = super::video::export_fence(&dma).expect("sync_file");
     let mut second = super::video::Video::new(&device, &config, video.region)?;
-    assert!(second.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true)?);
+    assert!(second.upload(&vec![255; size.0 as usize * size.1 as usize * 4], true, None)?);
     for (layout, image) in [
         (Some(Layout::Direct), image),
         (Some(Layout::Above), image),
