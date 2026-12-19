@@ -4173,8 +4173,8 @@ impl Grid {
 
         let mut placement = ImagePlacement {
             id,
-            row: 0,
-            col: 0,
+            row: self.cursor_row as u64,
+            col: self.cursor_col,
             width_cells: 0,
             height_cells: 0,
             pixel_width,
@@ -4210,6 +4210,16 @@ impl Grid {
             return Vec::new();
         }
 
+        let overlay = placement.overlay;
+        if !overlay { placement.row += self.scrollback_total; }
+        // Only the last numbered overlay can be replaced without changing
+        // stacking order, moving the cursor or creating another placement.
+        if overlay && placement.named && placement_id != 0
+            && self.image_placements.last() == Some(&placement)
+        {
+            return Vec::new();
+        }
+
         log::info!(
             "place_image: id={} at ({},{}) {}x{} cells, C={}",
             id,
@@ -4225,9 +4235,6 @@ impl Grid {
         // the earlier one (moving or resizing it without flicker).
         self.remove_placement(id, placement_id);
 
-        let overlay = placement.overlay;
-        placement.row = self.cursor_row as u64 + if overlay { 0 } else { self.scrollback_total };
-        placement.col = self.cursor_col;
         let row_end = placement.row + height_cells as u64;
         let col_end = placement.col + width_cells;
         // Cell coverage can retire anonymous video frames, but is no
@@ -4436,6 +4443,7 @@ impl Grid {
             self.mark_images_dirty();
         }
         self.placement_added = true;
+        self.output_changed = true;
         self.image_placements.push(placement);
     }
 

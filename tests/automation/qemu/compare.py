@@ -854,7 +854,7 @@ def exercise(g, name, layout, result):
         if result.get("frame_timing"):
             log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
             frames = {}
-            for kind in ("query", "state", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged"):
+            for kind in ("query", "state", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
                 start, end, elapsed = value.pop(kind + "_frames")
                 flips, _ = scroll_frames(log, start, end)
                 result[kind + "_us"] = elapsed

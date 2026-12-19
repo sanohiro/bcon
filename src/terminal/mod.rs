@@ -2310,7 +2310,6 @@ impl Terminal {
                 // another client that places it again later; let registry
                 // LRU handle reclamation.
                 let result = self.place_kitty_image(id, &spec).map(|_| "");
-                self.grid.output_changed |= result.is_ok();
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
             KittyAction::Query
@@ -3800,6 +3799,8 @@ impl Terminal {
             let Some(patch) = patch else { return true };
             let [x, y, w, h] = patch.rect;
             let (a, b, width, height) = p.source_rect();
+            // An out-of-bounds origin can still sample a clamped edge texel.
+            if a >= image.width || b >= image.height { return true; }
             x < a + width && a < x + w && y < b + height && b < y + h
         })
     }
@@ -5022,6 +5023,33 @@ mod animation_tests {
         let image = t.images.get(23).unwrap();
         assert_eq!(image.upload_patches(first, true), None);
         assert_eq!(image.upload_patches(second, true), Some(([800, 728, 224, 40], None)));
+    }
+
+    #[test]
+    fn identical_overlay_put_preserves_order_and_still_replies() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.set_cell_size(8, 16);
+        feed_output(&mut t, b"\x1b_Ga=T,q=2,i=23,p=1,C=1,f=24,s=1,v=1;AQID\x1b\\");
+        let put = b"\x1b_Ga=p,i=23,p=1,C=1;\x1b\\";
+        t.grid.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, put);
+        assert!(!t.grid.output_changed && !t.grid.has_dirty_rows());
+        assert_eq!(t.replies.take(), b"\x1b_Gi=23,p=1;OK\x1b\\");
+        // Replacing an earlier placement can change stacking order.
+        feed_output(&mut t, b"\x1b_Ga=p,q=2,i=23,p=2,C=1;\x1b\\");
+        t.grid.output_changed = false;
+        feed_output(&mut t, put);
+        assert!(t.grid.output_changed);
+        assert_eq!(t.grid.image_placements.last().unwrap().placement_id, 1);
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[2;2H\x1b_Ga=p,q=2,i=23,p=1,C=1;\x1b\\");
+        let moved = t.grid.image_placements.last().unwrap();
+        assert_eq!((moved.row, moved.col), (1, 1));
+        let unnamed = b"\x1b_Ga=p,q=2,i=23,C=1;\x1b\\";
+        feed_output(&mut t, unnamed);
+        feed_output(&mut t, unnamed);
+        assert_eq!(t.grid.image_placements.len(), 4);
     }
 
     #[test]

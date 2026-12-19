@@ -69,9 +69,10 @@ def query_frames(kind):
         requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
             "\033[2;4H", "\r", "\n", "\033M", "\033[?2026h\033[H\033[?2026l",
         )]
-    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged"):
+    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
         # Reuse an unplaced image and delete a different, absent ID.
         seq = {
+            "replace": "\033_Ga=p,i=739,p=1,C=1,w=1,h=1,q=2;\033\\",
             "crop": "\033_Ga=f,i=739,q=2,r=1,x=1,f=24,s=1,v=1;AQID\033\\"
                     "\033_Ga=f,i=739,q=2,r=1,x=1,f=24,s=1,v=1;BAUG\033\\",
             "unchanged": "\033_Ga=f,i=739,q=2,r=1,f=32,s=1,v=1;AAAAAA==\033\\"
@@ -90,9 +91,9 @@ def query_frames(kind):
     with raw():
         display("\033[?25l\033[H")
         try:
-            if kind in ("crop", "unchanged"):
+            if kind in ("crop", "unchanged", "replace"):
                 # Only the first pixel of this two-pixel canvas is displayed.
-                display("\033_Ga=T,i=739,q=2,C=1,f=24,s=2,v=1,w=1,h=1;AQIDBAUG\033\\")
+                display("\033_Ga=T,i=739,p=1,q=2,C=1,f=24,s=2,v=1,w=1,h=1;AQIDBAUG\033\\")
             if kind == "stationary":
                 # A gapless root plus one timed frame loops on the same pixels.
                 display("\033_Ga=T,i=738,q=2,C=1,f=24,s=1,v=1;AQID\033\\"
@@ -120,7 +121,7 @@ def query_frames(kind):
             time.sleep(0.1)  # Include a delayed flip for the final reply.
             return start, time.monotonic_ns() // 1000, elapsed
         finally:
-            if kind in ("crop", "unchanged"):
+            if kind in ("crop", "unchanged", "replace"):
                 display("\033_Ga=d,d=I,i=739,q=2;\033\\")
             if kind == "stationary":
                 display("\033_Ga=d,d=I,i=738,q=2;\033\\")
@@ -411,7 +412,7 @@ def workload(name):
     if name == "probe":
         result = probe()
         if Path("frame-timing").exists():
-            for kind in ("query", "state", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged"):
+            for kind in ("query", "state", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
                 result[kind + "_frames"] = query_frames(kind)
         return result
     if name == "idle":

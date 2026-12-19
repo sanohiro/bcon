@@ -476,8 +476,12 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033_Ga=d,d=F,i=44,q=2;\033\\\033[?25h")
         # Enlarge just the green center of a red 3x3 image.
         red = b"\xff\0\0"
-        display("\033[2J\033[H\033[?25l\033_Ga=T,i=45,f=24,s=3,v=3,x=1,y=1,w=1,h=1,c=6,r=2,q=2;"
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=45,p=1,C=1,f=24,s=3,v=3,x=1,y=1,w=1,h=1,c=6,r=2,q=2;"
                 + base64.b64encode(red * 4 + b"\0\xff\0" + red * 4).decode() + "\033\\")
+        input()
+        # Edit the hidden top-left pixel, then reveal it with the same placement.
+        display("\033_Ga=f,i=45,r=1,f=24,s=1,v=1,q=2;AAD/\033\\"
+                "\033[H\033_Ga=p,i=45,p=1,C=1,w=1,h=1,c=6,r=2,q=2;\033\\")
         input()
         display("\033_Ga=d,d=I,i=45,q=2;\033\\\033[?25h")
         # Each 4x4 block has a bright center and black surround. Sampling

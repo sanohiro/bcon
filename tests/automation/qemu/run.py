@@ -1179,6 +1179,8 @@ class Guest:
             self.key("ret")
             self.expect("kitty-crop", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, green)])
             self.key("ret")
+            self.expect("kitty-crop-reveal", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, (0, 0, 255))])
+            self.key("ret")
             self.expect("kitty-reduced", lambda im: all(
                 62 <= low <= high <= 66 for low, high in im.crop((8, 8, 68, 28)).getextrema()))
             self.key("ret")
