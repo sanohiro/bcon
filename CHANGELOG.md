@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Holding a tab navigation shortcut stops at the first or last tab. Press it again to wrap.
+- Reverse direction in a tab bar, notification list or URL picker without losing the first wheel step to a previous partial step.
 - Closing the active tab returns to the most recently used open tab, including when its last shell exits.
 - Reuse split rectangles and dividers across redraws. Prefer the most recently focused neighbor when shared edges are equal.
 - Reuse multiple matching image textures within a frame under the existing cache limits. Batch background clears across disjoint rows.
@@ -43,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the original pane's pointer shape during a drag and use the default pointer over modal controls.
+- Ignore three-finger swipes that start vertically before turning sideways.
 - Keep mouse reports out of the application while the URL picker is open. Scroll through pages and keep the picker open at either end.
 - Setting `keyboard.repeat_rate = 0` disables repeat. Navigation and Ctrl, Alt or Super shortcuts keep the pointer visible with `mouse.hide_when_typing`.
 - Keep search, IME composition, copy status and notification controls above the tab strip. Match notification clicks and page steps to the visible rows.
