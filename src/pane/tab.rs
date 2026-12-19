@@ -9,7 +9,8 @@ use crate::terminal::Terminal;
 
 /// A single tab containing a split tree and its panes
 pub struct Tab {
-    pub tree: SplitTree,
+    tree: SplitTree,
+    pub layout: layout::Layout,
     pub panes: HashMap<PaneId, Pane>,
     pub active_pane: PaneId,
     focus_serial: u64,
@@ -24,6 +25,7 @@ impl Tab {
         panes.insert(pane_id, Pane::new(pane_id, terminal, rect));
         Self {
             tree,
+            layout: layout::Layout { tiles: vec![(pane_id, rect)], dividers: Vec::new() },
             panes,
             active_pane: pane_id,
             focus_serial: 0,
@@ -53,11 +55,14 @@ impl Tab {
 
     /// Recalculate layout for all panes in this tab
     pub fn relayout(&mut self, available: PaneRect) {
-        let rects = layout::calculate_layout(&self.tree, available);
-        for (pid, rect) in &rects {
-            if let Some(pane) = self.panes.get_mut(pid) {
-                pane.rect = if self.zoomed_pane == Some(*pid) { available } else { *rect };
-            }
+        self.layout.update(&self.tree, available);
+        self.apply_layout(available);
+    }
+
+    fn apply_layout(&mut self, available: PaneRect) {
+        for &(id, rect) in &self.layout.tiles {
+            let pane = self.panes.get_mut(&id).expect("every tile has a pane");
+            pane.rect = if self.zoomed_pane == Some(id) { available } else { rect };
         }
     }
 
@@ -106,19 +111,14 @@ impl Tab {
         Some(new_focus)
     }
 
-    fn neighbor(&self, direction: NavDirection, available: PaneRect) -> Option<PaneId> {
-        // Only zoom replaces a tile's actual rectangle with the whole area.
-        let tiles = self.zoomed_pane.map(|_| layout::calculate_layout(&self.tree, available));
-        self.tree.navigate(self.active_pane, direction, |id| {
-            let pane = &self.panes[&id];
-            (tiles.as_ref().map_or(pane.rect, |rects| rects[&id]), pane.last_focus)
-        })
+    fn neighbor(&self, direction: NavDirection) -> Option<PaneId> {
+        self.layout.navigate(self.active_pane, direction, |id| self.panes[&id].last_focus)
     }
 
     /// Keep focus and terminal state with the pane that moves.
     pub fn swap_active(&mut self, direction: NavDirection, available: PaneRect) -> bool {
         if self.zoomed_pane.is_some() { return false; }
-        let Some(target) = self.neighbor(direction, available) else { return false };
+        let Some(target) = self.neighbor(direction) else { return false };
         if !self.tree.swap_leaves(self.active_pane, target) { return false; }
         self.relayout(available);
         true
@@ -126,7 +126,7 @@ impl Tab {
 
     /// Navigate to an adjacent pane
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
-        if let Some(target) = self.neighbor(direction, available) {
+        if let Some(target) = self.neighbor(direction) {
             self.focus(target);
             if self.zoomed_pane.is_some() {
                 self.zoomed_pane = Some(target);
@@ -140,16 +140,10 @@ impl Tab {
 
     /// Whether splitting the active pane leaves both halves at least
     /// `min_w` x `min_h` pixels.
-    pub fn split_rect(&self, direction: Direction, available: PaneRect, min_w: f32, min_h: f32) -> Option<PaneRect> {
-        let new_pane = PaneId(u32::MAX);
-        let mut tree = self.tree.clone();
-        tree.split(self.active_pane, new_pane, direction, 0.5);
-        let rects = layout::calculate_layout(&tree, available);
-        [self.active_pane, new_pane]
-            .iter()
-            .filter_map(|id| rects.get(id))
-            .all(|r| r.width >= min_w && r.height >= min_h)
-            .then(|| rects[&new_pane])
+    pub fn split_rect(&self, direction: Direction, min_w: f32, min_h: f32) -> Option<PaneRect> {
+        let (first, second) = layout::split_rect(self.layout.tile(self.active_pane)?, direction, 0.5);
+        (first.width.min(second.width) >= min_w && first.height.min(second.height) >= min_h)
+            .then_some(second)
     }
 
     /// Resize the active pane's split ratio in the given direction. A resize
@@ -162,21 +156,24 @@ impl Tab {
         min_w: f32,
         min_h: f32,
     ) -> bool {
-        let before_tree = self.tree.clone();
-        if !self.tree.resize_ratio(self.active_pane, delta, direction) {
-            return false;
+        if self.zoomed_pane.is_some() { return false; }
+        let mut tree = self.tree.clone();
+        if !tree.resize_ratio(self.active_pane, delta, direction) { return false; }
+        let mut next = layout::Layout::default();
+        next.update(&tree, available);
+        if next.tiles == self.layout.tiles { return false; }
+        // A ratio change preserves tree order. Check every descendant before
+        // publishing either the new rectangles or the dividers.
+        for ((_, old), (_, new)) in self.layout.tiles.iter().zip(&next.tiles) {
+            if (new.width < min_w && new.width < old.width)
+                || (new.height < min_h && new.height < old.height)
+            {
+                return false;
+            }
         }
-        let before = layout::calculate_layout(&before_tree, available);
-        let too_small = layout::calculate_layout(&self.tree, available).iter().any(|(id, r)| {
-            let old = before.get(id);
-            (r.width < min_w && old.is_some_and(|o| r.width < o.width))
-                || (r.height < min_h && old.is_some_and(|o| r.height < o.height))
-        });
-        if too_small {
-            self.tree = before_tree;
-            return false;
-        }
-        self.relayout(available);
+        self.tree = tree;
+        self.layout = next;
+        self.apply_layout(available);
         true
     }
 
@@ -589,15 +586,10 @@ impl TabManager {
     }
 
     fn resize_tab_terminals(tab: &mut Tab, cell_w: f32, cell_h: f32) {
-        let pane_ids: Vec<PaneId> = tab.panes.keys().copied().collect();
-        for pid in pane_ids {
-            if let Some(pane) = tab.panes.get_mut(&pid) {
-                let cols = (pane.rect.width / cell_w).floor() as usize;
-                let rows = (pane.rect.height / cell_h).floor() as usize;
-                let cols = cols.max(1);
-                let rows = rows.max(1);
-                pane.terminal.resize_with_cells(cols, rows, cell_w as u32, cell_h as u32);
-            }
+        for pane in tab.panes.values_mut() {
+            let cols = (pane.rect.width / cell_w).floor() as usize;
+            let rows = (pane.rect.height / cell_h).floor() as usize;
+            pane.terminal.resize_with_cells(cols.max(1), rows.max(1), cell_w as u32, cell_h as u32);
         }
     }
 }
@@ -624,6 +616,42 @@ mod navigation_tests {
         assert!(tab.toggle_zoom());
         assert!(tab.resize_active(1., Direction::Horizontal, area, 10., 20.));
         assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+    }
+
+    #[test]
+    fn retained_tiles_and_dividers_follow_only_committed_layouts() {
+        let area = PaneRect::new(0., 0., 809., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        assert_eq!(tab.layout.dividers[0].x, 404.);
+        assert!(!tab.resize_active(0.1, Direction::Horizontal, area, 390., 20.));
+        assert_eq!(tab.layout.dividers[0].x, 404.);
+        assert!(tab.resize_active(0.1, Direction::Horizontal, area, 10., 20.));
+        assert_eq!(tab.layout.dividers[0].x, 484.);
+        tab.toggle_zoom();
+        tab.relayout(area);
+        let preview = tab.split_rect(Direction::Horizontal, 10., 20.).unwrap();
+        tab.split(PaneId(2), terminal(), Direction::Horizontal, area);
+        assert_eq!(tab.active_pane().rect, preview);
+        assert_eq!(tab.layout.dividers.len(), 2);
+        tab.close_active_pane(area);
+        tab.close_active_pane(area);
+        assert!(tab.layout.dividers.is_empty());
+        assert_eq!(tab.layout.tiles, [(PaneId(0), area)]);
+    }
+
+    #[test]
+    fn zoomed_resize_cannot_move_an_invisible_divider() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        let before = tab.active_pane().rect;
+        tab.toggle_zoom();
+        tab.relayout(area);
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+        tab.toggle_zoom();
+        tab.relayout(area);
+        assert_eq!(tab.active_pane().rect, before);
     }
 
     #[test]

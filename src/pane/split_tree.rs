@@ -2,7 +2,7 @@
 //!
 //! Each leaf holds a PaneId, each internal node is a split with direction and ratio.
 
-use super::{Direction, NavDirection, PaneId, PaneRect};
+use super::{Direction, PaneId};
 
 /// Index into the arena
 pub type NodeId = usize;
@@ -226,48 +226,6 @@ impl SplitTree {
         }
     }
 
-    /// Navigate from `current_pane` in `direction`.
-    /// Uses layout rects to find the nearest pane in the given direction.
-    pub fn navigate(
-        &self,
-        current_pane: PaneId,
-        direction: NavDirection,
-        pane: impl Fn(PaneId) -> (PaneRect, u64),
-    ) -> Option<PaneId> {
-        // Compare facing edges, not centers. A full-height pane has no
-        // up/down neighbor even when a pane to its side is split in two.
-        let axes = |r: &PaneRect| match direction {
-            NavDirection::Left | NavDirection::Right => (r.x, r.width, r.y, r.height),
-            NavDirection::Up | NavDirection::Down => (r.y, r.height, r.x, r.width),
-        };
-        let (start, size, cross, span) = axes(&pane(current_pane).0);
-        let mut best = None;
-        for pid in self.leaves() {
-            let (rect, last_focus) = pane(pid);
-            let (pos, length, offset, width) = axes(&rect);
-            let gap = match direction {
-                NavDirection::Left | NavDirection::Up => start - (pos + length),
-                NavDirection::Right | NavDirection::Down => pos - (start + size),
-            };
-            let shared = (cross + span).min(offset + width) - cross.max(offset);
-            if gap < 0.0 || shared <= 0.0 || length <= 0.0 {
-                continue;
-            }
-            // Prefer the nearest divider, then the longest shared edge.
-            // Even halves can differ by one pixel after layout rounding.
-            // Treat them as equal so a return trip recalls the last pane.
-            let half = (span - super::layout::BORDER_WIDTH) * 0.5;
-            let edge = if (shared - half).abs() <= 0.5 { half } else { shared };
-            let distance = (cross + span * 0.5 - (offset + width * 0.5)).abs();
-            let score = (gap, -edge, std::cmp::Reverse(last_focus), distance);
-            if best.is_none_or(|(_, best)| score < best) {
-                best = Some((pid, score));
-            }
-        }
-
-        best.map(|(pid, _)| pid)
-    }
-
     /// Adjust the split ratio of the nearest ancestor with matching direction.
     /// `delta` is added to the ratio (positive = grow first child).
     /// `target_dir` specifies which split direction to look for:
@@ -338,7 +296,6 @@ impl SplitTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn repeated_split_and_close_reuse_both_child_slots() {
@@ -349,38 +306,6 @@ mod tests {
             assert_eq!(tree.remove(PaneId(id), |_| 0), Some(PaneId(0)));
         }
         assert_eq!(tree.nodes.len(), 3);
-    }
-
-    #[test]
-    fn navigate_prefers_the_pane_beside_over_a_closer_center_above() {
-        let tree = {
-            let mut tree = SplitTree::new(PaneId(0));
-            tree.split(PaneId(0), PaneId(1), Direction::Vertical, 0.5);
-            tree.split(PaneId(1), PaneId(2), Direction::Horizontal, 0.3);
-            tree
-        };
-        // Top pane spans the width; the bottom row is split 30/70.
-        let rects = HashMap::from([
-            (PaneId(0), PaneRect::new(0.0, 0.0, 1920.0, 535.0)),
-            (PaneId(1), PaneRect::new(0.0, 545.0, 573.0, 535.0)),
-            (PaneId(2), PaneRect::new(583.0, 545.0, 1337.0, 535.0)),
-        ]);
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Left, |id| (rects[&id], 0)), Some(PaneId(1)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Right, |id| (rects[&id], 0)), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, |id| (rects[&id], 0)), Some(PaneId(0)));
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, |id| (rects[&id], 0)), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, |id| (rects[&id], 0)), None);
-    }
-
-    #[test]
-    fn navigation_favors_shared_edge_over_center_distance() {
-        let mut tree = SplitTree::new(PaneId(0));
-        tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
-        tree.split(PaneId(1), PaneId(2), Direction::Vertical, 0.45);
-        tree.split(PaneId(2), PaneId(3), Direction::Vertical, 0.5);
-        let rects = crate::pane::layout::calculate_layout(&tree, PaneRect::new(0., 0., 1000., 600.));
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Right, |id| (rects[&id], 0)), Some(PaneId(1)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Down, |id| (rects[&id], 0)), Some(PaneId(2)));
     }
 
     #[test]
@@ -436,28 +361,6 @@ mod tests {
     fn test_cannot_remove_last_pane() {
         let mut tree = SplitTree::new(PaneId(0));
         assert_eq!(tree.remove(PaneId(0), |_| 0), None);
-    }
-
-    #[test]
-    fn test_navigate() {
-        let tree = {
-            let mut t = SplitTree::new(PaneId(0));
-            t.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
-            t
-        };
-        let mut rects = HashMap::new();
-        rects.insert(PaneId(0), PaneRect::new(0.0, 0.0, 400.0, 600.0));
-        rects.insert(PaneId(1), PaneRect::new(401.0, 0.0, 400.0, 600.0));
-
-        assert_eq!(
-            tree.navigate(PaneId(0), NavDirection::Right, |id| (rects[&id], 0)),
-            Some(PaneId(1))
-        );
-        assert_eq!(
-            tree.navigate(PaneId(1), NavDirection::Left, |id| (rects[&id], 0)),
-            Some(PaneId(0))
-        );
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Left, |id| (rects[&id], 0)), None);
     }
 
     #[test]

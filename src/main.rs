@@ -2736,7 +2736,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         .starts_with("llvmpipe");
     let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
-    let mut frame_layout = Vec::new();
     let mut mixed_bg_rows = Vec::new();
     let mut previous_background = None;
 
@@ -2835,7 +2834,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && tab_mgr.active_tab().zoomed_pane.is_none();
         pane_hit_rects.clear();
         if multi_pane_mouse {
-            pane_hit_rects.extend(tab_mgr.active_tab().panes.iter().map(|(&id, p)| (id, p.rect)));
+            pane_hit_rects.extend_from_slice(&tab_mgr.active_tab().layout.tiles);
         }
         let current_active_pid = tab_mgr.active_pane_id();
         if url_menu.as_ref().is_some_and(|(id, _, _)| *id != current_active_pid) {
@@ -4381,7 +4380,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, available_rect, cell_w, cell_h) else {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, cell_w, cell_h) else {
                             continue 'main_loop;
                         };
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
@@ -4404,7 +4403,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, available_rect, cell_w, cell_h) else {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, cell_w, cell_h) else {
                             continue 'main_loop;
                         };
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
@@ -5835,26 +5834,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         };
 
         // === Full rendering pipeline for all panes ===
-        // Compute pane-aware margins and capture border/tab info before borrowing term
-        let pane_dividers: Vec<pane::layout::Divider> = if multi_pane {
-            let tab = tab_mgr.active_tab();
-            pane::layout::calculate_dividers(&tab.tree, available_rect)
-        } else {
-            Vec::new()
-        };
         let tab_bar_info = &tab_bar.items;
-        frame_layout.clear();
         let tab = tab_mgr.active_tab();
-        for pane in tab.panes.values() {
-            if multi_pane || pane.id == current_active_pid {
-                frame_layout.push((pane.id, pane.rect));
-            }
-        }
-        frame_layout.sort_unstable_by_key(|item| item.0.0);
-        let full_clear = direct_frame || frame_layout != previous_layout || previous_background != Some(canvas_bg);
-        // Invalidate the retained image before the next partial repaint.
+        let single = [(current_active_pid, tab.active_pane().rect)];
+        let frame_layout = if multi_pane { tab.layout.tiles.as_slice() } else { &single };
+        let layout_changed = previous_layout != frame_layout;
+        let full_clear = direct_frame || layout_changed || previous_background != Some(canvas_bg);
         previous_background = (!direct_frame).then_some(canvas_bg);
-        std::mem::swap(&mut previous_layout, &mut frame_layout);
+        if layout_changed {
+            previous_layout.clear();
+            previous_layout.extend_from_slice(frame_layout);
+        }
         if let Some(buffer) = retained.as_deref().filter(|_| full_clear) {
             buffer.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
         }
@@ -7576,10 +7566,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         startup.mark("pane_rendered");
         // === Pane dividers (drawn in FBO, after all pane content) ===
         // Only draw divider lines between panes (not around outer edges)
-        if !pane_dividers.is_empty() && (any_content_dirty || full_clear) {
+        if multi_pane && (any_content_dirty || full_clear) {
             text_renderer.begin();
             let divider_color = UI_DIVIDER_COLOR;
-            for div in &pane_dividers {
+            for div in &tab_mgr.active_tab().layout.dividers {
                 text_renderer.push_rect(div.x, div.y, div.width, div.height, divider_color, &glyph_atlas);
             }
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);

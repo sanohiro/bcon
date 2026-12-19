@@ -3,10 +3,11 @@
 //! Recursively walks the binary tree, dividing the available rectangle
 //! according to split direction and ratio.
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use super::split_tree::{Node, NodeId, SplitTree};
-use super::{Direction, PaneId, PaneRect};
+use super::{Direction, NavDirection, PaneId, PaneRect};
 
 /// Padding on each side of the divider line (between text and line)
 pub const BORDER_PADDING: f32 = 4.0;
@@ -26,60 +27,86 @@ pub struct Divider {
     pub height: f32,
 }
 
-/// Calculate pixel rectangles for all panes in the tree
+/// Tree order is stable across redraws. Retain both tiles and borders so
+/// input and rendering never have to reconstruct the split geometry.
+#[derive(Default)]
+pub struct Layout {
+    pub tiles: Vec<(PaneId, PaneRect)>,
+    pub dividers: Vec<Divider>,
+}
+
+impl Layout {
+    pub fn tile(&self, id: PaneId) -> Option<PaneRect> {
+        self.tiles.iter().find(|(pid, _)| *pid == id).map(|(_, rect)| *rect)
+    }
+
+    /// Navigate from `current_pane` in `direction`.
+    /// Uses layout rects to find the nearest pane in the given direction.
+    pub fn navigate(
+        &self,
+        current_pane: PaneId,
+        direction: NavDirection,
+        rank: impl Fn(PaneId) -> u64,
+    ) -> Option<PaneId> {
+        // Compare facing edges, not centers. A full-height pane has no
+        // up/down neighbor even when a pane to its side is split in two.
+        let axes = |r: &PaneRect| match direction {
+            NavDirection::Left | NavDirection::Right => (r.x, r.width, r.y, r.height),
+            NavDirection::Up | NavDirection::Down => (r.y, r.height, r.x, r.width),
+        };
+        let (start, size, cross, span) = axes(&self.tile(current_pane)?);
+        let mut best = None;
+        for &(pid, rect) in &self.tiles {
+            let (pos, length, offset, width) = axes(&rect);
+            let gap = match direction {
+                NavDirection::Left | NavDirection::Up => start - (pos + length),
+                NavDirection::Right | NavDirection::Down => pos - (start + size),
+            };
+            let shared = (cross + span).min(offset + width) - cross.max(offset);
+            if gap < 0.0 || shared <= 0.0 || length <= 0.0 {
+                continue;
+            }
+            // Prefer the nearest divider, then the longest shared edge.
+            // Even halves can differ by one pixel after layout rounding.
+            // Treat them as equal so a return trip recalls the last pane.
+            let half = (span - BORDER_WIDTH) * 0.5;
+            let edge = if (shared - half).abs() <= 0.5 { half } else { shared };
+            let distance = (cross + span * 0.5 - (offset + width * 0.5)).abs();
+            let score = (gap, -edge, std::cmp::Reverse(rank(pid)), distance);
+            if best.is_none_or(|(_, best)| score < best) {
+                best = Some((pid, score));
+            }
+        }
+
+        best.map(|(pid, _)| pid)
+    }
+
+    pub fn update(&mut self, tree: &SplitTree, available: PaneRect) {
+        self.tiles.clear();
+        self.dividers.clear();
+        if let Some(root) = tree.root {
+            arrange(tree, root, available, self);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn calculate_layout(tree: &SplitTree, available: PaneRect) -> HashMap<PaneId, PaneRect> {
-    let mut result = HashMap::new();
-    if let Some(root) = tree.root {
-        calculate_node(tree, root, available, &mut result);
-    }
-    result
+    let mut layout = Layout::default();
+    layout.update(tree, available);
+    layout.tiles.into_iter().collect()
 }
 
-/// Calculate divider lines between panes
-pub fn calculate_dividers(tree: &SplitTree, available: PaneRect) -> Vec<Divider> {
-    let mut result = Vec::new();
-    if let Some(root) = tree.root {
-        collect_dividers(tree, root, available, &mut result);
-    }
-    result
+#[cfg(test)]
+fn calculate_dividers(tree: &SplitTree, available: PaneRect) -> Vec<Divider> {
+    let mut layout = Layout::default();
+    layout.update(tree, available);
+    layout.dividers
 }
 
-fn calculate_node(
-    tree: &SplitTree,
-    node_id: NodeId,
-    rect: PaneRect,
-    out: &mut HashMap<PaneId, PaneRect>,
-) {
+fn arrange(tree: &SplitTree, node_id: NodeId, rect: PaneRect, out: &mut Layout) {
     match tree.get(node_id) {
-        Some(Node::Leaf { pane_id }) => {
-            out.insert(*pane_id, rect);
-        }
-        Some(Node::Split {
-            direction,
-            ratio,
-            first,
-            second,
-        }) => {
-            let dir = *direction;
-            let r = *ratio;
-            let f = *first;
-            let s = *second;
-            let (first_rect, second_rect) = split_rect(rect, dir, r);
-            calculate_node(tree, f, first_rect, out);
-            calculate_node(tree, s, second_rect, out);
-        }
-        None => {}
-    }
-}
-
-fn collect_dividers(
-    tree: &SplitTree,
-    node_id: NodeId,
-    rect: PaneRect,
-    out: &mut Vec<Divider>,
-) {
-    match tree.get(node_id) {
-        Some(Node::Leaf { .. }) => {}
+        Some(Node::Leaf { pane_id }) => out.tiles.push((*pane_id, rect)),
         Some(Node::Split {
             direction,
             ratio,
@@ -96,7 +123,7 @@ fn collect_dividers(
             match dir {
                 Direction::Horizontal => {
                     let line_x = first_rect.x + first_rect.width + BORDER_PADDING;
-                    out.push(Divider {
+                    out.dividers.push(Divider {
                         x: line_x,
                         y: rect.y,
                         width: DIVIDER_LINE_WIDTH,
@@ -105,7 +132,7 @@ fn collect_dividers(
                 }
                 Direction::Vertical => {
                     let line_y = first_rect.y + first_rect.height + BORDER_PADDING;
-                    out.push(Divider {
+                    out.dividers.push(Divider {
                         x: rect.x,
                         y: line_y,
                         width: rect.width,
@@ -114,15 +141,15 @@ fn collect_dividers(
                 }
             }
 
-            collect_dividers(tree, f, first_rect, out);
-            collect_dividers(tree, s, second_rect, out);
+            arrange(tree, f, first_rect, out);
+            arrange(tree, s, second_rect, out);
         }
         None => {}
     }
 }
 
 /// Split a rectangle into two parts based on direction and ratio
-fn split_rect(rect: PaneRect, direction: Direction, ratio: f32) -> (PaneRect, PaneRect) {
+pub(super) fn split_rect(rect: PaneRect, direction: Direction, ratio: f32) -> (PaneRect, PaneRect) {
     match direction {
         Direction::Horizontal => {
             let total = (rect.width - BORDER_WIDTH).max(0.0);
@@ -159,6 +186,55 @@ fn split_rect(rect: PaneRect, direction: Direction, ratio: f32) -> (PaneRect, Pa
 mod tests {
     use super::*;
     use crate::pane::split_tree::SplitTree;
+
+    #[test]
+    fn navigate_prefers_the_pane_beside_over_a_closer_center_above() {
+        let tree = {
+            let mut tree = SplitTree::new(PaneId(0));
+            tree.split(PaneId(0), PaneId(1), Direction::Vertical, 0.5);
+            tree.split(PaneId(1), PaneId(2), Direction::Horizontal, 0.3);
+            tree
+        };
+        let mut layout = Layout::default();
+        layout.update(&tree, PaneRect::new(0., 0., 1920., 1080.));
+        assert_eq!(layout.navigate(PaneId(2), NavDirection::Left, |_| 0), Some(PaneId(1)));
+        assert_eq!(layout.navigate(PaneId(1), NavDirection::Right, |_| 0), Some(PaneId(2)));
+        assert_eq!(layout.navigate(PaneId(2), NavDirection::Up, |_| 0), Some(PaneId(0)));
+        assert_eq!(layout.navigate(PaneId(0), NavDirection::Down, |_| 0), Some(PaneId(2)));
+        assert_eq!(layout.navigate(PaneId(1), NavDirection::Left, |_| 0), None);
+    }
+
+    #[test]
+    fn navigation_favors_shared_edge_over_center_distance() {
+        let mut tree = SplitTree::new(PaneId(0));
+        tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
+        tree.split(PaneId(1), PaneId(2), Direction::Vertical, 0.45);
+        tree.split(PaneId(2), PaneId(3), Direction::Vertical, 0.5);
+        let mut layout = Layout::default();
+        layout.update(&tree, PaneRect::new(0., 0., 1000., 600.));
+        assert_eq!(layout.navigate(PaneId(0), NavDirection::Right, |_| 0), Some(PaneId(1)));
+        assert_eq!(layout.navigate(PaneId(1), NavDirection::Down, |_| 0), Some(PaneId(2)));
+    }
+
+    #[test]
+    fn test_navigate() {
+        let tree = {
+            let mut t = SplitTree::new(PaneId(0));
+            t.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
+            t
+        };
+        let mut layout = Layout::default();
+        layout.update(&tree, PaneRect::new(0., 0., 809., 600.));
+        assert_eq!(
+            layout.navigate(PaneId(0), NavDirection::Right, |_| 0),
+            Some(PaneId(1))
+        );
+        assert_eq!(
+            layout.navigate(PaneId(1), NavDirection::Left, |_| 0),
+            Some(PaneId(0))
+        );
+        assert_eq!(layout.navigate(PaneId(0), NavDirection::Left, |_| 0), None);
+    }
 
     #[test]
     fn test_single_pane_layout() {
