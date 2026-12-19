@@ -459,6 +459,20 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                 + base64.b64encode(red * 4 + b"\0\xff\0" + red * 4).decode() + "\033\\")
         input()
         display("\033_Ga=d,d=I,i=45,q=2;\033\\\033[?25h")
+        # Each 4x4 block has a bright center and black surround. Sampling
+        # only the center four texels turns 25% coverage into solid white.
+        pattern = b"".join((b"\xff" if x % 4 in (1, 2) and y % 4 in (1, 2) else b"\0") * 3
+                           for y in range(80) for x in range(240))
+        data = base64.b64encode(zlib.compress(pattern)).decode()
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=49,f=24,s=240,v=80,c=6,r=1,o=z,q=2;" + data + "\033\\")
+        input()
+        display("\033_Ga=d,d=I,i=49,q=2;\033\\\033[?25h")
+        # Half opaque red, half transparent blue. Each bilinear tap lands
+        # within one color. Transparent samples must not tint the result.
+        data = base64.b64encode(zlib.compress((b"\xff\0\0\xff" * 2 + b"\0\0\xff\0" * 2) * 4800)).decode()
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=50,f=32,s=240,v=80,c=6,r=1,o=z,q=2;" + data + "\033\\")
+        input()
+        display("\033_Ga=d,d=I,i=50,q=2;\033\\\033[?25h")
         # One row plus a seven-pixel offset leaves a strip after a full scroll.
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=46,f=24,s=1,v=1,c=6,r=1,Y=7,q=2;/wAA\033\\"
                 "\033[H\033[S\033[3;1Hstrip")

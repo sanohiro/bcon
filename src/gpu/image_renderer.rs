@@ -38,8 +38,32 @@ uniform vec4 u_bounds;
 
 out vec4 frag_color;
 
+vec4 sample_image(vec2 uv) {
+    return textureLod(u_image, clamp(uv, u_bounds.xy, u_bounds.zw), 0.0);
+}
+
+vec4 weighted_sample(vec2 uv) {
+    vec4 pixel = sample_image(uv);
+    return vec4(pixel.rgb * pixel.a, pixel.a);
+}
+
 void main() {
-    frag_color = texture(u_image, clamp(v_uv, u_bounds.xy, u_bounds.zw));
+    // The UV footprint also handles rotated, clipped and tiled placements.
+    vec2 size = vec2(textureSize(u_image, 0));
+    vec2 span = fwidth(v_uv) * size;
+    if (min(span.x, span.y) <= 2.0) {
+        frag_color = sample_image(v_uv);
+        return;
+    }
+
+    // Expand smoothly from one bilinear sample to a 4x4 box. Bound the
+    // work and clamp each tap to the source crop, including on frame edits.
+    vec2 d = min((span - 2.0) * 0.5, vec2(1.0)) / size;
+    vec2 other = vec2(d.x, -d.y);
+    vec4 sum = weighted_sample(v_uv - d) + weighted_sample(v_uv + d)
+             + weighted_sample(v_uv - other) + weighted_sample(v_uv + other);
+    // The compositor expects straight alpha.
+    frag_color = sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a * 0.25) : vec4(0.0);
 }
 "#;
 

@@ -1172,6 +1172,13 @@ class Guest:
             self.key("ret")
             self.expect("kitty-crop", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, green)])
             self.key("ret")
+            self.expect("kitty-reduced", lambda im: all(
+                62 <= low <= high <= 66 for low, high in im.crop((8, 8, 68, 28)).getextrema()))
+            self.key("ret")
+            self.expect("kitty-reduced-alpha", lambda im: all(
+                high <= 2 for _, high in ImageChops.difference(
+                    im.crop((8, 8, 68, 28)), Image.new("RGB", (60, 20), (128, 0, 0))).getextrema()))
+            self.key("ret")
             self.expect("kitty-strip", lambda im: self.font.find(im, "strip")
                         and im.crop((8, 8, 68, 15)).getcolors(1) == [(420, red)]
                         and im.getpixel((8, 15)) == black)
