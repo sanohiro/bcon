@@ -7091,8 +7091,31 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Z-order pass 2: Images with z >= 0 (above text) ===
         image_renderer.begin();
+        // Adjacent tiles showing consecutive columns of one image row are
+        // merged into a single quad (no seams between cells).
+        let mut run: Option<(u64, f32, f32, f32, f32, f32, f32, f32, f32)> = None;
         for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
-            image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
+            if let Some((rkey, rx, ry, rw, rh, _, rv0, ru1, rv1)) = run.as_mut() {
+                if *rkey == key
+                    && (*ry - y).abs() < 0.01
+                    && (*rh - h).abs() < 0.01
+                    && (*rx + *rw - x).abs() < 0.01
+                    && (*ru1 - u0).abs() < 1e-6
+                    && (*rv0 - v0).abs() < 1e-6
+                    && (*rv1 - v1).abs() < 1e-6
+                {
+                    *rw += w;
+                    *ru1 = u1;
+                    continue;
+                }
+            }
+            if let Some((rkey, rx, ry, rw, rh, ru0, rv0, ru1, rv1)) = run.take() {
+                image_renderer.draw_uv(rkey, rx, ry, rw, rh, ru0, rv0, ru1, rv1);
+            }
+            run = Some((key, x, y, w, h, u0, v0, u1, v1));
+        }
+        if let Some((rkey, rx, ry, rw, rh, ru0, rv0, ru1, rv1)) = run {
+            image_renderer.draw_uv(rkey, rx, ry, rw, rh, ru0, rv0, ru1, rv1);
         }
         for &placement in &by_z {
             if reuse_row || promoted.is_some() || placement.is_virtual || placement.z < 0 {
