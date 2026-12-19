@@ -8,7 +8,8 @@
 use super::evdev::{KeyAction, RawKeyEvent};
 use anyhow::{anyhow, Result};
 use log::{debug, info, warn};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// Discover the desktop session bus without mutating the process environment.
 pub fn ensure_ime_environment() -> Option<String> {
@@ -566,14 +567,17 @@ pub struct PaneIme {
 struct EventSender {
     events: mpsc::Sender<ImeEvent>,
     wake: std::os::unix::net::UnixStream,
+    notified: Arc<AtomicBool>,
 }
 
 impl EventSender {
     fn send(&self, event: ImeEvent) -> Result<(), mpsc::SendError<ImeEvent>> {
         use std::io::Write;
         self.events.send(event)?;
-        // A full wakeup pipe is already readable.
-        let _ = (&self.wake).write(&[1]);
+        // The channel owns every event. One byte wakes the entire batch.
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            let _ = (&self.wake).write_all(&[1]);
+        }
         Ok(())
     }
 }
@@ -604,6 +608,7 @@ pub struct ImeClient {
     /// IME event receiver channel
     event_rx: mpsc::Receiver<ImeEvent>,
     wake: std::os::unix::net::UnixStream,
+    notified: Arc<AtomicBool>,
     focus: tokio::sync::watch::Sender<bool>,
     /// Key event sender channel
     key_tx: tokio::sync::mpsc::Sender<RawKeyEvent>,
@@ -626,7 +631,9 @@ impl ImeClient {
         let (wake, signal) = std::os::unix::net::UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         signal.set_nonblocking(true)?;
+        let notified = Arc::new(AtomicBool::new(false));
         let event_tx = EventSender {
+            notified: notified.clone(),
             events: event_tx,
             wake: signal,
         };
@@ -653,6 +660,7 @@ impl ImeClient {
 
         Ok(Self {
             event_rx,
+            notified,
             key_tx,
             wake,
             focus,
@@ -689,8 +697,12 @@ impl ImeClient {
     /// Get all pending IME events
     pub fn poll_events(&self) -> mpsc::TryIter<'_, ImeEvent> {
         use std::io::Read;
-        let mut bytes = [0; 256];
-        while matches!((&self.wake).read(&mut bytes), Ok(n) if n == bytes.len()) {}
+        // The sender can be between setting the flag and writing the byte.
+        // Rearm only after reading it, before draining the channel. A racing
+        // send either belongs to this batch or posts a new wakeup.
+        if self.notified.load(Ordering::Acquire) && matches!((&self.wake).read(&mut [0]), Ok(1)) {
+            self.notified.swap(false, Ordering::AcqRel);
+        }
         self.event_rx.try_iter()
     }
 }
@@ -1108,20 +1120,71 @@ mod launcher_tests {
         Ok(())
     }
 
-    #[test]
-    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
-        let (event_tx, event_rx) = mpsc::channel();
-        let (wake, _signal) = UnixStream::pair()?;
+    fn test_client() -> Result<(EventSender, ImeClient)> {
+        let (events, event_rx) = mpsc::channel();
+        let (wake, signal) = UnixStream::pair()?;
+        signal.set_nonblocking(true)?;
+        let notified = Arc::new(AtomicBool::new(false));
+        let event_tx = EventSender { events, wake: signal, notified: notified.clone() };
         wake.set_nonblocking(true)?;
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let client = ImeClient {
             event_rx,
+            notified,
             wake,
             focus: tokio::sync::watch::channel(false).0,
             key_tx: tokio::sync::mpsc::channel(1).0,
             _cancel: cancel,
             thread: std::thread::spawn(move || { let _ = cancelled.blocking_recv(); }),
         };
+        Ok((event_tx, client))
+    }
+
+    #[test]
+    fn one_wakeup_per_batch_preserves_order_and_rearms() -> Result<()> {
+        let (tx, client) = test_client()?;
+        let mut poll = [crate::read_pollfd(client.wake_fd())];
+        for count in [1024, 1, 2] {
+            for n in 0..count {
+                tx.send(ImeEvent::Commit(n.to_string())).unwrap();
+            }
+            crate::wait_for_activity(&mut poll, std::time::Instant::now() + Duration::from_secs(1));
+            assert_ne!(poll[0].revents & libc::POLLIN, 0);
+            let mut bytes: libc::c_int = 0;
+            // The live client owns this socket and bytes is a writable int.
+            let status = unsafe { libc::ioctl(client.wake_fd(), libc::FIONREAD, &mut bytes) };
+            assert_eq!(status, 0);
+            assert_eq!(bytes, 1);
+            let mut batch = client.poll_events();
+            for n in 0..count {
+                assert!(matches!(batch.next(), Some(ImeEvent::Commit(s)) if s == n.to_string()));
+            }
+            assert!(batch.next().is_none());
+            assert!(!crate::terminal::pty::fd_has_unread_bytes(client.wake_fd()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polling_between_publication_and_wakeup_does_not_lose_the_next_batch() -> Result<()> {
+        use std::io::Write;
+        let (tx, client) = test_client()?;
+        tx.events.send(ImeEvent::Commit("a".into())).unwrap();
+        tx.notified.store(true, Ordering::Release);
+        assert_eq!(client.poll_events().count(), 1);
+        assert!(tx.notified.load(Ordering::Acquire));
+
+        (&tx.wake).write_all(&[1])?;
+        tx.send(ImeEvent::Commit("b".into())).unwrap();
+        assert!(matches!(client.poll_events().next(), Some(ImeEvent::Commit(s)) if s == "b"));
+        assert!(!tx.notified.load(Ordering::Acquire));
+        assert!(!crate::terminal::pty::fd_has_unread_bytes(client.wake_fd()));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
+        let (event_tx, client) = test_client()?;
         let mut state = PaneIme { client: Some(client), ..Default::default() };
         let mut term = crate::terminal::Terminal::new(10, 3)?;
         // A root session without a logged-in owner cannot accept generated text.
