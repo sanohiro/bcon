@@ -600,7 +600,8 @@ impl TerminalImage {
             return false;
         }
         let gap = std::time::Duration::from_millis(u64::from(self.current_gap()));
-        if now.duration_since(self.last_frame_time) < gap {
+        let due = self.last_frame_time + gap;
+        if now < due {
             return false;
         }
 
@@ -632,7 +633,14 @@ impl TerminalImage {
         if changed && std::mem::take(&mut self.hidden_frame_edited) {
             self.revision = next_image_revision();
         }
-        self.last_frame_time = now;
+        // Preserve the planned cadence across small wakeup delays. After a
+        // stall or a hidden tab, avoid racing through the remaining frames.
+        let next_gap = std::time::Duration::from_millis(u64::from(self.current_gap()));
+        self.last_frame_time = if !gap.is_zero() && now - due < next_gap / 2 {
+            due
+        } else {
+            now
+        };
         changed
     }
 }
@@ -4622,6 +4630,34 @@ mod animation_tests {
             }
         }
         shown
+    }
+
+    #[test]
+    fn small_wakeup_delays_do_not_accumulate_across_frames() {
+        use std::time::Duration;
+        let mut image = animated(&[20, 0, 30], 0, AnimationState::Running);
+        let start = image.last_frame_time;
+        for cycle in 0..100 {
+            for (offset, frame) in [(20, 2), (50, 0)] {
+                let due = start + Duration::from_millis(cycle * 50 + offset);
+                assert!(!image.advance_animation(due - Duration::from_millis(1)));
+                assert!(image.advance_animation(due + Duration::from_millis(2)));
+                assert_eq!(image.current_frame, frame);
+                assert_eq!(image.last_frame_time, due);
+            }
+        }
+    }
+
+    #[test]
+    fn late_resume_gives_the_next_frame_its_full_gap() {
+        use std::time::Duration;
+        let mut image = animated(&[100, 10], 3, AnimationState::Running);
+        let now = image.last_frame_time + Duration::from_secs(30);
+        assert!(image.advance_animation(now));
+        assert_eq!(image.current_frame, 1);
+        assert!(!image.advance_animation(now + Duration::from_millis(9)));
+        assert!(image.advance_animation(now + Duration::from_millis(10)));
+        assert_eq!(image.current_loop, 1);
     }
 
     #[test]
