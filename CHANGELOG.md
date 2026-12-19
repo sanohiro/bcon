@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Stop preliminary DRM device checks at the first suitable monitor and defer EDID reads to display setup.
+- Reuse the retained framebuffer when reconnecting a display at the same size. Share the screen copy shader across size changes.
 - Skip separate blink wakeups for hidden or steady cursors and panes without blinking text.
 - Wake the main loop when IME setup or screenshot saving completes. Skip idle IME socket reads and share one wakeup across queued events while preserving input order.
 - Avoid repaints for Kitty frame edits outside all visible crops, transparent blends, identical pixel writes and repeated placement of the same numbered overlay at the end of the placement list.
@@ -63,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recompute the rollback mode and rotation when a second monitor makes the original display profile ambiguous.
+- Keep duplicate DRM timings with different driver labels from crowding out recovery options.
 - Wait for a direct config write to close before reloading and recheck settings after a file watcher queue overflow.
 - Prevent small scheduling delays from accumulating during Kitty animation playback.
 - Reject incomplete CTA data when reporting HDR support and decode the display's desired luminance range.

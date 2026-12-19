@@ -320,8 +320,10 @@ Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
 preview on a three-output guest returns to its origin. The suite checks safe
 mode and restore history after timeout, mouse modifiers, a custom F12 binding,
 queued key and mouse input during an outage and stale pixels during
-reconnection. It also switches connectors 16 times while another VT
-is active and verifies the final output, mouse coordinates and key input.
+reconnection. The same-size reconnect case splits the terminal again and
+checks that the existing framebuffer served both layouts. It also switches
+connectors 16 times while another VT is active and verifies the final output,
+mouse coordinates and key input.
 
 Run `tests/automation/qemu/test display-profiles` to exercise all 16 pairs of
 source and destination rotations on two virtual connectors. QMP captures both
