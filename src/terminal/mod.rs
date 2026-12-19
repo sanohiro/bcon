@@ -2413,7 +2413,7 @@ impl Terminal {
                 .then(|| ImagePatch { before, after: image.scanout_key(), rect: [x, y, width, height] })
         });
         self.dirty_image_ids.insert(id);
-        if Self::image_visible(&self.grid, self.scroll_offset, image) {
+        if Self::image_visible(&self.grid, self.scroll_offset, image, image.patch.as_ref()) {
             self.grid.output_changed = true;
             self.grid.mark_images_dirty();
         }
@@ -3776,18 +3776,24 @@ impl Terminal {
         top + p.covered_rows() as i64 > 0 && top < grid.rows() as i64
     }
 
-    fn image_visible(grid: &Grid, offset: usize, image: &TerminalImage) -> bool {
-        grid.image_placements.iter().any(|p| p.id == image.id && if p.is_virtual {
-            image.placeholder_visible.get()
-        } else {
-            Self::in_view(grid, offset, p)
+    fn image_visible(grid: &Grid, offset: usize, image: &TerminalImage, patch: Option<&ImagePatch>) -> bool {
+        grid.image_placements.iter().any(|p| {
+            if p.id != image.id { return false; }
+            if p.is_virtual { return image.placeholder_visible.get(); }
+            if !Self::in_view(grid, offset, p) { return false; }
+            // Filtering is clamped to this placement's source. Keep the texture
+            // dirty for a later reveal even if no current crop samples the edit.
+            let Some(patch) = patch else { return true };
+            let [x, y, w, h] = patch.rect;
+            let (a, b, width, height) = p.source_rect();
+            x < a + width && a < x + w && y < b + height && b < y + h
         })
     }
 
     // A hidden animation keeps its current frame. Once visible, advance
     // at most one frame instead of replaying every missed timer tick.
     fn visible_animation(grid: &Grid, offset: usize, image: &TerminalImage) -> bool {
-        image.is_animating() && Self::image_visible(grid, offset, image)
+        image.is_animating() && Self::image_visible(grid, offset, image, None)
     }
 
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
@@ -5002,6 +5008,34 @@ mod animation_tests {
         let image = t.images.get(23).unwrap();
         assert_eq!(image.upload_patches(first, true), None);
         assert_eq!(image.upload_patches(second, true), Some(([800, 728, 224, 40], None)));
+    }
+
+    #[test]
+    fn frame_edits_outside_all_source_crops_wait_for_reveal() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.set_cell_size(8, 16);
+        feed_output(&mut t, b"\x1b_Ga=T,q=2,i=23,p=1,f=24,s=2,v=2,w=1,h=1;AAAAAAAAAAAAAAAA\x1b\\");
+        assert_eq!(t.grid.image_placements[0].source_rect(), (0, 0, 1, 1));
+        t.grid.clear_dirty();
+        t.grid.output_changed = false;
+        t.dirty_image_ids.clear();
+        let before = t.images.get(23).unwrap().scanout_key();
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,x=1,y=0,f=24,s=1,v=1;AQID\x1b\\");
+        assert!(!t.grid.output_changed && !t.grid.has_dirty_rows());
+        assert!(t.dirty_image_ids.contains(&23));
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.patch_since(Some(before)), Some([1, 0, 1, 1]));
+        assert_eq!(&image.data[4..8], &[1, 2, 3, 255]);
+
+        feed_output(&mut t, b"\x1b_Ga=p,q=2,i=23,p=2,x=1,w=1,h=1\x1b\\");
+        assert!(t.grid.output_changed);
+        assert_eq!(t.grid.image_placements.len(), 2);
+        t.grid.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,x=1,y=1,f=24,s=1,v=1;BAUG\x1b\\");
+        assert!(!t.grid.output_changed && !t.grid.has_dirty_rows());
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,x=1,y=0,f=24,s=1,v=1;BwgJ\x1b\\");
+        assert!(t.grid.output_changed && t.grid.has_dirty_rows());
     }
 
     #[test]
