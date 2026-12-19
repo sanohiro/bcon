@@ -839,7 +839,7 @@ impl<'a> Perform for Performer<'a> {
             "1337" => {
                 // CurrentDir is plain text, not an OSC 7 URI. Preserve '=' and ';'.
                 let data = osc_rest(params, 1);
-                if matches!(data.as_slice(), b"SetMark" | b"SetMark=" | b"SetMark=saveCursorLine") {
+                if matches!(data.as_ref(), b"SetMark" | b"SetMark=" | b"SetMark=saveCursorLine") {
                     self.grid.mark_cursor_line();
                 } else if let Some(path) = data.strip_prefix(b"CurrentDir=") {
                     self.report_directory(path);
@@ -1980,8 +1980,12 @@ fn hex_decode(input: &[u8]) -> Vec<u8> {
 
 /// The OSC parameters from `from` on, joined again with `;`: titles, URIs
 /// and payloads may themselves contain `;`.
-fn osc_rest(params: &[&[u8]], from: usize) -> Vec<u8> {
-    params.get(from..).unwrap_or_default().join(&b';')
+fn osc_rest<'a>(params: &[&'a [u8]], from: usize) -> std::borrow::Cow<'a, [u8]> {
+    match params.get(from..).unwrap_or_default() {
+        [] => std::borrow::Cow::Borrowed(&[]),
+        [text] => std::borrow::Cow::Borrowed(text),
+        fields => std::borrow::Cow::Owned(fields.join(&b';')),
+    }
 }
 
 /// An 8-bit color as an X11 16-bit `rgb:` spec, as xterm replies

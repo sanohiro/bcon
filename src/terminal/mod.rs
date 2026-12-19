@@ -1139,6 +1139,23 @@ impl PendingPaste {
     }
 }
 
+/// Split only the header. Text after it may contain any number of semicolons.
+fn osc_text_fields(data: &[u8]) -> Option<([&[u8]; 3], usize)> {
+    let end = memchr::memchr(b';', data)?;
+    let cmd = &data[..end];
+    let rest = &data[end + 1..];
+    match cmd {
+        b"0" | b"1" | b"2" | b"7" | b"1337" => Some(([cmd, rest, b""], 2)),
+        b"8" | b"66" | b"99" | b"9" => {
+            let split = memchr::memchr(b';', rest)?;
+            let meta = &rest[..split];
+            if cmd == b"9" && meta == b"4" { return None; } // Progress has numeric fields.
+            Some(([cmd, meta, &rest[split + 1..]], 3))
+        }
+        _ => None,
+    }
+}
+
 fn single_line_paste(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut separator = false;
@@ -2006,6 +2023,8 @@ impl Terminal {
             } else {
                 performer.osc_dispatch(&[b"52", rest], bell);
             }
+        } else if let Some((fields, count)) = osc_text_fields(&self.apc_buffer) {
+            performer.osc_dispatch(&fields[..count], bell);
         } else {
             let params: Vec<_> = self.apc_buffer.split(|b| *b == b';').collect();
             performer.osc_dispatch(&params, bell);
@@ -7994,6 +8013,20 @@ mod review_regression_tests {
         let link = t.grid.cell(0, 0).hyperlink.as_ref().unwrap();
         assert_eq!(link.url, "https://example.com");
         assert!(link.id.is_none());
+    }
+
+    #[test]
+    fn osc_text_fields_stop_splitting_at_the_payload() {
+        let mut t = term(10, 3, b"");
+        let title = ";".repeat(4096);
+        feed(&mut t, format!("\x1b]2;{title}\x07").as_bytes());
+        assert_eq!(t.grid.window_title.as_deref(), Some(title.as_str()));
+        feed(&mut t, b"\x1b]99;i=demo;a;;b;\x07");
+        assert_eq!(t.notifications.back().unwrap().title, "a;;b;");
+        feed(&mut t, b"\x1b]9;4;1;75\x07");
+        assert_eq!(t.active_progress.as_ref().unwrap().percent, 75);
+        feed(&mut t, b"\x1b]9;hello;world;;\x07");
+        assert_eq!(t.notifications.back().unwrap().title, "hello;world;;");
     }
 
     #[test]
