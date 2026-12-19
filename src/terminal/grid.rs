@@ -2194,13 +2194,19 @@ impl Grid {
 
         // A presentation selector can arrive in a later PTY read. Move
         // the complete styled grapheme, not just its last scalar.
-        if row == self.cursor_row && self.cols >= 2 && col + 1 == self.cols
-            && self.modes.auto_wrap && (row == self.scroll_bottom || row + 1 < self.rows)
+        if col + 1 == self.cols
             && matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}')
             && self.cell(row, col).width == 1
         {
             let mut head = self.cell(row, col).clone();
             if let Some((_, true)) = extend(&mut head.grapheme, ch) {
+                // Never store a wide presentation in a single cell. Consume
+                // the modifier without replacing the base when it cannot wrap.
+                if self.cols < 2 || !self.modes.auto_wrap || row != self.cursor_row
+                    || (row != self.scroll_bottom && row + 1 >= self.rows)
+                {
+                    return true;
+                }
                 *self.cell_mut(row, col) = Cell::wide_spacer();
                 self.mark_edited(row);
                 self.soft_wrap();
@@ -5376,6 +5382,24 @@ mod tests {
                 grid.scroll_up(1);
             }
             assert!(!grid.line_wrapped(0));
+        }
+    }
+
+    #[test]
+    fn a_widening_selector_needs_room_for_both_cells() {
+        for (base, selector) in [('❤', '\u{fe0f}'), ('1', '\u{20e3}'), ('✌', '🏽')] {
+            for cols in [1, 4] {
+                let mut g = Grid::new(cols, 2);
+                g.modes.auto_wrap = cols == 1;
+                g.cursor_col = cols - 1;
+                g.put_char(base);
+                g.clear_dirty();
+                g.put_char(selector);
+                assert_eq!(g.cell(0, cols - 1).grapheme.as_str(), base.to_string());
+                assert_eq!(g.cell(0, cols - 1).width, 1);
+                assert_eq!((g.cursor_row, g.cursor_col), (0, cols));
+                assert!(!g.is_row_dirty(0));
+            }
         }
     }
 
