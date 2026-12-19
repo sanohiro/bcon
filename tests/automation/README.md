@@ -488,7 +488,7 @@ Shift+A and Shift+3 in raw Kitty keyboard reports and copy Japanese
 command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
 the shell test only. The worker reads the pasted result after shell exit.
 
-Run `tests/automation/qemu/test --only key-modes input` to hold A for 800 ms with DECARM off and on, check Enter with LNM enabled and disabled, check Delete in both legacy modes, and verify that the next input starts with an empty line.
+Run `tests/automation/qemu/test --only key-modes input` to hold A for 800 ms with DECARM off and on, check Enter with LNM enabled and disabled, check Backspace and Delete in both legacy modes, and verify that the next input starts with an empty line. Before sending keys, the guest verifies modifyOtherKeys, printer status, tab stop, palette and rendition replies.
 
 Run `tests/automation/qemu/test --only kitty-pad paste-bytes drag-history mouse`
 to check Super+Ctrl+0 alongside the Ctrl+0 binding, keypad press/release reports, raw plain and bracketed
@@ -813,7 +813,9 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   includes a further 100 ms to catch delayed page flips and must be zero.
   A second pass sends 100 groups of controls that leave the display
   unchanged, each followed by a status request. The same timing and
-  zero-frame checks apply to `state_us` and `state_frames`. Three more
+  zero-frame checks apply to `state_us` and `state_frames`. The `xterm`
+  pass checks 100 exchanges covering key modifiers, printer and locator
+  status, palette and rendition stacks, and tab stops. Three more
   passes cover empty synchronized updates (`sync`), Kitty transfers
   to an unplaced image ID (`transmit`) and deletes of a missing ID
   (`delete`). Each records the same `_us` and `_frames` fields. The

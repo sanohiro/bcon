@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Save and restore text attributes and palettes with xterm controls, including selected attributes, numbered palettes and palette and title stack reports.
+- Report and restore tab stops, save more DEC private modes individually, and answer DEC printer and locator status requests.
+- Support legacy Backspace mode (DECBKM) and querying, disabling and resetting modifyOtherKeys.
+
 - Support X10 press-only mouse tracking (DECSET 9) and XTGETTCAP queries for 70 modified navigation key combinations.
 - Accept OSC 777 desktop notifications and Kitty shell working directory reports through OSC 7.
 

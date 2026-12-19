@@ -107,8 +107,10 @@ def run(case, *, check_removal=False):
             # Check replies from the running terminal before sending physical keys.
             display("\033[>4;2m\033[?4m\033[>4n\033[?4m\033[?15n"
                     "\033P2$t4/7\033\\\033[2$w\033[?5W"
+                    "\033[#P\033]4;1;#123456\007\033[#P\033]4;1;#abcdef\007"
+                    "\033[#Q\033]21;1=?\007\033[#Q"
                     "\033[31m\033[#{\033[32m\033[#}\033P$qm\033\\\033[m")
-            expected = b"\033[>4;2m\033[>4;0m\033[?13n\033P2$u4/7\033\\\033P1$r0;31m\033\\"
+            expected = b"\033[>4;2m\033[>4;0m\033[?13n\033P2$u4/7\033\\\033]21;1=rgb:12/34/56\007\033P1$r0;31m\033\\"
             reply = bytearray()
             while len(reply) < len(expected) and select.select([0], [], [], 3)[0]:
                 reply.extend(os.read(0, 256))

@@ -117,6 +117,8 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 
 Applications can suppress key repeat in their terminal with `CSI ? 8 l` and allow it again with `CSI ? 8 h`. This respects a repeat rate of zero. Use `CSI ? 1037 h` to send DEL (`0x7f`) for plain Delete and `CSI ? 1037 l` to restore the default `CSI 3 ~`. Modified Delete and enhanced Kitty key reports keep their usual encoding.
 
+Applications can request BS (0x08) for Backspace with `CSI ? 67 h` and restore the default DEL (0x7f) with `CSI ? 67 l`. They can query the current modifyOtherKeys level with `CSI ? 4 m` and replay the reply to restore it.
+
 Applications can request alternate keys with flag 4 of the Kitty Keyboard Protocol. For keys already reported as CSI u, bcon can include the shifted symbol and the corresponding physical US-layout key. This requires no shortcut configuration. Flag 4 alone keeps ordinary text input unchanged.
 
 ## Japanese input

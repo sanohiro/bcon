@@ -1287,6 +1287,7 @@ impl KeyboardState {
 }
 
 type Rgb = (u8, u8, u8);
+pub(super) type PaletteSnapshot = (DynamicColors, [Option<Rgb>; 256]);
 
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultColors {
@@ -1394,7 +1395,10 @@ pub struct Grid {
     /// Custom color palette overrides (None = use default)
     pub(super) custom_palette: [Option<Rgb>; 256],
     pub(super) pointers: [Vec<super::pointer_shape::PointerShape>; 2],
-    pub(super) color_stack: VecDeque<(DynamicColors, [Option<Rgb>; 256])>,
+    pub(super) color_stack: VecDeque<PaletteSnapshot>,
+    // xterm numbered entries survive a pop. Kitty's OSC stack consumes entries.
+    pub(super) xterm_palettes: Vec<Option<PaletteSnapshot>>,
+    pub(super) palette_depth: usize,
 
     // ===== Grouped state =====
     /// Terminal mode flags
@@ -1539,6 +1543,8 @@ impl Grid {
             custom_palette: [None; 256],
             pointers: Default::default(),
             color_stack: VecDeque::new(),
+            xterm_palettes: Vec::new(),
+            palette_depth: 0,
             modes: TerminalModes::new(),
             last_motion_report: Default::default(),
             visible: true,

@@ -5023,6 +5023,27 @@ mod animation_tests {
     }
 
     #[test]
+    fn xterm_palette_and_title_stacks_are_independent() {
+        let mut t = Terminal::new(12, 3).unwrap();
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[#R\x1b[22t\x1b[#S\x1b[23t\x1b[#S\x1b[#P\x1b[#R\x1b[#Q\x1b[#R");
+        assert_eq!(t.replies.take(), b"\x1b[?0;0#Q\x1b[1;10#S\x1b[0;10#S\x1b[?1;1#Q\x1b[?0;1#Q");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed_output(&mut t, b"\x1b[?2031h\x1b]30001\x07\x1b]21;background=#ffffff;1=#123456\x07\x1b[3#P\x1b]30101\x07");
+        assert_eq!(t.replies.take(), b"\x1b[?997;2n\x1b[?997;1n");
+        feed_output(&mut t, b"\x1b[3#Q\x1b[#R");
+        assert_eq!(t.replies.take(), b"\x1b[?997;2n\x1b[?0;3#Q");
+        assert_eq!(t.grid.get_palette_color(1), (18, 52, 86));
+        assert!(t.grid.output_changed && t.has_dirty_rows());
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[3#Q\x1b[11#P\x1b[11#Q\x1b[#R");
+        assert_eq!(t.replies.take(), b"\x1b[?0;3#Q");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
     fn xterm_other_keys_query_replays_the_active_level() {
         let mut t = Terminal::new(12, 3).unwrap();
         t.clear_dirty();
@@ -5033,7 +5054,7 @@ mod animation_tests {
         assert_eq!(t.grid.modify_other_keys(), 0);
         feed_output(&mut t, &reply);
         assert_eq!(t.grid.modify_other_keys(), 2);
-        feed_output(&mut t, b"\x1b[>m\x1b[?4m");
+        feed_output(&mut t, b"\x1b[>m\x1b[>4;65535m\x1b[?4m");
         assert_eq!(t.replies.take(), b"\x1b[>4;0m");
         assert!(!t.grid.output_changed && !t.has_dirty_rows());
     }

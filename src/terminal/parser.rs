@@ -19,6 +19,8 @@ use vte::{Params, Perform};
 
 /// Maximum XTGETTCAP buffer size (64KB)
 const MAX_XTGETTCAP_BUFFER: usize = 64 * 1024;
+const TITLE_STACK_LIMIT: usize = 10;
+const PALETTE_STACK_LIMIT: usize = 10;
 
 // ============================================================================
 // Helper functions
@@ -399,6 +401,16 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
+            ('P' | 'Q', [b'#']) => self.xterm_palette(action, params),
+            ('R', [b'#']) => {
+                let depth = self.grid.palette_depth;
+                let last = self.grid.xterm_palettes.len();
+                self.pty_response.extend_from_slice(format!("\x1b[?{depth};{last}#Q").as_bytes());
+            }
+            ('S', [b'#']) => {
+                let depth = self.grid.title_stack.len();
+                self.pty_response.extend_from_slice(format!("\x1b[{depth};{TITLE_STACK_LIMIT}#S").as_bytes());
+            }
             ('{' | 'p', [b'#']) => {
                 // XTPUSHSGR. vte represents an omitted parameter as a single zero.
                 let mask = if params.len() == 1 && param0 == 0 {
@@ -431,7 +443,11 @@ impl<'a> Perform for Performer<'a> {
             ('m', [b'>']) => {
                 if param0 == 4 {
                     let level = params.iter().nth(1).and_then(|p| p.first()).copied().unwrap_or(0);
-                    self.grid.keyboard.modify_other_keys = level.min(2) as u8;
+                    // Out-of-range values (including xterm's disabled sentinel)
+                    // must not accidentally enable level two.
+                    if level <= 2 {
+                        self.grid.keyboard.modify_other_keys = level as u8;
+                    }
                 } else if param0 == 0 && params.len() == 1 {
                     // CSI > m resets modifier options to their initial values.
                     self.grid.keyboard.modify_other_keys = 0;
@@ -621,7 +637,7 @@ impl<'a> Perform for Performer<'a> {
                         // Push the window title (xterm keeps at most 10)
                         let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
                         if matches!(ps, 0 | 2) {
-                            if self.grid.title_stack.len() >= 10 {
+                            if self.grid.title_stack.len() >= TITLE_STACK_LIMIT {
                                 self.grid.title_stack.remove(0);
                             }
                             let title = self.grid.window_title.clone();
@@ -1429,6 +1445,43 @@ impl<'a> Performer<'a> {
         }
     }
 
+    fn xterm_palette(&mut self, action: char, params: &Params) {
+        let grid = &mut self.grid;
+        let mut restore = None;
+        for p in params.iter() {
+            let [slot] = *p else { continue };
+            let slot = usize::from(slot);
+            if slot > PALETTE_STACK_LIMIT { continue; }
+            // A numbered save or restore does not move the stack pointer.
+            if action == 'P' {
+                let index = if slot == 0 {
+                    if grid.palette_depth == PALETTE_STACK_LIMIT { continue; }
+                    grid.palette_depth += 1;
+                    grid.palette_depth - 1
+                } else { slot - 1 };
+                if grid.xterm_palettes.len() <= index {
+                    grid.xterm_palettes.resize(index + 1, None);
+                }
+                grid.xterm_palettes[index] = Some((grid.colors, grid.custom_palette));
+            } else {
+                let index = if slot == 0 {
+                    if grid.palette_depth == 0 { continue; }
+                    grid.palette_depth -= 1;
+                    grid.palette_depth
+                } else { slot - 1 };
+                if let Some(Some(saved)) = grid.xterm_palettes.get(index) {
+                    restore = Some(*saved);
+                }
+            }
+        }
+        if let Some(saved) = restore {
+            let before = (grid.colors, grid.custom_palette);
+            let theme = grid.theme_report();
+            (grid.colors, grid.custom_palette) = saved;
+            self.finish_palette_change(before, theme);
+        }
+    }
+
     fn handle_color_control(&mut self, params: &[&[u8]]) {
         let grid = &mut self.grid;
         let before = (grid.colors, grid.custom_palette);
@@ -1494,6 +1547,11 @@ impl<'a> Performer<'a> {
                 }
             }
         }
+        self.finish_palette_change(before, theme);
+    }
+
+    fn finish_palette_change(&mut self, before: super::grid::PaletteSnapshot, theme: &[u8]) {
+        let grid = &mut self.grid;
         if before.0.fg != grid.colors.fg || before.0.bg != grid.colors.bg
             || before.0.cursor != grid.colors.cursor || before.1 != grid.custom_palette
         {
