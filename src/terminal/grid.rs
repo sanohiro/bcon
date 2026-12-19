@@ -3999,14 +3999,75 @@ impl Grid {
         (start < end && left < right).then_some((start..end, left..right))
     }
 
+    /// DECERA, DECSERA and DECFRA leave the cursor and line wrapping alone.
+    pub(super) fn edit_rectangle(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>,
+        fill: Option<char>, selective: bool)
+    {
+        let blank = self.blank_cell();
+        let replacement = if let Some(ch) = fill {
+            let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
+            let ch = if charset == Charset::DecSpecial { map_dec_special(ch) } else { ch };
+            Cell {
+                grapheme: char_to_smolstr(ch), width: 1, hyperlink: None,
+                fg: self.pen.fg, bg: self.pen.bg, attrs: self.pen.attrs,
+                underline_style: self.pen.underline_style, underline_color: self.pen.underline_color,
+            }
+        } else {
+            blank.clone()
+        };
+        for row in rows {
+            // Repair a bisected wide glyph, but never extend a fill past the rectangle.
+            let mut col = cols.start;
+            let mut end = cols.end;
+            if col > 0 && self.cell(row, col).width == 0 { col -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            let mut changed = false;
+            while col < end {
+                if selective && self.cell(row, col).attrs.contains(CellAttrs::PROTECTED) {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < end {
+                    let old = self.cell(row, col);
+                    if selective && old.attrs.contains(CellAttrs::PROTECTED) { break; }
+                    let mut space;
+                    let target = if selective {
+                        // DECSERA changes the character but keeps its rendition.
+                        space = old.clone();
+                        space.grapheme = SPACE.clone();
+                        space.width = 1;
+                        space.hyperlink = None;
+                        space.attrs.remove(CellAttrs::IS_EMOJI | CellAttrs::WIDE_SPACER | CellAttrs::SIZED_TEXT);
+                        &space
+                    } else if cols.contains(&col) {
+                        &replacement
+                    } else {
+                        &blank
+                    };
+                    if old != target {
+                        *self.cell_mut(row, col) = target.clone();
+                        changed = true;
+                    }
+                    col += 1;
+                }
+                self.remove_images_at_cell(row, start, col - start);
+            }
+            if changed {
+                self.output_changed = true;
+                self.mark_edited(row);
+            }
+        }
+    }
+
     pub(super) fn rectangle_sgr(&self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> String {
         let first = self.cell(rows.start, cols.start);
         let mut common = Pen {
             attrs: first.attrs,
-            fg: first.fg.clone(),
-            bg: first.bg.clone(),
+            fg: first.fg,
+            bg: first.bg,
             underline_style: first.underline_style,
-            underline_color: first.underline_color.clone(),
+            underline_color: first.underline_color,
         };
         for row in rows {
             for col in cols.clone() {

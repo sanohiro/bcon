@@ -8508,6 +8508,45 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn xterm_rectangles_respect_origin_clipping_and_pending_wrap() {
+        let mut t = term(6, 4, b"\x1b[2;3r\x1b[?6h\x1b[6GZ\x1b[3;32m\x1b(0\x1b[113;1;2;99;4$x");
+        assert_eq!(row_text(&t, 0), "      ");
+        assert_eq!(row_text(&t, 1), " ─── Z");
+        assert_eq!(row_text(&t, 2), " ───  ");
+        assert_eq!(row_text(&t, 3), "      ");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 6));
+        feed(&mut t, b"\x1b[1;2;2;4#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;3;32m");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[113;1;2;99;4$x\x1b[256$x\x1b[31$x\x1b[2;1;1;4$z");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b[1;2;1;3$z\x1b[1;2;1;3#|A");
+        assert_eq!(t.replies.take(), b"\x1b[0m");
+        assert_eq!(row_text(&t, 1), "   ─ Z");
+        assert_eq!(row_text(&t, 2), "A───  ");
+    }
+
+    #[test]
+    fn xterm_selective_rectangle_preserves_styles_and_protected_wide_text() {
+        let mut t = term(8, 3, "\x1b[3;31m界\x1b[1\"q字\x1b[2\"q語Z".as_bytes());
+        feed(&mut t, b"\x1b[1;2;1;5${");
+        assert_wide_pairs(&t, 0);
+        assert_eq!(t.grid.cell(0, 2).ch(), '字');
+        for col in [0, 1, 4, 5] {
+            assert_eq!(t.grid.cell(0, col).ch(), ' ');
+            assert_eq!(t.grid.cell(0, col).width, 1);
+        }
+        feed(&mut t, b"\x1b[1;1;1;6#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;3;31m");
+        feed(&mut t, b"\x1b[65;1;4;1;4$x");
+        assert_wide_pairs(&t, 0);
+        assert_eq!(row_text(&t, 0), "   A  Z ");
+        feed(&mut t, b"\x1b[1;1;1;7$z");
+        assert_eq!(row_text(&t, 0), "        ");
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;

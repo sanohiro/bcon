@@ -177,7 +177,7 @@ impl<'a> Perform for Performer<'a> {
     }
 
     /// Handle CSI sequence
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
         // Replies, saved state, input modes and future text attributes
         // do not paint. Track the resolved position even for relative
@@ -402,16 +402,25 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
-            ('|', [b'#']) => {
+            ('|', [b'#']) | ('x' | 'z' | '{', [b'$']) => {
                 let mut bounds = [0; 4];
-                if params.len() > 4 || _ignore { return; }
-                for (value, param) in bounds.iter_mut().zip(params.iter()) {
+                let mut args = params.iter();
+                let fill = if action == 'x' {
+                    let Some([code @ (32..=126 | 160..=255)]) = args.next() else { return };
+                    Some(char::from(*code as u8))
+                } else { None };
+                if ignore || params.len() > 4 + usize::from(fill.is_some()) { return; }
+                for (value, param) in bounds.iter_mut().zip(args) {
                     let [n] = *param else { return };
                     *value = usize::from(n);
                 }
                 if let Some((rows, cols)) = self.grid.rectangle(bounds) {
-                    let sgr = self.grid.rectangle_sgr(rows, cols);
-                    self.pty_response.extend_from_slice(format!("\x1b[{sgr}m").as_bytes());
+                    if action == '|' {
+                        let sgr = self.grid.rectangle_sgr(rows, cols);
+                        self.pty_response.extend_from_slice(format!("\x1b[{sgr}m").as_bytes());
+                    } else {
+                        self.grid.edit_rectangle(rows, cols, fill, action == '{');
+                    }
                 }
             }
             ('P' | 'Q', [b'#']) => self.xterm_palette(action, params),
