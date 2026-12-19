@@ -529,7 +529,7 @@ bitflags! {
 }
 
 /// Data for one cell
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub struct Cell {
     /// Grapheme cluster (supports multiple codepoints for emoji ligatures, flags, etc.)
@@ -2240,6 +2240,35 @@ impl Grid {
         written
     }
 
+    /// Skip a literal overwrite only while the batch is otherwise clean.
+    /// Leave wrapping, combining, links and image removal to put_char.
+    pub fn repeat_unchanged(&mut self, ch: char) -> bool {
+        if self.output_changed || self.cursor_col >= self.cols || self.modes.insert_mode
+            || self.zwj_cursor.is_some() || self.current_hyperlink.is_some()
+            || !self.image_placements.is_empty() || self.modes.synchronized_update
+        {
+            return false;
+        }
+        let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
+        if !matches!(charset, Charset::Ascii) { return false; }
+        let width = match ch {
+            ' '..='~' => 1,
+            'ぁ'..='ヿ' | '一'..='鿿' if ch.width() == Some(2) => 2,
+            _ => return false,
+        };
+        let cell = self.cell(self.cursor_row, self.cursor_col);
+        if cell.width != width || cell.grapheme.as_str() != ch.encode_utf8(&mut [0; 4])
+            || cell.fg != self.pen.fg || cell.bg != self.pen.bg || cell.attrs != self.pen.attrs
+            || cell.underline_style != self.pen.underline_style
+            || cell.underline_color != self.pen.underline_color || cell.hyperlink.is_some()
+        {
+            return false;
+        }
+        self.last_char = ch;
+        self.cursor_col += width as usize;
+        true
+    }
+
     /// Write character at cursor position and advance cursor.
     ///
     /// Handles the complexity of Unicode text rendering in terminals:
@@ -2509,10 +2538,37 @@ impl Grid {
 
     // ========== Erase ==========
 
+    fn already_blank(&self, row: usize, start: usize, end: usize) -> bool {
+        let line = &self.cells[row];
+        if line.prompt || self.wrapped_lines[row] || !self.image_placements.is_empty() {
+            return false;
+        }
+        if let Some(cells) = line.cells.get() {
+            let blank = self.blank_cell();
+            return cells[start..end].iter().all(|cell| cell == &blank);
+        }
+        self.pen.bg == Color::Default && line.can_append(start)
+            && line.ascii[start..end].iter().all(|&b| b == b' ')
+    }
+
     /// Erase display (CSI J)
     /// mode: 0=from cursor, 1=to cursor, 2=entire screen
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_display(&mut self, mode: u16) {
+        if mode <= 2 {
+            self.cancel_pending_wrap();
+            let first = if mode == 0 { self.cursor_row } else { 0 };
+            let last = if mode == 1 { self.cursor_row } else { self.rows - 1 };
+            if (first..=last).all(|row| {
+                let start = if mode == 0 && row == first { self.cursor_col } else { 0 };
+                let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
+                self.already_blank(row, start, end)
+            }) {
+                if mode == 2 { self.break_history_wrap(); }
+                return;
+            }
+        }
+        self.output_changed = true;
         match mode {
             0 => {
                 // Erase from cursor to end
@@ -2586,6 +2642,10 @@ impl Grid {
     pub fn erase_in_line(&mut self, mode: u16) {
         self.cancel_pending_wrap();
         let row = self.cursor_row;
+        let start = if mode == 0 { self.cursor_col } else { 0 };
+        let end = if mode == 1 { self.cursor_col + 1 } else { self.cols };
+        if self.already_blank(row, start, end) { return; }
+        self.output_changed = true;
         let blank = self.blank_cell();
         match mode {
             0 => {
@@ -3192,6 +3252,9 @@ impl Grid {
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
+
+        if self.already_blank(row, col, col + n) { return; }
+        self.output_changed = true;
 
         // Handle wide character at start position
         // If start is on continuation cell (width=0), clear the head cell too

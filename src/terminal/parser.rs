@@ -141,6 +141,7 @@ impl<'a> Performer<'a> {
 impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
+        if self.grid.repeat_unchanged(c) { return; }
         self.grid.output_changed = true;
         self.printed = true;
         self.grid.put_char(c);
@@ -167,8 +168,10 @@ impl<'a> Perform for Performer<'a> {
                 trace!("Unhandled control character: 0x{:02x}", byte);
             }
         }
-        // CR, BS and HT may leave the cursor in exactly the same cell.
-        self.grid.output_changed |= col != self.grid.cursor_col || matches!(byte, 0x0a..=0x0c);
+        // Synchronized updates can finish inside a PTY batch. Otherwise
+        // the terminal compares cursor positions at the batch boundaries.
+        self.grid.output_changed |= matches!(byte, 0x0a..=0x0c)
+            || (self.grid.synchronized_update() && col != self.grid.cursor_col);
     }
 
     /// Handle CSI sequence
@@ -180,8 +183,7 @@ impl<'a> Perform for Performer<'a> {
         // display effects, including changes in multi-parameter commands.
         let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         self.grid.output_changed |= matches!((action, intermediates),
-            ('J' | 'K', [] | [b'?'])
-            | ('L' | 'M' | 'P' | '@' | 'X' | 'S' | 'T' | 'b', [])
+            ('L' | 'M' | 'P' | '@' | 'S' | 'T' | 'b', [])
             | ('p', [b'!']));
 
         match (action, intermediates) {
@@ -588,7 +590,8 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
-        self.grid.output_changed |= cursor != (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= self.grid.synchronized_update()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// Handle escape sequence
@@ -669,7 +672,8 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
-        self.grid.output_changed |= cursor != (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= self.grid.synchronized_update()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// DCS sequence start

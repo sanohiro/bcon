@@ -1233,6 +1233,7 @@ impl Terminal {
         let bytes = &self.read_buf[range.clone()];
         let needs_slow = !matches!(self.apc_state, ApcState::Normal)
             || memchr::memchr_iter(0x1b, bytes).any(|i| matches!(bytes.get(i + 1), Some(b'_' | b'P' | b']')));
+        let initial_cursor = (self.grid.cursor_row, self.grid.cursor_col);
         let previous_total = self.grid.scrollback_total();
         let placements = self.grid.image_placements.len();
         let alternate = self.grid.is_alternate_screen();
@@ -1245,6 +1246,8 @@ impl Terminal {
         };
         self.pending_output.start = consumed;
         self.finish_reset();
+        // Only the cursor at the end of this PTY batch is presented.
+        self.grid.output_changed |= initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
         if self.scroll_offset > 0 {
             let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
             let anchored = self.scroll_offset.saturating_add(added);
@@ -3762,6 +3765,7 @@ impl Terminal {
     /// This is similar to process_pty_output but takes external data.
     pub fn process_output(&mut self, data: &[u8]) {
         // Use fast path (single Performer) for external data
+        let initial_cursor = (self.grid.cursor_row, self.grid.cursor_col);
         // APC sequences are not expected in /etc/issue
         self.pty_response.clear();
 
@@ -3789,6 +3793,7 @@ impl Terminal {
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
         }
+        self.grid.output_changed |= initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
         let oldest = self.oldest_history_line();
         if let Some(search) = &mut self.search {
             search.expire_before(oldest);
@@ -4040,6 +4045,45 @@ mod animation_tests {
             times.sort_unstable();
             eprintln!("{label}, 10,000 batches: {:?}", times[5]);
         }
+    }
+
+    #[test]
+    fn blank_erases_leave_clean_rows_and_respect_background() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        for seq in ["\x1b[2K", "\x1b[K", "\x1b[1K", "\x1b[8X", "\x1b[2J"] {
+            t.grid.output_changed = false;
+            t.grid.clear_dirty();
+            feed_output(&mut t, seq.as_bytes());
+            assert!(!t.grid.output_changed && !t.grid.has_dirty_rows(), "{seq:?}");
+        }
+        feed_output(&mut t, b"\x1b[41m\x1b[2K");
+        assert!(t.grid.output_changed);
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[2K");
+        assert!(!t.grid.output_changed);
+        feed_output(&mut t, b"\x1b[m\x1b[2K");
+        assert!(t.grid.output_changed);
+    }
+
+    #[test]
+    fn repeated_text_preserves_cursor_style_and_real_damage() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        for seq in ["status: ready\r", "\x1b[31mred\x1b[m\r", "日本語\r"] {
+            feed_output(&mut t, seq.as_bytes());
+            t.grid.output_changed = false;
+            t.grid.clear_dirty();
+            feed_output(&mut t, seq.as_bytes());
+            assert!(!t.grid.output_changed && !t.grid.has_dirty_rows(), "{seq:?}");
+        }
+        feed_output(&mut t, "日本語".as_bytes());
+        assert!(t.grid.output_changed);
+        feed_output(&mut t, b"\rabc\r");
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[1mabc\r");
+        assert!(t.grid.output_changed && t.grid.cell(0, 1).attrs.contains(grid::CellAttrs::BOLD));
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"abc\r\n");
+        assert!(t.grid.output_changed);
     }
 
     #[test]

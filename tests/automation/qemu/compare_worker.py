@@ -64,10 +64,12 @@ def query_frames(kind):
             "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
             "\033]9;4;0\007\033[?2026l",  # already stopped
         )]
-    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry"):
+    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat"):
         # Reuse an unplaced image and delete a different, absent ID.
         seq = {
             "registry": "",
+            "erase": "\033[2K\033[K\033[12X",
+            "repeat": "\rstatus: ready\r",
             "sync": "\033[?2026h\033[?2026l",
             "transmit": "\033_Ga=t,i=731,q=2,f=24,s=1,v=1;AQID\033\\",
             "missing": "\033_Ga=p,i=732,q=2;\033\\",
@@ -79,6 +81,8 @@ def query_frames(kind):
     with raw():
         display("\033[?25l\033[H")
         try:
+            if kind in ("erase", "repeat"):
+                display("\033[2K" + ("status: ready\r" if kind == "repeat" else ""))
             if kind == "registry":
                 # Virtual placements occupy the registry without covering text.
                 display("".join(f"\033_Ga=T,i={i},U=1,c=1,r=1,q=2,f=24,s=1,v=1;AQID\033\\"
@@ -345,7 +349,7 @@ def workload(name):
     if name == "probe":
         result = probe()
         if Path("frame-timing").exists():
-            for kind in ("query", "state", "sync", "transmit", "delete", "missing", "animation", "registry"):
+            for kind in ("query", "state", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat"):
                 result[kind + "_frames"] = query_frames(kind)
         return result
     if name == "idle":
