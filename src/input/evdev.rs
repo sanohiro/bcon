@@ -1611,6 +1611,30 @@ pub fn keysym_to_bytes_with_mods(
     keysym_to_bytes(sym, utf8)
 }
 
+/// Extended terminfo names use no suffix for Shift and the xterm
+/// modifier parameter for other combinations of Shift, Alt and Control.
+pub(crate) fn navigation_capability(name: &str) -> Option<String> {
+    let (key, modifier) = match name.as_bytes() {
+        [key @ .., digit @ b'3'..=b'8'] => (key, digit - b'0'),
+        key => (key, 2),
+    };
+    let raw = match key {
+        b"kLFT" => keysyms::KEY_Left,
+        b"kRIT" => keysyms::KEY_Right,
+        b"kDN" => keysyms::KEY_Down,
+        b"kUP" => keysyms::KEY_Up,
+        b"kHOM" => keysyms::KEY_Home,
+        b"kEND" => keysyms::KEY_End,
+        b"kIC" => keysyms::KEY_Insert,
+        b"kDC" => keysyms::KEY_Delete,
+        b"kPRV" => keysyms::KEY_Page_Up,
+        b"kNXT" => keysyms::KEY_Page_Down,
+        _ => return None,
+    };
+    let (code, suffix) = functional_key(raw)?;
+    Some(format!("\x1b[{code};{modifier}{suffix}"))
+}
+
 /// Numeric parameter and final byte shared by legacy CSI and Kitty function keys.
 fn functional_key(raw: u32) -> Option<(u8, char)> {
     Some(match raw {
@@ -2146,6 +2170,27 @@ mod kitty_encoding_tests {
             encode(keysyms::KEY_Shift_R, "", 11, KeyAction::Release),
             b"\x1b[57447;1:3u"
         );
+    }
+
+    #[test]
+    fn navigation_capabilities_match_the_legacy_encoder() {
+        for (name, key) in [
+            ("kLFT", keysyms::KEY_Left), ("kRIT", keysyms::KEY_Right),
+            ("kUP", keysyms::KEY_Up), ("kDN", keysyms::KEY_Down),
+            ("kIC", keysyms::KEY_Insert), ("kDC", keysyms::KEY_Delete),
+            ("kHOM", keysyms::KEY_Home), ("kEND", keysyms::KEY_End),
+            ("kPRV", keysyms::KEY_Page_Up), ("kNXT", keysyms::KEY_Page_Down),
+        ] {
+            for bits in 1..=7 {
+                let cap = if bits == 1 { name.to_owned() } else { format!("{name}{}", bits + 1) };
+                let bytes = keysym_to_bytes_with_mods(xkb::Keysym::new(key), "",
+                    bits & 4 != 0, bits & 2 != 0, bits & 1 != 0, &KeyboardConfig::default());
+                assert_eq!(navigation_capability(&cap).unwrap().as_bytes(), bytes, "{cap}");
+            }
+        }
+        for invalid in ["kUP0", "kUP2", "kDN33", "kIC9", "kEnd", "kHOMé"] {
+            assert!(navigation_capability(invalid).is_none());
+        }
     }
 
     #[test]

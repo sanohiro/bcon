@@ -6495,6 +6495,16 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn xtgettcap_reports_modified_navigation_without_redrawing() {
+        let mut t = term(10, 5, b"");
+        t.grid.output_changed = false;
+        // kLFT, kDC5, unknown kUP9
+        t.process_output(b"\x1bP+q6b4c4654;6B444335;6B555039\x1b\\");
+        assert_eq!(t.pty_response, b"\x1bP1+r6b4c4654=1B5B313B3244\x1b\\\x1bP1+r6B444335=1B5B333B357E\x1b\\\x1bP0+r6B555039\x1b\\");
+        assert!(!t.grid.output_changed);
+    }
+
+    #[test]
     fn xtgettcap_rejects_malformed_names() {
         let mut t = term(10, 5, b"");
         for query in [b"54\r4e".as_slice(), b"544", b"GG", b"544e;XX"] {

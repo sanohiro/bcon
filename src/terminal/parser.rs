@@ -1955,6 +1955,7 @@ impl<'a> Performer<'a> {
             "focus" => Some("".to_string()),
             // Kitty keyboard protocol version
             "fullkbd" => Some("1".to_string()),
+            key if key.starts_with('k') => crate::input::evdev::navigation_capability(key),
             // Unsupported capability
             _ => {
                 trace!("XTGETTCAP: unknown capability: {}", cap);
