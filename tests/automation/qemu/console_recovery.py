@@ -344,6 +344,7 @@ if [[ $(tty) == /dev/tty2 ]]; then
 fi
 printf '\033[?25l\033[?1002h\033[?1006h\033[2J\033[HPOINTER'
 stty raw -echo
+if [[ ! -s pids && -e routing ]]; then printf '\033]22;text\a'; fi
 if [[ -e routing ]]; then printf '\033[?1003h'; exec 3>>events.$$; else exec 3>>events; fi
 if [[ -e long_titles ]]; then printf '\033]2;abcdefghijklmnopqrstuvwxyz1234567890\a'; fi
 echo $$ >>pids
@@ -377,6 +378,16 @@ sudo chvt 2""")
         box = (290, 240, 310, 260)
         guest.pointer(300, 250)
         guest.expect("shown", lambda im: im.crop(box).getextrema()[0][1] > 200)
+        # The app requests an I-beam. The modal panel owns the pointer
+        # until dismissed, even without motion over the blank background.
+        def white_pixels(im, area=box):
+            return sum(im.crop(area).getchannel("R").histogram()[201:])
+        guest.expect("text-pointer", lambda im: 0 < white_pixels(im) < 35)
+        guest.key("ctrl", "shift", "n")
+        guest.expect("panel-pointer", lambda im: white_pixels(im) > 40)
+        guest.key("esc")
+        guest.expect("pointer-restored", lambda im: 0 < white_pixels(im) < 35)
+        print("PASS notification panel takes and restores pointer shape", flush=True)
         guest.keys("left f1 ctrl+l alt+x")
         shortcut_visible = guest.frame("shortcuts").crop(box).getextrema()[0][1] > 200
         guest.pointer(301, 250)
@@ -414,7 +425,10 @@ sudo chvt 2""")
         assert not sh(f"cat events.{left} events.{right}"), "divider leaked to a PTY"
         guest.pointer(880, 200, "left")
         guest.pointer(150, 160)
+        over_left = (140, 150, 160, 170)
+        guest.expect("drag-pointer", lambda im: white_pixels(im, over_left) > 40)
         guest.pointer(150, 160, "left", False)
+        guest.expect("hover-pointer", lambda im: 0 < white_pixels(im, over_left) < 35)
         assert not sh(f"cat events.{left}")
         reports = sh(f"cat events.{right}")
         assert "<32;1;" in reports and reports.endswith("m"), repr(reports)

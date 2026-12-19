@@ -5475,8 +5475,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let _ = term;
         if restore.master && !pending_initial_modeset && !mouse_hidden {
             let tab = tab_mgr.active_tab();
-            let hovered = tab.zoomed_pane.or_else(|| tab.pane_at(mouse_x as f32, mouse_y as f32));
-            let shape = hovered.and_then(|id| tab.panes.get(&id))
+            // Match the owner of pointer events, even if the mouse hasn't
+            // moved since an overlay opened or an application drag ended.
+            let owner = if url_menu.is_some() || notification_panel_open {
+                None
+            } else if !pointer.held.is_empty() || pointer.drag.is_some() {
+                Some(tab.active_pane)
+            } else if tab_bar_visible && mouse_y as f32 >= tab_bar_y {
+                None
+            } else {
+                tab.zoomed_pane.or_else(|| tab.pane_at(mouse_x as f32, mouse_y as f32))
+            };
+            let shape = owner.and_then(|id| tab.panes.get(&id))
                 .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default();
             if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
                 hw_cursor = None;
