@@ -829,7 +829,9 @@ impl<'a> Perform for Performer<'a> {
             "1337" => {
                 // CurrentDir is plain text, not an OSC 7 URI. Preserve '=' and ';'.
                 let data = osc_rest(params, 1);
-                if let Some(path) = data.strip_prefix(b"CurrentDir=") {
+                if matches!(data.as_slice(), b"SetMark" | b"SetMark=" | b"SetMark=saveCursorLine") {
+                    self.grid.mark_cursor_line();
+                } else if let Some(path) = data.strip_prefix(b"CurrentDir=") {
                     self.report_directory(path);
                 }
             }

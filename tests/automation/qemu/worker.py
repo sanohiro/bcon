@@ -333,7 +333,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         input()
         return
     elif case == "wide-cursor":
-        display("日本語\033[2;1H界\033[3;1H界\033[48;2;17;153;221m"
+        display("\033[4;1H界after\033[4;1H\033[4h❤")
+        display("\ufe0f\033[4l\033[H日本語\033[2;1H界\033[3;1H界\033[48;2;17;153;221m"
                 "\033[2;2H\033[@\033[3;1H\033[P\033[0m\033[2 q\033[1;3H")
         Path(case + ".ready").touch()
         while not Path("move-cursor").exists():
@@ -350,7 +351,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     elif case == "history":
         # Force eviction before the visible range. The last line also
         # exercises promotion to full cells for a wide glyph and SGR.
-        display("".join(f"{i:05d} " + "abcdefgh" * 8 + "\r\n" for i in range(11999)))
+        display("".join(("\033]1337;SetMark\a" if i == 11920 else "")
+                        + f"{i:05d} " + "abcdefgh" * 8 + "\r\n" for i in range(11999)))
         display("11999 日本語 \033[1mfinished\033[0m")
     elif case in ("wheel", "touchpad"):
         display("scrollback\r\n" + "scrolling\r\n"*36 + "bottom")

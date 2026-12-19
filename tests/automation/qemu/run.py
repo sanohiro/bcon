@@ -656,7 +656,8 @@ class Guest:
                 return all(im.crop(box).getcolors(1) == [(area, (17, 153, 221))]
                            for box, area in [((8, 28, 38, 48), 600), ((8, 48, 18, 68), 200)])
 
-            self.expect(name, lambda im: block(im) and wide_edits(im))
+            self.expect(name, lambda im: block(im) and wide_edits(im)
+                        and self.font.find(im, "after", [3]) == (4, 3))
             self.shell("touch move-cursor")
             self.expect(name + "-restored", lambda im: not block(im) and wide_edits(im)
                         and self.font.find(im, "日本語", [0]) == (0, 0))
@@ -673,6 +674,10 @@ class Guest:
             self.pointer(450, 200, "wheel-down")
             self.pointer(450, 200, "wheel-down", False)
             self.expect(name + "-down", live)
+            self.keys("ctrl+shift+pgup")
+            self.expect(name + "-mark", lambda im: self.font.numbered_rows(im, 11920))
+            self.keys("ctrl+shift+pgdn")
+            self.expect(name + "-live", live)
         elif name in ("wheel", "touchpad"):
             self.words(name, "bottom")
             if name == "wheel":

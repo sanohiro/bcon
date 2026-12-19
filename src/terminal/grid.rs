@@ -621,6 +621,7 @@ impl<'a> DisplayRow<'a> {
 #[derive(Default, Clone)]
 struct Row {
     prompt: bool,
+    bookmark: bool,
     ascii: Vec<u8>,
     // Ordered non-overlapping exceptions on a compact line. Destructive
     // edits materialize the line first, including both halves of wide cells.
@@ -826,11 +827,12 @@ impl Row {
     }
 
     fn dense(cells: Vec<Cell>) -> Self {
-        Self { prompt: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
+        Self { prompt: false, bookmark: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
     }
 
     fn reset(&mut self, cols: usize, bg: Color) {
         self.prompt = false;
+        self.bookmark = false;
         // Keep a small number of style changes across reuse, but release
         // larger allocations when output switches back to plain text.
         if self.spans.capacity() > 8 {
@@ -1916,6 +1918,13 @@ impl Grid {
         }
     }
 
+    /// Navigation only. A bookmark cannot begin or end an OSC 133 command.
+    pub(super) fn mark_cursor_line(&mut self) {
+        if self.alternate_screen.is_none() {
+            self.cells[self.cursor_row].bookmark = true;
+        }
+    }
+
     pub fn mark_prompt(&mut self) {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
@@ -1938,10 +1947,10 @@ impl Grid {
         let len = self.scrollback.len();
         let top = len.saturating_sub(offset);
         if previous {
-            self.scrollback.range(..top).rposition(|row| row.prompt)
+            self.scrollback.range(..top).rposition(|row| row.prompt || row.bookmark)
                 .map_or(offset, |i| len - i)
         } else {
-            self.scrollback.range((top + 1).min(len)..).position(|row| row.prompt)
+            self.scrollback.range((top + 1).min(len)..).position(|row| row.prompt || row.bookmark)
                 .map_or(0, |i| len - (top + 1 + i))
         }
     }
@@ -4669,11 +4678,12 @@ impl Grid {
         let mut prompts = VecDeque::new();
 
         for mut logical in self.logical_lines() {
-            let marked = if logical.start_row < history_len {
-                self.scrollback[logical.start_row].prompt
+            let old_row = |i: usize| if i < history_len {
+                &self.scrollback[i]
             } else {
-                self.cells[logical.start_row - history_len].prompt
+                &self.cells[i - history_len]
             };
+            let marked = old_row(logical.start_row).prompt;
             let start = logical.start_row;
             let end = start + logical.row_offsets.len();
             let count = anchors.partition_point(|&(row, _)| row < end);
@@ -4688,7 +4698,7 @@ impl Grid {
                 padding_budget -= extra;
                 reflowed_rows.resize_with(reflowed_rows.len() + extra, || Row::blank(new_cols));
                 reflowed_wrapped.resize(reflowed_rows.len(), false);
-            } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && here.is_empty()
+            } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && !old_row(start).bookmark && here.is_empty()
                 && end == start + 1 && row_content_len(&logical.cells) == 0
                 && !marks[..4].iter().flatten().any(|&(row, _)| row == start)
             {
@@ -4762,10 +4772,19 @@ impl Grid {
                 }
             }
 
+            let first_chunk = reflowed_rows.len();
             for (i, chunk) in chunks.into_iter().enumerate() {
                 if row_content_len(&chunk) != 0 { content_end = content_end.max(reflowed_rows.len() + 1); }
                 reflowed_rows.push(Row::from_reflow(chunk));
                 reflowed_wrapped.push(i < n_chunks - 1);
+            }
+            // A cursor-line bookmark can also be on a soft continuation.
+            for (i, &offset) in logical.row_offsets.iter().enumerate() {
+                if old_row(start + i).bookmark {
+                    let dest = first_chunk + starts.partition_point(|&s| s <= offset).saturating_sub(1);
+                    reflowed_rows[dest].bookmark = true;
+                    content_end = content_end.max(dest + 1);
+                }
             }
         }
         let [new_cursor, new_saved_dec, new_saved, old_top, ..] = new_marks;

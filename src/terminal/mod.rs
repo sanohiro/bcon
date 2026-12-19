@@ -5423,6 +5423,36 @@ mod animation_tests {
     }
 
     #[test]
+    fn iterm_marks_navigate_without_starting_a_shell_command() {
+        let mut t = Terminal::with_scrollback(8, 3, 12, "xterm").unwrap();
+        t.grid.output_changed = false;
+        for byte in b"\x1b]1337;SetMark\x1b\\" { feed_output(&mut t, &[*byte]); }
+        assert!(!t.grid.output_changed);
+        assert!(t.grid.shell.pending_prompt.is_none());
+        feed_output(&mut t, b"first\r\nsecond\r\n\x1b]1337;SetMark=saveCursorLine\x07third\r\nx\r\ny\r\nz");
+        assert_eq!(t.grid.prompt_offset(0, true), 1);
+        assert_eq!(t.grid.prompt_offset(1, true), 3);
+        assert_eq!(t.grid.prompt_offset(3, false), 1);
+        assert!(t.grid.command_at_prompt(1).is_none());
+        t.grid.resize(4, 3);
+        assert_eq!(t.grid.prompt_offset(0, true), 2);
+        t.grid.erase_in_display(3);
+        assert_eq!(t.grid.prompt_offset(0, true), 0);
+    }
+
+    #[test]
+    fn iterm_bookmark_tracks_wrapped_rows_but_not_alternate_screens() {
+        let mut t = Terminal::with_scrollback(4, 3, 20, "xterm").unwrap();
+        feed_output(&mut t, b"abcde\x1b]1337;SetMark\x07fg\r\nx\r\ny\r\nz");
+        assert_eq!(t.grid.prompt_offset(0, true), 1);
+        t.grid.resize(2, 3);
+        assert_eq!(t.grid.prompt_offset(0, true), 2);
+        feed_output(&mut t, b"\x1b[?1049h\x1b]1337;SetMark\x07\x1b[?1049l");
+        feed_output(&mut t, b"\x1b]1337;SetMark=invalid\x07\r\na\r\nb\r\nc");
+        assert_eq!(t.grid.prompt_offset(0, true), 5);
+    }
+
+    #[test]
     fn prompt_marks_follow_reflow_eviction_and_clear() {
         let mut term = Terminal::with_scrollback(12, 3, 6, "xterm").unwrap();
         feed_output(&mut term, b"\x1b]133;A\x07first\r\nline\r\n\x1b]133;A\x07second\r\nx\r\ny\r\nz");
