@@ -103,7 +103,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Split Panes & Tabs
 - **Split panes** to the right with `Ctrl+Shift+Enter` or below with `Ctrl+Shift+D`.
-- **Move between panes** with `Ctrl+Shift+Arrow`. See [shortcuts by preset](docs/keybinds.md).
+- **Move between panes** with `Ctrl+Shift+Arrow` and swap positions with `Alt+Shift+Arrow`. See [shortcuts by preset](docs/keybinds.md).
 - **Pane Resize**: Adjust split ratios with keyboard shortcuts
 - **Pane Zoom**: Toggle zoom to expand active pane to full screen
 - **Tabs**: Multiple tabs with tab bar display
@@ -112,10 +112,10 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### UX
 - **Copy Mode**: Vim-like keyboard navigation for text selection
-- **Text Search**: Incremental search in scrollback (Ctrl+Shift+F)
+- **Text Search**: Search scrollback with `Ctrl+Shift+F`, optional regular expressions, case controls and per-pane history
 - **Screenshot**: Save terminal as PNG (PrintScreen or Ctrl+Shift+S)
 - **Font Scaling**: Runtime font size adjustment (Ctrl+Plus/Minus)
-- **Notification Panel**: Browse notification history (Ctrl+Shift+N), mute toggle (Ctrl+Shift+M)
+- **Notification Panel**: Open with `Ctrl+Shift+N`. Press Enter or click to jump to the source pane. Toggle mute with `Ctrl+Shift+M`
 - **[Monitor switching](docs/display-selection.md)** — Set resolution and rotation per monitor and switch automatically on connection
 - **Visual Bell**: Screen flash on bell character
 - **URL Detection**: Ctrl+Click to copy URLs

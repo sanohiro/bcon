@@ -101,7 +101,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### 画面分割 & タブ
 - **ペイン分割**の既定キーは、右に分割が `Ctrl+Shift+Enter`、下に分割が `Ctrl+Shift+D` です。
-- **ペイン移動**は `Ctrl+Shift+矢印` です。[プリセット別のキー一覧](docs/keybinds.ja.md)
+- **ペイン移動**は `Ctrl+Shift+矢印`、隣のペインとの位置交換は `Alt+Shift+矢印` です。[プリセット別のキー一覧](docs/keybinds.ja.md)
 - **ペインリサイズ**: キーボードショートカットで分割比を調整
 - **ペインズーム**: アクティブペインをフルスクリーンに拡大/復元
 - **タブ**: 複数タブ、タブバー表示
@@ -110,10 +110,10 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### UX
 - **コピーモード**: Vim ライクなキーボードナビゲーション
-- **テキスト検索**: スクロールバック内インクリメンタル検索 (Ctrl+Shift+F)
+- **テキスト検索**: `Ctrl+Shift+F` でスクロールバックを検索。正規表現、大文字小文字の切り替え、検索履歴に対応
 - **スクリーンショット**: PNG で保存 (PrintScreen または Ctrl+Shift+S)
 - **フォント拡大縮小**: 実行時フォントサイズ変更 (Ctrl+Plus/Minus)
-- **通知パネル**: 通知履歴の閲覧 (Ctrl+Shift+N)、ミュート切替 (Ctrl+Shift+M)
+- **通知パネル**: `Ctrl+Shift+N` で履歴を開き、Enter またはクリックで送信元へ移動。ミュートは `Ctrl+Shift+M`
 - **[モニター切替](docs/display-selection.ja.md)** — モニターごとに解像度と向きを指定でき、接続時の自動切替にも対応
 - **ビジュアルベル**: ベル文字で画面フラッシュ
 - **URL 検出**: Ctrl+クリックで URL をコピー

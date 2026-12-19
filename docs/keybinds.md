@@ -23,12 +23,43 @@ English | **[Japanese](keybinds.ja.md)**
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
+| Swap Panes | `Alt+Shift+Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
 | Close Tab | `Ctrl+Shift+Q` | same | same | Close active tab |
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
+
+## Jump from a notification
+
+`Ctrl+Shift+N` lists notifications across tabs, newest first. The number
+after `P` identifies the source pane. Use the arrows or wheel to scroll
+and press `Enter` on the first entry marked `>`, or click any visible
+entry. If the destination tab is zoomed, the source pane takes the zoom.
+Press `Esc` to dismiss the panel or `c` to clear the active pane's history.
+In service mode, other panes appear only for the same login user.
+
+## Search and history
+
+Open search with `Ctrl+Shift+F`, type a query and press `Enter`. Each new
+search starts with case-sensitive literal matching.
+
+- `Ctrl+I` toggles case sensitivity. The bar shows `Ignore case` when enabled.
+- `Ctrl+R` toggles regular expressions. For example, `Build[0-9]+` matches `Build42`.
+- `Up` and `Down` recall queries and their options. Move past the newest query to restore the draft. Each pane keeps up to 50 entries in memory.
+- After a match, use `n` and `Shift+N` for the next and previous results. Press `Esc` to exit.
+
+Regular expressions run on logical lines joined across soft wraps.
+They skip trailing spaces and zero-length matches. Regex and case-insensitive
+searches report an error if a logical line exceeds 1 MiB of UTF-8.
+
+## Swap panes
+
+`Alt+Shift+Arrow` keeps the split ratios and moves the focused pane.
+Swapping does nothing while zoomed or if there is no neighbor in that
+direction. Customize `swap_left`, `swap_right`, `swap_up` and `swap_down`
+under `[keybinds]`. An empty array `[]` unbinds that direction.
 
 ## Virtual consoles
 
