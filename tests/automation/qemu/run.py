@@ -1179,6 +1179,11 @@ class Guest:
                 high <= 2 for _, high in ImageChops.difference(
                     im.crop((8, 8, 68, 28)), Image.new("RGB", (60, 20), (128, 0, 0))).getextrema()))
             self.key("ret")
+            for axis, color in (("x", (128, 128, 128)), ("y", (0, 128, 0)), ("both", (0, 0, 128))):
+                target = Image.new("RGB", (60, 20), color)
+                self.expect("kitty-filter-" + axis, lambda im: all(
+                    high <= 2 for _, high in ImageChops.difference(im.crop((8, 8, 68, 28)), target).getextrema()))
+                self.key("ret")
             self.expect("kitty-strip", lambda im: self.font.find(im, "strip")
                         and im.crop((8, 8, 68, 15)).getcolors(1) == [(420, red)]
                         and im.getpixel((8, 15)) == black)

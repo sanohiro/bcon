@@ -475,6 +475,20 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=50,f=32,s=240,v=80,c=6,r=1,o=z,q=2;" + data + "\033\\")
         input()
         display("\033_Ga=d,d=I,i=50,q=2;\033\\\033[?25h")
+        # Half of each footprint is lit. Use distinct colors so each
+        # screenshot must come from the new placement.
+        for width, height, axis in ((240, 20, "x"), (60, 80, "y"), (480, 160, "both")):
+            def stripe(x, y):
+                if axis == "both":
+                    return (x % 8 in range(2, 6)) == (y % 8 in range(2, 6))
+                return (x if axis == "x" else y) % 4 in (1, 2)
+            color = {"x": b"\xff\xff\xff", "y": b"\0\xff\0", "both": b"\0\0\xff"}[axis]
+            pixels = b"".join(color if stripe(x, y) else b"\0\0\0"
+                              for y in range(height) for x in range(width))
+            data = base64.b64encode(zlib.compress(pixels)).decode()
+            display(f"\033[2J\033[H\033[?25l\033_Ga=T,i=51,f=24,s={width},v={height},c=6,r=1,o=z,q=2;" + data + "\033\\")
+            input()
+            display("\033_Ga=d,d=I,i=51,q=2;\033\\\033[?25h")
         # One row plus a seven-pixel offset leaves a strip after a full scroll.
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=46,f=24,s=1,v=1,c=6,r=1,Y=7,q=2;/wAA\033\\"
                 "\033[H\033[S\033[3;1Hstrip")

@@ -67,15 +67,21 @@ vec4 filtered_image() {
     // The UV footprint also handles rotated, clipped and tiled placements.
     vec2 size = vec2(textureSize(u_image, 0));
     vec2 span = fwidth(v_uv) * size;
-    if (min(span.x, span.y) <= 2.0) return weighted_sample(v_uv);
+    if (max(span.x, span.y) <= 2.001) return weighted_sample(v_uv);
 
-    // Expand smoothly from one bilinear sample to a 4x4 box. Bound the
-    // work and clamp each tap to the source crop, including on frame edits.
-    vec2 d = min((span - 2.0) * 0.5, vec2(1.0)) / size;
-    vec2 other = vec2(d.x, -d.y);
-    vec4 sum = weighted_sample(v_uv - d) + weighted_sample(v_uv + d)
-             + weighted_sample(v_uv - other) + weighted_sample(v_uv + other);
-    return sum * 0.25;
+    // Each linear tap covers two texels. Size each axis separately so a
+    // narrow strip stays sharp. Ignore rounding noise at exact ratios.
+    ivec2 taps = ivec2(clamp(ceil((span - 0.001) * 0.5), 1.0, 4.0));
+    vec2 extent = clamp(span - 2.0, 0.0, 6.0) / size;
+    vec2 stride = extent / max(vec2(taps) - 1.0, vec2(1.0));
+    vec2 start = v_uv - extent * 0.5;
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < taps.y; ++y) {
+        for (int x = 0; x < taps.x; ++x) {
+            sum += weighted_sample(start + vec2(x, y) * stride);
+        }
+    }
+    return sum / float(taps.x * taps.y);
 }
 
 void main() {
