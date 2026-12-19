@@ -133,6 +133,19 @@ impl SplitTree {
         }
     }
 
+    /// Rotate only the immediate parent, preserving both children and the ratio.
+    pub fn toggle_orientation(&mut self, pane: PaneId) -> bool {
+        let Some((parent, _)) = self.root.and_then(|root| self.find_parent(root, pane)) else {
+            return false;
+        };
+        let Some(Node::Split { direction, .. }) = self.nodes[parent].as_mut() else { return false };
+        *direction = match *direction {
+            Direction::Horizontal => Direction::Vertical,
+            Direction::Vertical => Direction::Horizontal,
+        };
+        true
+    }
+
     /// Exchange leaf contents without moving split ratios or parent links.
     pub fn swap_leaves(&mut self, a: PaneId, b: PaneId) -> bool {
         let (Some(first), Some(second)) = (self.find_leaf(a), self.find_leaf(b)) else {

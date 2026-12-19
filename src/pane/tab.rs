@@ -176,6 +176,13 @@ impl Tab {
         self.apply_resize(tree, available, min_w, min_h)
     }
 
+    pub fn toggle_split_orientation(&mut self, available: PaneRect, cell_w: f32, cell_h: f32) -> bool {
+        if self.zoomed_pane.is_some() { return false; }
+        let mut tree = self.tree.clone();
+        if !tree.toggle_orientation(self.active_pane) { return false; }
+        self.apply_resize(tree, available, cell_w, cell_h)
+    }
+
     pub fn grab_divider(&self, x: f32, y: f32, cell_w: f32, cell_h: f32) -> Option<layout::DividerDrag> {
         if self.zoomed_pane.is_some() { return None; }
         self.layout.grab(&self.tree, x, y, cell_w, cell_h)
@@ -709,6 +716,27 @@ mod navigation_tests {
         tab.close_active_pane(area);
         assert!(tab.layout.dividers.is_empty());
         assert_eq!(tab.layout.tiles, [(PaneId(0), area)]);
+    }
+
+    #[test]
+    fn orientation_round_trip_preserves_nested_ratio_focus_and_minimum_cells() {
+        let area = PaneRect::new(0., 0., 809., 609.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_split_orientation(area, 10., 20.));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.resize_active(0.1, Direction::Vertical, area, 10., 20.));
+        let before = tab.layout.tiles.clone();
+        assert!(!tab.toggle_split_orientation(area, 200., 20.));
+        assert_eq!(tab.layout.tiles, before);
+        assert!(tab.toggle_split_orientation(area, 10., 20.));
+        assert_eq!(tab.layout.tiles[0], before[0]);
+        assert_eq!(tab.layout.tile(PaneId(1)).unwrap().width, 235.);
+        assert_eq!(tab.active_pane, PaneId(2));
+        assert!(tab.toggle_split_orientation(area, 10., 20.));
+        assert_eq!(tab.layout.tiles, before);
+        assert!(tab.toggle_zoom());
+        assert!(!tab.toggle_split_orientation(area, 10., 20.));
     }
 
     #[test]

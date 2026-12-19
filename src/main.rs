@@ -1197,7 +1197,7 @@ bindings! {
     next_prompt, scroll_up, scroll_down, select_left, select_right,
     select_up, select_down, select_home, select_end, reset_terminal,
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
-    close_pane, swap_pane, pane_left, pane_right, pane_up,
+    close_pane, swap_pane, toggle_split_orientation, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
@@ -1218,6 +1218,7 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.toggle_last_pane.bindings.is_empty());
         assert!(defaults.move_tab_left.bindings.is_empty());
         assert!(defaults.move_tab_right.bindings.is_empty());
+        assert!(defaults.toggle_split_orientation.bindings.is_empty());
         keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
         keys.copy.clear();
         let bindings = Bindings::new(&keys);
@@ -4578,9 +4579,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         (&bindings.resize_up, -0.05, pane::Direction::Vertical),
                         (&bindings.resize_down, 0.05, pane::Direction::Vertical),
                     ];
-                    if let Some((_, delta, direction)) = resize.into_iter().find(|(keys, ..)| raw.matches_binding(keys)) {
+                    let adjustment = resize.into_iter().find(|(keys, ..)| raw.matches_binding(keys));
+                    if adjustment.is_some() || (has_split && raw.matches_binding(&bindings.toggle_split_orientation)) {
                         let _ = term;
-                        if tab_mgr.active_tab_mut().resize_active(delta, direction, available_rect, cell_w, cell_h) {
+                        let changed = match adjustment {
+                            Some((_, delta, direction)) => tab_mgr.active_tab_mut()
+                                .resize_active(delta, direction, available_rect, cell_w, cell_h),
+                            None if raw.action == input::KeyAction::Press => {
+                                evdev_kb.cancel_repeat();
+                                tab_mgr.active_tab_mut().toggle_split_orientation(available_rect, cell_w, cell_h)
+                            }
+                            None => continue,
+                        };
+                        if changed {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                             for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                                 pane.terminal.mark_all_dirty();
