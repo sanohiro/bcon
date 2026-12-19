@@ -96,8 +96,8 @@ impl SplitTree {
     }
 
     /// Remove a pane, collapsing its parent split.
-    /// Returns the PaneId of the sibling that takes over (for focus).
-    pub fn remove(&mut self, pane_id: PaneId) -> Option<PaneId> {
+    /// Return the most recently focused pane in the expanding sibling subtree.
+    pub fn remove(&mut self, pane_id: PaneId, rank: impl Fn(PaneId) -> u64) -> Option<PaneId> {
         let root = self.root?;
 
         // Special case: removing the only pane
@@ -127,8 +127,7 @@ impl SplitTree {
             self.free(remove_id);
             self.free(keep_id);
 
-            // Return the first leaf in the kept subtree for focus
-            Some(self.first_leaf(parent_id)?)
+            self.recent_leaf(parent_id, &rank).map(|(id, _)| id)
         } else {
             None
         }
@@ -194,11 +193,14 @@ impl SplitTree {
         }
     }
 
-    /// Get the first leaf PaneId in a subtree (leftmost/topmost)
-    fn first_leaf(&self, node_id: NodeId) -> Option<PaneId> {
+    fn recent_leaf(&self, node_id: NodeId, rank: &impl Fn(PaneId) -> u64) -> Option<(PaneId, u64)> {
         match self.get(node_id)? {
-            Node::Leaf { pane_id } => Some(*pane_id),
-            Node::Split { first, .. } => self.first_leaf(*first),
+            Node::Leaf { pane_id } => Some((*pane_id, rank(*pane_id))),
+            Node::Split { first, second, .. } => {
+                let a = self.recent_leaf(*first, rank)?;
+                let b = self.recent_leaf(*second, rank)?;
+                Some(if b.1 > a.1 { b } else { a })
+            }
         }
     }
 
@@ -340,7 +342,7 @@ mod tests {
         for id in 1..100 {
             tree.split(PaneId(0), PaneId(id), Direction::Vertical, 0.5)
                 .unwrap();
-            assert_eq!(tree.remove(PaneId(id)), Some(PaneId(0)));
+            assert_eq!(tree.remove(PaneId(id), |_| 0), Some(PaneId(0)));
         }
         assert_eq!(tree.nodes.len(), 3);
     }
@@ -411,7 +413,7 @@ mod tests {
         let mut tree = SplitTree::new(PaneId(0));
         tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
 
-        let focus = tree.remove(PaneId(1));
+        let focus = tree.remove(PaneId(1), |_| 0);
         assert_eq!(focus, Some(PaneId(0)));
         assert_eq!(tree.leaves(), vec![PaneId(0)]);
     }
@@ -421,7 +423,7 @@ mod tests {
         let mut tree = SplitTree::new(PaneId(0));
         tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
 
-        let focus = tree.remove(PaneId(0));
+        let focus = tree.remove(PaneId(0), |_| 0);
         assert_eq!(focus, Some(PaneId(1)));
         assert_eq!(tree.leaves(), vec![PaneId(1)]);
     }
@@ -429,7 +431,7 @@ mod tests {
     #[test]
     fn test_cannot_remove_last_pane() {
         let mut tree = SplitTree::new(PaneId(0));
-        assert_eq!(tree.remove(PaneId(0)), None);
+        assert_eq!(tree.remove(PaneId(0), |_| 0), None);
     }
 
     #[test]
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(tree.leaf_count(), 3);
 
         // Remove middle pane
-        let focus = tree.remove(PaneId(1));
+        let focus = tree.remove(PaneId(1), |_| 0);
         assert!(focus.is_some());
         assert_eq!(tree.leaf_count(), 2);
         let leaves = tree.leaves();

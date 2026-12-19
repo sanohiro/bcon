@@ -4940,7 +4940,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(pid) = clicked {
                             if pid != current_active_pid {
                                 let _ = term;
-                                tab_mgr.active_tab_mut().active_pane = pid;
+                                tab_mgr.active_tab_mut().focus(pid);
                                 redraw_for_focus_change(tab_mgr.active_tab_mut());
                                 needs_redraw = true;
                                 continue 'main_loop;

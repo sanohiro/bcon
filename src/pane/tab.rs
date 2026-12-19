@@ -12,6 +12,7 @@ pub struct Tab {
     pub tree: SplitTree,
     pub panes: HashMap<PaneId, Pane>,
     pub active_pane: PaneId,
+    focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
     pub title: String,
 }
@@ -26,9 +27,18 @@ impl Tab {
             tree,
             panes,
             active_pane: pane_id,
+            focus_serial: 0,
             zoomed_pane: None,
             title: String::new(),
         }
+    }
+
+    /// Focus history follows pane identities through swaps and relayouts.
+    pub fn focus(&mut self, id: PaneId) {
+        if self.active_pane == id { return; }
+        self.focus_serial += 1;
+        self.active_pane = id;
+        self.active_pane_mut().last_focus = self.focus_serial;
     }
 
     /// Get a reference to the active pane
@@ -70,7 +80,7 @@ impl Tab {
 
         self.zoomed_pane = None;
         // Focus the new pane
-        self.active_pane = new_pane_id;
+        self.focus(new_pane_id);
 
         // Recalculate all rects
         self.relayout(available);
@@ -82,11 +92,11 @@ impl Tab {
     }
 
     fn close_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<PaneId> {
-        let new_focus = self.tree.remove(closing)?;
+        let new_focus = self.tree.remove(closing, |id| self.panes[&id].last_focus)?;
 
         self.panes.remove(&closing);
         if self.active_pane == closing {
-            self.active_pane = new_focus;
+            self.focus(new_focus);
         }
 
         // Clear zoom if the zoomed pane was closed
@@ -112,7 +122,7 @@ impl Tab {
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
         let rects = layout::calculate_layout(&self.tree, available);
         if let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) {
-            self.active_pane = target;
+            self.focus(target);
             if self.zoomed_pane.is_some() {
                 self.zoomed_pane = Some(target);
                 self.relayout(available);
@@ -363,7 +373,7 @@ impl TabManager {
         })) else { return false };
         self.select_tab(index);
         let tab = self.active_tab_mut();
-        tab.active_pane = id;
+        tab.focus(id);
         if tab.zoomed_pane.is_some() { tab.zoomed_pane = Some(id); }
         tab.relayout(available);
         for pane in tab.panes.values_mut() { pane.terminal.mark_all_dirty(); }
@@ -622,6 +632,34 @@ mod navigation_tests {
         assert!(!tab.navigate(NavDirection::Up, area));
         assert!(!tab.swap_active(NavDirection::Down, area));
         assert_eq!(tab.active_pane().rect.height, area.height);
+    }
+
+    #[test]
+    fn close_returns_to_the_last_focused_pane_in_the_surviving_split() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert_eq!(tab.close_active_pane(area), Some(PaneId(2)));
+        assert_eq!(tab.active_pane, PaneId(2));
+        tab.close_pane(PaneId(1), area);
+        assert_eq!(tab.active_pane, PaneId(2));
+    }
+
+    #[test]
+    fn close_prefers_a_local_sibling_even_after_a_swap_and_zoom() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.swap_active(NavDirection::Up, area));
+        tab.focus(PaneId(0));
+        tab.focus(PaneId(2));
+        tab.toggle_zoom();
+        assert_eq!(tab.close_active_pane(area), Some(PaneId(1)));
+        assert_eq!(tab.active_pane, PaneId(1));
+        assert!(tab.zoomed_pane.is_none());
     }
 
     #[test]
