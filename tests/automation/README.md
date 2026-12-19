@@ -973,6 +973,11 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   timestamp and guest monotonic dispatch time in microseconds. The scroll
   result includes these as `scroll_drm_flips`. A sequence can remain zero
   on virtual hardware. Check clock domains before subtracting timestamps.
+  For a fixed output, `scroll_flip_p95_ms` measures the nearest-rank 95th
+  percentile of consecutive KMS timestamp gaps. `scroll_scanout_hz` divides
+  refresh counts by elapsed KMS time over at least 500 ms. It is omitted
+  for stationary or reset counters. Neither metric measures key latency.
+  Do not combine traces from different CRTCs or modes.
   Compare `scroll_retired_us` relative to the worker start with
   `updates` and host `scroll_poll_ms`. These clocks have different origins.
 - `BCON_STARTUP_TIMING=1` records cumulative `startup_us` in the guest

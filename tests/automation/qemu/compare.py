@@ -330,6 +330,23 @@ def scroll_frames(log, start, end):
     return flips, events
 
 
+def scanout_stats(events):
+    """Single-CRTC scroll run. Never subtract dispatch time from a KMS timestamp."""
+    if len(events) < 2 or events[0]["kms_us"] <= 0:
+        return {}
+    gaps = sorted(b["kms_us"] - a["kms_us"] for a, b in zip(events, events[1:]))
+    if gaps[0] <= 0:
+        return {}
+    stats = {"scroll_flip_p95_ms": gaps[(95 * len(gaps) - 1) // 100] / 1000}
+    # A page flip can span several refreshes. Virtual drivers may report
+    # sequence zero throughout. Accept a u32 wrap, but reject resets.
+    cycles = [(b["sequence"] - a["sequence"]) & 0xffffffff for a, b in zip(events, events[1:])]
+    elapsed = events[-1]["kms_us"] - events[0]["kms_us"]
+    if elapsed >= 500_000 and all(0 < n < 0x80000000 for n in cycles):
+        stats["scroll_scanout_hz"] = round(sum(cycles) * 1_000_000 / elapsed, 3)
+    return stats
+
+
 def key_stages(log):
     stages = {}
     for line in log.splitlines():
@@ -795,6 +812,7 @@ def exercise(g, name, layout, result):
         log = g.shell("grep -E '^BCON_(FRAME_US|DRM_FLIP) ' bcon.log || true")
         flips, events = scroll_frames(log, start, end)
         result["scroll_drm_flips"] = events
+        result.update(scanout_stats(events))
         result["scroll_retired_us"] = [t - start for t in flips if start <= t <= end]
         result["scroll_retired"] = len(result["scroll_retired_us"])
         if not result["scroll_retired"]:
@@ -1181,6 +1199,8 @@ def report(directory, results, cases, jobs):
         ("preview_p95_ms", "Key during Sixel preview, p95 (ms)"),
         ("updates", "Scroll updates seen / 120"),
         ("scroll_retired", "Guest presentations retired during scroll"),
+        ("scroll_flip_p95_ms", "KMS interval between flips, p95 (ms)"),
+        ("scroll_scanout_hz", "KMS refresh rate during scroll (Hz)"),
         ("parse_ms", "10,000 lines to cursor reply (ms)"),
         *((kind + "_ms", f"10,000 {kind} lines to cursor reply (ms)") for kind in ("ansi", "cjk", "emoji")),
         ("rss_after_mixed_kib", "RSS after mixed output (KiB)"),

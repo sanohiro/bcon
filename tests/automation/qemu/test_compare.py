@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from compare import (
     check_key_frames, key_stages, image_key_stages, listing_phases, measure_io, memory_kib,
-    pooled_latency, scroll_frames, terminal_counters, timing_gap, touchpad_samples,
+    pooled_latency, scroll_frames, scanout_stats, terminal_counters, timing_gap, touchpad_samples,
 )
 
 
@@ -52,6 +52,20 @@ class ScrollFramesTest(unittest.TestCase):
             "BCON_DRM_FLIP 0 5011 210\nBCON_FRAME_US 210\n", 200, 210)
         self.assertEqual(flips, [200, 210])
         self.assertEqual([event["kms_us"] for event in events], [5010, 5011])
+
+    def test_scanout_uses_refresh_counts_not_number_of_presentations(self):
+        # Three flips over 30 refresh cycles, including sequence wrap.
+        events = [{"sequence": seq, "kms_us": t, "dispatch_us": t + delay}
+                  for seq, t, delay in [(0xfffffff6, 100, 0), (0, 166767, 40000), (20, 500100, 1)]]
+        self.assertEqual(scanout_stats(events), {"scroll_scanout_hz": 60, "scroll_flip_p95_ms": 333.333})
+        self.assertNotIn("scroll_scanout_hz", scanout_stats(events[:2]))
+        for seq in (0, 19):
+            events[0]["sequence"] = seq
+            self.assertEqual(scanout_stats(events), {"scroll_flip_p95_ms": 333.333})
+        events[1]["kms_us"] = 1
+        self.assertEqual(scanout_stats(events), {})
+        self.assertEqual(scanout_stats([]), {})
+
 
 
 class KeyStagesTest(unittest.TestCase):
