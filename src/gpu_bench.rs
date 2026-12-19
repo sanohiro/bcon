@@ -170,6 +170,80 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         gray_renderer.destroy(&gl);
         let (mut atlas, mut tr) = check_upload(LcdMode::LcdHorizontal)?;
 
+        // Include run construction and packing in both measurements.
+        // Force the candidate on other drivers to recheck the default.
+        tr.enable_background_benchmark();
+        let pixels = || {
+            let mut data = vec![0; (W * H * 4) as usize];
+            gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut data));
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            data
+        };
+        for run in [128, 8, 2, 1] {
+            let mut reference = None;
+            for mode in ["quads", "adaptive"] {
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                let mut samples = Vec::new();
+                for frame in 0..120 {
+                    let start = Instant::now();
+                    tr.begin();
+                    for y in 0..32 {
+                        for x in (0..128).step_by(run) {
+                            let on = (y + x / run + frame) % 2 == 0;
+                            let color = if on { [0.25, 0.71, 0.123, 1.] } else { [0.2, 0.4, 0.6, 1.] };
+                            tr.push_rect((x * 8) as f32, (y * 24) as f32, (run * 8) as f32,
+                                24., color, &atlas);
+                        }
+                    }
+                    if mode == "adaptive" {
+                        let copied = tr.draw_dense_background(&gl, None, H, (128, 32), [0., 0., 8., 24.]);
+                        assert_eq!(copied, run <= 2);
+                    }
+                    tr.flush(&gl, &atlas, W, H);
+                    gl.finish();
+                    if frame >= 20 { samples.push(start.elapsed()); }
+                }
+                samples.sort();
+                eprintln!("bg run={run} {mode} p50 {:?} p95 {:?}", samples[49], samples[94]);
+                let data = pixels();
+                if let Some(expected) = reference {
+                    assert!(data == expected, "background mismatch for run length {run}");
+                }
+                reference = Some(data);
+            }
+        }
+
+        // Nonzero margins, an incomplete grid and the retained read target.
+        let target = crate::gpu::Fbo::new(&gl, W, H)?;
+        let mut reference = None;
+        for adaptive in [false, true] {
+            target.clear(&gl, 0., 0., 0., 1.);
+            tr.begin();
+            for y in 0..30 {
+                for x in 0..120 {
+                    let color = [x as f32 / 255., y as f32 / 255., 1., 1.];
+                    tr.push_rect(8. + (x * 8) as f32, 11. + (y * 24) as f32, 8., 24., color, &atlas);
+                }
+            }
+            if adaptive {
+                let geometry = [8., 11., 8., 24.];
+                for grid in [(121, 30), (120, 31)] {
+                    assert!(!tr.draw_dense_background(&gl, Some(&target), H, grid, geometry));
+                }
+                assert!(tr.draw_dense_background(&gl, Some(&target), H, (120, 30), geometry));
+            }
+            tr.push_text("overlay", 18., 42., [1.; 4], &atlas);
+            tr.flush(&gl, &atlas, W, H);
+            let data = pixels();
+            if let Some(expected) = reference {
+                assert!(data == expected, "retained background with text differs");
+            }
+            reference = Some(data);
+        }
+        crate::gpu::Fbo::unbind(&gl);
+        target.destroy(&gl);
+
         for rows in [1, 36] {
             let mut samples = Vec::new();
             for frame in 0..220 {

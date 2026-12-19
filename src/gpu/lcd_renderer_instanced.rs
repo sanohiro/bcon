@@ -304,6 +304,9 @@ pub struct LcdTextRendererInstanced {
     buffers: Vec<InstanceBuffer>,
     next_buffer: Cell<usize>,
     instances: Vec<Instance>,
+    background_pixels: Vec<[u8; 4]>,
+    background_copy: Option<(glow::Texture, glow::Framebuffer)>,
+    copy_disabled: bool,
     default_bg: [f32; 3],
     subpixel_bgr: bool,
     gamma: f32,
@@ -320,8 +323,8 @@ impl LcdTextRendererInstanced {
         // being consumed by the host, even across glFinish. Rotate distinct
         // names per batch. Storage is allocated only as each slot is used.
         // SAFETY: the renderer's GL context is current during setup.
-        let virgl = unsafe { gl.get_parameter_string(glow::RENDERER) }.starts_with("virgl");
-        let count = if virgl { 16 } else { 1 };
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        let count = if renderer.starts_with("virgl") { 16 } else { 1 };
         let mut buffers = Vec::with_capacity(count);
         for _ in 0..count {
             let buffer = Self::instance_buffer(gl).inspect_err(|_| {
@@ -337,6 +340,10 @@ impl LcdTextRendererInstanced {
             buffers,
             next_buffer: Cell::new(0),
             instances: Vec::new(),
+            background_pixels: Vec::new(),
+            background_copy: None,
+            // Only llvmpipe showed a consistent win over instancing.
+            copy_disabled: !renderer.starts_with("llvmpipe"),
             default_bg: [0.0, 0.0, 0.0],
             subpixel_bgr: false,
             gamma: LCD_DEFAULT_GAMMA,
@@ -761,6 +768,94 @@ impl LcdTextRendererInstanced {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_background_benchmark(&mut self) {
+        self.copy_disabled = false;
+    }
+
+    /// Replace a dense, opaque background pass with one texel per cell.
+    /// Keep the original instances until the copy succeeds. Missing cells
+    /// (plain rows, transitions), fractional boundaries and overlays need
+    /// the ordinary draw order.
+    pub fn draw_dense_background(&mut self, gl: &glow::Context, target: Option<&super::Fbo>,
+        height: u32, (cols, rows): (usize, usize), [left, top, cw, ch]: [f32; 4]) -> bool
+    {
+        if self.copy_disabled || self.instances.len() < 2048 || self.instances.len() * 2 < cols * rows
+            || self.rotation != 0 || self.contrast < 1.
+            || cols > 2048 || rows > 2048 || cw < 1. || ch < 1.
+            || [left, top, cw, ch].iter().any(|x| x.fract() != 0.)
+        {
+            return false;
+        }
+        let pixels = &mut self.background_pixels;
+        pixels.clear();
+        pixels.reserve(cols * rows);
+        let mut x = left;
+        let mut y = top;
+        let right = left + cols as f32 * cw;
+        for instance in &self.instances {
+            let [px, py, width, h] = instance.rect;
+            if px != x || py != y || h != ch || instance.fg[3] != 1.
+                || width <= 0. || x + width > right || instance.atlas != [1, 1, 0, 0]
+            {
+                return false;
+            }
+            let count = if width == cw { 1 } else { (width / cw) as usize };
+            if width != count as f32 * cw { return false; }
+            // Avoid ambiguous rounding on half-byte boundaries in
+            // the text shader's sRGB round trip.
+            let scaled = instance.fg.map(|v| v * 255.);
+            let color = scaled.map(|v| (v + 0.5) as u8);
+            if (0..3).any(|i| (scaled[i] - color[i] as f32).abs() > 0.49) {
+                return false;
+            }
+            pixels.resize(pixels.len() + count, color);
+            x += width;
+            if x == right {
+                x = left;
+                y += ch;
+            }
+        }
+        if pixels.len() != cols * rows { return false; }
+
+        // SAFETY: the current context owns both objects. The validated
+        // grid supplies exactly w*h RGBA8 texels. Restore the read target
+        // before handing back control to the text and image passes.
+        unsafe {
+            let (texture, framebuffer) = match self.background_copy {
+                Some(pair) => pair,
+                None => {
+                    self.copy_disabled = true;
+                    let Ok(texture) = gl.create_texture() else { return false };
+                    let Ok(framebuffer) = gl.create_framebuffer() else {
+                        gl.delete_texture(texture);
+                        return false;
+                    };
+                    self.copy_disabled = false;
+                    self.background_copy = Some((texture, framebuffer));
+                    (texture, framebuffer)
+                }
+            };
+            let (w, h) = (cols as i32, rows as i32);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0,
+                glow::RGBA, glow::UNSIGNED_BYTE, Some(bytemuck_cast_slice(pixels)));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D, Some(texture), 0);
+            // CPU rows start at the top. Reverse Y during nearest expansion.
+            let y = height as i32 - top as i32;
+            gl.blit_framebuffer(0, 0, w, h, left as i32, y, right as i32, y - h * ch as i32,
+                glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            if let Some(fbo) = target { fbo.bind(gl); } else { super::Fbo::unbind(gl); }
+            self.copy_disabled = gl.get_error() != glow::NO_ERROR;
+        }
+        if self.copy_disabled { return false; }
+        self.instances.clear();
+        true
+    }
+
     pub fn flush_over_video(&self, gl: &glow::Context, atlas: &LcdGlyphAtlas, width: u32, height: u32) {
         if self.instances.is_empty() { return; }
         self.shader.bind(gl);
@@ -861,6 +956,12 @@ impl LcdTextRendererInstanced {
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
+        if let Some((texture, framebuffer)) = self.background_copy {
+            unsafe {
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(texture);
+            }
+        }
         Self::destroy_buffers(gl, &self.buffers);
         self.shader.destroy(gl);
     }

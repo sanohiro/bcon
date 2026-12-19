@@ -1727,6 +1727,20 @@ impl Grid {
         self.pending_scroll = None;
     }
 
+    /// One scissor can cover the edit only if there are no holes. In
+    /// particular, a clean image between dirty rows must never be erased.
+    pub fn cursor_edit_band(&self) -> Option<(usize, usize)> {
+        if self.all_dirty || !self.is_row_dirty(self.cursor_row) { return None; }
+        let mut rows = self.dirty_row_indices();
+        let first = rows.next()?;
+        let mut end = first + 1;
+        for row in rows {
+            if row != end { return None; }
+            end += 1;
+        }
+        Some((first, end))
+    }
+
     /// Get iterator of dirty row indices
     pub fn dirty_row_indices(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.rows).filter(move |&row| self.is_row_dirty(row))
@@ -4802,6 +4816,22 @@ mod tests {
             }
             buf[offset] = b'x';
         }
+    }
+
+    #[test]
+    fn edit_band_requires_contiguous_damage_including_the_cursor() {
+        let mut g = Grid::new(80, 24);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.clear_dirty();
+        g.cursor_row = 21;
+        g.mark_dirty(20);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.mark_dirty(21);
+        assert_eq!(g.cursor_edit_band(), Some((20, 22)));
+        g.mark_dirty(23);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.mark_dirty(22);
+        assert_eq!(g.cursor_edit_band(), Some((20, 24)));
     }
 
     #[test]

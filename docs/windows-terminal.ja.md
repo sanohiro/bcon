@@ -6,7 +6,7 @@
 
 下表は調査時点の優先順位。7 項目をその後実装・試験した。検索は影響を受けた論理行以降を失効させ、次の移動時に再検索する。履歴と通常行で字形キャッシュを共有し、キー割り当ての構築を一本化した。Kitty の代替キーと [OSC 133 の出力コピー](configuration.ja.md#直前のコマンド出力をコピーする) も追加。部分描画は試験で全面描画と一致したため消去範囲を広げていない。350 分割のテストに応答列も加え、問い合わせだけで描画を要求しないことを別に検証した。
 
-[GPU の追加比較](performance.md#windows-terminal-rendering-experiments) では、背景テクスチャは密な色の変更で有望だった。画像と重ならない行の保持描画は両ドライバで改善した。アトラスの一律拡大は見送る。いずれも実験で、製品の描画経路は切り替えていない。
+[GPU の追加比較](performance.md#windows-terminal-rendering-experiments)を経て、静止画像と重ならない連続行の部分描画と、llvmpipe で色が細かく変わる全画面の背景コピーを[実装した](performance.md#dense-backgrounds-and-multiline-preview-edits)。アトラスの一律拡大は見送った。
 
 ## 調査時の優先順位
 
@@ -20,7 +20,7 @@
 | 6 | VT の読み取り境界と副作用をまとめて試験する | 350 通りの二分で比較対象は一致。応答・提示回数は独立に検証する必要あり | 同じ出力なら返答のバイト列と順序も一致し、照会だけの描画はゼロ |
 | 7 | OSC 133 から出力範囲を選択する | 既存のプロンプト移動を発展させられる | 同じ行のコマンド、折り返し、履歴欠落でも余計な部分をコピーしない |
 
-GPU はまずアトラス満杯、画像混在時の再描画面積、背景の描画命令数を測る。常設キャッシュや描画スレッドを増やす判断は保留する。過去の bcon の計測で逆効果だった案は後述する。
+GPU についてはアトラス容量、静止画像を含む画面の再描画時間、背景の描画時間を計測した。常設キャッシュや描画スレッドを増やす判断は保留する。過去の bcon の計測で逆効果だった案は後述する。
 
 ### 対象と確度
 
@@ -82,7 +82,7 @@ WT は整形済みの行の参照をスクロール量に合わせて並べ替�
 |---|---|---|
 | 設定更新 | 世代番号で変更を検知し、フォントと描画先の変更を処理。[W・generational.h L8–51](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/inc/til/generational.h#L8-L51) [W・AtlasEngine.cpp L703–782](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/AtlasEngine.cpp#L703-L782) | 画像の revision や有効な FBO の識別を活用する。フォント変更、色変更、選択だけの変更を同じ失効範囲にしない |
 | スクロール | 行参照を移し、3 面の色データは移動前に比較して異なる場合だけコピーと世代更新。[W・AtlasEngine.cpp L162–229](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/AtlasEngine.cpp#L162-L229) | bcon は FBO の行コピー、カラー記号の再描画、dirty が多い場合の打ち切りを実装済み。全行の比較を追加する帯域コストにも注意。[B・grid.rs L1678–1705](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/terminal/grid.rs#L1678-L1705) [B・fbo.rs L212–229](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/gpu/fbo.rs#L212-L229) |
-| 背景 | セル単位の色テクスチャを変更世代だけ転送し、画面大の矩形で引く。変更時は行ピッチを考慮して面を転送。[W・BackendD3D.cpp L1072–1107](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD3D.cpp#L1072-L1107) [W・shader_ps.hlsl L20–51](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/shader_ps.hlsl#L20-L51) | 単色や疎な変更では既存の背景矩形が有利になり得る。密な色付き TUI だけで試す。画像下の透過と選択の合成も必要。[B・main.rs L5890–6007](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/main.rs#L5890-L6007) |
+| 背景 | セル単位の色テクスチャを変更世代だけ転送し、画面大の矩形で引く。変更時は行ピッチを考慮して面を転送。[W・BackendD3D.cpp L1072–1107](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD3D.cpp#L1072-L1107) [W・shader_ps.hlsl L20–51](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/shader_ps.hlsl#L20-L51) | 単色や疎な変更では既存の背景矩形が有利になり得る。llvmpipe の密な色付き画面に限定して採用。画像や選択がある場合は矩形で描く。[B・main.rs L5890–6007](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/main.rs#L5890-L6007) |
 | バッチ | 小さい整数の位置・サイズ・UV・色を持つインスタンスを WRITE_DISCARD で送り、索引付きでまとめて描く。[W・BackendD3D.h L86–103](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD3D.h#L86-L103) [W・BackendD3D.cpp L958–1057](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD3D.cpp#L958-L1057) | bcon は小数座標、線形色、背景、LCD 混合率を保持。半テクセル UV 圧縮は採用済み。後述の実測から追加の一律圧縮は見送り。[B・lcd_renderer_instanced.rs L810–859](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/gpu/lcd_renderer_instanced.rs#L810-L859) |
 | 文字品質 | グレースケール、ClearType、色付き、内蔵文字や装飾を分岐。前景の明るさ、コントラスト、ガンマ、色ごとの混合重みを使う。[W・shader_ps.hlsl L31–188](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/shader_ps.hlsl#L31-L188) | GLES の LCD 混合は背景も必要。明暗両方、RGB/BGR、回転、灰色、画像上で比較する。DirectWrite 用係数は持ち込まない。[B・lcd_renderer_instanced.rs L66–162](https://github.com/sanohiro/bcon/blob/ebd7d4cdb8eaaf058dd7b78dbb84aa526240767d/src/gpu/lcd_renderer_instanced.rs#L66-L162) |
 | 内蔵字形 | 罫線等を専用生成し、D2D にも専用経路がある。[W・BackendD3D.cpp L1582–1648](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD3D.cpp#L1582-L1648) [W・BackendD2D.cpp L346–388](https://github.com/microsoft/terminal/blob/78f1c0da18efc3c958f8ad6845db5913bb6751a3/src/renderer/atlas/BackendD2D.cpp#L346-L388) | bcon の罫線、点字、Powerline、アイコンは欠けや継ぎ目が出る字だけ対象。太さ、セル間隙、小数座標を比較する |
@@ -99,9 +99,9 @@ bcon の LCD は論理 2048²、GPU 側は必要な高さまで拡張する。�
 2. 要求数、固有グリフ数、使用面積、収納失敗、再利用、同じ字の再生成、転送量、未描画の数を LCD と絵文字別に取る。欠字・フォールバック失敗と収納失敗を区別する。
 3. 実害がある場合は、現行、上限付きの追加ページ、バッチ途中の描画確定を比較する。途中確定には古い UV の参照が残らないこと、背景・選択・画像の描画順、保持 FBO、別ペインへの影響の検証が必要。メモリを一律に倍増させない。
 
-### 背景テクスチャを試すなら
+### 背景テクスチャの適用条件
 
-例えば 240×70 セルの RGBA8 は 67,200 バイト。56 バイトの矩形インスタンスなら 1,200 個分の転送量に相当する。これは単純なデータ量の比較。実際には行内の背景結合、部分更新、シェーダの読み出し、描くピクセル数、LCD 側が必要とする背景色もある。矩形数だけで切り替えない。単色のシェル、色付きのエディタ、交互色の全面更新、選択だけ、静止画像上の透過を用意する。既存の描画命令数と背景作成時間が小さければ終了する。
+240×70 セルの RGBA8 は 67,200 バイトで、56 バイトの矩形インスタンス 1,200 個分に相当する。実装では行内の同色を結合した後も矩形が 2,048 個以上あり、かつセル数の半分以上ある場合に限り、全セルを不透明な色で埋められるか確認する。llvmpipe ではセルごとの色を最近傍補間で拡大する。D3D12 では変換と転送を含めると安定した短縮が見られなかった。部分更新、分割、回転、画像、選択、波線の下線、Powerline の切れ目などがある画面では従来の描画順を保つ。
 
 ### 既存実験を踏まえた見送り
 

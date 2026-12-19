@@ -429,10 +429,11 @@ the adjacent rows after direct back buffer reuse.
 Run `tests/automation/qemu/test rows` for the release timing benchmark,
 or append paths to multiple bcon binaries in the desired order. Each
 binary gets its own disposable guest. The worker reads 80 keys per case
-and waits for the controller to capture the final display. The ten cases
+and waits for the controller to capture the final display. The twelve cases
 cover a line edit, a distant status update, one- and four-line scrolls,
-edits below a Kitty preview, edits in its rows, edits below two previews
-and deletion of both images, followed by plain and styled sparse prompts.
+edits below a Kitty preview, edits in its rows, one- and three-line edits below two
+previews, deletion of both images, a full grid of alternating backgrounds,
+and plain and styled sparse prompts.
 Color probes check both previews and the cleared regions after deletion.
 Inspect the first preview sample as well as the steady-state percentiles.
 

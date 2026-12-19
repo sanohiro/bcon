@@ -1564,7 +1564,7 @@ fn selection_and_titles_use_visible_columns() {
     assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
 }
 
-/// Consecutive successful swaps with the same scene and edit row.
+/// Consecutive successful swaps with the same scene and edit band.
 /// A buffer of age N contains that scene only after N matching swaps.
 struct EditHistory<K> {
     key: K,
@@ -5546,7 +5546,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         || (grid.is_all_dirty() && (scrolled == 0 || scrolled > grid.rows() as u64 / 4))
                         || grid.is_sparse_screen())
                     && !grid.has_color_symbols()));
-        // Reuse the actual back buffer only while a single edit row
+        // Reuse the actual back buffer only while a contiguous edit band
         // (including its cursor) is the sole changing part of the scene.
         // Every buffer in the age interval must have this same signature.
         let text_only = grid.image_placements.is_empty();
@@ -5557,31 +5557,34 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
             && preedit.is_empty() && candidate_state.is_none() && term.active_progress.is_none()
             && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
-            && grid.dirty_row_indices().eq([grid.cursor_row])
         {
-            // A failed image isolation check must break the history. Only
-            // a genuinely empty placement list identifies a text-only scene.
-            let images = term.isolated_images(cell_w, cell_h);
-            (text_only || images.is_some()).then(|| {
-                let key = (owner, images, grid.cursor_row, canvas_bg, margin_x, margin_y, cell_w, cell_h);
-                EditHistory::next(prior_edit, key, egl_context.buffer_age())
+            grid.cursor_edit_band().and_then(|band| {
+                // Sparse text still uses the single-row path. With previews,
+                // isolation checks every dirty row plus the guard on each side.
+                if text_only && band.1 - band.0 != 1 { return None; }
+                let images = if text_only { None } else { Some(term.isolated_images(cell_w, cell_h)?) };
+                let key = (owner, images, band, canvas_bg, margin_x, margin_y, cell_w, cell_h);
+                let (history, reuse) = EditHistory::next(prior_edit, key, egl_context.buffer_age());
+                Some((history, reuse.then_some(band)))
             })
         } else { None };
-        let reuse_row = matches!(edit, Some((_, true)));
+        let edit_band = edit.as_ref().and_then(|(_, band)| *band);
+        let reuse_edit = edit_band.is_some();
+        // Keep the existing narrow scissor for one-line preview edits.
+        let single_preview_row = !text_only && edit_band.is_some_and(|(first, end)| end == first + 1);
         let mut retained = if direct_frame {
             gpu::Fbo::unbind(gl);
             unsafe {
                 gl.viewport(0, 0, display_config.width as i32, display_config.height as i32);
                 gl.clear_color(canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
-                if reuse_row {
-                    let top = (margin_y + grid.cursor_row as f32 * cell_h) as i32;
+                if let Some((first, end)) = edit_band {
+                    let top = (margin_y + first as f32 * cell_h) as i32;
+                    let bottom = (margin_y + end as f32 * cell_h) as i32;
                     gl.enable(glow::SCISSOR_TEST);
-                    // Replay the whole sparse text scene through a guard row
-                    // on either side so tall accents and adjacent ink survive.
-                    // A preview is only known to be clear of the edit row.
-                    let guard = if text_only { cell_h as i32 } else { 0 };
-                    gl.scissor(0, display_config.height as i32 - top - cell_h as i32 - guard,
-                        display_config.width as i32, cell_h as i32 + 2 * guard);
+                    // Include a guard row at both edges for overhanging ink.
+                    let guard = if single_preview_row { 0 } else { cell_h as i32 };
+                    gl.scissor(0, display_config.height as i32 - bottom - guard,
+                        display_config.width as i32, bottom - top + 2 * guard);
                 }
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
@@ -5778,8 +5781,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let view_top = margin_y;
         let margin_y = view_top - shift;
         let view_rows = grid.rows() + usize::from(shift > 0.0);
-        let partial_render = (reuse_row && !text_only)
+        let partial_render = (reuse_edit && !text_only)
             || (shift == 0.0 && !full_clear && !grid.is_all_dirty() && !images_in_view);
+        // Replay neighbours of both guard rows as well. The scissor
+        // clips their ink and leaves all isolated image pixels untouched.
+        let repaint_row = |row| match edit_band {
+            Some(_) if single_preview_row => grid.is_row_dirty(row),
+            Some((first, end)) => text_only || (first.saturating_sub(2)..end + 2).contains(&row),
+            None => !partial_render || grid.is_row_dirty(row),
+        };
         // A virtual placement can outlive the last placeholder on screen.
         // Full pane draws rebuild visibility while emitting the actual tiles.
         if !partial_render {
@@ -5900,12 +5910,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Reuse the background pass to gate glyph splitting on rows with
         // actual color changes, including ANSI colors and inverse video.
+        // The wave pass normally precedes the background batch. Preserve
+        // that order when any cell uses a curly underline.
+        let mut has_curly = false;
         mixed_bg_rows.clear();
         mixed_bg_rows.resize(view_rows, false);
         // Combine consecutive cells with same background into single rectangles
         for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
-            if partial_render && !grid.is_row_dirty(row) {
+            if !repaint_row(row) {
                 continue;
             }
             let y = margin_y + row as f32 * cell_h;
@@ -5928,6 +5941,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if cell.width == 0 {
                     continue;
                 }
+
+                has_curly |= cell.underline_style == terminal::grid::UnderlineStyle::Curly;
 
                 // Check if this cell contains a transition character (Powerline, rounded corners, etc.)
                 // These characters have transparent/curved regions where rectangular backgrounds
@@ -6042,12 +6057,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        if !partial_render && !multi_pane && shift == 0. && !images_in_view && !has_curly
+            && promoted.is_none() && term.selection.is_none()
+        {
+            text_renderer.draw_dense_background(gl, retained.as_deref(), screen_h,
+                (grid.cols(), view_rows), [margin_x, margin_y, cell_w, cell_h]);
+        }
+
         // === Pass 1.6: Search match highlight (one rect per match) ===
         // Only show search highlights on the active pane
         if is_active && term.search.is_some() {
             let current_match = term.current_search_match();
             for row in 0..view_rows {
-                if partial_render && !grid.is_row_dirty(row) { continue; }
+                if !repaint_row(row) { continue; }
                 let matches = term.get_search_matches_for_display_row(row);
                 for (start_col, end_col, match_idx) in matches {
                     let clamped_end = end_col.min(grid.cols());
@@ -6101,7 +6123,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
-            if partial_render && !grid.is_row_dirty(row) {
+            if !repaint_row(row) {
                 continue;
             }
 
@@ -7219,7 +7241,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let by_z = term.placements_by_z();
         image_renderer.begin();
         for placement in by_z.clone() {
-            if reuse_row || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
+            if reuse_edit || promoted.is_some() || placement.is_virtual || placement.z >= 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -7245,9 +7267,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_row && shift == 0.0 { clip_view(); }
+        if !reuse_edit && shift == 0.0 { clip_view(); }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_row && shift == 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_edit && shift == 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
@@ -7271,7 +7293,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
         }
         for placement in by_z {
-            if reuse_row || promoted.is_some() || placement.is_virtual || placement.z < 0 {
+            if reuse_edit || promoted.is_some() || placement.is_virtual || placement.z < 0 {
                 continue;
             }
             if term.images.get(placement.id).is_none() {
@@ -7297,13 +7319,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_row && shift == 0.0 { clip_view(); }
+        if !reuse_edit && shift == 0.0 { clip_view(); }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_edit { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
-        if reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if reuse_edit { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // Clear dirty flags for all panes after rendering
         {

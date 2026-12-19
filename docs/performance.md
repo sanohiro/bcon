@@ -5405,3 +5405,65 @@ hold. Counts depend on the font and packing order. They do not establish
 a missing glyph on a typical screen. Keep the current size and measure
 a real repeated overflow before introducing extra pages or intermediate
 draws. The texture and image prototypes were confined to the experiment.
+
+### Dense backgrounds and multiline preview edits
+
+2026-12-19. Two changes from the experiments above are now in the renderer.
+
+* With stationary images, EGL buffer reuse accepts consecutive dirty
+  rows that include the cursor. A gap could hide an image, so it ends
+  reuse. The edit range, placement order, revisions and geometry must
+  match throughout the buffer age interval. A one-row guard on either
+  side must also be free of images. Multiline edits redraw both guards
+  and replay ink from their neighbours under a scissor. Single-line
+  preview edits retain the original one-row scissor.
+* On llvmpipe a full opaque grid can use one RGBA8 texel per cell and
+  a nearest-neighbour framebuffer blit. The threshold is 2,048 merged
+  rectangles and at least half as many rectangles as cells. The
+  original rectangle batch remains available until the copy succeeds.
+  Incomplete coverage, fractional geometry, rotation, low contrast,
+  curly underlines, selection, split views, images and partial updates
+  use the normal text path. The extra texture and framebuffer are allocated on demand.
+  The glyph atlas size is unchanged.
+
+Run `cargo test --release --locked --bin bcon bench_gpu_text -- --ignored --nocapture`
+with `GALLIUM_DRIVER=llvmpipe` or `GALLIUM_DRIVER=d3d12`. The benchmark
+enables the candidate on both drivers. It includes constructing the
+rectangle batch, validating geometry, packing colors, upload and
+`glFinish`. The 32- and 512-rectangle cases exercise the ordinary
+path. The test compares full RGBA readbacks and checks incomplete grids,
+nonzero margins and a retained target with text over the background.
+
+One release run on the same WSL drivers as above gave these p50 / p95
+times in microseconds for the background alone. The tests overlapped
+guest automation. The D3D12 median increased at 2,048 runs and decreased
+slightly at 4,096, so the production switch stays off on that driver.
+
+| Renderer | Merged rectangles | Instanced | Adaptive |
+|---|---:|---:|---:|
+| llvmpipe | 512 | 1988 / 2350 | 1981 / 2228 |
+| llvmpipe | 2048 | 2867 / 3181 | 1068 / 1220 |
+| llvmpipe | 4096 | 3982 / 4295 | 1065 / 1211 |
+| D3D12 | 512 | 344 / 396 | 351 / 410 |
+| D3D12 | 2048 | 356 / 442 | 390 / 449 |
+| D3D12 | 4096 | 413 / 495 | 397 / 452 |
+
+The extended `tests/automation/qemu/test rows` ran 80 keys per case on
+1024×768 KVM guests with llvmpipe. All 12 final screenshots matched
+571c38d pixel for pixel. The two new cases recorded all 80 timings in
+each build. Times are guest key-to-flip p50 / p95 in milliseconds.
+
+| Scene | 571c38d | Updated |
+|---|---:|---:|
+| Three adjacent rows below two Kitty previews | 7.49 / 8.79 | 2.32 / 3.29 |
+| Full grid of alternating ANSI backgrounds | 8.04 / 9.10 | 4.30 / 5.39 |
+| One row below two previews | 2.09 / 2.44 | 1.62 / 2.30 |
+| Edit overlapping a preview | 7.70 / 9.12 | 6.78 / 7.35 |
+| After deletion | 2.29 / 2.81 | 2.00 / 3.20 |
+
+These single runs overlapped the guest suite and the control also
+overlapped a release build. Even unchanged paths varied, including a
+higher p95 after deletion. Treat the magnitudes as estimates. In the
+two new cases guest process CPU time over 80 keys fell from 1,670 to
+390 ms and from 1,690 to 680 ms respectively. Physical display latency
+and the frequency of dense grids in everyday workloads remain unmeasured.
