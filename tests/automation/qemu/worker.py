@@ -545,7 +545,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033_Ga=d,d=I,i=48,q=2;\033\\\033[?25h")
     if case == "sixel" and check_removal:
         # A transmit-only Kitty command must leave the Sixel pixels intact.
-        display("\033_Ga=t,i=4294967295,f=24,s=1,v=1,q=2;AAD/\033\\\033[5;1Hretained")
+        display("\033_Ga=t,i=4294967295,f=24,s=1,v=1,q=2;AAD/\033\\"
+                "\033_Ga=d,d=A,q=2;\033\\\033[5;1Hretained")
         input()
         display("\033_Ga=d,d=I,i=4294967295,q=2;\033\\")
         display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"

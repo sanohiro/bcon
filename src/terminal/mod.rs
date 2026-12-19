@@ -2240,6 +2240,14 @@ impl Terminal {
             self.grid.image_placements.len()
         );
 
+        // A Sixel or an anonymous Kitty frame has no client-visible ID.
+        // An explicit transmission may claim that number, other operations
+        // must behave as if the ID were absent.
+        if !creates && action != KittyAction::Delete && self.images.unnamed.contains(&id) {
+            self.maybe_send_kitty_response(client_requested_response, quiet, reply, Err("ENOENT:image not found"));
+            return;
+        }
+
         match action {
             KittyAction::Delete => {
                 let before = self.grid.image_placements.len();
@@ -2255,11 +2263,11 @@ impl Terminal {
                 }
                 match target {
                     'a' | 'A' => {
-                        self.grid.image_placements.retain(|p| p.is_virtual);
+                        self.grid.image_placements.retain(|p| p.is_sixel || p.is_virtual);
                     }
                     'i' | 'I' | 'n' | 'N' => {
                         self.grid.image_placements.retain(|p| {
-                            p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
+                            !p.named || p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
                         });
                         if free_data && !self.grid.references_image(id) {
                             self.images.remove(id);
@@ -2272,7 +2280,7 @@ impl Terminal {
                         let col = self.grid.cursor_col;
                         self.grid.image_placements.retain(|p| {
                             let abs_row = placement_row(p, screen_row, sb);
-                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                            p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
                     }
@@ -2283,7 +2291,7 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
                             let abs_row = placement_row(p, screen_row, sb);
-                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                            p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
                     }
@@ -2291,7 +2299,7 @@ impl Terminal {
                         // Delete at column (no row conversion needed)
                         let col = params.x.saturating_sub(1) as usize;
                         self.grid.image_placements.retain(|p| {
-                            p.is_virtual || !(col >= p.col && col < p.col + p.width_cells)
+                            p.is_sixel || p.is_virtual || !(col >= p.col && col < p.col + p.width_cells)
                         });
                     }
                     'y' | 'Y' => {
@@ -2300,13 +2308,13 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
                             let abs_row = placement_row(p, screen_row, sb);
-                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
+                            p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                         });
                     }
                     'z' | 'Z' => {
                         // Delete by z-index
                         let z = params.z_index;
-                        self.grid.image_placements.retain(|p| p.is_virtual || p.z != z);
+                        self.grid.image_placements.retain(|p| p.is_sixel || p.is_virtual || p.z != z);
                     }
                     'q' | 'Q' => {
                         // Delete at specific cell + z-index
@@ -2316,7 +2324,7 @@ impl Terminal {
                         let z = params.z_index;
                         self.grid.image_placements.retain(|p| {
                             let abs_row = placement_row(p, screen_row, sb);
-                            p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                            p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells
                               && p.z == z)
                         });
@@ -2326,7 +2334,7 @@ impl Terminal {
                         let min_id = params.x;
                         let max_id = params.y;
                         self.grid.image_placements.retain(|p| {
-                            !(p.id >= min_id && p.id <= max_id)
+                            !p.named || !(min_id..=max_id).contains(&p.id)
                         });
                         if free_data {
                             let ids_to_remove: Vec<_> = self
@@ -2343,7 +2351,7 @@ impl Terminal {
                         }
                     }
                     'f' | 'F' => {
-                        if params.id != 0 || number != 0 {
+                        if (params.id != 0 || number != 0) && !self.images.unnamed.contains(&id) {
                             self.delete_kitty_frame(id, params.frame_number, free_data);
                         }
                     }
@@ -7571,6 +7579,28 @@ mod review_regression_tests {
                 assert!(t.images.contains(moved));
             }
         }
+    }
+
+    #[test]
+    fn kitty_commands_cannot_address_or_delete_sixel_pixels() {
+        let mut t = term(8, 4, SIXEL);
+        let id = t.grid.image_placements[0].id;
+        feed(&mut t, b"\x1b[H");
+        t.grid.output_changed = false;
+        for target in ["a", "A", "C", "P,x=1,y=1", "X,x=1", "Y,y=1", "Z,z=0", "Q,x=1,y=1",
+                       "R,x=1,y=4294967295", "I,i=4294967295", "F,i=4294967295"] {
+            feed(&mut t, format!("\x1b_Ga=d,d={target};\x1b\\").as_bytes());
+            assert_eq!(t.grid.image_placements.len(), 1, "{target}");
+            assert!(t.images.contains(id));
+            assert!(!t.grid.output_changed, "{target}");
+        }
+        feed(&mut t, format!("\x1b_Ga=p,i={id};\x1b\\").as_bytes());
+        assert!(replies(&t)[0].contains("ENOENT"));
+        assert_eq!(t.grid.image_placements.len(), 1);
+        feed(&mut t, KITTY_ID_5);
+        feed(&mut t, b"\x1b_Ga=d,d=A;\x1b\\");
+        assert!(!t.images.contains(5));
+        assert!(t.images.contains(id));
     }
 
     #[test]

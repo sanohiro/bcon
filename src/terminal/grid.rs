@@ -4303,7 +4303,7 @@ impl Grid {
     /// supported as parents.
     pub fn find_parent(&self, id: u32, placement_id: u32) -> Option<&ImagePlacement> {
         self.image_placements.iter().find(|p| {
-            p.id == id && !p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
+            p.named && p.id == id && !p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
         })
     }
 
