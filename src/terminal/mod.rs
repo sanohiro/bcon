@@ -6424,6 +6424,29 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn literal_directory_reports_do_not_notify_or_redraw() {
+        let mut t = term(16, 4, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]7;/tmp/a%20b;");
+        feed(&mut t, "日本\x07".as_bytes());
+        assert_eq!(t.current_directory.as_deref(), Some("/tmp/a%20b;日本"));
+        feed(&mut t, b"\x1b]9;9;\"C:\\My Files;a%20b\"\x1b\\");
+        assert_eq!(t.current_directory.as_deref(), Some("C:\\My Files;a%20b"));
+        feed(&mut t, b"\x1b]9;9;relative\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("C:\\My Files;a%20b"));
+        feed(&mut t, b"\x1b]9;9;\x07");
+        assert!(t.current_directory.is_none());
+        feed(&mut t, b"\x1b]7;file:///my%20dir\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/my dir"));
+        feed(&mut t, b"\x1b]7;\x07");
+        assert!(t.current_directory.is_none());
+        assert!(!t.grid.output_changed);
+        assert!(t.notifications.is_empty());
+        feed(&mut t, b"\x1b]9;9\x07");
+        assert_eq!(t.notifications.back().unwrap().title, "9");
+    }
+
+    #[test]
     fn reported_directory_is_passive_and_never_injects_control_bytes() {
         let mut t = term(16, 4, b"");
         t.grid.output_changed = false;

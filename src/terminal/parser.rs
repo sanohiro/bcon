@@ -1298,15 +1298,22 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 7 (current directory): `7 ; file://hostname/path`, the path
-    /// percent-encoded.
+    /// Only file URLs use percent encoding. Shells also send literal paths.
     fn handle_osc_7(&mut self, params: &[&[u8]]) {
         let uri = osc_rest(params, 1);
-        let Some(rest) = uri.strip_prefix(b"file://") else {
-            return;
-        };
-        if let Some(pos) = rest.iter().position(|&b| b == b'/') {
-            self.report_directory(&percent_decode(&rest[pos..]));
+        if let Some(rest) = uri.strip_prefix(b"file://") {
+            if let Some(pos) = rest.iter().position(|&b| b == b'/') {
+                self.report_directory(&percent_decode(&rest[pos..]));
+            }
+        } else {
+            self.report_absolute_directory(&uri);
+        }
+    }
+
+    fn report_absolute_directory(&mut self, path: &[u8]) {
+        let drive = matches!(path, [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        if path.is_empty() || drive || path.starts_with(b"/") {
+            self.report_directory(path);
         }
     }
 
@@ -1636,6 +1643,14 @@ impl<'a> Performer<'a> {
         }
 
         let first = std::str::from_utf8(params[1]).unwrap_or("");
+
+        // ConEmu working directory. Keep literal semicolons inside the path.
+        if first == "9" && params.len() >= 3 {
+            let path = osc_rest(params, 2);
+            let value = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")).unwrap_or(&path);
+            self.report_absolute_directory(value);
+            return;
+        }
 
         // Progress: params[1] == "4"
         if first == "4" {
