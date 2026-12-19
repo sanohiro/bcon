@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reuse split rectangles and dividers across redraws. Prefer the most recently focused neighbor when shared edges are equal.
 - Reuse multiple matching image textures within a frame under the existing cache limits. Batch background clears across disjoint rows.
 - Avoid redundant frames at scrollback and selection boundaries. Compute a copy-mode half-page move in one step.
 
@@ -41,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deliver hover reports to the pane under the pointer, ignore divider clicks and keep drags with their original application.
+- Reveal the pointer on scroll after typing and preserve split ratios during zoom.
 - Restore focus to the most recently used pane in the expanding split when closing a pane.
 - Keep tabs visible and clickable when long titles overflow the screen, and account for wide characters in tab widths.
 - Keep pointer activity on the tab bar out of terminal applications while preserving drag releases.

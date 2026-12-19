@@ -36,3 +36,34 @@
 `tests/automation/qemu/test console-recovery tabs` は1280×800のゲストで長いタイトルを8枚並べる。変更前は8枚目の位置をクリックしても入力先が8番目にならなかった。先頭と末尾の PTY と選択線の両方を確認する。配置だけを直した段階では上スクロールで7番目に移る検査が失敗した。入力処理の検査ではアプリへの誤送信とバー上でのドラッグ解放も確認する。
 
 修正後は通常の QEMU 60件、virgl の `row-damage`、`split-drag`、`kitty`、実ゲストの `console-recovery tabs` と `console-recovery pointer` が通った。先頭と末尾の選択表示、ペイン交換前後の画像も確認した。物理モニターでの遅延やフレーム時間の短縮量は測定していない。
+
+## 追加調査 2026-12-20
+
+前回の `7688803` と同じ Sway のリビジョンを比較した。
+
+### ポインターとキーボードの入力先
+
+[Sway の通常移動](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/seatop_default.c#L606-L631) では座標から対象を決め、キーボードのフォーカス移動は別に判断する。左右の端末で DEC 1003 を有効にして右側にフォーカスした状態で、左側を移動しても左の PTY に報告が届かなかった。修正後は左のペインを原点にした列と行で左側に届き、キーは引き続き右側に届く。境界線とその余白ではクリックや通常の移動をどちらにも渡さない。アプリに押下を送った後は、別のペインに入っても解放まで開始側が受け取る。
+
+[Sway の軸イベント](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/cursor.c#L381-L391) と [ポインター再表示](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/cursor.c#L252-L261) を確認した。`mouse.hide_when_typing` の有効時に、座標の変化を伴わないホイールでポインターが消えたままになる問題を修正した。指を離したときや機器取り外し時の移動量ゼロの停止通知は除く。
+
+`tests/automation/qemu/test console-recovery routing` はマウス移動を混ぜずにホイール入力を送り、PTY が受信したこととポインターが画面に戻ったことを別々に検査する。変更前は表示待ちで失敗した。表示検査を外した旧版でも左側の移動報告は空だった。
+
+### 等分したペインへの往復
+
+[Sway の方向移動](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/commands/focus.c#L160-L207) は移動先の分割で以前使った子を選ぶ。bcon では隣接する辺が長いペインを優先し、同じ長さの候補間で履歴を使う。等分で生じる1ピクセルの差を吸収し、右下から左へ移って右に戻ると右下に戻れるようにした。交換も同じ判定を使う。高さ600と601の両方、ズーム中の移動、意図的に異なる分割比を検査した。
+
+### 配置の確定と描画
+
+[Sway の配置確定](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/desktop/transaction.c#L775-L790) と [サイズ変更の判定](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/desktop/transaction.c#L805-L837) を参照した。
+
+- 各タブが分割ツリー順に矩形と境界線を保持する。フレームごとの分割線の再計算とペインIDのソートを省いた。移動先の判定にも同じ矩形を使う。
+- 分割前のサイズ確認は対象の矩形を二分するだけで済む。リサイズでは変更後の配置を一度計算し、すべての子の最小サイズを確認してから反映する。拒否時に境界線は動かない。
+- ズーム中にリサイズすると、ズーム解除後に初めて変更が見えていた。ズーム中とピクセル位置が変わらない場合は変更を見送る。ズーム中の新規分割は元のタイルを基準にする。
+- 通常の QEMU で前回と今回の `split-*` 12枚と `swap-*` 5枚の RGB 全画素が一致した。処理時間の差は測定していない。
+
+### 再調査して追加しなかった処理
+
+- [配置変更後のポインター再通知](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/seatop_default.c#L1109-L1126) は Wayland のポインター進入イベントを伴う。端末に同じ通知はなく、タブ切り替えだけでマウス移動のバイト列を送る副作用があるため保留した。
+- [ジェスチャーのキャンセル](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/seatop_default.c#L1019-L1094) と [キー解放の配送](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/sway/input/keyboard.c#L556-L588) に相当する処理は bcon にある。タッチパッドを外した場合や VT 切り替え、複数機器の中断は `console-recovery pointer` で検査する。
+- [swaybar のフレーム待ち](https://github.com/swaywm/sway/blob/ad35f34e2fafd4792440ae8851fd949d1b03af7e/swaybar/bar.c#L64-L70) は表示待ち中の更新をまとめる。bcon も既存の表示待ちと再描画フラグで処理できる。別の待ち行列は追加しなかった。

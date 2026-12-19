@@ -70,7 +70,9 @@ With a single pane or while zoomed, the prefix goes to the application.
 The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
 
 Focus and swap commands choose a pane sharing the requested edge. When
-several panes touch it, the longest shared segment wins. At the outer edge
+several panes touch it, the longest shared segment wins. Equal edges favor the most recently
+focused pane, including even splits that differ by one pixel due to rounding.
+Resize commands leave the split ratio unchanged while zoomed. At the outer edge
 of the layout the command leaves the panes and focus in place.
 
 Set `swap_pane` under `[keybinds]` to change the prefix or use `[]` to
@@ -122,6 +124,8 @@ select_left = []
 
 ## Mouse controls
 
+- Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
+- With `mouse.hide_when_typing = true`, moving, clicking or scrolling reveals the pointer.
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
