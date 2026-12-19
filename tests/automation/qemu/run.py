@@ -1036,6 +1036,21 @@ class Guest:
                     n for n, (r, g, b) in im.crop((98, 8, 168, 28)).getcolors(1400)
                     if r > g + 25 and g > b + 25) > 300)
                 self.key("esc")
+                # The 26-pixel tab strip must leave room for bottom overlays.
+                self.keys("ctrl+shift+t")
+                self.expect("tabs-ready", lambda im: im.getpixel((140, 767))[:3] == (102, 153, 255))
+                self.keys("ctrl+shift+f a b c")
+                self.expect("tabs-search", lambda im: bar(im.crop((0, 0, 1024, 742)), "abc"))
+                self.keys("ctrl+spc n i h o n g o")
+                self.expect("tabs-preedit", lambda im: self.font.find(im.crop((0, 710, 1024, 742)), "にほんご", [0]) == (4, 0))
+                self.keys("spc spc")
+                self.expect("tabs-candidates", lambda im: im.crop((30, 490, 150, 700)).convert("L")
+                            .point(lambda v: 255 if v > 80 else 0).histogram()[255] > 500)
+                self.keys("esc esc ctrl+spc esc ctrl+shift+spc")
+                self.expect("tabs-copy", lambda im: im.crop((8, 718, 78, 738)).convert("L").getextrema()[1] > 180)
+                self.keys("esc ctrl+shift+n")
+                self.expect("tabs-notifications", lambda im: im.crop((776, 718, 1000, 738)).convert("L").getextrema()[1] > 100)
+                self.keys("esc ctrl+shift+q")
             self.key("a")
             expected = "a"
         elif name == "ime":

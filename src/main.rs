@@ -2805,7 +2805,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
-        let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         available_rect = pane::PaneRect::new(
             margin_x,
             margin_y,
@@ -3783,6 +3782,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let blind = output_retry.is_some() || display_request == Some(Request::Recover);
         let mut had_input = false;
+        // Use the same post-modeset bounds for overlay drawing and input.
+        let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
+        let content_bottom = if tab_bar_visible { tab_bar_y.max(0.0) } else { screen_h as f32 };
+        let panel_header = cell_h + 16.0;
+        let panel_footer = cell_h + 8.0;
+        let panel_item = cell_h * 2.0 + 4.0;
+        let panel_rows = ((content_bottom - panel_header - panel_footer) / panel_item) as usize;
         let mut cursor_only = false;
         let queued = pending_input.len();
         if let Some(kb) = &mut evdev_keyboard {
@@ -4336,14 +4342,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 true
                             }
                             xkbcommon::xkb::keysyms::KEY_Page_Down => {
-                                let page = (grid_rows / 2).max(1);
+                                let page = panel_rows.max(1);
                                 let max_scroll = panel_targets.len().saturating_sub(1);
                                 notification_panel_scroll =
                                     (notification_panel_scroll + page).min(max_scroll);
                                 true
                             }
                             xkbcommon::xkb::keysyms::KEY_Page_Up => {
-                                let page = (grid_rows / 2).max(1);
+                                let page = panel_rows.max(1);
                                 notification_panel_scroll =
                                     notification_panel_scroll.saturating_sub(page);
                                 true
@@ -4862,11 +4868,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     notification_panel_open = false;
                                     needs_redraw = true;
                                 } else {
-                                    let header = cell_h + 16.0;
-                                    let item = cell_h * 2.0 + 4.0;
-                                    let visible = ((screen_h as f32 - header - cell_h - 8.0) / item) as usize;
-                                    let row = ((*y as f32 - header) / item) as usize;
-                                    if *y as f32 >= header && row < visible {
+                                    let row = ((*y as f32 - panel_header) / panel_item) as usize;
+                                    if *y as f32 >= panel_header && row < panel_rows {
                                         if let Some(&key) = panel_targets.get(notification_panel_scroll + row) {
                                             if tab_mgr.visit_notification(key, is_root, available_rect) {
                                                 tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
@@ -7611,7 +7614,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut search_column = None;
         if let Some(ref search) = term.search {
             let bar_h = cell_h + 8.0;
-            let bar_y = screen_h as f32 - bar_h;
+            let bar_y = content_bottom - bar_h;
             let padding = 8.0_f32;
 
             // Background
@@ -7725,7 +7728,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let ime_column = search_column.unwrap_or(grid.cursor_col);
         let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
         let ime_top = if search_column.is_some() {
-            screen_h as f32 - cell_h - 4.0
+            content_bottom - cell_h - 4.0
         } else {
             margin_y + grid.cursor_row as f32 * cell_h
         };
@@ -7832,7 +7835,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if win_x + win_w > screen_w as f32 {
                     win_x = (screen_w as f32 - win_w).max(0.0);
                 }
-                if win_y + win_h > screen_h as f32 {
+                if win_y + win_h > content_bottom {
                     // Display above
                     win_y = (ime_top - win_h).max(0.0);
                 }
@@ -7968,7 +7971,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Copy mode status (screen bottom) ===
         if term.copy_mode.is_some() && term.search.is_none() {
             let bar_h = cell_h + 8.0;
-            let bar_y = screen_h as f32 - bar_h;
+            let bar_y = content_bottom - bar_h;
             let padding = 8.0_f32;
 
             // Background
@@ -8023,11 +8026,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if notification_panel_open {
             let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
             let panel_x = screen_w as f32 - panel_w;
-            let panel_h = screen_h as f32;
+            let panel_h = content_bottom;
             let padding = 8.0_f32;
-            let header_h = cell_h + padding * 2.0;
-            let footer_h = cell_h + padding;
-            let content_h = panel_h - header_h - footer_h;
+            let header_h = panel_header;
+            let footer_h = panel_footer;
 
             // Background
             ui_renderer.begin();
@@ -8105,8 +8107,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             );
 
             // Notification list
-            let item_h = cell_h * 2.0 + 4.0; // timestamp+title line + body line + gap
-            let max_visible = (content_h / item_h).floor() as usize;
+            let item_h = panel_item;
+            let max_visible = panel_rows;
             let mut y = header_h;
             for (drawn, (id, notif)) in notifs.iter().skip(notification_panel_scroll)
                 .take(max_visible).enumerate()
@@ -8208,7 +8210,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Drawn every frame to avoid FBO caching artifacts
         if !tab_bar_info.is_empty() {
             let tab_bar_h = cell_h + 6.0; // slightly taller than one cell
-            let tab_bar_y = screen_h as f32 - tab_bar_h;
             let tab_bar_bg = UI_TAB_BAR_BG;
             let indicator_h = 2.0_f32;
             let tab_radius = UI_CORNER_RADIUS;
@@ -8278,14 +8279,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
             let toast_x = screen_w as f32 - toast_w - 12.0;
-            let mut toast_y = screen_h as f32 - 12.0;
-            // Avoid overlap with tab bar
-            if !tab_bar_info.is_empty() {
-                toast_y -= cell_h + 6.0;
-            }
-            if term.search.is_some() {
-                toast_y -= cell_h + 8.0;
-            }
+            let status_h = if term.search.is_some() || term.copy_mode.is_some() { cell_h + 8.0 } else { 0.0 };
+            let toast_bottom = content_bottom - status_h - 12.0;
+            let mut toast_y = toast_bottom;
 
             // Pass 1: Backgrounds
             ui_renderer.begin();
@@ -8328,13 +8324,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_bg = rgb(UI_TOAST_BG);
 
             // Reset toast_y for text pass
-            toast_y = screen_h as f32 - 12.0;
-            if !tab_bar_info.is_empty() {
-                toast_y -= cell_h + 6.0;
-            }
-            if term.search.is_some() {
-                toast_y -= cell_h + 8.0;
-            }
+            toast_y = toast_bottom;
 
             // Standalone progress bar rendering
             if let Some(ref progress) = term.active_progress {
@@ -8432,13 +8422,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 emoji_renderer.begin();
 
                 // Reset toast_y for emoji pass
-                let mut emoji_toast_y = screen_h as f32 - 12.0;
-                if !tab_bar_info.is_empty() {
-                    emoji_toast_y -= cell_h + 6.0;
-                }
-                if term.search.is_some() {
-                    emoji_toast_y -= cell_h + 8.0;
-                }
+                let mut emoji_toast_y = toast_bottom;
                 if term.active_progress.is_some() {
                     emoji_toast_y -= progress_bar_h + 6.0;
                 }
