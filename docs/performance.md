@@ -6,6 +6,143 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Image work, software rendering and IME updates
+
+### Image lifetime and redraws
+
+The PTY parser used to rebuild the set of placed image IDs, look for
+orphaned relative placements, prune dirty IDs and check indexed images
+after every read. A batch of plain text can still erase images. Check
+the placement count, screen, insertion sequence and image count, and
+track puts explicitly because one placement can replace another at the
+same count. Palette setters separately invalidate indexed colors.
+
+A Kitty command now reports the display effect of its result. A failed put,
+a frame appended for later playback and a copy into a different frame
+can all leave the screen and its scanout key unchanged. Updating the
+current frame still invalidates the texture. The tests edit an inactive
+frame, select it and check its pixels, and verify that failed commands
+return errors.
+
+Animation deadlines and advances skip unplaced images, placements
+outside the viewport and panes hidden by zoom. Virtual placements
+only participate while the pane has drawn a corresponding Unicode tile.
+A hidden animation keeps its frame. On return it can advance one frame
+if already due. Missed ticks are not replayed.
+
+We compared optimized builds with `67926a6` in fresh 1024×768 KVM
+guests using llvmpipe. Each probe sends 100 groups with a checked
+status reply after every group. The animation group writes and
+composes a second frame of an unplaced 1×1 image. The registry
+group times ordinary status requests after 128 virtual placements.
+See the [probe procedure](../tests/automation/README.md).
+
+```sh
+BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe
+```
+
+| Group | Frames before | Frames after | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Put missing image | 53 | 0 | 73.72 | 5.77 |
+| Edit and compose inactive frame | 54 | 0 | 73.60 | 5.70 |
+| Status with 128 virtual placements | 0 | 0 | 5.28 | 6.45 |
+
+The registry run includes guest scheduling and did not show a faster
+round trip. To isolate parser work, the following test sends 10,000
+attribute changes and resets as separate batches with 128 virtual
+placements. It compares normal operation with forcing both image
+checks in the same binary, alternating 11 batches per variant.
+
+```sh
+cargo test --locked --release --bin bcon bench_unchanged_placements -- --ignored --nocapture
+```
+
+Median elapsed time for 10,000 batches was 15.31 ms with both checks
+forced and 0.90 ms with unchanged placements. This local x86-64 test
+excludes PTY I/O and display work.
+
+### Overwriting image rectangles
+
+The overwrite path copies complete RGBA rows with `copy_from_slice`.
+This lets the platform copy routine handle wide transfers. The blend
+path still computes alpha per pixel. A local optimized x86-64 loop
+included allocation and filling of the temporary source rectangle.
+For each size we alternated 11 batches per version in ABBA order and
+checked the copied bytes. These medians describe the copy loop only.
+
+| Rectangle | Copies per batch | Per-pixel overwrite (µs) | Row overwrite (µs) |
+| --- | ---: | ---: | ---: |
+| 64×64 | 2,000 | 2.12 | 0.52 |
+| 640×360 | 70 | 124.61 | 41.28 |
+| 1920×1080 | 8 | 1,255.96 | 592.92 |
+
+### Initial memory and input
+
+On Linux with glibc and llvmpipe, the first submitted draw starts one
+background heap trim. The allocator decides which free pages it can
+return. There is no recurring trim or change to hardware driver settings.
+An earlier experiment restricted the trim to the offscreen warmup
+worker. The measured guest finished input setup too early to run it.
+
+The first baseline had 124,980 KiB resident. LLVM and graphics libraries
+accounted for most file-backed pages. These measurements use the PTY
+worker at startup and include driver allocations. Hardware GPU and
+empty-shell measurements are still open.
+
+| Initial mapping (KiB) | Before | After |
+| --- | ---: | ---: |
+| RSS | 124,980 | 122,960 |
+| PSS | 119,466 | 117,459 |
+| Heap RSS | 16,072 | 14,080 |
+| LLVM RSS | 56,792 | 56,792 |
+| Graphics libraries RSS | 13,044 | 13,032 |
+| Font files RSS | 1,116 | 1,116 |
+
+The frame probe guests also showed lower initial RSS, from 125,184
+to 123,020 KiB. RSS after the mixed workload was 149,664 → 150,376
+KiB. The initial reduction need not persist once memory is reused.
+
+Repeated IME notifications skip drawing identical preedit segments
+and candidates. Changes to byte cursor, formatting, candidate selection
+or paging still repaint. The ownership checks run before comparing
+content. A separate trial polled the IME runtime for I/O after each
+task. In two runs, median key dispatch including IME was 0.58 and
+0.585 ms at idle, but 0.705 and 0.90 ms during Kitty traffic. The
+controls took 0.61 and 0.59 ms at idle and 0.73 and 0.625 ms under
+load. Keep the default runtime scheduling.
+
+```sh
+BCON_STARTUP_TIMING=1 BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only latency typing listing burst mixed kittyload ime
+```
+
+| Median (ms) | Before | After |
+| --- | ---: | ---: |
+| fcitx5 round trip, 100 presses | 0.439 | 0.429 |
+| Key dispatch including IME | 0.61 | 0.58 |
+| Input to visible frame | 11.53 | 12.16 |
+| Typing during output | 13.95 | 13.64 |
+| Listing 10,000 files | 54.37 | 56.56 |
+| ASCII burst | 16.65 | 17.98 |
+
+The listing child itself took 38.79 → 41.62 ms. Both runs showed
+intermediate frames on all 11 listings. Mozc preedit, conversion and
+commit screenshots matched, as did the listing, history and burst.
+The timing samples cover ordinary physical keys passing through
+fcitx5. They do not establish a speedup in Japanese conversion.
+
+A second pair reversed the execution order and ran only latency,
+listing and burst. Initial RSS was 125,072 → 123,092 KiB. Key latency
+was 12.05 → 12.06 ms and burst latency was 17.85 → 17.59 ms.
+Listing time was 48.44 → 52.09 ms, with child time 35.23 → 38.15 ms.
+Both builds showed intermediate frames on all 11 runs.
+
+A separate untraced listing-only comparison used four fresh guests
+in baseline, final, final, baseline order. Across 22 samples per build,
+median visible time rose from 51.67 to 52.57 ms. Child time rose from
+37.09 to 37.44 ms. All 44 listings showed intermediate frames and
+the expected final rows. The 0.90 ms difference remains unexplained.
+There is no evidence of a listing speedup.
+
 ## Empty updates, image storage and idle scans
 
 An application can enter and leave synchronized output without touching
@@ -115,7 +252,8 @@ A synchronized update still releases earlier writes when it ends.
 The main loop handles tab titles and visual bells independently.
 Cursor blinking stops requesting frames during scrollback and copy
 mode. Blinking text and animation in panes hidden by zoom no longer
-schedule frames, although the animations keep advancing.
+schedule frames. The later [image changes](#image-lifetime-and-redraws)
+also pause hidden animations.
 
 We compared release builds against `2046d01` in fresh Debian KVM
 guests with llvmpipe on WSL2 at 1024×768. The test hides the cursor,

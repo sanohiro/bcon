@@ -676,6 +676,10 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   to an unplaced image ID (`transmit`) and deletes of a missing ID
   (`delete`). Each records the same `_us` and `_frames` fields. The
   transfer pass reuses a single 1×1 image across all 100 requests.
+  The remaining passes check a failed put (`missing`), edits and copies
+  to an inactive frame (`animation`) and status requests with 128
+  virtual placements (`registry`). Setup and cleanup are outside the
+  measurement window. All eight frame counts must be zero.
   Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.

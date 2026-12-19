@@ -306,6 +306,8 @@ pub struct ImageFrame {
 pub struct TerminalImage {
     // A client can replace an image under the same Kitty ID.
     revision: u64,
+    /// Virtual placements are visible only through rendered Unicode tiles.
+    pub(crate) placeholder_visible: std::cell::Cell<bool>,
     pub id: u32,
     pub width: u32,
     pub height: u32,
@@ -383,6 +385,7 @@ impl TerminalImage {
             height,
             data,
             revision: next_image_revision(),
+            placeholder_visible: std::cell::Cell::new(false),
             frames: Vec::new(),
             animation_state: AnimationState::Stopped,
             current_frame: 0,
@@ -631,7 +634,7 @@ impl ImageRegistry {
     }
 
     /// Get mutable image by ID.
-    /// After mutating the image (e.g. adding frames), call `update_tracking(id)`
+    /// After mutating the image (e.g. adding frames), call `enforce_limits()`
     /// to keep total_bytes accurate.
     pub fn get_mut(&mut self, id: u32) -> Option<&mut TerminalImage> {
         let image = self.images.get_mut(&id)?;
@@ -679,13 +682,12 @@ impl ImageRegistry {
         }
     }
 
-    fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<(), &'static str> {
+    fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
         use image::{Pixel, Rgba};
         let image = self
             .images
             .get_mut(&frame.image_id)
             .ok_or("ENOENT:image not found")?;
-        image.revision = next_image_revision();
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
         }
@@ -760,8 +762,9 @@ impl ImageRegistry {
                 image.frames[number as usize - 2] = updated;
             }
         }
+        let current = number == image.current_frame + 1;
         self.enforce_limits();
-        Ok(())
+        Ok(current)
     }
 
     /// Remove image by ID
@@ -787,17 +790,6 @@ impl ImageRegistry {
     /// Check if image exists by ID
     pub fn contains(&self, id: u32) -> bool {
         self.images.contains_key(&id)
-    }
-
-    /// Next frame time of an animation that is placed somewhere. Unplaced
-    /// images keep their data but need no timer.
-    pub fn animation_deadline(&self) -> Option<std::time::Instant> {
-        self.images.values().filter(|i| i.is_animating() && self.placed.contains(&i.id))
-            .map(|i| i.last_frame_time + std::time::Duration::from_millis(u64::from(i.current_gap().max(1)))).min()
-    }
-
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut TerminalImage> {
-        self.images.values_mut()
     }
 }
 
@@ -1242,6 +1234,10 @@ impl Terminal {
         let needs_slow = !matches!(self.apc_state, ApcState::Normal)
             || memchr::memchr_iter(0x1b, bytes).any(|i| matches!(bytes.get(i + 1), Some(b'_' | b'P' | b']')));
         let previous_total = self.grid.scrollback_total();
+        let placements = self.grid.image_placements.len();
+        let alternate = self.grid.is_alternate_screen();
+        let image_seq = self.images.seq;
+        let image_count = self.images.images.len();
         let consumed = if needs_slow {
             self.process_pty_output_slow(range)
         } else {
@@ -1270,15 +1266,29 @@ impl Terminal {
         if let Some(search) = &mut self.search {
             search.expire_before(oldest);
         }
-        self.refresh_indexed_images();
-        // Spec: a relative placement lives as long as its parent.
+        if std::mem::take(&mut self.grid.palette_changed) {
+            self.refresh_indexed_images();
+        }
+        // Text edits and scrolling can remove placements. A put can also
+        // replace one without changing the count, including at the cap.
+        if self.grid.placement_added || self.grid.image_placements.len() != placements
+            || self.grid.is_alternate_screen() != alternate
+            || self.images.seq != image_seq || self.images.images.len() != image_count
+        {
+            self.sync_image_placements();
+        }
+        if self.grid.output_changed { self.grid.defer_sync_redraw(); }
+        Ok(consumed - start)
+    }
+
+    fn sync_image_placements(&mut self) {
+        self.grid.placement_added = false;
         if self.grid.remove_orphaned_placements() {
             self.grid.mark_images_dirty();
+            self.grid.output_changed = true;
         }
         self.images.sync_placements(self.grid.placed_image_ids());
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
-        if self.grid.output_changed { self.grid.defer_sync_redraw(); }
-        Ok(consumed - start)
     }
 
     pub fn has_buffered_output(&self) -> bool {
@@ -1798,10 +1808,6 @@ impl Terminal {
         };
         let params = decoder.params();
         let action = params.action;
-        // A transfer can replace a placed image and a delete can miss.
-        // Those paths report actual placement changes below.
-        self.grid.output_changed |= !matches!(action,
-            KittyAction::Query | KittyAction::Transmit | KittyAction::Delete);
         let quiet = params.quiet;
         let number = params.number;
         let spec = KittyPlacement::from_params(params);
@@ -2013,6 +2019,7 @@ impl Terminal {
                 // another client that places it again later; let registry
                 // LRU handle reclamation.
                 let result = self.place_kitty_image(id, &spec).map(|_| "");
+                self.grid.output_changed |= result.is_ok();
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
             KittyAction::Query
@@ -2090,6 +2097,16 @@ impl Terminal {
                 let requested = if action == KittyAction::Query { reply.id != 0 } else { client_requested_response };
                 self.maybe_send_kitty_response(requested, quiet, reply, Err(message));
             }
+        }
+    }
+
+    fn current_frame_changed(&mut self, id: u32) {
+        let Some(image) = self.images.images.get_mut(&id) else { return };
+        image.revision = next_image_revision();
+        self.dirty_image_ids.insert(id);
+        if Self::image_visible(&self.grid, self.scroll_offset, image) {
+            self.grid.output_changed = true;
+            self.grid.mark_images_dirty();
         }
     }
 
@@ -2336,6 +2353,7 @@ impl Terminal {
                         // Reclaim covered anonymous video frames immediately.
                         // A client can still place a named image again.
                         Ok(superseded) => {
+                            self.grid.output_changed = true;
                             for old_id in superseded {
                                 if !self.images.unnamed.contains(&old_id) { continue; }
                                 if let Some(old) = self.images.remove(old_id) {
@@ -2370,15 +2388,14 @@ impl Terminal {
 
                 let id = frame_data.image_id;
                 let result = self.images.store_frame(frame_data);
-                if result.is_ok() {
-                    self.dirty_image_ids.insert(id);
-                    self.grid.mark_images_dirty();
+                if matches!(result, Ok(true)) {
+                    self.current_frame_changed(id);
                 }
                 self.maybe_send_kitty_response(
                     client_requested_response,
                     quiet,
                     reply,
-                    result.map(|()| ""),
+                    result.map(|_| ""),
                 );
             }
             KittyDecodeResult::Compose(cmd) => {
@@ -2387,7 +2404,7 @@ impl Terminal {
                     cmd.image_id, cmd.src_frame, cmd.dst_frame
                 );
 
-                let result = match self.images.get_mut(cmd.image_id) {
+                let result = match self.images.images.get_mut(&cmd.image_id) {
                     Some(image) => compose_frames(
                         image,
                         cmd.src_frame,
@@ -2402,9 +2419,10 @@ impl Terminal {
                     ),
                     None => Err("ENOENT:image not found".to_string()),
                 };
-                if result.is_ok() {
-                    self.dirty_image_ids.insert(cmd.image_id);
-                    self.grid.mark_images_dirty();
+                if result.is_ok() && self.images.get(cmd.image_id)
+                    .is_some_and(|image| image.current_frame + 1 == cmd.dst_frame)
+                {
+                    self.current_frame_changed(cmd.image_id);
                 }
                 let result = result.as_ref().map(|()| "").map_err(String::as_str);
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
@@ -2415,7 +2433,7 @@ impl Terminal {
                     cmd.image_id, cmd.state, cmd.frame_number, cmd.current_frame, cmd.loop_count
                 );
 
-                let result = match self.images.get_mut(cmd.image_id) {
+                let result = match self.images.images.get_mut(&cmd.image_id) {
                     None => Err("ENOENT:image not found"),
                     Some(image) if image.indexed.is_some() => {
                         Err("EINVAL:indexed color images cannot be animated")
@@ -2464,8 +2482,7 @@ impl Terminal {
                             image.loop_count = cmd.loop_count;
                         }
                         if changed {
-                            self.dirty_image_ids.insert(cmd.image_id);
-                            self.grid.mark_images_dirty();
+                            self.current_frame_changed(cmd.image_id);
                         }
                         Ok("")
                     }
@@ -2585,32 +2602,34 @@ fn compose_frames(
         let src_row_start = row * copy_width * 4;
         let dst_row_start = ((dst_y as usize + row) * img_width + dst_x as usize) * 4;
 
+        if compose_mode == 1 {
+            let bytes = copy_width * 4;
+            dst_data[dst_row_start..dst_row_start + bytes]
+                .copy_from_slice(&copied_data[src_row_start..src_row_start + bytes]);
+            continue;
+        }
+
         for col in 0..copy_width {
             let src_idx = src_row_start + col * 4;
             let dst_idx = dst_row_start + col * 4;
 
-            if compose_mode == 1 {
-                // Overwrite
-                dst_data[dst_idx..dst_idx + 4].copy_from_slice(&copied_data[src_idx..src_idx + 4]);
-            } else {
-                // Alpha blend
-                let src_a = copied_data[src_idx + 3] as u32;
-                if src_a == 255 {
-                    dst_data[dst_idx..dst_idx + 4]
-                        .copy_from_slice(&copied_data[src_idx..src_idx + 4]);
-                } else if src_a > 0 {
-                    let dst_a = dst_data[dst_idx + 3] as u32;
-                    let out_a = src_a + dst_a * (255 - src_a) / 255;
-                    if out_a > 0 {
-                        for c in 0..3 {
-                            let src_c = copied_data[src_idx + c] as u32;
-                            let dst_c = dst_data[dst_idx + c] as u32;
-                            dst_data[dst_idx + c] = ((src_c * src_a
-                                + dst_c * dst_a * (255 - src_a) / 255)
-                                / out_a) as u8;
-                        }
-                        dst_data[dst_idx + 3] = out_a as u8;
+            // Alpha blend
+            let src_a = copied_data[src_idx + 3] as u32;
+            if src_a == 255 {
+                dst_data[dst_idx..dst_idx + 4]
+                    .copy_from_slice(&copied_data[src_idx..src_idx + 4]);
+            } else if src_a > 0 {
+                let dst_a = dst_data[dst_idx + 3] as u32;
+                let out_a = src_a + dst_a * (255 - src_a) / 255;
+                if out_a > 0 {
+                    for c in 0..3 {
+                        let src_c = copied_data[src_idx + c] as u32;
+                        let dst_c = dst_data[dst_idx + c] as u32;
+                        dst_data[dst_idx + c] = ((src_c * src_a
+                            + dst_c * dst_a * (255 - src_a) / 255)
+                            / out_a) as u8;
                     }
+                    dst_data[dst_idx + 3] = out_a as u8;
                 }
             }
         }
@@ -3218,15 +3237,55 @@ impl Terminal {
     /// Whether a placement shows in the current view. Virtual placements are
     /// drawn through placeholder cells, so they count as visible.
     pub fn placement_in_view(&self, p: &grid::ImagePlacement) -> bool {
+        Self::in_view(&self.grid, self.scroll_offset, p)
+    }
+
+    fn in_view(grid: &Grid, scroll_offset: usize, p: &grid::ImagePlacement) -> bool {
         if p.is_virtual {
             return true;
         }
         let top = if p.overlay {
             p.row as i64
         } else {
-            p.row as i64 - self.grid.scrollback_total() as i64 + self.scroll_offset as i64
+            p.row as i64 - grid.scrollback_total() as i64 + scroll_offset as i64
         };
-        top + p.covered_rows() as i64 > 0 && top < self.grid.rows() as i64
+        top + p.covered_rows() as i64 > 0 && top < grid.rows() as i64
+    }
+
+    fn image_visible(grid: &Grid, offset: usize, image: &TerminalImage) -> bool {
+        grid.image_placements.iter().any(|p| p.id == image.id && if p.is_virtual {
+            image.placeholder_visible.get()
+        } else {
+            Self::in_view(grid, offset, p)
+        })
+    }
+
+    // A hidden animation keeps its current frame. Once visible, advance
+    // at most one frame instead of replaying every missed timer tick.
+    fn visible_animation(grid: &Grid, offset: usize, image: &TerminalImage) -> bool {
+        image.is_animating() && Self::image_visible(grid, offset, image)
+    }
+
+    pub fn animation_deadline(&self) -> Option<std::time::Instant> {
+        self.images.images.values()
+            .filter(|image| Self::visible_animation(&self.grid, self.scroll_offset, image))
+            .map(|image| image.last_frame_time
+                + std::time::Duration::from_millis(u64::from(image.current_gap().max(1))))
+            .min()
+    }
+
+    pub fn advance_animations(&mut self, now: std::time::Instant) -> bool {
+        let mut changed = false;
+        for image in self.images.images.values_mut() {
+            if Self::visible_animation(&self.grid, self.scroll_offset, image)
+                && image.advance_animation(now)
+            {
+                self.dirty_image_ids.insert(image.id);
+                changed = true;
+            }
+        }
+        if changed { self.grid.mark_images_dirty(); }
+        changed
     }
 
     /// Keep static previews across edits outside their rows. Include every
@@ -3845,13 +3904,34 @@ mod animation_tests {
     }
 
     #[test]
-    fn unplaced_animations_set_no_deadline() {
-        let mut images = ImageRegistry::new();
-        images.insert(animated(&[10, 10], 0, AnimationState::Running));
-        let id = images.values_mut().next().unwrap().id;
-        assert!(images.animation_deadline().is_none());
-        images.sync_placements([id].into());
-        assert!(images.animation_deadline().is_some());
+    fn virtual_animation_needs_a_rendered_tile() {
+        let mut t = Terminal::new(8, 2).unwrap();
+        t.set_cell_size(8, 16);
+        t.images.insert(animated(&[10, 10], 0, AnimationState::Running));
+        feed_output(&mut t, b"\x1b_Ga=p,i=1,U=1,c=1,r=1,q=2\x1b\\");
+        assert!(t.animation_deadline().is_none());
+        t.images.get(1).unwrap().placeholder_visible.set(true);
+        assert!(t.animation_deadline().is_some());
+        t.images.get(1).unwrap().placeholder_visible.set(false);
+        assert!(t.animation_deadline().is_none());
+    }
+
+    #[test]
+    fn hidden_animations_wait_for_a_visible_placement() {
+        let mut t = Terminal::new(8, 2).unwrap();
+        t.set_cell_size(8, 16);
+        t.images.insert(animated(&[10, 10], 0, AnimationState::Running));
+        assert!(t.animation_deadline().is_none());
+        feed_output(&mut t, b"\x1b_Ga=p,i=1,q=2\x1b\\");
+        let due = t.animation_deadline().unwrap();
+        feed_output(&mut t, b"\r\nA\r\nB");
+        assert!(t.animation_deadline().is_none());
+        assert!(!t.advance_animations(due));
+        assert_eq!(t.images.get(1).unwrap().current_frame, 0);
+        t.scroll_back(1);
+        assert_eq!(t.animation_deadline(), Some(due));
+        assert!(t.advance_animations(due));
+        assert_eq!(t.images.get(1).unwrap().current_frame, 1);
     }
 
     fn feed_output(term: &mut Terminal, bytes: &[u8]) {
@@ -3928,6 +4008,76 @@ mod animation_tests {
             }
             assert_eq!(term.grid.scrollback_total(), 30000 - 36);
         }
+    }
+
+    #[test]
+    #[ignore = "local image bookkeeping measurement, run with --release --ignored --nocapture"]
+    fn bench_unchanged_placements() {
+        let mut t = Terminal::new(100, 37).unwrap();
+        t.set_cell_size(8, 16);
+        for id in 800..928 {
+            feed_output(&mut t, format!(
+                "\x1b_Ga=T,i={id},U=1,c=1,r=1,q=2,f=24,s=1,v=1;AQID\x1b\\"
+            ).as_bytes());
+        }
+        assert_eq!(t.images.placed.len(), 128);
+        t.dirty_image_ids.clear();
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..22 {
+            let force = (i + 1) / 2 % 2;
+            let start = std::time::Instant::now();
+            for _ in 0..10_000 {
+                // Force both checks to measure the cost of rebuilding
+                // on every batch in the same optimized binary.
+                t.grid.palette_changed = force != 0;
+                t.grid.placement_added = force != 0;
+                feed_output(&mut t, std::hint::black_box(b"\x1b[31m\x1b[0m"));
+            }
+            samples[force].push(start.elapsed());
+            assert_eq!(t.images.placed, t.grid.placed_image_ids());
+        }
+        for (label, mut times) in ["unchanged", "forced"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("{label}, 10,000 batches: {:?}", times[5]);
+        }
+    }
+
+    #[test]
+    fn failed_kitty_actions_do_not_paint() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        for command in ["a=p,i=23", "a=a,i=23,s=3", "a=c,i=23,r=1,c=2", "a=T,i=23,I=5,f=24,s=1,v=1;AQID"] {
+            t.grid.output_changed = false;
+            feed_output(&mut t, format!("\x1b_G{command}\x1b\\").as_bytes());
+            assert!(!t.grid.output_changed, "{command}");
+            let reply = t.kitty_replies.borrow_mut().pop().unwrap();
+            assert!(reply.contains(";E"), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn only_displayed_animation_frames_paint() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.cell_width = 8;
+        t.cell_height = 16;
+        for (command, paint) in [
+            ("a=T,i=23,f=24,s=1,v=1;AQID", true),
+            ("a=f,i=23,f=24,s=1,v=1;BAUG", false),
+            ("a=c,i=23,r=1,c=2,C=1", false),
+            ("a=a,i=23,c=2", true),
+            ("a=a,i=23,c=2", false),
+            ("a=f,i=23,r=2,f=24,s=1,v=1;BwgJ", true),
+            ("a=c,i=23,r=2,c=1,C=1", false),
+            ("a=c,i=23,r=1,c=2,C=1", true),
+        ] {
+            let before = t.images.get(23).map(TerminalImage::scanout_key);
+            t.grid.output_changed = false;
+            feed_output(&mut t, format!("\x1b_Gq=2,{command}\x1b\\").as_bytes());
+            assert_eq!(t.grid.output_changed, paint, "{command}");
+            assert_eq!(before != t.images.get(23).map(TerminalImage::scanout_key), paint, "{command}");
+        }
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.data, [7, 8, 9, 255]);
+        assert_eq!(image.current_frame, 1);
     }
 
     #[test]
@@ -4589,6 +4739,17 @@ mod animation_tests {
         assert_eq!(images.total_bytes, allocated);
         images.remove(1);
         assert_eq!(images.total_bytes, 0);
+    }
+
+    #[test]
+    fn compose_overwrites_only_the_requested_columns_in_each_row() {
+        let pixels: Vec<u8> = (0..60).collect();
+        let mut image = TerminalImage::new(7, 5, 3, pixels.clone());
+        compose_frames(&mut image, 1, 1, 0, 0, 3, 1, 2, 2, 1).unwrap();
+        let mut expected = pixels.clone();
+        expected[32..40].copy_from_slice(&pixels[..8]);
+        expected[52..60].copy_from_slice(&pixels[20..28]);
+        assert_eq!(image.data, expected);
     }
 
     #[test]

@@ -239,6 +239,7 @@ pub enum ImeEvent {
 
 /// Candidate state
 #[allow(dead_code)]
+#[derive(PartialEq, Eq)]
 pub struct CandidateState {
     /// Candidate list (label, text)
     pub candidates: Vec<(String, String)>,
@@ -253,6 +254,7 @@ pub struct CandidateState {
 }
 
 /// Preedit segment
+#[derive(PartialEq, Eq)]
 pub struct PreeditSegment {
     pub text: String,
     /// Fcitx format flags, including 16 for the conversion target
@@ -267,6 +269,15 @@ pub struct PreeditState {
 }
 
 impl PreeditState {
+    pub fn update(&mut self, segments: Vec<PreeditSegment>, cursor: i32) -> bool {
+        if self.cursor == cursor && self.segments == segments {
+            return false;
+        }
+        self.segments = segments;
+        self.cursor = cursor;
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
@@ -349,6 +360,18 @@ impl PreeditState {
 #[cfg(test)]
 mod preedit_tests {
     use super::*;
+
+    #[test]
+    fn repeated_preedit_keeps_the_same_overlay() {
+        let mut state = PreeditState::default();
+        let text = |format| vec![PreeditSegment { text: "かな".into(), format }];
+        assert!(state.update(text(0), 0));
+        assert!(!state.update(text(0), 0));
+        assert!(state.update(text(0), 3));
+        assert!(state.update(text(16), 3));
+        state.clear();
+        assert!(state.update(text(16), 3));
+    }
 
     #[test]
     fn preedit_keeps_joined_emoji_intact_across_segments() {

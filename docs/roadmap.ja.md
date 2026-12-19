@@ -46,6 +46,7 @@
 - [x] foot と差のある初回表示と RSS を、フォント、描画初期化、子プロセス起動に分けて調べる。tonari-shell の起動とバイナリサイズ削減の手法も検討する。
   - PTY 作成まで約7ms。並列の入力・フォント・GBM が約223ms、初回描画完了が約520ms。tonari-shell と同様に LTO・単一コード生成単位・strip を使用。[最適化レベル変更と実測](performance.md#trials-left-out-of-the-defaults)では配布用バイナリが増大したため見送り。
 - [ ] 大量出力前でも QEMU・llvmpipe で RSS 約128 MiB（130,888 KiB）だった点を調べ、起動直後の常駐量を減らす。空のシェルで再計測し、共有ライブラリ、ドライバー、フォント、描画バッファ、bcon 固有のヒープを PSS と private ページで分ける。実 GPU とも比較する。
+  - [llvmpipe の初回描画後に未使用のヒープを返却](performance.md#initial-memory-and-input)。Linux・glibc の計測用ゲストで初期 RSS は124,980→122,960 KiB。実 GPU と空のシェルは未計測。
   - 2026-12-19 の起動試験では、[グレースケールの字形を1チャンネルで保存](performance.md#grayscale-glyph-storage-on-december-19-2026)して llvmpipe の RSS 中央値が610 KiB減少。漢字1,280字を表示する試験では4,100 KiB減少した。別の比較で[頂点バッファの初期確保を省略](performance.md#streaming-vertex-buffers-on-december-19-2026)し、起動時の RSS 中央値が llvmpipe で306 KiB、virgl で100 KiB減少。大量出力後の削減は未確認。
   - [初回の直接描画と再測定](performance.md#direct-drawing-and-input-under-load)で、llvmpipe の起動時 RSS は3.9〜4.0 MiB、PSS は3.9〜4.0 MiB減少。初回表示も約66〜164ms短縮。virgl の起動時 RSS 差は192 KiB。部分描画が必要になった時点でバッファを確保するため、使用中の常駐量は引き続き測る。
   - [起動直後のマッピング別集計](performance.md#release-measurements)を追加。llvmpipe は RSS 129,968 KiB、virgl は92,224 KiB。うち LLVM がそれぞれ56,788 KiB、40,660 KiB。GPU 側の割り当てはゲスト計測外。ヒープの用途別分析と削減は継続する。
@@ -83,6 +84,7 @@
 
 - [x] foot の読み込み量を参考に、通常のテキストは最大24 KiB先読みし、4 KiBごとに解析時間を確認する。[比較結果](performance.md#pty-reads-and-ls-output)では、まとまった出力の読み込み系呼び出しを約33%削減。読み込み量の変更だけでは通常の ls の短縮は未確認。
 - [x] 同じ ls で途中表示だけを抑える試験と、別の PTY で読み捨てる試験を追加する。出力バッファの変更とは別に測る。
+- [x] [画像管理とアニメーションの無駄な処理を削減](performance.md#image-lifetime-and-redraws)。画像配置が変わらないときはID一覧を再構築せず、画面外のアニメーションは再表示まで停止。存在しない画像の表示要求と非表示フレーム編集は各100組で画面更新が53→0回、54→0回。
 - [x] [空の同期更新と画像管理に伴う再描画を削減](performance.md#empty-updates-image-storage-and-idle-scans)。各100回の操作で、空の同期更新は100→0回、未配置画像の転送は58→0回、存在しない画像の削除は51→0回。点滅文字がない表示範囲の再走査も省略。
 - [x] [端末への問い合わせや表示に影響しない制御命令での再描画を抑制](performance.md#terminal-queries-without-redraws)。サイズ・キーボード・色・状態を順に100回問い合わせたときの応答時間は中央値73.06→5.49 ms、画面更新は54→0回。入力モードの切り替えや同じカーソル位置の再指定など100組でも53→0回。実際に配色や文字が変わった場合の描画も確認。
 - [x] ls の CPU 時間と実行待ちを調べ、描画の合間に PTY を先読みする。[各22回の比較](performance.md#reading-during-scroll-rendering)で1万件の最終表示が62.39msから58.28msに短縮。
@@ -98,6 +100,7 @@
 - [x] [WezTerm の読み取りと解析の分離](performance.md#short-writes-during-scroll-rendering)を参考に、短い読み込みが連続するスクロール時だけ読み取りを別スレッドにする。1万件の ls は実行47.19→39.16ms、最終表示62.09→54.34ms。入力と解析は従来どおりメインスレッドで処理する。
 - [x] [Mozc の先読み](performance.md#first-key-and-warm-input-with-fcitx5)は現在の入力グループに Mozc が含まれる場合だけ自動で要求する。
 - [x] [空の候補欄や未確定文字を消す際の再描画](performance.md#avoiding-redundant-frames-on-ordinary-keys)を省き、英字100キーで200フレームから100フレームに削減。ゲストの入力から画面切り替えまでの中央値は10.52→4.72ms。
+- [x] [日本語入力の重複した未確定文字・候補通知による再描画を省略](performance.md#initial-memory-and-input)。カーソル位置、変換対象、候補選択が変わった場合の描画は維持。
 - [ ] 日本語入力の機能を維持して fcitx5 の往復を含むキー送信時間を短縮する。[CPU 固定の実験](performance.md#private-ime-scheduling-experiment)では送信が0.66→0.50msに短縮したが、画面反映の中央値が13.80→17.89msに悪化したため見送り。
   - [キーとクリックの再測定](performance.md#repeated-short-runs)では、描画とバッファ交換は短縮。画面切り替え待ちが増え、キー入力から表示完了までは約4.7ms。出力中のクリックも p95 が19ms台で、ばらつきの改善は未確認。
 - [x] Alacritty も参考に既存の時間・バイト制限を調整する。複数ペインで大量出力と Ctrl+C、マウス、IME が競合する条件を測る。

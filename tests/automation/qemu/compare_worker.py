@@ -64,17 +64,25 @@ def query_frames(kind):
             "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
             "\033]9;4;0\007\033[?2026l",  # already stopped
         )]
-    elif kind in ("sync", "transmit", "delete"):
+    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry"):
         # Reuse an unplaced image and delete a different, absent ID.
         seq = {
+            "registry": "",
             "sync": "\033[?2026h\033[?2026l",
             "transmit": "\033_Ga=t,i=731,q=2,f=24,s=1,v=1;AQID\033\\",
+            "missing": "\033_Ga=p,i=732,q=2;\033\\",
+            "animation": "\033_Ga=f,i=731,r=2,q=2,f=24,s=1,v=1;BAUG\033\\"
+                         "\033_Ga=c,i=731,r=1,c=2,C=1,q=2;\033\\",
             "delete": "\033_Ga=d,d=I,i=732,q=2;\033\\",
         }[kind]
         requests = [(seq + "\033[5n", rb"\x1b\[0n")] * 5
     with raw():
         display("\033[?25l\033[H")
         try:
+            if kind == "registry":
+                # Virtual placements occupy the registry without covering text.
+                display("".join(f"\033_Ga=T,i={i},U=1,c=1,r=1,q=2,f=24,s=1,v=1;AQID\033\\"
+                                for i in range(800, 928)))
             time.sleep(0.15)  # Retire the previous probe and hide the cursor.
             start = time.monotonic_ns() // 1000
             for request, pattern in requests * 20:
@@ -91,6 +99,8 @@ def query_frames(kind):
             time.sleep(0.1)  # Include a delayed flip for the final reply.
             return start, time.monotonic_ns() // 1000, elapsed
         finally:
+            if kind == "registry":
+                display("\033_Ga=d,d=R,x=800,y=927,q=2;\033\\")
             display("\033[?25h")
 
 
@@ -335,7 +345,7 @@ def workload(name):
     if name == "probe":
         result = probe()
         if Path("frame-timing").exists():
-            for kind in ("query", "state", "sync", "transmit", "delete"):
+            for kind in ("query", "state", "sync", "transmit", "delete", "missing", "animation", "registry"):
                 result[kind + "_frames"] = query_frames(kind)
         return result
     if name == "idle":

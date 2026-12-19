@@ -84,14 +84,12 @@ impl Terminal {
             log::warn!("Kitty file transfer timed out");
             None
         };
-        self.grid.output_changed |= !matches!(job.command.action,
-            kitty::KittyAction::Query | kitty::KittyAction::Transmit);
         self.complete_decode(
             job.command,
             result.unwrap_or_else(|| Err(kitty::FILE_READ_ERROR.into())),
         );
         self.images.prune_evicted(&mut self.grid);
-        self.images.sync_placements(self.grid.placed_image_ids());
+        self.sync_image_placements();
     }
 }
 

@@ -1287,6 +1287,8 @@ pub struct Grid {
     pub current_hyperlink: Option<Arc<Hyperlink>>,
     /// Image placement list
     pub image_placements: Vec<ImagePlacement>,
+    pub(super) palette_changed: bool,
+    pub(super) placement_added: bool,
     /// Latest font metrics, also used when restoring a saved main screen.
     pub(super) image_cell_size: Option<(u32, u32)>,
     /// Cumulative number of lines scrolled off the top (for absolute image positioning)
@@ -1438,6 +1440,8 @@ impl Grid {
             bell_triggered: false,
             current_hyperlink: None,
             image_placements: Vec::new(),
+            palette_changed: true,
+            placement_added: true,
             image_cell_size: None,
             scrollback_total: 0,
             charset_g0: Charset::Ascii,
@@ -1544,6 +1548,7 @@ impl Grid {
 
     pub fn set_ansi_palette(&mut self, palette: [[f32; 4]; 16]) {
         self.ansi_palette = Some(palette);
+        self.palette_changed = true;
     }
 
     /// Convert Color to RGBA using custom palette for indexed colors
@@ -3353,6 +3358,7 @@ impl Grid {
         let slot = &mut self.custom_palette[index as usize];
         if *slot == Some((r, g, b)) { return; }
         *slot = Some((r, g, b));
+        self.palette_changed = true;
         self.output_changed = true;
         self.mark_all_dirty();
     }
@@ -3398,6 +3404,7 @@ impl Grid {
                 self.custom_palette = [None; 256];
             }
         }
+        self.palette_changed = true;
         self.output_changed = true;
         self.mark_all_dirty();
     }
@@ -4015,6 +4022,7 @@ impl Grid {
             self.image_placements.drain(..excess);
             self.mark_images_dirty();
         }
+        self.placement_added = true;
         self.image_placements.push(placement);
     }
 

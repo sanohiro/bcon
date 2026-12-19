@@ -1258,6 +1258,7 @@ impl<'a> Performer<'a> {
         };
         if *color != rgb {
             *color = rgb;
+            self.grid.palette_changed = true;
             self.grid.output_changed = true;
             self.grid.mark_all_dirty();
         }

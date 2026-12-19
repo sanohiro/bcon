@@ -1322,12 +1322,11 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
                 if !search && !segments.is_empty() { term.scroll_to_bottom(); }
+                if !state.preedit.update(segments, cursor) { continue; }
                 // The preedit is the echo of a composing key: the time to
                 // here is the fcitx5 round trip.
                 latency::sent();
                 latency::output();
-                state.preedit.segments = segments;
-                state.preedit.cursor = cursor;
                 redraw = true;
             }
             input::ime::ImeEvent::PreeditClear => {
@@ -1368,6 +1367,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                     candidates.candidates.len(),
                     candidates.selected_index
                 );
+                if state.candidates.as_ref() == Some(&candidates) { continue; }
                 state.candidates = Some(candidates);
                 redraw = true;
             }
@@ -2645,6 +2645,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
     let mut spare_fbo: Option<gpu::Fbo> = None;
     let mut spare_expiry = None;
+    // llvmpipe compiles the text pipeline on first use. Return unused
+    // compiler pages once, off the input thread, after the first draw.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: the renderer's GL context is current on this thread.
+    let mut reclaim_compiler_heap = unsafe { gl.get_parameter_string(glow::RENDERER) }
+        .starts_with("llvmpipe");
     let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     let mut frame_layout = Vec::new();
@@ -5087,19 +5093,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let now = std::time::Instant::now();
             let tab = tab_mgr.active_tab_mut();
             for pane in tab.panes.values_mut() {
-                let term = &mut pane.terminal;
-                let mut advanced = Vec::new();
-                for image in term.images.values_mut() {
-                    if image.advance_animation(now) {
-                        term.dirty_image_ids.insert(image.id);
-                        advanced.push(image.id);
-                    }
-                }
-                // Frames of images out of view are uploaded when they show again.
-                if term.grid.image_placements.iter()
-                    .any(|p| advanced.contains(&p.id) && term.placement_in_view(p)) {
-                    term.grid.mark_images_dirty();
-                    needs_redraw |= tab.zoomed_pane.is_none_or(|id| pane.id == id);
+                if tab.zoomed_pane.is_none_or(|id| pane.id == id) {
+                    needs_redraw |= pane.terminal.advance_animations(now);
                 }
             }
         }
@@ -5247,8 +5242,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         deadline = deadline.min(now + Duration::from_millis(4));
                     } else if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
                     if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
-                    if index == tab_mgr.active_tab {
-                        if let Some(at) = pane.terminal.images.animation_deadline() { deadline = deadline.min(at); }
+                    if index == tab_mgr.active_tab && tab.zoomed_pane.is_none_or(|id| pane.id == id) {
+                        if let Some(at) = pane.terminal.animation_deadline() { deadline = deadline.min(at); }
                     }
                 }
             }
@@ -5604,6 +5599,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
         let partial_render = (reuse_row && !text_only)
             || (!full_clear && !grid.is_all_dirty() && !images_in_view);
+        // A virtual placement can outlive the last placeholder on screen.
+        // Full pane draws rebuild visibility while emitting the actual tiles.
+        if !partial_render {
+            for p in grid.image_placements.iter().filter(|p| p.is_virtual) {
+                if let Some(image) = term.images.get(p.id) {
+                    image.placeholder_visible.set(false);
+                }
+            }
+        }
         let (fg_color, bg_color) = grid.display_colors();
         if let Some(fbo) = retained.as_deref().filter(|_| !full_clear || bg_color != canvas_bg) {
             let mut rect = pane.rect;
@@ -6284,6 +6288,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 (placeholder.row, placeholder.col),
                                 (cell_w, cell_h),
                             ) {
+                                image.placeholder_visible.set(true);
                                 placeholder_tiles.push((key, x + dx, y + dy, w, h, u0, v0, u1, v1));
                             }
                         }
@@ -8565,6 +8570,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     startup.mark("submitted");
                     if scanout.deadline().is_none() { startup.finish(); }
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    if std::mem::take(&mut reclaim_compiler_heap) {
+                        let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
+                            // SAFETY: glibc owns the allocator and synchronizes its arenas.
+                            unsafe { libc::malloc_trim(0); }
+                        });
+                    }
                     latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
