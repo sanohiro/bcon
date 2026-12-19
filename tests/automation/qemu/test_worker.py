@@ -44,8 +44,9 @@ class KittyFixtureTest(unittest.TestCase):
                 patch("builtins.input", return_value="") as key,
             ):
                 run("sixel", check_removal=standalone)
-                self.assertEqual(key.call_count, 5 if standalone else 1)
+                self.assertEqual(key.call_count, 6 if standalone else 1)
                 output = "".join(call.args[0] for call in display.call_args_list)
+                self.assertEqual("i=4294967295" in output and "retained" in output, standalone)
                 self.assertEqual("\033[?1070l" in output, standalone)
                 self.assertEqual("\033[?1070h" in output, standalone)
                 self.assertEqual("inserted" in output and "deleted" in output, standalone)
