@@ -872,11 +872,14 @@ impl ImageRegistry {
                     .ok_or("ENOENT:base frame not found")?.data.clone(),
             }
         };
+        let mut changed = append;
         for row in 0..height {
             let dst = ((frame.y as usize + row) * image.width as usize + frame.x as usize) * 4;
             let src = row * frame.width as usize * 4;
             let dest = &mut canvas[dst..dst + width * 4];
             let source = &frame.data[src..src + width * 4];
+            if !changed && unchanged_image_row(source, dest, frame.compose_mode) { continue; }
+            changed = true;
             if frame.compose_mode == 1 {
                 dest.copy_from_slice(source);
             } else {
@@ -917,9 +920,9 @@ impl ImageRegistry {
         // Eviction operates on whole animations, including composited frames.
         image.transient |= frame.transient;
         let current = number == image.current_frame + 1;
-        image.hidden_frame_edited |= !current && !append;
+        image.hidden_frame_edited |= changed && !current && !append;
         self.enforce_limits();
-        Ok(current)
+        Ok(current && changed)
     }
 
     /// Remove image by ID
@@ -2762,7 +2765,7 @@ impl Terminal {
                     ),
                     None => Err("ENOENT:image not found".to_string()),
                 };
-                if result.is_ok() {
+                if matches!(result, Ok(true)) {
                     if let Some(image) = self.images.images.get_mut(&cmd.image_id) {
                         if image.current_frame + 1 == cmd.dst_frame {
                             self.current_frame_changed(cmd.image_id, Some([cmd.dst_x, cmd.dst_y, cmd.width, cmd.height]));
@@ -2771,7 +2774,7 @@ impl Terminal {
                         }
                     }
                 }
-                let result = result.as_ref().map(|()| "").map_err(String::as_str);
+                let result = result.as_ref().map(|_| "").map_err(String::as_str);
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
             }
             KittyDecodeResult::Animation(cmd) => {
@@ -2884,6 +2887,14 @@ impl KittyPlacement {
     }
 }
 
+/// Check only until the first changed row. Equal translucent pixels can
+/// still change coverage when blended, so leave them to the compositor.
+fn unchanged_image_row(source: &[u8], target: &[u8], mode: u8) -> bool {
+    if mode == 1 { return source == target; }
+    source.chunks_exact(4).zip(target.chunks_exact(4))
+        .all(|(s, d)| s[3] == 0 || (s[3] == 255 && s == d))
+}
+
 /// Compose (copy) rectangle from one frame to another
 fn compose_frames(
     image: &mut TerminalImage,
@@ -2896,7 +2907,7 @@ fn compose_frames(
     width: u32,
     height: u32,
     compose_mode: u8,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if image.indexed.is_some() {
         return Err("EINVAL:indexed color images cannot be animated".into());
     }
@@ -2919,6 +2930,7 @@ fn compose_frames(
     // The protocol forbids overlap, including across rows of one frame.
     let stride = image.width as usize * 4;
     let bytes = width as usize * 4;
+    let mut changed = false;
     for row in 0..height {
         let src = (src_y + row) as usize * stride + src_x as usize * 4;
         let dst = (dst_y + row) as usize * stride + dst_x as usize * 4;
@@ -2937,6 +2949,8 @@ fn compose_frames(
                 [&mut first.data[from], &mut second.data[to]]
             }
         };
+        if !changed && unchanged_image_row(source, target, compose_mode) { continue; }
+        changed = true;
         if compose_mode == 1 {
             target.copy_from_slice(source);
             continue;
@@ -2956,7 +2970,7 @@ fn compose_frames(
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 impl Terminal {
@@ -5106,6 +5120,36 @@ mod animation_tests {
     }
 
     #[test]
+    fn transparent_blends_and_identical_frame_writes_preserve_the_texture() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.set_cell_size(8, 16);
+        feed_output(&mut t, b"\x1b_Ga=T,i=23,q=2,f=24,s=1,v=1;AQID\x1b\\");
+        let key = t.images.get(23).unwrap().scanout_key();
+        t.grid.clear_dirty();
+        t.grid.output_changed = false;
+        t.dirty_image_ids.clear();
+        for command in [
+            "a=f,r=1,f=32,z=77;AAAAAA==",
+            "a=f,r=1,f=24;AQID",
+            "a=f,r=1,f=24,C=1;AQID",
+            "a=f,f=32;AAAAAA==",
+            "a=c,r=2,c=1",
+        ] {
+            feed_output(&mut t, format!("\x1b_Gi=23,q=2,s=1,v=1,{command}\x1b\\").as_bytes());
+            assert_eq!(t.images.get(23).unwrap().scanout_key(), key, "{command}");
+            assert!(!t.grid.output_changed && !t.grid.has_dirty_rows(), "{command}");
+            assert!(t.dirty_image_ids.is_empty());
+        }
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.root_gap, 77);
+        assert_eq!(image.total_frames(), 2);
+        // Overwriting with zero alpha must still erase the previous pixel.
+        feed_output(&mut t, b"\x1b_Ga=c,i=23,q=2,r=2,c=1,C=1;\x1b\\");
+        assert!(t.grid.output_changed);
+        assert_eq!(t.images.get(23).unwrap().data, [0; 4]);
+    }
+
+    #[test]
     fn only_displayed_animation_frames_paint() {
         let mut t = Terminal::new(12, 4).unwrap();
         t.cell_width = 8;
@@ -5118,6 +5162,8 @@ mod animation_tests {
             ("a=a,i=23,c=2", false),
             ("a=f,i=23,r=2,f=24,s=1,v=1;BwgJ", true),
             ("a=c,i=23,r=2,c=1,C=1", false),
+            ("a=c,i=23,r=1,c=2,C=1", false), // identical pixels
+            ("a=f,i=23,r=1,f=24,s=1,v=1;AQID", false),
             ("a=c,i=23,r=1,c=2,C=1", true),
         ] {
             let before = t.images.get(23).map(TerminalImage::scanout_key);
@@ -5127,7 +5173,7 @@ mod animation_tests {
             assert_eq!(before != t.images.get(23).map(TerminalImage::scanout_key), paint, "{command}");
         }
         let image = t.images.get(23).unwrap();
-        assert_eq!(image.data, [7, 8, 9, 255]);
+        assert_eq!(image.data, [1, 2, 3, 255]);
         assert_eq!(image.current_frame, 1);
     }
 
