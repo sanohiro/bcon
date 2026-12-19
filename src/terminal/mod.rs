@@ -8547,6 +8547,48 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn xterm_attribute_extent_and_reversal_are_cumulative() {
+        let mut t = term(6, 3, b"\x1b[3;31m\x1b[65$x\x1b[1;2;2;4;1;4$r");
+        feed(&mut t, b"\x1b[1;2;1;6#|\x1b[2;1;2;4#|\x1b[2;5;2;6#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;1;3;4;31m\x1b[0;1;3;4;31m\x1b[0;3;31m");
+        feed(&mut t, b"\x1b[2*x\x1b[1;2;2;4;0;5;7$t\x1b[1;2;2;4#|\x1b[1;6;1;6#|\x1bP$q*x\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1b[0;3;31m\x1b[0;1;3;4;31m\x1bP1$r2*x\x1b\\");
+        assert_eq!(t.grid.pen_sgr(), "0;3;31");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[1;2;2;4;7;7$t\x1b[1;2;2;4;1;22$r");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
+    fn xterm_rectangle_copy_handles_overlap_origin_and_clipped_wide_glyphs() {
+        let mut t = term(6, 5, b"\x1b[2;4r\x1b[?6hABCDEF\r\nGHIJKL\r\nMNOPQR");
+        feed(&mut t, b"\x1b[1;1;2;5;1;2;2;1$v");
+        assert_eq!(row_text(&t, 2), "GABCDE");
+        assert_eq!(row_text(&t, 3), "MGHIJK");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (3, 6));
+        feed(&mut t, "\x1b[1;1H界語\x1b[1;2;1;4;1;3;5;1$v".as_bytes());
+        assert_eq!(row_text(&t, 3), "MGHI  ");
+        assert_wide_pairs(&t, 3);
+        assert_eq!(row_text(&t, 4), "      ");
+    }
+
+    #[test]
+    fn xterm_column_edits_stay_within_vertical_margins() {
+        let mut t = term(6, 4, b"abcdef\r\n123456\r\nABCDEF\r\n987654\x1b[2;3r\x1b[2;2H\x1b[2'}");
+        assert_eq!(row_text(&t, 1), "1  234");
+        assert_eq!(row_text(&t, 2), "A  BCD");
+        feed(&mut t, b"\x1b['~");
+        assert_eq!(row_text(&t, 1), "1 234 ");
+        assert_eq!(row_text(&t, 2), "A BCD ");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 1));
+        feed(&mut t, b"\x1b[H\x1b[2'~");
+        assert_eq!(row_text(&t, 0), "abcdef");
+        assert_eq!(row_text(&t, 1), "1 234 ");
+        assert_eq!(row_text(&t, 3), "987654");
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;

@@ -1399,6 +1399,7 @@ pub struct Grid {
     // xterm numbered entries survive a pop. Kitty's OSC stack consumes entries.
     pub(super) xterm_palettes: Vec<Option<PaletteSnapshot>>,
     pub(super) palette_depth: usize,
+    pub(super) attribute_extent: u16,
 
     // ===== Grouped state =====
     /// Terminal mode flags
@@ -1545,6 +1546,7 @@ impl Grid {
             color_stack: VecDeque::new(),
             xterm_palettes: Vec::new(),
             palette_depth: 0,
+            attribute_extent: 0,
             modes: TerminalModes::new(),
             last_motion_report: Default::default(),
             visible: true,
@@ -3585,12 +3587,27 @@ impl Grid {
         }
     }
 
+    pub(super) fn edit_columns(&mut self, count: usize, insert: bool) {
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) { return; }
+        let col = self.cursor_col.min(self.cols - 1);
+        for row in self.scroll_top..=self.scroll_bottom {
+            if insert {
+                self.insert_at(row, col, count);
+            } else {
+                self.delete_at(row, col, count);
+            }
+        }
+        self.output_changed = true;
+    }
+
     /// Delete characters (CSI P / DCH)
     /// Delete n characters from cursor position and shift right characters left
     pub fn delete_chars(&mut self, n: usize) {
         self.cancel_pending_wrap();
-        let row = self.cursor_row;
-        let col = self.cursor_col;
+        self.delete_at(self.cursor_row, self.cursor_col, n);
+    }
+
+    fn delete_at(&mut self, row: usize, col: usize, n: usize) {
         let n = n.min(self.cols - col);
 
         if n == 0 { return; }
@@ -3628,8 +3645,10 @@ impl Grid {
     /// Uses current SGR background color for inserted spaces
     pub fn insert_chars(&mut self, n: usize) {
         self.cancel_pending_wrap();
-        let row = self.cursor_row;
-        let col = self.cursor_col;
+        self.insert_at(self.cursor_row, self.cursor_col, n);
+    }
+
+    fn insert_at(&mut self, row: usize, col: usize, n: usize) {
         let n = n.min(self.cols - col);
 
         if n == 0 { return; }
@@ -3826,6 +3845,7 @@ impl Grid {
         self.modes.backarrow_sends_bs = false;
         self.saved_modes.clear();
         self.sgr_stack.clear();
+        self.attribute_extent = 0;
         self.sgr_overflow = 0;
         self.modes.size_updates = false;
         self.modes.insert_mode = false;
@@ -4056,6 +4076,63 @@ impl Grid {
             if changed {
                 self.output_changed = true;
                 self.mark_edited(row);
+            }
+        }
+    }
+
+    /// Copy bottom-up when moving down, so overlapping copies need only one row of scratch.
+    pub(super) fn copy_rectangle(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>,
+        top: usize, left: usize)
+    {
+        let Some((dest_rows, dest_cols)) = self.rectangle([top, left, 0, 0]) else { return };
+        let height = rows.len().min(dest_rows.len());
+        let width = cols.len().min(dest_cols.len());
+        let left = dest_cols.start;
+        let end = left + width;
+        let mut line = Vec::with_capacity(width);
+        for i in 0..height {
+            let offset = if dest_rows.start > rows.start { height - i - 1 } else { i };
+            let dest = dest_rows.start + offset;
+            line.clear();
+            line.extend_from_slice(&self.screen_row(rows.start + offset)[cols.start..cols.start + width]);
+            if line[0].width == 0 { line[0] = self.blank_cell(); }
+            if line[width - 1].width == 2 { line[width - 1] = self.blank_cell(); }
+            self.remove_images_at_cell(dest, left, width);
+            if self.screen_row(dest)[left..end] == line { continue; }
+            self.clear_wide_char_at(dest, left);
+            self.clear_wide_char_at(dest, end - 1);
+            self.cells[dest][left..end].clone_from_slice(&line);
+            self.mark_edited(dest);
+            self.output_changed = true;
+        }
+    }
+
+    pub(super) fn change_rectangle_attrs(&mut self, rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>, set: CellAttrs, clear: CellAttrs, toggle: CellAttrs)
+    {
+        for row in rows.clone() {
+            let stream = self.attribute_extent != 2;
+            let mut start = if stream && row > rows.start { 0 } else { cols.start };
+            let mut end = if stream && row + 1 < rows.end { self.cols } else { cols.end };
+            if start > 0 && self.cell(row, start).width == 0 { start -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            let mut changed = false;
+            for col in start..end {
+                let old = self.cell(row, col).attrs;
+                let attrs = ((old - clear) | set) ^ toggle;
+                if attrs == old { continue; }
+                let cell = self.cell_mut(row, col);
+                cell.attrs = attrs;
+                if (old ^ attrs).contains(CellAttrs::UNDERLINE) {
+                    cell.underline_style = if attrs.contains(CellAttrs::UNDERLINE) {
+                        UnderlineStyle::Single
+                    } else { UnderlineStyle::None };
+                }
+                changed = true;
+            }
+            if changed {
+                self.mark_dirty(row);
+                self.output_changed = true;
             }
         }
     }

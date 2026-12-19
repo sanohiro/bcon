@@ -402,25 +402,56 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
-            ('|', [b'#']) | ('x' | 'z' | '{', [b'$']) => {
-                let mut bounds = [0; 4];
-                let mut args = params.iter();
+            ('x', [b'*']) if param0 <= 2 => self.grid.attribute_extent = param0,
+            ('}' | '~', [b'\'']) => self.grid.edit_columns(param_or_default(param0, 1), action == '}'),
+            ('|', [b'#']) | ('x' | 'z' | '{' | 'v' | 'r' | 't', [b'$']) => {
+                if ignore || params.iter().any(|p| p.len() != 1) { return; }
+                let mut args = params.iter().map(|p| usize::from(p[0]));
                 let fill = if action == 'x' {
-                    let Some([code @ (32..=126 | 160..=255)]) = args.next() else { return };
-                    Some(char::from(*code as u8))
+                    let Some(code @ (32..=126 | 160..=255)) = args.next() else { return };
+                    Some(char::from(code as u8))
                 } else { None };
-                if ignore || params.len() > 4 + usize::from(fill.is_some()) { return; }
-                for (value, param) in bounds.iter_mut().zip(args) {
-                    let [n] = *param else { return };
-                    *value = usize::from(n);
-                }
-                if let Some((rows, cols)) = self.grid.rectangle(bounds) {
-                    if action == '|' {
+                let bounds = std::array::from_fn(|_| args.next().unwrap_or(0));
+                let Some((rows, cols)) = self.grid.rectangle(bounds) else { return };
+                match action {
+                    'v' if params.len() <= 8 => {
+                        // DECCRA page parameters both refer to the only active page.
+                        let top = args.nth(1).unwrap_or(1);
+                        let left = args.next().unwrap_or(1);
+                        self.grid.copy_rectangle(rows, cols, top, left);
+                    }
+                    'v' => {}
+                    'r' | 't' => {
+                        let all = CellAttrs::BOLD | CellAttrs::UNDERLINE | CellAttrs::BLINK | CellAttrs::INVERSE;
+                        let (mut set, mut clear, mut toggle) = (CellAttrs::empty(), CellAttrs::empty(), CellAttrs::empty());
+                        // Fold the ordered operations once, including repeated reversals.
+                        for code in args.chain((params.len() <= 4).then_some(0)) {
+                            let attr = match code {
+                                0 => all,
+                                1 | 22 => CellAttrs::BOLD,
+                                4 | 24 => CellAttrs::UNDERLINE,
+                                5 | 25 => CellAttrs::BLINK,
+                                7 | 27 => CellAttrs::INVERSE,
+                                _ => continue,
+                            };
+                            if action == 't' {
+                                if code <= 7 { toggle.toggle(attr); }
+                            } else if code == 0 || code >= 22 {
+                                clear.insert(attr);
+                                set.remove(attr);
+                            } else {
+                                set.insert(attr);
+                                clear.remove(attr);
+                            }
+                        }
+                        self.grid.change_rectangle_attrs(rows, cols, set, clear, toggle);
+                    }
+                    _ if args.next().is_some() => {}
+                    '|' => {
                         let sgr = self.grid.rectangle_sgr(rows, cols);
                         self.pty_response.extend_from_slice(format!("\x1b[{sgr}m").as_bytes());
-                    } else {
-                        self.grid.edit_rectangle(rows, cols, fill, action == '{');
                     }
+                    _ => self.grid.edit_rectangle(rows, cols, fill, action == '{'),
                 }
             }
             ('P' | 'Q', [b'#']) => self.xterm_palette(action, params),
@@ -1998,6 +2029,8 @@ impl<'a> Performer<'a> {
             "m" => {
                 Some(format!("\x1bP1$r{}m\x1b\\", self.grid.pen_sgr()))
             }
+            "*x" => Some(format!("\x1bP1$r{}*x\x1b\\", self.grid.attribute_extent)),
+            "*|" => Some(format!("\x1bP1$r{}*|\x1b\\", self.grid.rows())),
             // DECSTBM (scroll region)
             "r" => {
                 let (top, bottom) = self.grid.scroll_region_1based();
