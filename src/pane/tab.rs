@@ -612,6 +612,19 @@ mod navigation_tests {
     }
 
     #[test]
+    fn spanning_pane_has_no_diagonal_neighbor_at_screen_edges() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert_eq!(tab.active_pane, PaneId(0));
+        assert!(!tab.navigate(NavDirection::Up, area));
+        assert!(!tab.swap_active(NavDirection::Down, area));
+        assert_eq!(tab.active_pane().rect.height, area.height);
+    }
+
+    #[test]
     fn exchange_keeps_focus_and_nested_split_geometry() {
         let area = PaneRect::new(0., 0., 1000., 600.);
         let mut tab = Tab::new(PaneId(0), terminal(), area);

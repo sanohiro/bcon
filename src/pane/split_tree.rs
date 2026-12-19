@@ -232,45 +232,28 @@ impl SplitTree {
         direction: NavDirection,
         rects: &std::collections::HashMap<PaneId, PaneRect>,
     ) -> Option<PaneId> {
-        let current_rect = rects.get(&current_pane)?;
-        let cx = current_rect.x + current_rect.width / 2.0;
-        let cy = current_rect.y + current_rect.height / 2.0;
-        // Panes beside the current one (sharing rows for left/right, columns
-        // for up/down) win over diagonal ones, whose centers may be closer.
-        let overlaps = |r: &PaneRect| match direction {
-            NavDirection::Left | NavDirection::Right => {
-                r.y < current_rect.y + current_rect.height && current_rect.y < r.y + r.height
-            }
-            NavDirection::Up | NavDirection::Down => {
-                r.x < current_rect.x + current_rect.width && current_rect.x < r.x + r.width
-            }
+        // Compare facing edges, not centers. A full-height pane has no
+        // up/down neighbor even when a pane to its side is split in two.
+        let axes = |r: &PaneRect| match direction {
+            NavDirection::Left | NavDirection::Right => (r.x, r.width, r.y, r.height),
+            NavDirection::Up | NavDirection::Down => (r.y, r.height, r.x, r.width),
         };
-
-        let leaves = self.leaves();
-        let mut best: Option<(PaneId, (bool, f32))> = None;
-
-        for &pid in &leaves {
-            if pid == current_pane {
+        let (start, size, cross, span) = axes(rects.get(&current_pane)?);
+        let mut best: Option<(PaneId, (f32, f32, f32))> = None;
+        for pid in self.leaves() {
+            let Some(rect) = rects.get(&pid) else { continue };
+            let (pos, length, offset, width) = axes(rect);
+            let gap = match direction {
+                NavDirection::Left | NavDirection::Up => start - (pos + length),
+                NavDirection::Right | NavDirection::Down => pos - (start + size),
+            };
+            let shared = (cross + span).min(offset + width) - cross.max(offset);
+            if gap < 0.0 || shared <= 0.0 || length <= 0.0 {
                 continue;
             }
-            let rect = match rects.get(&pid) {
-                Some(r) => r,
-                None => continue,
-            };
-            let px = rect.x + rect.width / 2.0;
-            let py = rect.y + rect.height / 2.0;
-
-            let valid = match direction {
-                NavDirection::Left => px < cx,
-                NavDirection::Right => px > cx,
-                NavDirection::Up => py < cy,
-                NavDirection::Down => py > cy,
-            };
-            if !valid {
-                continue;
-            }
-
-            let score = (!overlaps(rect), (px - cx).abs() + (py - cy).abs());
+            // Prefer the nearest divider, then the longest shared edge.
+            // Resolve equal spans by center distance and stable tree order.
+            let score = (gap, -shared, (cross + span * 0.5 - (offset + width * 0.5)).abs());
             if best.is_none_or(|(_, best)| score < best) {
                 best = Some((pid, score));
             }
@@ -381,6 +364,17 @@ mod tests {
         assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, &rects), Some(PaneId(0)));
         assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, &rects), Some(PaneId(2)));
         assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, &rects), None);
+    }
+
+    #[test]
+    fn navigation_favors_shared_edge_over_center_distance() {
+        let mut tree = SplitTree::new(PaneId(0));
+        tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
+        tree.split(PaneId(1), PaneId(2), Direction::Vertical, 0.45);
+        tree.split(PaneId(2), PaneId(3), Direction::Vertical, 0.5);
+        let rects = crate::pane::layout::calculate_layout(&tree, PaneRect::new(0., 0., 1000., 600.));
+        assert_eq!(tree.navigate(PaneId(0), NavDirection::Right, &rects), Some(PaneId(1)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Down, &rects), Some(PaneId(2)));
     }
 
     #[test]
