@@ -253,6 +253,10 @@ def unmute_hda():
 
 
 def workload(name):
+    if name == "vt-audit":
+        import vt_audit
+        with raw():
+            return vt_audit.worker()
     display("\033[0m\033[2J\033[H")
     if name == "touchpad":
         # Record completed SGR wheel reports in the same clock as uinput.

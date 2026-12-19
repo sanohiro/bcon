@@ -12,6 +12,20 @@ reported for review since the two terminals intentionally differ.
 See the [pinned revision and probe commands](../../docs/alacritty-probes.ja.md)
 and [expected differences](../../docs/alacritty-vt.ja.md).
 
+## Ghostty comparison
+
+Prepare the [GUI guest](#comparing-terminals-in-the-background) first.
+Run `python3 tests/automation/qemu/vt_audit.py` to compare terminal replies,
+cursor positions and keyboard input. The script prints differences and saves
+both JSON files in the directory it prints. Differences need manual review.
+Use `--pty` only in a disposable terminal since the probes clear the screen
+and change modes.
+
+Run `python3 tests/automation/ghostty_history.py` separately on the host to
+measure bcon search and copy costs in a temporary source tree.
+See the [measurements](../../docs/ghostty.ja.md) and
+[probe details](../../docs/ghostty-probes.ja.md).
+
 ## RPM guests
 
 Run one command per distribution from the repository root. Use the same QEMU
