@@ -352,6 +352,11 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `casty` | Click an input on a local page, submit a form, verify the HTTP request, go back and forward and check the displayed page colors. |
 | `ucs` | Save the ucs-detect wide-character sample to `width.json`. Any difference from the guest's wcwidth tables fails the case. |
 
+The touchpad case pauses the two fingers before the first complete
+scroll step. It checks for the same 1–19 pixel shift across the grid,
+including the last row, and verifies that the bottom margin stays clear.
+It then completes the gesture and returns to live output.
+
 The guest creates a temporary Linux uinput touchpad for libinput. No host
 input device or host root access is needed. LazyVim uses its starter with
 the Lua fuzzy matcher and online tool installation disabled. Doom uses the

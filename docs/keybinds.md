@@ -112,7 +112,8 @@ select_left = []
 ## Mouse controls
 
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse.
-- Tilt the wheel or slide two fingers sideways on a touchpad to scroll horizontally.
+- Slide two fingers vertically to move through bcon's history pixel by pixel. Lifting your fingers aligns the nearest row. Selection, search and copy mode keep whole-row steps.
+- Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
 - Swipe left or right with three fingers to switch bcon tabs.
 - Side buttons depend on the application. For example, a browser can use them for Back and Forward.
 

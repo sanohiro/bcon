@@ -6,6 +6,51 @@ use crate::{
     terminal::{Terminal, WheelRemainder},
 };
 
+/// During a two-finger scroll, scroll_offset names the partially visible
+/// top row. The clipped fraction is presentation state, never PTY motion.
+pub struct HistorySlide {
+    pub pane: PaneId,
+    pub stream: u64,
+    pub clipped: f64,
+}
+
+impl HistorySlide {
+    pub fn position(offset: usize, clipped: f64, lines: f64, limit: usize) -> (usize, f64) {
+        let position = (offset as f64 - clipped - lines).clamp(0.0, limit as f64);
+        // Suppress floating-point residue at a whole row, including live view.
+        let position = if (position - position.round()).abs() < 1e-9 {
+            position.round()
+        } else {
+            position
+        };
+        let top = position.ceil();
+        (top as usize, top - position)
+    }
+
+    pub fn finish(self, tabs: &mut crate::pane::tab::TabManager) {
+        if let Some(pane) = tabs.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&self.pane)) {
+            let term = &mut pane.terminal;
+            if self.clipped >= 0.5 {
+                term.scroll_forward(1);
+            }
+            term.mark_all_dirty();
+        }
+    }
+}
+
+#[test]
+fn history_slide_clips_without_losing_subpixel_motion() {
+    let (mut top, mut clip) = (0, 0.0);
+    for _ in 0..5 {
+        (top, clip) = HistorySlide::position(top, clip, -0.25, 3);
+    }
+    assert_eq!((top, clip), (2, 0.75));
+    assert_eq!(HistorySlide::position(top, clip, 0.5, 3), (1, 0.25));
+    assert_eq!(HistorySlide::position(top, clip, 2.0, 3), (0, 0.0));
+    assert_eq!(HistorySlide::position(top, clip, -2.0, 3), (3, 0.0));
+    assert_eq!(HistorySlide::position(0, 0.0, -1.0, 0), (0, 0.0));
+}
+
 #[derive(Default)]
 pub struct PointerState {
     pub selecting: bool,

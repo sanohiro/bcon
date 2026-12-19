@@ -2600,6 +2600,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_fds = Vec::new();
 
     // Mouse state
+    use input::pointer::HistorySlide;
+    let mut history_slide: Option<HistorySlide> = None;
     let mut pointer = input::pointer::PointerState::default();
     let mut mouse_x: f64 = (screen_w / 2) as f64;
     let mut mouse_y: f64 = (screen_h / 2) as f64;
@@ -2792,6 +2794,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 || !c.panes.iter().all(|id| tab.panes.contains_key(id))
         }) {
             toast_notifications.retain(|t| t.show_until != close.deadline);
+            needs_redraw = true;
+        }
+        if let Some(slide) = history_slide.take_if(|s| {
+            !restore.master || mouse_pane != Some(current_active_pid)
+                || trial_until.is_some() || notification_panel_open
+                || tab_mgr.active_tab().panes.get(&s.pane).is_none_or(|p| {
+                    p.terminal.scroll_offset == 0 || p.terminal.mouse_mode_enabled()
+                        || p.terminal.grid.is_alternate_screen() || p.terminal.is_synchronized_update()
+                })
+        }) {
+            slide.finish(&mut tab_mgr);
             needs_redraw = true;
         }
         if mouse_pane != Some(current_active_pid) {
@@ -3925,6 +3938,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             compose_target = Some(ime_target);
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                // Settle before hit testing, switching devices or handing input
+                // to an application. The finger stop carries no wheel motion.
+                if let Some(slide) = history_slide.take_if(|s| !matches!(&event,
+                    input::evdev::InputEvent::Mouse(input::MouseEvent::Scroll {
+                        finger: true, stream, x, y, axis, lines, ..
+                    }) if *stream == s.stream
+                        && (*axis != input::ScrollAxis::Vertical || *lines != 0.0)
+                        && (!multi_pane_mouse || pane_hit_rects.iter().any(|(id, r)|
+                            *id == s.pane && r.contains(*x as f32, *y as f32)))
+                )) {
+                    slide.finish(&mut tab_mgr);
+                    term = tab_mgr.active_terminal_mut();
+                    needs_redraw = true;
+                }
                 // Keep modifier releases paired with the original key presses.
                 // Unrelated input cancels the prompt and follows normal dispatch.
                 let mut swap_direction = None;
@@ -4986,7 +5013,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         pointer.held.retain(|held| held != button);
                     }
-                    input::MouseEvent::Scroll { axis, lines, notches, x, y, stream } => {
+                    input::MouseEvent::Scroll { axis, finger, lines, notches, x, y, stream } => {
                         let (mouse_offset_x, mouse_offset_y, target) = if multi_pane_mouse {
                             let Some((pid, rect)) = pane_hit_rects.iter()
                                 .find(|(_, r)| r.contains(*x as f32, *y as f32)) else { continue };
@@ -5003,6 +5030,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // (xterm sends wheel events even in X10 mode)
                         let use_mouse_wheel = term.mouse_mode_enabled();
 
+                        if *finger && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
+                            && !term.grid.is_alternate_screen() && term.search.is_none()
+                            && term.copy_mode.is_none() && term.selection.is_none()
+                            && !pointer.selecting && !term.is_synchronized_update()
+                        {
+                            let clipped = history_slide.as_ref().map_or(0.0, |s| s.clipped);
+                            let (top, next) = HistorySlide::position(term.scroll_offset, clipped,
+                                *lines, term.grid.scrollback_len());
+                            if top != term.scroll_offset || (clipped * cell_h as f64).round()
+                                != (next * cell_h as f64).round()
+                            {
+                                term.scroll_offset = top;
+                                term.mark_all_dirty();
+                                needs_redraw = true;
+                            }
+                            history_slide = (next > 0.0).then_some(HistorySlide {
+                                pane: target, stream: *stream, clipped: next,
+                            });
+                            term = tab_mgr.active_terminal_mut();
+                            continue;
+                        }
                         let amount = if use_mouse_wheel { *notches } else { *lines };
                         let steps = pointer.wheel(Some(target), *stream).steps(*axis, amount, use_mouse_wheel);
                         if steps != 0 && use_mouse_wheel {
@@ -5748,8 +5796,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A placement can blend over multiple rows. Redraw that pane together
         // while one is in view; placements scrolled out of view do not count.
         let images_in_view = grid.image_placements.iter().any(|p| term.placement_in_view(p));
+        let shift = history_slide.as_ref()
+            .filter(|s| s.pane == render_pane_id && term.scroll_offset != 0)
+            .map_or(0.0, |s| (s.clipped * cell_h as f64).round() as f32);
+        let view_top = margin_y;
+        let margin_y = view_top - shift;
+        let view_rows = grid.rows() + usize::from(shift > 0.0);
         let partial_render = (reuse_row && !text_only)
-            || (!full_clear && !grid.is_all_dirty() && !images_in_view);
+            || (shift == 0.0 && !full_clear && !grid.is_all_dirty() && !images_in_view);
         // A virtual placement can outlive the last placeholder on screen.
         // Full pane draws rebuild visibility while emitting the actual tiles.
         if !partial_render {
@@ -5853,7 +5907,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     (p.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
                 };
-                if display_row < 0 || display_row >= grid.rows() as isize {
+                if display_row < 0 || display_row >= view_rows as isize {
                     return None;
                 }
                 Some((
@@ -5871,9 +5925,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Reuse the background pass to gate glyph splitting on rows with
         // actual color changes, including ANSI colors and inverse video.
         mixed_bg_rows.clear();
-        mixed_bg_rows.resize(grid.rows(), false);
+        mixed_bg_rows.resize(view_rows, false);
         // Combine consecutive cells with same background into single rectangles
-        for row in 0..grid.rows() {
+        for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
             if partial_render && !grid.is_row_dirty(row) {
                 continue;
@@ -6016,7 +6070,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Only show search highlights on the active pane
         if is_active && term.search.is_some() {
             let current_match = term.current_search_match();
-            for row in 0..grid.rows() {
+            for row in 0..view_rows {
                 if partial_render && !grid.is_row_dirty(row) { continue; }
                 let matches = term.get_search_matches_for_display_row(row);
                 for (start_col, end_col, match_idx) in matches {
@@ -6069,7 +6123,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Pass 2: Text rendering (FreeType LCD mode) ===
         let max_cols = grid.cols();
 
-        for row in 0..grid.rows() {
+        for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
             if partial_render && !grid.is_row_dirty(row) {
                 continue;
@@ -7174,6 +7228,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         startup.mark("grid_built");
         // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
+        // Include both partially visible rows but keep their ink inside
+        // the terminal grid, even for a rotated or split display.
+        let clip_view = || {
+            let r = pane.rect;
+            let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
+            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, h), display_config.rotation,
+                display_config.width, display_config.height);
+        };
+        if shift > 0.0 { clip_view(); }
         curly_renderer.flush(gl, screen_w, screen_h);
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
@@ -7191,7 +7254,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if term.images.get(placement.id).is_none() {
                 continue;
             }
-            let pane_rows = grid.rows();
+            let pane_rows = view_rows;
             let display_row = if placement.overlay {
                 placement.row as isize
             } else {
@@ -7205,18 +7268,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
-            let y = margin_y + display_row as f32 * cell_h + offset;
+            let y = if placement.overlay { view_top } else { margin_y }
+                + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_row {
-            let r = pane.rect;
-            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
-                display_config.width, display_config.height);
-        }
+        if !reuse_row && shift == 0.0 { clip_view(); }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_row && shift == 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
@@ -7246,7 +7306,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if term.images.get(placement.id).is_none() {
                 continue;
             }
-            let pane_rows = grid.rows();
+            let pane_rows = view_rows;
             let display_row = if placement.overlay {
                 placement.row as isize
             } else {
@@ -7260,16 +7320,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
-            let y = margin_y + display_row as f32 * cell_h + offset;
+            let y = if placement.overlay { view_top } else { margin_y }
+                + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
-        if !reuse_row {
-            let r = pane.rect;
-            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, r.height), display_config.rotation,
-                display_config.width, display_config.height);
-        }
+        if !reuse_row && shift == 0.0 { clip_view(); }
         image_renderer.flush(gl, screen_w, screen_h, &term.images);
         if !reuse_row { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 

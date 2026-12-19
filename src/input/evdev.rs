@@ -283,6 +283,21 @@ fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     apply_current_mods(event, mods);
 }
 
+// A diagonal two-finger drag often includes sideways drift. Keep intentional
+// horizontal movement and always deliver the per-axis stop to clear fractions.
+fn suppress_horizontal(x: f64, y: f64) -> bool {
+    x != 0.0 && x.abs() <= y.abs()
+}
+
+#[test]
+fn horizontal_drift_preserves_stops_and_sideways_swipes() {
+    assert!(suppress_horizontal(-0.2, 1.0));
+    assert!(suppress_horizontal(1.0, -1.0));
+    assert!(!suppress_horizontal(0.0, 1.0));
+    assert!(!suppress_horizontal(1.0, 0.0));
+    assert!(!suppress_horizontal(-2.0, 0.5));
+}
+
 #[derive(PartialEq)]
 enum PointerSource { Button, Wheel, Finger, Continuous }
 
@@ -315,7 +330,7 @@ pub enum MouseEvent {
     /// Button release
     ButtonRelease { button: MouseButton, x: f64, y: f64 },
     /// Negative values scroll up or left. Local history uses lines.
-    Scroll { axis: Axis, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
+    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
     /// libinput was suspended after a dispatch error.
     Cancel,
     /// Gesture action (resolved from swipe/pinch)
@@ -800,13 +815,20 @@ impl EvdevKeyboard {
                                 PointerEvent::ScrollFinger(_) => PointerSource::Finger,
                                 _ => PointerSource::Continuous,
                             };
+                            let finger = source == PointerSource::Finger;
                             let stream = self.pointer_stream(scroll.device(), source);
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
                                         (s.scroll_value_v120(axis) / 120.0, 3.0),
-                                    PointerEvent::ScrollFinger(s) if s.has_axis(axis) =>
-                                        (s.scroll_value(axis) / 15.0, 1.0),
+                                    PointerEvent::ScrollFinger(s) if s.has_axis(axis) => {
+                                        let value = s.scroll_value(axis);
+                                        if axis == Axis::Horizontal && s.has_axis(Axis::Vertical)
+                                            && suppress_horizontal(value, s.scroll_value(Axis::Vertical)) {
+                                            continue;
+                                        }
+                                        (value / 15.0, 1.0)
+                                    }
                                     PointerEvent::ScrollContinuous(s) if s.has_axis(axis) =>
                                         (s.scroll_value(axis) / 15.0, 1.0),
                                     _ => continue,
@@ -814,7 +836,7 @@ impl EvdevKeyboard {
                                 // Finger/continuous scrolls end with a zero-valued stop event.
                                 if notches.is_finite() && (notches != 0.0 || !matches!(scroll, PointerEvent::ScrollWheel(_))) {
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                        axis, lines: notches * lines_per_notch, notches, x, y, stream,
+                                        axis, finger, lines: notches * lines_per_notch, notches, x, y, stream,
                                     }));
                                 }
                             }
@@ -888,7 +910,16 @@ impl EvdevKeyboard {
                         events.retain(|event| !matches!(event,
                             InputEvent::Mouse(MouseEvent::Gesture(_, owner)) if *owner == removed));
                         self.gesture.take_if(|(owner, _)| *owner == removed);
-                        self.source.take_if(|(owner, _)| *owner == removed);
+                        if let Some((_, PointerSource::Finger)) =
+                            self.source.take_if(|(owner, _)| *owner == removed)
+                        {
+                            // A disappearing pad may never send its final axis stop.
+                            let (x, y) = self.logical_mouse();
+                            events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                axis: Axis::Vertical, finger: true, lines: 0.0, notches: 0.0,
+                                x, y, stream: self.stream,
+                            }));
+                        }
                         // A mouse or touchpad going away (Bluetooth sleep)
                         // must not drop the modifiers held on the keyboard.
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {

@@ -616,8 +616,24 @@ class Guest:
                 self.pointer(150, 120, "wheel-up")
                 self.pointer(150, 120, "wheel-up", False)
             else:
-                self.shell("sudo modprobe uinput && (sudo timeout 60 python3 touchpad.py "
-                           ">pad.log 2>&1 </dev/null &)")
+                before = self.frame()
+                self.shell("sudo modprobe uinput && (sudo timeout 60 python3 touchpad.py partial "
+                           ">pad.log 2>&1 </dev/null &) && "
+                           "timeout 8 sh -c 'until test -f partial-touch; do sleep .02; done'")
+
+                def partial(frame):
+                    # Both the repeating rows and the bottom row must move by
+                    # the same non-integral number of cells, within the grid.
+                    for dy in range(1, 20):
+                        if (frame.crop((8, 8+dy, 65, 748)).tobytes()
+                                == before.crop((8, 8, 65, 748-dy)).tobytes()
+                                and frame.crop((8, 748, 65, 768)).tobytes()
+                                == before.crop((8, 748, 65, 768)).tobytes()):
+                            return True
+                    return False
+
+                self.expect("touchpad-partial", partial)
+                self.shell("touch continue-touch")
             self.expect(name+"-up", lambda im: self.font.find(im, "scrollback")
                         and not self.font.find(im, "bottom"))
             if name == "wheel":

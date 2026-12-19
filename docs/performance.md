@@ -84,12 +84,49 @@ Even with the same net movement, a program can act on each step.
 We kept the original threshold. These synthetic reversals also show why
 a return to the starting position cannot guarantee zero reports.
 
-A candidate for local history is [kitty's pixel scrolling](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.pixel_scroll).
-A fractional offset could move the viewport before a whole line has
-accumulated while retaining discrete SGR events in applications.
-Test selection hit positions, wide characters, images, direction changes
-and alignment after lift before adopting this approach. The comparison
-above measures application reporting only.
+### Local scrolling and diagonal input
+
+Following [kitty's approach to pixel scrolling](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.pixel_scroll),
+bcon moves the history viewport before a full row accumulates. It clips
+both ends of the grid and draws one additional row. A paused two-finger
+gesture in the 10×20 fixture moved text, Japanese glyphs and a Kitty
+placement by the same 11 pixels. The original build failed the
+partial-motion check. Selection, search and copy mode retain whole rows.
+Lifting the fingers or beginning another interaction aligns to the
+nearest row before hit testing.
+
+For a diagonal gesture we moved both contacts by 0.8 mm horizontally
+and 1.2 mm vertically per sample for 25 movements, 12 ms apart. With
+mouse reporting enabled the guest received 19 vertical and 12 horizontal
+wheel events before filtering. After filtering it received the same
+19 vertical events and zero horizontal events. Horizontal-only and
+vertical-only controls at 1.2 mm per sample each delivered 19 events
+on both builds. The filter only applies to simultaneous touchpad axes.
+These are synthetic gestures in a KVM guest.
+
+### First draw with grayscale glyphs
+
+The default R8 glyph atlas contains a single coverage value. Compiling
+the text shader for that format skips subpixel reordering, fringe
+reduction and channel mixing. LCD modes keep their RGB path. Rewriting
+only the color transfer functions as vector operations did not improve
+startup in a separate six-pair trial.
+
+We alternated ten release pairs against `ca7c62b` on llvmpipe with the
+USB tablet and `--echo-delay-ms 0`, excluding the initial pair. Each
+entry gives median milliseconds before and after. Shader mode clears
+the guest shader cache and keeps the file cache warm.
+
+| Cache | Launch to visible marker | Faster launches | Immediate key to visible echo | Launch to visible echo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh shader cache | 161.36 → 154.79 | 9/10 | 14.42 → 14.60 | 175.50 → 169.30 |
+| Warm | 105.72 → 104.90 | 6/10 | 14.47 → 14.48 | 120.63 → 119.12 |
+
+The improvement is concentrated in first use. Warm startup and immediate
+key response were close. Comparing the functional runs found 49 identical
+captures and eight with differences confined to known dynamic regions.
+Both live btop views passed manual review. These timings exclude physical
+scanout and do not predict the cost of other GPU drivers.
 
 ## Repeated output and image updates
 

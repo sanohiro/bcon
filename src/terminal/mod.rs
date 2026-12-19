@@ -3119,17 +3119,15 @@ impl Terminal {
         let total_scrollback = self.grid.scrollback_len();
         let grid_rows = self.grid.rows();
 
-        // Number of rows to fetch from scrollback out of total displayed rows
-        let scrollback_rows_shown = self.scroll_offset.min(grid_rows);
-
-        if display_row < scrollback_rows_shown {
+        // A clipped viewport may also request the first row below the grid.
+        if display_row < self.scroll_offset {
             // Fetch from scrollback
             let sb_idx = total_scrollback - self.scroll_offset + display_row;
             return self.grid.history_cell(sb_idx, col).unwrap_or_else(|| Cell::empty_ref());
         }
 
         // Fetch from grid row
-        let grid_row = display_row - scrollback_rows_shown;
+        let grid_row = display_row - self.scroll_offset;
         if grid_row < grid_rows {
             self.grid.cell(grid_row, col)
         } else {
@@ -4638,6 +4636,16 @@ mod animation_tests {
             feed_output(&mut term, b"\x1b_Ga=d,d=I,i=42,p=7,q=2;\x1b\\");
             assert!(term.grid.image_placements.is_empty());
             assert!(!term.images.contains(42));
+        }
+    }
+
+    #[test]
+    fn clipped_history_fetches_one_more_row_across_the_live_boundary() {
+        let mut term = Terminal::with_scrollback(8, 3, 6, "xterm").unwrap();
+        feed_output(&mut term, "A\r\nB\r\nC\r\n日\r\nE\r\nF\r\nG".as_bytes());
+        for (offset, expected) in [(4, '日'), (3, 'E'), (2, 'F'), (1, 'G')] {
+            term.scroll_offset = offset;
+            assert_eq!(term.display_cell(term.grid.rows(), 0).ch(), expected);
         }
     }
 

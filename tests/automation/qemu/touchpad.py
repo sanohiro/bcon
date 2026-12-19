@@ -36,6 +36,10 @@ def swipe(start, step, frames=36):
         if i == 1:
             first_motion = time.monotonic_ns()
         event(0, 0, 0)
+        if "partial" in sys.argv and step < 0 and i == 6:
+            open("partial-touch", "w").close()
+            while not os.path.exists("continue-touch"):
+                time.sleep(.02)
         time.sleep(.012)
     event(EV_KEY, BTN_TOUCH, 0)
     event(EV_KEY, BTN_DOUBLE, 0)
@@ -109,7 +113,7 @@ elif "tap" in sys.argv:
     event(EV_ABS, TRACK, -1)
     event(0, 0, 0)
 else:
-    swipe(570, -12)
+    swipe(570, -4 if "partial" in sys.argv else -12)
     time.sleep(.4)
     while not os.path.exists("scroll-back"):
         time.sleep(.1)
