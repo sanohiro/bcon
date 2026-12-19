@@ -665,6 +665,14 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and alternate screen use. Unicode sequence widths are reported separately.
   `ucs` compares the guest's wcwidth sample. A width match does not prove a
   font contains the glyph.
+  With `BCON_FRAME_TIMING=1`, bcon also answers 100 serial PTY queries
+  while the cursor is hidden. Each reply must match its expected format.
+  `query_us` measures the complete exchange on the guest. `query_frames`
+  includes a further 100 ms to catch delayed page flips and must be zero.
+  A second pass sends 100 groups of controls that leave the display
+  unchanged, each followed by a status request. The same timing and
+  zero-frame checks apply to `state_us` and `state_frames`.
+  Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.
   `chafa`, `timg` and `sixel` explicitly request Sixel. `video` and `mpv`

@@ -3330,7 +3330,10 @@ impl Grid {
 
     /// Set palette color (OSC 4)
     pub fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
-        self.custom_palette[index as usize] = Some((r, g, b));
+        let slot = &mut self.custom_palette[index as usize];
+        if *slot == Some((r, g, b)) { return; }
+        *slot = Some((r, g, b));
+        self.output_changed = true;
         self.mark_all_dirty();
     }
 
@@ -3368,13 +3371,14 @@ impl Grid {
     pub fn reset_palette_color(&mut self, index: Option<u8>) {
         match index {
             Some(idx) => {
-                self.custom_palette[idx as usize] = None;
+                if self.custom_palette[idx as usize].take().is_none() { return; }
             }
             None => {
-                // Reset all
+                if self.custom_palette.iter().all(Option::is_none) { return; }
                 self.custom_palette = [None; 256];
             }
         }
+        self.output_changed = true;
         self.mark_all_dirty();
     }
 

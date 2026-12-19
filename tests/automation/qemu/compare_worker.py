@@ -45,6 +45,47 @@ def cpr():
     raise TimeoutError("cursor position report")
 
 
+def query_frames(state_only=False):
+    """Exercise serialized terminal replies without changing any cells."""
+    cols, rows = os.get_terminal_size()
+    requests = [
+        ("\033[18t", rb"\x1b\[8;%d;%dt" % (rows, cols)),
+        ("\033[?u", rb"\x1b\[\?\d+u"),
+        ("\033]11;?\007", rb"\x1b\]11;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x07"),
+        ("\033]4;1;?\033\\", rb"\x1b\]4;1;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x1b\\"),
+        ("\033[31m\033[0m\033[5n", rb"\x1b\[0n"),
+    ]
+    if state_only:
+        # A status reply after each group confirms that the parser reached it.
+        requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
+            "\033[?25l\r\033[1G\033[1d",  # unchanged cursor
+            "\033[?1000;1006;2004h\033[?1000;1006;2004l",  # input modes
+            "\033[>1u\033[<u\033(B",  # keyboard and charset
+            "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
+            "\033]9;4;0\007\033[?2026l",  # already stopped
+        )]
+    with raw():
+        display("\033[?25l\033[H")
+        try:
+            time.sleep(0.15)  # Retire the previous probe and hide the cursor.
+            start = time.monotonic_ns() // 1000
+            for request, pattern in requests * 20:
+                display(request)
+                reply = bytearray()
+                while not re.fullmatch(pattern, reply):
+                    if len(reply) > 100 or not select.select([0], [], [], 1)[0]:
+                        raise RuntimeError(f"unexpected reply to {request!r}: {reply!r}")
+                    chunk = os.read(0, 128)
+                    if not chunk:
+                        raise EOFError(f"PTY closed during {request!r}")
+                    reply.extend(chunk)
+            elapsed = time.monotonic_ns() // 1000 - start
+            time.sleep(0.1)  # Include a delayed flip for the final reply.
+            return start, time.monotonic_ns() // 1000, elapsed
+        finally:
+            display("\033[?25h")
+
+
 def probe():
     results = {}
     with raw():
@@ -284,7 +325,11 @@ def workload(name):
             finally:
                 display("\033[?1006l\033[?1000l")
     if name == "probe":
-        return probe()
+        result = probe()
+        if Path("frame-timing").exists():
+            result["query_frames"] = query_frames()
+            result["state_frames"] = query_frames(state_only=True)
+        return result
     if name == "idle":
         pid = int(Path("terminal.pid").read_text())
 

@@ -148,7 +148,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle C0/C1 control character
     fn execute(&mut self, byte: u8) {
-        self.grid.output_changed |= matches!(byte, 0x07..=0x0d);
+        let col = self.grid.cursor_col;
         match byte {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
@@ -167,15 +167,22 @@ impl<'a> Perform for Performer<'a> {
                 trace!("Unhandled control character: 0x{:02x}", byte);
             }
         }
+        // CR, BS and HT may leave the cursor in exactly the same cell.
+        self.grid.output_changed |= col != self.grid.cursor_col || matches!(byte, 0x0a..=0x0c);
     }
 
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        // DSR and DA only write a reply. CUP and HVP check the resolved
-        // cursor position below. Keep other CSI actions conservative.
-        self.grid.output_changed |= !matches!((action, intermediates),
-            ('n', [] | [b'?']) | ('c', [] | [b'>']) | ('H' | 'f', []));
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+        // Replies, saved state, input modes and future text attributes
+        // do not paint. Track the resolved position even for relative
+        // motion, which may stop at a margin. Modes handle their own
+        // display effects, including changes in multi-parameter commands.
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= matches!((action, intermediates),
+            ('J' | 'K', [] | [b'?'])
+            | ('L' | 'M' | 'P' | '@' | 'X' | 'S' | 'T' | 'b', [])
+            | ('p', [b'!']));
 
         match (action, intermediates) {
             // Cursor movement
@@ -213,11 +220,7 @@ impl<'a> Perform for Performer<'a> {
                     .and_then(|p| p.first().copied())
                     .map(|v| param_or_default(v, 1))
                     .unwrap_or(1);
-                // Repositioning at the same spot before a chunked frame
-                // must not trigger presentation of the previous image.
-                let before = (self.grid.cursor_row, self.grid.cursor_col);
                 self.grid.move_cursor_to(row, col);
-                self.grid.output_changed |= before != (self.grid.cursor_row, self.grid.cursor_col);
             }
             ('G' | '`', []) => {
                 // CHA / HPA - Cursor Horizontal Absolute (column, 1-based)
@@ -501,6 +504,8 @@ impl<'a> Perform for Performer<'a> {
                 // DECSCUSR - Set Cursor Style (Ps SP q)
                 // 0/1: blinking block, 2: steady block, 3/4: underline, 5/6: bar
                 if let Some((style, blink)) = cursor_style_from_decscusr(param0) {
+                    self.grid.output_changed |= self.grid.cursor_visible()
+                        && (self.grid.cursor.style != style || self.grid.cursor.blink != blink);
                     self.grid.cursor.style = style;
                     self.grid.cursor.blink = blink;
                 }
@@ -583,11 +588,16 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
+        self.grid.output_changed |= cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// Handle escape sequence
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        self.grid.output_changed = true;
+        // Saving state, changing the charset and terminating a control
+        // string leave the displayed cells alone.
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= matches!((byte, intermediates),
+            (b'D' | b'E' | b'M' | b'c', []) | (b'8', [b'#']));
         match (byte, intermediates) {
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
@@ -659,6 +669,7 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
+        self.grid.output_changed |= cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// DCS sequence start
@@ -715,7 +726,6 @@ impl<'a> Perform for Performer<'a> {
 
     /// DCS sequence end
     fn unhook(&mut self) {
-        self.grid.output_changed = true;
         if let Some(handler) = self.dcs_handler.take() {
             match handler {
                 DcsHandler::XtGetTcap(buffer) => {
@@ -733,6 +743,7 @@ impl<'a> Perform for Performer<'a> {
                             "Sixel image decode complete: {}x{} (id={})",
                             sixel_img.width, sixel_img.height, sixel_img.id
                         );
+                        self.grid.output_changed = true;
                         // Convert SixelImage to TerminalImage
                         let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                         let img_id = self.images.insert_unnamed(term_img);
@@ -769,7 +780,6 @@ impl<'a> Perform for Performer<'a> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
-        self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }
@@ -777,6 +787,8 @@ impl<'a> Perform for Performer<'a> {
         self.osc_st = if bell_terminated { "\x07" } else { "\x1b\\" };
 
         let cmd = std::str::from_utf8(params[0]).unwrap_or("");
+        // Only setters that affect the display request a frame. OSC 4
+        // and 10–12 can contain both queries and changes in one command.
         trace!("OSC dispatch: cmd={}, params.len()={}", cmd, params.len());
         match cmd {
             "0" | "1" | "2" => self.handle_osc_title(params),
@@ -803,6 +815,9 @@ impl<'a> Performer<'a> {
     /// These control DEC private modes. DECSET enables, DECRST disables.
     /// Reference: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-which-begin-with-CSI>
     fn handle_decset(&mut self, mode: u16, enable: bool) {
+        if matches!(mode, 47 | 1047 | 1049) {
+            self.grid.output_changed |= self.grid.is_alternate_screen() != enable;
+        }
         match mode {
             // === DEC VT Modes ===
             1 => {
@@ -815,6 +830,7 @@ impl<'a> Performer<'a> {
                 // DECSCNM: Screen Mode (reverse video)
                 // When set, swap foreground/background for entire screen
                 if self.grid.modes.reverse_video != enable {
+                    self.grid.output_changed = true;
                     self.grid.modes.reverse_video = enable;
                     self.grid.mark_all_dirty();
                 }
@@ -840,10 +856,12 @@ impl<'a> Performer<'a> {
             25 => {
                 // DECTCEM: Text Cursor Enable Mode
                 // When set, cursor is visible
+                self.grid.output_changed |= self.grid.cursor_visible() != enable;
                 self.grid.modes.cursor_visible = enable;
             }
             12 => {
                 // Cursor blinking (att610)
+                self.grid.output_changed |= self.grid.cursor_visible() && self.grid.cursor.blink != enable;
                 self.grid.cursor.blink = enable;
             }
             47 => {
@@ -944,6 +962,8 @@ impl<'a> Performer<'a> {
             2026 => {
                 // Synchronized Update Mode (iTerm2/Kitty extension)
                 // Defers rendering until mode is disabled, reducing flicker
+                // A real end must release changes from earlier PTY reads.
+                self.grid.output_changed |= !enable && self.grid.modes.synchronized_update;
                 self.grid.set_synchronized_update(enable);
             }
             _ => {
@@ -1240,6 +1260,7 @@ impl<'a> Performer<'a> {
         };
         if *color != rgb {
             *color = rgb;
+            self.grid.output_changed = true;
             self.grid.mark_all_dirty();
         }
     }
@@ -1295,7 +1316,9 @@ impl<'a> Performer<'a> {
         if params.len() < 2 || params[0] == b"1" {
             return;
         }
-        self.grid.window_title = Some(String::from_utf8_lossy(&osc_rest(params, 1)).into_owned());
+        let title = String::from_utf8_lossy(&osc_rest(params, 1)).into_owned();
+        // The main loop invalidates the tab bar only when the title is visible.
+        self.grid.window_title = Some(title);
         trace!("OSC title updated");
     }
 
@@ -1378,14 +1401,13 @@ impl<'a> Performer<'a> {
                 params.get(i).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u8>().ok())
             };
             let state = num(2).unwrap_or(0);
-            if state == 0 || state > 4 {
-                *self.active_progress = None;
-                debug!("OSC 9: progress stopped");
-            } else {
-                let percent = num(3).unwrap_or(0).min(100);
-                *self.active_progress = Some(NotificationProgress { state, percent });
-                debug!("OSC 9: progress state={} percent={}%", state, percent);
-            }
+            let progress = (1..=4).contains(&state).then(|| NotificationProgress {
+                state,
+                percent: num(3).unwrap_or(0).min(100),
+            });
+            self.grid.output_changed |= *self.active_progress != progress;
+            debug!("OSC 9: progress {progress:?}");
+            *self.active_progress = progress;
             return;
         }
 
@@ -1512,6 +1534,7 @@ impl<'a> Performer<'a> {
         if !*self.notifications_enabled {
             return;
         }
+        self.grid.output_changed = true;
         self.notifications.push_back(notif);
         *self.notification_seq += 1;
         if self.notifications.len() > super::MAX_NOTIFICATIONS {

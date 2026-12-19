@@ -6,6 +6,61 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Terminal queries without redraws
+
+Applications often ask for geometry, keyboard modes and colors while
+preparing to draw. A reply still goes straight to the PTY. It no longer
+requests a frame, clears the selection, or counts as the visible echo of
+a key. SGR sets attributes for subsequent text and saving the cursor
+only updates saved state. A string terminator arriving in a separate
+read also leaves the display alone. A visible change in the same batch
+still wins. Color setters handle mixed queries and writes individually.
+
+Input modes, character sets, empty hyperlinks and shell metadata
+can change without affecting the displayed cells. Cursor motion uses
+the final position after margin clamping. Reapplying the same cursor
+visibility, palette override or progress value leaves the frame alone.
+A synchronized update still releases earlier writes when it ends.
+The main loop handles tab titles and visual bells independently.
+Cursor blinking stops requesting frames during scrollback and copy
+mode. Blinking text and animation in panes hidden by zoom no longer
+schedule frames, although the animations keep advancing.
+
+We compared release builds against `2046d01` in fresh Debian KVM
+guests with llvmpipe on WSL2 at 1024×768. The test hides the cursor,
+lets earlier flips retire and sends 20 rounds of five requests. Each
+round reads the grid size, Kitty keyboard flags, background color,
+palette entry 1 and device status. The last request follows an SGR
+change and reset. The worker verifies each reply before sending the
+next request. Guest elapsed time includes Python and PTY scheduling.
+
+A second pass repeats five groups of controls 20 times. They cover
+the cursor, mouse and paste modes, keyboard and charset selection,
+empty hyperlinks, and inactive progress and synchronization modes.
+A status reply confirms each group was parsed. Each frame count includes
+a further 100 ms after the last reply.
+
+```sh
+BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe
+```
+
+| 100 exchanges | Before (ms) | After (ms) | Frames before | Frames after |
+| --- | --- | --- | --- | --- |
+| Queries | 70.79, 73.53, 73.06 | 5.46, 5.49, 6.38 | 53, 54, 54 | 0, 0, 0 |
+| State changes and repeated controls | 70.93, 71.39, 71.34 | 5.79, 5.48, 5.50 | 53, 53, 53 | 0, 0, 0 |
+
+The median time fell by about 92% in both cases. Each build ran
+first in at least one pair. The old build returned the expected
+replies but failed the new zero-frame assertion every time.
+
+In a separate run with tracing disabled, the final build ran first.
+Key latency was 12.05 → 12.03 ms, listing time 53.36 → 53.77 ms
+and the 10,000-line burst 17.82 → 17.96 ms (before → after).
+RSS after mixed output was 152,576 → 150,408 KiB. An earlier pair
+with only the query changes and the baseline running first saw key
+latency rise from 12.11 to 13.18 ms. These samples do not establish
+a general speedup for typing or bulk output.
+
 ## Printable ASCII scanning
 
 Text and OSC parsing share a scanner for the first byte outside

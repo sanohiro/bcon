@@ -84,7 +84,7 @@ impl Terminal {
             log::warn!("Kitty file transfer timed out");
             None
         };
-        self.grid.output_changed = true;
+        self.grid.output_changed |= job.command.action != kitty::KittyAction::Query;
         self.complete_decode(
             job.command,
             result.unwrap_or_else(|| Err(kitty::FILE_READ_ERROR.into())),
@@ -117,6 +117,7 @@ mod tests {
             let _ = blocked.recv_timeout(Duration::from_secs(10));
             (None, Err(kitty::FILE_READ_ERROR.into()))
         });
+        pane.grid.output_changed = false;
         pane.read_buf[0] = b'x';
         pane.pending_output = 0..1;
         assert_eq!(pane.process_pty_output(1).unwrap(), 0);
@@ -125,8 +126,10 @@ mod tests {
         pane.process_pty_output(1).unwrap();
         assert!(!pane.file_pending());
         assert_eq!(pane.kitty_replies.borrow().len(), 1);
+        assert!(!pane.grid.output_changed);
         assert_eq!(pane.process_pty_output(1).unwrap(), 1);
         assert_eq!(pane.grid.cell(0, 0).ch(), 'x');
+        assert!(pane.grid.output_changed);
         release.send(()).unwrap();
     }
 }

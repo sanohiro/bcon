@@ -3299,13 +3299,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             cursor_blink_visible = !cursor_blink_visible;
             last_blink_toggle = now;
             let active = tab_mgr.active_terminal();
-            needs_redraw |= active.grid.cursor.blink && active.grid.cursor_visible();
+            needs_redraw |= active.grid.cursor.blink && active.grid.cursor_visible()
+                && active.scroll_offset == 0 && active.copy_mode.is_none();
         }
         if now.duration_since(last_text_blink) >= Duration::from_millis(CURSOR_BLINK_INTERVAL_MS) {
             text_blink_visible = !text_blink_visible;
             last_text_blink = now;
-            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                needs_redraw |= pane.terminal.mark_visible_blinking_rows();
+            let tab = tab_mgr.active_tab_mut();
+            for pane in tab.panes.values_mut() {
+                if tab.zoomed_pane.is_none_or(|id| pane.id == id) {
+                    needs_redraw |= pane.terminal.mark_visible_blinking_rows();
+                }
             }
         }
 
@@ -5095,7 +5099,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if term.grid.image_placements.iter()
                     .any(|p| advanced.contains(&p.id) && term.placement_in_view(p)) {
                     term.grid.mark_images_dirty();
-                    needs_redraw = true;
+                    needs_redraw |= tab.zoomed_pane.is_none_or(|id| pane.id == id);
                 }
             }
         }

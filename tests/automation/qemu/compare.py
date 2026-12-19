@@ -752,6 +752,16 @@ def exercise(g, name, layout, result):
             "\033[<0;10;5M\033[<0;10;5m\033[<64;10;5M"
         )
     if name == "probe":
+        if result.get("frame_timing"):
+            log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
+            for kind in ("query", "state"):
+                start, end, elapsed = value.pop(kind + "_frames")
+                flips, _ = scroll_frames(log, start, end)
+                result[kind + "_us"] = elapsed
+                result[kind + "_frames"] = sum(start <= t <= end for t in flips)
+            if not flips or result["query_frames"] or result["state_frames"]:
+                raise RuntimeError(f"unexpected redraws during PTY probes: queries={result['query_frames']}, "
+                                   f"state={result['state_frames']} ({len(flips)} frame timestamps)")
         result["cursor"] = value
         ok = [value[k] for k in ("cursor", "save", "origin", "alternate")] == [
             [7, 7],

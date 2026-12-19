@@ -48,7 +48,7 @@ pub struct Notification {
 }
 
 /// Progress state from OSC 9;4
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationProgress {
     /// 0=stop, 1=normal, 2=error, 3=indeterminate, 4=warning
     pub state: u8,
@@ -1778,7 +1778,6 @@ impl Terminal {
         if done {
             // Partially transferred images have no visible state. Preserve
             // any redraw already requested by text or other commands.
-            self.grid.output_changed = true;
             self.finish_kitty_decode();
         }
         if suspended.is_some() {
@@ -1796,6 +1795,7 @@ impl Terminal {
         };
         let params = decoder.params();
         let action = params.action;
+        self.grid.output_changed |= action != KittyAction::Query;
         let quiet = params.quiet;
         let number = params.number;
         let spec = KittyPlacement::from_params(params);
@@ -3908,16 +3908,101 @@ mod animation_tests {
     fn read_only_pty_output_does_not_request_a_frame() {
         let mut term = Terminal::new(8, 4).unwrap();
         term.grid.output_changed = false;
+        // The main loop handles the tab bar and visual bell independently.
+        feed_output(&mut term, b"\x1b]2;title\x07\x07");
+        assert_eq!(term.grid.window_title.as_deref(), Some("title"));
+        assert!(term.grid.bell_triggered && !term.grid.output_changed);
         // Split the query throughout the escape introducer and parameters.
         for byte in b"\0\x1b[5n\x1b[6n\x1b[c" {
             feed_output(&mut term, std::slice::from_ref(byte));
             assert!(!term.grid.output_changed);
         }
-        for bytes in [b"A".as_slice(), b"\x1b[2;2H", b"\x1b]2;title\x07", b"\x07", b"\x1b[?25l"] {
+        for bytes in [b"A".as_slice(), b"\x1b[2;2H", b"\x1b[?25l"] {
             term.grid.output_changed = false;
             feed_output(&mut term, bytes);
             assert!(term.grid.output_changed, "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn queries_and_deferred_attributes_leave_the_display_unchanged() {
+        let mut term = Terminal::new(8, 4).unwrap();
+        term.grid.output_changed = false;
+        for bytes in [
+            b"\x1b[18t".as_slice(), b"\x1b[16t", b"\x1b[?u", b"\x1b[?25$p", b"\x1b[4$p",
+            b"\x1b[>q", b"\x1b[=c", b"\x1b[?1;1S", b"\x1b[s", b"\x1b7",
+            b"\x1bP$qm\x1b\\", b"\x1bP+q544e\x1b\\", b"\x1b_Ga=q,i=9,f=24,s=1,v=1;AQID\x1b\\",
+            b"\x1b]10;?;?;?\x07", b"\x1b]4;1;?;2;?\x1b\\", b"\x1b[1;31m",
+        ] {
+            for byte in bytes {
+                feed_output(&mut term, std::slice::from_ref(byte));
+                assert!(!term.grid.output_changed, "{bytes:?}");
+            }
+        }
+        feed_output(&mut term, b"X\x1b[0m\x1b[18t");
+        assert!(term.grid.output_changed);
+        assert_eq!(term.grid.cell(0, 0).ch(), 'X');
+        assert!(term.grid.cell(0, 0).attrs.contains(grid::CellAttrs::BOLD));
+    }
+
+    #[test]
+    fn invisible_controls_take_effect_without_requesting_a_frame() {
+        let mut term = Terminal::new(8, 4).unwrap();
+        term.grid.output_changed = false;
+        for seq in [
+            "\r\x08\x1b[A\x1b[D\x1b[1G\x1b[1d\x1b[r",
+            "\x1b[?25h\x1b[?5l\x1b[?1049l\x1b[?2026l",
+            "\x1b[?1000;1006;2004h\x1b[?1h\x1b[4h\x1b[>1u",
+            "\x1bH\x1b[3g\x1b(0\x1b]8;;https://example.org\x07",
+            "\x1b]133;A\x07\x1b]9;4;0\x07\x1b]99;i=test:p=?;\x07",
+            "\x1b]104\x07\x1b]110\x07\x1b]111\x07",
+        ] {
+            feed_output(&mut term, seq.as_bytes());
+            assert!(!term.grid.output_changed, "{seq:?}");
+        }
+        assert!(term.grid.modes.bracketed_paste);
+        assert!(term.grid.modes.mouse_sgr);
+        assert!(term.grid.modes.application_cursor_keys);
+        assert!(term.grid.modes.insert_mode);
+        assert_eq!(term.grid.keyboard.kitty_flags, 1);
+        assert_eq!(term.grid.shell.prompt_row, Some(0));
+        feed_output(&mut term, b"q");
+        assert!(term.grid.output_changed);
+        assert_eq!(term.grid.cell(0, 0).ch(), '─');
+    }
+
+    #[test]
+    fn only_changes_to_visible_state_request_new_frames() {
+        let mut term = Terminal::new(8, 4).unwrap();
+        for seq in [
+            "\x1b[?25;1000l", "\x1b[?25h", "\x1b[4 q", "\x1b[?5h",
+            "\x1b[2G", "\x1b[3d",
+            "\x1b]9;4;1;42\x07", "\x1b]9;4;0\x07",
+            "\x1b]4;3;#123456\x07", "\x1b]104;3\x07",
+            "\x1b[?1049h", "\x1b[?1049l",
+        ] {
+            for changed in [true, false] {
+                term.grid.output_changed = false;
+                feed_output(&mut term, seq.as_bytes());
+                assert_eq!(term.grid.output_changed, changed, "{seq:?}");
+            }
+        }
+        feed_output(&mut term, b"\x1b[?2026hX");
+        term.grid.output_changed = false;
+        feed_output(&mut term, b"\x1b[?2026l");
+        assert!(term.grid.output_changed && term.grid.frame_complete);
+    }
+
+    #[test]
+    fn color_queries_mixed_with_changes_still_request_a_frame() {
+        let mut term = Terminal::new(8, 4).unwrap();
+        for bytes in [b"\x1b]10;?;#abcdef;?\x07".as_slice(), b"\x1b]4;1;#112233;2;?\x1b\\"] {
+            term.grid.output_changed = false;
+            feed_output(&mut term, bytes);
+            assert!(term.grid.output_changed);
+        }
+        assert_eq!(term.grid.colors.bg, Some((0xab, 0xcd, 0xef)));
+        assert_eq!(term.grid.get_palette_color(1), (0x11, 0x22, 0x33));
     }
 
     #[test]
