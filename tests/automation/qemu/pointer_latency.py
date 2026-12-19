@@ -80,7 +80,10 @@ def summarize(output):
         start, end = map(int, next(s for s in lines if s.startswith(label + " ")).split()[1:])
         updates = sum(start <= int(line.split()[1]) < end for line in lines if line.startswith("MOTION "))
         print(label, "cursor moves", updates, flush=True)
-        assert updates == 0 if label == "edge" else updates > 0
+        if label == "edge":
+            assert updates == 0, "motion against the edge moved the cursor"
+        else:
+            assert updates > 0, "cursor stayed pinned after reversing direction"
 
 
 def main():

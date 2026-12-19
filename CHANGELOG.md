@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
 
+### Changed
+
+- Reuse retired KMS buffers for alternating images and skip repeated attempts to display unchanged transparent pixels on opaque planes.
+- Wake the event loop when a Kitty file transfer finishes, preserving command order and the existing timeout.
+- Skip cursor updates within the same display pixel, including motion against the screen edge.
+
 ### Fixed
 
 - Keep scaled Kitty crops free of neighboring pixels and preserve offset image strips when scrolling.

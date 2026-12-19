@@ -305,7 +305,9 @@ geometry and tablet selection at 0°, 90°, 180° and 270°.
 Run `tests/automation/qemu/test pointer-latency` on an idle KVM host to
 measure hardware cursor updates. The test instruments a temporary release
 build and uses a disposable guest. A uinput mouse generates 3,000 relative
-motions at a target rate of 1,000 Hz per workload. The output lists rows
+motions at a target rate of 1,000 Hz per workload in ten balanced sweeps.
+A separate check sends 250 outward motions at the right edge and expects
+no cursor moves until the direction reverses. The output lists rows
 written in complete 640-row batches, successful cursor moves, the age of
 the latest input at ioctl completion and gaps between completions. Both
 distributions use milliseconds and include p50, p95, p99 and maximum.
@@ -403,7 +405,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `tmux`, `nvim52` | Set the clipboard with OSC 52 through the application and check a real paste. |
 | `link`, `rg`, `delta`, `eza-link` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
 | `tmux-panes` | Switch panes with the tmux prefix, type on each side, check the continuous divider and verify that closing the pane clears it. |
-| `kitty-shm` | Run the login probe, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
+| `kitty-shm` | Run the login probe, save 32 regular file reply times in `file-replies-ns.txt`, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
 | `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts and a 20×12 update inside an existing 60×40 frame. Verify the surviving frame after deleting the middle and root frames. The Sixel case checks pixel shifts after character insertion and deletion and the covered area when VS16 arrives in a later frame. |
@@ -532,6 +534,11 @@ VRR restoration, safe mode after a simulated flip timeout, invalid layout
 and buffer lifetime checks. The
 video-only comparison excludes common video upload. The text-only
 comparison excludes common foreground rendering. Both exclude vblank.
+The alternating-frame test measures preparation only. It compares forcing
+an upload with reusing the retired buffer, flips between distinct images
+and checks that a late alpha rejection invalidates partially written pixels.
+The live test waits for cursor installation because the initial modeset
+discovers planes only after rendering its first GL frame.
 
 After the probes release DRM, the runner bind-mounts the VKMS card over
 card0 inside the guest and launches the normal bcon binary. Inspect

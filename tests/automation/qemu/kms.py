@@ -73,6 +73,9 @@ def live_terminal(guest, directory):
     Image.new("RGB", (360, 680), "red").save(preview, format="PNG")
     guest.shell("cat >colors.png && cp colors.png reverse.png", preview.getvalue())
     guest.shell("bash -s", (HERE / "start.sh").read_bytes())
+    # The first modeset discovers planes. An image submitted before that
+    # is correctly composited by GL and has no reason to be repainted.
+    wait_for("VKMS plane discovery", lambda: "Hardware cursor enabled" in guest.shell("cat bcon.log"), 10)
     previous = []
     pictures = {}
     for i in range(11):

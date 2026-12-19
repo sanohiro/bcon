@@ -27,7 +27,9 @@ if sys.argv[1:] == ["motion"]:
         time.sleep(.35)
         start = time.monotonic()
         for i in range(3000):
-            delta = 1 if i % 400 < 200 else -1
+            # Ten complete sweeps per load. A half sweep left over from
+            # the previous phase can pin the pointer against the edge.
+            delta = 1 if i % 300 < 150 else -1
             os.write(fd, struct.pack("llHHi", 0, 0, 2, 0, delta) + struct.pack("llHHi", 0, 0, 0, 0, 0))
             time.sleep(max(0, start + (i + 1)*.001 - time.monotonic()))
         print(load, int(start*1e6), int(time.monotonic()*1e6))
