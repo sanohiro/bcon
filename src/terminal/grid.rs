@@ -2915,15 +2915,22 @@ impl Grid {
 
     /// Only scrolling Sixel images are erased by text operations.
     fn remove_images_at_cell(&mut self, row: usize, col: usize, width: usize) {
-        if width == 0 || self.image_placements.is_empty() {
+        self.splice_sixel_row(row, col, width, width);
+    }
+
+    /// Replace removed cells with blank cells, moving the remaining pixels
+    /// with the text for ICH, DCH and insert mode. Equal lengths just erase.
+    fn splice_sixel_row(&mut self, row: usize, col: usize, removed_cells: usize, inserted: usize) {
+        if (removed_cells == 0 && inserted == 0) || self.image_placements.is_empty() {
             return;
         }
         let abs_row = row as u64 + self.scrollback_total;
-        let col_end = col.saturating_add(width);
+        let source = col.saturating_add(removed_cells);
+        let shifting = removed_cells != inserted;
         let Some((cw, ch)) = self.image_cell_size else { return };
         let overlaps = |p: &ImagePlacement| {
             !p.overlay && p.is_sixel && abs_row >= p.row && abs_row < p.row + p.height_cells as u64
-                && col < p.col + p.width_cells && col_end > p.col
+                && col < p.col + p.width_cells && (shifting || source > p.col)
         };
         let Some(first) = self.image_placements.iter().position(overlaps) else { return };
         // Replace each intersecting placement in place in the stacking order.
@@ -2943,20 +2950,23 @@ impl Grid {
             let (x, y, w, h) = p.source_rect();
             let r = (abs_row - p.row) as usize;
             let left = col.saturating_sub(p.col);
-            let right = (col_end - p.col).min(p.width_cells);
+            let right = source.saturating_sub(p.col).min(p.width_cells);
+            let dest = (p.col + right).saturating_sub(removed_cells) + inserted;
+            let tail = p.width_cells - right;
+            let visible = if shifting { tail.min(self.cols.saturating_sub(dest)) } else { tail };
             let before = fragments.len();
-            for (dx, dy, cols, rows) in [
-                (0, 0, p.width_cells, r),
-                (0, r + 1, p.width_cells, p.height_cells - r - 1),
-                (0, r, left, 1),
-                (right, r, p.width_cells - right, 1),
+            for (dx, dy, cols, rows, dst_col) in [
+                (0, 0, p.width_cells, r, p.col),
+                (0, r + 1, p.width_cells, p.height_cells - r - 1, p.col),
+                (0, r, left, 1, p.col),
+                (right, r, visible, 1, dest),
             ] {
                 if cols == 0 || rows == 0 { continue; }
                 let sx = (dx as u32).saturating_mul(cw);
                 let sy = (dy as u32).saturating_mul(ch);
                 if sx >= w || sy >= h { continue; }
                 fragments.push(ImagePlacement {
-                    row: p.row + dy as u64, col: p.col + dx,
+                    row: p.row + dy as u64, col: dst_col,
                     width_cells: cols, height_cells: rows,
                     src_x: x + sx, src_y: y + sy,
                     src_w: (cols as u32).saturating_mul(cw).min(w - sx),
@@ -3432,6 +3442,8 @@ impl Grid {
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
 
+        self.splice_sixel_row(row, col, n, 0);
+
         // Handle wide character at cursor position
         // If cursor is on continuation cell (width=0), clear the orphaned head cell
         if self.cell(row, col).width == 0 && col > 0 {
@@ -3476,6 +3488,8 @@ impl Grid {
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
+
+        self.splice_sixel_row(row, col, 0, n);
 
         // Handle wide character at cursor position
         // If cursor is on continuation cell (width=0), the insertion splits the
@@ -5807,6 +5821,28 @@ mod tests {
         g.scroll_up(1);
         assert!(g.image_placements.is_empty());
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn sixel_insert_delete_move_only_the_edited_band() {
+        let mut g = Grid::with_scrollback(8, 6, 10);
+        g.place_sixel(1, 55, 47, 10, 20);
+        g.cursor_row = 1;
+        g.cursor_col = 2;
+        g.insert_chars(1);
+        let strips = |g: &Grid| g.image_placements.iter()
+            .map(|p| (p.row, p.col, p.source_rect())).collect::<Vec<_>>();
+        assert_eq!(strips(&g), [
+            (0, 0, (0, 0, 55, 20)), (2, 0, (0, 40, 55, 7)),
+            (1, 0, (0, 20, 20, 20)), (1, 3, (20, 20, 35, 20)),
+        ]);
+        g.delete_chars(2);
+        assert_eq!(strips(&g)[3], (1, 2, (30, 20, 25, 20)));
+        g.cursor_col = 0;
+        g.insert_chars(5);
+        assert_eq!(strips(&g)[3], (1, 7, (30, 20, 10, 20)));
+        g.delete_chars(8);
+        assert_eq!(strips(&g).len(), 2);
     }
 
     #[test]

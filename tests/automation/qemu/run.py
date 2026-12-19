@@ -1082,6 +1082,11 @@ class Guest:
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]
                                 for y, color in [(8, (255, 0, 0)), (28, (255, 0, 0)), (48, (0, 0, 0))]))
             self.key("ret")
+            red, green, blue, blank = (255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0)
+            for stage, colors in (("inserted", [red, blank, green, blue]), ("deleted", [red, blue, blank, blank])):
+                self.expect("sixel-" + stage, lambda im: self.font.find(im, stage, [2])
+                            and [im.getpixel((x, 10)) for x in (13, 23, 33, 43)] == colors)
+                self.key("ret")
         if name == "alternate":
             self.expect("restored", lambda im: has_color(im, (179, 89, 206), 1000)
                         and not has_color(im, (237, 91, 63), 1000))
