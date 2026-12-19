@@ -1147,6 +1147,13 @@ class Guest:
                 high <= 32 for _, high in ImageChops.difference(
                     im.crop(area), expected_large).getextrema()))
             self.key("ret")
+            layers = (8, 8, 68, 48)
+            blended = Image.new("RGB", (60, 40), (127, 0, 128))
+            self.expect("kitty-layer-blend", lambda im: all(
+                high <= 1 for _, high in ImageChops.difference(im.crop(layers), blended).getextrema()))
+            self.key("ret")
+            self.expect("kitty-layer-reveal", lambda im: im.crop(layers).getcolors(1) == [(2400, red)])
+            self.key("ret")
         if name == "sixel":
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]

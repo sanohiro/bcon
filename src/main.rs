@@ -7467,7 +7467,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         let pane_num = render_pane_id.0;
         // === Z-order pass 1: Images with z < 0 (below text) ===
-        // Kitty stacks placements by z; equal z keeps the order they came in.
+        // Kitty stacks placements by z; lower image IDs come first at equal z.
         let by_z = term.placements_by_z();
         let queue_placement = |image_renderer: &mut gpu::ImageRenderer, placement: &terminal::grid::ImagePlacement| {
             if reuse_edit || promoted.is_some() || placement.is_virtual { return; }

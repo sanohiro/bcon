@@ -106,6 +106,8 @@ pub struct ImagePlacement {
     /// Image pixel height
     pub pixel_height: u32,
     pub is_sixel: bool,
+    /// Named Kitty placements can be exposed again by deleting a higher layer.
+    pub named: bool,
     /// Rows permanently clipped by scrolling inside the top/bottom margins.
     pub clipped_top: usize,
     pub clipped_bottom: usize,
@@ -141,8 +143,7 @@ pub struct ImagePlacement {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImageMode {
-    Kitty,
-    KittyOverlay,
+    Kitty { overlay: bool, named: bool },
     SixelBelow,
     SixelRight,
     SixelDisplay,
@@ -4163,8 +4164,9 @@ impl Grid {
             pixel_height,
             clipped_top: 0,
             clipped_bottom: 0,
+            named: matches!(mode, ImageMode::Kitty { named: true, .. }),
             is_sixel: matches!(mode, ImageMode::SixelBelow | ImageMode::SixelRight | ImageMode::SixelDisplay),
-            overlay: matches!(mode, ImageMode::KittyOverlay | ImageMode::SixelDisplay),
+            overlay: matches!(mode, ImageMode::Kitty { overlay: true, .. } | ImageMode::SixelDisplay),
             z: z_index,
             offset_x,
             offset_y,
@@ -4211,18 +4213,20 @@ impl Grid {
         placement.col = self.cursor_col;
         let row_end = placement.row + height_cells as u64;
         let col_end = placement.col + width_cells;
-        // A negative z index only controls layering. Keep independent
-        // images on the same row and never reuse another image's position.
-        self.image_placements.retain(|p| {
-            if p.overlay == overlay && !p.is_virtual && p.z == z_index && p.is_sixel == placement.is_sixel
-                && p.row >= placement.row && p.row + p.height_cells as u64 <= row_end
-                && p.col >= placement.col && p.col + p.width_cells <= col_end
-            {
-                superseded.push(p.id);
-                return false;
-            }
-            true
-        });
+        // Cell coverage can retire anonymous video frames, but is no
+        // proof of opacity and must never delete a named Kitty layer.
+        if !placement.named {
+            self.image_placements.retain(|p| {
+                if !p.named && p.overlay == overlay && !p.is_virtual && p.z == z_index && p.is_sixel == placement.is_sixel
+                    && p.row >= placement.row && p.row + p.height_cells as u64 <= row_end
+                    && p.col >= placement.col && p.col + p.width_cells <= col_end
+                {
+                    superseded.push(p.id);
+                    return false;
+                }
+                true
+            });
+        }
         self.push_placement(placement);
 
         if !overlay {
@@ -4230,7 +4234,7 @@ impl Grid {
             // on the last row. Resolve wrapping before scrolling so a
             // placement ending on the bottom row need not scroll twice.
             let right = self.cursor_col + width_cells;
-            let beside = matches!(mode, ImageMode::Kitty | ImageMode::SixelRight) && right < self.cols;
+            let beside = matches!(mode, ImageMode::Kitty { overlay: false, .. } | ImageMode::SixelRight) && right < self.cols;
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
             if target_cursor_row >= self.rows {
                 let scroll_needed = target_cursor_row + 1 - self.rows;
@@ -5796,7 +5800,7 @@ mod tests {
         for (id, col) in [(1, 2), (2, 56)] {
             g.cursor_row = 0;
             g.cursor_col = col;
-            let old = g.place_image(id, 0, 100, 60, 10, 20, ImageMode::Kitty, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+            let old = g.place_image(id, 0, 100, 60, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, -1, 0, 0, 0, 0, 0, 0);
             assert!(old.is_empty());
         }
         assert_eq!(g.image_placements.iter().map(|p| p.col).collect::<Vec<_>>(), [2, 56]);
@@ -5841,7 +5845,7 @@ mod tests {
         for (id, row, col) in [(1, 2, 0), (2, 4, 8)] {
             g.cursor_row = row;
             g.cursor_col = col;
-            g.place_image(id, 0, 1, 1, 10, 20, ImageMode::Kitty, 4, 4, 0, 0, 0, 0, 0, 0, 0);
+            g.place_image(id, 0, 1, 1, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 4, 4, 0, 0, 0, 0, 0, 0, 0);
         }
         g.scroll_top = 2;
         g.scroll_bottom = 5;
@@ -5987,13 +5991,13 @@ mod tests {
         // Image A at (0, 5)
         g.cursor_row = 0;
         g.cursor_col = 5;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements[0].col, 5);
 
         // Image B at (10, 20) — different position, z=0
         g.cursor_row = 10;
         g.cursor_col = 20;
-        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Should NOT reuse image A's position
         assert_eq!(g.image_placements.last().unwrap().col, 20);
     }
@@ -6003,7 +6007,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 5;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements.len(), 1);
         g.cursor_row = 5;
         g.cursor_col = 0;
@@ -6023,7 +6027,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Overlay should survive text writes
         g.cursor_row = 0;
         g.cursor_col = 0;
@@ -6042,7 +6046,7 @@ mod tests {
         }
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(2, 0, 20, 20, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 20, 20, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 3;
         g.place_image(3, 0, 20, 20, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.erase_in_display(2);
@@ -6055,8 +6059,8 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::KittyOverlay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Second overlay at same position should supersede first
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);

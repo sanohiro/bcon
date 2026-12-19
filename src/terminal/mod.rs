@@ -1538,11 +1538,14 @@ impl Terminal {
     pub fn placements_by_z(&self) -> impl Iterator<Item = &grid::ImagePlacement> + Clone {
         let placements = &self.grid.image_placements;
         let order = self.placement_order.get_or_init(|| {
-            if placements.windows(2).all(|pair| pair[0].z <= pair[1].z) {
+            // Equal z uses ascending Kitty IDs. Internally assigned video
+            // IDs count down, so keep anonymous frames in submission order.
+            let key = |p: &grid::ImagePlacement| (p.z, if p.named { p.id } else { u32::MAX });
+            if placements.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])) {
                 return Vec::new();
             }
             let mut order: Vec<_> = (0..placements.len()).collect();
-            order.sort_by_key(|&i| placements[i].z);
+            order.sort_by_key(|&i| key(&placements[i]));
             order
         });
         (0..placements.len()).map(move |i| &placements[order.get(i).copied().unwrap_or(i)])
@@ -2470,7 +2473,7 @@ impl Terminal {
                 height,
                 self.cell_width,
                 self.cell_height,
-                if spec.no_cursor_move { grid::ImageMode::KittyOverlay } else { grid::ImageMode::Kitty },
+                grid::ImageMode::Kitty { overlay: spec.no_cursor_move, named: !self.images.unnamed.contains(&id) },
                 spec.cols,
                 spec.rows,
                 spec.z,
@@ -2500,7 +2503,7 @@ impl Terminal {
         }
         let old = self.grid.placement_origin(id, spec.placement_id);
         let mut placement = grid::ImagePlacement {
-            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
+            is_sixel: false, named: true, clipped_top: 0, clipped_bottom: 0,
             id,
             row: (parent_row as i64 + spec.rel_v as i64).max(0) as u64,
             col: (parent_col as i64 + spec.rel_h as i64).max(0) as usize,
@@ -2547,7 +2550,7 @@ impl Terminal {
             !p.is_virtual || (self.images.contains(p.id) && (p.id != id || p.placement_id != placement_id))
         });
         let mut placement = grid::ImagePlacement {
-            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
+            is_sixel: false, named: true, clipped_top: 0, clipped_bottom: 0,
             id,
             row: 0,
             col: 0,
@@ -6136,6 +6139,20 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn equal_z_layers_survive_cover_and_delete() {
+        for order in [[1, 2], [2, 1]] {
+            let mut t = term(10, 5, b"");
+            for id in order {
+                feed(&mut t, format!("\x1b_Ga=T,i={id},C=1,f=32,s=1,v=1,q=2;AAD/gA==\x1b\\").as_bytes());
+            }
+            let ids = |t: &Terminal| t.placements_by_z().map(|p| p.id).collect::<Vec<_>>();
+            assert_eq!(ids(&t), [1, 2]);
+            feed(&mut t, b"\x1b_Ga=d,d=I,i=2,q=2;\x1b\\");
+            assert_eq!(ids(&t), [1]);
+        }
+    }
+
+    #[test]
     fn covered_named_image_can_be_placed_again() {
         let mut t = term(10, 5, b"");
         for id in [1, 2] {
@@ -7348,7 +7365,7 @@ mod review_regression_tests {
     #[test]
     fn placement_size_follows_kitty() {
         let mut p = grid::ImagePlacement {
-            is_sixel: false, clipped_top: 0, clipped_bottom: 0,
+            is_sixel: false, named: true, clipped_top: 0, clipped_bottom: 0,
             id: 1, row: 0, col: 0, width_cells: 0, height_cells: 0,
             pixel_width: 100, pixel_height: 50, overlay: false, z: 0,
             offset_x: 0, offset_y: 0, src_x: 0, src_y: 0, src_w: 0, src_h: 0,
