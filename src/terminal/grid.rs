@@ -4425,6 +4425,14 @@ impl Grid {
         place(self, mode)
     }
 
+    /// Re-key internal placements without changing their pixels or stacking order.
+    pub(super) fn rename_image(&mut self, old: u32, new: u32) {
+        let saved = self.alternate_screen.iter_mut().flat_map(|alt| &mut alt.image_placements);
+        for placement in self.image_placements.iter_mut().chain(saved) {
+            if placement.id == old { placement.id = new; }
+        }
+    }
+
     /// Filter both screens. Returns whether the visible screen changed.
     pub fn retain_image_placements(&mut self, keep: impl Fn(u32) -> bool) -> bool {
         if let Some(alt) = &mut self.alternate_screen {

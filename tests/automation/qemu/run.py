@@ -1220,6 +1220,9 @@ class Guest:
             self.expect("kitty-layer-reveal", lambda im: im.crop(layers).getcolors(1) == [(2400, red)])
             self.key("ret")
         if name == "sixel":
+            self.expect("sixel-retained", lambda im: image_bars(im, "sixel")
+                        and self.font.find(im, "retained", [4]))
+            self.key("ret")
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]
                                 for y, color in [(8, (255, 0, 0)), (28, (255, 0, 0)), (48, (0, 0, 0))]))

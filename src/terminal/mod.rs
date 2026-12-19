@@ -763,6 +763,19 @@ impl ImageRegistry {
         }
     }
 
+    /// Kitty clients can claim any nonzero u32, even a previously internal ID.
+    /// Move the existing entry in place so byte accounting and eviction age stay intact.
+    fn relocate_unnamed(&mut self, id: u32) -> Option<u32> {
+        if id < UNNAMED_IDS_START || !self.unnamed.remove(&id) { return None; }
+        let new = self.unnamed_id();
+        let mut image = self.images.remove(&id)?;
+        image.id = new;
+        self.images.insert(new, image);
+        self.unnamed.insert(new);
+        if self.placed.remove(&id) { self.placed.insert(new); }
+        Some(new)
+    }
+
     /// Register an image the client cannot refer to by ID.
     pub fn insert_unnamed(&mut self, image: TerminalImage) -> u32 {
         let id = self.insert(image);
@@ -2714,7 +2727,10 @@ impl Terminal {
 
                 // The GPU may still cache an older texture with this ID.
                 self.dirty_image_ids.insert(img_id);
-                if self.images.get(img_id).is_some() {
+                if let Some(new) = self.images.relocate_unnamed(img_id) {
+                    self.grid.rename_image(img_id, new);
+                    self.dirty_image_ids.insert(new);
+                } else if self.images.get(img_id).is_some() {
                     // Remove old placements for this ID (will be replaced)
                     if self.grid.retain_image_placements(|id| id != img_id) {
                         // Transmit-only places nothing in their stead.
@@ -7501,6 +7517,29 @@ mod review_regression_tests {
         // A still-placed sixel stays.
         let t = term(8, 4, SIXEL);
         assert!(t.images.contains(t.grid.image_placements[0].id));
+    }
+
+    #[test]
+    fn kitty_id_collision_preserves_anonymous_pixels_on_both_screens() {
+        for data in [SIXEL, KITTY_AUTO_ID] {
+            for alternate in [false, true] {
+                let mut t = term(8, 4, data);
+                let id = t.grid.image_placements[0].id;
+                let pixels = t.images.get(id).unwrap().data.clone();
+                if alternate { feed(&mut t, b"\x1b[?1049h"); }
+                feed(&mut t, format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;AAD/\x1b\\").as_bytes());
+                if alternate { feed(&mut t, b"\x1b[?1049l"); }
+                assert_eq!(t.grid.image_placements.len(), 1);
+                let moved = t.grid.image_placements[0].id;
+                assert_ne!(moved, id);
+                assert_eq!(t.images.get(moved).unwrap().data, pixels);
+                assert!(t.images.unnamed.contains(&moved));
+                assert_eq!(&t.images.get(id).unwrap().data[..3], &[0, 0, 255]);
+                feed(&mut t, format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\").as_bytes());
+                assert!(!t.images.contains(id));
+                assert!(t.images.contains(moved));
+            }
+        }
     }
 
     #[test]
