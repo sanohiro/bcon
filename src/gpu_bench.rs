@@ -491,6 +491,16 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         use crate::terminal::{Terminal, TerminalImage};
         let mut term = Terminal::new(80, 40)?;
         let mut renderer = crate::gpu::ImageRenderer::new(&gl)?;
+        let clip = (8.25, 8.25, 32., 32.);
+        for (quad, visible) in [
+            ([41., 8., 20., 20.], false), ([0., 0., 8., 20.], false),
+            ([9., 41., 20., 1.], false), ([9., 0., 1., 8.], false),
+            ([40., 8., 20., 20.], true), ([8., 40., 1., 1.], true),
+        ] {
+            renderer.begin();
+            renderer.draw_uv(1, quad, (0., 0., 1., 1.), None);
+            assert_eq!(renderer.retain_visible(clip), visible);
+        }
         for (id, size, rgba) in [
             (1, 64, [255, 0, 0, 255]),
             (2, 64, [0, 0, 255, 255]),

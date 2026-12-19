@@ -7453,10 +7453,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
         // Include both partially visible rows but keep their ink inside
         // the terminal grid, even for a rotated or split display.
+        let r = pane.rect;
+        let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
+        let clip = (r.x, r.y, r.width, h);
         let clip_view = || {
-            let r = pane.rect;
-            let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
-            gpu::fbo::scissor_logical(gl, (r.x, r.y, r.width, h), display_config.rotation,
+            gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
                 display_config.width, display_config.height);
         };
         if shift > 0.0 { clip_view(); }
@@ -7491,15 +7492,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, [x, y, draw_w, draw_h], uv, Some(placement.source_rect()));
         };
+        // Smooth scrolling and edit reuse already have an active scissor.
+        let flush_images = |renderer: &mut gpu::ImageRenderer| {
+            if !renderer.retain_visible(clip) { return; }
+            let set_clip = !reuse_edit && shift == 0.0;
+            if set_clip { clip_view(); }
+            renderer.flush(gl, screen_w, screen_h, &term.images);
+            if set_clip { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        };
         image_renderer.begin();
         for placement in by_z.clone().filter(|p| p.z < 0) {
             queue_placement(&mut image_renderer, placement);
         }
-        // Keep images inside their pane: anything drawn over a neighbour
-        // would stay there, as that pane is not redrawn.
-        if !reuse_edit && shift == 0.0 { clip_view(); }
-        image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_edit && shift == 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        flush_images(&mut image_renderer);
 
         // === Flush text rendering (grid + preedit) ===
         glyph_atlas.upload_if_dirty(gl);
@@ -7525,11 +7530,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         for placement in by_z.filter(|p| p.z >= 0) {
             queue_placement(&mut image_renderer, placement);
         }
-        // Keep images inside their pane: anything drawn over a neighbour
-        // would stay there, as that pane is not redrawn.
-        if !reuse_edit && shift == 0.0 { clip_view(); }
-        image_renderer.flush(gl, screen_w, screen_h, &term.images);
-        if !reuse_edit { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        flush_images(&mut image_renderer);
+        if !reuse_edit && shift > 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 

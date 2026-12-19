@@ -401,7 +401,8 @@ impl ImageRenderer {
         let [placement] = term.grid.image_placements.as_slice() else { return };
         let id = placement.id;
         let key = image_key(pane, id);
-        if placement.is_virtual || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
+        if placement.is_virtual || !term.placement_in_view(placement)
+            || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
             return;
         }
         let Some(image) = term.images.get(id) else { return };
@@ -434,6 +435,15 @@ impl ImageRenderer {
     pub fn draw_uv(&mut self, key: u64, [x, y, w, h]: [f32; 4], (u0, v0, u1, v1): (f32, f32, f32, f32),
                    source: Option<(u32, u32, u32, u32)>) {
         self.draw_queue.push(DrawCall { key, source, x, y, w, h, u0, v0, u1, v1 });
+    }
+
+    /// Cull before texture allocation/upload. Round outwards like scissor_logical
+    /// and leave the UVs of partially visible quads to the rasterizer.
+    pub fn retain_visible(&mut self, (x, y, w, h): (f32, f32, f32, f32)) -> bool {
+        let (left, top, right, bottom) = (x.floor(), y.floor(), (x+w).ceil(), (y+h).ceil());
+        self.draw_queue.retain(|q| q.w > 0.0 && q.h > 0.0
+            && q.x < right && q.y < bottom && q.x + q.w > left && q.y + q.h > top);
+        !self.draw_queue.is_empty()
     }
 
     /// Flush draw queue
