@@ -491,6 +491,12 @@ The drag case checks every copied line, including those outside the viewport.
 Set `BCON_TEST_DAMAGE_PNG=damage.png` when running the ignored `bench_gpu_text`
 test to save the updated region in blue for each ASCII edit. The test compares
 the full RGBA target with a fresh repaint before adding the tint.
+It also checks clipped image quads and restores all five software pointer
+shapes at the center and edges. The pointer timings include the background
+copy and GL completion only. Run `tests/automation/qemu/test console-recovery cursor`
+to check for trails across buffer swaps after hardware cursor failure.
+The standalone `kitty` case checks alpha blending in reverse image ID order
+and reveals the lower layer by deleting the higher one.
 
 Run `tests/automation/qemu/test --only row-damage` to compare eight
 dense edits against a full repaint. This includes cursor jumps, Japanese text,

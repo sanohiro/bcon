@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Restore software pointer damage per back buffer on stable text screens. Skip empty image passes and off-pane quads before normal texture uploads.
+
 - Skip pane redraws when navigation has no target, resizing cannot change the split, or zoom has only one pane.
 
 - Skip redraws for hidden text cursor movement, stationary Kitty animations and completed searches in hidden panes. Defer GPU work while the only visible pane holds a synchronized update.
@@ -32,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Preserve overlapping named Kitty images at the same z-index and draw lower IDs first so transparent pixels and layer deletion reveal the image underneath.
 
 - Keep held shortcuts from repeatedly taking screenshots, resetting terminal modes, toggling mute or zoom, copying, or reopening copy and search modes.
 - Start relative mouse motion at the visible cursor position after an absolute device reports a point outside the display.
