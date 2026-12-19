@@ -7827,9 +7827,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
-        // The inline composition and the candidate list must render the
+        // Inline composition, candidates and tab labels must render the
         // same grapheme, including variation selectors and joiners.
-        let push_ime_emoji = |renderer: &mut gpu::EmojiRenderer,
+        let push_ui_emoji = |renderer: &mut gpu::EmojiRenderer,
                               atlas: &mut font::emoji::EmojiAtlas,
                               text: &str, x: f32, y: f32, span: f32| {
             let emoji = text.chars().next().is_some_and(|c| {
@@ -8002,7 +8002,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             emoji_renderer.begin();
             for glyph in line.glyphs {
                 let span = glyph.width as f32 * cell_w;
-                if push_ime_emoji(&mut emoji_renderer, &mut emoji_atlas, glyph.text, x, pe_y, span) {
+                if push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, glyph.text, x, pe_y, span) {
                     x += span;
                     continue;
                 }
@@ -8140,7 +8140,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     for cluster in text.graphemes(true) {
                         let span = cluster.width() as f32 * cell_w;
                         if x + span > win_x + win_w - padding { break; }
-                        if !push_ime_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
+                        if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
                             for ch in cluster.nfc() {
                                 glyph_atlas.ensure_glyph(ch);
                                 text_renderer.push_char_with_bg(
@@ -8469,7 +8469,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
             }
-            // Text labels with per-character background (LCD renderer handles bg natively)
+            // Use the same grapheme widths as the tab layout, including
+            // joined emoji and combining characters in application titles.
+            use unicode_normalization::UnicodeNormalization;
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+            emoji_renderer.begin();
             let ascent = glyph_atlas.ascent;
             let text_baseline_y = tab_bar_y + (tab_bar_h + ascent) * 0.5;
             for (display_title, is_active, x_start, _) in tab_bar_info {
@@ -8483,17 +8488,27 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     rgb(tab_bar_bg)
                 };
-                let text_x = x_start + cell_w;
-                for ch in display_title.chars() {
-                    glyph_atlas.ensure_glyph(ch);
+                let mut x = x_start + cell_w;
+                if display_title.is_ascii() {
+                    for ch in display_title.chars() { glyph_atlas.ensure_glyph(ch); }
+                    text_renderer.push_text_with_bg(display_title, x, text_baseline_y.round(), fg, char_bg, &glyph_atlas);
+                    continue;
                 }
-                text_renderer.push_text_with_bg(
-                    display_title, text_x, text_baseline_y.round(),
-                    fg, char_bg, &glyph_atlas,
-                );
+                for cluster in display_title.graphemes(true) {
+                    let span = cluster.width() as f32 * cell_w;
+                    if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, tab_bar_y + 3., span) {
+                        for ch in cluster.nfc() {
+                            glyph_atlas.ensure_glyph(ch);
+                            text_renderer.push_char_with_bg(ch, x, text_baseline_y.round(), fg, char_bg, 0., &glyph_atlas);
+                        }
+                    }
+                    x += span;
+                }
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===

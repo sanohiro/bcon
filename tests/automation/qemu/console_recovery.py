@@ -331,7 +331,7 @@ def pointer_checks(guest, password, case):
     from console_sleep import suspend
     sh = guest.shell
     if case == "tabs":
-        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n[keybinds]\nmove_tab_left = \"ctrl+alt+pageup\"\nmove_tab_right = [\"ctrl+alt+pagedown\"]\n' >.config/bcon/config.toml; touch long_titles")
+        sh("mkdir -p .config/bcon; printf '[font]\nemoji = \"Noto Color Emoji\"\n[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n[keybinds]\nmove_tab_left = \"ctrl+alt+pageup\"\nmove_tab_right = [\"ctrl+alt+pagedown\"]\n' >.config/bcon/config.toml; touch long_titles")
     elif case == "routing":
         sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n[keybinds]\ntoggle_last_pane = \"ctrl+shift+r\"\ntoggle_split_orientation = \"ctrl+alt+o\"\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
@@ -346,7 +346,10 @@ printf '\033[?25l\033[?1002h\033[?1006h\033[2J\033[HPOINTER'
 stty raw -echo
 if [[ ! -s pids && -e routing ]]; then printf '\033]22;text\a'; fi
 if [[ -e routing ]]; then printf '\033[?1003h'; exec 3>>events.$$; else exec 3>>events; fi
-if [[ -e long_titles ]]; then printf '\033]2;abcdefghijklmnopqrstuvwxyz1234567890\a'; fi
+if [[ -e long_titles ]]; then
+    if [[ -s pids ]]; then printf '\033]2;abcdefghijklmnopqrstuvwxyz1234567890\a'
+    else printf '\033]2;👩‍💻が日本語の長いタブタイトルです\a'; fi
+fi
 echo $$ >>pids
 while IFS= read -rsn1 k; do
     if [[ $k == p ]]; then printf '\033[?1016h'; continue; fi
@@ -542,7 +545,10 @@ sudo chvt 2""")
             assert state()[0] == pids[i], i
             guest.pointer(50, 100)
             guest.expect(f"tab-{i}", lambda im: im.getpixel((x, h - 1))[:3] == (102, 153, 255))
-        print("PASS overflowing tab titles, hit testing and active indicator", flush=True)
+        # The joined emoji belongs to two cells after the "1:" prefix.
+        label = guest.frame("joined-title").crop((30, h - 24, 50, h - 4)).convert("RGB")
+        assert sum(n for n, rgb in label.getcolors(400) if max(rgb) - min(rgb) > 90) > 15
+        print("PASS joined emoji, overflowing tab titles, hit testing and active indicator", flush=True)
         sh(": >events")
         # Reordering keeps keyboard focus with the tab, including when
         # starting a drag by selecting a different tab.
