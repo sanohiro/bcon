@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support application control of key repeat (DECARM) and legacy Delete reporting (private mode 1037), including mode queries and save/restore.
 - Reorder tabs by dragging or with the optional `move_tab_left` and `move_tab_right` bindings.
 - Detach a running pane into a new tab or join a single-pane tab to the left neighbor with the optional `detach_pane`, `join_tab_right` and `join_tab_down` bindings.
 - Switch the focused split between horizontal and vertical layouts with the optional `toggle_split_orientation` binding.
@@ -31,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reduce glyph texture transfers when new text or emoji wraps from the end of one atlas row to the start of the next.
 - Scroll overflowing tab bars only far enough to show the active tab. Skip hidden titles when the visible range is independent of title widths.
 
 - Filter reduced images independently on each axis in GLES, up to an 8×8 texel footprint.
