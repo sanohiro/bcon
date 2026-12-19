@@ -170,13 +170,20 @@ pub struct Clicks {
 }
 
 impl Clicks {
+    /// A drag that returns to the original cell is still a drag.
+    pub fn motion(&mut self, col: usize, row: usize) {
+        if self.last.is_some_and(|(_, x, y)| (x, y) != (col, row)) {
+            self.last = None;
+        }
+    }
+
     pub fn press(&mut self, stream: u64, time: u64, col: usize, row: usize) -> u8 {
         let key = (stream, col, row);
         let close = time
             .checked_sub(self.time)
             .is_some_and(|dt| u128::from(dt) < DOUBLE_CLICK_THRESHOLD_MS * 1000);
         self.count = if self.last == Some(key) && close {
-            (self.count + 1).min(3)
+            self.count % 3 + 1
         } else {
             1
         };
@@ -214,6 +221,12 @@ mod tests {
         assert_eq!(clicks.press(1, 10, 0, 0), 1);
         assert_eq!(clicks.press(1, 30, 0, 0), 2);
         assert_eq!(clicks.press(1, 40, 0, 0), 3);
+        assert_eq!(clicks.press(1, 41, 0, 0), 1);
+        clicks.motion(0, 0);
+        assert_eq!(clicks.press(1, 42, 0, 0), 2);
+        clicks.motion(1, 0);
+        clicks.motion(0, 0);
+        assert_eq!(clicks.press(1, 43, 0, 0), 1);
         assert_eq!(clicks.press(2, 50, 0, 0), 1);
         assert_eq!(clicks.press(2, 60, 1, 0), 1);
         assert_eq!(clicks.press(2, 400_000, 1, 0), 1);

@@ -4885,6 +4885,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = false;
                     (mouse_x, mouse_y) = (x, y);
                 }
+                // Only a local selection press can continue a click sequence.
+                // Buttons consumed by a divider, tab, link or PTY interrupt it.
+                let previous_clicks = if matches!(mouse, input::MouseEvent::ButtonPress { .. }) {
+                    std::mem::take(&mut pointer.clicks)
+                } else {
+                    Default::default()
+                };
                 // Keep motion, wheel reports and gestures out of the application
                 // while the URL picker owns input. A click still dismisses it.
                 if let Some((_, urls, offset)) = &mut url_menu {
@@ -5049,6 +5056,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 pointer.held.push(*button);
                             }
                         } else if *button == input::MouseButton::Left {
+                            pointer.clicks = previous_clicks;
                             let click_count = pointer.clicks.press(*stream, *time, col, row);
                             let clamped_row = row.min(last_row);
                             let clamped_col = col.min(last_col);
@@ -5093,6 +5101,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(drag) = &mut pointer.drag {
                             let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                             let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
+                            pointer.clicks.motion(col, row);
                             // A horizontal selection in the first/last row must not
                             // scroll. Arm only in the outer quarter of a cell.
                             let y = *y - mouse_offset_y;

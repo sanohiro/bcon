@@ -595,10 +595,10 @@ sudo chvt 2""")
         guest.key("ctrl", "pgup")
     guest.pointer(33, 18)
 
-    def click():
+    def click(button="left"):
         for down in (True, False):
             guest.qmp("input-send-event", events=[{"type": "btn", "data": {
-                "button": "left", "down": down}}])
+                "button": button, "down": down}}])
             time.sleep(.025)
 
     box = (8, 8, 80, 28)
@@ -612,6 +612,13 @@ sudo chvt 2""")
     click()
     guest.expect("word", lambda im: im.crop(box).tobytes() != before)
     print("PASS double click within one tab only", flush=True)
+    for label, buttons in (("interrupted", ("left", "right", "left")), ("fourth", ("left",) * 4)):
+        time.sleep(.4)
+        for button in buttons:
+            click(button)
+        time.sleep(.15)
+        assert guest.frame(label).crop(box).tobytes() == before, label
+    print("PASS interrupted clicks and a fourth click start a fresh selection", flush=True)
 
 
 def main():
