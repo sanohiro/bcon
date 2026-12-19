@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Report common text attributes in a rectangle, and support DEC rectangular fill, copy, erase, selective erase and attribute changes.
+- Report and restore cursor position, pending wrap, DEC attributes and supported character sets. Answer status requests for attribute extent, screen height and modifyOtherKeys.
+- Insert and delete columns within scrolling margins, shift text horizontally, and support DEC back and forward index controls.
+
 - Save and restore text attributes and palettes with xterm controls, including selected attributes, numbered palettes and palette and title stack reports.
 - Report and restore tab stops, save more DEC private modes individually, and answer DEC printer and locator status requests.
 - Support legacy Backspace mode (DECBKM) and querying, disabling and resetting modifyOtherKeys.
@@ -76,6 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Wait for a complete string terminator before answering OSC and DCS queries. Cancelled queries no longer send stray replies or apply partial changes.
+- Keep selective erase protection independent of saved SGR styles. Ignore multi-parameter mouse sequences that previously scrolled the screen or deleted lines.
 
 - Keep copy-mode movement on whole characters and follow words across wrapped lines and scrollback.
 - Preserve narrow characters when an emoji selector cannot fit, and resize trailing erase backgrounds without wrapping blank padding into new lines.
