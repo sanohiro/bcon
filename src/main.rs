@@ -3984,7 +3984,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         toasts.push(ToastEntry {
                             live: None,
                             owner: if is_root { term.logged_in_uid() } else { None },
-                            title: "Paste multiple lines?".into(),
+                            title: if confirmed.is_some() {
+                                "Paste changed. Confirm?"
+                            } else {
+                                "Paste multiple lines?"
+                            }.into(),
                             body: "Paste again or Esc to cancel".into(),
                             urgency: 2, show_until: deadline,
                         });

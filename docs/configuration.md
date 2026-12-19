@@ -83,7 +83,7 @@ scroll_on_input = false
 paste_on_middle_click = false
 ```
 
-- `confirm_multiline_paste` defaults to `false`. When enabled, any CR or LF in ordinary paste, even a trailing newline, prompts for confirmation. Repeat the same paste in the same pane within five seconds to send it, or press Esc to cancel. Search and applications using bracketed paste skip this check.
+- `confirm_multiline_paste` defaults to `false`. When enabled, any CR or LF in ordinary paste, even a trailing newline, prompts for confirmation. Repeat the same paste in the same pane within five seconds to send it, or press Esc to cancel. Search and applications already using bracketed paste skip this check. Changes to the clipboard, foreground process group or bracketed paste mode during confirmation require a fresh confirmation.
 - `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application.
 - `paste_on_middle_click` defaults to `true`. Disabling it preserves mouse reporting to applications.
 

@@ -1060,12 +1060,13 @@ pub enum PaneUser {
 
 pub struct PendingPaste {
     text: String,
+    bracketed: bool,
     group: Option<libc::pid_t>,
 }
 
 impl PendingPaste {
-    fn matches(&self, text: &str, group: Option<libc::pid_t>) -> bool {
-        self.text == text && self.group == group
+    fn matches(&self, text: &str, group: Option<libc::pid_t>, bracketed: bool) -> bool {
+        self.text == text && self.group == group && self.bracketed == bracketed
     }
 }
 
@@ -3230,10 +3231,12 @@ impl Terminal {
         let text = if single_line { single_line_paste(&text) } else { text };
         if text.is_empty() { return Ok(None); }
         let bracketed = self.grid.modes.bracketed_paste;
-        if confirm && !bracketed && text.contains(['\r', '\n']) {
+        // An existing confirmation must be checked even when the new
+        // clipboard or terminal mode would normally bypass the prompt.
+        if confirm && (previous.is_some() || (!bracketed && text.contains(['\r', '\n']))) {
             let group = self.pty.foreground_group();
-            if !previous.is_some_and(|p| p.matches(&text, group)) {
-                return Ok(Some(PendingPaste { text, group }));
+            if !previous.is_some_and(|p| p.matches(&text, group, bracketed)) {
+                return Ok(Some(PendingPaste { text, group, bracketed }));
             }
         }
         self.follow_input();
@@ -5955,10 +5958,21 @@ mod review_regression_tests {
         t.set_clipboard("abc\r\n");
         let pending = t.paste_clipboard(false, true, None).unwrap().unwrap();
         assert_eq!(t.scroll_offset, 1);
-        assert!(!pending.matches("abc\r\n", Some(1234567)));
+        assert!(!pending.matches("abc\r\n", Some(1234567), false));
         t.set_clipboard("xyz\n");
         assert!(t.paste_clipboard(false, true, Some(&pending)).unwrap().is_some());
         assert_eq!(t.scroll_offset, 1);
+        // Neither removing the line break nor switching to bracketed mode
+        // may route a confirmation key to newly supplied clipboard text.
+        t.grid.modes.bracketed_paste = true;
+        assert!(t.paste_clipboard(false, true, Some(&pending)).unwrap().is_some());
+        t.set_clipboard("changed");
+        for bracketed in [false, true] {
+            t.grid.modes.bracketed_paste = bracketed;
+            let next = t.paste_clipboard(false, true, Some(&pending)).unwrap().unwrap();
+            assert_eq!(next.text, "changed");
+            assert_eq!(t.scroll_offset, 1);
+        }
         t.scroll_on_input = false;
         t.follow_input();
         assert_eq!(t.scroll_offset, 1);
