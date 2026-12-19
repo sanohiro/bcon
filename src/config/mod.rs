@@ -1846,20 +1846,8 @@ impl ConfigWatcher {
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                // The parent directory is watched to catch atomic renames, but
-                // changes to sibling files must not reload the config. In
-                // particular, a log in that directory would feed back forever.
-                if !event.paths.iter().any(|path| watched_config.starts_with(path)) {
-                    return;
-                }
-                // Detect Modify, Create, and Rename events
-                // (editors often save by writing to temp file then rename)
-                use notify::EventKind;
-                match event.kind {
-                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
-                        let _ = tx.send(&[1]);
-                    }
-                    _ => {}
+                if Self::reload_event(&watched_config, &event) {
+                    let _ = tx.send(&[1]);
                 }
             }
         })?;
@@ -1874,6 +1862,30 @@ impl ConfigWatcher {
             _watcher: watcher,
             rx,
         })
+    }
+
+    fn reload_event(config: &Path, event: &Event) -> bool {
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind};
+        use notify::EventKind;
+        use std::os::unix::fs::MetadataExt;
+
+        // Queue overflow can hide our save and has no path.
+        if event.need_rescan() { return true; }
+        // Ignore siblings (especially logs) while watching the parent for
+        // atomic replacements and the creation of missing directories.
+        if !event.paths.iter().any(|path| config.starts_with(path)) { return false; }
+        match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Remove(_)
+            | EventKind::Create(CreateKind::Folder) => true,
+            // A regular save can contain a valid but incomplete TOML prefix.
+            // Wait for CLOSE_WRITE. Creating a link needs no subsequent write.
+            EventKind::Create(_) => config.symlink_metadata().is_ok_and(|m| {
+                m.is_symlink() || m.nlink() > 1
+            }),
+            _ => false,
+        }
     }
 
     pub fn fd(&self) -> std::os::fd::RawFd {
@@ -1968,6 +1980,51 @@ mod tests {
         }
         assert!(ParsedKeybind::parse("ctrl++").matches(true, false, false, 13, 0));
         assert!(ParsedKeybind::parse("ctrl+").key.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_handles_overflow_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let overflow = Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(ConfigWatcher::reload_event(&path, &overflow));
+        let link = Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
+            .add_path(path.clone());
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(ConfigWatcher::reload_event(&path, &link));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(ConfigWatcher::reload_event(&path, &link));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_waits_for_close_before_applying_partial_toml() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let watcher = ConfigWatcher::new(&path).unwrap();
+        let wait = |ms| {
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_millis(ms));
+            watcher.check_reload()
+        };
+        for rotation in [90, 180] {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "[display]").unwrap();
+            assert!(!wait(150), "valid but incomplete config triggered reload");
+            writeln!(file, "rotation = {rotation}").unwrap();
+            drop(file);
+            assert!(wait(2000), "completed save was missed");
+            let _ = std::fs::read(&path).unwrap();
+            assert!(!wait(100), "reading the config retriggered reload");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(wait(2000), "deletion was missed");
     }
 
     #[cfg(target_os = "linux")]
