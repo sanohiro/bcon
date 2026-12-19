@@ -992,6 +992,7 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
+    DcsTabs { escape: bool },
     DcsSync { enable: bool, escape: bool },
     DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
@@ -1905,7 +1906,10 @@ impl Terminal {
                         self.clear_control_buffer();
                         self.apc_state = ApcState::Escape;
                     } else if (0x40..=0x7E).contains(&byte) {
-                        if byte == b's' && matches!(self.apc_buffer.as_slice(), b"=1" | b"=2") {
+                        if byte == b't' && self.apc_buffer == b"2$" {
+                            self.apc_buffer.clear();
+                            self.apc_state = ApcState::DcsTabs { escape: false };
+                        } else if byte == b's' && matches!(self.apc_buffer.as_slice(), b"=1" | b"=2") {
                             self.apc_state = ApcState::DcsSync {
                                 enable: self.apc_buffer[1] == b'1', escape: false,
                             };
@@ -1926,6 +1930,25 @@ impl Terminal {
                             self.apc_state = ApcState::Normal;
                         }
                     } else if self.apc_buffer.len() < 4096 {
+                        self.apc_buffer.push(byte);
+                    } else {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::DiscardDcs;
+                    }
+                }
+                // DECRSPS: replace the stops only after a complete, valid string.
+                ApcState::DcsTabs { escape } => {
+                    if (!escape && byte == 0x9c) || (escape && byte == b'\\') {
+                        self.grid.restore_tab_stops(&self.apc_buffer);
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Normal;
+                    } else if escape {
+                        self.clear_control_buffer();
+                        self.apc_state = ApcState::Escape;
+                        i -= 1;
+                    } else if byte == 0x1b {
+                        self.apc_state = ApcState::DcsTabs { escape: true };
+                    } else if (byte.is_ascii_digit() || byte == b'/') && self.apc_buffer.len() < 65536 {
                         self.apc_buffer.push(byte);
                     } else {
                         self.clear_control_buffer();
@@ -4962,6 +4985,57 @@ mod animation_tests {
         for seed in (1..=32).chain([u32::MAX]) {
             assert_eq!(run(seed), reference, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn xterm_sgr_stack_restores_selected_and_nested_attributes() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[1;3;4:3;31;42;58;5;45m\x1b[#{\x1b[0;94m\x1b[1;30#p\x1b[1;9;32;44m\x1b[#q");
+        assert_eq!(t.grid.pen_sgr(), "0;9;94;44");
+        feed_output(&mut t, b"\x1b[#}\x1b[#}");
+        assert_eq!(t.grid.pen_sgr(), "0;1;3;4:3;31;42;58;5;45");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        for _ in 0..11 { feed_output(&mut t, b"\x1b[#{"); }
+        feed_output(&mut t, b"\x1b[0m\x1b[#}");
+        assert_eq!(t.grid.pen_sgr(), "0");
+        feed_output(&mut t, b"\x1b[#}");
+        assert_eq!(t.grid.pen_sgr(), "0;1;3;4:3;31;42;58;5;45");
+        feed_output(&mut t, b"\x1b[!p\x1b[#}");
+        assert_eq!(t.grid.pen_sgr(), "0");
+    }
+
+    #[test]
+    fn xterm_tab_reports_are_atomic_across_reads() {
+        let seq = b"\x1b[2$w\x1bP2$t1/4/18\x1b\\\x1b[2$w\x1bP2$t7/8\x18\x1bP2$t9/x\x1b\\\x1b[2$w\x1bP2$t\x1b\\\x1b[2$w";
+        for i in 1..seq.len() {
+            let mut t = Terminal::new(18, 3).unwrap();
+            t.clear_dirty();
+            t.grid.output_changed = false;
+            feed_output(&mut t, &seq[..i]);
+            feed_output(&mut t, &seq[i..]);
+            assert_eq!(&*t.replies.borrow(), b"\x1bP2$u9/17\x1b\\\x1bP2$u1/4/18\x1b\\\x1bP2$u1/4/18\x1b\\\x1bP2$u\x1b\\");
+            assert!(!t.grid.output_changed && !t.has_dirty_rows());
+            feed_output(&mut t, b"\x1bP2$t4/7\x1b\\\t");
+            assert_eq!(t.grid.cursor_col, 3);
+        }
+    }
+
+    #[test]
+    fn xterm_private_modes_save_independently_and_report_status() {
+        let mut t = Terminal::new(12, 3).unwrap();
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[?1;67;1004;2004h\x1b[?1;7;67;1004;2004s\x1b[?1;7;67;1004;2004l\x1b[?1;7;67;2004r");
+        for mode in [1, 7, 67, 2004] { assert_eq!(t.grid.is_mode_set(mode), Some(true)); }
+        assert_eq!(t.grid.is_mode_set(1004), Some(false));
+        feed_output(&mut t, b"\x1b[?1004r\x1b[?67$p\x1b[?15n\x1b[?55n\x1b[?56n");
+        assert_eq!(t.grid.is_mode_set(1004), Some(true));
+        assert_eq!(&*t.replies.borrow(), b"\x1b[?67;1$y\x1b[?13n\x1b[?53n\x1b[?57;0n");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed_output(&mut t, b"\x1b[!p\x1b[?67r");
+        assert_eq!(t.grid.is_mode_set(67), Some(false));
     }
 
     #[test]

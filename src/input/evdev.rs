@@ -1444,6 +1444,7 @@ pub struct KeyboardConfig {
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
     pub delete_sends_del: bool,
+    pub backarrow_sends_bs: bool,
     pub linefeed_newline: bool,
     /// modifyOtherKeys level (0=off, 1=most, 2=all)
     pub modify_other_keys: u8,
@@ -1572,6 +1573,11 @@ pub fn keysym_to_bytes_with_mods(
         {
             return format!("\x1b[27;{mod_code};{code}~").into_bytes();
         }
+    }
+
+    // DECBKM affects legacy Backspace after negotiated key reports.
+    if config.backarrow_sends_bs && raw == keysyms::KEY_BackSpace && !ctrl {
+        return if alt { vec![0x1b, 0x08] } else { vec![0x08] };
     }
 
     // LNM affects legacy Return only. Negotiated reports above already
@@ -2030,6 +2036,19 @@ mod kitty_encoding_tests {
         assert_eq!(send(keysyms::KEY_KP_Enter, false, kitty), b"\x1b[57414u");
         let modified = KeyboardConfig { modify_other_keys: 2, ..on };
         assert_eq!(send(keysyms::KEY_Return, true, modified), b"\x1b[27;3;13~");
+    }
+
+    #[test]
+    fn backarrow_mode_respects_keyboard_negotiation() {
+        let send = |enabled, alt, kitty_flags, key_action| {
+            let cfg = KeyboardConfig { backarrow_sends_bs: enabled, kitty_flags, key_action, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(keysyms::KEY_BackSpace), "", false, alt, false, &cfg)
+        };
+        assert_eq!(send(false, false, 0, KeyAction::Press), b"\x7f");
+        assert_eq!(send(true, false, 0, KeyAction::Repeat), b"\x08");
+        assert_eq!(send(true, true, 0, KeyAction::Press), b"\x1b\x08");
+        assert_eq!(send(true, false, 8, KeyAction::Press), b"\x1b[127u");
+        assert!(send(true, false, 0, KeyAction::Release).is_empty());
     }
 
     #[test]

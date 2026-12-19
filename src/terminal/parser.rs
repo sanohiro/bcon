@@ -337,22 +337,27 @@ impl<'a> Perform for Performer<'a> {
                     _ => {}
                 }
             }
+            ('w', [b'$']) if param0 == 2 => self.grid.report_tab_stops(self.pty_response),
+            // DEC printer and locator status. Ordinary mouse tracking is not a DEC locator.
+            ('n', [b'?']) if param0 == 15 => self.pty_response.extend_from_slice(b"\x1b[?13n"),
+            ('n', [b'?']) if param0 == 55 => self.pty_response.extend_from_slice(b"\x1b[?53n"),
+            ('n', [b'?']) if param0 == 56 => self.pty_response.extend_from_slice(b"\x1b[?57;0n"),
             ('n', [b'?']) if param0 == 998 => {
                 self.pty_response.extend_from_slice(self.grid.visibility_report());
             }
             ('s' | 'r', [b'?']) => {
                 for mode in params.iter().filter_map(|p| p.first().copied()) {
-                    let (saved, current) = match mode {
-                        8 => (&mut self.grid.saved_repeat, self.grid.modes.auto_repeat),
-                        1037 => (&mut self.grid.saved_delete, self.grid.modes.delete_sends_del),
-                        1007 => (&mut self.grid.saved_scroll, self.grid.modes.alternate_scroll),
-                        2033 => (&mut self.grid.saved_visibility, self.grid.modes.visibility_updates),
-                        _ => continue,
-                    };
-                    if action == 's' {
-                        *saved = Some(current);
-                    } else if let Some(enable) = *saved {
-                        self.handle_decset(mode, enable);
+                    // Only independent switches. Buffer transitions, mouse tracking
+                    // groups and synchronized updates have separate lifetimes.
+                    if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 67 | 80 | 1004 | 1006 | 1007
+                        | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
+                    let Some(current) = self.grid.is_mode_set(mode) else { continue };
+                    let saved = self.grid.saved_modes.iter_mut().find(|(id, _)| *id == mode);
+                    match (action, saved) {
+                        ('s', Some(entry)) => entry.1 = current,
+                        ('s', None) => self.grid.saved_modes.push((mode, current)),
+                        ('r', Some(&mut (_, value))) if value != current => self.handle_decset(mode, value),
+                        _ => {}
                     }
                 }
             }
@@ -394,6 +399,21 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
+            ('{' | 'p', [b'#']) => {
+                // XTPUSHSGR. vte represents an omitted parameter as a single zero.
+                let mask = if params.len() == 1 && param0 == 0 {
+                    u32::MAX
+                } else {
+                    params.iter().fold(0, |mask, p| match p[0] {
+                        10 => mask | (1 << 30),
+                        11 => mask | (1 << 31),
+                        n @ 1..=31 => mask | (1 << n),
+                        _ => mask,
+                    })
+                };
+                self.grid.push_sgr(mask);
+            }
+            ('}' | 'q', [b'#']) => self.grid.pop_sgr(),
             ('m', []) => {
                 // SGR - Select Graphic Rendition
                 self.handle_sgr(params);
@@ -1056,6 +1076,7 @@ impl<'a> Performer<'a> {
             }
             45 => self.grid.modes.reverse_wrap = enable,
             1007 => self.grid.modes.alternate_scroll = enable,
+            67 => self.grid.modes.backarrow_sends_bs = enable,
             1037 => self.grid.modes.delete_sends_del = enable,
             2031 => self.grid.modes.theme_updates = enable,
             2033 => {

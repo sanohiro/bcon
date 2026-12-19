@@ -1154,6 +1154,7 @@ pub struct TerminalModes {
     pub application_cursor_keys: bool,
     pub auto_repeat: bool,
     pub delete_sends_del: bool,
+    pub backarrow_sends_bs: bool,
     /// Bracketed paste mode (?2004)
     pub bracketed_paste: bool,
     /// Mouse mode (?9=X10, ?1000=normal, ?1002=button, ?1003=all events)
@@ -1332,6 +1333,8 @@ pub struct Grid {
     pub cursor_col: usize,
     /// Current pen state
     pen: Pen,
+    sgr_stack: Vec<(u32, Pen)>,
+    sgr_overflow: usize,
     /// Scrollback history (oldest at front, newest at back)
     scrollback: VecDeque<Row>,
     /// Scrollback wrapped flags (true = line continues to the next)
@@ -1399,10 +1402,7 @@ pub struct Grid {
     /// Last coordinates and button/modifier code in the current mouse protocol.
     pub(super) last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
     pub(super) visible: bool,
-    pub(super) saved_repeat: Option<bool>,
-    pub(super) saved_delete: Option<bool>,
-    pub(super) saved_scroll: Option<bool>,
-    pub(super) saved_visibility: Option<bool>,
+    pub(super) saved_modes: Vec<(u16, bool)>,
     /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
     pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
@@ -1510,6 +1510,8 @@ impl Grid {
             cursor_row: 0,
             cursor_col: 0,
             pen: Pen::default(),
+            sgr_stack: Vec::new(),
+            sgr_overflow: 0,
             scrollback: VecDeque::new(),
             scrollback_wrapped: VecDeque::new(),
             max_scrollback,
@@ -1540,10 +1542,7 @@ impl Grid {
             modes: TerminalModes::new(),
             last_motion_report: Default::default(),
             visible: true,
-            saved_repeat: None,
-            saved_delete: None,
-            saved_scroll: None,
-            saved_visibility: None,
+            saved_modes: Vec::new(),
             sixel_registers: None,
             just_reset: false,
             frame_complete: false,
@@ -3356,6 +3355,32 @@ impl Grid {
         for stop in stops.iter_mut().skip(8).step_by(8) { *stop = true; }
     }
 
+    pub(super) fn report_tab_stops(&self, reply: &mut Vec<u8>) {
+        reply.extend_from_slice(b"\x1bP2$u");
+        let mut first = true;
+        for (col, &stop) in self.tab_stops.iter().enumerate() {
+            if stop {
+                if !first { reply.push(b'/'); }
+                first = false;
+                reply.extend_from_slice((col + 1).to_string().as_bytes());
+            }
+        }
+        reply.extend_from_slice(b"\x1b\\");
+    }
+
+    pub(super) fn restore_tab_stops(&mut self, data: &[u8]) {
+        let mut stops = vec![false; self.cols];
+        if !data.is_empty() {
+            for field in data.split(|&b| b == b'/') {
+                let Ok(text) = std::str::from_utf8(field) else { return };
+                let Ok(col) = text.parse::<usize>() else { return };
+                if col == 0 { return; }
+                if col <= self.cols { stops[col - 1] = true; }
+            }
+        }
+        self.tab_stops = stops;
+    }
+
     pub(super) fn reset_tab_stops(&mut self) {
         self.tab_stops.fill(false);
         Self::default_tab_stops(&mut self.tab_stops);
@@ -3742,10 +3767,10 @@ impl Grid {
         self.modes.visibility_updates = false;
         self.modes.auto_repeat = true;
         self.modes.delete_sends_del = false;
-        self.saved_repeat = None;
-        self.saved_delete = None;
-        self.saved_scroll = None;
-        self.saved_visibility = None;
+        self.modes.backarrow_sends_bs = false;
+        self.saved_modes.clear();
+        self.sgr_stack.clear();
+        self.sgr_overflow = 0;
         self.modes.size_updates = false;
         self.modes.insert_mode = false;
         self.modes.origin_mode = false;
@@ -3839,6 +3864,7 @@ impl Grid {
             6 => Some(self.modes.origin_mode),
             7 => Some(self.modes.auto_wrap),
             8 => Some(self.modes.auto_repeat),
+            67 => Some(self.modes.backarrow_sends_bs),
             1037 => Some(self.modes.delete_sends_del),
             25 => Some(self.modes.cursor_visible),
             9 => Some(self.modes.mouse_mode == MouseMode::X10),
@@ -3864,6 +3890,43 @@ impl Grid {
             8452 => Some(self.modes.sixel_cursor_right),
             _ => None, // Unknown mode
         }
+    }
+
+    pub(super) fn push_sgr(&mut self, mask: u32) {
+        // Count excess pushes so matching pops cannot consume an outer frame.
+        if self.sgr_stack.len() == 10 {
+            self.sgr_overflow = self.sgr_overflow.saturating_add(1);
+        } else {
+            self.sgr_stack.push((mask, self.pen.clone()));
+        }
+    }
+
+    pub(super) fn pop_sgr(&mut self) {
+        if self.sgr_overflow != 0 {
+            self.sgr_overflow -= 1;
+            return;
+        }
+        let Some((mask, saved)) = self.sgr_stack.pop() else { return };
+        if mask == u32::MAX {
+            self.pen = saved;
+            return;
+        }
+        for (code, attr) in [
+            (1, CellAttrs::BOLD), (2, CellAttrs::DIM), (3, CellAttrs::ITALIC),
+            (5, CellAttrs::BLINK), (7, CellAttrs::INVERSE), (8, CellAttrs::HIDDEN),
+            (9, CellAttrs::STRIKE),
+        ] {
+            if mask & (1u32 << code) != 0 {
+                self.pen.attrs.set(attr, saved.attrs.contains(attr));
+            }
+        }
+        if mask & (1 << 4) != 0 || (mask & (1 << 21) != 0
+            && (saved.underline_style == UnderlineStyle::Double || self.pen.underline_style == UnderlineStyle::Double))
+        {
+            self.set_underline_style(saved.underline_style);
+        }
+        if mask & (1 << 30) != 0 { self.pen.fg = saved.fg; }
+        if mask & (1 << 31) != 0 { self.pen.bg = saved.bg; }
     }
 
     /// The current SGR state as SGR parameters (for DECRQSS), starting
