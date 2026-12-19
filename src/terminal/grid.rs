@@ -3587,9 +3587,20 @@ impl Grid {
         }
     }
 
-    pub(super) fn edit_columns(&mut self, count: usize, insert: bool) {
+    pub(super) fn column_index(&mut self, backward: bool) {
+        self.cancel_pending_wrap();
+        if (backward && self.cursor_col == 0) || (!backward && self.cursor_col == self.cols - 1) {
+            self.edit_columns(0, 1, backward);
+        } else if backward {
+            self.cursor_col -= 1;
+        } else {
+            self.cursor_col += 1;
+        }
+    }
+
+    pub(super) fn edit_columns(&mut self, col: usize, count: usize, insert: bool) {
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) { return; }
-        let col = self.cursor_col.min(self.cols - 1);
+        let col = col.min(self.cols - 1);
         for row in self.scroll_top..=self.scroll_bottom {
             if insert {
                 self.insert_at(row, col, count);

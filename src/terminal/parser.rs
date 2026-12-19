@@ -179,13 +179,20 @@ impl<'a> Perform for Performer<'a> {
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+        // Multi-parameter T and M are also used for mouse reports. Never
+        // interpret their first coordinate as a scroll or line deletion.
+        if intermediates.is_empty() && matches!(action, 'T' | 'M' | '^')
+            && (ignore || params.len() != 1 || params.iter().any(|p| p.len() != 1))
+        {
+            return;
+        }
         // Replies, saved state, input modes and future text attributes
         // do not paint. Track the resolved position even for relative
         // motion, which may stop at a margin. Modes handle their own
         // display effects, including changes in multi-parameter commands.
         let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         self.grid.output_changed |= matches!((action, intermediates),
-            ('L' | 'M' | 'P' | '@' | 'S' | 'T', [])
+            ('L' | 'M' | 'P' | '@' | 'S' | 'T' | '^', [])
             | ('p', [b'!']));
 
         match (action, intermediates) {
@@ -309,7 +316,8 @@ impl<'a> Perform for Performer<'a> {
                 };
                 self.pty_response.extend_from_slice(reply.as_bytes());
             }
-            ('T', []) => {
+            ('@' | 'A', [b' ']) => self.grid.edit_columns(0, param_or_default(param0, 1), action == 'A'),
+            ('T' | '^', []) => {
                 // SD - Scroll Down Ps lines (default 1)
                 self.grid.scroll_down(param_or_default(param0, 1));
             }
@@ -403,7 +411,7 @@ impl<'a> Perform for Performer<'a> {
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
             ('x', [b'*']) if param0 <= 2 => self.grid.attribute_extent = param0,
-            ('}' | '~', [b'\'']) => self.grid.edit_columns(param_or_default(param0, 1), action == '}'),
+            ('}' | '~', [b'\'']) => self.grid.edit_columns(self.grid.cursor_col, param_or_default(param0, 1), action == '}'),
             ('|', [b'#']) | ('x' | 'z' | '{' | 'v' | 'r' | 't', [b'$']) => {
                 if ignore || params.iter().any(|p| p.len() != 1) { return; }
                 let mut args = params.iter().map(|p| usize::from(p[0]));
@@ -432,10 +440,11 @@ impl<'a> Perform for Performer<'a> {
                                 4 | 24 => CellAttrs::UNDERLINE,
                                 5 | 25 => CellAttrs::BLINK,
                                 7 | 27 => CellAttrs::INVERSE,
+                                8 | 28 => CellAttrs::HIDDEN, // xterm extension, excluded from code 0
                                 _ => continue,
                             };
                             if action == 't' {
-                                if code <= 7 { toggle.toggle(attr); }
+                                if code <= 8 { toggle.toggle(attr); }
                             } else if code == 0 || code >= 22 {
                                 clear.insert(attr);
                                 set.remove(attr);
@@ -732,6 +741,7 @@ impl<'a> Perform for Performer<'a> {
         self.grid.output_changed |= matches!((byte, intermediates),
             (b'c', []) | (b'8', [b'#']));
         match (byte, intermediates) {
+            (b'6' | b'9', []) => self.grid.column_index(byte == b'6'),
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
                 self.grid.linefeed();

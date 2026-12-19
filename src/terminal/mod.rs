@@ -8609,6 +8609,36 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn xterm_scroll_controls_do_not_confuse_mouse_tracking_and_scrolling() {
+        let mut t = term(6, 4, b"abcdef\r\n123456\r\nABCDEF\r\n987654\x1b[2;3r\x1b[2;2H");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[1;2;3;4;5T\x1b[1;2;3M");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b[2 @\x1b[ A");
+        assert_eq!(row_text(&t, 1), " 3456 ");
+        assert_eq!(row_text(&t, 2), " CDEF ");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 1));
+        feed(&mut t, b"\x1b6\x1b6");
+        assert_eq!(row_text(&t, 1), "  3456");
+        feed(&mut t, b"\x1b[6G\x1b9");
+        assert_eq!(row_text(&t, 2), " CDEF ");
+        feed(&mut t, b"\x1b[^");
+        assert_eq!(row_text(&t, 1), "      ");
+        assert_eq!(row_text(&t, 2), " 3456 ");
+        assert_eq!(row_text(&t, 0), "abcdef");
+        assert_eq!(row_text(&t, 3), "987654");
+    }
+
+    #[test]
+    fn xterm_hidden_attribute_has_its_own_rectangular_controls() {
+        let mut t = term(5, 2, b"test\x1b[2*x\x1b[1;1;1;4;8;0$r\x1b[1;1;1;4#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;8m");
+        feed(&mut t, b"\x1b[1;1;1;2;8$t\x1b[1;3;1;4;28$r\x1b[1;1;1;4#|");
+        assert_eq!(t.replies.take(), b"\x1b[0m");
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;
