@@ -5871,7 +5871,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, present_retry.is_none() && !display_paused);
             let now = Instant::now();
-            let mut deadline = last_blink_toggle.min(last_text_blink) + Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
+            // Keep the existing upper bound for housekeeping even if no
+            // visible pane needs a blink timer after a keystroke.
+            let blink_interval = Duration::from_millis(CURSOR_BLINK_INTERVAL_MS);
+            let mut deadline = now + blink_interval;
             #[cfg(all(target_os = "linux", feature = "seatd"))]
             if let Some(at) = verify_seat { deadline = deadline.min(at); }
             for when in [evdev_keyboard.as_ref().and_then(|kb| kb.resume_deadline()),
@@ -5890,6 +5893,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     } else if pane.terminal.has_buffered_output() && (display_paused || present_retry.is_some() || !tab_mgr.awaiting_present(index, pane)) { deadline = now; }
                     if let Some(at) = pane.terminal.grid.sync_deadline { deadline = deadline.min(at); }
                     if index == tab_mgr.active_tab && tab.zoomed_pane.is_none_or(|id| pane.id == id) {
+                        let cursor = (pane.id == tab.active_pane).then_some(last_blink_toggle + blink_interval);
+                        if let Some(at) = pane.terminal.blink_deadline(cursor, last_text_blink + blink_interval) {
+                            deadline = deadline.min(at);
+                        }
                         if let Some(at) = pane.terminal.animation_deadline() { deadline = deadline.min(at); }
                     }
                 }

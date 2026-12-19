@@ -3891,6 +3891,21 @@ impl Terminal {
             && self.scroll_offset == 0 && self.copy_mode.is_none()
     }
 
+    /// Only the focused pane gets a cursor deadline. Until the first scan
+    /// after a content or viewport change, assume text may need to blink.
+    pub fn blink_deadline(
+        &self,
+        cursor: Option<std::time::Instant>,
+        text: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let cursor = cursor.filter(|_| self.cursor_blinks_in_view());
+        if self.grid.no_blink_at == Some(self.scroll_offset) {
+            cursor
+        } else {
+            Some(cursor.map_or(text, |at| at.min(text)))
+        }
+    }
+
     pub fn mark_visible_blinking_rows(&mut self) -> bool {
         if self.grid.no_blink_at == Some(self.scroll_offset) {
             return false;
@@ -5264,6 +5279,24 @@ mod animation_tests {
         let image = t.images.get(23).unwrap();
         assert_eq!(image.data, [1, 2, 3, 255]);
         assert_eq!(image.current_frame, 1);
+    }
+
+    #[test]
+    fn idle_blink_deadlines_follow_visible_content_and_focus() {
+        let mut t = Terminal::new(8, 2).unwrap();
+        let text = std::time::Instant::now();
+        let cursor = text + std::time::Duration::from_millis(200);
+        t.grid.cursor.blink = true;
+        assert!(!t.mark_visible_blinking_rows());
+        assert_eq!(t.blink_deadline(None, text), None);
+        assert_eq!(t.blink_deadline(Some(cursor), text), Some(cursor));
+        feed_output(&mut t, b"\x1b[?25l");
+        assert!(!t.mark_visible_blinking_rows());
+        assert_eq!(t.blink_deadline(Some(cursor), text), None);
+        feed_output(&mut t, b"\x1b[5mX\x1b[m");
+        assert_eq!(t.blink_deadline(None, text), Some(text));
+        assert!(t.mark_visible_blinking_rows());
+        assert_eq!(t.blink_deadline(Some(cursor), text), Some(text));
     }
 
     #[test]
