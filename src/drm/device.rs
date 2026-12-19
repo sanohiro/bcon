@@ -157,6 +157,34 @@ impl AsFd for Device {
 impl BasicDevice for Device {}
 impl ControlDevice for Device {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayAvailability {
+    Missing,
+    Fallback,
+    Ready,
+}
+
+fn availability<T>(displays: impl Iterator<Item = T>, prefer_active: bool, active: impl Fn(T) -> bool) -> DisplayAvailability {
+    let mut result = DisplayAvailability::Missing;
+    for display in displays {
+        if !prefer_active || active(display) { return DisplayAvailability::Ready; }
+        result = DisplayAvailability::Fallback;
+    }
+    result
+}
+
+#[test]
+fn monitor_preflight_stops_at_the_first_suitable_display() {
+    use DisplayAvailability::*;
+    assert_eq!(availability(std::iter::empty::<bool>(), false, |_| unreachable!()), Missing);
+    let mut displays = [false, true, false].into_iter();
+    assert_eq!(availability(&mut displays, false, |_| panic!("unneeded CRTC lookup")), Ready);
+    assert_eq!(displays.len(), 2);
+    assert_eq!(availability(&mut displays, true, |active| active), Ready);
+    assert_eq!(displays.len(), 1);
+    assert_eq!(availability(&mut displays, true, |active| active), Fallback);
+}
+
 impl Device {
     /// Open DRM device
     ///
@@ -283,6 +311,25 @@ impl Device {
         self.file.try_clone().context("Failed to dup DRM fd")
     }
 
+    /// Before claiming the VT, only check for a usable display. The full
+    /// probe after acquiring the seat reads EDID and resolves profiles.
+    pub fn display_availability(&self, prefer_active: bool) -> Result<DisplayAvailability> {
+        let resources = self.resource_handles()?;
+        let displays = resources.connectors().iter()
+            .filter_map(|&handle| ControlDevice::get_connector(self, handle, true).ok())
+            .filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty());
+        Ok(availability(displays, prefer_active, |c| self.is_driving_display(&c)))
+    }
+
+    fn current_route(&self, connector: &connector::Info) -> Option<(crtc::Handle, Option<drm::control::Mode>)> {
+        let handle = self.get_encoder(connector.current_encoder()?).ok()?.crtc()?;
+        Some((handle, self.get_crtc(handle).ok()?.mode()))
+    }
+
+    pub(super) fn is_driving_display(&self, connector: &connector::Info) -> bool {
+        self.current_route(connector).is_some_and(|(_, mode)| mode.is_some())
+    }
+
     /// Find connected connector
     pub fn find_connected_connector(&self) -> Result<(connector::Handle, connector::Info)> {
         for &handle in self.resource_handles()?.connectors() {
@@ -311,8 +358,7 @@ impl Device {
         for &handle in self.resource_handles()?.connectors() {
             let Ok(info) = self.get_connector(handle) else { continue };
             if info.state() == connector::State::Connected && !info.modes().is_empty() {
-                let priority = if prefer_active && self.find_crtc_for_connector(&info)
-                    .is_ok_and(|(_, mode)| mode.is_some()) {
+                let priority = if prefer_active && self.is_driving_display(&info) {
                     -1
                 } else { connector_priority(info.interface(), prefer_external) };
                 connectors.push((handle, info, priority));
@@ -365,12 +411,7 @@ impl Device {
     pub(super) fn find_output_route(
         &self, connector: &connector::Info, reusable: Option<crtc::Handle>,
     ) -> Result<(crtc::Handle, Option<drm::control::Mode>)> {
-        // First check current encoder
-        if let Some(encoder_handle) = connector.current_encoder() {
-            if let Some(handle) = self.get_encoder(encoder_handle).ok().and_then(|e| e.crtc()) {
-                if let Ok(crtc) = self.get_crtc(handle) { return Ok((handle, crtc.mode())); }
-            }
-        }
+        if let Some(route) = self.current_route(connector) { return Ok(route); }
 
         // Avoid routing a second monitor onto a CRTC already serving another connector.
         let resources = self.resource_handles()?;

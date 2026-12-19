@@ -906,25 +906,18 @@ fn find_drm_device(prefer_active: bool, seat: &str) -> Result<String> {
     for path in &available {
         match drm::Device::open(path) {
             Ok(device) => {
-                let connected: Vec<_> = drm::hotplug::snapshot_connectors(&device)
-                    .unwrap_or_default().into_iter().filter(|s| s.connected && s.mode_count > 0).collect();
-                if !connected.is_empty() {
-                    if prefer_active && !device.get_connected_connectors().iter().any(|(_, conn)|
-                        !conn.modes().is_empty() && device.find_crtc_for_connector(conn).is_ok_and(|(_, mode)| mode.is_some())) {
-                        usable.get_or_insert_with(|| path.clone());
-                        continue;
+                use drm::device::DisplayAvailability;
+                match device.display_availability(prefer_active) {
+                    Ok(DisplayAvailability::Ready) => {
+                        info!("DRM auto-detect: selected {path} with a connected monitor");
+                        return Ok(path.clone());
                     }
-                    info!(
-                        "DRM auto-detect: {} has {} connected connector(s), selected",
-                        path,
-                        connected.len()
-                    );
-                    return Ok(path.clone());
+                    Ok(DisplayAvailability::Fallback) => {
+                        usable.get_or_insert_with(|| path.clone());
+                    }
+                    Ok(DisplayAvailability::Missing) => info!("DRM auto-detect: no monitor on {path}"),
+                    Err(e) => info!("DRM auto-detect: cannot probe {path}: {e}"),
                 }
-                info!(
-                    "DRM auto-detect: {} has no connected connectors, skipping",
-                    path
-                );
             }
             Err(e) => {
                 info!("DRM auto-detect: {} failed to open ({}), skipping", path, e);
@@ -1929,7 +1922,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             };
             if !on_seat(&path, "seat0") { anyhow::bail!("Display device is not on seat0"); }
             let device = drm::Device::open(path)?;
-            if drm::hotplug::snapshot_connectors(&device)?.iter().any(|c| c.connected && c.mode_count > 0) {
+            if device.display_availability(false)? == drm::device::DisplayAvailability::Ready {
                 break;
             }
             drop(device);

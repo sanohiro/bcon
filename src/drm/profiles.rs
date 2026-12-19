@@ -325,12 +325,10 @@ impl Profiles {
 
     pub fn startup(&self, device: &Device) -> Result<DisplayConfig> {
         let mut connected = device.get_connected_connectors();
-        connected.sort_by_key(|(_, c)| {
-            if self.startup == DisplayStartup::Safe
-                && device
-                    .find_crtc_for_connector(c)
-                    .is_ok_and(|(_, m)| m.is_some())
-            {
+        // Keep driver queries out of the comparator. A disconnected route
+        // need not search for a free CRTC just to rank a safe startup.
+        connected.sort_by_cached_key(|(_, c)| {
+            if self.startup == DisplayStartup::Safe && device.is_driving_display(c) {
                 -2
             } else {
                 self.priority(c)
