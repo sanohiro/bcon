@@ -650,9 +650,15 @@ class Guest:
                         return False
                 return True
 
-            self.expect(name, block)
+            def wide_edits(im):
+                # Inserting inside a wide character leaves three blank cells.
+                # Deleting its head leaves one after the tail shifts left.
+                return all(im.crop(box).getcolors(1) == [(area, (17, 153, 221))]
+                           for box, area in [((8, 28, 38, 48), 600), ((8, 48, 18, 68), 200)])
+
+            self.expect(name, lambda im: block(im) and wide_edits(im))
             self.shell("touch move-cursor")
-            self.expect(name + "-restored", lambda im: not block(im)
+            self.expect(name + "-restored", lambda im: not block(im) and wide_edits(im)
                         and self.font.find(im, "日本語", [0]) == (0, 0))
         elif name == "history":
             def live(im):

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Recognize legacy synchronized output delimiters `DCS = 1 s ST` and `DCS = 2 s ST` alongside DEC mode 2026.
 - Toggle Unicode whole-word matching with Ctrl+W in search. Optional actions can copy the working directory (including OSC 7 and OSC 1337 CurrentDir reports), paste as a single line, or switch to the last tab.
 - Configure multiline paste confirmation, middle-click paste and automatic scrolling on input. Existing defaults are unchanged.
 - Copy visible links with the optional `copy_url` shortcut. Configure double-click selection with `mouse.word_delimiters` and `mouse.select_quoted`, and hide the pointer with `mouse.hide_when_typing`.
@@ -19,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Move scrolling Sixel pixels with inserted and deleted characters. Preserve the erase background when edits split a wide character.
+- Delete only the requested Kitty animation frame, preserving the other frames and their timing.
+- Ask again if the clipboard, foreground process group or bracketed paste mode changes during paste confirmation.
 - Avoid redrawing for tab navigation that stays on the same tab and for keyboard paste with no local visual change.
 - Preserve the unaffected parts of scrolling Sixel images when writing or erasing text.
 

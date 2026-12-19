@@ -333,7 +333,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         input()
         return
     elif case == "wide-cursor":
-        display("日本語\033[2 q\033[1;3H")
+        display("日本語\033[2;1H界\033[3;1H界\033[48;2;17;153;221m"
+                "\033[2;2H\033[@\033[3;1H\033[P\033[0m\033[2 q\033[1;3H")
         Path(case + ".ready").touch()
         while not Path("move-cursor").exists():
             time.sleep(.05)

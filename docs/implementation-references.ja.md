@@ -8,6 +8,8 @@
 
 [Alacritty の実装調査と採用候補](alacritty.ja.md) では、描画と PTY、[VT と入力の差分](alacritty-vt.ja.md)、[45 件の再生・xterm との照合・検索計測の手順](alacritty-probes.ja.md)をまとめた。
 
+[6 端末のソース再調査と bcon の変更](terminal-review.ja.md) では Windows Terminal、Alacritty、Ghostty、Kitty、foot、Tabby を順に確認し、画像・全角文字の編集、同期描画、貼り付けの修正を記録した。
+
 ## コンソールで問題が起きたときの切り分け
 
 | 症状 | 最初に見るもの | 次に読む箇所 |
