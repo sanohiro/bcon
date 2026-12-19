@@ -962,8 +962,6 @@ impl<'a> Performer<'a> {
             2026 => {
                 // Synchronized Update Mode (iTerm2/Kitty extension)
                 // Defers rendering until mode is disabled, reducing flicker
-                // A real end must release changes from earlier PTY reads.
-                self.grid.output_changed |= !enable && self.grid.modes.synchronized_update;
                 self.grid.set_synchronized_update(enable);
             }
             _ => {

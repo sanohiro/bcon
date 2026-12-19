@@ -7129,6 +7129,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if !pane.terminal.is_synchronized_update() {
                     pane.terminal.dirty_image_ids.clear();
                     pane.terminal.clear_dirty();
+                } else if !multi_pane || pane.terminal.grid.has_dirty_rows() {
+                    // An unrelated UI update (e.g. resize) skipped this pane.
+                    pane.terminal.grid.defer_sync_redraw();
                 }
             }
         }

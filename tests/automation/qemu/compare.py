@@ -754,14 +754,15 @@ def exercise(g, name, layout, result):
     if name == "probe":
         if result.get("frame_timing"):
             log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
-            for kind in ("query", "state"):
+            frames = {}
+            for kind in ("query", "state", "sync", "transmit", "delete"):
                 start, end, elapsed = value.pop(kind + "_frames")
                 flips, _ = scroll_frames(log, start, end)
                 result[kind + "_us"] = elapsed
-                result[kind + "_frames"] = sum(start <= t <= end for t in flips)
-            if not flips or result["query_frames"] or result["state_frames"]:
-                raise RuntimeError(f"unexpected redraws during PTY probes: queries={result['query_frames']}, "
-                                   f"state={result['state_frames']} ({len(flips)} frame timestamps)")
+                frames[kind] = sum(start <= t <= end for t in flips)
+                result[kind + "_frames"] = frames[kind]
+            if not flips or any(frames.values()):
+                raise RuntimeError(f"PTY probe frames {frames} ({len(flips)} frame timestamps)")
         result["cursor"] = value
         ok = [value[k] for k in ("cursor", "save", "origin", "alternate")] == [
             [7, 7],

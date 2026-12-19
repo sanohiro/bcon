@@ -1325,6 +1325,8 @@ pub struct Grid {
     pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
     pub(crate) frame_complete: bool,
+    // Changes held back when a synchronized update spans PTY batches.
+    sync_pending: bool,
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
@@ -1346,6 +1348,8 @@ pub struct Grid {
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
+    // The last viewport checked and found to contain no blinking text.
+    pub(super) no_blink_at: Option<usize>,
     // Some only after a reusable frame. Until the renderer copies it,
     // every shifted row must still appear dirty to ordinary consumers.
     pending_scroll: Option<usize>,
@@ -1448,6 +1452,7 @@ impl Grid {
             sixel_registers: None,
             just_reset: false,
             frame_complete: false,
+            sync_pending: false,
             output_changed: true,
             sync_deadline: None,
             cursor: CursorAppearance::default(),
@@ -1461,6 +1466,7 @@ impl Grid {
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
             text_dirty: true,
+            no_blink_at: None,
             ansi_palette: None,
         }
     }
@@ -1475,8 +1481,16 @@ impl Grid {
         self.just_reset = true;
     }
 
+    /// Preserve a paint request that cannot be presented in this update.
+    pub(crate) fn defer_sync_redraw(&mut self) {
+        self.sync_pending |= self.modes.synchronized_update;
+    }
+
     pub fn set_synchronized_update(&mut self, enable: bool) {
-        self.frame_complete |= self.modes.synchronized_update && !enable;
+        if self.modes.synchronized_update && !enable {
+            self.output_changed |= std::mem::take(&mut self.sync_pending);
+            self.frame_complete |= self.output_changed;
+        }
         self.modes.synchronized_update = enable;
         if enable {
             self.sync_deadline.get_or_insert_with(|| {
@@ -1493,7 +1507,7 @@ impl Grid {
             .is_some_and(|when| std::time::Instant::now() >= when)
         {
             self.set_synchronized_update(false);
-            return true;
+            return self.frame_complete;
         }
         false
     }
@@ -1575,11 +1589,17 @@ impl Grid {
 
     // ========== Dirty row tracking ==========
 
+    #[inline]
+    fn invalidate_text(&mut self) {
+        self.text_dirty = true;
+        self.no_blink_at = None;
+    }
+
     /// Mark a row as dirty (needs redraw)
     #[inline]
     pub fn mark_dirty(&mut self, row: usize) {
         if row < self.rows {
-            self.text_dirty = true;
+            self.invalidate_text();
             self.dirty_rows[row] = true;
         }
     }
@@ -1587,7 +1607,7 @@ impl Grid {
     /// Mark all rows as dirty
     #[inline]
     pub fn mark_all_dirty(&mut self) {
-        self.text_dirty = true;
+        self.invalidate_text();
         self.mark_images_dirty();
     }
 
@@ -2666,7 +2686,7 @@ impl Grid {
     /// Scroll up (n lines)
     /// Scrolls within scroll region if set
     pub fn scroll_up(&mut self, n: usize) {
-        self.text_dirty = true;
+        self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;
@@ -3193,7 +3213,7 @@ impl Grid {
     /// Scroll down n lines (blank lines enter from top)
     /// Scrolls within scroll region if set
     pub fn scroll_down(&mut self, n: usize) {
-        self.text_dirty = true;
+        self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;

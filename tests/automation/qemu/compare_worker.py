@@ -45,7 +45,7 @@ def cpr():
     raise TimeoutError("cursor position report")
 
 
-def query_frames(state_only=False):
+def query_frames(kind):
     """Exercise serialized terminal replies without changing any cells."""
     cols, rows = os.get_terminal_size()
     requests = [
@@ -55,7 +55,7 @@ def query_frames(state_only=False):
         ("\033]4;1;?\033\\", rb"\x1b\]4;1;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x1b\\"),
         ("\033[31m\033[0m\033[5n", rb"\x1b\[0n"),
     ]
-    if state_only:
+    if kind == "state":
         # A status reply after each group confirms that the parser reached it.
         requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
             "\033[?25l\r\033[1G\033[1d",  # unchanged cursor
@@ -64,6 +64,14 @@ def query_frames(state_only=False):
             "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
             "\033]9;4;0\007\033[?2026l",  # already stopped
         )]
+    elif kind in ("sync", "transmit", "delete"):
+        # Reuse an unplaced image and delete a different, absent ID.
+        seq = {
+            "sync": "\033[?2026h\033[?2026l",
+            "transmit": "\033_Ga=t,i=731,q=2,f=24,s=1,v=1;AQID\033\\",
+            "delete": "\033_Ga=d,d=I,i=732,q=2;\033\\",
+        }[kind]
+        requests = [(seq + "\033[5n", rb"\x1b\[0n")] * 5
     with raw():
         display("\033[?25l\033[H")
         try:
@@ -327,8 +335,8 @@ def workload(name):
     if name == "probe":
         result = probe()
         if Path("frame-timing").exists():
-            result["query_frames"] = query_frames()
-            result["state_frames"] = query_frames(state_only=True)
+            for kind in ("query", "state", "sync", "transmit", "delete"):
+                result[kind + "_frames"] = query_frames(kind)
         return result
     if name == "idle":
         pid = int(Path("terminal.pid").read_text())

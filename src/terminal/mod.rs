@@ -674,6 +674,7 @@ impl ImageRegistry {
 
     fn prune_evicted(&mut self, grid: &mut Grid) {
         if std::mem::take(&mut self.evicted) && grid.retain_image_placements(|id| self.contains(id)) {
+            grid.output_changed = true;
             grid.mark_images_dirty();
         }
     }
@@ -1224,6 +1225,7 @@ impl Terminal {
         self.grid.frame_complete = false;
         if self.file_pending() {
             self.poll_file();
+            if self.grid.output_changed { self.grid.defer_sync_redraw(); }
             return Ok(0);
         }
         if self.pending_output.is_empty() {
@@ -1275,6 +1277,7 @@ impl Terminal {
         }
         self.images.sync_placements(self.grid.placed_image_ids());
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
+        if self.grid.output_changed { self.grid.defer_sync_redraw(); }
         Ok(consumed - start)
     }
 
@@ -1795,7 +1798,10 @@ impl Terminal {
         };
         let params = decoder.params();
         let action = params.action;
-        self.grid.output_changed |= action != KittyAction::Query;
+        // A transfer can replace a placed image and a delete can miss.
+        // Those paths report actual placement changes below.
+        self.grid.output_changed |= !matches!(action,
+            KittyAction::Query | KittyAction::Transmit | KittyAction::Delete);
         let quiet = params.quiet;
         let number = params.number;
         let spec = KittyPlacement::from_params(params);
@@ -1876,6 +1882,8 @@ impl Terminal {
 
         match action {
             KittyAction::Delete => {
+                let before = self.grid.image_placements.len();
+                let mut reset_frame = false;
                 self.images.video_spare = Vec::new();
                 // Default delete target is 'a' (all) per Kitty Graphics spec
                 let target = params.delete_target.unwrap_or('a');
@@ -1979,6 +1987,8 @@ impl Terminal {
                         // Delete animation frames
                         // For now, remove all extra frames from the image
                         if let Some(image) = self.images.get_mut(id) {
+                            reset_frame = image.current_frame != 0
+                                && self.grid.image_placements.iter().any(|p| p.id == id);
                             image.frames.clear();
                             image.current_frame = 0;
                             image.animation_state = AnimationState::Stopped;
@@ -1992,7 +2002,10 @@ impl Terminal {
                 for id in placed_ids {
                     self.images.remove(id);
                 }
-                self.grid.mark_images_dirty();
+                if reset_frame || self.grid.image_placements.len() != before {
+                    self.grid.output_changed = true;
+                    self.grid.mark_images_dirty();
+                }
             }
             KittyAction::Display => {
                 // Re-display of an existing image (a=p). Don't drop
@@ -2307,6 +2320,7 @@ impl Terminal {
                     // Remove old placements for this ID (will be replaced)
                     if self.grid.retain_image_placements(|id| id != img_id) {
                         // Transmit-only places nothing in their stead.
+                        self.grid.output_changed = true;
                         self.grid.mark_images_dirty();
                     }
                 }
@@ -3250,9 +3264,21 @@ impl Terminal {
     }
 
     pub fn mark_visible_blinking_rows(&mut self) -> bool {
-        if self.scroll_offset == 0 {
-            return self.grid.mark_blinking_rows();
+        if self.grid.no_blink_at == Some(self.scroll_offset) {
+            return false;
         }
+        let found = if self.scroll_offset == 0 {
+            self.grid.mark_blinking_rows()
+        } else {
+            self.mark_blinking_history_rows()
+        };
+        if !found {
+            self.grid.no_blink_at = Some(self.scroll_offset);
+        }
+        found
+    }
+
+    fn mark_blinking_history_rows(&mut self) -> bool {
         let mut dirty = false;
         for row in 0..self.grid.rows() {
             if (0..self.grid.cols()).any(|col| self.display_cell(row, col).attrs.contains(grid::CellAttrs::BLINK)) {
@@ -3905,6 +3931,81 @@ mod animation_tests {
     }
 
     #[test]
+    fn idle_blink_scan_tracks_content_and_viewport() {
+        let mut t = Terminal::new(8, 2).unwrap();
+        assert!(!t.mark_visible_blinking_rows());
+        assert_eq!(t.grid.no_blink_at, Some(0));
+        feed_output(&mut t, b"\x1b[5mX\x1b[m");
+        t.grid.clear_dirty();
+        assert!(t.mark_visible_blinking_rows());
+        assert!(t.grid.is_row_dirty(0));
+        feed_output(&mut t, b"\r\nA\r\nB");
+        assert!(!t.mark_visible_blinking_rows());
+        assert!(!t.mark_visible_blinking_rows());
+        t.scroll_back(1);
+        assert!(t.mark_visible_blinking_rows());
+        t.scroll_to_bottom();
+        assert!(!t.mark_visible_blinking_rows());
+        feed_output(&mut t, b"\x1b[5mY");
+        assert!(t.mark_visible_blinking_rows());
+    }
+
+    #[test]
+    fn deferred_ui_redraw_survives_an_empty_sync() {
+        let mut t = Terminal::new(8, 4).unwrap();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[?2026h");
+        t.grid.defer_sync_redraw();
+        feed_output(&mut t, b"\x1b[?2026l");
+        assert!(t.grid.output_changed && t.grid.frame_complete);
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[?2026h\x1b[?2026l");
+        assert!(!t.grid.output_changed && !t.grid.frame_complete);
+    }
+
+    #[test]
+    fn empty_sync_skips_frames_but_keeps_prior_writes() {
+        let mut t = Terminal::new(8, 4).unwrap();
+        for bytes in [b"\x1b[?2026h".as_slice(), b"\x1b[31m", b"\x1b[?2026l"] {
+            t.grid.output_changed = false;
+            feed_output(&mut t, bytes);
+            assert!(!t.grid.output_changed && !t.grid.frame_complete);
+        }
+        for (content, expected) in [("", false), ("X", true)] {
+            t.grid.output_changed = false;
+            feed_output(&mut t, format!("\x1b[?2026h{content}").as_bytes());
+            t.grid.output_changed = false;
+            t.grid.sync_deadline = Some(std::time::Instant::now());
+            assert_eq!(t.grid.expire_synchronized_update(), expected);
+            assert!(!t.is_synchronized_update());
+            assert_eq!(t.grid.frame_complete, expected);
+        }
+    }
+
+    #[test]
+    fn unplaced_kitty_transfers_and_missing_deletes_skip_frames() {
+        let mut t = Terminal::new(8, 4).unwrap();
+        t.cell_width = 8;
+        t.cell_height = 16;
+        let send = "\x1b_Ga=t,i=731,q=2,f=24,s=1,v=1;AQID\x1b\\";
+        let show = "\x1b_Ga=p,i=731,q=2;\x1b\\";
+        let delete = "\x1b_Ga=d,d=I,i=731,q=2;\x1b\\";
+        for (seq, changed) in [
+            (send, false), (send, false), (show, true),
+            ("\x1b_Ga=d,d=I,i=732,q=2;\x1b\\", false),
+            (send, true), (show, true), (delete, true), (delete, false),
+            (send, false), (delete, false),
+        ] {
+            t.grid.output_changed = false;
+            feed_output(&mut t, seq.as_bytes());
+            if seq == show { assert!(t.grid.references_image(731)); }
+            assert_eq!(t.grid.output_changed, changed, "{seq:?}");
+        }
+        assert!(t.images.get(731).is_none());
+        assert!(t.grid.image_placements.is_empty());
+    }
+
+    #[test]
     fn read_only_pty_output_does_not_request_a_frame() {
         let mut term = Terminal::new(8, 4).unwrap();
         term.grid.output_changed = false;
@@ -4138,11 +4239,14 @@ mod animation_tests {
     fn implicit_transmit_waits_for_the_placement() {
         // textual-image omits a=, then places the image using Unicode cells.
         let mut t = Terminal::new(8, 4).unwrap();
+        t.grid.output_changed = false;
         feed_output(&mut t, b"\x1b_Gi=31,s=1,v=1,f=24,q=2;/wAA\x1b\\");
+        assert!(!t.grid.output_changed);
         assert!(t.images.contains(31));
         assert!(t.grid.image_placements.is_empty());
         feed_output(&mut t, b"\x1b_Ga=p,i=31,U=1,c=1,r=1,q=2\x1b\\");
         assert_eq!(t.grid.image_placements.len(), 1);
+        assert!(t.grid.output_changed);
         assert!(t.grid.image_placements[0].is_virtual);
         assert_eq!((t.grid.cursor_col, t.grid.cursor_row), (0, 0));
     }

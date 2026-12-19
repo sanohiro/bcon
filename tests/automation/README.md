@@ -671,7 +671,11 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   includes a further 100 ms to catch delayed page flips and must be zero.
   A second pass sends 100 groups of controls that leave the display
   unchanged, each followed by a status request. The same timing and
-  zero-frame checks apply to `state_us` and `state_frames`.
+  zero-frame checks apply to `state_us` and `state_frames`. Three more
+  passes cover empty synchronized updates (`sync`), Kitty transfers
+  to an unplaced image ID (`transmit`) and deletes of a missing ID
+  (`delete`). Each records the same `_us` and `_frames` fields. The
+  transfer pass reuses a single 1×1 image across all 100 requests.
   Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.

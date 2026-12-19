@@ -84,11 +84,13 @@ impl Terminal {
             log::warn!("Kitty file transfer timed out");
             None
         };
-        self.grid.output_changed |= job.command.action != kitty::KittyAction::Query;
+        self.grid.output_changed |= !matches!(job.command.action,
+            kitty::KittyAction::Query | kitty::KittyAction::Transmit);
         self.complete_decode(
             job.command,
             result.unwrap_or_else(|| Err(kitty::FILE_READ_ERROR.into())),
         );
+        self.images.prune_evicted(&mut self.grid);
         self.images.sync_placements(self.grid.placed_image_ids());
     }
 }
@@ -99,10 +101,16 @@ mod tests {
 
     #[test]
     fn stalled_read_holds_only_its_pane_and_times_out() {
+        for action in [kitty::KittyAction::Query, kitty::KittyAction::Transmit] {
+            check_stalled_read(action);
+        }
+    }
+
+    fn check_stalled_read(action: kitty::KittyAction) {
         let mut pane = Terminal::new(10, 3).unwrap();
         let (release, blocked) = std::sync::mpsc::channel();
         let command = Command {
-            action: kitty::KittyAction::Query,
+            action,
             quiet: 0,
             client_requested_response: true,
             reply: kitty::ReplyKeys {

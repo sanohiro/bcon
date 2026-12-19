@@ -6,6 +6,97 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## Empty updates, image storage and idle scans
+
+An application can enter and leave synchronized output without touching
+the display. The parser carries pending changes across reads until the
+update ends or times out. An empty update no longer holds up following
+PTY bytes for a page flip. A skipped UI redraw, such as a resize during
+the update, still needs to be presented.
+
+Kitty transfers to an unplaced ID can populate the image registry
+without scheduling a frame. Replacing a placed image removes its old
+placements and still repaints. Evicting a placed image does too.
+Deletes check whether placements disappeared or a displayed animation
+returned to its first frame. A missing target leaves the screen alone.
+
+The idle loop remembers when a scan found no blinking text. Subsequent
+ticks skip the grid and history scan until text damage or a different
+viewport invalidates that result. The cursor timer remains independent.
+
+### Frame counts
+
+We ran `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`
+in fresh KVM guests with llvmpipe at 1024×768. Each group uses 100
+commands, each followed by a device status request and a checked
+reply. The transfer pass repeatedly stores a 1×1 pixel image without
+placing it. The delete pass addresses a different ID. Timing includes
+the guest worker and PTY round trips. Frame counts include another
+100 ms after the final reply. The comparison is one run per build.
+
+| Group | Frames before | Frames after | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty synchronized update | 100 | 0 | 136.35 | 5.74 |
+| Unplaced Kitty transfer | 58 | 0 | 79.38 | 7.09 |
+| Delete missing ID | 51 | 0 | 68.16 | 6.11 |
+
+The original query and state groups also remained at zero frames.
+The probe fails if any group presents a frame.
+
+### Scroll batching trial
+
+We tried raising the upper limit on a scroll batch from 12 to 16 ms,
+still capped at one refresh period. Each release ran 11 listings of
+10,000 files. Intermediate output was visible in every run.
+
+| Build | Listing visible (ms) | Child process (ms) | Key median (ms) | Parser reply (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous build (`64e7c5f`) | 52.63 | 38.05 | 12.17 | 2.43 |
+| Initial redraw changes, 12 ms | 52.61 | 37.81 | 12.11 | 2.51 |
+| Trial, 16 ms | 52.26 | 37.28 | 11.91 | 2.82 |
+
+The host measures the first visible listing including capture overhead.
+The child runs on the guest. The small change in listing latency is
+within the variation in child time, while the parser reply took longer.
+Keep the 12 ms cap and leave the sub-50 ms goal open.
+
+### Final measurements
+
+The final build uses the 12 ms limit. In a fresh untraced guest per
+build, key latency (median/p95) was 12.17/12.83 → 12.02/13.56 ms.
+The 10,000-file listing took 52.63 → 51.99 ms, with intermediate
+frames in all 11 runs on each build. A 10,000-line ASCII burst took
+17.74 → 18.24 ms. Listing, history, burst and preview images matched.
+
+The first comparison showed higher RSS after mixed output
+(150,100 → 171,728 KiB) and higher p95 input latency during Kitty
+traffic (14.22 → 18.56 ms). We ran the final build first in another
+pair of fresh guests and repeated the workload twice in each terminal.
+
+```sh
+tests/automation/qemu/compare --term bcon --only listing burst mixed flood preview kittyload --cycles 2
+```
+
+| Measurement | Before, cycles 1 and 2 | After, cycles 1 and 2 |
+| --- | ---: | ---: |
+| Listing (ms) | 53.34, 53.12 | 53.94, 53.17 |
+| ASCII burst (ms) | 17.64, 17.96 | 17.69, 17.95 |
+| RSS after mixed output (KiB) | 149,252, 152,692 | 149,560, 152,904 |
+| Input during Kitty traffic, p95 (ms) | 18.81, 14.70 | 15.29, 13.97 |
+
+The first large differences did not repeat. These runs establish
+the reduction in redundant frames but no general speedup under load.
+
+The standard idle test samples process CPU ticks over three seconds.
+Five cycles gave 0% each time before, and 0.33%, 0%, 0.33%, 0% and
+0.33% after. The smallest nonzero reading is one tick.
+A separate diagnostic hid the cursor, settled for 500 ms and read
+the first field of `/proc/<pid>/schedstat` twice, three seconds apart.
+The median main-thread runtime over five such intervals fell from
+1.31 to 1.19 ms. The ranges overlap (1.12–2.02 and 0.93–1.98 ms).
+The cache skips repeated scans but the samples do not establish
+a reduction in total process CPU usage.
+
 ## Terminal queries without redraws
 
 Applications often ask for geometry, keyboard modes and colors while
