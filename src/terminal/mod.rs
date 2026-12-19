@@ -376,6 +376,9 @@ pub struct TerminalImage {
     transient: bool,
     // A client can replace an image under the same Kitty ID.
     revision: u64,
+    // Edits to other frames must not invalidate the displayed frame until
+    // the animation advances, but a retired buffer can still hold old pixels.
+    hidden_frame_edited: bool,
     // Previous GPU contents required for an incremental upload.
     patch: Option<ImagePatch>,
     /// Virtual placements are visible only through rendered Unicode tiles.
@@ -480,6 +483,7 @@ impl TerminalImage {
             data,
             transient: false,
             revision: next_image_revision(),
+            hidden_frame_edited: false,
             patch: None,
             placeholder_visible: std::cell::Cell::new(false),
             frames: Vec::new(),
@@ -580,6 +584,9 @@ impl TerminalImage {
             if self.frame_gap(next) > 0 {
                 break;
             }
+        }
+        if changed && std::mem::take(&mut self.hidden_frame_edited) {
+            self.revision = next_image_revision();
         }
         self.last_frame_time = now;
         changed
@@ -866,6 +873,7 @@ impl ImageRegistry {
         // Eviction operates on whole animations, including composited frames.
         image.transient |= frame.transient;
         let current = number == image.current_frame + 1;
+        image.hidden_frame_edited |= !current && !append;
         self.enforce_limits();
         Ok(current)
     }
@@ -2368,6 +2376,10 @@ impl Terminal {
         for (i, frame) in image.frames.iter_mut().enumerate().skip(index.saturating_sub(1) as usize) {
             frame.number = i as u32 + 2;
         }
+        // Deletion renumbers frames, including previously cached ones.
+        if image.current_frame != index {
+            image.revision = next_image_revision();
+        }
         if image.current_frame > index {
             image.current_frame -= 1;
         } else if image.current_frame == index {
@@ -2683,10 +2695,14 @@ impl Terminal {
                     ),
                     None => Err("ENOENT:image not found".to_string()),
                 };
-                if result.is_ok() && self.images.get(cmd.image_id)
-                    .is_some_and(|image| image.current_frame + 1 == cmd.dst_frame)
-                {
-                    self.current_frame_changed(cmd.image_id, Some([cmd.dst_x, cmd.dst_y, cmd.width, cmd.height]));
+                if result.is_ok() {
+                    if let Some(image) = self.images.images.get_mut(&cmd.image_id) {
+                        if image.current_frame + 1 == cmd.dst_frame {
+                            self.current_frame_changed(cmd.image_id, Some([cmd.dst_x, cmd.dst_y, cmd.width, cmd.height]));
+                        } else {
+                            image.hidden_frame_edited = true;
+                        }
+                    }
                 }
                 let result = result.as_ref().map(|()| "").map_err(String::as_str);
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
@@ -4880,6 +4896,31 @@ mod animation_tests {
         assert_eq!(ids(&t), [2, 1, 3]);
         feed_output(&mut t, b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\");
         assert_eq!(ids(&t), [2, 3]);
+    }
+
+    #[test]
+    fn edited_hidden_frames_cannot_reuse_old_scanout_pixels() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.cell_width = 8;
+        t.cell_height = 16;
+        feed_output(&mut t, b"\x1b_Ga=T,i=23,q=2,f=24,s=1,v=1;AQID\x1b\\\x1b_Ga=f,i=23,q=2,f=24,s=1,v=1;BAUG\x1b\\");
+        let tick = |t: &mut Terminal| {
+            let image = t.images.images.get_mut(&23).unwrap();
+            image.root_gap = 10;
+            image.animation_state = AnimationState::Running;
+            assert!(image.advance_animation(image.last_frame_time + std::time::Duration::from_secs(1)));
+            image.scanout_key()
+        };
+        let old = tick(&mut t);
+        tick(&mut t);
+        assert_eq!(tick(&mut t), old);
+        tick(&mut t);
+        feed_output(&mut t, b"\x1b_Ga=f,i=23,r=2,q=2,f=24,s=1,v=1;BwgJ\x1b\\");
+        let edited = tick(&mut t);
+        assert_ne!(edited, old);
+        tick(&mut t);
+        feed_output(&mut t, b"\x1b_Ga=c,i=23,r=1,c=2,C=1,q=2;\x1b\\");
+        assert_ne!(tick(&mut t), edited);
     }
 
     #[test]

@@ -5716,9 +5716,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         return None;
                     }
                     if !grid.has_dirty_rows() { return None; }
-                    let mut video = scanout.prepare(&drm_device, &display_config, region, image.current_frame_data())?;
-                    video.source = Some(key);
-                    Some(video)
+                    scanout.prepare(&drm_device, &display_config, region, image.current_frame_data(), Some(key))
                 })
         } else { None };
         // A synchronized update can end without changing either plane.

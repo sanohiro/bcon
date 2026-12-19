@@ -87,6 +87,11 @@ pub struct Scanout {
     current: Option<Frame>,
     atomic: Option<Atomic>,
     spare: Option<Video>,
+    // Transparency is a property of these exact pixels, independent of
+    // their placement. Never remember an allocation or driver failure here.
+    transparent: Option<(u64, u32)>,
+    #[cfg(test)]
+    upload_attempts: usize,
     retry: Option<(Region, Instant)>,
     stranded: Option<Frame>,
     pending: Option<Pending>,
@@ -109,6 +114,9 @@ impl Scanout {
             current: None,
             atomic: None,
             spare: None,
+            transparent: None,
+            #[cfg(test)]
+            upload_attempts: 0,
             retry: None,
             stranded: None,
             pending: None,
@@ -207,7 +215,11 @@ impl Scanout {
         config: &DisplayConfig,
         region: Region,
         pixels: &[u8],
+        source: Option<(u64, u32)>,
     ) -> Option<Video> {
+        if source.is_some() && self.transparent == source {
+            return None;
+        }
         if self.modeset
             || self.legacy
             || self.flips_resume_at.is_some()
@@ -225,10 +237,21 @@ impl Scanout {
                 Some(spare) => spare,
                 None => Video::new(device, config, region)?,
             };
+            // Only retire() makes a displayed buffer available. A looping
+            // two-frame animation can alternate the same two BOs indefinitely.
+            if source.is_some() && video.source == source {
+                return Ok(Some(video));
+            }
+            // An alpha rejection may have overwritten part of the buffer.
+            video.source = None;
+            #[cfg(test)]
+            { self.upload_attempts += 1; }
             if !video.upload(pixels, fresh)? {
+                self.transparent = source;
                 self.spare = Some(video);
                 return Ok(None);
             }
+            video.source = source;
             Ok(Some(video))
         })();
         match result {
@@ -689,7 +712,7 @@ fn vkms_video_reuse() -> Result<()> {
         let mut frame = surface(hole)?;
         frame.attach(
             &device,
-            scanout.prepare(&device, &config, region, &pixels).unwrap(),
+            scanout.prepare(&device, &config, region, &pixels, None).unwrap(),
             owner,
         )?;
         scanout.present(&device, &config, frame)?;
@@ -702,7 +725,7 @@ fn vkms_video_reuse() -> Result<()> {
                 assert!(scanout.can_reuse_terminal(owner, region));
                 let old = scanout.current.as_ref().unwrap().fb;
                 pixels[0] ^= 255;
-                let next = scanout.prepare(&device, &config, region, &pixels).unwrap();
+                let next = scanout.prepare(&device, &config, region, &pixels, None).unwrap();
                 let image = next.fb.handle();
                 // Exclude common video preparation and vblank wait.
                 let start = Instant::now();
@@ -755,7 +778,7 @@ fn vkms_video_reuse() -> Result<()> {
                 if reuse {
                     scanout.update_terminal(&device, &config, redraw, owner, region, key)?;
                 } else {
-                    let mut video = scanout.prepare(&device, &config, region, &pixels).unwrap();
+                    let mut video = scanout.prepare(&device, &config, region, &pixels, None).unwrap();
                     video.source = Some(key);
                     redraw.attach(&device, video, owner)?;
                     scanout.present(&device, &config, redraw)?;
@@ -789,6 +812,52 @@ fn vkms_video_reuse() -> Result<()> {
             "KMS {layout:?} text-only median us: upload {}, reuse {}",
             median[0], median[1]
         );
+        // Alternate two distinct frames through real page flips. Compare
+        // forcing an upload with using the last retired buffer, excluding vblank.
+        let revision = if layout == Layout::Above { 10 } else { 11 };
+        let mut samples = [Vec::new(), Vec::new()];
+        for reuse in [false, true, true, false] {
+            for n in 0..8 {
+                let frame = n % 2;
+                pixels[0] = frame as u8;
+                let source = Some((revision, frame));
+                if !reuse { scanout.spare.as_mut().unwrap().source = None; }
+                let attempts = scanout.upload_attempts;
+                let start = Instant::now();
+                let next = scanout.prepare(&device, &config, region, &pixels, source).unwrap();
+                samples[reuse as usize].push(start.elapsed().as_nanos());
+                assert_eq!(scanout.upload_attempts - attempts, usize::from(!reuse));
+                let handle = next.fb.handle();
+                scanout.update_video(&device, &config, next, owner)?;
+                finish(&mut scanout);
+                let current = scanout.current.as_ref().unwrap().video.as_ref().unwrap();
+                assert_eq!(current.fb.handle(), handle);
+                assert_eq!(current.source, source);
+                assert_ne!(scanout.spare.as_ref().unwrap().fb.handle(), handle);
+            }
+        }
+        let median = samples.map(|mut times| {
+            times.sort_unstable();
+            (times[7] + times[8]) as f64 / 2000.0
+        });
+        eprintln!("KMS {layout:?} alternating preparation median us: upload {}, reuse {}", median[0], median[1]);
+
+        // Reject alpha at the last pixel after overwriting most of the
+        // retired buffer. Neither the old key nor a partial upload is valid.
+        let old = scanout.spare.as_ref().unwrap().source.unwrap();
+        let attempts = scanout.upload_attempts;
+        *pixels.last_mut().unwrap() = 0;
+        for _ in 0..8 {
+            assert!(scanout.prepare(&device, &config, region, &pixels, Some((revision, 2))).is_none());
+        }
+        assert_eq!(scanout.upload_attempts - attempts, 1);
+        assert!(scanout.spare.as_ref().unwrap().source.is_none());
+        *pixels.last_mut().unwrap() = 255;
+        pixels[0] = old.1 as u8;
+        let next = scanout.prepare(&device, &config, region, &pixels, Some(old)).unwrap();
+        assert_eq!(scanout.upload_attempts - attempts, 2);
+        assert_eq!(next.source, Some(old));
+        scanout.spare = Some(next);
         scanout.reject(region);
         assert!(!scanout.can_reuse_video(owner, region, key));
     }
