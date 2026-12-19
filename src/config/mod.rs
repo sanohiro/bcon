@@ -201,7 +201,7 @@ pub struct TerminalConfig {
 pub struct KeyboardInputConfig {
     /// Key repeat delay in milliseconds (default: 400)
     pub repeat_delay: u64,
-    /// Key repeat rate in milliseconds (default: 30)
+    /// Key repeat interval in milliseconds (default 30, zero disables repeat)
     pub repeat_rate: u64,
     /// XKB keyboard model (empty = default)
     pub xkb_model: String,
@@ -1482,7 +1482,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # =============================================================================
 # [keyboard]
 # repeat_delay = 400        # Key repeat delay in milliseconds
-# repeat_rate = 30          # Key repeat rate in milliseconds
+# repeat_rate = 30          # Key repeat interval in ms, 0 disables repeat
 # xkb_layout = "us"         # XKB keyboard layout (e.g., "us", "jp", "de")
 # xkb_variant = ""          # XKB layout variant (e.g., "dvorak", "nodeadkeys")
 # xkb_options = ""          # XKB options (e.g., "ctrl:nocaps", "compose:ralt")

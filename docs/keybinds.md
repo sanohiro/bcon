@@ -125,7 +125,7 @@ select_left = []
 ## Mouse controls
 
 - Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
-- With `mouse.hide_when_typing = true`, moving, clicking or scrolling reveals the pointer.
+- With `mouse.hide_when_typing = true`, printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it.
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.

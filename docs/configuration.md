@@ -64,7 +64,7 @@ Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All preset
 
 Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left or Right to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched.
 
-Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, a non-modifier key hides the pointer unless dragging. Moving or clicking restores it.
+Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it.
 
 The shell must emit OSC 133 C before output and D at completion. The action copies text between these marks from the current pane, joining soft wraps and preserving line breaks. The clipboard stays unchanged for an empty or incomplete range, on the alternate screen, or if the start has left scrollback. The action reads the retained cells, so later edits within the range can change what gets copied. At the bottom of the terminal, the last output remains available until the next command starts.
 
@@ -144,7 +144,7 @@ scrollback_lines = 10000
 
 [keyboard]
 repeat_delay = 400           # Key repeat delay (ms)
-repeat_rate = 30             # Key repeat rate (ms)
+repeat_rate = 30             # Repeat interval in ms, 0 disables repeat
 xkb_layout = "us"            # XKB keyboard layout
 xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 

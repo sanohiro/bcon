@@ -181,6 +181,13 @@ impl RawKeyEvent {
             && keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, self.keycode, self.keysym)
     }
 
+    /// Hide on printable input, including shifted text, while leaving
+    /// navigation keys and modified shortcuts usable with the pointer.
+    pub fn is_typing(&self) -> bool {
+        self.action == KeyAction::Press && !self.mods_ctrl && !self.mods_alt && !self.mods_super
+            && self.utf8.chars().any(|ch| !ch.is_control())
+    }
+
     fn chord(&self) -> (u32, bool, bool, bool, bool) {
         (self.keysym, self.mods_ctrl, self.mods_shift, self.mods_alt, self.mods_super)
     }
@@ -817,7 +824,7 @@ impl EvdevKeyboard {
                         }
                         // Respect XKB locks, layout switches and remapped modifiers.
                         if key_state == KeyState::Pressed {
-                            if self.mods.keymap.key_repeats(xkb_keycode) {
+                            if self.repeat_rate_ms != 0 && self.mods.keymap.key_repeats(xkb_keycode) {
                                 let now = Instant::now();
                                 let first_repeat =
                                     now + Duration::from_millis(self.repeat_delay_ms);
@@ -1040,7 +1047,6 @@ impl EvdevKeyboard {
 
         // Generate key repeats
         let now = Instant::now();
-        let repeat_interval = Duration::from_millis(self.repeat_rate_ms.max(1));
         if let Some((next_repeat, event)) = &mut self.repeating {
             if now >= *next_repeat {
                 // Generate repeat event, rebuilt from the current XKB state:
@@ -1052,6 +1058,8 @@ impl EvdevKeyboard {
                 repeat_event.time_usec = 0;
                 refresh_repeat(&mut repeat_event, &self.mods);
                 events.push_back(InputEvent::Key(repeat_event));
+                // Only a nonzero interval arms the timer.
+                let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
                 // Update next repeat time
                 let late = now.duration_since(*next_repeat).as_nanos() % repeat_interval.as_nanos();
                 *next_repeat = now + repeat_interval - Duration::from_nanos(late as u64);
@@ -2176,6 +2184,31 @@ mod modifier_state_tests {
 
     fn release(mods: &mut ModifierState, evdev_code: u32) {
         mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Up);
+    }
+
+    #[test]
+    fn only_printable_presses_hide_the_pointer() {
+        let mut key = RawKeyEvent {
+            alternate: None, keypad: None, mods_super: false, repeat_chord_changed: false,
+            keycode: 30, action: KeyAction::Press, time_usec: 100, keysym: 0,
+            xkb_state: 0, utf8: "A".into(), is_press: true,
+            mods_ctrl: false, mods_shift: true, mods_alt: false,
+        };
+        assert!(key.is_typing());
+        key.mods_super = true;
+        assert!(!key.is_typing());
+        key.mods_super = false;
+        key.mods_shift = false;
+        for text in ["", "\t", "\r", "\x1b", "\x7f"] {
+            key.utf8 = text.into();
+            assert!(!key.is_typing());
+        }
+        key.utf8 = "日".into();
+        assert!(key.is_typing());
+        key.action = KeyAction::Repeat;
+        assert!(!key.is_typing());
+        key.action = KeyAction::Release;
+        assert!(!key.is_typing());
     }
 
     #[test]

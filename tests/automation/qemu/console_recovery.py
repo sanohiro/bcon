@@ -333,7 +333,7 @@ def pointer_checks(guest, password, case):
     if case == "tabs":
         sh("touch long_titles")
     elif case == "routing":
-        sh("mkdir -p .config/bcon; printf '[mouse]\nhide_when_typing = true\n' >.config/bcon/config.toml; touch routing")
+        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
@@ -377,7 +377,16 @@ sudo chvt 2""")
         box = (290, 240, 310, 260)
         guest.pointer(300, 250)
         guest.expect("shown", lambda im: im.crop(box).getextrema()[0][1] > 200)
-        left = state()[0]
+        guest.keys("left f1 ctrl+l alt+x")
+        shortcut_visible = guest.frame("shortcuts").crop(box).getextrema()[0][1] > 200
+        guest.pointer(301, 250)
+        left = int(sh("cat pids"))
+        sh(f": >events.{left}")
+        guest.qmp("send-key", keys=[{"type": "qcode", "data": "b"}], **{"hold-time": 500})
+        time.sleep(.65)
+        held = sh(f"cat events.{left}")
+        assert shortcut_visible and held == "b", (shortcut_visible, len(held))
+        print("PASS shortcuts keep the pointer visible and zero repeat sends one press", flush=True)
         guest.expect("typing", lambda im: im.crop(box).getextrema()[0][1] < 50)
         for down in (True, False):
             guest.qmp("input-send-event", events=[{"type": "btn", "data": {

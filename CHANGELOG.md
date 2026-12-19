@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Setting `keyboard.repeat_rate = 0` disables repeat. Navigation and Ctrl, Alt or Super shortcuts keep the pointer visible with `mouse.hide_when_typing`.
+
 - Keep search, IME composition, copy status and notification controls above the tab strip. Match notification clicks and page steps to the visible rows.
 - Keep the selected IME candidate visible when a large font leaves too little room for the entire page.
 - Hide the pointer when the last pointing device disconnects and show it again on reconnect.

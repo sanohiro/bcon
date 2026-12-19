@@ -4155,9 +4155,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
-                    if raw.action == input::KeyAction::Press && !input::is_modifier_keysym(raw.keysym)
-                        && cfg.mouse.hide_when_typing && !mouse_hidden && pointer.drag.is_none()
-                        && pointer.held.is_empty()
+                    if cfg.mouse.hide_when_typing && !mouse_hidden && pointer.drag.is_none()
+                        && pointer.held.is_empty() && raw.is_typing()
                     {
                         mouse_hidden = true;
                         if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
