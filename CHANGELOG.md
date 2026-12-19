@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Transfer only the changed region of a Kitty image when the GL texture or retired KMS buffer is one or two edits behind.
 - Reuse retired KMS buffers for alternating images and skip repeated attempts to display unchanged transparent pixels on opaque planes.
 - Wake the event loop when a Kitty file transfer finishes, preserving command order and the existing timeout.
 - Skip cursor updates within the same display pixel, including motion against the screen edge.

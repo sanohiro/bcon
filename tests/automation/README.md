@@ -408,7 +408,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `kitty-shm` | Run the login probe, save 32 regular file reply times in `file-replies-ns.txt`, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
-| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts and a 20×12 update inside an existing 60×40 frame. Verify the surviving frame after deleting the middle and root frames. The Sixel case checks pixel shifts after character insertion and deletion and the covered area when VS16 arrives in a later frame. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts and a 20×12 update inside an existing 60×40 frame, followed by two edits in one synchronized update. Verify the surviving frame after deleting the middle and root frames. The Sixel case checks pixel shifts after character insertion and deletion and the covered area when VS16 arrives in a later frame. |
 | `fetch-kitty` (opt-in) | Run `tests/automation/qemu/test --only fetch-kitty` to check the PNG logo and adjacent Debian text after Fastfetch queries the cursor position. |
 | `yazi` | Inspect the preview divider, press j four times in quick succession and require both the fifth selection and its reversed image. Record the sampled blank duration, stale previews, decodes, texture uploads and time from the last key in `yazi-rapid.json`. Move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
 | `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, check the dividers, run commands in both sides of a split and close the right pane. |
@@ -537,16 +537,21 @@ comparison excludes common foreground rendering. Both exclude vblank.
 The alternating-frame test measures preparation only. It compares forcing
 an upload with reusing the retired buffer, flips between distinct images
 and checks that a late alpha rejection invalidates partially written pixels.
+The patch comparison writes a 64×40 region of a retired image or uploads the
+entire image. Both paths include DMA synchronization and dirty notification.
 The live test waits for cursor installation because the initial modeset
 discovers planes only after rendering its first GL frame.
 
 After the probes release DRM, the runner bind-mounts the VKMS card over
 card0 inside the guest and launches the normal bcon binary. Inspect
-`state-0` through `state-10` for guest DRM debugfs snapshots. Only the
+`state-0` through `state-15` for guest DRM debugfs snapshots. Only the
 video framebuffer should change on frames 1, 5 and 8. Only the terminal
 framebuffer should change on frames 2 and 7. Both should change on
 frames 3 and 6. Frames 8–10 compare the combined subtitle planes with
 the GL cursor fallback and verify removal. See `subtitle-*.png`.
+Frames 11–15 compare every pixel after three disjoint edits, a transparent
+edit at the lower right that requires GL and a return to opaque scanout.
+Inspect `patch-*.png` for the reconstructed image area.
 Yazi then opens, leaves and revisits a 360×680 Sixel preview.
 The runner checks that a trailing synchronized update keeps the image
 on its plane and that Yazi can still process input and exit.

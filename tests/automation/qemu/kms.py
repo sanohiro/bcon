@@ -78,7 +78,7 @@ def live_terminal(guest, directory):
     wait_for("VKMS plane discovery", lambda: "Hardware cursor enabled" in guest.shell("cat bcon.log"), 10)
     previous = []
     pictures = {}
-    for i in range(11):
+    for i in range(16):
         guest.shell(f"touch go-{i}")
 
         current = []
@@ -88,7 +88,7 @@ def live_terminal(guest, directory):
             state = guest.shell("sudo cat /sys/kernel/debug/dri/1/state")
             planes = terminal_layers(state)
             (directory / f"state-{i}").write_text(state)
-            if len(planes) != (1 if i == 9 else 2) or planes == previous:
+            if len(planes) != (1 if i in (9, 14) else 2) or planes == previous:
                 return False
             current = planes
             return True
@@ -104,6 +104,23 @@ def live_terminal(guest, directory):
             image = read_layers(guest, current)
             image.save(directory / f"subtitle-{i}.png")
             pictures[i] = image.crop((8, 108, 1008, 608))
+        if i == 10:
+            expected = pictures[10].copy()
+            pair = [current]
+        if i >= 11:
+            if i == 11:
+                if current[1] != previous[1]:
+                    raise AssertionError("image edit replaced terminal plane")
+                pair.append(current)
+            if i in (12, 13) and current != pair[i % 2]:
+                raise AssertionError(f"frame {i} did not reuse retired buffer")
+            x, y = (982, 493) if i >= 14 else (120 + (i - 11) * 25, 80 + (i - 11) * 9)
+            expected.paste((0, 0, 0) if i == 14 else (i, 210, 40), (x, y, x + 18, y + 7))
+            actual = read_layers(guest, current).crop((8, 108, 1008, 608))
+            actual.save(directory / f"patch-{i}.png")
+            diff = ImageChops.difference(actual, expected)
+            if diff.getbbox():
+                raise AssertionError(f"frame {i} patch mismatch at {diff.getbbox()}")
         previous = current
     # The cursor that forces the GL reference is outside the image.
     diff = ImageChops.difference(pictures[8], pictures[9])

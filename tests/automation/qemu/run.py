@@ -1105,6 +1105,12 @@ class Guest:
                 high <= 32 for _, high in ImageChops.difference(
                     im.crop((8, 8, 68, 48)), expected_patch).getextrema()))
             self.key("ret")
+            expected_patch.paste((0, 0, 255), (8, 6, 16, 11))
+            expected_patch.paste((0, 0, 255), (34, 20, 42, 25))
+            self.expect("kitty-pair", lambda im: all(
+                high <= 32 for _, high in ImageChops.difference(
+                    im.crop((8, 8, 68, 48)), expected_patch).getextrema()))
+            self.key("ret")
             self.expect("kitty-promoted", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, (0, 0, 255))])
             self.key("ret")
             self.expect("kitty-crop", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, green)])

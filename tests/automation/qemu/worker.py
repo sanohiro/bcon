@@ -435,6 +435,13 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033_Ga=f,i=44,r=1,x=10,y=10,f=24,s=20,v=12,q=2;"
                 + base64.b64encode(b"\0\xff\0" * 240).decode() + "\033\\")
         input()
+        # Two edits share one texture upload at the synchronization boundary.
+        display("\033[?2026h")
+        for x, y in ((8, 6), (34, 20)):
+            display(f"\033_Ga=f,i=44,r=1,x={x},y={y},f=24,s=8,v=5,q=2;"
+                    + base64.b64encode(b"\0\0\xff" * 40).decode() + "\033\\")
+        display("\033[?2026l")
+        input()
         for pixel in (b"\0\xff\0", b"\0\0\xff"):
             display("\033_Ga=f,i=44,f=24,s=60,v=40,q=2;"
                     + base64.b64encode(pixel * 2400).decode() + "\033\\")

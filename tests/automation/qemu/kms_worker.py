@@ -11,7 +11,7 @@ def display(text):
 
 
 display("\033[?25l\033[H\033[2Jstatus")
-for i in range(11):
+for i in range(16):
     while not Path(f"go-{i}").exists():
         time.sleep(.02)
     display("\033[?2026h")
@@ -23,6 +23,13 @@ for i in range(11):
         display("\033[H\033[?25h")
     if i == 10:
         display("\033[?25l\033[15;32H\033[K")
+    if i >= 11:
+        # Three disjoint edits cross both retired buffers. Then force GL
+        # with transparent pixels at the bottom right and restore opacity.
+        x, y = (982, 493) if i >= 14 else (120 + (i - 11) * 25, 80 + (i - 11) * 9)
+        color = bytes([i, 210, 40, 0 if i == 14 else 255])
+        data = base64.b64encode(color * 18 * 7).decode()
+        display(f"\033_Ga=f,q=2,i=77,r=1,X=1,x={x},y={y},f=32,s=18,v=7;{data}\033\\")
     if i in (0, 1, 3, 4, 5, 6, 8):
         display("\033[6;1H")
         data = base64.b64encode(bytes([i * 28, 20, 150]) * 1000 * 500).decode()
