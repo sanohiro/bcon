@@ -1,0 +1,912 @@
+{
+  "bcon": {
+    "size": [
+      100,
+      37
+    ],
+    "edge/save": [
+      2,
+      2
+    ],
+    "edge/1049": [
+      2,
+      2
+    ],
+    "edge/el": [
+      1,
+      "right"
+    ],
+    "edge/el1": [
+      1,
+      "right"
+    ],
+    "edge/el2": [
+      1,
+      "right"
+    ],
+    "edge/ed": [
+      1,
+      "right"
+    ],
+    "edge/ed1": [
+      1,
+      "right"
+    ],
+    "edge/ed2": [
+      1,
+      "right"
+    ],
+    "edge/ech": [
+      1,
+      "right"
+    ],
+    "edge/dch": [
+      1,
+      "right"
+    ],
+    "edge/ich": [
+      1,
+      "right"
+    ],
+    "edge/bs": [
+      1,
+      "right"
+    ],
+    "edge/tab": [
+      2,
+      2
+    ],
+    "edge/sgr": [
+      2,
+      2
+    ],
+    "edge/dsr": [
+      2,
+      2
+    ],
+    "edge/combining": [
+      2,
+      2
+    ],
+    "edge/scosc": [
+      2,
+      2
+    ],
+    "last/wide": [
+      2,
+      4
+    ],
+    "last/heart": [
+      2,
+      4
+    ],
+    "last/watch": [
+      2,
+      3
+    ],
+    "last/keycap": [
+      2,
+      4
+    ],
+    "last/flag": [
+      2,
+      4
+    ],
+    "last/combining": [
+      2,
+      4
+    ],
+    "cursor/1049-enter": [
+      3,
+      4
+    ],
+    "cursor/1047-enter": [
+      3,
+      4
+    ],
+    "cursor/alt-slot": [
+      3,
+      4
+    ],
+    "cursor/scosc": [
+      2,
+      3
+    ],
+    "cursor/decaln": [
+      1,
+      1
+    ],
+    "cursor/deccolm": [
+      2,
+      4
+    ],
+    "cursor/reverse-wrap": [
+      2,
+      1
+    ],
+    "cursor/wrapped-bs": [
+      1,
+      "right"
+    ],
+    "cursor/reverse-index": [
+      3,
+      4
+    ],
+    "cursor/repeat": [
+      1,
+      9
+    ],
+    "cursor/tab-forward": [
+      1,
+      17
+    ],
+    "cursor/tab-back": [
+      2,
+      9
+    ],
+    "cursor/origin": [
+      2,
+      5
+    ],
+    "cursor/origin-vpa": [
+      3,
+      1
+    ],
+    "cursor/above": [
+      9,
+      5
+    ],
+    "cursor/below": [
+      4,
+      5
+    ],
+    "cursor/lr-home": [
+      1,
+      1
+    ],
+    "cursor/lr-wrap": [
+      1,
+      12
+    ],
+    "cursor/lr-tab": [
+      1,
+      17
+    ],
+    "text/A": [
+      1,
+      2
+    ],
+    "text/日本語": [
+      1,
+      7
+    ],
+    "text/が": [
+      1,
+      3
+    ],
+    "text/ｶﾞ": [
+      1,
+      3
+    ],
+    "text/ ͡": [
+      1,
+      2
+    ],
+    "text/́A": [
+      1,
+      2
+    ],
+    "text/👩‍💻": [
+      1,
+      3
+    ],
+    "text/👩🏾‍🚀": [
+      1,
+      3
+    ],
+    "text/🇯🇵": [
+      1,
+      3
+    ],
+    "text/🇯🇵🇺🇸": [
+      1,
+      5
+    ],
+    "text/1️⃣": [
+      1,
+      3
+    ],
+    "text/1⃣": [
+      1,
+      3
+    ],
+    "text/☀️": [
+      1,
+      3
+    ],
+    "text/⌚︎": [
+      1,
+      2
+    ],
+    "text/🙂︎": [
+      1,
+      3
+    ],
+    "text/❤︎": [
+      1,
+      2
+    ],
+    "text/❤️": [
+      1,
+      3
+    ],
+    "text/🏳️‍🌈": [
+      1,
+      3
+    ],
+    "text/👨‍👩‍👧‍👦": [
+      1,
+      3
+    ],
+    "text/🫨": [
+      1,
+      3
+    ],
+    "text/क्ष": [
+      1,
+      3
+    ],
+    "text/한글": [
+      1,
+      5
+    ],
+    "text/한": [
+      1,
+      3
+    ],
+    "text/a‍b": [
+      1,
+      3
+    ],
+    "text/✈️": [
+      1,
+      3
+    ],
+    "text/🏃‍➡️": [
+      1,
+      3
+    ],
+    "mode/1": "\u001b[?1;2$y",
+    "mode/3": "\u001b[?3;0$y",
+    "mode/5": "\u001b[?5;2$y",
+    "mode/6": "\u001b[?6;2$y",
+    "mode/7": "\u001b[?7;1$y",
+    "mode/12": "\u001b[?12;2$y",
+    "mode/25": "\u001b[?25;1$y",
+    "mode/40": "\u001b[?40;0$y",
+    "mode/45": "\u001b[?45;2$y",
+    "mode/47": "\u001b[?47;2$y",
+    "mode/66": "\u001b[?66;0$y",
+    "mode/67": "\u001b[?67;0$y",
+    "mode/69": "\u001b[?69;0$y",
+    "mode/80": "\u001b[?80;2$y",
+    "mode/1000": "\u001b[?1000;2$y",
+    "mode/1002": "\u001b[?1002;2$y",
+    "mode/1003": "\u001b[?1003;2$y",
+    "mode/1004": "\u001b[?1004;2$y",
+    "mode/1005": "\u001b[?1005;0$y",
+    "mode/1006": "\u001b[?1006;2$y",
+    "mode/1007": "\u001b[?1007;0$y",
+    "mode/1015": "\u001b[?1015;2$y",
+    "mode/1016": "\u001b[?1016;2$y",
+    "mode/1047": "\u001b[?1047;2$y",
+    "mode/1048": "\u001b[?1048;0$y",
+    "mode/1049": "\u001b[?1049;2$y",
+    "mode/2004": "\u001b[?2004;2$y",
+    "mode/2026": "\u001b[?2026;2$y",
+    "mode/2027": "\u001b[?2027;0$y",
+    "mode/2031": "\u001b[?2031;2$y",
+    "mode/2048": "\u001b[?2048;2$y",
+    "query/da1": "\u001b[?62;4;22c",
+    "query/da2": "\u001b[>1;100;0c",
+    "query/da3": "\u001bP!|00000000\u001b\\",
+    "query/version": "\u001bP>|bcon 1.10.0\u001b\\",
+    "query/size": "\u001b[8;37;100t",
+    "query/pixels": "\u001b[4;740;1000t",
+    "query/cell": "\u001b[6;20;10t",
+    "query/kitty": "\u001b[?0u",
+    "query/keyboard": "",
+    "query/theme": "\u001b[?997;1n",
+    "query/cpr": "\u001b[?1;1;1R",
+    "rqss/m": "\u001bP1$r0m\u001b\\",
+    "rqss/r": "\u001bP1$r1;37r\u001b\\",
+    "rqss/s": "\u001bP0$r\u001b\\",
+    "rqss/ q": "\u001bP1$r2 q\u001b\\",
+    "rqss/\"q": "\u001bP1$r2\"q\u001b\\",
+    "rqss/\"p": "\u001bP0$r\u001b\\",
+    "cap/TN": "\u001bP1+r544e=62636F6E\u001b\\",
+    "cap/RGB": "\u001bP1+r524742=31\u001b\\",
+    "cap/Co": "\u001bP1+r436f=323536\u001b\\",
+    "cap/Tc": "\u001bP1+r5463=\u001b\\",
+    "cap/Smulx": "\u001bP1+r536d756c78=1B5B343A25703125646D\u001b\\",
+    "cap/Setulc": "\u001bP1+r536574756c63=1B5B35383A323A3A257031257B36353533367D252F25643A257031257B3235367D252F257B3235357D252625643A257031257B3235357D252625646D\u001b\\",
+    "cap/Ss": "\u001bP1+r5373=1B5B25703125642071\u001b\\",
+    "cap/Se": "\u001bP1+r5365=1B5B322071\u001b\\",
+    "cap/Ms": "\u001bP1+r4d73=1B5D35323B25703125733B25703225731B5C\u001b\\",
+    "cap/Su": "\u001bP0+r5375\u001b\\",
+    "cap/Sync": "\u001bP1+r53796e63=1B5B3F32303236253F257031257B317D252D25746C256568253B\u001b\\",
+    "color/4;1": "\u001b]4;1;rgb:e0e0/6c6c/7575\u001b\\",
+    "color/10": "\u001b]10;rgb:ffff/ffff/ffff\u001b\\",
+    "color/11": "\u001b]11;rgb:0000/0000/0000\u001b\\",
+    "color/12": "\u001b]12;rgb:ffff/ffff/ffff\u001b\\",
+    "enabled/45": "\u001b[?45;1$y",
+    "enabled/66": "\u001b[?66;0$y",
+    "enabled/67": "\u001b[?67;0$y",
+    "enabled/69": "\u001b[?69;0$y",
+    "enabled/1007": "\u001b[?1007;0$y",
+    "enabled/2027": "\u001b[?2027;0$y",
+    "enabled/2031": "\u001b[?2031;1$y",
+    "enabled/2048": "\u001b[48;37;100;740;1000t\u001b[?2048;1$y",
+    "kitty/rgb": "\u001b_Gi=31;OK\u001b\\",
+    "kitty/place": "\u001b_Gi=32,e=T,U=1,C=1,z=-1;OK\u001b\\",
+    "kitty/frame": "\u001b_Gi=33,e=f,r=1,X=1;OK\u001b\\",
+    "kitty/compose": "\u001b_Gi=34,e=c,C=1;OK\u001b\\",
+    "kitty/indexed": "\u001b_Gi=35,e=T,f=8,N=1;OK\u001b\\",
+    "kitty/delete": "\u001b_Gi=36,e=d,d=R;OK\u001b\\",
+    "kitty/relative": "\u001b_Gi=37,e=p,P=1,Q=2,H=-1,V=1;OK\u001b\\",
+    "kitty/quiet": "",
+    "kitty/upload": "\u001b_Gi=39;OK\u001b\\",
+    "kitty/show": "\u001b_Gi=39,p=2;OK\u001b\\",
+    "kitty/remove": "",
+    "kitty/removed": "\u001b_Gi=39;ENOENT:image not found\u001b\\",
+    "kitty/colors": "\u001b[1;1R",
+    "kitty/pointer": "\u001b[1;1R",
+    "kitty/pointer-shapes": "\u001b[1;1R",
+    "kitty/size": "\u001b[1;1R",
+    "kitty/scale": "\u001b[1;1R",
+    "kitty/narrow": "\u001b[1;1R",
+    "kitty/wide": "\u001b[1;1R",
+    "kitty/fraction": "\u001b[1;1R",
+    "kitty/cursors": "",
+    "kitty/name": "\u001bP0+r6b697474792d71756572792d6e616d65\u001b\\",
+    "kitty/version": "\u001bP0+r6b697474792d71756572792d76657273696f6e\u001b\\",
+    "kitty/allow_hyperlinks": "\u001bP0+r6b697474792d71756572792d616c6c6f775f68797065726c696e6b73\u001b\\",
+    "kitty/font_size": "\u001bP0+r6b697474792d71756572792d666f6e745f73697a65\u001b\\",
+    "kitty/background": "\u001bP0+r6b697474792d71756572792d6261636b67726f756e64\u001b\\",
+    "kitty/foreground": "\u001bP0+r6b697474792d71756572792d666f726567726f756e64\u001b\\",
+    "kitty/underline-1": "\u001bP1$r0;4m\u001b\\",
+    "kitty/underline-2": "\u001bP1$r0;4:2m\u001b\\",
+    "kitty/underline-3": "\u001bP1$r0;4:3m\u001b\\",
+    "kitty/underline-4": "\u001bP1$r0;4:4m\u001b\\",
+    "kitty/underline-5": "\u001bP1$r0;4:5m\u001b\\",
+    "kitty/stack": "\u001b]11;rgb:abab/cdcd/efef\u001b\\",
+    "keys/0-ctrl+a": "\u0001",
+    "keys/0-shift+3": "#",
+    "keys/0-ctrl+shift+2": "\u0000",
+    "keys/0-ctrl+shift+slash": "",
+    "keys/0-ctrl+shift+a": "\u0001",
+    "keys/0-alt+b": "\u001bb",
+    "keys/0-shift+tab": "\u001b[Z",
+    "keys/0-f3": "\u001bOR",
+    "keys/0-ctrl+up": "\u001b[1;5A",
+    "keys/0-kp_enter": "\r",
+    "keys/0-meta_r+a": "a",
+    "keys/0-ret": "\r",
+    "keys/1-ctrl+a": "\u001b[97;5u",
+    "keys/1-shift+3": "#",
+    "keys/1-ctrl+shift+2": "\u001b[50;6u",
+    "keys/1-ctrl+shift+slash": "\u001b[47;6u",
+    "keys/1-ctrl+shift+a": "\u001b[97;6u",
+    "keys/1-alt+b": "\u001b[98;3u",
+    "keys/1-shift+tab": "\u001b[9;2u",
+    "keys/1-f3": "\u001b[13~",
+    "keys/1-ctrl+up": "\u001b[1;5A",
+    "keys/1-kp_enter": "\u001b[57414u",
+    "keys/1-meta_r+a": "\u001b[97;9u",
+    "keys/1-ret": "\r",
+    "keys/3-ctrl+a": "\u001b[97;5u\u001b[97;5:3u",
+    "keys/3-shift+3": "#",
+    "keys/3-ctrl+shift+2": "\u001b[50;6u\u001b[50;6:3u",
+    "keys/3-ctrl+shift+slash": "\u001b[47;6u\u001b[47;6:3u",
+    "keys/3-ctrl+shift+a": "\u001b[97;6u\u001b[97;6:3u",
+    "keys/3-alt+b": "\u001b[98;3u\u001b[98;3:3u",
+    "keys/3-shift+tab": "\u001b[9;2u",
+    "keys/3-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/3-ctrl+up": "\u001b[1;5A\u001b[1;5:3A",
+    "keys/3-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/3-meta_r+a": "\u001b[97;9u\u001b[97;9:3u",
+    "keys/3-ret": "\r",
+    "keys/8-ctrl+a": "\u001b[57442;5u\u001b[97;5u",
+    "keys/8-shift+3": "\u001b[57441;2u\u001b[51;2u",
+    "keys/8-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50;6u",
+    "keys/8-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47;6u",
+    "keys/8-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97;6u",
+    "keys/8-alt+b": "\u001b[57443;3u\u001b[98;3u",
+    "keys/8-shift+tab": "\u001b[57441;2u\u001b[9;2u",
+    "keys/8-f3": "\u001b[13~",
+    "keys/8-ctrl+up": "\u001b[57442;5u\u001b[1;5A",
+    "keys/8-kp_enter": "\u001b[57414u",
+    "keys/8-meta_r+a": "\u001b[57450;9u\u001b[97;9u",
+    "keys/8-ret": "\u001b[13u",
+    "keys/11-ctrl+a": "\u001b[57442;5u\u001b[97;5u\u001b[97;5:3u\u001b[57442;1:3u",
+    "keys/11-shift+3": "\u001b[57441;2u\u001b[51;2u\u001b[51;2:3u\u001b[57441;1:3u",
+    "keys/11-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50;6u\u001b[50;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47;6u\u001b[47;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97;6u\u001b[97;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-alt+b": "\u001b[57443;3u\u001b[98;3u\u001b[98;3:3u\u001b[57443;1:3u",
+    "keys/11-shift+tab": "\u001b[57441;2u\u001b[9;2u\u001b[9;2:3u\u001b[57441;1:3u",
+    "keys/11-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/11-ctrl+up": "\u001b[57442;5u\u001b[1;5A\u001b[1;5:3A\u001b[57442;1:3u",
+    "keys/11-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/11-meta_r+a": "\u001b[57450;9u\u001b[97;9u\u001b[97;9:3u\u001b[57450;1:3u",
+    "keys/11-ret": "\u001b[13u\u001b[13;1:3u",
+    "keys/31-ctrl+a": "\u001b[57442;5u\u001b[97;5u\u001b[97;5:3u\u001b[57442;1:3u",
+    "keys/31-shift+3": "\u001b[57441;2u\u001b[51:35;2;35u\u001b[51:35;2:3u\u001b[57441;1:3u",
+    "keys/31-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50:64;6u\u001b[50:64;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47:63;6u\u001b[47:63;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97:65;6u\u001b[97:65;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-alt+b": "\u001b[57443;3u\u001b[98;3u\u001b[98;3:3u\u001b[57443;1:3u",
+    "keys/31-shift+tab": "\u001b[57441;2u\u001b[9;2u\u001b[9;2:3u\u001b[57441;1:3u",
+    "keys/31-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/31-ctrl+up": "\u001b[57442;5u\u001b[1;5A\u001b[1;5:3A\u001b[57442;1:3u",
+    "keys/31-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/31-meta_r+a": "\u001b[57450;9u\u001b[97;9u\u001b[97;9:3u\u001b[57450;1:3u",
+    "keys/31-ret": "\u001b[13u\u001b[13;1:3u",
+    "version": "bcon 1.10.0"
+  },
+  "kitty": {
+    "size": [
+      102,
+      40
+    ],
+    "edge/save": [
+      2,
+      1
+    ],
+    "edge/1049": [
+      2,
+      1
+    ],
+    "edge/el": [
+      2,
+      2
+    ],
+    "edge/el1": [
+      2,
+      2
+    ],
+    "edge/el2": [
+      2,
+      2
+    ],
+    "edge/ed": [
+      2,
+      2
+    ],
+    "edge/ed1": [
+      2,
+      2
+    ],
+    "edge/ed2": [
+      2,
+      2
+    ],
+    "edge/ech": [
+      2,
+      2
+    ],
+    "edge/dch": [
+      2,
+      2
+    ],
+    "edge/ich": [
+      2,
+      2
+    ],
+    "edge/bs": [
+      2,
+      1
+    ],
+    "edge/tab": [
+      2,
+      2
+    ],
+    "edge/sgr": [
+      2,
+      2
+    ],
+    "edge/dsr": [
+      2,
+      2
+    ],
+    "edge/combining": [
+      2,
+      2
+    ],
+    "edge/scosc": [
+      2,
+      1
+    ],
+    "last/wide": [
+      2,
+      4
+    ],
+    "last/heart": [
+      2,
+      4
+    ],
+    "last/watch": [
+      2,
+      3
+    ],
+    "last/keycap": [
+      2,
+      4
+    ],
+    "last/flag": [
+      2,
+      4
+    ],
+    "last/combining": [
+      2,
+      4
+    ],
+    "cursor/1049-enter": [
+      1,
+      1
+    ],
+    "cursor/1047-enter": [
+      1,
+      1
+    ],
+    "cursor/alt-slot": [
+      3,
+      4
+    ],
+    "cursor/scosc": [
+      2,
+      3
+    ],
+    "cursor/decaln": [
+      1,
+      1
+    ],
+    "cursor/deccolm": [
+      1,
+      1
+    ],
+    "cursor/reverse-wrap": [
+      1,
+      "right"
+    ],
+    "cursor/wrapped-bs": [
+      1,
+      "right"
+    ],
+    "cursor/reverse-index": [
+      3,
+      4
+    ],
+    "cursor/repeat": [
+      1,
+      9
+    ],
+    "cursor/tab-forward": [
+      1,
+      17
+    ],
+    "cursor/tab-back": [
+      2,
+      9
+    ],
+    "cursor/origin": [
+      2,
+      5
+    ],
+    "cursor/origin-vpa": [
+      3,
+      1
+    ],
+    "cursor/above": [
+      40,
+      5
+    ],
+    "cursor/below": [
+      1,
+      5
+    ],
+    "cursor/lr-home": [
+      1,
+      1
+    ],
+    "cursor/lr-wrap": [
+      1,
+      12
+    ],
+    "cursor/lr-tab": [
+      1,
+      17
+    ],
+    "text/A": [
+      1,
+      2
+    ],
+    "text/日本語": [
+      1,
+      7
+    ],
+    "text/が": [
+      1,
+      3
+    ],
+    "text/ｶﾞ": [
+      1,
+      2
+    ],
+    "text/ ͡": [
+      1,
+      2
+    ],
+    "text/́A": [
+      1,
+      2
+    ],
+    "text/👩‍💻": [
+      1,
+      3
+    ],
+    "text/👩🏾‍🚀": [
+      1,
+      3
+    ],
+    "text/🇯🇵": [
+      1,
+      3
+    ],
+    "text/🇯🇵🇺🇸": [
+      1,
+      5
+    ],
+    "text/1️⃣": [
+      1,
+      3
+    ],
+    "text/1⃣": [
+      1,
+      2
+    ],
+    "text/☀️": [
+      1,
+      3
+    ],
+    "text/⌚︎": [
+      1,
+      2
+    ],
+    "text/🙂︎": [
+      1,
+      2
+    ],
+    "text/❤︎": [
+      1,
+      2
+    ],
+    "text/❤️": [
+      1,
+      3
+    ],
+    "text/🏳️‍🌈": [
+      1,
+      3
+    ],
+    "text/👨‍👩‍👧‍👦": [
+      1,
+      3
+    ],
+    "text/🫨": [
+      1,
+      3
+    ],
+    "text/क्ष": [
+      1,
+      2
+    ],
+    "text/한글": [
+      1,
+      5
+    ],
+    "text/한": [
+      1,
+      3
+    ],
+    "text/a‍b": [
+      1,
+      3
+    ],
+    "text/✈️": [
+      1,
+      3
+    ],
+    "text/🏃‍➡️": [
+      1,
+      3
+    ],
+    "mode/1": "\u001b[?1;2$y",
+    "mode/3": "\u001b[?3;1$y",
+    "mode/5": "\u001b[?5;2$y",
+    "mode/6": "\u001b[?6;2$y",
+    "mode/7": "\u001b[?7;1$y",
+    "mode/12": "\u001b[?12;0$y",
+    "mode/25": "\u001b[?25;1$y",
+    "mode/40": "\u001b[?40;0$y",
+    "mode/45": "\u001b[?45;0$y",
+    "mode/47": "\u001b[?47;0$y",
+    "mode/66": "\u001b[?66;0$y",
+    "mode/67": "\u001b[?67;0$y",
+    "mode/69": "\u001b[?69;0$y",
+    "mode/80": "\u001b[?80;0$y",
+    "mode/1000": "\u001b[?1000;2$y",
+    "mode/1002": "\u001b[?1002;2$y",
+    "mode/1003": "\u001b[?1003;2$y",
+    "mode/1004": "\u001b[?1004;2$y",
+    "mode/1005": "\u001b[?1005;2$y",
+    "mode/1006": "\u001b[?1006;2$y",
+    "mode/1007": "\u001b[?1007;0$y",
+    "mode/1015": "\u001b[?1015;0$y",
+    "mode/1016": "\u001b[?1016;2$y",
+    "mode/1047": "\u001b[?1047;0$y",
+    "mode/1048": "\u001b[?1048;0$y",
+    "mode/1049": "\u001b[?1049;2$y",
+    "mode/2004": "\u001b[?2004;2$y",
+    "mode/2026": "\u001b[?2026;2$y",
+    "mode/2027": "\u001b[?2027;0$y",
+    "mode/2031": "\u001b[?2031;2$y",
+    "mode/2048": "\u001b[?2048;2$y",
+    "query/da1": "\u001b[?62;52;c",
+    "query/da2": "\u001b[>1;4000;51c",
+    "query/da3": "",
+    "query/version": "\u001bP>|kitty(0.51.1)\u001b\\",
+    "query/size": "\u001b[8;40;102t",
+    "query/pixels": "\u001b[4;760;1020t",
+    "query/cell": "\u001b[6;19;10t",
+    "query/kitty": "\u001b[?0u",
+    "query/keyboard": "",
+    "query/theme": "\u001b[?997;1n",
+    "query/cpr": "\u001b[?1;2R",
+    "rqss/m": "\u001bP1$rm\u001b\\",
+    "rqss/r": "\u001bP1$r1;40r\u001b\\",
+    "rqss/s": "\u001bP0$r\u001b\\",
+    "rqss/ q": "\u001bP1$r1 q\u001b\\",
+    "rqss/\"q": "\u001bP0$r\u001b\\",
+    "rqss/\"p": "\u001bP0$r\u001b\\",
+    "cap/TN": "\u001bP1+r544e=787465726d2d6b69747479\u001b\\",
+    "cap/RGB": "\u001bP0+r524742\u001b\\",
+    "cap/Co": "\u001bP1+r436f=323536\u001b\\",
+    "cap/Tc": "\u001bP1+r5463\u001b\\",
+    "cap/Smulx": "\u001bP1+r536d756c78=5c455b343a25703125646d\u001b\\",
+    "cap/Setulc": "\u001bP1+r536574756c63=5c455b35383a323a257031257b36353533367d252f25643a257031257b3235367d252f257b3235357d252625643a257031257b3235357d25262564253b6d\u001b\\",
+    "cap/Ss": "\u001bP1+r5373=5c455b25703125645c7371\u001b\\",
+    "cap/Se": "\u001bP1+r5365=1b5b305c7371\u001b\\",
+    "cap/Ms": "\u001bP1+r4d73=5c455d35323b25703125733b25703225735c455c5c\u001b\\",
+    "cap/Su": "\u001bP1+r5375\u001b\\",
+    "cap/Sync": "\u001bP1+r53796e63=5c45503d2570312564735c455c5c\u001b\\",
+    "color/4;1": "\u001b]4;1;rgb:cccc/0404/0303\u001b\\",
+    "color/10": "\u001b]10;rgb:ffff/ffff/ffff\u001b\\",
+    "color/11": "\u001b]11;rgb:0000/0000/0000\u001b\\",
+    "color/12": "\u001b]12;rgb:cccc/cccc/cccc\u001b\\",
+    "enabled/45": "\u001b[?45;0$y",
+    "enabled/66": "\u001b[?66;0$y",
+    "enabled/67": "\u001b[?67;0$y",
+    "enabled/69": "\u001b[?69;0$y",
+    "enabled/1007": "\u001b[?1007;0$y",
+    "enabled/2027": "\u001b[?2027;0$y",
+    "enabled/2031": "\u001b[?2031;1$y",
+    "enabled/2048": "\u001b[48;40;102;760;1020t\u001b[?2048;1$y",
+    "kitty/rgb": "\u001b_Gi=31;OK\u001b\\",
+    "kitty/place": "\u001b_Gi=32,e=T,C=1,U=1,z=-1;OK\u001b\\",
+    "kitty/frame": "\u001b_Gi=33,e=f,r=1,X=1;OK\u001b\\",
+    "kitty/compose": "\u001b_Gi=34,e=c,C=1;OK\u001b\\",
+    "kitty/indexed": "\u001b_Gi=35,e=T,f=8,N=1;OK\u001b\\",
+    "kitty/delete": "\u001b_Gi=36,e=d,d=R;OK\u001b\\",
+    "kitty/relative": "\u001b_Gi=37,e=p,P=1,Q=2,H=-1,V=1;OK\u001b\\",
+    "kitty/quiet": "",
+    "kitty/upload": "\u001b_Gi=39;OK\u001b\\",
+    "kitty/show": "\u001b_Gi=39,p=2;OK\u001b\\",
+    "kitty/remove": "",
+    "kitty/removed": "\u001b_Gi=39;ENOENT:Put command refers to non-existent image with id: 39 and number: 0\u001b\\",
+    "kitty/colors": "\u001b]21;foreground=rgb:ff/ff/ff;background=rgb:00/00/00;cursor=rgb:cc/cc/cc;1=rgb:cc/04/03\u001b\\\u001b[1;1R",
+    "kitty/pointer": "\u001b]22;0\u001b\\\u001b[1;1R",
+    "kitty/pointer-shapes": "\u001b]22;1,1\u001b\\\u001b[1;1R",
+    "kitty/size": "\u001b[1;4R",
+    "kitty/scale": "\u001b[1;3R",
+    "kitty/narrow": "\u001b[1;2R",
+    "kitty/wide": "\u001b[1;3R",
+    "kitty/fraction": "\u001b[1;2R",
+    "kitty/cursors": "\u001b[>1;2;3;29;30;40;100;101 q",
+    "kitty/name": "\u001bP1+r6b697474792d71756572792d6e616d65=6b69747479\u001b\\",
+    "kitty/version": "\u001bP1+r6b697474792d71756572792d76657273696f6e=302e35312e31\u001b\\",
+    "kitty/allow_hyperlinks": "\u001bP1+r6b697474792d71756572792d616c6c6f775f68797065726c696e6b73=796573\u001b\\",
+    "kitty/font_size": "\u001bP1+r6b697474792d71756572792d666f6e745f73697a65=3132\u001b\\",
+    "kitty/background": "\u001bP1+r6b697474792d71756572792d6261636b67726f756e64=23303030303030\u001b\\",
+    "kitty/foreground": "\u001bP1+r6b697474792d71756572792d666f726567726f756e64=23666666666666\u001b\\",
+    "kitty/underline-1": "\u001bP1$r0;4m\u001b\\",
+    "kitty/underline-2": "\u001bP1$r0;4:2m\u001b\\",
+    "kitty/underline-3": "\u001bP1$r0;4:3m\u001b\\",
+    "kitty/underline-4": "\u001bP1$r0;4:4m\u001b\\",
+    "kitty/underline-5": "\u001bP1$r0;4:5m\u001b\\",
+    "kitty/stack": "\u001b]11;rgb:0000/0000/0000\u001b\\",
+    "keys/0-ctrl+a": "\u0001",
+    "keys/0-shift+3": "#",
+    "keys/0-ctrl+shift+2": "\u0000",
+    "keys/0-ctrl+shift+slash": "",
+    "keys/0-ctrl+shift+a": "\u001b[97;6u",
+    "keys/0-alt+b": "\u001bb",
+    "keys/0-shift+tab": "\u001b[Z",
+    "keys/0-f3": "\u001bOR",
+    "keys/0-ctrl+up": "\u001b[1;5A",
+    "keys/0-kp_enter": "\r",
+    "keys/0-meta_r+a": "\u001b[97;9u",
+    "keys/0-ret": "\r",
+    "keys/1-ctrl+a": "\u001b[97;5u",
+    "keys/1-shift+3": "#",
+    "keys/1-ctrl+shift+2": "\u001b[50;6u",
+    "keys/1-ctrl+shift+slash": "\u001b[47;6u",
+    "keys/1-ctrl+shift+a": "\u001b[97;6u",
+    "keys/1-alt+b": "\u001b[98;3u",
+    "keys/1-shift+tab": "\u001b[9;2u",
+    "keys/1-f3": "\u001b[13~",
+    "keys/1-ctrl+up": "\u001b[1;5A",
+    "keys/1-kp_enter": "\u001b[57414u",
+    "keys/1-meta_r+a": "\u001b[97;9u",
+    "keys/1-ret": "\r",
+    "keys/3-ctrl+a": "\u001b[97;5u\u001b[97;5:3u",
+    "keys/3-shift+3": "#\u001b[51;2:3u",
+    "keys/3-ctrl+shift+2": "\u001b[50;6u\u001b[50;6:3u",
+    "keys/3-ctrl+shift+slash": "\u001b[47;6u\u001b[47;6:3u",
+    "keys/3-ctrl+shift+a": "\u001b[97;6u\u001b[97;6:3u",
+    "keys/3-alt+b": "\u001b[98;3u\u001b[98;3:3u",
+    "keys/3-shift+tab": "\u001b[9;2u\u001b[9;2:3u",
+    "keys/3-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/3-ctrl+up": "\u001b[1;5A\u001b[1;5:3A",
+    "keys/3-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/3-meta_r+a": "\u001b[97;9u\u001b[97;9:3u",
+    "keys/3-ret": "\r",
+    "keys/8-ctrl+a": "\u001b[57442;5u\u001b[97;5u",
+    "keys/8-shift+3": "\u001b[57441;2u\u001b[51;2u",
+    "keys/8-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50;6u",
+    "keys/8-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47;6u",
+    "keys/8-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97;6u",
+    "keys/8-alt+b": "\u001b[57443;3u\u001b[98;3u",
+    "keys/8-shift+tab": "\u001b[57441;2u\u001b[9;2u",
+    "keys/8-f3": "\u001b[13~",
+    "keys/8-ctrl+up": "\u001b[57442;5u\u001b[1;5A",
+    "keys/8-kp_enter": "\u001b[57414u",
+    "keys/8-meta_r+a": "\u001b[57450;9u\u001b[97;9u",
+    "keys/8-ret": "\u001b[13u",
+    "keys/11-ctrl+a": "\u001b[57442;5u\u001b[97;5u\u001b[97;5:3u\u001b[57442;1:3u",
+    "keys/11-shift+3": "\u001b[57441;2u\u001b[51;2u\u001b[51;2:3u\u001b[57441;1:3u",
+    "keys/11-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50;6u\u001b[50;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47;6u\u001b[47;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97;6u\u001b[97;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/11-alt+b": "\u001b[57443;3u\u001b[98;3u\u001b[98;3:3u\u001b[57443;1:3u",
+    "keys/11-shift+tab": "\u001b[57441;2u\u001b[9;2u\u001b[9;2:3u\u001b[57441;1:3u",
+    "keys/11-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/11-ctrl+up": "\u001b[57442;5u\u001b[1;5A\u001b[1;5:3A\u001b[57442;1:3u",
+    "keys/11-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/11-meta_r+a": "\u001b[57450;9u\u001b[97;9u\u001b[97;9:3u\u001b[57450;1:3u",
+    "keys/11-ret": "\u001b[13u\u001b[13;1:3u",
+    "keys/31-ctrl+a": "\u001b[57442;5u\u001b[97;5u\u001b[97;5:3u\u001b[57442;1:3u",
+    "keys/31-shift+3": "\u001b[57441;2u\u001b[51:35;2;35u\u001b[51:35;2:3u\u001b[57441;1:3u",
+    "keys/31-ctrl+shift+2": "\u001b[57442;5u\u001b[57441;6u\u001b[50:64;6u\u001b[50:64;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-ctrl+shift+slash": "\u001b[57442;5u\u001b[57441;6u\u001b[47:63;6u\u001b[47:63;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-ctrl+shift+a": "\u001b[57442;5u\u001b[57441;6u\u001b[97:65;6u\u001b[97:65;6:3u\u001b[57441;5:3u\u001b[57442;1:3u",
+    "keys/31-alt+b": "\u001b[57443;3u\u001b[98;3u\u001b[98;3:3u\u001b[57443;1:3u",
+    "keys/31-shift+tab": "\u001b[57441;2u\u001b[9;2u\u001b[9;2:3u\u001b[57441;1:3u",
+    "keys/31-f3": "\u001b[13~\u001b[13;1:3~",
+    "keys/31-ctrl+up": "\u001b[57442;5u\u001b[1;5A\u001b[1;5:3A\u001b[57442;1:3u",
+    "keys/31-kp_enter": "\u001b[57414u\u001b[57414;1:3u",
+    "keys/31-meta_r+a": "\u001b[57450;9u\u001b[97;9u\u001b[97;9:3u\u001b[57450;1:3u",
+    "keys/31-ret": "\u001b[13u\u001b[13;1:3u",
+    "version": "kitty 0.51.1 created by Kovid Goyal"
+  }
+}
