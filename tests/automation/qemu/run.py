@@ -834,8 +834,8 @@ class Guest:
             self.expect("one-word", one_word)
             self.key("n")
             self.expect("one-word-cycle", one_word)
-            self.key("esc")
-            expected = ""
+            self.keys("esc ctrl+shift+spc v shift+5 y ctrl+shift+v shift+5")
+            expected = "(a(b)c)%"
         elif name == "url-copy":
             self.words(name, "Label")
             self.key("ctrl", "shift", "g")

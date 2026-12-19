@@ -4443,6 +4443,57 @@ impl Terminal {
         }
     }
 
+    /// Jump from a delimiter to its mate, counting nested pairs of the same kind.
+    pub fn copy_mode_matching_bracket(&mut self) {
+        let Some(cm) = self.copy_mode else { return };
+        let history = self.grid.scrollback_len();
+        let first = history - self.scroll_offset + cm.cursor_row;
+        if cm.cursor_col >= self.grid.cols() || cm.cursor_row >= self.grid.rows() { return; }
+        let start = self.display_cell(cm.cursor_row, cm.cursor_col).ch();
+        let pairs = [
+            ('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'),
+            ('（', '）'), ('［', '］'), ('｛', '｝'), ('「', '」'), ('『', '』'),
+            ('【', '】'), ('〈', '〉'), ('《', '》'),
+        ];
+        let Some((open, close)) = pairs.into_iter().find(|&(a, b)| a == start || b == start) else { return };
+        let forward = start == open;
+        let target = if forward { close } else { open };
+        let mut depth = 0;
+        let mut line = first;
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        while let Some(row) = self.grid.display_row(line, history) {
+            // Keep compact history compact, even when a delimiter is unmatched.
+            columns.clear();
+            let content = if let Some(ascii) = row.ascii() {
+                std::str::from_utf8(ascii).unwrap_or_default()
+            } else {
+                text.clear();
+                self.grid.search_line(line, &mut text, &mut columns);
+                &text
+            };
+            let column = |i: usize| columns.get(i).map_or(i, |c| c.0);
+            let mut matches = |&(i, ch): &(usize, char)| {
+                if ch != start && ch != target { return false; }
+                if line == first {
+                    let col = column(i);
+                    if col == cm.cursor_col || (col > cm.cursor_col) != forward { return false; }
+                }
+                if ch == start { depth += 1; }
+                else if depth == 0 { return true; }
+                else { depth -= 1; }
+                false
+            };
+            let mut chars = content.char_indices();
+            let found = if forward { chars.find(&mut matches) } else { chars.rfind(&mut matches) };
+            if let Some((byte, _)) = found {
+                self.copy_mode_move(line as isize - first as isize, column(byte) as isize - cm.cursor_col as isize);
+                return;
+            }
+            if forward { line += 1; } else if line > 0 { line -= 1; } else { break; }
+        }
+    }
+
     /// Copy mode: move backward by word
     pub fn copy_mode_word_backward(&mut self) {
         // Get necessary values first to avoid borrow issues
@@ -7105,6 +7156,29 @@ mod review_regression_tests {
                 assert!(page.copy_mode == single.copy_mode);
             }
         }
+    }
+
+    #[test]
+    fn matching_bracket_crosses_history_and_keeps_the_selection_anchor() {
+        let mut t = term(10, 2, "(\r\n日(x)\r\nz)\r\nok".as_bytes());
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        t.copy_mode_toggle_selection();
+        t.copy_mode_matching_bracket();
+        let cm = t.copy_mode.unwrap();
+        assert_eq!((t.scroll_offset, cm.cursor_row, cm.cursor_col), (1, 1, 1));
+        t.copy_mode_matching_bracket();
+        assert_eq!((t.scroll_offset, t.copy_mode.unwrap().cursor_col), (2, 0));
+        t.copy_mode_matching_bracket();
+        t.copy_mode_yank();
+        assert_eq!(t.clipboard.read().unwrap(), "(\n日(x)\nz)");
+        let mut t = term(12, 2, "「日」(\r".as_bytes());
+        t.enter_copy_mode();
+        t.copy_mode_matching_bracket();
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 4);
+        t.copy_mode_move(0, 2);
+        t.copy_mode_matching_bracket();
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 6);
     }
 
     #[test]

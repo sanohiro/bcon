@@ -389,7 +389,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | Cases | Actions and assertions |
 | --- | --- |
 | `paste-confirm` (opt-in) | Reload the multiline confirmation setting, verify the prompt and Esc cancellation, then check the exact confirmed bytes and bracketed paste bypass. |
-| `word-search`, `path-paste` | Check whole-word highlighting, single-line paste, and copying a reported directory containing delimiters. |
+| `word-search`, `path-paste` | Check whole-word highlighting, matching nested brackets in copy mode, single-line paste, and copying a reported directory containing delimiters. |
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
 | `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. Check the background of blank cells left by wide character insertion and deletion. Check a late emoji selector before a wide character in insert mode and restore horizontal tab stops. |
@@ -397,7 +397,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
 | `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
 | `split-drag` | Check Alt+Shift+Arrow delivery to the PTY, cancel the swap prompt and swap panes with modifiers released and held. Jump to a notification by keyboard and mouse, and change pane focus during a held left click. Check that only the original pane receives the press and release. |
-| `ime-search` | Compose hiragana and convert to kanji in the search bar. Recall the submitted query, check a case-insensitive regex highlight and verify only the next normal key reaches the worker. Open a second tab and check that its tab strip leaves search, preedit, candidates, copy status and notification controls visible. |
+| `ime-search` | Compose hiragana and convert to kanji in the search bar. Recall the submitted query, check a case-insensitive regex highlight and verify only the next normal key reaches the worker. Open a second tab, verify that a background bell marks its source tab and check that the tab strip leaves search, preedit, candidates, copy status and notification controls visible. |
 | `ime-search-timeout` (separate) | Suspend Fcitx5 after opening search. Verify the returned keys appear in the query and only the next key after dismissal reaches the worker. |
 | `ime-timeout` (separate) | Suspend fcitx5 in the guest during a focus change and verify that queued keys reach the terminal in order before resuming the daemon. |
 | `split-load` | Type in one pane while the other prints continuously. Change focus by mouse, interrupt the writer, find and clear a match in the left pane, compose Japanese in the right pane and close the split. |

@@ -163,7 +163,7 @@ def run(case, *, check_removal=False):
         value = base64.b64encode(b"one\r\ntwo\n").decode()
         display(f"\033]52;c;{value}\a\033]1337;CurrentDir=/tmp/a=b;c\aPath > ")
     elif case == "word-search":
-        display("cat cats scat cat2\r\n")
+        display("cat cats scat cat2\r\n(a(b)c)\r")
     elif case == "url-copy":
         display("\033]8;;https://example.org/target\aLabel\033]8;;\a\r\n"
                 + "".join(f"https://example.org/{i}\r\n" for i in range(2, 11))

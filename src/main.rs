@@ -4804,6 +4804,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             xkbcommon::xkb::keysyms::KEY_dollar | xkbcommon::xkb::keysyms::KEY_End => {
                                 term.copy_mode_goto_line_end();
                             }
+                            xkbcommon::xkb::keysyms::KEY_percent if !ctrl && !raw.mods_alt && !raw.mods_super => {
+                                term.copy_mode_matching_bracket();
+                            }
                             // w: Word forward
                             xkbcommon::xkb::keysyms::KEY_w => {
                                 term.copy_mode_word_forward();
