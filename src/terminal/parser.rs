@@ -249,13 +249,18 @@ impl<'a> Perform for Performer<'a> {
                 self.grid
                     .move_cursor_to(param_or_default(param0, 1), self.grid.cursor_col + 1);
             }
-            ('J', [] | [b'?']) => {
-                // ED / DECSED - Erase in Display (no protected cells, so
-                // the selective form erases the same)
+            ('q', [b'"']) => match param0 {
+                1 => self.grid.set_attr(CellAttrs::PROTECTED),
+                0 | 2 => self.grid.clear_attr(CellAttrs::PROTECTED),
+                _ => {}
+            },
+            ('J', [b'?']) => self.grid.selective_erase(param0, true),
+            ('K', [b'?']) => self.grid.selective_erase(param0, false),
+            ('J', []) => {
                 self.grid.erase_in_display(param0);
             }
-            ('K', [] | [b'?']) => {
-                // EL / DECSEL - Erase in Line
+            ('K', []) => {
+                // EL - Erase in Line
                 self.grid.erase_in_line(param0);
             }
             // === Line/Character Operations ===
@@ -331,6 +336,9 @@ impl<'a> Perform for Performer<'a> {
                     }
                     _ => {}
                 }
+            }
+            ('n', [b'?']) if param0 == 996 => {
+                self.pty_response.extend_from_slice(self.grid.theme_report());
             }
             ('n', [b'?']) if param0 == 6 => {
                 // DECXCPR - Extended cursor position report: CSI ? row ; col ; page R
@@ -963,6 +971,15 @@ impl<'a> Performer<'a> {
                 // Wraps pasted text with CSI 200~ and CSI 201~
                 self.grid.modes.bracketed_paste = enable;
             }
+            45 => self.grid.modes.reverse_wrap = enable,
+            2031 => self.grid.modes.theme_updates = enable,
+            2048 => {
+                if enable && !self.grid.modes.size_updates {
+                    self.pty_response.extend_from_slice(
+                        self.grid.size_report(self.cell_width, self.cell_height).as_bytes());
+                }
+                self.grid.modes.size_updates = enable;
+            }
             2026 => {
                 // Synchronized Update Mode (iTerm2/Kitty extension)
                 // Defers rendering until mode is disabled, reducing flicker
@@ -1254,6 +1271,7 @@ impl<'a> Performer<'a> {
 
     /// Set (or with None reset) dynamic color 10, 11 or 12
     fn set_dynamic_color(&mut self, slot: u8, rgb: Option<(u8, u8, u8)>) {
+        let before = self.grid.theme_report();
         let color = match slot {
             10 => &mut self.grid.colors.fg,
             11 => &mut self.grid.colors.bg,
@@ -1262,6 +1280,9 @@ impl<'a> Performer<'a> {
         };
         if *color != rgb {
             *color = rgb;
+            if self.grid.modes.theme_updates && before != self.grid.theme_report() {
+                self.pty_response.extend_from_slice(self.grid.theme_report());
+            }
             self.grid.palette_changed = true;
             self.grid.output_changed = true;
             self.grid.mark_all_dirty();
@@ -1617,6 +1638,7 @@ impl<'a> Performer<'a> {
                 let (top, bottom) = self.grid.scroll_region_1based();
                 Some(format!("\x1bP1$r{};{}r\x1b\\", top, bottom))
             }
+            "\"q" => Some(format!("\x1bP1$r{}\"q\x1b\\", if self.grid.protected() { 1 } else { 2 })),
             // DECSCUSR (cursor style)
             " q" => {
                 let style_code = match (self.grid.cursor.style, self.grid.cursor.blink) {

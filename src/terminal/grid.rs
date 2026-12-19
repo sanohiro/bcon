@@ -521,6 +521,7 @@ bitflags! {
         const HIDDEN    = 0b0000_0100_0000;
         const STRIKE    = 0b0000_1000_0000;
         const OVERLINE  = 0b0001_0000_0000;  // Overline (CSI 53 m)
+        const PROTECTED = 1 << 11; // DECSCA, independent of SGR
         const IS_EMOJI  = 0b0010_0000_0000;  // Contains emoji (cached for rendering)
         /// Blank padding before a wide character that wrapped to the next
         /// row. It is not text: reflow drops it.
@@ -1137,6 +1138,9 @@ pub struct TerminalModes {
     pub send_focus_events: bool,
     /// Synchronized Update mode (?2026)
     pub synchronized_update: bool,
+    pub reverse_wrap: bool,
+    pub theme_updates: bool,
+    pub size_updates: bool,
     /// Origin mode (DECOM, ?6) - cursor addressing relative to scroll region
     pub origin_mode: bool,
     /// Insert/Replace mode (IRM, CSI 4 h/l)
@@ -1553,6 +1557,21 @@ impl Grid {
             }
         }
         found
+    }
+
+    /// Classify the pane background, ignoring transient reverse video.
+    pub fn theme_report(&self) -> &'static [u8] {
+        let (r, g, b) = self.colors.bg.unwrap_or(self.default_colors.bg);
+        if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 >= 128000 {
+            b"\x1b[?997;2n"
+        } else {
+            b"\x1b[?997;1n"
+        }
+    }
+
+    pub fn size_report(&self, width: u32, height: u32) -> String {
+        format!("\x1b[48;{};{};{};{}t", self.rows, self.cols,
+            self.rows * height as usize, self.cols * width as usize)
     }
 
     /// Resolve this pane's default cell colors for both clearing and drawing.
@@ -2087,11 +2106,39 @@ impl Grid {
             let base = text.chars().next()?;
             let widen = match ch {
                 '\u{FE0F}' => has_emoji_variation(base),
+                '\u{20E3}' => matches!(base, '0'..='9' | '#' | '*'),
                 '\u{1F3FB}'..='\u{1F3FF}' => is_emoji(base),
                 _ => false,
             };
             append_scalar(text, ch);
             Some((widen || is_emoji_presentation(ch as u32), widen))
+        }
+
+        // A presentation selector can arrive in a later PTY read. Move
+        // the complete styled grapheme, not just its last scalar.
+        if row == self.cursor_row && self.cols >= 2 && col + 1 == self.cols
+            && self.modes.auto_wrap && (row == self.scroll_bottom || row + 1 < self.rows)
+            && matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}')
+            && self.cell(row, col).width == 1
+        {
+            let mut head = self.cell(row, col).clone();
+            if let Some((_, true)) = extend(&mut head.grapheme, ch) {
+                *self.cell_mut(row, col) = Cell::wide_spacer();
+                self.mark_edited(row);
+                self.soft_wrap();
+                let dest = self.cursor_row;
+                self.clear_wide_char_at(dest, 0);
+                self.clear_wide_char_at(dest, 1);
+                head.attrs.insert(CellAttrs::IS_EMOJI);
+                head.width = 2;
+                *self.cell_mut(dest, 1) = Cell {
+                    width: 0, grapheme: SmolStr::default(), ..head.clone()
+                };
+                *self.cell_mut(dest, 0) = head;
+                self.cursor_col = 2;
+                self.mark_edited(dest);
+                return true;
+            }
         }
 
         // Only the last span can grow without disturbing another rich cell.
@@ -2338,43 +2385,25 @@ impl Grid {
             return;
         }
 
-        // Variation Selector-16 (emoji style) combines with previous cell
-        if ch == '\u{FE0F}' {
+        if matches!(ch, '\u{FE0F}' | '\u{20E3}') {
+            if ch == '\u{20E3}' { self.zwj_cursor = None; }
             self.combine_grapheme(ch);
             return;
         }
 
-        // Combining Enclosing Keycap: combines with previous cell to form keycap emoji
-        // Keycap sequence: digit/# + VS16 + U+20E3
-        if ch == '\u{20E3}' {
-            self.zwj_cursor = None;
-            if !self.combine_grapheme(ch) { return; }
-            // Force IS_EMOJI on the combined cell and widen to 2 cells
-            let Some((row, col)) = self.previous_cell() else {
-                return;
-            };
-            let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
-            let cols = self.cols;
-            let cell = self.cell_mut(row, col);
-            cell.attrs.insert(CellAttrs::IS_EMOJI);
-            if cell.width == 1 && col + 1 < cols {
-                cell.width = 2;
-                let fg = cell.fg;
-                let bg = cell.bg;
-                let attrs = cell.attrs;
-                let underline_style = cell.underline_style;
-                let underline_color = cell.underline_color;
-                let hyperlink = cell.hyperlink.clone();
-                self.clear_wide_char_at(row, col + 1);
-                static EMPTY: SmolStr = SmolStr::new_inline("");
-                *self.cell_mut(row, col + 1) = Cell {
-                    grapheme: EMPTY.clone(),
-                    fg, bg, attrs, width: 0, hyperlink, underline_style, underline_color,
-                };
-                // Advance cursor past the widened cell
-                self.cursor_col = (col + 2).min(self.cols);
+        if ch == '\u{FE0E}' {
+            let Some((row, col)) = self.previous_cell() else { return };
+            let col = if col > 0 && self.cell(row, col).width == 0 { col - 1 } else { col };
+            let head = self.cell(row, col);
+            let narrow = row == self.cursor_row && head.width == 2 && head.grapheme.chars().count() == 1
+                && has_emoji_variation(head.ch()) && self.cursor_col == col + 2;
+            if self.combine_grapheme(ch) && narrow {
+                let head = self.cell_mut(row, col);
+                head.width = 1;
+                head.attrs.remove(CellAttrs::IS_EMOJI);
+                *self.cell_mut(row, col + 1) = self.blank_cell();
+                self.cursor_col -= 1;
             }
-            self.mark_edited(row);
             return;
         }
 
@@ -2602,6 +2631,42 @@ impl Grid {
         }
         self.pen.bg == Color::Default && line.can_append(start)
             && line.ascii[start..end].iter().all(|&b| b == b' ')
+    }
+
+    pub fn protected(&self) -> bool {
+        self.pen.attrs.contains(CellAttrs::PROTECTED)
+    }
+
+    /// DECSEL and DECSED operate on whole characters, including both halves
+    /// of a wide cell when the cursor bisects it.
+    pub fn selective_erase(&mut self, mode: u16, display: bool) {
+        if mode > 2 { return; }
+        self.cancel_pending_wrap();
+        let first = if display && mode != 0 { 0 } else { self.cursor_row };
+        let last = if display && mode != 1 { self.rows - 1 } else { self.cursor_row };
+        let blank = self.blank_cell();
+        for row in first..=last {
+            let mut start = if mode == 0 && row == first { self.cursor_col } else { 0 };
+            let mut end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
+            if self.already_blank(row, start, end) { continue; }
+            if start > 0 && self.cell(row, start).width == 0 { start -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            while start < end {
+                if self.cell(row, start).attrs.contains(CellAttrs::PROTECTED) {
+                    start += 1;
+                    continue;
+                }
+                self.output_changed = true;
+                let left = start;
+                while start < end && !self.cell(row, start).attrs.contains(CellAttrs::PROTECTED) {
+                    *self.cell_mut(row, start) = blank.clone();
+                    start += 1;
+                }
+                if start == self.cols { self.wrapped_lines[row] = false; }
+                self.remove_images_at_cell(row, left, start - left);
+                self.mark_edited(row);
+            }
+        }
     }
 
     /// Erase display (CSI J)
@@ -3047,6 +3112,7 @@ impl Grid {
 
     /// Tab (HT) - move to next tab stop
     pub fn tab(&mut self) {
+        if self.cursor_col >= self.cols - 1 { return; }
         // Search for next tab stop from current position
         for col in (self.cursor_col + 1)..self.cols {
             if self.tab_stops[col] {
@@ -3147,6 +3213,12 @@ impl Grid {
         self.cancel_pending_wrap();
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
+        } else if self.modes.reverse_wrap && self.modes.auto_wrap
+            && self.cursor_row > self.scroll_top && self.cursor_row <= self.scroll_bottom
+            && self.wrapped_lines[self.cursor_row - 1]
+        {
+            self.cursor_row -= 1;
+            self.cursor_col = self.cols - 1;
         }
     }
 
@@ -3154,7 +3226,9 @@ impl Grid {
 
     /// SGR reset
     pub fn reset_attrs(&mut self) {
+        let protection = self.pen.attrs & CellAttrs::PROTECTED;
         self.pen = Pen::default();
+        self.pen.attrs = protection;
     }
 
     /// Set foreground color
@@ -3415,7 +3489,7 @@ impl Grid {
     pub fn restore_cursor(&mut self) {
         if let Some((row, col)) = self.saved_cursor {
             self.cursor_row = row.min(self.rows - 1);
-            self.cursor_col = col.min(self.cols - 1);
+            self.cursor_col = if col == self.cols && self.modes.auto_wrap { col } else { col.min(self.cols - 1) };
         }
     }
 
@@ -3471,6 +3545,9 @@ impl Grid {
         // Reset pen (SGR)
         self.pen = Pen::default();
         // Reset modes
+        self.modes.reverse_wrap = false;
+        self.modes.theme_updates = false;
+        self.modes.size_updates = false;
         self.modes.insert_mode = false;
         self.modes.origin_mode = false;
         self.modes.auto_wrap = true;
@@ -3571,6 +3648,9 @@ impl Grid {
             1016 => Some(self.modes.mouse_sgr_pixels),
             1049 => Some(self.alternate_screen.is_some()),
             2004 => Some(self.modes.bracketed_paste),
+            45 => Some(self.modes.reverse_wrap),
+            2031 => Some(self.modes.theme_updates),
+            2048 => Some(self.modes.size_updates),
             2026 => Some(self.modes.synchronized_update),
             80 => Some(self.modes.sixel_display_mode),
             12 => Some(self.cursor.blink),
@@ -3811,8 +3891,6 @@ impl Grid {
         self.saved_dec_cursor = self.inactive_alt_cursor.take();
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
-        self.cursor_row = 0;
-        self.cursor_col = 0;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.mark_all_dirty();

@@ -1146,7 +1146,7 @@ impl Terminal {
         self.cell_width = width;
         self.cell_height = height;
         self.grid.image_cell_size = Some((width, height));
-        self.resize(cols, rows);
+        self.apply_resize(cols, rows);
         self.grid.mark_all_dirty();
     }
 
@@ -1227,6 +1227,12 @@ impl Terminal {
 
     /// Resize terminal (when font size changes)
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        if (new_cols, new_rows) != (self.grid.cols(), self.grid.rows()) {
+            self.apply_resize(new_cols, new_rows);
+        }
+    }
+
+    fn apply_resize(&mut self, new_cols: usize, new_rows: usize) {
         info!(
             "Terminal resize: {}x{} -> {}x{}",
             self.grid.cols(),
@@ -1302,6 +1308,9 @@ impl Terminal {
         let size = Self::window_size(new_cols, new_rows, self.cell_width, self.cell_height);
         if let Err(e) = self.pty.resize_with_pixels(size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel) {
             log::warn!("PTY resize failed: {}", e);
+        }
+        if self.grid.modes.size_updates {
+            self.write_response(self.grid.size_report(self.cell_width, self.cell_height).as_bytes());
         }
     }
 
@@ -4752,7 +4761,9 @@ mod animation_tests {
         let mut term = Terminal::new(8, 4).unwrap();
         term.grid.output_changed = false;
         for bytes in [
-            b"\x1b[18t".as_slice(), b"\x1b[16t", b"\x1b[?u", b"\x1b[?25$p", b"\x1b[4$p",
+            b"\x1b[?996n".as_slice(), b"\x1b[?2031;2048h", b"\x1b[?2031;2048l",
+            b"\x1b[1\"q", b"\x1b[0\"q", b"\x1bP$q\"q\x1b\\",
+            b"\x1b[18t", b"\x1b[16t", b"\x1b[?u", b"\x1b[?25$p", b"\x1b[4$p",
             b"\x1b[>q", b"\x1b[=c", b"\x1b[?1;1S", b"\x1b[s", b"\x1b7",
             b"\x1bP$qm\x1b\\", b"\x1bP+q544e\x1b\\", b"\x1b_Ga=q,i=9,f=24,s=1,v=1;AQID\x1b\\",
             b"\x1b]10;?;?;?\x07", b"\x1b]4;1;?;2;?\x1b\\", b"\x1b[1;31m",
@@ -5443,22 +5454,6 @@ mod review_regression_tests {
     }
 
     #[test]
-    fn interrupted_graphics_resume_in_escape_state() {
-        for start in [b"\x1bPq~~".as_slice(), b"\x1b_Ga=T,s=1,v=1;AA"] {
-            let mut t = term(10, 5, start);
-            feed(&mut t, b"\x1b");
-            feed(&mut t, b"cOK");
-            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
-            assert!(t.images.images.is_empty());
-        }
-        for cancel in [0x18, 0x1a] {
-            let mut t = term(10, 5, b"\x1bP+q544e");
-            feed(&mut t, &[cancel]);
-            assert!(replies(&t).is_empty());
-        }
-    }
-
-    #[test]
     fn output_during_search_rechecks_only_the_affected_suffix() {
         let mut t = term(4, 80, b"hit\r\nhit");
         t.start_search();
@@ -5493,12 +5488,91 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn cursor_modes_preserve_pending_wrap_and_soft_boundaries() {
+        for op in ["\t", "\x1b[s\x1b[H\x1b[u"] {
+            let t = term(4, 3, format!("abcd{op}x").as_bytes());
+            assert_eq!(t.grid.cell(1, 0).ch(), 'x');
+        }
+        let mut t = term(4, 3, b"\x1b[2;3H\x1b[?1047h");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 2));
+        feed(&mut t, b"\x1b[H\x1b[?45habcdx\x08\x08");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 3));
+        feed(&mut t, b"\x1b[3;1H\x08");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 0));
+        feed(&mut t, b"\x1b[?45l\x1b[2;1H\x08");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn right_edge_presentation_changes_survive_split_reads() {
+        for (text, width) in [("❤️", 2), ("1️⃣", 2), ("⌚︎", 1)] {
+            let mut t = term(4, 2, b"abc");
+            for &b in text.as_bytes() { feed(&mut t, &[b]); }
+            feed(&mut t, b"x");
+            assert_eq!(t.grid.cell(1, width).ch(), 'x');
+            assert_eq!(t.range_text(0, 0, 0, 1, width+1), format!("abc{text}x"));
+            t.start_search();
+            t.append_search_text(text);
+            t.execute_search();
+            assert_eq!(t.search.as_ref().unwrap().matches.get(0), Some((1, 0, 1, width)));
+        }
+        let t = term(4, 2, "\x1b[2;4H❤️".as_bytes());
+        assert_eq!(t.grid.cell(1, 0).width, 2);
+        let t = term(4, 2, "\x1b[?7labc❤️".as_bytes());
+        assert_eq!(t.grid.cell(0, 3).width, 1);
+    }
+
+    #[test]
+    fn theme_and_size_subscriptions_are_independent() {
+        let mut t = term(8, 3, b"\x1b[?996n\x1b[?2031h\x1b[?2048h\x1b[?2048h");
+        assert_eq!(t.replies.take(), b"\x1b[?997;1n\x1b[48;3;8;48;64t");
+        feed(&mut t, b"\x1b]11;#ffffff\x07\x1b]11;#eeeeee\x07\x1b]111\x07");
+        assert_eq!(t.replies.take(), b"\x1b[?997;2n\x1b[?997;1n");
+        t.resize_with_cells(9, 4, 10, 20);
+        t.resize_with_cells(9, 4, 10, 20);
+        assert_eq!(t.replies.take(), b"\x1b[48;4;9;80;90t");
+        feed(&mut t, b"\x1b[?2031l\x1b[?2048l\x1b]11;#ffffff\x07");
+        t.resize(8, 4);
+        assert!(t.replies.take().is_empty());
+    }
+
+    #[test]
     fn copy_intersects_wide_cells_without_expanding_history() {
         let t = term(10, 2, "\x1b[31mABC\x1b[m日😀\r\nb\r\nc".as_bytes());
         assert_eq!(t.grid.scrollback_len(), 1);
         assert_eq!(t.range_text(0, 0, 4, 0, 6), "日😀");
         assert_eq!(t.range_text(0, 0, 0, 1, 1), "ABC日😀\nb");
         assert!(t.grid.history_is_compact(0));
+    }
+
+    #[test]
+    fn protected_text_survives_only_selective_erases() {
+        let mut t = term(8, 3, "a\x1b[1\"q\x1b[0m日b\x1b[2\"qc\r\nxyz".as_bytes());
+        feed(&mut t, b"\x1b[1;3H\x1b[?K");
+        assert_eq!(t.range_text(0, 0, 0, 0, 8), "a日b");
+        feed(&mut t, b"\x1b[?2J");
+        assert_eq!(t.range_text(0, 0, 0, 1, 8), " 日b\n");
+        t.resize(6, 3);
+        feed(&mut t, b"\x1b[?2J");
+        assert_eq!(t.range_text(0, 0, 0, 0, 6), " 日b");
+        feed(&mut t, b"\x1b[2J");
+        assert_eq!(t.range_text(0, 0, 0, 0, 6), "");
+    }
+
+    #[test]
+    fn interrupted_graphics_resume_in_escape_state() {
+        for start in [b"\x1bPq~~".as_slice(), b"\x1b_Ga=T,s=1,v=1;AA"] {
+            let mut t = term(10, 5, start);
+            feed(&mut t, b"\x1b");
+            feed(&mut t, b"cOK");
+            assert_eq!(t.grid.cell(0, 0).ch(), 'O');
+            assert!(t.images.images.is_empty());
+        }
+        for cancel in [0x18, 0x1a] {
+            let mut t = term(10, 5, b"\x1bP+q544e");
+            feed(&mut t, &[cancel]);
+            assert!(replies(&t).is_empty());
+        }
     }
 
     #[test]
