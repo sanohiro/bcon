@@ -2898,7 +2898,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).find(|pane| pane.id == id)
             });
             if let Some(old) = old {
-                pointer.cancel(&old.terminal);
+                pointer.focus_changed(&old.terminal);
             } else {
                 pointer = Default::default();
             }
@@ -4980,14 +4980,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         input::MouseEvent::Move { y, .. } if *y as f32 >= tab_bar_y => continue,
                         input::MouseEvent::Scroll { axis, notches, y, stream, .. } if *y as f32 >= tab_bar_y => {
-                            if *axis == input::ScrollAxis::Vertical {
-                                let steps = pointer.wheel(WheelTarget::TabBar, *stream).menu_steps(*notches);
-                                if steps != 0 {
-                                    let idx = tab_mgr.active_tab.saturating_add_signed(steps as isize)
-                                        .min(tab_mgr.tab_count() - 1);
-                                    needs_redraw |= tab_mgr.select_tab(idx);
-                                    continue 'main_loop;
-                                }
+                            let steps = pointer.tab_steps(*axis, *stream, *notches);
+                            if steps != 0 {
+                                let idx = tab_mgr.active_tab.saturating_add_signed(steps as isize)
+                                    .min(tab_mgr.tab_count() - 1);
+                                needs_redraw |= tab_mgr.select_tab(idx);
+                                continue 'main_loop;
                             }
                             continue;
                         }

@@ -489,6 +489,14 @@ sudo chvt 2""")
             for down in (True, False):
                 guest.pointer(x, h - 10, button, down)
             assert state()[0] == pids[expected], button
+        sh("cat >wheel.py", Path(__file__).with_name("seat_buttons.py").read_bytes())
+        sh("sudo python3 wheel.py tabs")
+        assert state()[0] == pids[-4], "horizontal fractions lost across tab switch"
+        for expected in (-3, -2):
+            for down in (True, False):
+                guest.pointer(x, h - 10, "wheel-down", down)
+            assert state()[0] == pids[expected]
+        print("PASS high-resolution horizontal scroll across tab focus changes", flush=True)
         assert not sh("cat events"), "tab strip input reached the PTY"
         guest.pointer(80, 100, "left")
         guest.pointer(x, h - 10)

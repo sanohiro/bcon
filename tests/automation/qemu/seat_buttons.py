@@ -47,6 +47,19 @@ if sys.argv[1:] == ["motion"]:
     os.close(fd)
     sys.exit()
 
+if sys.argv[1:] == ["tabs"]:
+    fd = mouse(6, (0, 1, 6, 12))
+    time.sleep(1.4)
+    # Two horizontal notches. The first report changes focus and leaves
+    # half a notch for the next report on the same strip.
+    for amount in (-180, -60):
+        for code, value in ((12, amount), (6, -1)):
+            os.write(fd, struct.pack("llHHi", 0, 0, 2, code, value))
+        os.write(fd, struct.pack("llHHi", 0, 0, 0, 0, 0))
+        time.sleep(.15)
+    os.close(fd)
+    sys.exit()
+
 if sys.argv[1:] == ["wheel"]:
     # REL_WHEEL_HI_RES reports 120 units per notch. The first mouse
     # disappears halfway through a notch. Only the second completes one.

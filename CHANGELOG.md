@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Scroll vertically over the tab bar to switch tabs, stopping at the first and last tabs.
+- Switch between recently focused panes in the current tab with the optional `toggle_last_pane` binding.
+- Scroll horizontally or vertically over the tab bar to switch tabs, stopping at the first and last tabs.
 - Navigate OSC 1337 SetMark cursor-line bookmarks using the existing previous and next prompt bindings.
 - Set and clear horizontal tab stops with CTC and restore eight-column spacing with DECST8C.
 - Recognize legacy synchronized output delimiters `DCS = 1 s ST` and `DCS = 2 s ST` alongside DEC mode 2026.

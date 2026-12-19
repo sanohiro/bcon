@@ -1,5 +1,5 @@
 //! Ownership of in-progress pointer interactions on the foreground VT.
-use super::MouseButton;
+use super::{MouseButton, ScrollAxis};
 use std::time::{Duration, Instant};
 use crate::terminal::CopyModeState;
 use crate::{
@@ -123,7 +123,7 @@ pub enum WheelTarget {
     Pane(PaneId),
     Notifications,
     UrlMenu,
-    TabBar,
+    TabBar(ScrollAxis),
 }
 
 #[derive(Default)]
@@ -148,6 +148,11 @@ impl PointerState {
     /// End only presses sent to the application. Interrupted local selections
     /// must not trigger a copy like a real left-button release would.
     pub fn cancel(&mut self, owner: &Terminal) {
+        self.wheel_target = None;
+        self.focus_changed(owner);
+    }
+
+    pub fn focus_changed(&mut self, owner: &Terminal) {
         let (col, row, pixels) = self.position;
         for button in self.held.drain(..) {
             let _ = owner.send_mouse_release(button as u8, col, row, pixels);
@@ -155,7 +160,23 @@ impl PointerState {
         self.drag = None;
         self.forced_local = 0;
         self.clicks = Clicks::default();
-        self.wheel_target = None;
+        // The tab strip remains the same scroll target across a tab switch.
+        if !matches!(self.wheel_target, Some((WheelTarget::TabBar(_), _))) {
+            self.wheel_target = None;
+        }
+    }
+
+    /// Lock one axis per gesture or wheel burst. Both axes can arrive in
+    /// the same report, with vertical dispatched first.
+    pub fn tab_steps(&mut self, axis: ScrollAxis, stream: u64, amount: f64) -> i32 {
+        if let Some((WheelTarget::TabBar(locked), id)) = self.wheel_target {
+            if id == stream && locked != axis { return 0; }
+        }
+        if amount == 0.0 {
+            self.wheel_target = None;
+            return 0;
+        }
+        self.wheel(WheelTarget::TabBar(axis), stream).menu_steps(amount)
     }
 
     /// Fractional notches belong to one device and one input target.
@@ -217,8 +238,22 @@ mod tests {
         assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.75, true), 0);
         assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.25, true), 1);
         assert_eq!(pointer.wheel(WheelTarget::Notifications, 2).steps(Vertical, 0.75, true), 0);
-        assert_eq!(pointer.wheel(WheelTarget::TabBar, 2).steps(Vertical, 0.75, true), 0);
+        assert_eq!(pointer.tab_steps(Vertical, 2, 0.75), 0);
         assert_eq!(pointer.wheel(WheelTarget::Pane(PaneId(2)), 2).steps(Vertical, 0.25, true), 0);
+    }
+
+    #[test]
+    fn tab_scroll_locks_one_axis_until_stop_or_new_burst() {
+        use ScrollAxis::{Horizontal, Vertical};
+        let mut pointer = PointerState::default();
+        assert_eq!(pointer.tab_steps(Vertical, 1, 1.5), 1);
+        assert_eq!(pointer.tab_steps(Horizontal, 1, -2.0), 0);
+        assert_eq!(pointer.tab_steps(Horizontal, 1, 0.0), 0);
+        assert_eq!(pointer.tab_steps(Vertical, 1, 0.5), 1);
+        assert_eq!(pointer.tab_steps(Vertical, 1, 0.0), 0);
+        assert_eq!(pointer.tab_steps(Horizontal, 1, -1.5), -1);
+        assert_eq!(pointer.tab_steps(Vertical, 2, -0.5), 0);
+        assert_eq!(pointer.tab_steps(Vertical, 2, 1.0), 1);
     }
 
     #[test]
