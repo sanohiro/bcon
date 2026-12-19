@@ -253,6 +253,46 @@ pub struct CandidateState {
     pub has_next: bool,
 }
 
+/// Only the visible part of an IME page. Indices stay relative to Fcitx's
+/// original page so labels and the selected candidate remain paired.
+pub struct CandidateWindow {
+    pub rows: std::ops::Range<usize>,
+    pub top: f32,
+    pub height: f32,
+    pub indicator: bool,
+}
+
+impl CandidateState {
+    pub const PADDING: f32 = 8.0;
+    pub const GAP: f32 = 4.0;
+
+    pub fn window(&self, anchor: f32, cell: f32, bottom: f32) -> Option<CandidateWindow> {
+        let count = self.candidates.len();
+        let step = cell + Self::GAP;
+        let base = 2.0 * Self::PADDING - Self::GAP;
+        let below = bottom - anchor - cell;
+        let above = anchor.min(bottom);
+        let paging = self.has_prev || self.has_next;
+        let full = base + step * count as f32 + if paging { cell } else { 0.0 };
+        let up = below < full && above > below;
+        let room = if up { above } else { below };
+        // With only one row of space the candidate takes priority over arrows.
+        let indicator = paging && room >= base + step + cell;
+        let fixed = base + if indicator { cell } else { 0.0 };
+        let visible = count.min(((room - fixed) / step) as usize);
+        if visible == 0 { return None; }
+        let selected = self.selected_index.max(0) as usize;
+        let first = selected.min(count - 1).saturating_sub(visible / 2).min(count - visible);
+        let height = fixed + step * visible as f32;
+        Some(CandidateWindow {
+            rows: first..first + visible,
+            height,
+            top: if up { above - height } else { anchor + cell },
+            indicator,
+        })
+    }
+}
+
 /// Preedit segment
 #[derive(PartialEq, Eq)]
 pub struct PreeditSegment {
@@ -360,6 +400,30 @@ impl PreeditState {
 #[cfg(test)]
 mod preedit_tests {
     use super::*;
+
+    #[test]
+    fn candidates_follow_the_selection_without_covering_composition() {
+        let mut state = CandidateState {
+            candidates: vec![Default::default(); 9], selected_index: 8,
+            has_prev: false, has_next: true, layout_hint: 0,
+        };
+        let normal = state.window(728., 20., 768.).unwrap();
+        assert_eq!(normal.rows, 0..9);
+        assert_eq!((normal.top, normal.height), (480., 248.));
+        for selected in 0..9 {
+            state.selected_index = selected;
+            let win = state.window(676., 88., 768.).unwrap();
+            assert!(win.rows.contains(&(selected as usize)));
+            assert!(win.indicator && win.top >= 0. && win.top + win.height <= 676.);
+        }
+        let small = state.window(8., 20., 64.).unwrap();
+        assert_eq!(small.rows, 8..9);
+        assert!(!small.indicator);
+        assert_eq!(small.top, 28.);
+        assert!(state.window(8., 20., 40.).is_none());
+        state.candidates.clear();
+        assert!(state.window(8., 20., 768.).is_none());
+    }
 
     #[test]
     fn repeated_preedit_keeps_the_same_overlay() {

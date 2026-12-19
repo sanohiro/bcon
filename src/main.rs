@@ -7793,10 +7793,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Candidate window rendering (3 passes: UI background -> candidate text) ===
         if let Some(ref cands) = candidate_state {
-            if !cands.candidates.is_empty() {
-                // Layout constants
-                let padding = 8.0_f32;
-                let item_gap = 4.0_f32;
+            if let Some(window) = cands.window(ime_top, cell_h, content_bottom) {
+                let padding = input::ime::CandidateState::PADDING;
+                let item_h = cell_h + input::ime::CandidateState::GAP;
                 let corner_radius = UI_CORNER_RADIUS;
                 let highlight_radius = UI_HIGHLIGHT_RADIUS;
 
@@ -7814,31 +7813,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     max_label_w = max_label_w.max(label_cols as f32 * cell_w);
                     max_text_w = max_text_w.max(text_cols as f32 * cell_w);
                 }
-                let label_text_gap = cell_w; // Gap between label and text
-                let win_w = padding * 2.0 + max_label_w + label_text_gap + max_text_w;
-                let item_h = cell_h + item_gap;
-                let num_cands = cands.candidates.len() as f32;
-                // Page indicator row height (if has_prev/has_next)
-                let indicator_h = if cands.has_prev || cands.has_next {
-                    cell_h
-                } else {
-                    0.0
-                };
-                let win_h = padding * 2.0 + num_cands * item_h - item_gap + indicator_h;
-
-                // Window position: directly below preedit (include margin)
-                let pe_col = preedit_start;
-                let mut win_x = ime_left + pe_col as f32 * cell_w;
-                let mut win_y = ime_top + cell_h;
-
-                // Screen edge overflow correction
-                if win_x + win_w > screen_w as f32 {
-                    win_x = (screen_w as f32 - win_w).max(0.0);
-                }
-                if win_y + win_h > content_bottom {
-                    // Display above
-                    win_y = (ime_top - win_h).max(0.0);
-                }
+                let label_text_gap = cell_w;
+                let win_w = (padding * 2.0 + max_label_w + label_text_gap + max_text_w)
+                    .min(screen_w as f32);
+                let win_x = (ime_left + preedit_start as f32 * cell_w).min(screen_w as f32 - win_w);
+                let win_y = window.top;
+                let win_h = window.height;
+                let rows = window.rows;
 
                 // Pass 2: UI background rendering (rounded rectangle)
                 ui_renderer.begin();
@@ -7856,10 +7837,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 );
 
                 // Selection highlight
-                if cands.selected_index >= 0
-                    && (cands.selected_index as usize) < cands.candidates.len()
-                {
-                    let sel_y = win_y + padding + cands.selected_index as f32 * item_h;
+                let selected = cands.selected_index as usize;
+                if rows.contains(&selected) {
+                    let sel_y = win_y + padding + (selected - rows.start) as f32 * item_h;
                     ui_renderer.push_rounded_rect(
                         win_x + padding * 0.5,
                         sel_y,
@@ -7880,9 +7860,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let win_bg = rgb(UI_CANDIDATE_BG);
                 let sel_bg = rgb(UI_CANDIDATE_SEL);
 
-                for (i, (label, text)) in cands.candidates.iter().enumerate() {
-                    let is_selected = i as i32 == cands.selected_index;
-                    let item_y = win_y + padding + i as f32 * item_h;
+                for i in rows.clone() {
+                    let (label, text) = &cands.candidates[i];
+                    let is_selected = i == selected;
+                    let item_y = win_y + padding + (i - rows.start) as f32 * item_h;
                     let baseline_y = (item_y + ascent).round();
 
                     // Background for LCD compositing
@@ -7918,6 +7899,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let mut x = label_x + max_label_w + label_text_gap;
                     for cluster in text.graphemes(true) {
                         let span = cluster.width() as f32 * cell_w;
+                        if x + span > win_x + win_w - padding { break; }
                         if !push_ime_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
                             for ch in cluster.nfc() {
                                 glyph_atlas.ensure_glyph(ch);
@@ -7931,8 +7913,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
 
                 // Page indicator
-                if cands.has_prev || cands.has_next {
-                    let ind_y = win_y + padding + num_cands * item_h;
+                if window.indicator {
+                    let ind_y = win_y + padding + rows.len() as f32 * item_h;
                     let baseline_y = (ind_y + ascent).round();
                     let indicator = match (cands.has_prev, cands.has_next) {
                         (true, true) => "< >",

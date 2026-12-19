@@ -976,6 +976,20 @@ class Guest:
             self.expect("bottom-candidates", lambda im: im.crop((700, 440, 1024, 728)).convert("L")
                         .point(lambda v: 255 if v > 20 else 0).histogram()[255] > 2500)
             self.keys("esc esc ctrl+spc")
+            before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
+            self.keys("ctrl+equal " * 28 + "ctrl+shift+f")
+            self.shell(f"timeout 20 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
+                       f"-gt {before}; do sleep .1; done'")
+            self.expect("large-search", lambda im: im.getpixel((900, 700))[2] > 40)
+            self.keys("ctrl+spc n i h o n g o spc spc")
+            def blue(im, y1, y2):
+                return sum(n for n, (r, g, b) in im.crop((0, y1, im.width, y2)).getcolors(1000000)
+                           if b > g + 30 and g > r + 20) > 30000
+            self.expect("large-first", lambda im: blue(im, 0, 300))
+            self.keys("down down down down down down down")
+            self.expect("large-last", lambda im: blue(im, 400, 660)
+                        and not blue(im, 670, 768) and im.getpixel((900, 700))[2] in range(45, 55))
+            self.keys("esc esc ctrl+spc esc ctrl+0")
             expected = ""
         elif name == "ime-flag":
             # Mozc offers national flags on the second page of the reading
