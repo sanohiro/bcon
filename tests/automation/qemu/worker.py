@@ -144,7 +144,9 @@ def run(case, *, check_removal=False):
     elif case == "word-search":
         display("cat cats scat cat2\r\n")
     elif case == "url-copy":
-        display("\033]8;;https://example.org/target\aLabel\033]8;;\a\r\nPaste > ")
+        display("\033]8;;https://example.org/target\aLabel\033]8;;\a\r\n"
+                + "".join(f"https://example.org/{i}\r\n" for i in range(2, 11))
+                + "Paste > \033[?1006h\033[?1003h")
     elif case == "clipboard":
         data = base64.b64encode("bcon-52".encode()).decode()
         display(f"\033]52;c;{data}\aPaste > ")
@@ -404,6 +406,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         raise ValueError(case)
     Path(case + ".ready").touch()
     Path(case + ".received").write_text(input())
+    if case == "url-copy":
+        display("\033[?1003l\033[?1006l")
     if case == "sized-text":
         display("\033]117\a\033]119\a")
     if case == "kitty" and check_removal:

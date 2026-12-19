@@ -833,8 +833,15 @@ class Guest:
             self.expect("url-menu", lambda im: has_color(im, (15, 20, 31), 3000))
             self.key("esc")
             self.words("url-cancel", "Label")
-            self.keys("ctrl+shift+g 1 ctrl+shift+v")
-            expected = "https://example.org/target"
+            self.keys("ctrl+shift+g left 1 ctrl+shift+v")
+            self.expect("url-first-copy", lambda im: not has_color(im, (15, 20, 31), 3000))
+            self.key("ctrl", "shift", "g")
+            self.expect("url-reopen", lambda im: has_color(im, (15, 20, 31), 3000))
+            for down in (True, False):
+                self.pointer(450, 400, "wheel-down", down)
+            self.expect("url-last", lambda im: im.getpixel((400, 30)) == (15, 20, 31) and im.getpixel((400, 70)) != (15, 20, 31))
+            self.keys("right 1 ctrl+shift+v")
+            expected = "https://example.org/targethttps://example.org/10"
         elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)

@@ -122,6 +122,7 @@ impl Drag {
 pub enum WheelTarget {
     Pane(PaneId),
     Notifications,
+    UrlMenu,
     TabBar,
 }
 

@@ -62,7 +62,7 @@ When a watched file changes, a brief notice reports success, warnings or failure
 
 Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
 
-Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left or Right to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched.
+Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left, Right or the scroll wheel to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched.
 
 Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it.
 

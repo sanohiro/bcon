@@ -2689,7 +2689,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut mouse_hidden = false;
     let mut pointer_present = false;
     let mut url_menu: Option<(pane::PaneId, Vec<String>, usize)> = None;
-    let url_page = |height: u32, cell_h: f32| ((height as f32 / cell_h) as usize).saturating_sub(2).clamp(1, 9);
     // Notification panel state
     let mut notification_panel_open = false;
     let mut notification_panel_scroll: usize = 0;
@@ -3786,6 +3785,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Use the same post-modeset bounds for overlay drawing and input.
         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         let content_bottom = if tab_bar_visible { tab_bar_y.max(0.0) } else { screen_h as f32 };
+        let url_page = ((content_bottom / cell_h) as usize).saturating_sub(1).clamp(1, 9);
+        if let Some((_, _, offset)) = &mut url_menu {
+            // Keep the previously first link visible after a display change.
+            *offset -= *offset % url_page;
+        }
+        let turn_page = |offset: &mut usize, len: usize, steps: isize| {
+            let last = len.saturating_sub(1) / url_page;
+            let next = (*offset / url_page).saturating_add_signed(steps).min(last) * url_page;
+            let changed = *offset != next;
+            *offset = next;
+            changed
+        };
         let panel_header = cell_h + 16.0;
         let panel_footer = cell_h + 8.0;
         let panel_item = cell_h * 2.0 + 4.0;
@@ -3887,8 +3898,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Action::Safe => Request::Safe,
                 });
             }
-            if notification_panel_open {
-                // A gesture begun over the panel must not finish in a terminal.
+            if notification_panel_open || url_menu.is_some() {
+                // A gesture begun over a modal overlay must not finish in a terminal.
                 evdev_kb.cancel_gesture();
                 pending_input.retain(|event| !matches!(event,
                     input::evdev::InputEvent::Mouse(input::MouseEvent::Gesture(..))));
@@ -4162,7 +4173,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
                     }
                     if let Some((owner, urls, offset)) = &mut url_menu {
-                        let url_page = url_page(screen_h, cell_h);
                         if *owner != current_active_pid {
                             url_menu = None;
                         } else {
@@ -4171,17 +4181,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             use xkbcommon::xkb::keysyms as key;
                             match raw.keysym {
-                                key::KEY_Right | key::KEY_Page_Down if *offset + url_page < urls.len() => *offset += url_page,
-                                key::KEY_Left | key::KEY_Page_Up => *offset = offset.saturating_sub(url_page),
+                                key::KEY_Right | key::KEY_Page_Down => needs_redraw |= turn_page(offset, urls.len(), 1),
+                                key::KEY_Left | key::KEY_Page_Up => needs_redraw |= turn_page(offset, urls.len(), -1),
                                 key => {
                                     let n = key.wrapping_sub(key::KEY_1) as usize;
                                     if n < url_page {
                                         if let Some(url) = urls.get(*offset + n) { term.copy_url_to_clipboard(url); }
                                     }
                                     url_menu = None;
+                                    needs_redraw = true;
                                 }
                             }
-                            needs_redraw = true;
                             continue;
                         }
                     }
@@ -4245,6 +4255,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let urls = term.visible_urls();
                         if !urls.is_empty() {
+                            pointer.cancel(term);
+                            evdev_kb.cancel_gesture();
                             url_menu = Some((current_active_pid, urls, 0));
                             needs_redraw = true;
                         }
@@ -4865,8 +4877,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = false;
                     (mouse_x, mouse_y) = (x, y);
                 }
-                if matches!(mouse, input::MouseEvent::ButtonPress { .. }) && url_menu.take().is_some() {
-                    needs_redraw = true;
+                // Keep motion, wheel reports and gestures out of the application
+                // while the URL picker owns input. A click still dismisses it.
+                if let Some((_, urls, offset)) = &mut url_menu {
+                    match mouse {
+                        input::MouseEvent::ButtonPress { .. } => {
+                            url_menu = None;
+                            needs_redraw = true;
+                        }
+                        input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, stream, .. } => {
+                            let steps = pointer.wheel(WheelTarget::UrlMenu, *stream)
+                                .steps(input::ScrollAxis::Vertical, *notches, true);
+                            needs_redraw |= turn_page(offset, urls.len(), steps as isize);
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 // Notification panel mouse handling (modal)
@@ -8765,7 +8790,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         if let Some((_, urls, offset)) = &url_menu {
             let bg = [0.06, 0.08, 0.12, 1.0];
-            let url_page = url_page(screen_h, cell_h);
             let lines = urls.iter().skip(*offset).take(url_page);
             text_renderer.begin();
             text_renderer.push_rect(0.0, 0.0, screen_w as f32, (lines.len() + 1) as f32 * cell_h, bg, &glyph_atlas);
