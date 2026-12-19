@@ -45,6 +45,18 @@ fn ghost_history_cost() {
             times.sort();
             let hits = &t.search.as_ref().unwrap().matches;
             eprintln!("{kind} {query} {:?} {} {}", times[2], hits.len(), hits.allocated_bytes());
+            let expected = hits.len();
+            let mut slices = Vec::new();
+            let start = std::time::Instant::now();
+            t.submit_search();
+            slices.push(start.elapsed());
+            while t.search_pending() {
+                let start = std::time::Instant::now();
+                t.advance_search();
+                slices.push(start.elapsed());
+            }
+            assert_eq!(t.search.as_ref().unwrap().matches.len(), expected);
+            eprintln!("{kind} {query} slices {} longest {:?}", slices.len(), slices.iter().max().unwrap());
             t.end_search();
         }
         let searched = t.grid.dense_history();
@@ -52,6 +64,7 @@ fn ghost_history_cost() {
         let text = t.range_text(0, 0, 0, history - 1, 100);
         eprintln!("{kind} {history} copied {} {:?} {before:?} {searched:?} {:?}", text.len(),
             start.elapsed(), t.grid.dense_history());
+        assert_eq!(t.grid.dense_history(), before);
     }
 }
 """
