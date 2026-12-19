@@ -1626,6 +1626,26 @@ fn edit_needs_an_unbroken_history_covering_the_back_buffer() {
     assert!(!reuse);
 }
 
+/// Return whether navigation changed the highlighted item.
+fn move_in_list(index: &mut usize, count: usize, steps: isize) -> bool {
+    let next = index.saturating_add_signed(steps).min(count.saturating_sub(1));
+    let changed = next != *index;
+    *index = next;
+    changed
+}
+
+#[test]
+fn list_endpoints_do_not_request_a_frame() {
+    let mut row = 0;
+    assert!(!move_in_list(&mut row, 0, 1));
+    assert!(!move_in_list(&mut row, 3, -1));
+    assert!(move_in_list(&mut row, 3, 10));
+    assert_eq!(row, 2);
+    assert!(!move_in_list(&mut row, 3, 1));
+    assert!(move_in_list(&mut row, 3, -10));
+    assert_eq!(row, 0);
+}
+
 fn main() -> Result<()> {
     let mut startup = latency::Startup::new();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).format_timestamp_millis().init();
@@ -3791,10 +3811,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             *offset -= *offset % url_page;
         }
         let turn_page = |offset: &mut usize, len: usize, steps: isize| {
-            let last = len.saturating_sub(1) / url_page;
-            let next = (*offset / url_page).saturating_add_signed(steps).min(last) * url_page;
-            let changed = *offset != next;
-            *offset = next;
+            let mut page = *offset / url_page;
+            let changed = move_in_list(&mut page, len.div_ceil(url_page), steps);
+            *offset = page * url_page;
             changed
         };
         let panel_header = cell_h + 16.0;
@@ -4335,6 +4354,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Notification panel key handling (modal)
                     // Recognized keys are consumed; unrecognized keys close the panel and fall through
                     if notification_panel_open {
+                        use xkbcommon::xkb::keysyms as key;
+                        let page = panel_rows.max(1) as isize;
+                        let steps = match raw.keysym {
+                            key::KEY_Down => 1,
+                            key::KEY_Up => -1,
+                            key::KEY_Page_Down => page,
+                            key::KEY_Page_Up => -page,
+                            _ => 0,
+                        };
+                        if steps != 0 {
+                            needs_redraw |= move_in_list(&mut notification_panel_scroll, panel_targets.len(), steps);
+                            continue;
+                        }
                         let consumed = match raw.keysym {
                             xkbcommon::xkb::keysyms::KEY_Escape => {
                                 notification_panel_open = false;
@@ -4352,30 +4384,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     needs_redraw = true;
                                     continue 'main_loop;
                                 }
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_Down => {
-                                let max_scroll = panel_targets.len().saturating_sub(1);
-                                if notification_panel_scroll < max_scroll {
-                                    notification_panel_scroll += 1;
-                                }
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_Up => {
-                                notification_panel_scroll = notification_panel_scroll.saturating_sub(1);
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_Page_Down => {
-                                let page = panel_rows.max(1);
-                                let max_scroll = panel_targets.len().saturating_sub(1);
-                                notification_panel_scroll =
-                                    (notification_panel_scroll + page).min(max_scroll);
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_Page_Up => {
-                                let page = panel_rows.max(1);
-                                notification_panel_scroll =
-                                    notification_panel_scroll.saturating_sub(page);
                                 true
                             }
                             xkbcommon::xkb::keysyms::KEY_c => {
@@ -4886,8 +4894,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             needs_redraw = true;
                         }
                         input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, stream, .. } => {
-                            let steps = pointer.wheel(WheelTarget::UrlMenu, *stream)
-                                .steps(input::ScrollAxis::Vertical, *notches, true);
+                            let steps = pointer.wheel(WheelTarget::UrlMenu, *stream).menu_steps(*notches);
                             needs_redraw |= turn_page(offset, urls.len(), steps as isize);
                         }
                         _ => {}
@@ -4921,14 +4928,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             continue;
                         }
                         input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, x, stream, .. } => {
-                            let steps = pointer.wheel(WheelTarget::Notifications, *stream)
-                                .steps(input::ScrollAxis::Vertical, *notches, true);
+                            let steps = pointer.wheel(WheelTarget::Notifications, *stream).menu_steps(*notches);
                             if *notches == 0.0 { continue; }
                             if (*x as f32) >= panel_x {
-                                let max_scroll = panel_targets.len().saturating_sub(1);
-                                let next = notification_panel_scroll.saturating_add_signed(steps as isize).min(max_scroll);
-                                needs_redraw |= next != notification_panel_scroll;
-                                notification_panel_scroll = next;
+                                needs_redraw |= move_in_list(&mut notification_panel_scroll, panel_targets.len(), steps as isize);
                             } else {
                                 // Scroll outside panel: close panel
                                 notification_panel_open = false;
@@ -4960,7 +4963,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             && pointer.drag.is_none() && pointer.held.is_empty() => continue,
                         input::MouseEvent::Scroll { axis, notches, y, stream, .. } if *y as f32 >= tab_bar_y => {
                             if *axis == input::ScrollAxis::Vertical && pointer.drag.is_none() && pointer.held.is_empty() {
-                                let steps = pointer.wheel(WheelTarget::TabBar, *stream).steps(*axis, *notches, true);
+                                let steps = pointer.wheel(WheelTarget::TabBar, *stream).menu_steps(*notches);
                                 if steps != 0 {
                                     let idx = tab_mgr.active_tab.saturating_add_signed(steps as isize)
                                         .min(tab_mgr.tab_count() - 1);

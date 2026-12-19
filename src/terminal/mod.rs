@@ -1005,6 +1005,15 @@ impl WheelRemainder {
         steps
     }
 
+    /// A partial step in the old direction must not eat a complete step
+    /// back in a discrete list. PTY and scrollback deltas stay additive.
+    pub fn menu_steps(&mut self, amount: f64) -> i32 {
+        if self.vertical.is_sign_negative() != amount.is_sign_negative() {
+            self.vertical = 0.0;
+        }
+        self.steps(crate::input::ScrollAxis::Vertical, amount, true)
+    }
+
     pub fn steps(&mut self, axis: crate::input::ScrollAxis, amount: f64, tracking: bool) -> i32 {
         use crate::input::ScrollAxis;
         if self.tracking != tracking {
@@ -4513,6 +4522,23 @@ mod wheel_tests {
                 }
                 assert_eq!(wheel.steps(Vertical, delta, true), direction);
             }
+        }
+    }
+
+    #[test]
+    fn reversing_menu_scroll_starts_a_fresh_step_without_changing_pty_motion() {
+        for sign in [-1., 1.] {
+            let mut wheel = WheelRemainder::default();
+            assert_eq!(wheel.menu_steps(sign * 0.75), 0);
+            assert_eq!(wheel.menu_steps(-sign * 0.5), 0);
+            assert_eq!(wheel.menu_steps(-sign * 0.5), -sign as i32);
+            assert_eq!(wheel.menu_steps(sign * 0.75), 0);
+            assert_eq!(wheel.menu_steps(0.), 0);
+            assert_eq!(wheel.menu_steps(sign * 0.25), 0);
+            let mut app = WheelRemainder::default();
+            assert_eq!(app.steps(Vertical, sign * 0.75, true), 0);
+            assert_eq!(app.steps(Vertical, -sign, true), 0);
+            assert_eq!(app.steps(Vertical, -sign * 0.75, true), -sign as i32);
         }
     }
 
