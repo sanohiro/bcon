@@ -32,7 +32,7 @@ Super を追加するとアプリに渡せます。たとえば `Ctrl+0` はフ�
 | ペインリサイズ | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | アクティブペインのリサイズ |
 | ペインズーム | `Ctrl+Shift+Z` | 同左 | 同左 | ペインズーム切替 |
 | 新規タブ | `Ctrl+Shift+T` | 同左 | 同左 | 新しいタブを開く |
-| タブ閉じる | `Ctrl+Shift+Q` | 同左 | 同左 | アクティブタブを閉じる |
+| タブ閉じる | `Ctrl+Shift+Q` | 同左 | 同左 | アクティブタブを閉じ、残っている中で最後に使ったタブに戻る |
 | 次のタブ | `Ctrl+PageDown` | 同左 | 同左 | 次のタブに切替 |
 | 前のタブ | `Ctrl+PageUp` | 同左 | 同左 | 前のタブに切替 |
 

@@ -33,7 +33,7 @@ start a different configured shortcut.
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
-| Close Tab | `Ctrl+Shift+Q` | same | same | Close active tab |
+| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab |
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
 

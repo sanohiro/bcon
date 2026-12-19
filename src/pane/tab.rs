@@ -13,6 +13,7 @@ pub struct Tab {
     pub layout: layout::Layout,
     pub panes: HashMap<PaneId, Pane>,
     pub active_pane: PaneId,
+    last_left: u64,
     focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
 }
@@ -28,6 +29,7 @@ impl Tab {
             layout: layout::Layout { tiles: vec![(pane_id, rect)], dividers: Vec::new() },
             panes,
             active_pane: pane_id,
+            last_left: 0,
             focus_serial: 0,
             zoomed_pane: None,
         }
@@ -220,7 +222,7 @@ impl Tab {
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
-    last_tab: Option<usize>,
+    tab_serial: u64,
     next_pane_id: u32,
     pty_peers: Vec<(usize, PaneId)>,
     next_pty_peer: usize,
@@ -234,7 +236,7 @@ impl TabManager {
         Self {
             tabs: vec![tab],
             active_tab: 0,
-            last_tab: None,
+            tab_serial: 0,
             next_pane_id: 1,
             pty_peers: Vec::new(),
             next_pty_peer: 0,
@@ -288,7 +290,8 @@ impl TabManager {
     /// swipe or repeated selection must leave its damage state alone.
     pub fn select_tab(&mut self, index: usize) -> bool {
         if index >= self.tabs.len() || index == self.active_tab { return false; }
-        self.last_tab = Some(self.active_tab);
+        self.tab_serial += 1;
+        self.tabs[self.active_tab].last_left = self.tab_serial;
         self.active_tab = index;
         for pane in self.active_tab_mut().panes.values_mut() {
             pane.terminal.mark_all_dirty();
@@ -297,19 +300,24 @@ impl TabManager {
     }
 
     pub fn toggle_last_tab(&mut self) -> bool {
-        let Some(last) = self.last_tab else { return false };
+        // This shortcut targets a specific tab. Never substitute an older
+        // tab if the immediate predecessor has already closed.
+        if self.tab_serial == 0 { return false; }
+        let Some(last) = self.tabs.iter().position(|tab| tab.last_left == self.tab_serial) else { return false };
         self.select_tab(last)
     }
 
     fn remove_tab(&mut self, index: usize) {
         self.tabs.remove(index);
-        self.last_tab = self.last_tab.and_then(|last| {
-            if last == index { None } else { Some(last - usize::from(last > index)) }
-        });
-        if index < self.active_tab || self.active_tab >= self.tabs.len() {
-            self.active_tab = self.active_tab.saturating_sub(1);
+        if index == self.active_tab {
+            // Selection order belongs to each surviving tab, independent of
+            // strip indices and the order in which finished PTYs are reaped.
+            self.active_tab = self.tabs.iter().enumerate()
+                .max_by_key(|(_, tab)| tab.last_left)
+                .map_or(0, |(i, _)| i);
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
         }
-        if self.last_tab == Some(self.active_tab) { self.last_tab = None; }
     }
 
     /// Close the active pane. Returns false if it was the last pane in the last tab.
@@ -765,6 +773,28 @@ mod navigation_tests {
         tabs.remove_tab(0);
         assert!(!tabs.toggle_last_tab());
         assert_eq!(tabs.active_pane_id(), third);
+    }
+
+    #[test]
+    fn close_follows_surviving_tab_history_but_toggle_never_substitutes() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        assert!(tabs.select_tab(0));
+        tabs.remove_tab(3);
+        assert!(!tabs.toggle_last_tab());
+        assert!(tabs.close_active_tab());
+        assert_eq!(tabs.active_pane_id(), third);
+        assert!(tabs.close_active_pane(area));
+        assert_eq!(tabs.active_pane_id(), second);
+        tabs.remove_tab(0);
+        let first = tabs.new_tab(terminal(), area);
+        assert!(!tabs.toggle_last_tab());
+        tabs.new_tab(terminal(), area);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), first);
     }
 
     #[test]

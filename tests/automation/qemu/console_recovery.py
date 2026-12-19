@@ -462,6 +462,14 @@ sudo chvt 2""")
         reports = sh("cat events")
         assert re.fullmatch(r'\x1b\[<0;\d+;\d+M(?:\x1b\[<32;\d+;\d+M)+\x1b\[<0;\d+;\d+m', reports), repr(reports)
         print("PASS tab scrolling, endpoint, PTY isolation and drag release", flush=True)
+        for down in (True, False):
+            guest.pointer(50, h - 10, "left", down)
+        assert state()[0] == pids[0]
+        guest.key("ctrl", "shift", "q")
+        assert state()[0] == pids[-2], "closing a tab lost the previous PTY"
+        restored_x = round(w * (count - 2.5) / (count - 1))
+        guest.expect("tab-restored", lambda im: im.getpixel((restored_x, h - 1))[:3] == (102, 153, 255))
+        print("PASS close returns to the most recently used surviving tab", flush=True)
         return
 
     def gesture(op):
