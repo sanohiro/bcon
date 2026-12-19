@@ -1504,6 +1504,14 @@ batches of rectangles, both queued and with a finish after each batch,
 and checks every rectangle without any scroll copies. The scroll checks
 compare both copy and ring rendering pixel for pixel with a full redraw.
 
+The image test changes two 64×40 regions of a 1024×768 RGBA texture.
+It reports the size of their bounding rectangle and times a single merged
+edit (`bounds`) against two edits passed to the production upload policy
+(`adaptive`). It runs four passes in ABBA order, discarding the first four
+of 32 frames per pass. Each sample includes texture update, full image draw
+and `glFinish`. After each pass it verifies the unpack stride was reset and
+compares every pixel with the CPU image outside the timer.
+
 On Parallels ARM64 with virgl, reusing a single instance buffer sometimes
 left rows blank or drew a later batch in their place. Even four rotating
 buffers failed during repeated runs. The renderer uses 16 on virgl to

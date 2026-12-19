@@ -468,23 +468,36 @@ fn next_image_revision() -> u64 {
 
 impl TerminalImage {
     pub(crate) fn patch_since(&self, uploaded: Option<(u64, u32)>) -> Option<[u32; 4]> {
+        self.upload_patches(uploaded, false).map(|(rect, _)| rect)
+    }
+
+    pub(crate) fn upload_patches(
+        &self,
+        uploaded: Option<(u64, u32)>,
+        split: bool,
+    ) -> Option<([u32; 4], Option<[u32; 4]>)> {
         let patch = self.patch.as_ref()?;
         if patch.after != self.scanout_key() { return None; }
-        if Some(patch.before) == uploaded { return Some(patch.rect); }
+        if Some(patch.before) == uploaded { return Some((patch.rect, None)); }
 
         let previous = self.previous_patch.as_ref()?;
         if previous.after != patch.before || Some(previous.before) != uploaded {
             return None;
         }
-        // Both rectangles were clipped to the same image. Use one transfer
-        // even if the edits overlap, and fall back if they span the canvas.
+        // Both rectangles were clipped to the same image.
         let [x, y, w, h] = patch.rect;
         let [a, b, c, d] = previous.rect;
         let left = x.min(a);
         let top = y.min(b);
         let width = (x + w).max(a + c) - left;
         let height = (y + h).max(b + d) - top;
-        (width < self.width || height < self.height).then_some([left, top, width, height])
+        let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        // A second GLES call only paid off consistently for large gaps.
+        const MIN_SAVED_PIXELS: u64 = 512 * 1024 / 4;
+        if split && area(width, height) >= area(w, h) + area(c, d) + MIN_SAVED_PIXELS {
+            return Some((previous.rect, Some(patch.rect)));
+        }
+        (width < self.width || height < self.height).then_some(([left, top, width, height], None))
     }
 
     pub(crate) fn scanout_key(&self) -> (u64, u32) {
@@ -2361,6 +2374,19 @@ impl Terminal {
                 self.maybe_send_kitty_response(requested, quiet, reply, Err(message));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bench_edit(&mut self, id: u32, rect: [u32; 4], color: [u8; 4], damage: Option<[u32; 4]>) {
+        let image = self.images.images.get_mut(&id).unwrap();
+        let [x, y, w, h] = rect;
+        for row in y..y + h {
+            let start = ((row * image.width + x) * 4) as usize;
+            for pixel in image.data[start..start + (w * 4) as usize].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+        if let Some(damage) = damage { self.current_frame_changed(id, Some(damage)); }
     }
 
     fn current_frame_changed(&mut self, id: u32, rect: Option<[u32; 4]>) {
@@ -4921,6 +4947,26 @@ mod animation_tests {
             let reply = t.kitty_replies.borrow_mut().pop().unwrap();
             assert!(reply.contains(";E"), "{reply:?}");
         }
+    }
+
+    #[test]
+    fn split_upload_requires_large_savings_and_contiguous_edits() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.images.insert(TerminalImage::new(23, 1024, 768, vec![0; 1024 * 768 * 4]));
+        let first = Some(t.images.get(23).unwrap().scanout_key());
+        let a = [0, 0, 64, 40];
+        let b = [960, 728, 64, 40];
+        t.current_frame_changed(23, Some(a));
+        let second = Some(t.images.get(23).unwrap().scanout_key());
+        t.current_frame_changed(23, Some(b));
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.upload_patches(first, true), Some((a, Some(b))));
+        assert_eq!(image.patch_since(first), None);
+        assert_eq!(image.upload_patches(second, true), Some((b, None)));
+        t.current_frame_changed(23, Some([800, 728, 64, 40]));
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.upload_patches(first, true), None);
+        assert_eq!(image.upload_patches(second, true), Some(([800, 728, 224, 40], None)));
     }
 
     #[test]

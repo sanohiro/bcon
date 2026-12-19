@@ -8,6 +8,7 @@ import sys
 import termios
 import time
 import tty
+import zlib
 
 from scenarios import DOCUMENT, OUTPUT, TUI
 
@@ -459,6 +460,18 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
                 "\033[H\033[S\033[3;1Hstrip")
         input()
         display("\033_Ga=d,d=I,i=46,q=2;\033\\\033[?25h")
+        # Stay below the quarter-screen KMS threshold to exercise GLES.
+        # Paint the base first so both distant edits see an existing texture.
+        data = base64.b64encode(zlib.compress(red * (600 * 300))).decode()
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=47,f=24,s=600,v=300,o=z,q=2;" + data + "\033\\")
+        input()
+        display("\033[?2026h")
+        for x, y, pixel in ((0, 0, b"\0\xff\0"), (580, 280, b"\0\0\xff")):
+            display(f"\033_Ga=f,i=47,r=1,x={x},y={y},f=24,s=20,v=20,q=2;"
+                    + base64.b64encode(pixel * 400).decode() + "\033\\")
+        display("\033[?2026l")
+        input()
+        display("\033_Ga=d,d=I,i=47,q=2;\033\\\033[?25h")
     if case == "sixel" and check_removal:
         display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"
                 "\033[2;1H\033Pq#42!20~\033\\\033[?1070h"

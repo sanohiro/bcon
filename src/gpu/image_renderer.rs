@@ -70,17 +70,22 @@ impl CachedTexture {
             if self.dirty {
                 crate::latency::video(crate::latency::VideoStage::Upload, || {
                     // ES 2 has no core row-length unpack state.
-                    let [x, y, w, h] = image.patch_since(self.uploaded)
-                        .filter(|rect| rect[2] == image.width || gl.version().major >= 3)
-                        .unwrap_or([0, 0, image.width, image.height]);
-                    let offset = (y as usize * image.width as usize + x as usize) * 4;
-                    if w != image.width {
+                    let strided = gl.version().major >= 3;
+                    let (first, second) = image.upload_patches(self.uploaded, strided)
+                        .filter(|(rect, _)| strided || rect[2] == image.width)
+                        .unwrap_or(([0, 0, image.width, image.height], None));
+                    let set_stride = first[2] != image.width || second.is_some();
+                    if set_stride {
                         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, image.width as i32);
                     }
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32,
-                        h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(&image.current_frame_data()[offset..]));
-                    if w != image.width {
+                    let pixels = image.current_frame_data();
+                    for [x, y, w, h] in std::iter::once(first).chain(second) {
+                        let offset = (y as usize * image.width as usize + x as usize) * 4;
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32,
+                            h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(&pixels[offset..]));
+                    }
+                    if set_stride {
                         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
                     }
                 });

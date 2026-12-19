@@ -1119,6 +1119,16 @@ class Guest:
                         and im.crop((8, 8, 68, 15)).getcolors(1) == [(420, red)]
                         and im.getpixel((8, 15)) == black)
             self.key("ret")
+            area = (8, 8, 608, 308)
+            self.expect("kitty-large", lambda im: im.crop(area).getcolors(1) == [(180000, red)])
+            self.key("ret")
+            expected_large = Image.new("RGB", (600, 300), red)
+            expected_large.paste(green, (0, 0, 20, 20))
+            expected_large.paste((0, 0, 255), (580, 280, 600, 300))
+            self.expect("kitty-corners", lambda im: all(
+                high <= 32 for _, high in ImageChops.difference(
+                    im.crop(area), expected_large).getextrema()))
+            self.key("ret")
         if name == "sixel":
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]

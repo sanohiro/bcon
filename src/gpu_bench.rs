@@ -532,6 +532,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert_eq!(pixel, rgba);
         }
         renderer.destroy(&gl);
+        check_image_edits(&gl, W, H)?;
         // A fully covered glyph or solid rule must reach black even on white.
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(1., 1., 1., 1.);
@@ -835,5 +836,59 @@ fn check_column_damage(
     if let Some(path) = std::env::var_os("BCON_TEST_DAMAGE_PNG") {
         overlay.save(path)?;
     }
+    Ok(())
+}
+
+// Compare a single bounding upload with separate edits through the real
+// texture cache. Finish each draw before timing the next one.
+fn check_image_edits(gl: &glow::Context, width: u32, height: u32) -> anyhow::Result<()> {
+    use crate::terminal::{Terminal, TerminalImage};
+    let mut term = Terminal::new(80, 40)?;
+    let mut renderer = crate::gpu::ImageRenderer::new(gl)?;
+    let id = 42;
+    let pixels = [15, 30, 55, 255].repeat((width * height) as usize);
+    term.images.insert(TerminalImage::new(id, width, height, pixels));
+    let draw = |renderer: &mut crate::gpu::ImageRenderer, term: &Terminal| {
+        renderer.sync_textures(gl, |_, _| Some(true));
+        renderer.begin();
+        renderer.draw_uv(crate::gpu::image_key(1, id), [0., 0., width as f32, height as f32],
+            (0., 0., 1., 1.), None);
+        renderer.flush(gl, width, height, &term.images);
+        // SAFETY: the benchmark owns the current GLES context.
+        unsafe { gl.finish(); }
+    };
+    draw(&mut renderer, &term);
+    let mut actual = vec![0; (width * height * 4) as usize];
+    for (w, h) in [(132, 40), (256, 128), (512, 384), (width, height)] {
+        let a = [0, 0, 64, 40];
+        let b = [w - 64, h - 40, 64, 40];
+        let mut samples = [Vec::new(), Vec::new()];
+        for (pass, pair) in [false, true, true, false].into_iter().enumerate() {
+            for i in 0..32 {
+                let tone = (pass * 32 + i) as u8;
+                term.bench_edit(id, a, [tone, 80, 120, 255], pair.then_some(a));
+                term.bench_edit(id, b, [190, tone, 40, 255], Some(if pair { b } else { [0, 0, w, h] }));
+                let start = Instant::now();
+                draw(&mut renderer, &term);
+                if i >= 4 { samples[pair as usize].push(start.elapsed()); }
+            }
+            // SAFETY: a full RGBA8 readback fits in actual.
+            unsafe {
+                assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
+                gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA,
+                    glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut actual));
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            let row = width as usize * 4;
+            let expected = term.images.get(id).unwrap().current_frame_data();
+            assert!(actual.chunks_exact(row).rev().eq(expected.chunks_exact(row)),
+                    "image edits differ at {w}x{h} pass {pass}");
+        }
+        for (label, mut times) in ["bounds", "adaptive"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("edits {w}x{h} {label} p50 {:?} p95 {:?}", times[times.len() / 2], times[times.len() * 95 / 100]);
+        }
+    }
+    renderer.destroy(gl);
     Ok(())
 }
