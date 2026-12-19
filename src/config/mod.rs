@@ -735,7 +735,7 @@ impl Default for TerminalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationConfig {
-    /// Enable notification system (OSC 9/99). Default: true
+    /// Enable notification system (OSC 9/99/777). Default: true
     pub enabled: bool,
 }
 

@@ -102,7 +102,7 @@ paste_on_middle_click = false
 
 | 設定例 | 操作 |
 |---|---|
-| `copy_path = "ctrl+shift+b"` | シェルの作業パスをコピーします。ローカルのパスを取得できない場合は OSC 7（file URL または絶対パス）、OSC 9;9、OSC 1337 CurrentDir の報告値を使います。報告値はアプリが指定できるため、新規シェルの起動先には使いません。 |
+| `copy_path = "ctrl+shift+b"` | シェルの作業パスをコピーします。ローカルのパスを取得できない場合は OSC 7（file URL、kitty-shell-cwd URL または絶対パス）、OSC 9;9、OSC 1337 CurrentDir の報告値を使います。報告値はアプリが指定できるため、新規シェルの起動先には使いません。 |
 | `paste_single_line = "ctrl+shift+e"` | 連続する改行やタブを空白1つにまとめ、端の改行やタブ、制御文字を除いて送ります。 |
 | `toggle_last_tab = "ctrl+shift+a"` | 直前のタブと往復します。直前のタブが閉じていれば何もしません。 |
 | `toggle_last_pane = "ctrl+shift+r"` | 同じタブ内で、現在も開いているペインのうち直前に使ったものに戻ります。再度押すと元のペインに戻ります。拡大中は拡大を維持し、未分割ならキーをアプリに渡します。 |
@@ -176,7 +176,7 @@ device = "auto"              # "auto" は各 GPU を probe して接続中のデ
                              # または明示的パス: "/dev/dri/card1"
 
 [notifications]
-enabled = true               # OSC 9/99 通知を有効化 (デフォルト: true)
+enabled = true               # OSC 9/99/777 通知を有効化 (デフォルト: true)
 
 [paths]
 screenshot_dir = "~/Pictures"

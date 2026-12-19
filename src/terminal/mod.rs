@@ -2036,6 +2036,10 @@ impl Terminal {
             } else {
                 performer.osc_dispatch(&[b"52", rest], bell);
             }
+        } else if let Some(rest) = self.apc_buffer.strip_prefix(b"777;notify;") {
+            if let Some(split) = memchr::memchr(b';', rest) {
+                performer.osc_dispatch(&[b"777", b"notify", &rest[..split], &rest[split + 1..]], bell);
+            }
         } else if let Some((fields, count)) = osc_text_fields(&self.apc_buffer) {
             performer.osc_dispatch(&fields[..count], bell);
         } else {
@@ -8350,6 +8354,40 @@ mod review_regression_tests {
         // Payload with ';'
         let t = term(10, 3, b"\x1b]99;;Build done; 3 warnings\x1b\\");
         assert_eq!(t.notifications.back().unwrap().title, "Build done; 3 warnings");
+    }
+
+    #[test]
+    fn osc_notification_dialects_preserve_text_and_ignore_invalid_progress() {
+        let mut t = term(10, 3, b"\x1b]9;4;1;42\x07");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]9;4;5;20\x07\x1b]9;4;bad\x07\x1b]9;3;title\x07");
+        feed(&mut t, b"\x1b]777;notify;incomplete\x07\x1b]777;other;a;b\x07");
+        assert!(t.notifications.is_empty() && !t.grid.output_changed);
+        assert_eq!(t.active_progress.as_ref().unwrap().percent, 42);
+        feed(&mut t, b"\x1b]9;4\x07");
+        assert_eq!(t.notifications.back().unwrap().title, "4");
+        feed(&mut t, b"\x1b]777;notify;Job;");
+        feed(&mut t, "完了;;ok;\x1b\\".as_bytes());
+        let n = t.notifications.back().unwrap();
+        assert_eq!((&*n.title, &*n.body), ("Job", "完了;;ok;"));
+        t.notifications_enabled = false;
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]777;notify;Job;silent\x07");
+        assert_eq!(t.notifications.len(), 2);
+        assert!(!t.grid.output_changed);
+    }
+
+    #[test]
+    fn osc_7_distinguishes_kitty_paths_from_file_urls() {
+        let mut t = term(10, 3, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]7;KITTY-SHELL-CWD://host/a%20;b?#\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/a%20;b?#"));
+        feed(&mut t, b"\x1b]7;File:///a%20b%23%3f?ignored#fragment\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/a b#?"));
+        feed(&mut t, b"\x1b]7;/a://literal?#\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/a://literal?#"));
+        assert!(!t.grid.output_changed);
     }
 
     #[test]

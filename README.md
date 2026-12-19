@@ -93,7 +93,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Colored Underlines**: SGR 58/59 colored underline with 5 styles (single, double, curly, dotted, dashed)
 - **Synchronized Output**: Mode 2026 flicker-free rendering for fast-updating applications
 - **OSC 4/10/11/12**: Dynamic palette, foreground, background, and cursor color changes
-- **Notifications**: OSC 9 (iTerm2) and OSC 99 (Kitty) desktop notification protocols with toast overlay and progress bar
+- **Notifications**: OSC 9 (iTerm2), OSC 99 (Kitty) and OSC 777 (rxvt) desktop notification protocols with toast overlay and progress bar
 
 ### Input
 - **Keyboard** settings let you change the layout and remap keys such as Caps Lock.

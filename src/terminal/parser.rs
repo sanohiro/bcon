@@ -878,6 +878,9 @@ impl<'a> Perform for Performer<'a> {
             "104" => self.handle_osc_104(params),
             "110" | "111" | "112" => self.set_dynamic_color(cmd.as_bytes()[2] - b'0' + 10, None),
             "9" => self.handle_osc_9(params),
+            "777" if params.len() >= 4 && params[1] == b"notify" => {
+                self.simple_notification(params[2], &osc_rest(params, 3));
+            }
             "99" => self.handle_osc_99(params),
             "133" => self.handle_osc_133(params),
             _ => {
@@ -1302,12 +1305,27 @@ impl<'a> Performer<'a> {
     /// Only file URLs use percent encoding. Shells also send literal paths.
     fn handle_osc_7(&mut self, params: &[&[u8]]) {
         let uri = osc_rest(params, 1);
-        if let Some(rest) = uri.strip_prefix(b"file://") {
-            if let Some(pos) = rest.iter().position(|&b| b == b'/') {
-                self.report_directory(&percent_decode(&rest[pos..]));
-            }
-        } else {
+        if uri.starts_with(b"/") || uri.is_empty() || uri.get(1) == Some(&b':') {
             self.report_absolute_directory(&uri);
+            return;
+        }
+        let Some(colon) = memchr::memchr(b':', &uri) else { return };
+        let scheme = &uri[..colon];
+        let Some(rest) = uri[colon..].strip_prefix(b"://") else { return };
+        if scheme.eq_ignore_ascii_case(b"file") {
+            let path = &rest[..memchr::memchr2(b'?', b'#', rest).unwrap_or(rest.len())];
+            if let Some(pos) = memchr::memchr(b'/', path) {
+                let path = &path[pos..];
+                if path.contains(&b'%') {
+                    self.report_directory(&percent_decode(path));
+                } else {
+                    self.report_directory(path);
+                }
+            }
+        } else if scheme.eq_ignore_ascii_case(b"kitty-shell-cwd") {
+            if let Some(pos) = memchr::memchr(b'/', rest) {
+                self.report_directory(&rest[pos..]);
+            }
         }
     }
 
@@ -1653,36 +1671,35 @@ impl<'a> Performer<'a> {
             return;
         }
 
-        // Progress: params[1] == "4"
-        if first == "4" {
-            // OSC 9;4;state[;percent]. The percent is optional (state 3,
-            // indeterminate, has none); state 0 or none removes the bar.
-            let num = |i: usize| {
-                params.get(i).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u8>().ok())
-            };
-            let state = num(2).unwrap_or(0);
-            let progress = (1..=4).contains(&state).then(|| NotificationProgress {
-                state,
-                percent: num(3).unwrap_or(0).min(100),
-            });
-            self.grid.output_changed |= *self.active_progress != progress;
-            debug!("OSC 9: progress {progress:?}");
-            *self.active_progress = progress;
-            return;
+        // ConEmu subcommands require the second separator. A lone "4"
+        // is an iTerm2 notification, not a progress reset.
+        if params.len() >= 3 {
+            match first {
+                "4" => {
+                    let [state @ b'0'..=b'4'] = params[2] else { return };
+                    let state = *state - b'0';
+                    let progress = (state != 0).then(|| NotificationProgress {
+                        state,
+                        percent: params.get(3).and_then(|p| std::str::from_utf8(p).ok())
+                            .and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(100),
+                    });
+                    self.grid.output_changed |= *self.active_progress != progress;
+                    *self.active_progress = progress;
+                    return;
+                }
+                "1" | "2" | "3" | "5" | "6" | "7" | "8" | "10" | "11" | "12" => return,
+                _ => {}
+            }
         }
+        self.simple_notification(&osc_rest(params, 1), b"");
+    }
 
-        // Regular notification — rejoin remaining params with ';' (message may contain ';')
-        let mut title = first.to_string();
-        for p in &params[2..] {
-            title.push(';');
-            title.push_str(&String::from_utf8_lossy(p));
-        }
-        debug!("OSC 9 notification received");
+    fn simple_notification(&mut self, title: &[u8], body: &[u8]) {
         self.push_notification(Notification {
             live: None,
             id: None,
-            title,
-            body: String::new(),
+            title: String::from_utf8_lossy(title).into_owned(),
+            body: String::from_utf8_lossy(body).into_owned(),
             urgency: 1,
             timestamp: std::time::Instant::now(),
         });

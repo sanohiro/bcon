@@ -102,7 +102,7 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 
 | Example | Action |
 |---|---|
-| `copy_path = "ctrl+shift+b"` | Copy the shell working directory. When unavailable, use the OSC 7 (file URL or literal absolute path), OSC 9;9 or OSC 1337 CurrentDir report. Applications supply these reports, so bcon never uses them to launch a shell. |
+| `copy_path = "ctrl+shift+b"` | Copy the shell working directory. When unavailable, use the OSC 7 (file URL, kitty-shell-cwd URL or literal absolute path), OSC 9;9 or OSC 1337 CurrentDir report. Applications supply these reports, so bcon never uses them to launch a shell. |
 | `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
 | `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
 | `toggle_last_pane = "ctrl+shift+r"` | Return to the most recently focused surviving pane in this tab. Press again to switch back. Zoom follows focus. With one pane, the application receives the key. |
@@ -177,7 +177,7 @@ device = "auto"              # "auto" probes each GPU and selects one with a con
                              # or explicit path: "/dev/dri/card1"
 
 [notifications]
-enabled = true               # Enable OSC 9/99 notifications (default: true)
+enabled = true               # Enable OSC 9/99/777 notifications (default: true)
 
 [paths]
 screenshot_dir = "~/Pictures"
