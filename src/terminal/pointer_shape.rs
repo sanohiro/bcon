@@ -26,6 +26,18 @@ impl PointerShape {
         Self::ALL.into_iter().find(|s| s.name().as_bytes() == name)
     }
 
+    /// Bounds of the software overlay, including its outline and hotspot.
+    pub fn bounds(self, x: i32, y: i32) -> [i32; 4] {
+        let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
+        self.draw(|dx, dy, w, h, _| {
+            left = left.min(dx);
+            top = top.min(dy);
+            right = right.max(dx + w);
+            bottom = bottom.max(dy + h);
+        });
+        [x + left, y + top, right - left, bottom - top]
+    }
+
     /// White rectangles relative to the hotspot, painted over a black outline.
     pub fn draw(self, mut rect: impl FnMut(i32, i32, i32, i32, bool)) {
         let parts: &[(i32, i32, i32, i32)] = match self {

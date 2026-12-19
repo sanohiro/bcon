@@ -5765,7 +5765,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 || (term.scroll_offset == 0 && grid.image_placements.is_empty()
                     && (previous_layout.is_empty()
                         || (grid.is_all_dirty() && (scrolled == 0 || scrolled > grid.rows() as u64 / 4))
-                        || grid.is_sparse_screen())
+                        || (hw_cursor.is_some() && grid.is_sparse_screen()))
                     && !grid.has_color_symbols()));
         // Reuse the actual back buffer only while a contiguous edit band
         // (including its cursor) is the sole changing part of the scene.
@@ -5939,18 +5939,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
             && !term.is_synchronized_update() && term.scroll_offset == 0
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
-            && tab_bar_info.is_empty() && hw_cursor.is_some() && url_menu.is_none() && !notification_panel_open
+            && tab_bar_info.is_empty() && url_menu.is_none() && !notification_panel_open
             && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
             && bell_flash_until.is_none() && term.active_progress.is_none()
         {
             let grid = &term.grid;
             let tiles = grid.rows().div_ceil(64).max(1);
-            let mut mask = 0;
-            for row in grid.dirty_row_indices().chain(std::iter::once(grid.cursor_row)) {
-                mask |= 1u64 << (row / tiles).min(63);
-            }
-            next_history.record(egl_context.buffer_age(), mask)
-                .map(|rows| (rows, margin_y, tiles as f32 * cell_h))
+            let bit = |row: usize| 1u64 << (row / tiles).min(63);
+            let dirty = grid.dirty_row_indices().fold(0, |mask, row| mask | bit(row));
+            let pointer = (hw_cursor.is_none() && !mouse_hidden && !pending_initial_modeset)
+                .then(|| software_shape.bounds(mouse_x.round() as i32, mouse_y.round() as i32));
+            let cursor = if grid.cursor_visible() { bit(grid.cursor_row) } else { 0 };
+            next_history.record(egl_context.buffer_age(), dirty, cursor, pointer)
+                .map(|damage| (damage, margin_y, tiles as f32 * cell_h))
         } else {
             next_history = Default::default();
             None

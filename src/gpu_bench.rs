@@ -436,6 +436,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         // Dropping either owner must preserve the surviving blit program.
         let [first, second] = buffers;
         first.destroy(&gl);
+        check_pointer_restore(&gl, &second, W, H);
         let replacement = second.spare(&gl)?;
         for buffer in [second, replacement] {
             buffer.clear(&gl, 0., 1., 0., 1.);
@@ -891,4 +892,55 @@ fn check_image_edits(gl: &glow::Context, width: u32, height: u32) -> anyhow::Res
     }
     renderer.destroy(gl);
     Ok(())
+}
+
+// Simulate a reused output buffer. Draw each pointer over the retained
+// background, then check every pixel after restoring its previous bounds.
+fn check_pointer_restore(gl: &glow::Context, buffer: &crate::gpu::Fbo, w: u32, h: u32) {
+    use crate::gpu::fbo::BlitHistory;
+    use crate::terminal::pointer_shape::PointerShape;
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    let mut history = BlitHistory::default();
+    let mut samples = [Vec::new(), Vec::new()];
+    let (width, height) = (w as i32, h as i32);
+    buffer.clear(gl, 0., 1., 0., 1.);
+    buffer.blit_to_screen(gl, w, h, None);
+    // SAFETY: the benchmark owns a current context with a w by h RGBA target.
+    unsafe {
+        for partial in [false, true, true, false] {
+            for i in 0..40 {
+                let shape = PointerShape::ALL[i % PointerShape::ALL.len()];
+                let (x, y) = match i / 5 {
+                    0 => (0, 0),
+                    1 => (width - 1, height - 1),
+                    _ => (width / 2, height / 2),
+                };
+                history.record(1, 0, 0, Some(shape.bounds(x, y)));
+                gl.enable(glow::SCISSOR_TEST);
+                gl.clear_color(1., 0., 0., 1.);
+                shape.draw(|dx, dy, pw, ph, _| {
+                    gl.scissor(x + dx, height - y - dy - ph, pw, ph);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                });
+                gl.disable(glow::SCISSOR_TEST);
+                gl.finish();
+                let damage = history.record(1, 0, 0, None).unwrap();
+                let start = Instant::now();
+                buffer.blit_to_screen(gl, w, h, partial.then_some((damage, 8., 20.)));
+                gl.finish();
+                if i < 10 || i == 39 {
+                    gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(&mut pixels));
+                    assert!(pixels.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+                } else {
+                    samples[partial as usize].push(start.elapsed());
+                }
+            }
+        }
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    for (label, mut times) in ["full", "bounds"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!("pointer restore {label} p50 {:?} p95 {:?}", times[times.len()/2], times[times.len()*95/100]);
+    }
 }

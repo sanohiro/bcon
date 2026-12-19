@@ -287,9 +287,18 @@ sudo chvt 2""")
         guest.pointer(300, 250)
         wait_for("cursor fallback", lambda: "Hardware cursor update failed" in sh("tail bcon.log"), 5)
         guest.expect("software", lambda im: im.crop((290, 240, 310, 260)).getextrema()[0][1] > 200)
+        original = guest.frame()
         guest.pointer(500, 350)
         guest.expect("moved", lambda im: im.crop((490, 340, 510, 360)).getextrema()[0][1] > 200
                      and im.crop((290, 240, 310, 260)).getextrema()[0][1] < 50)
+        # Cycle through more positions than the retained buffer history.
+        # Include margins and a pointer clipped by two display edges.
+        for i, (x, y) in enumerate([(700, 550), (950, 750), (0, 799), (640, 2), (12, 200)]):
+            guest.pointer(x, y)
+            guest.expect(f"pointer-{i}", lambda im: im.crop(
+                (max(x - 3, 0), max(y - 3, 0), x + 4, y + 4)).getextrema()[0][1] > 200)
+        guest.pointer(300, 250)
+        guest.expect("pointer-return", lambda im: im.tobytes() == original.tobytes())
         assert sh(f"pgrep -P {pid} -x bash") == shell
     elif case == "logind":
         sh("sudo systemctl restart systemd-logind")
