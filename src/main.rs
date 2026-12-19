@@ -1197,6 +1197,7 @@ bindings! {
     next_prompt, scroll_up, scroll_down, select_left, select_right,
     select_up, select_down, select_home, select_end, reset_terminal,
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
+    detach_pane, join_tab_right, join_tab_down,
     close_pane, swap_pane, toggle_split_orientation, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
@@ -1219,6 +1220,9 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.move_tab_left.bindings.is_empty());
         assert!(defaults.move_tab_right.bindings.is_empty());
         assert!(defaults.toggle_split_orientation.bindings.is_empty());
+        assert!(defaults.detach_pane.bindings.is_empty());
+        assert!(defaults.join_tab_right.bindings.is_empty());
+        assert!(defaults.join_tab_down.bindings.is_empty());
         keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
         keys.copy.clear();
         let bindings = Bindings::new(&keys);
@@ -3459,6 +3463,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             needs_redraw = true;
         }
         let has_split = tab_mgr.active_tab().pane_count() > 1;
+        let can_join = !has_split && tab_mgr.active_tab > 0;
         let can_swap = has_split && !tab_mgr.is_zoomed();
         if pointer.divider.take_if(|drag| !can_swap || !drag.valid(&tab_mgr.active_tab().layout)).is_some() {
             pointer.clicks = Default::default();
@@ -4617,6 +4622,32 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pane.terminal.mark_all_dirty();
                         }
                         needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                    let join = if can_join && raw.matches_binding(&bindings.join_tab_right) {
+                        Some(pane::Direction::Horizontal)
+                    } else if can_join && raw.matches_binding(&bindings.join_tab_down) {
+                        Some(pane::Direction::Vertical)
+                    } else {
+                        None
+                    };
+                    if join.is_some() || (has_split && raw.matches_binding(&bindings.detach_pane)) {
+                        if raw.action != input::KeyAction::Press { continue; }
+                        evdev_kb.cancel_repeat();
+                        let _ = term;
+                        let mut area = available_rect;
+                        let moved = if let Some(direction) = join {
+                            if tab_mgr.tab_count() == 2 { area.height += cell_h + 6.0; }
+                            tab_mgr.join_tab(direction, area, cell_w, cell_h, is_root)
+                        } else {
+                            if !has_tabs { area.height -= cell_h + 6.0; }
+                            tab_mgr.detach_pane(area, cell_w, cell_h)
+                        };
+                        if moved {
+                            pointer.cancel(tab_mgr.active_terminal());
+                            evdev_kb.cancel_gesture();
+                            needs_redraw = true;
+                        }
                         continue 'main_loop;
                     }
                     if raw.matches_binding(&bindings.new_tab) {

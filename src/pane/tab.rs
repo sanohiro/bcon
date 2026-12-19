@@ -97,9 +97,12 @@ impl Tab {
     }
 
     fn close_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<PaneId> {
-        let new_focus = self.tree.remove(closing, |id| self.panes[&id].last_focus)?;
+        self.take_pane(closing, available).map(|(_, focus)| focus)
+    }
 
-        self.panes.remove(&closing);
+    fn take_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<(Pane, PaneId)> {
+        let new_focus = self.tree.remove(closing, |id| self.panes[&id].last_focus)?;
+        let pane = self.panes.remove(&closing).expect("tree leaf must have a pane");
         if self.active_pane == closing {
             self.focus(new_focus);
         }
@@ -110,7 +113,7 @@ impl Tab {
         }
 
         self.relayout(available);
-        Some(new_focus)
+        Some((pane, new_focus))
     }
 
     fn neighbor(&self, direction: NavDirection) -> Option<PaneId> {
@@ -263,6 +266,10 @@ pub struct TabManager {
     next_pty_peer: usize,
 }
 
+fn same_login(source: Option<u32>, mut others: impl Iterator<Item = Option<u32>>) -> bool {
+    source.is_some() && others.all(|uid| uid == source)
+}
+
 impl TabManager {
     /// Create a TabManager with a single tab containing one pane
     pub fn new(terminal: Terminal, rect: PaneRect) -> Self {
@@ -331,6 +338,41 @@ impl TabManager {
         for pane in self.active_tab_mut().panes.values_mut() {
             pane.terminal.mark_all_dirty();
         }
+        true
+    }
+
+    /// Keep the terminal, including its PTY, and its pane ID. Focus history
+    /// within each tab uses a separate serial, so start a new one here.
+    pub fn detach_pane(&mut self, area: PaneRect, cell_w: f32, cell_h: f32) -> bool {
+        let id = self.active_pane_id();
+        let Some((pane, _)) = self.active_tab_mut().take_pane(id, area) else { return false };
+        Self::resize_tab_terminals(self.active_tab_mut(), cell_w, cell_h);
+        let index = self.active_tab + 1;
+        self.tabs.insert(index, Tab::new(id, pane.terminal, area));
+        self.select_tab(index);
+        self.resize_terminals_to_rects(cell_w, cell_h);
+        true
+    }
+
+    /// Insert a single-pane tab beside the focused pane of its left neighbor.
+    /// Check size and login ownership before removing anything from the source.
+    pub fn join_tab(&mut self, direction: Direction, area: PaneRect, cell_w: f32, cell_h: f32, service: bool) -> bool {
+        let Some(target) = self.active_tab.checked_sub(1) else { return false };
+        let dest = &self.tabs[target];
+        if self.active_tab().pane_count() != 1 || dest.split_rect(direction, cell_w, cell_h).is_none() {
+            return false;
+        }
+        if service && !same_login(self.active_terminal().logged_in_uid(),
+            dest.panes.values().map(|p| p.terminal.logged_in_uid())) {
+            return false;
+        }
+
+        let source = self.active_tab;
+        self.select_tab(target);
+        let pane = self.tabs.remove(source).panes.into_values().next().expect("single pane");
+        self.active_tab_mut().split(pane.id, pane.terminal, direction, area);
+        self.resize_terminals_to_rects(cell_w, cell_h);
+        self.active_terminal_mut().mark_all_dirty();
         true
     }
 
@@ -886,6 +928,43 @@ mod navigation_tests {
         assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
         tab.toggle_zoom();
         assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn joining_service_tabs_requires_the_same_known_login_in_all_panes() {
+        assert!(!same_login(None, [None].into_iter()));
+        assert!(!same_login(Some(1000), [Some(1000), None].into_iter()));
+        assert!(!same_login(Some(1000), [Some(1001), Some(1000)].into_iter()));
+        assert!(same_login(Some(1000), [Some(1000), Some(1000)].into_iter()));
+    }
+
+    #[test]
+    fn moving_a_live_pane_preserves_its_grid_and_neighbors() {
+        let area = PaneRect::new(0., 0., 809., 609.);
+        let mut tabs = TabManager::new(terminal(), area);
+        assert!(!tabs.detach_pane(area, 10., 20.));
+        let other = tabs.new_tab(terminal(), area);
+        tabs.select_tab(0);
+        let id = tabs.split(Direction::Horizontal, terminal(), area);
+        tabs.active_terminal_mut().process_output(b"work");
+        assert!(tabs.active_tab_mut().toggle_zoom());
+        assert!(tabs.detach_pane(area, 10., 20.));
+        assert_eq!(tabs.active_tab, 1);
+        assert_eq!(tabs.active_pane_id(), id);
+        assert_eq!(tabs.tabs[2].active_pane, other);
+        assert!(tabs.toggle_last_tab());
+        assert!(!tabs.is_zoomed());
+        assert!(tabs.toggle_last_tab());
+        assert!(!tabs.join_tab(Direction::Horizontal, area, 500., 20., false));
+        assert_eq!(tabs.tab_count(), 3);
+        assert_eq!(tabs.active_pane_id(), id);
+        assert!(tabs.join_tab(Direction::Horizontal, area, 10., 20., false));
+        assert_eq!(tabs.active_pane_id(), id);
+        assert_eq!(tabs.active_terminal().grid.cell(0, 0).grapheme, "w");
+        assert_eq!(tabs.tabs[1].active_pane, other);
+        assert!(!tabs.toggle_last_tab());
+        assert!(tabs.active_tab_mut().toggle_last_pane(area));
+        assert_eq!(tabs.active_pane_id(), PaneId(0));
     }
 
     #[test]

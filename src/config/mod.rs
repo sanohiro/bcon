@@ -514,6 +514,12 @@ pub struct KeybindConfig {
     pub move_tab_right: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub toggle_split_orientation: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub detach_pane: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub join_tab_right: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub join_tab_down: Vec<String>,
 }
 
 /// Keybind deserializer: accepts string or array
@@ -868,6 +874,9 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 
@@ -932,6 +941,9 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 
@@ -994,6 +1006,9 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 }

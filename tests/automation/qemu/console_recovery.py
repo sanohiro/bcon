@@ -333,7 +333,7 @@ def pointer_checks(guest, password, case):
     if case == "tabs":
         sh("mkdir -p .config/bcon; printf '[font]\nemoji = \"Noto Color Emoji\"\n[keyboard]\nrepeat_delay = 200\nrepeat_rate = 200\n[keybinds]\nmove_tab_left = \"ctrl+alt+pageup\"\nmove_tab_right = [\"ctrl+alt+pagedown\"]\n' >.config/bcon/config.toml; touch long_titles")
     elif case == "routing":
-        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n[keybinds]\ntoggle_last_pane = \"ctrl+shift+r\"\ntoggle_split_orientation = \"ctrl+alt+o\"\n' >.config/bcon/config.toml; touch routing")
+        sh("mkdir -p .config/bcon; printf '[keyboard]\nrepeat_delay = 150\nrepeat_rate = 0\n[mouse]\nhide_when_typing = true\n[keybinds]\ntoggle_last_pane = \"ctrl+shift+r\"\ndetach_pane = \"ctrl+alt+t\"\njoin_tab_right = \"ctrl+alt+h\"\njoin_tab_down = [\"ctrl+alt+j\"]\ntoggle_split_orientation = \"ctrl+alt+o\"\n' >.config/bcon/config.toml; touch routing")
     sh("sudo modprobe uinput && cat >touchpad.py", Path(__file__).with_name("touchpad.py").read_bytes())
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
@@ -423,6 +423,20 @@ sudo chvt 2""")
         original = state()
         right = original[0]
         assert right != left
+        guest.key("ctrl", "alt", "t")
+        detached = state()
+        assert detached[0] == right and detached[2] > original[2] and detached[1] < original[1], detached
+        guest.frame("detached")
+        guest.key("ctrl", "pgup")
+        assert state()[0] == left
+        guest.key("ctrl", "pgdn")
+        guest.key("ctrl", "alt", "j")
+        pid, rows, cols = state()
+        assert pid == right and rows < original[1] and cols > original[2]
+        guest.key("ctrl", "alt", "t")
+        guest.key("ctrl", "alt", "h")
+        assert state() == original and int(sh("wc -l <pids")) == 2
+        print("PASS detach and join right or down without restarting either PTY", flush=True)
         guest.key("ctrl", "alt", "o")
         pid, rows, cols = state()
         assert pid == right and rows < original[1] and cols > original[2]
