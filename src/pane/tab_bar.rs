@@ -94,7 +94,10 @@ impl TabBar {
             let span = width as f32 + 1.;
             let min_width = (count.ilog10() + 3) as f32 * cell;
             let visible = ((span / (min_width + 1.)) as usize).clamp(1, count);
-            first = (tabs.active_tab / visible * visible).min(count - visible);
+            // Keep neighboring tabs under the pointer until focus crosses an edge.
+            let earliest = (tabs.active_tab + 1).saturating_sub(visible);
+            let latest = tabs.active_tab.min(count - visible);
+            first = self.first.clamp(earliest, latest);
             items.drain(..first);
             items.truncate(visible);
             // Round absolute edges to avoid accumulating fractional pixels.
@@ -180,6 +183,24 @@ mod tests {
         assert!(drag.valid(&tabs));
         tabs.close_active_tab();
         assert!(!drag.valid(&tabs));
+    }
+
+    #[test]
+    fn overflow_scrolls_only_far_enough_to_reveal_focus() {
+        let mut bar = TabBar::default();
+        let mut tabs = tabs(10, "terminal");
+        for (active, first) in [(0, 0), (2, 0), (3, 1), (2, 1), (0, 0), (9, 7), (6, 6)] {
+            tabs.select_tab(active);
+            bar.update(&tabs, 122, 10.);
+            assert_eq!(bar.hit(0.), Some(first));
+            assert_eq!(bar.hit(121.), Some(first + 2));
+            assert_eq!(bar.slot(active), Some(active - first));
+        }
+        bar.update(&tabs, 204, 10.);
+        assert_eq!(bar.hit(0.), Some(5));
+        tabs.close_active_tab();
+        bar.update(&tabs, 204, 10.);
+        assert_eq!(bar.hit(203.), Some(8));
     }
 
     #[test]
