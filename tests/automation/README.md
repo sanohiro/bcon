@@ -477,7 +477,8 @@ alone. `tests/automation/qemu/check shared` also runs stock mpv playback tests.
 
 Run `tests/automation/qemu/test --only planes vt` for the direct scanout
 regression. The pinned virtio guest must show the expected pixels, enter
-direct scanout and return to GPU composition with a release fence. Check
+direct scanout even with another placement in scrollback, and return to
+GPU composition with a release fence. Check
 `planes-*.png` alongside the KMS layout transitions in `bcon.log`.
 
 Run `tests/automation/qemu/test --only kitty-keys bash zsh` to check
@@ -822,7 +823,12 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   carriage return (`repeat`). Setup and cleanup are outside the measurement
   window. Two passes exercise cursor moves with the text cursor hidden
   (`hidden`) and a Kitty animation with one timed frame and a gapless
-  root (`stationary`). All twelve frame counts must be zero.
+  root (`stationary`). Three image passes edit pixels outside a visible
+  source rectangle (`crop`), blend transparent pixels and write matching
+  pixels (`unchanged`), and put the same numbered overlay at its current
+  position (`replace`). All fifteen frame counts must be zero.
+  The `kitty` interaction case also reveals an edited pixel by changing
+  the source rectangle and checks the resulting color.
   Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.

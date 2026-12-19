@@ -46,3 +46,39 @@ D3D12 の R8 で差は小さく、幅1024ずつのときは301.86 µsから303.8
 - `tests/automation/qemu/test --only key-modes input kitty-state kitty-keys` で A を800 ms押し続けたときの単発と繰り返し、Delete の送信バイト、次の入力への持ち越し、Kitty のキー報告を確認した。変更前にはモード照会と長押しのテストが失敗した。
 - `tests/automation/gpu-bench llvmpipe` と `tests/automation/gpu-bench d3d12` で、テクスチャが拡張されない折り返しを作り、行末と次の行頭の絵文字を描画して両方の色を読み戻した。転送後の行幅設定が既定値に戻ることも確認した。
 - 分割、検索、IME、行更新、画像、Unicode、マウスの既存11画面は変更前後で全画素一致した。
+
+## 追加調査で削減した画像の再描画
+
+[表示範囲と変更範囲の交差](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/compositor.c#L4249-4260) と [描画の省略](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/renderer-gl/gl-renderer.c#L2580-2593) を参考に、Kitty の部分編集で表示中の切り抜きに重なる画素があるかを調べるようにした。複数の配置のうち一つでも重なれば更新する。範囲外だけの編集でも画像本体とテクスチャの更新情報を保持する。仮想配置では実際のプレースホルダーの表示状態を使い、画像の端に丸められる範囲外の座標では再描画を省かない。
+
+[完全に透明な描画要素の判定](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/compositor.c#L334-349) を画像の合成にも応用した。透明な画素の重ね合わせと、同じ不透明画素の再送では画像の世代を変えない。最初に違いが見つかった行以降は通常の処理を行う。透明色での上書きは消去になるため区別する。半透明色同士の合成も被覆率が変わり得るため省略しない。フレーム間隔の設定とフレーム追加は維持する。
+
+[同じ状態を再設定したときの扱い](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/compositor.c#L5556-5560) にならい、配置リストの末尾と完全一致する、画像と配置の両方に ID のある `C=1` の再配置では、削除と再追加を省く。要求された応答は返す。リスト途中からの再配置は重なり順を変える場合がある。配置 ID なしでは新規配置になるため、どちらも従来の処理を行う。
+
+### QEMU での画面更新数
+
+`BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe` で各操作を100組実行し、状態照会への応答を待った。最後の応答後100 msまでのフレーム数を数えた。準備と片付けは含まない。変更前は保存済みのリリースビルドを使用した。フレーム数は複数の操作をまとめて表示するタイミングにより変動する。
+
+| 操作 | 変更前の一例 | 変更後 |
+|---|---:|---:|
+| 表示対象外の画素を2色で交互に編集 | 56 | 0 |
+| 透明色の合成と同じ不透明色の再送 | 60 | 0 |
+| 位置も内容も変えずに同じ配置を再送 | 54 | 0 |
+
+## 画面に見える画像だけでプレーンを判定
+
+[Weston のプレーン候補の選別](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/backend-drm/state-propose.c#L1416-1453) を調べた。bcon では履歴に画像が残ると、画面に大きな動画しか見えない場合も直接表示の候補から外れていた。KMS と GPU の先行転送で同じ可視判定を使い、2つ目が見つかった時点で選別を終える。1行でも残る別画像や仮想配置は引き続き合成する。半透明の画素、拡大縮小、回転などに対する既存の制限も維持する。
+
+QEMU の `planes` で最初に小さな画像を履歴に送り、1000×500 の画像を表示した。変更前は直接表示のログ検査で失敗した。変更後は `Direct` と解放フェンスを確認し、通常の合成に戻った後の表示も検査した。実機での消費電力やフレーム時間は計測していない。
+
+## 再調査後も維持した処理
+
+- [プレーン状態の再利用](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/backend-drm/state-propose.c#L1164-1311) に相当する処理は bcon にもある。レイアウトが変わるときの `TEST_ONLY` と、フリップ完了まで表示中のバッファを保持する動作を維持した。
+- [KMS の変更矩形](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/backend-drm/drm.c#L647-671) は出力座標でカーネルに伝える。bcon の画像転送用の矩形は再利用バッファとの違いを示す。直前に表示したフレームとの差分としては使えないため、そのまま渡す案を見送った。
+- [カーソル更新](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/backend-drm/drm.c#L1003-1023)、[スクロール量の変換](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/libinput-device.c#L225-268)、[端末の文字描画](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/clients/terminal.c#L982-1042) も確認した。bcon はカーソル形状の再利用、回転後の同一ピクセルへの移動抑制、ホイールの高精度入力と指のスクロールの区別、グリフの一括描画に対応している。
+
+## 追加分の検証
+
+- Rust 単体519件と統合1件、Python 49件、QEMU 61件、virgl 3件が成功した。Rust で既定の対象外の20件は今回の追加調査では実行していない。先行転送の判定調整後には `planes`、`kitty`、`video`、`mpv`、`yazi` も再実行した。
+- リリース版の画面更新検査は全15種類で0フレームだった。各測定で端末の応答も確認した。
+- 変更前後の17画面が全画素一致した。新しい `kitty-crop-reveal` では、中央の緑色を表示中に左上の赤い画素を青に変更した。表示位置を左上の画素に切り替えると、60×40の全2400画素が青になった。

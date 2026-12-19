@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Avoid repaints for Kitty frame edits outside all visible crops, transparent blends, identical pixel writes and repeated placement of the same numbered overlay at the end of the placement list.
+- Keep direct video scanout and early texture uploads available when other image placements are entirely in scrollback.
 - Reduce glyph texture transfers when new text or emoji wraps from the end of one atlas row to the start of the next.
 - Scroll overflowing tab bars only far enough to show the active tab. Skip hidden titles when the visible range is independent of title widths.
 
