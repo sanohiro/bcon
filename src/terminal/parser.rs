@@ -78,7 +78,7 @@ pub struct Performer<'a> {
     cell_width: u32,
     /// Cell height (pixels)
     cell_height: u32,
-    /// Current directory (OSC 7)
+    /// Current directory (OSC 7 or 1337)
     pub current_dir: &'a mut Option<String>,
     /// Permit OSC 52 clipboard queries
     allow_clipboard_read: bool,
@@ -643,6 +643,7 @@ impl<'a> Perform for Performer<'a> {
             (b'c', []) => {
                 // RIS - Full Reset
                 self.grid.reset();
+                *self.current_dir = None;
                 self.images.clear();
                 self.dcs_handler.take();
             }
@@ -825,6 +826,13 @@ impl<'a> Perform for Performer<'a> {
             "22" => self.handle_pointer_shape(params.get(1).copied().unwrap_or_default()),
             "21" | "30001" | "30101" => self.handle_color_control(params),
             "7" => self.handle_osc_7(params),
+            "1337" => {
+                // CurrentDir is plain text, not an OSC 7 URI. Preserve '=' and ';'.
+                let data = osc_rest(params, 1);
+                if let Some(path) = data.strip_prefix(b"CurrentDir=") {
+                    self.report_directory(path);
+                }
+            }
             "8" => self.handle_osc_8(params),
             "10" | "11" | "12" => self.handle_dynamic_colors(params),
             "17" | "19" | "117" | "119" => {
@@ -1272,10 +1280,15 @@ impl<'a> Performer<'a> {
             return;
         };
         if let Some(pos) = rest.iter().position(|&b| b == b'/') {
-            let dir_path = String::from_utf8_lossy(&percent_decode(&rest[pos..])).into_owned();
-            trace!("OSC 7: current directory = {}", dir_path);
-            *self.current_dir = Some(dir_path);
+            self.report_directory(&percent_decode(&rest[pos..]));
         }
+    }
+
+    fn report_directory(&mut self, path: &[u8]) {
+        // Display/copy metadata only. Never use a remote report for chdir.
+        *self.current_dir = std::str::from_utf8(path).ok()
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
     }
 
     /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;

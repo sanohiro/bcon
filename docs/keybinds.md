@@ -45,6 +45,7 @@ In service mode, other panes appear only for the same login user.
 Open search with `Ctrl+Shift+F`, type a query and press `Enter`. Each new
 search starts with case-sensitive literal matching.
 
+- `Ctrl+W` toggles `Whole word` in search. Matches cannot touch a Unicode word character on either side, including across soft wraps. History remembers this option. Outside search the key stays available to applications.
 - `Ctrl+I` toggles case sensitivity. The bar shows `Ignore case` when enabled.
 - `Ctrl+R` toggles regular expressions. For example, `Build[0-9]+` matches `Build42`.
 - `Up` and `Down` recall queries and their options. Move past the newest query to restore the draft. Each pane keeps up to 50 entries in memory.
@@ -113,7 +114,7 @@ select_left = []
 
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
-- Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse.
+- Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
 - Slide two fingers vertically to move through bcon's history pixel by pixel. Lifting your fingers aligns the nearest row. Selection, search and copy mode keep whole-row steps.
 - Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
 - Swipe left or right with three fingers to switch bcon tabs.

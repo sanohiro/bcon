@@ -131,6 +131,7 @@ struct SearchEntry {
     query: String,
     ignore_case: bool,
     regex: bool,
+    whole_word: bool,
 }
 
 #[derive(Default)]
@@ -160,6 +161,7 @@ pub struct SearchState {
     pub query: String,
     pub ignore_case: bool,
     pub regex: bool,
+    pub whole_word: bool,
     pub error: Option<&'static str>,
     history_index: Option<usize>,
     draft: SearchEntry,
@@ -191,6 +193,7 @@ impl SearchState {
             query: String::new(),
             ignore_case: false,
             regex: false,
+            whole_word: false,
             error: None,
             history_index: None,
             draft: SearchEntry::default(),
@@ -205,7 +208,8 @@ impl SearchState {
     }
 
     fn entry(&self) -> SearchEntry {
-        SearchEntry { query: self.query.clone(), ignore_case: self.ignore_case, regex: self.regex }
+        SearchEntry { query: self.query.clone(), ignore_case: self.ignore_case,
+            regex: self.regex, whole_word: self.whole_word }
     }
 
     pub fn pending(&self) -> bool { self.work.is_some() }
@@ -1020,6 +1024,7 @@ pub struct Terminal {
     pub allow_clipboard_read: bool,
     /// Current directory (OSC 7)
     pub current_directory: Option<String>,
+    pub scroll_on_input: bool,
     #[cfg(test)]
     replies: std::cell::RefCell<Vec<u8>>,
     /// PTY response buffer (reused across parser calls)
@@ -1050,6 +1055,32 @@ pub struct Terminal {
 pub enum PaneUser {
     Local(u32, Option<std::fs::File>),
     Shared(std::sync::Arc<pty::session::Session>),
+}
+
+pub struct PendingPaste {
+    text: String,
+    group: Option<libc::pid_t>,
+}
+
+impl PendingPaste {
+    fn matches(&self, text: &str, group: Option<libc::pid_t>) -> bool {
+        self.text == text && self.group == group
+    }
+}
+
+fn single_line_paste(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut separator = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+            separator = true;
+        } else if !ch.is_control() {
+            if separator && !result.is_empty() { result.push(' '); }
+            result.push(ch);
+            separator = false;
+        }
+    }
+    result
 }
 
 fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
@@ -1133,6 +1164,7 @@ impl Terminal {
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
             current_directory: None,
+            scroll_on_input: true,
             #[cfg(test)]
             replies: Default::default(),
             pty_response: Vec::with_capacity(256),
@@ -2884,7 +2916,11 @@ impl Terminal {
         }
     }
 
-    /// Return to live position
+    /// User input may follow the live viewport independently of explicit navigation.
+    pub fn follow_input(&mut self) {
+        if self.scroll_on_input { self.scroll_to_bottom(); }
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         if self.scroll_offset != 0 {
             self.scroll_offset = 0;
@@ -3122,19 +3158,44 @@ impl Terminal {
         self.copy_selection();
     }
 
+    pub fn copy_path(&mut self) -> bool {
+        use std::os::fd::AsRawFd;
+        let local = self.pty.shell_directory().and_then(|dir| {
+            std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?
+                .into_os_string().into_string().ok()
+        });
+        self.copy_directory(local.as_deref())
+    }
+
+    fn copy_directory(&mut self, local: Option<&str>) -> bool {
+        let Some(path) = local.or(self.current_directory.as_deref())
+            .filter(|p| !p.chars().any(char::is_control)) else { return false };
+        self.clipboard.set(path.to_owned()).is_ok()
+    }
+
     /// Send clipboard contents to PTY (paste)
     /// Reads from clipboard file to share clipboard across split panes.
     /// If bracketed_paste is enabled, wrap with \e[200~ and \e[201~
-    pub fn paste_clipboard(&mut self) -> Result<()> {
+    pub fn paste_clipboard(&mut self, single_line: bool, confirm: bool, previous: Option<&PendingPaste>)
+        -> Result<Option<PendingPaste>>
+    {
         let text = self.clipboard.read()?;
         if self.search.is_some() {
             self.append_search_text(&text);
-        } else if !text.is_empty() {
-            self.scroll_to_bottom();
-            let bytes = paste_payload(&text, self.grid.modes.bracketed_paste);
-            self.pty.write_all(bytes.as_bytes())?;
+            return Ok(None);
         }
-        Ok(())
+        let text = if single_line { single_line_paste(&text) } else { text };
+        if text.is_empty() { return Ok(None); }
+        let bracketed = self.grid.modes.bracketed_paste;
+        if confirm && !bracketed && text.contains(['\r', '\n']) {
+            let group = self.pty.foreground_group();
+            if !previous.is_some_and(|p| p.matches(&text, group)) {
+                return Ok(Some(PendingPaste { text, group }));
+            }
+        }
+        self.follow_input();
+        self.pty.write_all(paste_payload(&text, bracketed).as_bytes())?;
+        Ok(None)
     }
 
     /// Check if mouse mode is enabled
@@ -3485,6 +3546,7 @@ impl Terminal {
         let entry = self.search_history.get(index).unwrap_or(&search.draft);
         search.query.clone_from(&entry.query);
         search.regex = entry.regex;
+        search.whole_word = entry.whole_word;
         search.ignore_case = entry.ignore_case;
         search.clear_matches();
         self.grid.mark_all_dirty();
@@ -3780,8 +3842,13 @@ impl Terminal {
         s.first_line = first_line;
         let query = s.query.as_str();
         if query.is_empty() { return; }
-        let pattern = if s.regex || s.ignore_case {
+        let pattern = if s.regex || s.ignore_case || s.whole_word {
             let source = if s.regex { query.to_owned() } else { regex::escape(query) };
+            // Test boundaries on the joined logical line. Half boundaries
+            // also work for punctuation at either end of a query.
+            let source = if s.whole_word {
+                format!(r"\b{{start-half}}(?:{source})\b{{end-half}}")
+            } else { source };
             match regex::RegexBuilder::new(&source).case_insensitive(s.ignore_case)
                 .size_limit(2 * 1024 * 1024).build()
             {
@@ -5773,6 +5840,68 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn reported_directory_is_passive_and_never_injects_control_bytes() {
+        let mut t = term(16, 4, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]1337;CurrentDir=/my dir;a=");
+        feed(&mut t, "日本\x1b\\".as_bytes());
+        assert_eq!(t.current_directory.as_deref(), Some("/my dir;a=日本"));
+        assert!(t.copy_directory(Some("/local")));
+        assert_eq!(t.clipboard.read().unwrap(), "/local");
+        assert!(t.copy_directory(None));
+        assert_eq!(t.clipboard.read().unwrap(), "/my dir;a=日本");
+        feed(&mut t, b"\x1b]7;file://example.org/test%0aecho\x07");
+        assert!(t.current_directory.is_none());
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1b]7;file:///a%20b\x07\x1bc");
+        assert!(t.current_directory.is_none());
+        feed(&mut t, b"\x1bc\x1b]7;file:///new\x07");
+        assert_eq!(t.current_directory.as_deref(), Some("/new"));
+    }
+
+    #[test]
+    fn whole_word_search_keeps_logical_boundaries_and_history() {
+        let mut t = term(5, 8, "mycat Cat cat2 cat_ écat cat 猫".as_bytes());
+        t.start_search();
+        t.append_search_text("cat");
+        let search = t.search.as_mut().unwrap();
+        search.ignore_case = true;
+        search.whole_word = true;
+        assert!(t.submit_search());
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 2);
+        t.end_search();
+        t.start_search();
+        t.recall_search(true);
+        let search = t.search.as_mut().unwrap();
+        assert!(search.whole_word && search.ignore_case);
+        search.regex = true;
+        search.query = "cat|猫".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 3);
+    }
+
+    #[test]
+    fn paste_confirmation_precedes_scrolling_and_checks_content_and_job() {
+        let mut t = term(8, 2, b"a\r\nb\r\nc");
+        t.scroll_back(1);
+        t.set_clipboard("abc\r\n");
+        let pending = t.paste_clipboard(false, true, None).unwrap().unwrap();
+        assert_eq!(t.scroll_offset, 1);
+        assert!(!pending.matches("abc\r\n", Some(1234567)));
+        t.set_clipboard("xyz\n");
+        assert!(t.paste_clipboard(false, true, Some(&pending)).unwrap().is_some());
+        assert_eq!(t.scroll_offset, 1);
+        t.scroll_on_input = false;
+        t.follow_input();
+        assert_eq!(t.scroll_offset, 1);
+        t.scroll_on_input = true;
+        t.follow_input();
+        assert_eq!(t.scroll_offset, 0);
+        assert_eq!(single_line_paste("\nhello\r\n\n\t日本語\x03\u{2028}ok\r"), "hello 日本語 ok");
+        assert_eq!(single_line_paste("  spaces  stay  "), "  spaces  stay  ");
+    }
+
+    #[test]
     fn foot_visibility_and_scroll_modes_are_passive() {
         let mut t = term(10, 3, b"");
         t.grid.output_changed = false;
@@ -5928,7 +6057,7 @@ mod review_regression_tests {
         let mut t = term(10, 2, b"hello");
         t.start_search();
         t.set_clipboard("日\r\n本\tnN\x1b");
-        t.paste_clipboard().unwrap();
+        t.paste_clipboard(false, true, None).unwrap();
         assert_eq!(t.search.unwrap().query, "日 本 nN");
     }
 

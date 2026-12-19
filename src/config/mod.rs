@@ -177,6 +177,10 @@ pub struct TerminalConfig {
     pub scrollback_lines: usize,
     /// Open new rootless panes in the foreground login shell's directory.
     pub inherit_cwd: bool,
+    /// Return to live output on keyboard, IME and paste input.
+    pub scroll_on_input: bool,
+    /// Confirm line breaks before sending unbracketed clipboard text.
+    pub confirm_multiline_paste: bool,
     /// Require a second close-tab shortcut when it would close multiple panes.
     pub confirm_close_tab: bool,
     /// Bell type ("visual", "none")
@@ -239,6 +243,7 @@ pub struct MouseConfig {
     pub hide_when_typing: bool,
     pub word_delimiters: String,
     pub select_quoted: bool,
+    pub paste_on_middle_click: bool,
 }
 
 impl Default for MouseConfig {
@@ -251,6 +256,7 @@ impl Default for MouseConfig {
             hide_when_typing: false,
             word_delimiters: String::new(),
             select_quoted: false,
+            paste_on_middle_click: true,
         }
     }
 }
@@ -350,9 +356,13 @@ pub struct KeybindConfig {
     /// Show a numbered list of visible URLs for copying.
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy_url: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_path: Vec<String>,
     /// Paste (default: "ctrl+shift+v")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub paste: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub paste_single_line: Vec<String>,
     /// Screenshot (default: "ctrl+shift+s")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub screenshot: Vec<String>,
@@ -491,6 +501,8 @@ pub struct KeybindConfig {
     /// Previous tab (default: "ctrl+pageup")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub prev_tab: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub toggle_last_tab: Vec<String>,
 }
 
 /// Keybind deserializer: accepts string or array
@@ -690,6 +702,8 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: 10000,
             inherit_cwd: false,
+            scroll_on_input: true,
+            confirm_multiline_paste: false,
             confirm_close_tab: false,
             bell: "visual".to_string(),
             term_env: "xterm-256color".to_string(),
@@ -791,7 +805,9 @@ impl KeybindConfig {
             copy: vec!["ctrl+shift+c".to_string()],
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -836,6 +852,7 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
         }
     }
 
@@ -848,7 +865,9 @@ impl KeybindConfig {
             copy: vec!["ctrl+shift+w".to_string()],
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+y".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -893,6 +912,7 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
         }
     }
 
@@ -903,7 +923,9 @@ impl KeybindConfig {
             copy: vec!["ctrl+shift+c".to_string()],
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -948,6 +970,7 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
         }
     }
 }

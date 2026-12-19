@@ -43,12 +43,12 @@ def run(case, *, check_removal=False):
     if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
-    elif case in ("paste-bytes", "drag-history", "kitty-pad"):
+    elif case in ("paste-bytes", "paste-confirm", "drag-history", "kitty-pad"):
         import select
         previous = termios.tcgetattr(0)
         try:
             tty.setraw(0)
-            if case == "paste-bytes":
+            if case in ("paste-bytes", "paste-confirm"):
                 data = base64.b64encode(b"a\r\nb\nc\rd").decode()
                 display(f"\033]52;c;{data}\aPlain")
             elif case == "drag-history":
@@ -59,7 +59,7 @@ def run(case, *, check_removal=False):
             data = bytearray()
             while select.select([0], [], [], 8)[0]:
                 data.extend(os.read(0, 4096))
-                if case == "paste-bytes" and data == b"a\rb\rc\rd":
+                if case in ("paste-bytes", "paste-confirm") and data == b"a\rb\rc\rd":
                     value = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\xc2\x9b").decode()
                     display(f"\033[?2004h\033]52;c;{value}\a\r\nBracket")
                 if case == "kitty-pad" and data.endswith(b"\033[13u"):
@@ -137,6 +137,11 @@ def run(case, *, check_removal=False):
     elif case == "sized-text":
         display("\033]66;w=2;A\a \033]66;w=1;日\a  Z\r\n"
                 "\033]17;#112233\a\033]19;#ff0000\a  █  \r\n")
+    elif case == "path-paste":
+        value = base64.b64encode(b"one\r\ntwo\n").decode()
+        display(f"\033]52;c;{value}\a\033]1337;CurrentDir=/tmp/a=b;c\aPath > ")
+    elif case == "word-search":
+        display("cat cats scat cat2\r\n")
     elif case == "url-copy":
         display("\033]8;;https://example.org/target\aLabel\033]8;;\a\r\nPaste > ")
     elif case == "clipboard":

@@ -70,6 +70,31 @@ The shell must emit OSC 133 C before output and D at completion. The action copi
 
 In scrollback, put a command's prompt at the top of the view and use the same binding. This also requires OSC 133 A at the start of each prompt. Each pane tracks up to 256 completed ranges and remaps them when lines reflow. If no retained range matches the top row, the clipboard stays unchanged.
 
+## Paste and scroll behavior
+
+This example changes all three defaults. Edit existing entries in place or add missing settings to the corresponding sections.
+
+```toml
+[terminal]
+confirm_multiline_paste = true
+scroll_on_input = false
+
+[mouse]
+paste_on_middle_click = false
+```
+
+- `confirm_multiline_paste` defaults to `false`. When enabled, any CR or LF in ordinary paste, even a trailing newline, prompts for confirmation. Repeat the same paste in the same pane within five seconds to send it, or press Esc to cancel. Search and applications using bracketed paste skip this check.
+- `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application.
+- `paste_on_middle_click` defaults to `true`. Disabling it preserves mouse reporting to applications.
+
+These actions are unbound in every preset. Set the desired actions in `[keybinds]` and check for conflicts with `bcon --check-config`.
+
+| Example | Action |
+|---|---|
+| `copy_path = "ctrl+shift+b"` | Copy the shell working directory. When unavailable, use the OSC 7 or OSC 1337 CurrentDir report. Applications supply these reports, so bcon never uses them to launch a shell. |
+| `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
+| `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
+
 ## Keyboard reports to applications
 
 Applications can request alternate keys with flag 4 of the Kitty Keyboard Protocol. For keys already reported as CSI u, bcon can include the shifted symbol and the corresponding physical US-layout key. This requires no shortcut configuration. Flag 4 alone keeps ordinary text input unchanged.

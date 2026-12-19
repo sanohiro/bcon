@@ -1133,6 +1133,7 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     );
     let (r, g, b) = cfg.appearance.selection_rgb();
     term.grid.default_colors.selection_bg = [r, g, b].map(|c| (c * 255.0).round() as u8).into();
+    term.scroll_on_input = cfg.terminal.scroll_on_input;
     term.notifications_enabled = cfg.notifications.enabled;
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
@@ -1191,14 +1192,14 @@ macro_rules! bindings {
 }
 
 bindings! {
-    copy, copy_last_output, copy_url, paste, screenshot, search,
+    copy, copy_last_output, copy_url, copy_path, paste, paste_single_line, screenshot, search,
     copy_mode, font_increase, font_decrease, font_reset, previous_prompt,
     next_prompt, scroll_up, scroll_down, select_left, select_right,
     select_up, select_down, select_home, select_end, reset_terminal,
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
     close_pane, swap_pane, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
-    zoom_pane, new_tab, close_tab, next_tab, prev_tab,
+    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab,
 }
 
 #[test]
@@ -1209,7 +1210,11 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         config::KeybindConfig::emacs_preset(),
     ] {
         assert!(Bindings::new(&keys).copy_last_output.bindings.is_empty());
-        assert!(Bindings::new(&keys).copy_url.bindings.is_empty());
+        let defaults = Bindings::new(&keys);
+        assert!(defaults.copy_url.bindings.is_empty());
+        assert!(defaults.copy_path.bindings.is_empty());
+        assert!(defaults.paste_single_line.bindings.is_empty());
+        assert!(defaults.toggle_last_tab.bindings.is_empty());
         keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
         keys.copy.clear();
         let bindings = Bindings::new(&keys);
@@ -1258,7 +1263,7 @@ fn write_key(
     );
     if !bytes.is_empty() {
         if action != input::KeyAction::Release && !input::is_modifier_keysym(keysym) {
-            term.scroll_to_bottom();
+            term.follow_input();
         }
         if term.write_to_pty(&bytes).is_ok() && action != input::KeyAction::Release {
             latency::sent();
@@ -1296,6 +1301,11 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             }
             xkbcommon::xkb::keysyms::KEY_r | xkbcommon::xkb::keysyms::KEY_R if ctrl => {
                 search.regex = !search.regex;
+                search.clear_matches();
+                query_edited = true;
+            }
+            xkbcommon::xkb::keysyms::KEY_w | xkbcommon::xkb::keysyms::KEY_W if ctrl => {
+                search.whole_word = !search.whole_word;
                 search.clear_matches();
                 query_edited = true;
             }
@@ -1407,7 +1417,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                     redraw = true;
                     continue;
                 }
-                if !text.is_empty() { term.scroll_to_bottom(); }
+                if !text.is_empty() { term.follow_input(); }
                 wrote |= !text.is_empty() && term.write_to_pty(text.as_bytes()).is_ok();
                 if wrote { latency::sent(); }
                 state.preedit.clear();
@@ -1415,7 +1425,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 redraw = true;
             }
             input::ime::ImeEvent::Preedit { segments, cursor } => {
-                if !search && !segments.is_empty() { term.scroll_to_bottom(); }
+                if !search && !segments.is_empty() { term.follow_input(); }
                 if !state.preedit.update(segments, cursor) { continue; }
                 // The preedit is the echo of a composing key: the time to
                 // here is the fcitx5 round trip.
@@ -2706,6 +2716,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         released: bool,
     }
     let mut pending_close: Option<PendingClose> = None;
+    let mut pending_paste: Option<(pane::PaneId, Instant, terminal::PendingPaste)> = None;
     let mut pending_swap: Option<(pane::PaneId, Instant)> = None;
 
     // Track previous overlay state to force full FBO clear when overlays disappear
@@ -2829,6 +2840,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let current_active_pid = tab_mgr.active_pane_id();
         if url_menu.as_ref().is_some_and(|(id, _, _)| *id != current_active_pid) {
             url_menu = None;
+            needs_redraw = true;
+        }
+        if let Some((_, deadline, _)) = pending_paste.take_if(|(pane, until, _)| {
+            *pane != current_active_pid || *until <= Instant::now() || !restore.master
+                || trial_until.is_some() || !cfg.terminal.confirm_multiline_paste
+        }) {
+            toast_notifications.retain(|t| t.show_until != deadline);
             needs_redraw = true;
         }
         if let Some(close) = pending_close.take_if(|c| {
@@ -3204,6 +3222,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 search_keys.clear();
                 compose.reset();
                 toast_notifications.clear();
+                pending_paste = None;
                 pending_close = None;
                 pending_swap = None;
                 ime_states.clear();
@@ -3250,6 +3269,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             search_keys.clear();
             compose.reset();
             if let Some((_, deadline)) = pending_swap.take() {
+                toast_notifications.retain(|t| t.show_until != deadline);
+            }
+            if let Some((_, deadline, _)) = pending_paste.take() {
                 toast_notifications.retain(|t| t.show_until != deadline);
             }
             if let Some(close) = pending_close.take() {
@@ -3456,6 +3478,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
+                        pane.terminal.scroll_on_input = new_cfg.terminal.scroll_on_input;
                         pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
                         pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
                         pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
@@ -3820,7 +3843,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                     Ok(n) => {
                         had_input = true;
-                        term.scroll_to_bottom();
+                        term.follow_input();
                         if term.write_to_pty(&key_buf[..n]).is_ok() && key_buf[..n].contains(&0x16) {
                             term.note_paste_key();
                         }
@@ -3944,6 +3967,36 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 compose.reset();
             }
             compose_target = Some(ime_target);
+            let paste = |term: &mut terminal::Terminal, single_line: bool,
+                             pending: &mut Option<(pane::PaneId, Instant, terminal::PendingPaste)>,
+                             toasts: &mut Vec<ToastEntry>| {
+                let offset = term.scroll_offset;
+                let previous = pending.take();
+                if let Some((_, until, _)) = &previous {
+                    toasts.retain(|t| t.show_until != *until);
+                }
+                let confirmed = previous.as_ref().filter(|(pane, until, _)|
+                    *pane == current_active_pid && *until > Instant::now()).map(|(_, _, text)| text);
+                match term.paste_clipboard(single_line, cfg.terminal.confirm_multiline_paste, confirmed) {
+                    Ok(Some(text)) => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        *pending = Some((current_active_pid, deadline, text));
+                        toasts.push(ToastEntry {
+                            live: None,
+                            owner: if is_root { term.logged_in_uid() } else { None },
+                            title: "Paste multiple lines?".into(),
+                            body: "Paste again or Esc to cancel".into(),
+                            urgency: 2, show_until: deadline,
+                        });
+                        true
+                    }
+                    Ok(None) => previous.is_some() || term.search.is_some() || offset != term.scroll_offset,
+                    Err(e) => {
+                        warn!("Paste failed: {e}");
+                        previous.is_some() || offset != term.scroll_offset
+                    }
+                }
+            };
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
                 // Settle before hit testing, switching devices or handing input
@@ -3985,6 +4038,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     keysyms::KEY_Down => Some(pane::NavDirection::Down),
                                     _ => None,
                                 };
+                            }
+                        }
+                    }
+                }
+                if pending_paste.is_some() {
+                    use input::evdev::InputEvent;
+                    match &event {
+                        InputEvent::Key(k) if !k.is_press || input::is_modifier_keysym(k.keysym)
+                            || bindings.paste.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                        InputEvent::Mouse(input::MouseEvent::ButtonRelease { .. }
+                            | input::MouseEvent::Move { .. }
+                            | input::MouseEvent::ButtonPress { button: input::MouseButton::Middle, .. }) => {}
+                        _ => {
+                            if let Some((_, deadline, _)) = pending_paste.take() {
+                                toast_notifications.retain(|t| t.show_until != deadline);
+                                needs_redraw = true;
+                            }
+                            if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                continue;
                             }
                         }
                     }
@@ -4118,7 +4190,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 if search {
                                     term.append_search_text(&text);
                                 } else {
-                                    term.scroll_to_bottom();
+                                    term.follow_input();
                                     let _ = term.write_to_pty(text.as_bytes());
                                 }
                                 needs_redraw = true;
@@ -4177,6 +4249,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue;
                     }
+                    if bindings.copy_path.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Press && !term.copy_path() {
+                            term.grid.bell_triggered = true;
+                        }
+                        continue;
+                    }
                     if bindings.copy_last_output.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         if let Some(text) = term.last_output_text() {
                             term.set_clipboard(&text);
@@ -4185,9 +4263,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Paste (configurable)
-                    if bindings.paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
-                        let _ = term.paste_clipboard();
-                        needs_redraw = true;
+                    let single_line = bindings.paste_single_line.matches(ctrl, shift, alt, raw.keycode, keysym);
+                    if single_line || bindings.paste.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action == input::KeyAction::Press {
+                            needs_redraw |= paste(term, single_line, &mut pending_paste, &mut toast_notifications);
+                        }
                         continue;
                     }
 
@@ -4559,23 +4639,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         continue 'main_loop;
                     }
+                    if bindings.toggle_last_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
+                        if raw.action != input::KeyAction::Press { continue; }
+                        let _ = term;
+                        needs_redraw |= tab_mgr.toggle_last_tab();
+                        continue 'main_loop;
+                    }
                     if bindings.next_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.next_tab();
-                        // Mark all panes dirty so FBO is fully re-rendered
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
+                        needs_redraw |= tab_mgr.next_tab();
                         continue 'main_loop;
                     }
                     if bindings.prev_tab.matches(ctrl, shift, alt, raw.keycode, keysym) {
                         let _ = term;
-                        tab_mgr.prev_tab();
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
+                        needs_redraw |= tab_mgr.prev_tab();
                         continue 'main_loop;
                     }
 
@@ -4875,13 +4952,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             {
                                 // Drop term borrow before accessing tab_mgr
                                 let _ = term;
-                                if idx != tab_mgr.active_tab {
-                                    tab_mgr.active_tab = idx;
-                                    for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                        pane.terminal.mark_all_dirty();
-                                    }
-                                    needs_redraw = true;
-                                }
+                                needs_redraw |= tab_mgr.select_tab(idx);
                                 continue 'main_loop;
                             }
                             // Clicked on tab bar but not on a tab — consume the click
@@ -4992,13 +5063,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         }
 
-                        if *button == input::MouseButton::Middle && !report_to_app {
+                        if *button == input::MouseButton::Middle && !report_to_app && cfg.mouse.paste_on_middle_click {
                             // Middle button: Paste (mouse mode off, or Shift held)
-                            let _ = term.paste_clipboard();
+                            needs_redraw |= paste(term, false, &mut pending_paste, &mut toast_notifications);
                         }
-                        // A reported press changes no local pixels. The PTY
-                        // response will schedule the application's redraw.
-                        needs_redraw |= !report_to_app;
+                        // Only local selection always changes pixels. Paste
+                        // schedules its own redraw when it changes the view.
+                        needs_redraw |= !report_to_app && *button == input::MouseButton::Left;
                     }
                     input::MouseEvent::Move { x, y } => {
                         // Account for terminal margin when converting to cell coordinates
@@ -5172,20 +5243,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         match action {
                             input::GestureAction::SwipeNextTab => {
                                 let _ = term;
-                                tab_mgr.next_tab();
-                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                    pane.terminal.mark_all_dirty();
-                                }
-                                needs_redraw = true;
+                                needs_redraw |= tab_mgr.next_tab();
                                 continue 'main_loop;
                             }
                             input::GestureAction::SwipePrevTab => {
                                 let _ = term;
-                                tab_mgr.prev_tab();
-                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                    pane.terminal.mark_all_dirty();
-                                }
-                                needs_redraw = true;
+                                needs_redraw |= tab_mgr.prev_tab();
                                 continue 'main_loop;
                             }
                             input::GestureAction::PinchZoom(scale) => {
@@ -7659,6 +7722,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let mut status = Vec::new();
             if search.ignore_case { status.push("Ignore case".to_string()); }
             if search.regex { status.push("Regex".to_string()); }
+            if search.whole_word { status.push("Whole word".to_string()); }
             if search.pending() {
                 status.push("Searching…".to_string());
             } else if let Some(error) = search.error {

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Toggle Unicode whole-word matching with Ctrl+W in search. Optional actions can copy the working directory (including OSC 7 and OSC 1337 CurrentDir reports), paste as a single line, or switch to the last tab.
+- Configure multiline paste confirmation, middle-click paste and automatic scrolling on input. Existing defaults are unchanged.
 - Copy visible links with the optional `copy_url` shortcut. Configure double-click selection with `mouse.word_delimiters` and `mouse.select_quoted`, and hide the pointer with `mouse.hide_when_typing`.
 - Report pane visibility with CSI ? 998 n and DEC mode 2033. Support selection colors (OSC 17, 19, 117 and 119) and one- or two-cell widths for a single grapheme (OSC 66).
 - Translate vertical wheel steps into cursor keys when an alternate-screen application enables DEC mode 1007 without mouse reporting.
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Avoid redrawing for tab navigation that stays on the same tab and for keyboard paste with no local visual change.
 - Preserve the unaffected parts of scrolling Sixel images when writing or erasing text.
 
 - Preserve Kitty images during text edits and partial erases. Clip scrolling images at vertical margins and keep separate negative-z images on the same row.

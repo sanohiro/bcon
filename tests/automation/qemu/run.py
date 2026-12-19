@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -381,6 +381,12 @@ class Guest:
         for chord in TUI[name][1]:
             self.key(*chord.split("+"))
 
+    def confirm_paste(self, enabled):
+        start = int(self.shell("wc -l < bcon.log")) + 1
+        edit = "/^ime = true/a confirm_multiline_paste = true" if enabled else "/^confirm_multiline_paste =/d"
+        self.shell(f"sed -i '{edit}' .config/bcon/config.toml")
+        self.shell(f"timeout 5 sh -c 'until tail -n +{start} bcon.log | grep -q Config.reload.complete; do sleep .1; done'")
+
     def case(self, name):
         self.health()
         if name == "vt":
@@ -405,6 +411,8 @@ class Guest:
         if name == "yazi":
             # Scroll a real directory past one full viewport.
             self.shell('for i in $(seq 10 65); do echo tailmarker >images/z$i.txt; done')
+        if name == "paste-confirm":
+            self.confirm_paste(True)
         self.shell(f"echo {name} > pending && mv pending request")
         self.shell(f"timeout 45 sh -c 'until test -e {name}.ready; do sleep .1; done'")
         self.health()
@@ -448,8 +456,20 @@ class Guest:
             self.keys("q meta_r+a kp_enter")
             expected = ("\x1b[57450;9u\x1b[97;9u\x1b[97;9:3u\x1b[57450;1:3u"
                         "\x1b[57414u\x1b[57414;1:3u\x1b[13u")
-        elif name == "paste-bytes":
+        elif name in ("paste-bytes", "paste-confirm"):
             self.words(name, "Plain")
+            if name == "paste-confirm":
+                # Wait for the red confirmation toast. Esc must remove it
+                # without sending any bytes or advancing to bracketed mode.
+                def prompt(im):
+                    r, g, b = im.getpixel((710, 705))
+                    return r > 80 and r > 2 * max(g, b)
+                self.keys("ctrl+shift+v")
+                self.expect(name + "-prompt", prompt)
+                self.key("esc")
+                self.expect(name + "-cancel", lambda im: not prompt(im) and not self.font.find(im, "Bracket"))
+                self.keys("ctrl+shift+v")
+                self.expect(name + "-again", prompt)
             self.keys("ctrl+shift+v")
             self.words(name + "-bracket", "Bracket")
             self.keys("ctrl+shift+v")
@@ -742,6 +762,22 @@ class Guest:
             self.pointer(90, 65)
             self.expect("selection-colors", lambda im: im.getpixel((11, 32)) == (17, 34, 51)
                         and im.getpixel((33, 36)) == (255, 0, 0))
+        elif name == "path-paste":
+            self.words(name, "Path")
+            self.keys("ctrl+shift+e spc ctrl+shift+b ctrl+shift+v")
+            expected = "one two /tmp/a=b;c"
+        elif name == "word-search":
+            self.words(name, "cats")
+            self.keys("ctrl+shift+f c a t ctrl+w ret")
+            # Only the standalone word is highlighted, even after navigation.
+            def one_word(im):
+                return (im.getpixel((8, 8))[0] > 100 and all(
+                    im.getpixel((x, 8)) == (0, 0, 0) for x in (48, 108, 148)))
+            self.expect("one-word", one_word)
+            self.key("n")
+            self.expect("one-word-cycle", one_word)
+            self.key("esc")
+            expected = ""
         elif name == "url-copy":
             self.words(name, "Label")
             self.key("ctrl", "shift", "g")
@@ -1008,7 +1044,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "drag-history", "paste-bytes"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "drag-history", "paste-bytes", "paste-confirm"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")
@@ -1058,6 +1094,8 @@ class Guest:
             actual = self.shell(f"cat {name}.received")
         if expected is not None and actual != expected:
             raise AssertionError(f"expected {expected!r}, got {actual!r}")
+        if name == "paste-confirm":
+            self.confirm_paste(False)
         self.ready(name + "-after")
         if name in TUI or name in EDITORS or name in ("chafa", "timg", "kitty", "kitty-shm", "sixel", "fetch-logo", "fetch-kitty", "tmux-panes"):
             # Exclude the status strip and mouse pointer at the upper left.
@@ -1346,7 +1384,7 @@ def guest_units(artifacts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=(*CASES, "fetch-kitty", "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
+    group.add_argument("--only", nargs="+", choices=(*CASES, "paste-confirm", "fetch-kitty", "scroll-cache", "ime-timeout", "ime-search-timeout"), default=CASES)
     group.add_argument("--guest-unit", action="store_true", help="test PTY ownership and libseat in the guest")
     args = parser.parse_args()
     if not (CACHE / "base.qcow2").exists():

@@ -205,6 +205,7 @@ impl Tab {
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    last_tab: Option<usize>,
     next_pane_id: u32,
     pty_peers: Vec<(usize, PaneId)>,
     next_pty_peer: usize,
@@ -218,6 +219,7 @@ impl TabManager {
         Self {
             tabs: vec![tab],
             active_tab: 0,
+            last_tab: None,
             next_pane_id: 1,
             pty_peers: Vec::new(),
             next_pty_peer: 0,
@@ -267,6 +269,34 @@ impl TabManager {
         new_id
     }
 
+    /// A real tab switch invalidates the retained frame. A single-tab
+    /// swipe or repeated selection must leave its damage state alone.
+    pub fn select_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active_tab { return false; }
+        self.last_tab = Some(self.active_tab);
+        self.active_tab = index;
+        for pane in self.active_tab_mut().panes.values_mut() {
+            pane.terminal.mark_all_dirty();
+        }
+        true
+    }
+
+    pub fn toggle_last_tab(&mut self) -> bool {
+        let Some(last) = self.last_tab else { return false };
+        self.select_tab(last)
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        self.tabs.remove(index);
+        self.last_tab = self.last_tab.and_then(|last| {
+            if last == index { None } else { Some(last - usize::from(last > index)) }
+        });
+        if index < self.active_tab || self.active_tab >= self.tabs.len() {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        if self.last_tab == Some(self.active_tab) { self.last_tab = None; }
+    }
+
     /// Close the active pane. Returns false if it was the last pane in the last tab.
     pub fn close_active_pane(&mut self, available: PaneRect) -> bool {
         let tab = &mut self.tabs[self.active_tab];
@@ -275,10 +305,7 @@ impl TabManager {
             true
         } else if self.tabs.len() > 1 {
             // Close the whole tab
-            self.tabs.remove(self.active_tab);
-            if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len() - 1;
-            }
+            self.remove_tab(self.active_tab);
             true
         } else {
             false // Last pane in last tab
@@ -290,7 +317,7 @@ impl TabManager {
         let pane_id = self.next_pane_id();
         let tab = Tab::new(pane_id, terminal, rect);
         self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        self.select_tab(self.tabs.len() - 1);
         pane_id
     }
 
@@ -299,10 +326,7 @@ impl TabManager {
         if self.tabs.len() <= 1 {
             return false;
         }
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.remove_tab(self.active_tab);
         true
     }
 
@@ -334,7 +358,7 @@ impl TabManager {
             Self::notification_visible(self.active_terminal(), &p.terminal, service)
                 && p.terminal.notifications.iter().any(|n| n.timestamp == timestamp)
         })) else { return false };
-        self.active_tab = index;
+        self.select_tab(index);
         let tab = self.active_tab_mut();
         tab.active_pane = id;
         if tab.zoomed_pane.is_some() { tab.zoomed_pane = Some(id); }
@@ -344,21 +368,13 @@ impl TabManager {
     }
 
     /// Switch to next tab
-    pub fn next_tab(&mut self) {
-        if !self.tabs.is_empty() {
-            self.active_tab = (self.active_tab + 1) % self.tabs.len();
-        }
+    pub fn next_tab(&mut self) -> bool {
+        self.tabs.len() > 1 && self.select_tab((self.active_tab + 1) % self.tabs.len())
     }
 
     /// Switch to previous tab
-    pub fn prev_tab(&mut self) {
-        if !self.tabs.is_empty() {
-            self.active_tab = if self.active_tab == 0 {
-                self.tabs.len() - 1
-            } else {
-                self.active_tab - 1
-            };
-        }
+    pub fn prev_tab(&mut self) -> bool {
+        self.tabs.len() > 1 && self.select_tab((self.active_tab + self.tabs.len() - 1) % self.tabs.len())
     }
 
     /// A completed synchronized frame must survive until it is submitted, even
@@ -504,10 +520,7 @@ impl TabManager {
             }
             changed = true;
             if dead.len() == tab.panes.len() {
-                self.tabs.remove(index);
-                if index < self.active_tab || self.active_tab >= self.tabs.len() {
-                    self.active_tab = self.active_tab.saturating_sub(1);
-                }
+                self.remove_tab(index);
             } else {
                 for id in dead {
                     tab.close_pane(id, available);
@@ -596,6 +609,27 @@ mod navigation_tests {
         assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
         tab.toggle_zoom();
         assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn last_tab_tracks_selection_and_removal_without_retargeting() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.toggle_last_tab());
+        assert!(!tabs.prev_tab() && !tabs.next_tab() && !tabs.select_tab(0));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        tabs.remove_tab(0);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), second);
+        tabs.select_tab(tabs.active_tab);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), third);
+        tabs.remove_tab(0);
+        assert!(!tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), third);
     }
 
     #[test]
