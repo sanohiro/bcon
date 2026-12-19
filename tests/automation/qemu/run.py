@@ -372,7 +372,8 @@ class Guest:
                         and divider(im, 502, 65, 695))
             self.keys("alt+right e x i t ret")
             self.expect("zellij-close", lambda im: self.font.find(im, "tester", range(1, 2)) == (0, 1)
-                        and not self.font.find(im, "right")
+                        # The random session name in the header can match "right".
+                        and not self.font.find(im, "right", range(1, 36))
                         and self.font.find(im, "west", [2]) == (0, 2)
                         and not divider(im, 502, 65, 695))
         else:
