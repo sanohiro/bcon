@@ -7510,7 +7510,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
             let y = if placement.overlay { view_top } else { margin_y }
                 + display_row as f32 * cell_h + offset;
-            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
+            image_renderer.draw_uv(key, [x, y, draw_w, draw_h], (u0, v0, u1, v1), Some(placement.source_rect()));
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.
@@ -7537,7 +7537,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // === Z-order pass 2: Images with z >= 0 (above text) ===
         image_renderer.begin();
         for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
-            image_renderer.draw_uv(key, x, y, w, h, u0, v0, u1, v1);
+            image_renderer.draw_uv(key, [x, y, w, h], (u0, v0, u1, v1), None);
         }
         for placement in by_z {
             if reuse_edit || promoted.is_some() || placement.is_virtual || placement.z < 0 {
@@ -7562,7 +7562,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let (offset, draw_w, draw_h, (u0, v0, u1, v1)) = placement.visible_region(cell_w, cell_h);
             let y = if placement.overlay { view_top } else { margin_y }
                 + display_row as f32 * cell_h + offset;
-            image_renderer.draw_uv(key, x, y, draw_w, draw_h, u0, v0, u1, v1);
+            image_renderer.draw_uv(key, [x, y, draw_w, draw_h], (u0, v0, u1, v1), Some(placement.source_rect()));
         }
         // Keep images inside their pane: anything drawn over a neighbour
         // would stay there, as that pane is not redrawn.

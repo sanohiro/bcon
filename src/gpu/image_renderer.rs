@@ -12,7 +12,7 @@ use crate::terminal::TerminalImage;
 
 /// Image drawing vertex shader (GLSL ES 3.00)
 const IMAGE_VERTEX_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
@@ -29,16 +29,17 @@ void main() {
 
 /// Image drawing fragment shader
 const IMAGE_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_uv;
 
 uniform sampler2D u_image;
+uniform vec4 u_bounds;
 
 out vec4 frag_color;
 
 void main() {
-    frag_color = texture(u_image, v_uv);
+    frag_color = texture(u_image, clamp(v_uv, u_bounds.xy, u_bounds.zw));
 }
 "#;
 
@@ -95,6 +96,7 @@ struct ImageShader {
     program: glow::Program,
     u_projection: glow::UniformLocation,
     u_image: glow::UniformLocation,
+    u_bounds: glow::UniformLocation,
 }
 
 impl ImageShader {
@@ -111,11 +113,16 @@ impl ImageShader {
                 .ok_or_else(|| anyhow!("u_image uniform not found"))?
         };
 
+        let u_bounds = unsafe {
+            gl.get_uniform_location(program, "u_bounds")
+                .ok_or_else(|| anyhow!("u_bounds uniform not found"))?
+        };
         cleanup.disarm();
         Ok(Self {
             program,
             u_projection,
             u_image,
+            u_bounds,
         })
     }
 
@@ -149,6 +156,7 @@ impl ImageShader {
 struct DrawCall {
     /// Texture key (pane-scoped: upper 32 bits = pane ID, lower 32 = image ID)
     key: u64,
+    source: Option<(u32, u32, u32, u32)>,
     /// Draw X coordinate (pixels)
     x: f32,
     /// Draw Y coordinate (pixels)
@@ -416,9 +424,11 @@ impl ImageRenderer {
         self.draw_queue.clear();
     }
 
-    /// Add image to draw queue with UV coordinates (texture sub-region)
-    pub fn draw_uv(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
-        self.draw_queue.push(DrawCall { key, x, y, w, h, u0, v0, u1, v1 });
+    /// Clamp filtering to the original source, not to a scrolled fragment
+    /// or an individual Unicode placeholder tile within the image.
+    pub fn draw_uv(&mut self, key: u64, [x, y, w, h]: [f32; 4], (u0, v0, u1, v1): (f32, f32, f32, f32),
+                   source: Option<(u32, u32, u32, u32)>) {
+        self.draw_queue.push(DrawCall { key, source, x, y, w, h, u0, v0, u1, v1 });
     }
 
     /// Flush draw queue
@@ -459,9 +469,9 @@ impl ImageRenderer {
             let mut vertices = [0.0_f32; MAX_IMAGES * 16];
             let mut index = 0;
             while index < self.draw_queue.len() {
-                let key = self.draw_queue[index].key;
+                let DrawCall { key, source, .. } = self.draw_queue[index];
                 let count = self.draw_queue[index..].iter().take(MAX_IMAGES)
-                    .take_while(|call| call.key == key).count();
+                    .take_while(|call| call.key == key && call.source == source).count();
                 let batch = index..index + count;
                 index += count;
                 let Some(image) = images.get(key as u32) else { continue };
@@ -475,6 +485,13 @@ impl ImageRenderer {
                 self.generation = self.generation.wrapping_add(1);
                 entry.generation = self.generation;
                 entry.bind(gl, image);
+                // CLAMP_TO_EDGE applies to the entire texture. For a crop the
+                // first and last texel centers are the safe bilinear limits.
+                let (x, y, w, h) = source.unwrap_or((0, 0, image.width, image.height));
+                let (pw, ph) = (image.width as f32, image.height as f32);
+                gl.uniform_4_f32(Some(&self.shader.u_bounds),
+                    (x as f32 + 0.5) / pw, (y as f32 + 0.5) / ph,
+                    ((x + w) as f32 - 0.5) / pw, ((y + h) as f32 - 0.5) / ph);
                 for (call, quad) in self.draw_queue[batch].iter().zip(vertices.chunks_exact_mut(16)) {
                     let DrawCall { x, y, w, h, u0, v0, u1, v1, .. } = *call;
                     quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,

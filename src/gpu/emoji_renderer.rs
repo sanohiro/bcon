@@ -10,7 +10,7 @@ use crate::font::emoji::EmojiAtlas;
 
 /// Vertex shader for emoji rendering (GLSL ES 3.00)
 const EMOJI_VERTEX_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
@@ -31,7 +31,7 @@ void main() {
 /// Fragment shader for emoji rendering
 /// Samples from SRGB8_ALPHA8 texture (automatically linearized)
 const EMOJI_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_uv;
 

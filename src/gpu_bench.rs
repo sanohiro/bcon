@@ -515,7 +515,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             }
             renderer.sync_textures(&gl, |_, image| term.images.contains(image).then_some(false));
             renderer.begin();
-            renderer.draw_uv(crate::gpu::image_key(1, id), 0., 0., W as f32, H as f32, 0., 0., 1., 1.);
+            renderer.draw_uv(crate::gpu::image_key(1, id), [0., 0., W as f32, H as f32], (0., 0., 1., 1.), None);
             renderer.flush(&gl, W, H, &term.images);
             renderer.discard_retired(&gl);
             let mut pixel = [0; 4];

@@ -440,6 +440,12 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033_Ga=d,d=f,i=44,r=2,q=2;\033\\\033_Ga=d,d=f,i=44,r=1,q=2;\033\\")
         input()
         display("\033_Ga=d,d=F,i=44,q=2;\033\\\033[?25h")
+        # Enlarge just the green center of a red 3x3 image.
+        red = b"\xff\0\0"
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=45,f=24,s=3,v=3,x=1,y=1,w=1,h=1,c=6,r=2,q=2;"
+                + base64.b64encode(red * 4 + b"\0\xff\0" + red * 4).decode() + "\033\\")
+        input()
+        display("\033_Ga=d,d=I,i=45,q=2;\033\\\033[?25h")
     if case == "sixel" and check_removal:
         display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"
                 "\033[2;1H\033Pq#42!20~\033\\\033[?1070h"
