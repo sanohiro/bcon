@@ -368,15 +368,51 @@ fn horizontal_drift_preserves_stops_and_sideways_swipes() {
 enum PointerSource { Button, Wheel, Finger, Continuous }
 
 enum Gesture {
-    Swipe { dx: f64, dy: f64 },
+    Swipe(Swipe),
     Pinch(f64),
+}
+
+#[derive(Default)]
+struct Swipe {
+    dx: f64,
+    dy: f64,
+    horizontal: Option<bool>,
+}
+
+impl Swipe {
+    fn update(&mut self, dx: f64, dy: f64) {
+        self.dx += dx;
+        self.dy += dy;
+        // Ignore initial jitter. Once a vertical swipe is established,
+        // a sideways turn must not redirect typing to another tab.
+        if self.horizontal.is_none() && self.dx.abs().max(self.dy.abs()) >= 5.0 {
+            self.horizontal = Some(self.dx.abs() >= self.dy.abs());
+        }
+    }
+}
+
+#[test]
+fn tab_swipe_requires_horizontal_intent_and_a_horizontal_finish() {
+    let swipe = |first, second, cancelled| {
+        let mut motion = Swipe::default();
+        let (x, y) = first;
+        motion.update(x, y);
+        let (x, y) = second;
+        motion.update(x, y);
+        Gesture::Swipe(motion).finish(cancelled)
+    };
+    assert!(swipe((0., -10.), (-90., 0.), false).is_none());
+    assert!(swipe((-10., 0.), (-80., 120.), false).is_none());
+    assert!(swipe((10., 0.), (90., 0.), true).is_none());
+    assert!(matches!(swipe((0., 1.), (-90., 0.), false), Some(GestureAction::SwipeNextTab)));
+    assert!(matches!(swipe((0., -1.), (90., 0.), false), Some(GestureAction::SwipePrevTab)));
 }
 
 impl Gesture {
     fn finish(self, cancelled: bool) -> Option<GestureAction> {
         if cancelled { return None; }
         match self {
-            Self::Swipe { dx, dy } if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
+            Self::Swipe(Swipe { dx, dy, horizontal: Some(true) }) if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
                 Some(if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
             }
             Self::Pinch(scale) if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 0.2 =>
@@ -940,7 +976,7 @@ impl EvdevKeyboard {
                     let cancelled = match gesture_event {
                         GestureEvent::Swipe(GestureSwipeEvent::Begin(b)) => {
                             self.gesture = (b.finger_count() == 3)
-                                .then_some((device, Gesture::Swipe { dx: 0.0, dy: 0.0 }));
+                                .then_some((device, Gesture::Swipe(Swipe::default())));
                             continue;
                         }
                         GestureEvent::Pinch(GesturePinchEvent::Begin(_)) => {
@@ -949,9 +985,8 @@ impl EvdevKeyboard {
                         }
                         _ if self.gesture.as_ref().is_none_or(|(owner, _)| *owner != device) => continue,
                         GestureEvent::Swipe(GestureSwipeEvent::Update(u)) => {
-                            if let Some((_, Gesture::Swipe { dx, dy })) = &mut self.gesture {
-                                *dx += u.dx();
-                                *dy += u.dy();
+                            if let Some((_, Gesture::Swipe(swipe))) = &mut self.gesture {
+                                swipe.update(u.dx(), u.dy());
                             }
                             continue;
                         }
@@ -960,7 +995,7 @@ impl EvdevKeyboard {
                             continue;
                         }
                         GestureEvent::Swipe(GestureSwipeEvent::End(e))
-                            if matches!(self.gesture, Some((_, Gesture::Swipe { .. }))) => e.cancelled(),
+                            if matches!(self.gesture, Some((_, Gesture::Swipe(_)))) => e.cancelled(),
                         GestureEvent::Pinch(GesturePinchEvent::End(e))
                             if matches!(self.gesture, Some((_, Gesture::Pinch(_)))) => e.cancelled(),
                         _ => continue,

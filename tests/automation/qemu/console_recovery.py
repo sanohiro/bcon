@@ -505,6 +505,7 @@ sudo chvt 2""")
     assert first != second
     normal = gesture("swipe")
     assert normal[0] == first
+    assert gesture("swipe turn") == normal, "vertical swipe turned into a tab switch"
     assert gesture("swipe unplug") == normal
     enlarged = gesture("pinch")
     assert enlarged[0] == first and enlarged[1] < normal[1]

@@ -55,16 +55,20 @@ def gesture(pinch):
     tool = BTN_DOUBLE if pinch else BTN_TRIPLE
     event(EV_KEY, BTN_TOUCH, 1)
     event(EV_KEY, tool, 1)
+    # A vertical start followed by a longer sideways drift.
+    turn = 9 if "turn" in sys.argv else 0
     for i in range(30):
+        left = 530 - max(0, i - turn) * 13
+        y = 320 - min(i, turn) * 13
         for slot in range(fingers):
-            x = (430 - i*9 if slot == 0 else 670 + i*9) if pinch else 530 + slot*160 - i*13
+            x = (430 - i*9 if slot == 0 else 670 + i*9) if pinch else left + slot*160
             event(EV_ABS, SLOT, slot)
             if not i:
                 event(EV_ABS, TRACK, 15+slot)
             event(EV_ABS, MT_X, x)
-            event(EV_ABS, MT_Y, 320)
-        event(EV_ABS, X, 430 - i*9 if pinch else 530 - i*13)
-        event(EV_ABS, Y, 320)
+            event(EV_ABS, MT_Y, y)
+        event(EV_ABS, X, 430 - i*9 if pinch else left)
+        event(EV_ABS, Y, y)
         event(0, 0, 0)
         time.sleep(.012)
     if "unplug" in sys.argv:
