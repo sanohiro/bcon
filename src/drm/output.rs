@@ -245,6 +245,7 @@ pub struct Output<'a> {
     pub renderer: &'a gpu::GlRenderer,
     pub scanout: &'a mut Scanout,
     pub saved: &'a mut Vec<SavedCrtc>,
+    pub retained: &'a mut Option<gpu::Fbo>,
 }
 
 impl Output<'_> {
@@ -263,7 +264,13 @@ impl Output<'_> {
         };
         let surface = gpu::GbmSurface::new(self.gbm.device(), next.width, next.height)?;
         let gl = self.renderer.gl();
-        let trial = gpu::Fbo::new(gl, next.width, next.height)?;
+        // This changes the EGL window, not the context. The old attachment
+        // stays valid on failure. Never draw a preview from retained pixels.
+        let trial = match self.retained.as_ref() {
+            Some(old) if old.size() == (next.width, next.height) => None,
+            Some(old) => Some(old.with_size(gl, next.width, next.height)?),
+            None => Some(gpu::Fbo::new(gl, next.width, next.height)?),
+        };
         let result = self.egl.try_window(surface, |egl, surface| {
             gpu::Fbo::unbind(gl);
             self.renderer
@@ -275,7 +282,16 @@ impl Output<'_> {
             self.scanout.switch(self.device, old, next, frame, safe)
         });
         gpu::Fbo::unbind(gl);
-        trial.destroy(gl);
+        if let Some(mut buffer) = trial {
+            // Direct rendering may not need a retained frame at all. Keep
+            // that allocation lazy when we only needed a compatibility test.
+            if result.is_ok() {
+                if let Some(old) = self.retained {
+                    std::mem::swap(old, &mut buffer);
+                }
+            }
+            buffer.destroy(gl);
+        }
         if let Err(e) = result {
             if let Some(c) = old {
                 self.renderer

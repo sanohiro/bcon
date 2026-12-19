@@ -95,7 +95,13 @@ impl Fbo {
     }
 
     pub fn spare(&self, gl: &glow::Context) -> Result<Self> {
-        Self::allocate(gl, self.width, self.height, Some(Rc::clone(&self.blit)))
+        self.with_size(gl, self.width, self.height)
+    }
+
+    /// A new attachment in the same context can share the blit program
+    /// and vertex array even when the physical output dimensions change.
+    pub fn with_size(&self, gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        Self::allocate(gl, width, height, Some(Rc::clone(&self.blit)))
     }
 
     fn allocate(gl: &glow::Context, width: u32, height: u32, shared: Option<Rc<Blitter>>) -> Result<Self> {
@@ -321,7 +327,6 @@ impl Fbo {
     }
 
     /// Get FBO size
-    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }

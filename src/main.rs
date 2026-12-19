@@ -2457,6 +2457,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // With libseat, DRM master is managed by the seat daemon - skip set_master()/drop_master().
     let seatd_manages_drm = use_seatd;
 
+    // Allocate the retained frame only when a partial repaint can use it.
+    let mut fbo: Option<gpu::Fbo> = None;
+
     let mut pending_initial_modeset = false;
     if initial_drm_master {
         // Ensure we actually hold DRM master before the first modeset.
@@ -2493,7 +2496,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 warn!("Initial display mode rejected: {error:#}");
                 let mut output = drm::output::Output {
                     device: &drm_device, gbm: &gbm_device, surface: &mut gbm_surface,
-                    egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs,
+                    egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs, retained: &mut fbo,
                 };
                 let candidates = drm::output::candidates(&drm_device, &display_config, None,
                     drm::output::Request::Recover, &profiles, &Default::default());
@@ -2582,9 +2585,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     );
 
     startup.mark("shaders");
-    // Allocate the retained frame only when a partial repaint can use it.
-    let mut fbo: Option<gpu::Fbo> = None;
-
     info!("Phase 2 initialization complete");
     info!("Phase 2 complete");
 
@@ -3677,7 +3677,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let old = (!saved_crtcs.is_empty()).then_some(&display_config);
                 let mut output = drm::output::Output {
                     device: &drm_device, gbm: &gbm_device, surface: &mut gbm_surface,
-                    egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs,
+                    egl: &mut egl_context, renderer: &renderer, scanout, saved: saved_crtcs, retained: &mut fbo,
                 };
                 let mut preview = false;
                 let mut activated = options.into_iter().find(|next| {
@@ -3788,7 +3788,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     for tab in &mut tab_mgr.tabs {
                         for pane in tab.panes.values_mut() { pane.terminal.mark_all_dirty(); }
                     }
-                    if let Some(buffer) = fbo.take() { buffer.destroy(gl); }
+                    // Activation kept or replaced the attachment. Reset all
+                    // content history so its first use clears every pixel.
+                    debug_assert!(fbo.as_ref().is_none_or(|buffer|
+                        buffer.size() == (display_config.width, display_config.height)));
                     if let Some(buffer) = spare_fbo.take() { buffer.destroy(gl); }
                     reuse_scroll = u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
                     spare_expiry = None;
