@@ -2068,12 +2068,12 @@ impl Grid {
         if w == 2 {
             // Overwriting head cell -> clear right neighbor continuation cell
             if col + 1 < self.cols {
-                *self.cell_mut(row, col + 1) = Cell::default();
+                *self.cell_mut(row, col + 1) = self.blank_cell();
             }
         } else if w == 0 {
             // Overwriting continuation cell -> clear left neighbor head cell
             if col > 0 {
-                *self.cell_mut(row, col - 1) = Cell::default();
+                *self.cell_mut(row, col - 1) = self.blank_cell();
             }
         }
     }
@@ -3442,28 +3442,21 @@ impl Grid {
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
 
+        if n == 0 { return; }
+        let blank = self.blank_cell();
         self.splice_sixel_row(row, col, n, 0);
 
         // Handle wide character at cursor position
         // If cursor is on continuation cell (width=0), clear the orphaned head cell
         if self.cell(row, col).width == 0 && col > 0 {
-            *self.cell_mut(row, col - 1) = Cell::default();
+            *self.cell_mut(row, col - 1) = blank.clone();
         }
 
         // Handle wide character at deletion boundary (col + n)
         // Its head lies inside the deleted range, so the continuation that
         // would shift in to `col` must be blanked.
         if col + n < self.cols && self.cell(row, col + n).width == 0 {
-            *self.cell_mut(row, col + n) = Cell::default();
-        }
-
-        // Handle wide character that will be partially deleted
-        // If the last cell in deletion range is a wide char head, clear its continuation
-        if n > 0 && col + n - 1 < self.cols {
-            let last_deleted = col + n - 1;
-            if self.cell(row, last_deleted).width == 2 && last_deleted + 1 < self.cols {
-                *self.cell_mut(row, last_deleted + 1) = Cell::default();
-            }
+            *self.cell_mut(row, col + n) = blank.clone();
         }
 
         // Left-shift via rotate (avoids per-cell String clone/alloc)
@@ -3472,7 +3465,6 @@ impl Grid {
         }
 
         // Fill right end with spaces (using current background)
-        let blank = self.blank_cell();
         for c in (self.cols - n)..self.cols {
             *self.cell_mut(row, c) = blank.clone();
         }
@@ -3489,6 +3481,8 @@ impl Grid {
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
 
+        if n == 0 { return; }
+        let blank = self.blank_cell();
         self.splice_sixel_row(row, col, 0, n);
 
         // Handle wide character at cursor position
@@ -3496,22 +3490,15 @@ impl Grid {
         // character: clear both halves so neither is left orphaned.
         if self.cell(row, col).width == 0 {
             if col > 0 {
-                *self.cell_mut(row, col - 1) = Cell::default();
+                *self.cell_mut(row, col - 1) = blank.clone();
             }
-            *self.cell_mut(row, col) = Cell::default();
+            *self.cell_mut(row, col) = blank.clone();
         }
 
-        // Handle wide character that will be pushed off the right edge
-        // Check if the cell at (cols-n) is a wide char head that will lose its continuation
-        let shift_boundary = self.cols - n;
-        if shift_boundary > 0 && shift_boundary < self.cols {
-            if self.cell(row, shift_boundary - 1).width == 2 {
-                // Wide char head at shift_boundary-1, continuation at shift_boundary
-                // After shift, continuation goes to shift_boundary+n which might be off-screen
-                // But actually the head will stay, continuation will be overwritten
-                // Clear the head since its continuation will be lost
-                *self.cell_mut(row, shift_boundary - 1) = Cell::default();
-            }
+        // A head shifted into the last column would lose its continuation.
+        let boundary = self.cols - n;
+        if boundary > col && self.cell(row, boundary - 1).width == 2 {
+            *self.cell_mut(row, boundary - 1) = blank.clone();
         }
 
         // Right-shift via rotate (avoids per-cell String clone/alloc)
@@ -3520,7 +3507,6 @@ impl Grid {
         }
 
         // Fill insertion position with spaces (using current background)
-        let blank = self.blank_cell();
         for c in col..(col + n) {
             *self.cell_mut(row, c) = blank.clone();
         }
@@ -5644,6 +5630,28 @@ mod tests {
         grid.resize(4, 10);
         assert_eq!(grid.scrollback_len(), 0);
         assert_eq!(rows_text(&grid)[0], "1234");
+    }
+
+    #[test]
+    fn wide_character_edit_boundaries_use_the_erase_background() {
+        for (col, op, blanks) in [
+            (1, 'P', &[1, 5][..]), (2, 'P', &[1, 5]),
+            (2, '@', &[1, 2, 3, 5]), (1, '@', &[1, 5]),
+            (2, 'x', &[1]), (1, 'x', &[2]),
+        ] {
+            let mut g = Grid::with_scrollback(6, 2, 0);
+            for ch in "a界b字".chars() { g.put_char(ch); }
+            g.cursor_col = col;
+            g.set_bg(Color::Indexed(4));
+            match op {
+                'P' => g.delete_chars(1),
+                '@' => g.insert_chars(1),
+                _ => g.put_char('x'),
+            }
+            for &i in blanks {
+                assert_eq!(g.cell(0, i), &g.blank_cell(), "{op} at {col}, blank {i}");
+            }
+        }
     }
 
     #[test]
