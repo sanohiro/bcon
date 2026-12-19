@@ -106,11 +106,19 @@ impl Tab {
         Some(new_focus)
     }
 
+    fn neighbor(&self, direction: NavDirection, available: PaneRect) -> Option<PaneId> {
+        // Only zoom replaces a tile's actual rectangle with the whole area.
+        let tiles = self.zoomed_pane.map(|_| layout::calculate_layout(&self.tree, available));
+        self.tree.navigate(self.active_pane, direction, |id| {
+            let pane = &self.panes[&id];
+            (tiles.as_ref().map_or(pane.rect, |rects| rects[&id]), pane.last_focus)
+        })
+    }
+
     /// Keep focus and terminal state with the pane that moves.
     pub fn swap_active(&mut self, direction: NavDirection, available: PaneRect) -> bool {
         if self.zoomed_pane.is_some() { return false; }
-        let rects = layout::calculate_layout(&self.tree, available);
-        let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) else { return false };
+        let Some(target) = self.neighbor(direction, available) else { return false };
         if !self.tree.swap_leaves(self.active_pane, target) { return false; }
         self.relayout(available);
         true
@@ -118,8 +126,7 @@ impl Tab {
 
     /// Navigate to an adjacent pane
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
-        let rects = layout::calculate_layout(&self.tree, available);
-        if let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) {
+        if let Some(target) = self.neighbor(direction, available) {
             self.focus(target);
             if self.zoomed_pane.is_some() {
                 self.zoomed_pane = Some(target);
@@ -630,6 +637,38 @@ mod navigation_tests {
         assert!(!tab.navigate(NavDirection::Up, area));
         assert!(!tab.swap_active(NavDirection::Down, area));
         assert_eq!(tab.active_pane().rect.height, area.height);
+    }
+
+    #[test]
+    fn returning_across_an_even_split_recalls_the_last_side() {
+        // Include a single pixel of rounding in an otherwise even split.
+        for height in [600., 601.] {
+            let area = PaneRect::new(0., 0., 1000., height);
+            let mut tab = Tab::new(PaneId(0), terminal(), area);
+            tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+            tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+            assert!(tab.navigate(NavDirection::Left, area));
+            assert!(tab.navigate(NavDirection::Right, area));
+            assert_eq!(tab.active_pane, PaneId(2));
+            assert!(tab.navigate(NavDirection::Up, area));
+            assert!(tab.navigate(NavDirection::Left, area));
+            tab.toggle_zoom();
+            tab.relayout(area);
+            assert!(tab.navigate(NavDirection::Right, area));
+            assert_eq!(tab.zoomed_pane, Some(PaneId(1)));
+        }
+    }
+
+    #[test]
+    fn longer_edge_still_wins_over_recent_focus() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.resize_active(0.1, Direction::Vertical, area, 10., 20.));
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert!(tab.navigate(NavDirection::Right, area));
+        assert_eq!(tab.active_pane, PaneId(1));
     }
 
     #[test]

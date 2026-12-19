@@ -232,7 +232,7 @@ impl SplitTree {
         &self,
         current_pane: PaneId,
         direction: NavDirection,
-        rects: &std::collections::HashMap<PaneId, PaneRect>,
+        pane: impl Fn(PaneId) -> (PaneRect, u64),
     ) -> Option<PaneId> {
         // Compare facing edges, not centers. A full-height pane has no
         // up/down neighbor even when a pane to its side is split in two.
@@ -240,11 +240,11 @@ impl SplitTree {
             NavDirection::Left | NavDirection::Right => (r.x, r.width, r.y, r.height),
             NavDirection::Up | NavDirection::Down => (r.y, r.height, r.x, r.width),
         };
-        let (start, size, cross, span) = axes(rects.get(&current_pane)?);
-        let mut best: Option<(PaneId, (f32, f32, f32))> = None;
+        let (start, size, cross, span) = axes(&pane(current_pane).0);
+        let mut best = None;
         for pid in self.leaves() {
-            let Some(rect) = rects.get(&pid) else { continue };
-            let (pos, length, offset, width) = axes(rect);
+            let (rect, last_focus) = pane(pid);
+            let (pos, length, offset, width) = axes(&rect);
             let gap = match direction {
                 NavDirection::Left | NavDirection::Up => start - (pos + length),
                 NavDirection::Right | NavDirection::Down => pos - (start + size),
@@ -254,8 +254,12 @@ impl SplitTree {
                 continue;
             }
             // Prefer the nearest divider, then the longest shared edge.
-            // Resolve equal spans by center distance and stable tree order.
-            let score = (gap, -shared, (cross + span * 0.5 - (offset + width * 0.5)).abs());
+            // Even halves can differ by one pixel after layout rounding.
+            // Treat them as equal so a return trip recalls the last pane.
+            let half = (span - super::layout::BORDER_WIDTH) * 0.5;
+            let edge = if (shared - half).abs() <= 0.5 { half } else { shared };
+            let distance = (cross + span * 0.5 - (offset + width * 0.5)).abs();
+            let score = (gap, -edge, std::cmp::Reverse(last_focus), distance);
             if best.is_none_or(|(_, best)| score < best) {
                 best = Some((pid, score));
             }
@@ -361,11 +365,11 @@ mod tests {
             (PaneId(1), PaneRect::new(0.0, 545.0, 573.0, 535.0)),
             (PaneId(2), PaneRect::new(583.0, 545.0, 1337.0, 535.0)),
         ]);
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Left, &rects), Some(PaneId(1)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Right, &rects), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, &rects), Some(PaneId(0)));
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, &rects), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, &rects), None);
+        assert_eq!(tree.navigate(PaneId(2), NavDirection::Left, |id| (rects[&id], 0)), Some(PaneId(1)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Right, |id| (rects[&id], 0)), Some(PaneId(2)));
+        assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, |id| (rects[&id], 0)), Some(PaneId(0)));
+        assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, |id| (rects[&id], 0)), Some(PaneId(2)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, |id| (rects[&id], 0)), None);
     }
 
     #[test]
@@ -375,8 +379,8 @@ mod tests {
         tree.split(PaneId(1), PaneId(2), Direction::Vertical, 0.45);
         tree.split(PaneId(2), PaneId(3), Direction::Vertical, 0.5);
         let rects = crate::pane::layout::calculate_layout(&tree, PaneRect::new(0., 0., 1000., 600.));
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Right, &rects), Some(PaneId(1)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Down, &rects), Some(PaneId(2)));
+        assert_eq!(tree.navigate(PaneId(0), NavDirection::Right, |id| (rects[&id], 0)), Some(PaneId(1)));
+        assert_eq!(tree.navigate(PaneId(1), NavDirection::Down, |id| (rects[&id], 0)), Some(PaneId(2)));
     }
 
     #[test]
@@ -446,14 +450,14 @@ mod tests {
         rects.insert(PaneId(1), PaneRect::new(401.0, 0.0, 400.0, 600.0));
 
         assert_eq!(
-            tree.navigate(PaneId(0), NavDirection::Right, &rects),
+            tree.navigate(PaneId(0), NavDirection::Right, |id| (rects[&id], 0)),
             Some(PaneId(1))
         );
         assert_eq!(
-            tree.navigate(PaneId(1), NavDirection::Left, &rects),
+            tree.navigate(PaneId(1), NavDirection::Left, |id| (rects[&id], 0)),
             Some(PaneId(0))
         );
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Left, &rects), None);
+        assert_eq!(tree.navigate(PaneId(0), NavDirection::Left, |id| (rects[&id], 0)), None);
     }
 
     #[test]
