@@ -127,6 +127,8 @@ select_left = []
 - Drag the gap between panes with the left mouse button. The blue guide previews the new divider. Release to resize or press `Esc` to cancel. Double-click to make that split even. These operations preserve keyboard focus and respect the minimum pane size.
 - During a drag, three-finger swipes and pinch gestures cannot switch tabs or change the font size.
 - Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
+- Drag a tab to a second underlined slot to move it there. Release outside the tab bar or press `Esc` to cancel the move. The tab you pressed stays focused.
+- Set `mouse.hide_after_ms = 2000` to hide the pointer after two seconds without pointer input. A drag keeps it visible. Movement, a click or scrolling reveals it. The default is zero (disabled).
 - With `mouse.hide_when_typing = true`, printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it.
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.

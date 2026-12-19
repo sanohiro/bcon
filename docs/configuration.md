@@ -105,6 +105,9 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
 | `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
 | `toggle_last_pane = "ctrl+shift+r"` | Return to the most recently focused surviving pane in this tab. Press again to switch back. Zoom follows focus. With one pane, the application receives the key. |
+| `move_tab_left = "ctrl+alt+pageup"` | Move the active tab one position left. |
+| `move_tab_right = "ctrl+alt+pagedown"` | Move the active tab one position right. Neither move wraps at the edge. |
+| `toggle_split_orientation = "ctrl+alt+o"` | Switch the nearest split around the focused pane between side by side and stacked, keeping its ratio. Does nothing while zoomed. |
 
 ## Keyboard reports to applications
 
@@ -153,6 +156,7 @@ xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 word_delimiters = ""
 select_quoted = false
 hide_when_typing = false
+hide_after_ms = 0           # Idle pointer timeout in ms. Zero disables it.
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)
 

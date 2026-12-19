@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reorder tabs by dragging or with the optional `move_tab_left` and `move_tab_right` bindings.
+- Switch the focused split between horizontal and vertical layouts with the optional `toggle_split_orientation` binding.
+- Hide the pointer after a configurable idle interval with `mouse.hide_after_ms` (disabled by default).
+- Render joined emoji in tab titles with the configured emoji font. Mark clipped tab titles with an ellipsis and keep grapheme clusters intact when shortening labels and notifications.
 - Drag a pane divider to preview a new split, release to apply, press Escape to cancel or double-click to restore equal sizes.
 - Show directional resize cursors on pane dividers and support OSC 22 `ew-resize` and `ns-resize` pointers.
 - Switch between recently focused panes in the current tab with the optional `toggle_last_pane` binding.

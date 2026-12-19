@@ -105,6 +105,9 @@ paste_on_middle_click = false
 | `paste_single_line = "ctrl+shift+e"` | 連続する改行やタブを空白1つにまとめ、端の改行やタブ、制御文字を除いて送ります。 |
 | `toggle_last_tab = "ctrl+shift+a"` | 直前のタブと往復します。直前のタブが閉じていれば何もしません。 |
 | `toggle_last_pane = "ctrl+shift+r"` | 同じタブ内で、現在も開いているペインのうち直前に使ったものに戻ります。再度押すと元のペインに戻ります。拡大中は拡大を維持し、未分割ならキーをアプリに渡します。 |
+| `move_tab_left = "ctrl+alt+pageup"` | 現在のタブを左に1つ移動します。 |
+| `move_tab_right = "ctrl+alt+pagedown"` | 現在のタブを右に1つ移動します。左右とも端で止まります。 |
+| `toggle_split_orientation = "ctrl+alt+o"` | 選択中のペインを含む一番内側の分割を、比率を保って左右配置と上下配置で切り替えます。拡大中は変更しません。 |
 
 ## アプリへのキー情報の送信
 
@@ -153,6 +156,7 @@ xkb_options = "ctrl:nocaps"  # XKB オプション (Caps Lock を Ctrl に)
 word_delimiters = ""
 select_quoted = false
 hide_when_typing = false
+hide_after_ms = 0           # ポインターを隠すまでの待ち時間（ミリ秒）。0 で無効。
 speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、4K では 1.5〜2.0 推奨)
 
 [display]

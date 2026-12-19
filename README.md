@@ -106,7 +106,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Move between panes** with `Ctrl+Shift+Arrow` and swap positions with `Ctrl+Shift+P` then `Arrow`. See [shortcuts by preset](docs/keybinds.md).
 - **Resize panes** with the keyboard or drag a divider. Double-click the divider to restore an even split.
 - **Pane Zoom**: Toggle zoom to expand active pane to full screen
-- **Tabs**: Click a tab or scroll horizontally or vertically over the tab bar to switch tabs. Scrolling stops at either end.
+- **Tabs**: Click a tab or scroll horizontally or vertically over the tab bar to switch tabs. Scrolling stops at either end. Drag a tab onto another tab to reorder it. Press `Esc` to cancel.
 - **Auto Close**: Dead panes are automatically cleaned up
 - **Mouse Focus**: Click to switch pane focus
 
