@@ -5337,3 +5337,71 @@ bottom-edge preedit. That review only checked the AArch64 build.
 - Repeat on native DRM hardware
   with a real GPU. Check physical trackpads, display scanout and audible
   sync separately from the QEMU input and player clock tests.
+
+## Windows Terminal rendering experiments
+
+2026-12-19. Follow-up to the [Windows Terminal source review](windows-terminal.ja.md).
+These are isolated bcon experiments on WSL with Mesa GLES, D3D12 on an
+NVIDIA GeForce RTX 4070 Ti and llvmpipe (LLVM 19.1.7, 256 bits).
+The test used a temporary release build of the surfaceless `bench_gpu_text`
+harness with the existing instanced LCD renderer. No Windows Terminal
+process, KMS presentation or input timing was involved.
+
+Each cell below gives p50 / p95 in microseconds, taking the median of
+each percentile across three runs per driver. Each run discarded 20 warmup
+frames and timed 100 frames from CPU preparation through `glFinish`.
+Both paths produced identical final RGBA readbacks for each pair.
+
+| Workload | D3D12 | llvmpipe |
+|---|---:|---:|
+| Background, 32 rectangles | 321 / 351 | 1493 / 1650 |
+| Background, texture, runs of 128 cells | 328 / 369 | 1099 / 1222 |
+| Background, 512 rectangles | 322 / 350 | 1930 / 2115 |
+| Background, texture, runs of 8 cells | 329 / 367 | 1109 / 1242 |
+| Background, 4096 rectangles | 411 / 436 | 3884 / 4028 |
+| Background, texture, runs of 1 cell | 338 / 371 | 1090 / 1254 |
+| Static image and 31 text rows, repaint all | 360 / 403 | 1972 / 2248 |
+| Same content, repaint only the last row | 331 / 397 | 874 / 966 |
+
+**Background experiment.** Cover 1024×768 with 128×32 cells of 8×24
+pixels. Alternate solid red and green by run, row and frame parity.
+Compare one `push_rect` per run against populating a 16 KiB RGBA8 array,
+uploading it via `glTexSubImage2D`, then drawing one full-screen triangle
+using integer cell coordinates and `texelFetch`. The latter incurred a
+small cost on D3D12 at 32 and 512 rectangles. The dense case saved
+about 73 µs on D3D12 and 2.79 ms on llvmpipe. This measured opaque
+backgrounds alone. It omits selection, color conversion for arbitrary
+colors, glyph drawing and the cost of switching between the two paths.
+Keep existing batching for ordinary text. Before adding a shader, measure
+how often real TUI frames exceed 512 **merged** rectangles and how many
+of those frames require a complete repaint.
+
+**Independent damage.** In a retained FBO draw one resident opaque
+384×600 RGBA image at the origin and 31 rows of 50 ASCII glyphs at
+x=400, spaced by 24 pixels. Move the last row horizontally by one pixel
+on alternate frames. The partial path clears and repaints only the
+1024×24 strip starting at y=720 after the initial frame. Verify that
+the image is present in readback. The improvement includes avoiding 30
+rows of static text. Previously measured isolated-image reuse still
+applies. The next useful experiment is a conservative extension to
+multiple stationary placements with disjoint dirty rows. First rule out
+texture changes, movement, deletion, scaling, scroll, virtual placements,
+overhanging ink, transparent overlaps and invalid frame history. The
+present experiment cannot establish correctness in those cases.
+
+**Atlas capacity.** Use Noto Sans CJK Regular TTC face 0, grayscale,
+light hinting and the normal ASCII preload. Insert distinct characters
+from U+4E00 in order into the 2048² logical atlas until the first
+packing failure. Upload, finish, recycle and repeat. Both passes on both
+drivers gave the same counts.
+
+| Font size in pixels | 16 | 24 | 32 | 48 |
+|---|---:|---:|---:|---:|
+| CJK glyphs before full | 9893 | 5357 | 3307 | 1610 |
+
+Recycling recovers capacity after historical churn. It cannot fit a
+single frame that itself needs more distinct glyphs than the atlas can
+hold. Counts depend on the font and packing order. They do not establish
+a missing glyph on a typical screen. Keep the current size and measure
+a real repeated overflow before introducing extra pages or intermediate
+draws. The texture and image prototypes were confined to the experiment.

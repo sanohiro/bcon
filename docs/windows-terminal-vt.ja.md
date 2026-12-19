@@ -2,6 +2,8 @@
 
 [全体の判断と出典の版](windows-terminal.ja.md) ・ [実験と再現コード](windows-terminal-probes.ja.md)
 
+ここで述べる bcon の挙動は調査時点のもの。[その後の実装](windows-terminal.ja.md#調査後の実装と計測) も参照。
+
 W は Windows Terminal 開発版、V は v1.25.3521.0、B は bcon。以下は実装と試験を追った比較。アプリが機能を判定する際はコマンドを認識するか、状態が変わるか、問い合わせに正しく答えるかを個別に確認する。
 
 ## PTY から文字列まで
