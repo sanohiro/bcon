@@ -504,6 +504,10 @@ class Guest:
         elif name == "key-modes":
             for label in ("disabled", "enabled"):
                 self.words(label, label)
+                if label == "disabled":
+                    self.expect("dec-rectangle", lambda im:
+                                im.crop((118, 68, 198, 128)).getcolors(1) == [(4800, (17, 153, 221))]
+                                and im.crop((18, 68, 98, 128)).getcolors(1) == [(4800, (0, 0, 0))])
                 self.qmp("send-key", keys=[{"type": "qcode", "data": "a"}], **{"hold-time": 800})
                 time.sleep(1)
                 self.keys("ret backspace delete")

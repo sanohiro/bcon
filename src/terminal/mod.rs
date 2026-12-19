@@ -978,6 +978,17 @@ impl Default for ImageRegistry {
     }
 }
 
+/// Buffered control strings commit only after a complete terminator.
+#[derive(Clone, Copy)]
+enum StringCommand {
+    Osc,
+    Status,
+    Termcap,
+    Cursor,
+    Tabs,
+    Sync(bool),
+}
+
 /// APC parse state
 enum ApcState {
     /// Normal state
@@ -992,8 +1003,8 @@ enum ApcState {
     ApcEscape,
     /// ESC P detected, collecting DCS params until final char (0x40-0x7E)
     DcsParams,
-    DcsPresentation { cursor: bool, escape: bool },
-    DcsSync { enable: bool, escape: bool },
+    BufferedDcs(StringCommand),
+    StringEscape(StringCommand),
     DiscardDcs,
     /// Inside DCS sixel data (final char was 'q'). Bytes go directly to
     /// the SixelDecoder without touching vte, avoiding vte state bugs that
@@ -1857,10 +1868,15 @@ impl Terminal {
                 }
                 ApcState::Osc | ApcState::DiscardOsc => {
                     if byte == 7 || byte == 0x1b {
-                        if matches!(self.apc_state, ApcState::Osc) {
-                            self.finish_osc(byte == 7);
-                        }
-                        self.apc_state = if byte == 0x1b { ApcState::Escape } else { ApcState::Normal };
+                        self.apc_state = match (&self.apc_state, byte) {
+                            (ApcState::Osc, 7) => {
+                                self.finish_string(StringCommand::Osc, true);
+                                ApcState::Normal
+                            }
+                            (ApcState::Osc, _) => ApcState::StringEscape(StringCommand::Osc),
+                            (_, 7) => ApcState::Normal,
+                            _ => ApcState::Escape,
+                        };
                     } else if byte >= 0x20 {
                         // Keep controls and UTF-8 bytes on the original state
                         // machine. ASCII payloads can be appended in bulk.
@@ -1906,14 +1922,18 @@ impl Terminal {
                         self.clear_control_buffer();
                         self.apc_state = ApcState::Escape;
                     } else if (0x40..=0x7E).contains(&byte) {
-                        if byte == b't' && matches!(self.apc_buffer.as_slice(), b"1$" | b"2$") {
-                            let cursor = self.apc_buffer[0] == b'1';
+                        let command = match (self.apc_buffer.as_slice(), byte) {
+                            (b"1$", b't') => Some(StringCommand::Cursor),
+                            (b"2$", b't') => Some(StringCommand::Tabs),
+                            (b"=1", b's') => Some(StringCommand::Sync(true)),
+                            (b"=2", b's') => Some(StringCommand::Sync(false)),
+                            (b"$", b'q') => Some(StringCommand::Status),
+                            (b"+", b'q') => Some(StringCommand::Termcap),
+                            _ => None,
+                        };
+                        if let Some(command) = command {
                             self.apc_buffer.clear();
-                            self.apc_state = ApcState::DcsPresentation { cursor, escape: false };
-                        } else if byte == b's' && matches!(self.apc_buffer.as_slice(), b"=1" | b"=2") {
-                            self.apc_state = ApcState::DcsSync {
-                                enable: self.apc_buffer[1] == b'1', escape: false,
-                            };
+                            self.apc_state = ApcState::BufferedDcs(command);
                         } else if byte == b'q' && self.apc_buffer.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                             trace!("Sixel DCS started (direct)");
                             let params = SixelDecoder::params_from_text(&self.apc_buffer);
@@ -1937,42 +1957,34 @@ impl Terminal {
                         self.apc_state = ApcState::DiscardDcs;
                     }
                 }
-                // DECRSPS: restore the cursor or tabs only after a complete, valid string.
-                ApcState::DcsPresentation { cursor, escape } => {
-                    if (!escape && byte == 0x9c) || (escape && byte == b'\\') {
-                        if cursor {
-                            self.grid.restore_cursor_report(&self.apc_buffer);
-                        } else {
-                            self.grid.restore_tab_stops(&self.apc_buffer);
-                        }
-                        self.clear_control_buffer();
+                ApcState::BufferedDcs(command) => {
+                    let limit = match command {
+                        StringCommand::Sync(_) => 0,
+                        StringCommand::Cursor => 128,
+                        StringCommand::Status => 256,
+                        _ => 65536,
+                    };
+                    if byte == 0x9c {
+                        self.finish_string(command, false);
                         self.apc_state = ApcState::Normal;
-                    } else if escape {
-                        self.clear_control_buffer();
-                        self.apc_state = ApcState::Escape;
-                        i -= 1;
                     } else if byte == 0x1b {
-                        self.apc_state = ApcState::DcsPresentation { cursor, escape: true };
-                    } else if byte.is_ascii_graphic() && self.apc_buffer.len() < if cursor { 128 } else { 65536 } {
+                        self.apc_state = ApcState::StringEscape(command);
+                    } else if (0x20..=0x7e).contains(&byte) && self.apc_buffer.len() < limit {
                         self.apc_buffer.push(byte);
                     } else {
                         self.clear_control_buffer();
                         self.apc_state = ApcState::DiscardDcs;
                     }
                 }
-                // Legacy BSU/ESU are empty DCS strings. Wait for the complete
-                // terminator so a cancelled sequence cannot stall presentation.
-                ApcState::DcsSync { enable, escape } => {
-                    if (!escape && byte == 0x9c) || (escape && byte == b'\\') {
-                        self.grid.set_synchronized_update(enable);
+                ApcState::StringEscape(command) => {
+                    if byte == b'\\' {
+                        self.finish_string(command, false);
                         self.apc_state = ApcState::Normal;
-                    } else if escape {
+                    } else {
+                        // A new escape sequence cancels this string. Replay its first byte.
+                        self.clear_control_buffer();
                         self.apc_state = ApcState::Escape;
                         i -= 1;
-                    } else if byte == 0x1b {
-                        self.apc_state = ApcState::DcsSync { enable, escape: true };
-                    } else {
-                        self.apc_state = ApcState::DiscardDcs;
                     }
                 }
                 ApcState::DiscardDcs => {
@@ -2033,8 +2045,7 @@ impl Terminal {
         }
     }
 
-    fn finish_osc(&mut self, bell: bool) {
-        use vte::Perform;
+    fn finish_string(&mut self, command: StringCommand, bell: bool) {
         self.pty_response.clear();
         let mut performer = Performer::new(
             &mut self.grid,
@@ -2054,25 +2065,13 @@ impl Terminal {
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
-        if let Some(rest) = self.apc_buffer.strip_prefix(b"52;") {
-            // OSC 52 consumes only the selection and first data field. Avoid
-            // allocating a parameter vector proportional to the separator count.
-            if let Some(split) = memchr::memchr(b';', rest) {
-                let data = &rest[split + 1..];
-                let end = memchr::memchr(b';', data).unwrap_or(data.len());
-                performer.osc_dispatch(&[b"52", &rest[..split], &data[..end]], bell);
-            } else {
-                performer.osc_dispatch(&[b"52", rest], bell);
-            }
-        } else if let Some(rest) = self.apc_buffer.strip_prefix(b"777;notify;") {
-            if let Some(split) = memchr::memchr(b';', rest) {
-                performer.osc_dispatch(&[b"777", b"notify", &rest[..split], &rest[split + 1..]], bell);
-            }
-        } else if let Some((fields, count)) = osc_text_fields(&self.apc_buffer) {
-            performer.osc_dispatch(&fields[..count], bell);
-        } else {
-            let params: Vec<_> = self.apc_buffer.split(|b| *b == b';').collect();
-            performer.osc_dispatch(&params, bell);
+        match command {
+            StringCommand::Osc => performer.dispatch_osc_bytes(&self.apc_buffer, bell),
+            StringCommand::Status => performer.handle_decrqss(&self.apc_buffer),
+            StringCommand::Termcap => performer.handle_xtgettcap(&self.apc_buffer),
+            StringCommand::Cursor => self.grid.restore_cursor_report(&self.apc_buffer),
+            StringCommand::Tabs => self.grid.restore_tab_stops(&self.apc_buffer),
+            StringCommand::Sync(enable) => self.grid.set_synchronized_update(enable),
         }
         if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
         self.clear_control_buffer();
@@ -8406,11 +8405,12 @@ mod review_regression_tests {
     fn osc_replies_use_the_request_terminator() {
         let t = term(10, 3, b"\x1b]10;?\x07");
         assert!(t.pty_response.ends_with(b"\x07"));
-        // The OSC ends at the ESC of ST; the trailing `\` would clear the
-        // captured reply, so leave it out.
-        let t = term(10, 3, b"\x1b]4;1;?\x1b");
-        assert!(t.pty_response.starts_with(b"\x1b]4;1;rgb:"));
-        assert!(t.pty_response.ends_with(b"\x1b\\"));
+        let mut t = term(10, 3, b"\x1b]4;1;?\x1b");
+        assert!(t.replies.take().is_empty());
+        feed(&mut t, b"\\");
+        let reply = t.replies.take();
+        assert!(reply.starts_with(b"\x1b]4;1;rgb:"));
+        assert!(reply.ends_with(b"\x1b\\"));
     }
 
     #[test]
@@ -8586,6 +8586,26 @@ mod review_regression_tests {
         assert_eq!(row_text(&t, 0), "abcdef");
         assert_eq!(row_text(&t, 1), "1 234 ");
         assert_eq!(row_text(&t, 3), "987654");
+    }
+
+    #[test]
+    fn xterm_cancelled_strings_do_not_reply_or_commit_partial_state() {
+        let mut t = term(12, 5, b"\x1b]2;original\x07");
+        for prefix in [b"\x1bP$qm".as_slice(), b"\x1bP+q544e", b"\x1b]4;1;?", b"\x1b]2;replacement"] {
+            for cancel in [b"\x18".as_slice(), b"\x1a", b""] {
+                feed(&mut t, prefix);
+                feed(&mut t, cancel);
+                feed(&mut t, b"\x1b");
+                assert!(t.replies.take().is_empty());
+                feed(&mut t, b"[5n");
+                assert_eq!(t.replies.take(), b"\x1b[0n");
+                assert_eq!(t.grid.window_title.as_deref(), Some("original"));
+            }
+        }
+        feed(&mut t, b"\x1bP$q*|\x1b");
+        assert!(t.replies.take().is_empty());
+        feed(&mut t, b"\\\x1bP$q q\x9c");
+        assert!(t.replies.take().starts_with(b"\x1bP1$r5*|\x1b\\\x1bP1$r"));
     }
 
     #[test]

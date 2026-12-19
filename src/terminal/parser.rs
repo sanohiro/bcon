@@ -1498,6 +1498,29 @@ impl<'a> Performer<'a> {
         }
     }
 
+    pub(super) fn dispatch_osc_bytes(&mut self, data: &[u8], bell: bool) {
+        if let Some(rest) = data.strip_prefix(b"52;") {
+            // OSC 52 consumes only the selection and first data field. Avoid
+            // allocating a parameter vector proportional to the separator count.
+            if let Some(split) = memchr::memchr(b';', rest) {
+                let data = &rest[split + 1..];
+                let end = memchr::memchr(b';', data).unwrap_or(data.len());
+                self.osc_dispatch(&[b"52", &rest[..split], &data[..end]], bell);
+            } else {
+                self.osc_dispatch(&[b"52", rest], bell);
+            }
+        } else if let Some(rest) = data.strip_prefix(b"777;notify;") {
+            if let Some(split) = memchr::memchr(b';', rest) {
+                self.osc_dispatch(&[b"777", b"notify", &rest[..split], &rest[split + 1..]], bell);
+            }
+        } else if let Some((fields, count)) = super::osc_text_fields(data) {
+            self.osc_dispatch(&fields[..count], bell);
+        } else {
+            let params: Vec<_> = data.split(|b| *b == b';').collect();
+            self.osc_dispatch(&params, bell);
+        }
+    }
+
     fn xterm_palette(&mut self, action: char, params: &Params) {
         let grid = &mut self.grid;
         let mut restore = None;
@@ -1972,7 +1995,7 @@ impl<'a> Performer<'a> {
     /// XTGETTCAP (DCS + q) handler
     /// Query: DCS + q Pt ST (Pt is hex-encoded capability name, ; separated)
     /// Response: DCS 1 + r Pt = Pv ST (capability exists) or DCS 0 + r Pt ST (not found)
-    fn handle_xtgettcap(&mut self, buffer: &[u8]) {
+    pub(super) fn handle_xtgettcap(&mut self, buffer: &[u8]) {
         // Only validated capability names may be echoed to the PTY.
         if !buffer.split(|&b| b == b';').all(|name| {
             name.len() % 2 == 0 && name.iter().all(u8::is_ascii_hexdigit)
@@ -2020,7 +2043,7 @@ impl<'a> Performer<'a> {
     /// DECRQSS (DCS $ q) handler
     /// Query: DCS $ q Pt ST (Pt is the setting to query)
     /// Response: DCS Ps $ r Pt ST (Ps=1 valid, Ps=0 invalid)
-    fn handle_decrqss(&mut self, buffer: &[u8]) {
+    pub(super) fn handle_decrqss(&mut self, buffer: &[u8]) {
         let query = std::str::from_utf8(buffer).unwrap_or("");
         trace!("DECRQSS: query={:?}", query);
 
