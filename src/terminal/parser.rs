@@ -149,7 +149,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle C0/C1 control character
     fn execute(&mut self, byte: u8) {
-        let col = self.grid.cursor_col;
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         match byte {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
@@ -170,8 +170,8 @@ impl<'a> Perform for Performer<'a> {
         }
         // Synchronized updates can finish inside a PTY batch. Otherwise
         // the terminal compares cursor positions at the batch boundaries.
-        self.grid.output_changed |= matches!(byte, 0x0a..=0x0c)
-            || (self.grid.synchronized_update() && col != self.grid.cursor_col);
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// Handle CSI sequence
@@ -623,7 +623,7 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
-        self.grid.output_changed |= self.grid.synchronized_update()
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
             && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
@@ -633,7 +633,7 @@ impl<'a> Perform for Performer<'a> {
         // string leave the displayed cells alone.
         let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         self.grid.output_changed |= matches!((byte, intermediates),
-            (b'D' | b'E' | b'M' | b'c', []) | (b'8', [b'#']));
+            (b'c', []) | (b'8', [b'#']));
         match (byte, intermediates) {
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
@@ -706,7 +706,7 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
-        self.grid.output_changed |= self.grid.synchronized_update()
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
             && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 

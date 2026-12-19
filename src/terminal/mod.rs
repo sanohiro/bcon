@@ -559,8 +559,17 @@ impl TerminalImage {
             && (self.loop_count <= 1 || self.current_loop < self.loop_count - 1)
             && !(self.animation_state == AnimationState::Loading
                 && self.current_frame + 1 >= self.total_frames())
-            // With every frame gapless each tick would land on the same frame.
-            && (self.root_gap > 0 || self.frames.iter().any(|frame| frame.gap > 0))
+            && self.has_timed_destination()
+    }
+
+    fn has_timed_destination(&self) -> bool {
+        // An endless loop with one timed frame can only return to that
+        // frame. Finite and loading sequences still need to reach their end.
+        let endless = self.animation_state == AnimationState::Running && self.loop_count <= 1;
+        (self.root_gap > 0 && (!endless || self.current_frame != 0))
+            || self.frames.iter().enumerate().any(|(i, frame)| {
+                frame.gap > 0 && (!endless || self.current_frame != i as u32 + 1)
+            })
     }
 
     #[cfg(test)]
@@ -582,7 +591,7 @@ impl TerminalImage {
         // spec: v=0 is ignored, v=1 loops forever, v=n (n>1) plays n-1
         // times; kitty itself uses max_loops = v - 1.
         let total = self.total_frames();
-        let mut changed = false;
+        let previous = self.current_frame;
         for _ in 0..total {
             let next = (self.current_frame + 1) % total;
             if next == 0 {
@@ -598,11 +607,11 @@ impl TerminalImage {
                 }
             }
             self.current_frame = next;
-            changed = true;
             if self.frame_gap(next) > 0 {
                 break;
             }
         }
+        let changed = previous != self.current_frame;
         if changed && std::mem::take(&mut self.hidden_frame_edited) {
             self.revision = next_image_revision();
         }
@@ -1467,7 +1476,8 @@ impl Terminal {
         self.pending_output.start = consumed;
         self.finish_reset();
         // Only the cursor at the end of this PTY batch is presented.
-        self.grid.output_changed |= initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= self.grid.cursor_visible()
+            && initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
         if self.scroll_offset > 0 {
             let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
             let anchored = self.scroll_offset.saturating_add(added);
@@ -3745,6 +3755,7 @@ impl Terminal {
     }
 
     pub fn animation_deadline(&self) -> Option<std::time::Instant> {
+        if !self.grid.visible { return None; }
         self.images.images.values()
             .filter(|image| Self::visible_animation(&self.grid, self.scroll_offset, image))
             .map(|image| image.last_frame_time
@@ -3753,6 +3764,7 @@ impl Terminal {
     }
 
     pub fn advance_animations(&mut self, now: std::time::Instant) -> bool {
+        if !self.grid.visible { return false; }
         let mut changed = false;
         for image in self.images.images.values_mut() {
             if Self::visible_animation(&self.grid, self.scroll_offset, image)
@@ -3913,7 +3925,8 @@ impl Terminal {
                 self.end_search();
             }
         }
-        true
+        // A hidden pane keeps the completed results for its next reveal.
+        self.grid.visible
     }
 
     fn begin_search(&mut self, action: SearchAction) {
@@ -4450,7 +4463,8 @@ impl Terminal {
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             self.vt_parser.advance(&mut performer, byte);
         }
-        self.grid.output_changed |= initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= self.grid.cursor_visible()
+            && initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
         self.update_search_after_output();
     }
 }
@@ -4573,6 +4587,22 @@ mod animation_tests {
     }
 
     #[test]
+    fn stationary_loops_sleep_until_another_frame_can_be_shown() {
+        let mut image = animated(&[0, 10], 0, AnimationState::Running);
+        assert_eq!(run(&mut image, 5), [1]);
+        assert!(!image.is_animating());
+        image.root_gap = 10;
+        assert_eq!(run(&mut image, 2), [0, 1]);
+        let mut image = animated(&[10, 0], 1, AnimationState::Running);
+        assert!(!image.is_animating());
+        image.loop_count = 3;
+        assert_eq!(run(&mut image, 5), [1]);
+        assert_eq!(image.current_loop, 2);
+        assert!(!image.is_animating());
+        assert_eq!(run(&mut animated(&[10, 0], 1, AnimationState::Loading), 3), [1]);
+    }
+
+    #[test]
     fn virtual_animation_needs_a_rendered_tile() {
         let mut t = Terminal::new(8, 2).unwrap();
         t.set_cell_size(8, 16);
@@ -4593,6 +4623,11 @@ mod animation_tests {
         assert!(t.animation_deadline().is_none());
         feed_output(&mut t, b"\x1b_Ga=p,i=1,q=2\x1b\\");
         let due = t.animation_deadline().unwrap();
+        t.set_visible(false);
+        assert!(t.animation_deadline().is_none());
+        assert!(!t.advance_animations(due));
+        t.set_visible(true);
+        assert_eq!(t.animation_deadline(), Some(due));
         feed_output(&mut t, b"\r\nA\r\nB");
         assert!(t.animation_deadline().is_none());
         assert!(!t.advance_animations(due));
@@ -5116,6 +5151,29 @@ mod animation_tests {
         assert!(term.grid.output_changed);
         assert_eq!(term.grid.cell(0, 0).ch(), 'X');
         assert!(term.grid.cell(0, 0).attrs.contains(grid::CellAttrs::BOLD));
+    }
+
+    #[test]
+    fn hidden_cursor_motion_only_paints_when_it_scrolls() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        feed_output(&mut t, b"\x1b[?25l");
+        for (seq, row, col) in [
+            ("\x1b[2;3H", 1, 2), ("\r", 1, 0), ("\n", 2, 0),
+            ("\x1bM", 1, 0), ("\x1bD", 2, 0), ("\x1bE", 3, 0),
+            ("\x1b[?2026h\x1b[H\t\x1bD\x1b[?2026l", 1, 8),
+        ] {
+            t.grid.output_changed = false;
+            for byte in seq.as_bytes() {
+                feed_output(&mut t, std::slice::from_ref(byte));
+                assert!(!t.grid.output_changed && !t.grid.frame_complete, "{seq:?}");
+            }
+            assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (row, col));
+        }
+        for seq in ["\x1b[4H\n", "\x1b[H\x1bM", "\x1b[?25h", "\n", "\x1bM"] {
+            t.grid.output_changed = false;
+            feed_output(&mut t, seq.as_bytes());
+            assert!(t.grid.output_changed, "{seq:?}");
+        }
     }
 
     #[test]
@@ -5877,6 +5935,19 @@ mod review_regression_tests {
         let hits = &t.search.as_ref().unwrap().matches;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits.get(1), Some((49, 0, 49, 3)));
+    }
+
+    #[test]
+    fn hidden_search_finishes_without_repainting_the_active_tab() {
+        let mut t = term(8, 4, b"hit");
+        t.start_search();
+        t.append_search_text("hit");
+        t.begin_search(SearchAction::Submit);
+        t.set_visible(false);
+        while t.search_pending() { assert!(!t.advance_search()); }
+        t.set_visible(true);
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 1);
+        assert!(t.grid.has_dirty_rows());
     }
 
     #[test]

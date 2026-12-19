@@ -3233,7 +3233,8 @@ impl Grid {
             self.edited_from = self.edited_from.min(self.scrollback_total + self.cursor_row as u64);
         }
         if self.cursor_row == self.scroll_bottom {
-            // Scroll if at bottom of scroll region
+            // Scrolling changes pixels even with a hidden cursor.
+            self.output_changed = true;
             self.scroll_up(1);
         } else if self.cursor_row < self.rows - 1 {
             self.cursor_row += 1;
@@ -3244,7 +3245,7 @@ impl Grid {
     pub fn reverse_index(&mut self) {
         self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
-            // Scroll down if at top of scroll region
+            self.output_changed = true;
             self.scroll_down(1);
         } else if self.cursor_row > 0 {
             self.cursor_row -= 1;

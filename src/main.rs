@@ -5350,6 +5350,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let previous_scroll = tab_mgr.active_terminal().grid.scrollback_total();
         let display_paused = output_retry.is_some() || trial_until.is_some();
         tab_mgr.update_visibility(restore.master && !display_paused);
+        // A hidden terminal cursor can still anchor IME overlays.
+        let ime_anchor = (!preedit.is_empty() || candidate_state.is_some()).then(|| {
+            let grid = &tab_mgr.active_terminal().grid;
+            (grid.cursor_row, grid.cursor_col)
+        });
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none() && !display_paused);
         if visible_changed { startup.mark("pty_change"); }
         // Update tab title from active pane's window title (OSC 0/2)
@@ -5364,6 +5369,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let term = tab_mgr.active_terminal_mut();
 
         needs_redraw |= visible_changed;
+        if ime_anchor.is_some_and(|pos| pos != (term.grid.cursor_row, term.grid.cursor_col)) {
+            if term.is_synchronized_update() {
+                term.grid.defer_sync_redraw();
+            } else {
+                needs_redraw = true;
+            }
+        }
 
         if focused_changed {
             latency::output();
@@ -5512,6 +5524,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if echo_wait_until.is_some_and(|at| needs_redraw || Instant::now() >= at) {
             echo_wait_until = None;
             needs_redraw = true;
+        }
+        // A single synchronized pane cannot be presented. Preserve the
+        // request before touching the GPU, including for an empty update.
+        if needs_redraw && (tab_mgr.is_zoomed() || tab_mgr.active_tab().pane_count() == 1)
+            && tab_mgr.active_terminal().is_synchronized_update()
+        {
+            tab_mgr.active_terminal_mut().grid.defer_sync_redraw();
+            needs_redraw = false;
+            scroll_batch_until = None;
         }
         let focused = tab_mgr.active_terminal_mut();
         let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
