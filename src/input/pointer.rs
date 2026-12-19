@@ -139,6 +139,12 @@ pub struct PointerState {
 }
 
 impl PointerState {
+    /// Keep routing to the original pane until the last app button is
+    /// released or the local selection drag finishes.
+    pub fn captured(&self) -> bool {
+        !self.held.is_empty() || self.drag.is_some()
+    }
+
     /// End only presses sent to the application. Interrupted local selections
     /// must not trigger a copy like a real left-button release would.
     pub fn cancel(&mut self, owner: &Terminal) {

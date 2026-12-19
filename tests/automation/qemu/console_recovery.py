@@ -434,6 +434,20 @@ sudo chvt 2""")
         assert "<32;1;" in reports and reports.endswith("m"), repr(reports)
         print("PASS drag remains in the original pane", flush=True)
 
+        guest.pointer(880, 200, "left")
+        sh(f": >events.{left}; : >events.{right}")
+        guest.pointer(150, 160, "right")
+        guest.pointer(150, 160, "left", False)
+        for down in (True, False):
+            guest.pointer(150, 160, "wheel-up", down)
+        guest.pointer(150, 160, "right", False)
+        reports = sh(f"cat events.{right}")
+        assert not sh(f"cat events.{left}"), "second button or wheel reached the hovered pane"
+        assert re.findall(r'\x1b\[<(0|2|64);1;\d+([Mm])', reports) == [
+            ("2", "M"), ("0", "m"), ("64", "M"), ("2", "m")], repr(reports)
+        assert state()[0] == right
+        print("PASS drag owns additional buttons and wheel until the last release", flush=True)
+
         # Remove the PS/2 mouse first. The USB tablet must keep the cursor
         # visible until it too is unplugged. Replug without sending motion.
         guest.pointer(300, 250)

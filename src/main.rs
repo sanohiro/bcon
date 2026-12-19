@@ -4953,9 +4953,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
 
-                // The tab strip owns new pointer actions. Existing drags still
-                // receive motion and release even when crossing the strip.
-                if tab_bar_visible {
+                // Additional presses and wheel events belong to an existing
+                // drag too, even over another pane, a divider or the tab strip.
+                let captured = pointer.captured();
+                if tab_bar_visible && !captured {
                     match mouse {
                         input::MouseEvent::ButtonPress { button, x, y, .. } if *y as f32 >= tab_bar_y => {
                             if *button == input::MouseButton::Left {
@@ -4966,10 +4967,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             continue;
                         }
-                        input::MouseEvent::Move { y, .. } if *y as f32 >= tab_bar_y
-                            && pointer.drag.is_none() && pointer.held.is_empty() => continue,
+                        input::MouseEvent::Move { y, .. } if *y as f32 >= tab_bar_y => continue,
                         input::MouseEvent::Scroll { axis, notches, y, stream, .. } if *y as f32 >= tab_bar_y => {
-                            if *axis == input::ScrollAxis::Vertical && pointer.drag.is_none() && pointer.held.is_empty() {
+                            if *axis == input::ScrollAxis::Vertical {
                                 let steps = pointer.wheel(WheelTarget::TabBar, *stream).menu_steps(*notches);
                                 if steps != 0 {
                                     let idx = tab_mgr.active_tab.saturating_add_signed(steps as isize)
@@ -4989,7 +4989,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let pane_at = |x: f64, y: f64| pane_hit_rects.iter()
                     .find(|(_, r)| r.contains(x as f32, y as f32));
                 if let input::MouseEvent::ButtonPress { x, y, .. } = mouse {
-                    if multi_pane_mouse {
+                    if multi_pane_mouse && !captured {
                         let Some(&(pid, _)) = pane_at(*x, *y) else { continue };
                         if pid != current_active_pid {
                             tab_mgr.active_tab_mut().focus(pid);
@@ -5126,7 +5126,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     pointer.held.last().map(|b| *b as u8), mouse_mods.bits(), pixels);
                                 (col, row, pixels)
                             };
-                            if multi_pane_mouse && pointer.held.is_empty() {
+                            if multi_pane_mouse && !captured {
                                 let Some((pid, rect)) = pane_at(*x, *y) else { continue };
                                 let target = &tab_mgr.active_tab().panes[pid].terminal;
                                 if target.mouse_mode_enabled() {
@@ -5193,7 +5193,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         pointer.held.retain(|held| held != button);
                     }
                     input::MouseEvent::Scroll { axis, finger, lines, notches, x, y, stream } => {
-                        let (mouse_offset_x, mouse_offset_y, target) = if multi_pane_mouse {
+                        let (mouse_offset_x, mouse_offset_y, target) = if multi_pane_mouse && !captured {
                             let Some((pid, rect)) = pane_at(*x, *y) else { continue };
                             term = &mut tab_mgr.active_tab_mut().panes.get_mut(pid).unwrap().terminal;
                             (rect.x as f64, rect.y as f64, *pid)
@@ -5488,7 +5488,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // moved since an overlay opened or an application drag ended.
             let owner = if url_menu.is_some() || notification_panel_open {
                 None
-            } else if !pointer.held.is_empty() || pointer.drag.is_some() {
+            } else if pointer.captured() {
                 Some(tab.active_pane)
             } else if tab_bar_visible && mouse_y as f32 >= tab_bar_y {
                 None
