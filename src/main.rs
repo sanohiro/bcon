@@ -4766,7 +4766,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             // h / Left arrow: Move left
                             xkbcommon::xkb::keysyms::KEY_h | xkbcommon::xkb::keysyms::KEY_Left => {
-                                term.copy_mode_move(0, -1);
+                                term.copy_mode_glyph(false);
                             }
                             // j / Down arrow: Move down
                             xkbcommon::xkb::keysyms::KEY_j | xkbcommon::xkb::keysyms::KEY_Down => {
@@ -4778,7 +4778,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             // l / Right arrow: Move right
                             xkbcommon::xkb::keysyms::KEY_l | xkbcommon::xkb::keysyms::KEY_Right => {
-                                term.copy_mode_move(0, 1);
+                                term.copy_mode_glyph(true);
                             }
                             // v: Toggle selection
                             xkbcommon::xkb::keysyms::KEY_v => {
@@ -4809,11 +4809,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             // w: Word forward
                             xkbcommon::xkb::keysyms::KEY_w => {
-                                term.copy_mode_word_forward();
+                                term.copy_mode_word(true);
                             }
                             // b: Word backward
                             xkbcommon::xkb::keysyms::KEY_b => {
-                                term.copy_mode_word_backward();
+                                term.copy_mode_word(false);
                             }
                             // Ctrl+u: Half page up
                             xkbcommon::xkb::keysyms::KEY_u if ctrl => {

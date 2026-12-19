@@ -161,9 +161,9 @@ Enter copy mode with `Ctrl+Shift+Space` (default) to navigate and select text us
 
 | Key | Action |
 |-----|--------|
-| `h/j/k/l` | Move cursor |
+| `h/j/k/l` | Move cursor. Left and right step over whole glyphs and across soft wraps. |
 | `%` | Jump from a bracket to its matching partner across lines and scrollback (including Japanese brackets). |
-| `w/b` | Word forward/backward |
+| `w/b` | Move between whitespace-delimited words, including across lines and history. |
 | `0/$` | Line start/end |
 | `g/G` | Top/bottom of buffer |
 | `v` | Start/toggle selection |

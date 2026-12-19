@@ -4290,7 +4290,10 @@ impl Terminal {
         self.drag_anchor = None;
         // Start copy mode from current cursor position
         let cursor_row = self.grid.cursor_row;
-        let cursor_col = self.grid.cursor_col;
+        let mut cursor_col = self.grid.cursor_col.min(self.grid.cols() - 1);
+        while cursor_col > 0 && self.display_cell(cursor_row, cursor_col).width == 0 {
+            cursor_col -= 1;
+        }
         self.copy_mode = Some(CopyModeState::new(cursor_row, cursor_col));
         info!("Copy mode started: row={}, col={}", cursor_row, cursor_col);
     }
@@ -4418,52 +4421,72 @@ impl Terminal {
         }
     }
 
-    /// Copy mode: move forward by word
-    pub fn copy_mode_word_forward(&mut self) {
-        // Get necessary values first to avoid borrow issues
-        let (row, start_col, cols) = match self.copy_mode {
-            Some(ref cm) => (cm.cursor_row, cm.cursor_col, self.grid.cols()),
-            None => return,
-        };
+    pub fn copy_mode_glyph(&mut self, forward: bool) {
+        self.copy_mode_horizontal(forward, false);
+    }
 
-        let mut col = start_col;
+    pub fn copy_mode_word(&mut self, forward: bool) {
+        self.copy_mode_horizontal(forward, true);
+    }
 
-        // If currently in a word, skip to end of word
-        while col < cols - 1 {
-            let cell = self.display_cell(row, col);
-            if cell
-                .grapheme
-                .chars()
-                .next()
-                .map(|c| c.is_whitespace())
-                .unwrap_or(true)
-            {
+    /// Step over continuation cells and wrap padding. Only word motions
+    /// may cross a hard line break. Positions include scrollback.
+    fn copy_step(&self, (mut line, mut col): (usize, usize), forward: bool, words: bool)
+        -> Option<(usize, usize)>
+    {
+        let cols = self.grid.cols();
+        loop {
+            if forward {
+                col += 1;
+                if col >= cols {
+                    if !words && !self.grid.line_wrapped(line) { return None; }
+                    line += 1;
+                    if line >= self.grid.scrollback_len() + self.grid.rows() { return None; }
+                    col = 0;
+                }
+            } else if col == 0 {
+                line = line.checked_sub(1)?;
+                if !words && !self.grid.line_wrapped(line) { return None; }
+                col = cols - 1;
+            } else {
+                col -= 1;
+            }
+            let cell = self.line_cell(line, col);
+            if cell.width != 0 && !cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) {
+                return Some((line, col));
+            }
+        }
+    }
+
+    /// h/l move one glyph. w/b seek the start of a whitespace-delimited word.
+    fn copy_mode_horizontal(&mut self, forward: bool, words: bool) {
+        let Some(cm) = self.copy_mode else { return };
+        let first = self.grid.scrollback_len() - self.scroll_offset + cm.cursor_row;
+        let mut pos = (first, cm.cursor_col);
+        let blank = |(row, col)| self.line_cell(row, col).ch().is_whitespace();
+        let mut skipping_space = !forward || blank(pos);
+        while let Some(next) = self.copy_step(pos, forward, words) {
+            if !words {
+                pos = next;
                 break;
             }
-            col += 1;
-        }
-        // Skip whitespace
-        while col < cols - 1 {
-            let cell = self.display_cell(row, col);
-            if !cell
-                .grapheme
-                .chars()
-                .next()
-                .map(|c| c.is_whitespace())
-                .unwrap_or(true)
-            {
-                break;
+            if pos.0 != next.0 && !self.grid.line_wrapped(pos.0.min(next.0)) {
+                if !forward && !skipping_space { break; }
+                skipping_space = true;
             }
-            col += 1;
-        }
-
-        // Apply result
-        if let Some(ref mut cm) = self.copy_mode {
-            cm.cursor_col = col;
-            if cm.selecting {
-                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+            let space = blank(next);
+            if forward {
+                pos = next;
+                if skipping_space && !space { break; }
+                skipping_space |= space;
+            } else {
+                if !skipping_space && space { break; }
+                skipping_space = space;
+                pos = next;
             }
         }
+        if words && blank(pos) { return; }
+        self.copy_mode_move(pos.0 as isize - first as isize, pos.1 as isize - cm.cursor_col as isize);
     }
 
     /// Jump from a delimiter to its mate, counting nested pairs of the same kind.
@@ -4514,54 +4537,6 @@ impl Terminal {
                 return;
             }
             if forward { line += 1; } else if line > 0 { line -= 1; } else { break; }
-        }
-    }
-
-    /// Copy mode: move backward by word
-    pub fn copy_mode_word_backward(&mut self) {
-        // Get necessary values first to avoid borrow issues
-        let (row, start_col) = match self.copy_mode {
-            Some(ref cm) => (cm.cursor_row, cm.cursor_col),
-            None => return,
-        };
-
-        let mut col = start_col;
-
-        // Skip whitespace
-        while col > 0 {
-            let cell = self.display_cell(row, col - 1);
-            if !cell
-                .grapheme
-                .chars()
-                .next()
-                .map(|c| c.is_whitespace())
-                .unwrap_or(true)
-            {
-                break;
-            }
-            col -= 1;
-        }
-        // Go to start of word
-        while col > 0 {
-            let cell = self.display_cell(row, col - 1);
-            if cell
-                .grapheme
-                .chars()
-                .next()
-                .map(|c| c.is_whitespace())
-                .unwrap_or(true)
-            {
-                break;
-            }
-            col -= 1;
-        }
-
-        // Apply result
-        if let Some(ref mut cm) = self.copy_mode {
-            cm.cursor_col = col;
-            if cm.selecting {
-                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
-            }
         }
     }
 
@@ -7195,6 +7170,35 @@ mod review_regression_tests {
                 assert!(page.copy_mode == single.copy_mode);
             }
         }
+    }
+
+    #[test]
+    fn copy_motions_skip_continuations_and_cross_soft_wraps() {
+        let mut t = term(5, 2, "日本語 xy\r\nnext".as_bytes());
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        t.copy_mode_toggle_selection();
+        t.copy_mode_glyph(true);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
+        t.copy_mode_glyph(true);
+        assert_eq!(t.copy_mode.unwrap().cursor_row, 1);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 0);
+        assert_eq!(t.get_selection_text(), "日本語");
+        t.copy_mode_glyph(false);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
+        t.copy_mode_word(true);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 3);
+        t.copy_mode_word(true);
+        assert_eq!((t.scroll_offset, t.copy_mode.unwrap().cursor_col), (0, 0));
+        t.copy_mode_word(false);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 3);
+        t.copy_mode_word(false);
+        assert_eq!((t.scroll_offset, t.copy_mode.unwrap().cursor_col), (1, 0));
+        let mut t = term(4, 2, "ab日".as_bytes());
+        t.enter_copy_mode();
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
+        t.copy_mode_glyph(true);
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
     }
 
     #[test]
