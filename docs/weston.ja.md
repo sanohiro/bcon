@@ -82,3 +82,40 @@ QEMU の `planes` で最初に小さな画像を履歴に送り、1000×500 の�
 - Rust 単体519件と統合1件、Python 49件、QEMU 61件、virgl 3件が成功した。Rust で既定の対象外の20件は今回の追加調査では実行していない。先行転送の判定調整後には `planes`、`kitty`、`video`、`mpv`、`yazi` も再実行した。
 - リリース版の画面更新検査は全15種類で0フレームだった。各測定で端末の応答も確認した。
 - 変更前後の17画面が全画素一致した。新しい `kitty-crop-reveal` では、中央の緑色を表示中に左上の赤い画素を青に変更した。表示位置を左上の画素に切り替えると、60×40の全2400画素が青になった。
+
+## 端末以外の起動・運用処理を含む再調査
+
+同じ Weston 13ee732 を使い、起動から入力、描画、設定の再読み込み、セッションの終了までを追った。
+
+### 改行モードと Enter
+
+[Weston Terminal の Return](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/clients/terminal.c#L2468-2474) は改行モードに応じて CR または CRLF を送る。bcon は受信した LF の処理とモード照会には対応していたが、送信時には常に CR だった。
+
+アプリが `CSI 20 h` を指定したペインでは、通常の Enter とテンキーの Enter で CRLF を送る。`CSI 20 l` で既定の CR に戻る。Kitty や modifyOtherKeys でキーを符号化する場合はその報告を優先する。QEMU の `key-modes` はアプリ側で実際のバイト列を照合する。
+
+### 設定の再読み込み
+
+[Weston の設定パーサー](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/shared/config-parser.c#L502-509) は開いたファイルが通常ファイルか確認する。bcon では画面更新と同じスレッドで再読み込みするため、開く段階から `O_NONBLOCK` を指定した。名前付きパイプを開くときに書き手を待つのを防ぐ。通常ファイルへのリンクと既定値だけを使う `BCON_CONFIG=/dev/null` は従来どおり利用できる。
+
+### サービスの開始と終了
+
+[Weston の systemd 通知](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/frontend/systemd-notify.c#L85-159) は起動時と終了時に同じ通知先を使う。bcon は起動通知の直後に環境変数を消していたため、終了時には宛先が失われていた。先に起動したシェルには宛先が残っていた。
+
+起動直後に宛先を取り出し、子プロセスの環境から除いた。画面の準備ができた時点で `READY=1` を送り、通知に成功した場合は終了時に `STOPPING=1` を送る。ファイル名と Linux の抽象ソケット名の両方に対応する。送信はノンブロッキングで、受信側の停止時に再送はしない。付属のサービスは従来どおり `Type=simple` で、監視用の定期送信は追加していない。
+
+### 追加変更を見送った箇所
+
+| 対象 | bcon での判断 |
+|---|---|
+| [Vulkan](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/renderer-vulkan/vulkan-renderer.c#L1872-1900) と [Pixman](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/renderer-pixman/pixman-renderer.c#L562-603) | 可視領域と変更範囲の交差に描画を絞る。bcon でも画像の可視範囲と行の変更履歴を利用しており、バックエンドを増やす利点は確認できなかった。 |
+| [色変換とプレーン選択](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/backend-drm/state-propose.c#L218-239) | YUV や出力ごとの色変換を伴う直接表示にはハードウェアでの確認が必要。QEMU で適用条件を広げる判断は保留した。 |
+| [最後のキーボードの切断](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/libweston/input.c#L4232-4261) | bcon も最後の切断時にリピートと修飾状態を解除する。別のキーボードで押し続けているキーを保持する。 |
+| [フォーカス先の消滅](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/desktop-shell/shell.c#L511-555) | Weston は重なり順と親子関係から移動先を選ぶ。bcon の分割ペインでは分割ツリー上の位置を使い、非アクティブなペインを閉じてもフォーカスを維持する。 |
+| [子プロセスの回収](https://gitlab.freedesktop.org/wayland/weston/-/blob/13ee7328333af1300335eaa56946f021325185e3/frontend/main.c#L391-422) | bcon は PTY と補助プロセスが個別に終了状態を取得する。一括で回収すると別の処理が必要な終了状態を先に消費する。 |
+
+### 再調査の検証
+
+- Rust の単体537件と CLI 2件、Python 49件、QEMU 61件、virgl 3件が成功した。Rust の既定で除外される20件は未実行。
+- QEMU で実行中の設定ファイルを名前付きパイプに置き換えた。前の設定が維持され、スクリーンショット取得と文字入力が成功した。通常ファイルに戻すと再読み込みが成功した。
+- 同じゲストで通知を受信し、起動と SIGTERM による終了が各1回であること、子プロセスに通知先が残らないことを確認した。
+- リリース版の問い合わせ15種類はいずれも画面更新0フレーム。変更前と比較した18画面は RGB 全画素が一致した。

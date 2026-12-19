@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Send CRLF for legacy Return and keypad Enter when an application enables newline mode (CSI 20 h).
+- Reject configuration FIFOs without waiting for a writer, preserving the current settings on reload.
+- Keep NOTIFY_SOCKET out of terminal sessions and send STOPPING=1 on orderly shutdown after readiness, including for abstract Unix sockets.
 - Recompute the rollback mode and rotation when a second monitor makes the original display profile ambiguous.
 - Keep duplicate DRM timings with different driver labels from crowding out recovery options.
 - Wait for a direct config write to close before reloading and recheck settings after a file watcher queue overflow.
