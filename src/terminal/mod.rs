@@ -4921,6 +4921,50 @@ mod animation_tests {
     }
 
     #[test]
+    fn mixed_pty_reads_match_single_byte_delivery() {
+        // Exercise both the bulk paths and transitions between protocols.
+        let data = concat!(
+            "\x1b[?9h\x1b[?9$p\x1b[?1000h\x1b[?9$p\x1b[?1000$p",
+            "\x1b]7;kitty-shell-cwd:///日本;%20?#\x1b\\",
+            "\x1b]777;notify;test;one;二;\x07\x1b]9;4;1;73\x1b\\",
+            "\x1bP+q6B444335;6B555039\x1b\\",
+            "\x1b[?7l123456789❤\u{fe0f}\r\n\x1b[?7h123456789❤\u{fe0f}",
+            "日本語👩‍💻e\u{301}\x1b[44m\x1b[K\x1b[m\r\n",
+            "\x1b[?2026h\x1bPq#0;2;100;0;0~~\x1b\\",
+            "\x1b_Ga=t,i=4294967295,f=24,s=1,v=1,q=2;AAD/\x1b\\",
+            "\x1b_Ga=d,d=A;\x1b\\\x1b[?2026l\x1b[6n",
+        ).as_bytes();
+        let run = |mut seed: u32| {
+            let mut t = Terminal::new(10, 4).unwrap();
+            let mut rest = data;
+            while !rest.is_empty() {
+                let len = match seed {
+                    0 => 1,
+                    u32::MAX => rest.len(),
+                    _ => {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        1 + (seed as usize >> 16) % 43
+                    }
+                };
+                let (part, tail) = rest.split_at(len.min(rest.len()));
+                feed_output(&mut t, part);
+                rest = tail;
+            }
+            let g = &t.grid;
+            let rows = (0..g.scrollback_len() + g.rows()).map(|i| {
+                (g.display_row(i, g.scrollback_len()).unwrap().cells().to_vec(), g.line_wrapped(i))
+            }).collect::<Vec<_>>();
+            let notices = t.notifications.into_iter().map(|n| (n.title, n.body)).collect::<Vec<_>>();
+            (rows, g.cursor_row, g.cursor_col, t.replies.into_inner(), t.current_directory,
+             notices, t.active_progress, g.image_placements.clone())
+        };
+        let reference = run(0);
+        for seed in (1..=32).chain([u32::MAX]) {
+            assert_eq!(run(seed), reference, "seed {seed}");
+        }
+    }
+
+    #[test]
     fn split_queries_return_once_in_order_without_damage() {
         let seq = b"\x1b[6n\x1b[18t\x1b[?25$p\x1bP$qr\x1b\\\x1b]11;?\x07\x1b[5n";
         for i in 1..seq.len() {
