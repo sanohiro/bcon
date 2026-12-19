@@ -35,12 +35,12 @@ fn texture_rows(used: u32, limit: u32) -> u32 {
 /// Bounding rectangle of new glyphs since the last upload. The CPU copy
 /// retains its full row stride even when only a few columns are dirty.
 #[derive(Default, Debug, PartialEq)]
-struct AtlasDamage {
+struct AtlasRect {
     cols: std::ops::Range<u32>,
     rows: std::ops::Range<u32>,
 }
 
-impl AtlasDamage {
+impl AtlasRect {
     fn add(&mut self, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) {
         if self.rows.is_empty() {
             *self = Self { cols, rows };
@@ -50,6 +50,10 @@ impl AtlasDamage {
             self.rows.start = self.rows.start.min(rows.start);
             self.rows.end = self.rows.end.max(rows.end);
         }
+    }
+
+    fn area(&self) -> usize {
+        self.cols.len() * self.rows.len()
     }
 
     fn upload(self, gl: &glow::Context, width: u32, format: u32, data: &[u8]) {
@@ -75,4 +79,70 @@ impl AtlasDamage {
             if strided { gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0); }
         }
     }
+}
+
+/// Glyphs are packed left to right. A wrap can leave two small patches
+/// at opposite edges of the atlas. Bound the number of uploads to two.
+#[derive(Default)]
+struct AtlasDamage {
+    first: AtlasRect,
+    rest: AtlasRect,
+}
+
+impl AtlasDamage {
+    fn full(width: u32, rows: u32) -> Self {
+        Self { first: AtlasRect { cols: 0..width, rows: 0..rows }, rest: AtlasRect::default() }
+    }
+
+    fn end(&self) -> u32 {
+        self.first.rows.end.max(self.rest.rows.end)
+    }
+
+    fn add(&mut self, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) {
+        if !self.first.rows.is_empty() && rows.start > self.first.rows.start {
+            self.rest.add(cols, rows);
+        } else {
+            self.first.add(cols, rows);
+        }
+    }
+
+    fn regions(self) -> [AtlasRect; 2] {
+        let Self { first, rest } = self;
+        if rest.rows.is_empty() { return [first, rest]; }
+        let mut bounds = AtlasRect::default();
+        bounds.add(first.cols.clone(), first.rows.clone());
+        bounds.add(rest.cols.clone(), rest.rows.clone());
+        if (first.area() + rest.area()) * 2 <= bounds.area() {
+            [first, rest]
+        } else {
+            [bounds, AtlasRect::default()]
+        }
+    }
+
+    fn upload(self, gl: &glow::Context, width: u32, format: u32, data: &[u8]) {
+        for rect in self.regions() {
+            rect.upload(gl, width, format, data);
+        }
+    }
+}
+
+#[test]
+fn atlas_wrap_splits_sparse_updates_but_keeps_dense_and_full_uploads_together() {
+    let mut damage = AtlasDamage::default();
+    damage.add(2028..2048, 4..24);
+    damage.add(0..20, 28..48);
+    damage.add(20..40, 28..44);
+    assert_eq!(damage.end(), 48);
+    let [tail, head] = damage.regions();
+    assert_eq!(tail, AtlasRect { cols: 2028..2048, rows: 4..24 });
+    assert_eq!(head, AtlasRect { cols: 0..40, rows: 28..48 });
+
+    let mut dense = AtlasDamage::default();
+    dense.add(12..2048, 4..25);
+    dense.add(0..2040, 24..45);
+    dense.add(0..30, 44..65);
+    assert_eq!(dense.regions(), [AtlasRect { cols: 0..2048, rows: 4..65 }, AtlasRect::default()]);
+    let mut full = AtlasDamage::full(2048, 65);
+    full.add(10..30, 64..84);
+    assert_eq!(full.regions(), [AtlasRect { cols: 0..2048, rows: 0..84 }, AtlasRect::default()]);
 }

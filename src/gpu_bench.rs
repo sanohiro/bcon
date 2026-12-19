@@ -465,6 +465,28 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                 glow::PixelPackData::Slice(&mut pixel));
             assert_eq!(pixel[..3], rgb);
         }
+        // Cross another shelf without growing the texture. Both ends of
+        // the split upload must reach the GPU, including the nonzero x offset.
+        for id in 66..128 {
+            emoji.add_glyph(id, solid(vec![0, 255, 0, 255]), 16).unwrap();
+        }
+        emoji.upload_if_dirty(&gl);
+        let tail = emoji.add_glyph(128, solid(vec![255, 0, 0, 255]), 16).unwrap();
+        let head = emoji.add_glyph(129, solid(vec![0, 0, 255, 255]), 16).unwrap();
+        assert!(tail.uv_x > head.uv_x && tail.uv_y < head.uv_y);
+        emoji.upload_if_dirty(&gl);
+        assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
+        icons.begin();
+        for (x, glyph) in [(0., tail), (32., head)] {
+            icons.push_emoji(x, 0., 32., 32., glyph.uv_x, glyph.uv_y, glyph.uv_w, glyph.uv_h);
+        }
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        icons.flush(&gl, &emoji, W, H);
+        for (x, rgb) in [(16, [255, 0, 0]), (48, [0, 0, 255])] {
+            gl.read_pixels(x, H as i32 - 16, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixel));
+            assert_eq!(pixel[..3], rgb);
+        }
         icons.destroy(&gl);
         emoji.destroy(&gl);
 

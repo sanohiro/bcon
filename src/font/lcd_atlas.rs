@@ -501,20 +501,19 @@ impl LcdGlyphAtlas {
 
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
-        if self.damage.rows.is_empty() { return; }
+        if self.damage.end() == 0 { return; }
         let format = AtlasFormat::new(self.lcd_mode);
         let mut damage = std::mem::take(&mut self.damage);
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            if damage.rows.end > self.texture_rows {
-                self.texture_rows = super::texture_rows(damage.rows.end, self.atlas_height);
+            if damage.end() > self.texture_rows {
+                self.texture_rows = super::texture_rows(damage.end(), self.atlas_height);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D, 0, format.internal as i32, self.atlas_width as i32,
                     self.texture_rows as i32, 0, format.external, glow::UNSIGNED_BYTE, None,
                 );
                 // Redefining the texture discards every previous shelf.
-                damage.rows.start = 0;
-                damage.cols = 0..self.atlas_width;
+                damage = super::AtlasDamage::full(self.atlas_width, damage.end());
             }
             damage.upload(gl, self.atlas_width, format.external, &self.atlas_data);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1042,10 +1041,7 @@ impl LcdGlyphAtlas {
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
         let stride = self.atlas_width as usize * AtlasFormat::new(self.lcd_mode).channels;
-        self.damage = super::AtlasDamage {
-            cols: 0..self.atlas_width,
-            rows: 0..(self.atlas_data.len() / stride) as u32,
-        };
+        self.damage = super::AtlasDamage::full(self.atlas_width, (self.atlas_data.len() / stride) as u32);
     }
 
     pub fn is_full(&self) -> bool { self.full }

@@ -1650,10 +1650,9 @@ impl EmojiAtlas {
 
                 // SRGB8_ALPHA8: GPU automatically converts sRGB -> linear
                 // (no need for manual conversion in shader)
-                if new_texture || self.damage.rows.end > self.texture_rows {
-                    self.texture_rows = super::texture_rows(self.damage.rows.end, self.height);
-                    self.damage.rows.start = 0;
-                    self.damage.cols = 0..self.width;
+                if new_texture || self.damage.end() > self.texture_rows {
+                    self.texture_rows = super::texture_rows(self.damage.end(), self.height);
+                    self.damage = super::AtlasDamage::full(self.width, self.damage.end());
                     gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::SRGB8_ALPHA8 as i32, self.width as i32,
                         self.texture_rows as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
                 }
@@ -1696,10 +1695,7 @@ impl EmojiAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.damage = super::AtlasDamage {
-            cols: 0..self.width,
-            rows: 0..(self.data.len() / (self.width as usize * 4)) as u32,
-        };
+        self.damage = super::AtlasDamage::full(self.width, (self.data.len() / (self.width as usize * 4)) as u32);
         self.dirty = !self.data.is_empty();
     }
 
@@ -1817,11 +1813,11 @@ mod tests {
         atlas.add_glyph(1, pixel, 18).unwrap();
         assert_eq!(atlas.data.len(), 37 * atlas.width as usize * 4);
         assert_eq!(&atlas.data[..4], &[255, 0, 0, 255]);
-        assert_eq!(atlas.damage.cols, 0..36);
-        assert_eq!(atlas.damage.rows, 0..37);
+        assert_eq!(atlas.damage.first.cols, 0..36);
+        assert_eq!(atlas.damage.first.rows, 0..37);
         atlas.invalidate();
-        assert_eq!(atlas.damage.cols, 0..atlas.width);
-        assert_eq!(atlas.damage.rows, 0..37);
+        assert_eq!(atlas.damage.first.cols, 0..atlas.width);
+        assert_eq!(atlas.damage.first.rows, 0..37);
         atlas.resize(16);
         assert!(atlas.data.is_empty() && atlas.glyphs.is_empty());
         assert!(!atlas.dirty);
