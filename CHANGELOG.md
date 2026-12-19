@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reuse LCD text shader uniforms until the viewport, rotation or rendering settings change.
+
 - Restore software pointer damage per back buffer on stable text screens. Skip empty image passes and off-pane quads before normal texture uploads.
 
 - Skip pane redraws when navigation has no target, resizing cannot change the split, or zoom has only one pane.
@@ -34,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Keep directional pane focus and swaps on adjacent edges, including asymmetric splits.
+- Discard stale high-resolution wheel fractions after more than 500 ms of wheel inactivity.
 
 - Preserve overlapping named Kitty images at the same z-index and draw lower IDs first so transparent pixels and layer deletion reveal the image underneath.
 

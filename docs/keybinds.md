@@ -63,6 +63,10 @@ to cancel. Focus follows the moved pane and the split ratios stay fixed.
 With a single pane or while zoomed, the prefix goes to the application.
 The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
 
+Focus and swap commands choose a pane sharing the requested edge. When
+several panes touch it, the longest shared segment wins. At the outer edge
+of the layout the command leaves the panes and focus in place.
+
 Set `swap_pane` under `[keybinds]` to change the prefix or use `[]` to
 disable it. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
 and `swap_down` are unbound by default. Remove any explicit bindings

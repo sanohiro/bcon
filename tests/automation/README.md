@@ -211,7 +211,7 @@ Keep these fault tests inside the guest.
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
 | `gpu` | In a temporary debug build, switch VTs just before a real page flip. Check that losing DRM master during the switch skips display recovery while a foreground EACCES retries the frame. Force a one-shot swap failure and block context recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
 | `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
-| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
+| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps across device changes and pauses, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
 
 The login soak saves each completed cycle in `soak.tsv` and the service
