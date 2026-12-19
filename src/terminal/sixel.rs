@@ -324,10 +324,11 @@ impl SixelDecoder {
             // Color definition: #Pc;Pu;Px;Py;Pz (1 = HLS, 2 = RGB 0-100)
             let rgb = match pu {
                 1 => hls_to_rgb(px.min(360), py.min(100), pz.min(100)),
-                2 => {
-                    let channel = |v: u32| (v.min(100) * 255 / 100) as u8;
-                    (channel(px), channel(py), channel(pz))
-                }
+                2 => (
+                    percent_channel(px),
+                    percent_channel(py),
+                    percent_channel(pz),
+                ),
                 _ => return,
             };
             self.palette[color_idx as usize] = [rgb.0, rgb.1, rgb.2, 255];
@@ -584,13 +585,17 @@ impl Default for SixelDecoder {
     }
 }
 
+fn percent_channel(value: u32) -> u8 {
+    ((value.min(100) * 255 + 50) / 100) as u8
+}
+
 /// Convert HLS (0-360, 0-100, 0-100) to RGB (0-255)
 /// DEC's hue wheel starts at blue (0 = blue, 120 = red, 240 = green), so it is
 /// rotated onto the usual red-based wheel first, as xterm does.
 fn hls_to_rgb(h: u32, l: u32, s: u32) -> (u8, u8, u8) {
     if s == 0 {
         // Achromatic
-        let v = (l * 255 / 100).min(255) as u8;
+        let v = percent_channel(l);
         return (v, v, v);
     }
 
@@ -824,6 +829,15 @@ mod tests {
         // ...and painted pixels beyond it still count.
         let img = decode(&[0, 1], b"\"1;1;2;2#1~~~");
         assert_eq!((img.width, img.height), (3, 6));
+    }
+
+    #[test]
+    fn palette_percentages_round_to_the_nearest_channel() {
+        let img = decode(&[], b"#1;2;3;50;99@#2;1;0;50;0@#3;2;0;100;101@");
+        assert_eq!(
+            img.data,
+            [8, 128, 252, 255, 128, 128, 128, 255, 0, 255, 255, 255]
+        );
     }
 
     #[test]
