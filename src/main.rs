@@ -2679,8 +2679,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut font_size_delta: i32 = 0;
 
     // Modifier state tracking (Ctrl: URL click, Shift: forced local selection)
-    let mut ctrl_pressed = false;
-    let mut shift_pressed = false;
+    let mut mouse_mods = input::pointer::MouseModifiers::default();
 
 
     // Screenshot flag
@@ -2944,8 +2943,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             log::debug!("Failed to send FocusOut event: {}", e);
                         }
 
-                        ctrl_pressed = false;
-                        shift_pressed = false;
+                        mouse_mods = Default::default();
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
@@ -3073,8 +3071,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             log::debug!("Failed to send FocusOut event: {}", e);
                         }
 
-                        ctrl_pressed = false;
-                        shift_pressed = false;
+                        mouse_mods = Default::default();
                         // Suspend input devices before releasing VT.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
@@ -3231,8 +3228,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // in-flight connection without blocking the login prompt.
                 ime_buses.clear();
                 pending_ime = None;
-                ctrl_pressed = false;
-                shift_pressed = false;
+                mouse_mods = Default::default();
                 input_since = latency::monotonic_usec().unwrap_or(0);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.reset_transient_input();
@@ -3260,8 +3256,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         {
             info!("System resumed, refreshing active console");
             if let Some(kb) = &mut evdev_keyboard { kb.reset_transient_input(); }
-            ctrl_pressed = false;
-            shift_pressed = false;
+            mouse_mods = Default::default();
             let term = tab_mgr.active_terminal_mut();
             pointer.cancel(term);
             pending_input.clear();
@@ -3814,8 +3809,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     vt.select_kernel_input(need_kernel)?;
                     compose.reset();
                     if vt.kernel_input() {
-                        ctrl_pressed = false;
-                        shift_pressed = false;
+                        mouse_mods = Default::default();
                         key_owners.clear();
                         search_keys.clear();
                         pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Key(_)));
@@ -3894,7 +3888,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     input::evdev::InputEvent::Mouse(input::MouseEvent::Gesture(..))));
             }
             if trial_until.is_some() || blind {
-                (ctrl_pressed, shift_pressed) = evdev_kb.mouse_modifiers();
+                mouse_mods = evdev_kb.mouse_modifiers();
                 // Never replay a held confirmation key (or invisible input)
                 // into the foreground process when the screen comes back.
                 evdev_kb.cancel_repeat();
@@ -4094,8 +4088,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // The modifier releases go to the other VT; don't let the
                         // held Ctrl/Shift copies outlive the switch (a later plain
                         // click would act as Ctrl+click or a forced selection).
-                        ctrl_pressed = false;
-                        shift_pressed = false;
+                        mouse_mods = Default::default();
                         let mut handled = false;
 
                         #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -4126,8 +4119,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
 
                     // Update modifier state for mouse handling
-                    ctrl_pressed = raw.mods_ctrl;
-                    shift_pressed = raw.mods_shift;
+                    mouse_mods = input::pointer::MouseModifiers {
+                        ctrl: raw.mods_ctrl, shift: raw.mods_shift, alt: raw.mods_alt,
+                    };
 
                     if !raw.is_press {
                         if let Some(owner) = search_keys.get(&raw.keycode) {
@@ -4993,7 +4987,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
                         // Ctrl+Left click: Copy URL to clipboard
-                        if ctrl_pressed && *button == input::MouseButton::Left {
+                        if mouse_mods.ctrl && *button == input::MouseButton::Left {
                             let clamped_row = row.min(last_row);
                             let clamped_col = col.min(last_col);
                             if let Some(url) = term.detect_url_at(clamped_row, clamped_col) {
@@ -5003,16 +4997,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     std::time::Instant::now()
                                         + Duration::from_millis(BELL_FLASH_DURATION_MS),
                                 );
+                                needs_redraw = true;
+                                continue;
                             }
-                            needs_redraw = true;
-                            continue;
+                            // Outside a link let a tracking application handle Ctrl+click.
+                            if !term.mouse_mode_enabled() { continue; }
                         }
 
                         // Shift+Left/Middle overrides the app's mouse reporting
                         // so text can still be selected and pasted.
                         let mouse_mode = term.mouse_mode_enabled();
                         let bit = forced_local_bit(*button);
-                        if !mouse_mode || shift_pressed {
+                        if !mouse_mode || mouse_mods.shift {
                             pointer.forced_local |= bit;
                         } else {
                             pointer.forced_local &= !bit;
@@ -5028,7 +5024,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             pointer.position = (col.min(last_col), row.min(last_row), pixel_coords);
                             if term.send_mouse_press(
-                                *button as u8,
+                                *button as u8 | mouse_mods.bits(),
                                 col.min(last_col),
                                 row.min(last_row),
                                 pixel_coords,
@@ -5104,6 +5100,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 col.min(last_col),
                                 row.min(last_row),
                                 pointer.held.last().map(|b| *b as u8),
+                                mouse_mods.bits(),
                                 pixel_coords,
                             );
                         }
@@ -5134,7 +5131,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
                             pointer.position = (col.min(last_col), row.min(last_row), pixel_coords);
                             let _ = term.send_mouse_release(
-                                *button as u8,
+                                *button as u8 | mouse_mods.bits(),
                                 col.min(last_col),
                                 row.min(last_row),
                                 pixel_coords,
@@ -5227,7 +5224,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 (input::ScrollAxis::Horizontal, true) => 67,
                             };
                             for _ in 0..steps.unsigned_abs() {
-                                let _ = term.send_mouse_press(button, col.min(last_col), row.min(last_row), pixel);
+                                let _ = term.send_mouse_press(button | mouse_mods.bits(), col.min(last_col), row.min(last_row), pixel);
                             }
                         } else if steps != 0 && alternate {
                             let prefix = if term.grid.application_cursor_keys() { b'O' } else { b'[' };

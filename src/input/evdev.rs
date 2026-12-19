@@ -1021,9 +1021,9 @@ impl EvdevKeyboard {
 
     }
 
-    pub fn mouse_modifiers(&self) -> (bool, bool) {
-        let (shift, ctrl, _) = self.mods.current();
-        (ctrl, shift)
+    pub fn mouse_modifiers(&self) -> super::pointer::MouseModifiers {
+        let (shift, ctrl, alt) = self.mods.current();
+        super::pointer::MouseModifiers { shift, ctrl, alt }
     }
 
     pub fn cancel_repeat(&mut self) {

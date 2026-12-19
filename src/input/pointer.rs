@@ -8,6 +8,21 @@ use crate::{
     terminal::{Terminal, WheelRemainder},
 };
 
+/// Effective XKB state in dispatch order, including remapped modifiers.
+#[derive(Clone, Copy, Default)]
+pub struct MouseModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl MouseModifiers {
+    /// xterm Cb bits shared by button, motion and wheel reports.
+    pub fn bits(self) -> u8 {
+        (self.shift as u8) << 2 | (self.alt as u8) << 3 | (self.ctrl as u8) << 4
+    }
+}
+
 /// During a two-finger scroll, scroll_offset names the partially visible
 /// top row. The clipped fraction is presentation state, never PTY motion.
 pub struct HistorySlide {

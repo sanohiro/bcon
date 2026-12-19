@@ -3360,7 +3360,7 @@ impl Terminal {
             self.send_mouse_event(button, col, row, pixel_coords, false)
         } else {
             // Normal format: button 3 means release
-            self.send_mouse_event(3, col, row, None, true)
+            self.send_mouse_event(3 | (button & 0x1c), col, row, None, true)
         }
     }
 
@@ -3371,6 +3371,7 @@ impl Terminal {
         col: usize,
         row: usize,
         button_held: Option<u8>,
+        modifiers: u8,
         pixel_coords: Option<(u32, u32)>,
     ) -> Result<()> {
         // AnyEvent (1003) or ButtonEvent (1002) + button held only
@@ -3381,7 +3382,7 @@ impl Terminal {
         }
 
         // button code: 32+button if held, 35 if not
-        let cb = match button_held {
+        let cb = modifiers | match button_held {
             Some(b) => 32 + b, // motion + button
             None => 35,        // motion only
         };

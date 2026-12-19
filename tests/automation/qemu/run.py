@@ -506,14 +506,26 @@ class Guest:
             self.expect("panel-open", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is not None)
             self.keys("ctrl+shift+n")
             self.expect("panel-closed", lambda im: im.crop((im.width - 170, 250, im.width - 70, 350)).getbbox() is None)
+            # send-key can still be releasing the panel shortcut on the USB keyboard.
+            time.sleep(.25)
             self.pointer(103, 98, "right")
             self.pointer(103, 98, "right", False)
             self.pointer(103, 98, "wheel-up")
             self.pointer(103, 98, "wheel-up", False)
+            for code, button in (("ctrl", "left"), ("alt", "right"), ("ctrl", "wheel-up")):
+                key = {"type": "qcode", "data": code}
+                self.qmp("input-send-event", events=[{"type": "key", "data": {"key": key, "down": True}}])
+                time.sleep(.08)
+                self.pointer(103, 98, button)
+                self.pointer(103, 98, button, False)
+                self.qmp("input-send-event", events=[{"type": "key", "data": {"key": key, "down": False}}])
+                time.sleep(.08)
             self.shell("sudo modprobe uinput && sudo python3 touchpad.py tap")
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
             self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+shift+p")
-            expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M\033[<0;10;5M\033[<0;10;5m"
+            expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M"
+                        "\033[<16;10;5M\033[<16;10;5m\033[<10;10;5M\033[<10;10;5m\033[<80;10;5M"
+                        "\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
                         "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10")
         elif name == "ime-timeout":
