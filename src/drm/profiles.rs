@@ -2,7 +2,7 @@
 use super::{
     device::connector_priority,
     display::select_mode,
-    hotplug::{same_mode, ConnectorChanges},
+    hotplug::{same_timing, ConnectorChanges},
     ConnectorSnapshot, Device, DisplayConfig,
 };
 use crate::config::DisplayOutputConfig;
@@ -225,7 +225,7 @@ impl Profiles {
 
     pub fn baseline(&self, h: Handle, live: Option<Mode>, modes: &[Mode]) -> Option<Mode> {
         live.filter(|m| {
-            !self.replaced.contains(&h) || modes.iter().any(|other| same_mode(m, other))
+            !self.replaced.contains(&h) || modes.iter().any(|other| same_timing(m, other))
         })
         .or_else(|| self.history.get(&h).copied())
     }
@@ -406,18 +406,18 @@ impl Profiles {
             }
             for mode in current
                 .iter()
-                .filter(|m| !c.modes().iter().any(|other| same_mode(m, other)))
+                .filter(|m| !c.modes().iter().any(|other| same_timing(m, other)))
                 .chain(c.modes())
             {
                 let (w, h) = mode.size();
                 let mut tags = String::new();
-                if current.is_some_and(|m| same_mode(&m, mode)) {
+                if current.is_some_and(|m| same_timing(&m, mode)) {
                     tags.push_str(" [current]");
                 }
                 if mode.mode_type().contains(ModeTypeFlags::PREFERRED) {
                     tags.push_str(" [preferred]");
                 }
-                if candidate.is_some_and(|m| same_mode(&m, mode)) {
+                if candidate.is_some_and(|m| same_timing(&m, mode)) {
                     tags.push_str(" [candidate]");
                 }
                 println!("  {w}x{h} @ {} Hz{tags}", mode.vrefresh());
@@ -481,9 +481,23 @@ mod tests {
         let mut raw = drm_ffi::drm_mode_modeinfo::default();
         let a = Mode::from(raw);
         raw.name[30] = 7;
-        assert!(super::super::hotplug::same_mode(&a, &raw.into()));
+        assert!(super::super::hotplug::same_timing(&a, &raw.into()));
         raw.clock += 1;
-        assert!(!super::super::hotplug::same_mode(&a, &raw.into()));
+        assert!(!super::super::hotplug::same_timing(&a, &raw.into()));
+    }
+
+    #[test]
+    fn changed_preference_still_invalidates_the_connector_snapshot() {
+        let mut before = screen(1, 7);
+        before.modes = vec![mode(1280, 720)];
+        let mut after = before.clone();
+        let mut raw: drm_ffi::drm_mode_modeinfo = before.modes[0].into();
+        raw.type_ = 0;
+        after.modes[0] = raw.into();
+        assert!(same_timing(&before.modes[0], &after.modes[0]));
+        let handle = before.handle;
+        let changes = crate::drm::hotplug::detect_changes(&[before], &[after]);
+        assert_eq!(changes.mode_changed, [handle]);
     }
 
     #[test]

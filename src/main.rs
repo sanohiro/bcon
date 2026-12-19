@@ -3693,7 +3693,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         && (matches!(request, Request::Next | Request::Prefer(_))
                             || (request == Request::Restore && !reverting && target.is_some_and(|t| !t.matches(next))))
                         && !confirmed_outputs.iter().any(|&(h, mode, rotation, features)| {
-                            h == next.connector_handle && drm::hotplug::same_mode(&mode, &next.mode)
+                            h == next.connector_handle && drm::hotplug::same_timing(&mode, &next.mode)
                                 && rotation == next.rotation && features == safe
                         });
                     output.activate(old, next, safe, || {
@@ -3737,7 +3737,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     } else if reverting {
                         info!("Display reverted");
                     } else if trial_until.is_none() && !matches!(request, Request::Recover | Request::Reconfigure)
-                        && (safe != was_safe || next.connector_handle != display_config.connector_handle || !drm::hotplug::same_mode(&next.mode, &display_config.mode) || next.rotation != display_config.rotation) {
+                        && (safe != was_safe || next.connector_handle != display_config.connector_handle || !drm::hotplug::same_timing(&next.mode, &display_config.mode) || next.rotation != display_config.rotation) {
                         let old = drm::output::RestoreTarget::new(&display_config, was_safe);
                         if preview { trial_origin = Some(old); } else { previous_output = Some(old); }
                     }

@@ -170,10 +170,12 @@ fn collect_probe(
 
 // Mode's derived Eq includes unused bytes after the terminating NUL in
 // the DRM name. Drivers may change those on every probe.
-pub fn same_mode(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
+// The active CRTC and connector can report different type bits for
+// identical timings. Preferred status matters only when comparing probes.
+pub fn same_timing(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
     a.size() == b.size() && a.clock() == b.clock() && a.hsync() == b.hsync()
         && a.vsync() == b.vsync() && a.hskew() == b.hskew() && a.vscan() == b.vscan()
-        && a.flags() == b.flags() && a.vrefresh() == b.vrefresh() && a.mode_type() == b.mode_type()
+        && a.flags() == b.flags() && a.vrefresh() == b.vrefresh()
 }
 
 /// Detect changes between two connector snapshots
@@ -190,7 +192,9 @@ pub fn detect_changes(old: &[ConnectorSnapshot], new: &[ConnectorSnapshot]) -> C
                 } else if old.connected && !new_conn.connected {
                     changes.disconnected.push(old.clone());
                 } else if old.modes.len() != new_conn.modes.len()
-                    || old.modes.iter().zip(&new_conn.modes).any(|(a,b)| !same_mode(a,b))
+                    || old.modes.iter().zip(&new_conn.modes).any(|(a,b)| {
+                        a.mode_type() != b.mode_type() || !same_timing(a, b)
+                    })
                     || old.edid != new_conn.edid || old.port != new_conn.port {
                     changes.mode_changed.push(new_conn.handle);
                 }
