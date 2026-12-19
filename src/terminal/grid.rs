@@ -1314,7 +1314,7 @@ pub struct Grid {
     pub max_scrollback: usize,
     /// Saved cursor position
     saved_cursor: Option<(usize, usize)>,
-    /// Last printed character (for REP)
+    /// Last printed character for REP. NUL means nothing has been printed.
     last_char: char,
     /// Top of scroll region (0-indexed)
     scroll_top: usize,
@@ -1469,9 +1469,7 @@ impl Grid {
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
         // Initialize default tab stops at every 8th column
         let mut tab_stops = vec![false; cols];
-        for i in (8..cols).step_by(8) {
-            tab_stops[i] = true;
-        }
+        Self::default_tab_stops(&mut tab_stops);
 
         Self {
             cells: vec![Row::blank(cols); rows].into(),
@@ -1484,7 +1482,7 @@ impl Grid {
             scrollback_wrapped: VecDeque::new(),
             max_scrollback,
             saved_cursor: None,
-            last_char: ' ',
+            last_char: '\0',
             scroll_top: 0,
             scroll_bottom: rows - 1,
             zwj_cursor: None,
@@ -3275,6 +3273,7 @@ impl Grid {
     /// Move forward `n` tab stops (CHT)
     pub fn tab_forward(&mut self, n: usize) {
         for _ in 0..n.max(1) {
+            if self.cursor_col >= self.cols - 1 { break; }
             self.tab();
         }
     }
@@ -3284,6 +3283,7 @@ impl Grid {
         self.cancel_pending_wrap();
         for _ in 0..n.max(1) {
             let col = self.cursor_col.min(self.cols - 1);
+            if col == 0 { break; }
             self.cursor_col = (0..col).rev().find(|&c| self.tab_stops[c]).unwrap_or(0);
         }
     }
@@ -3307,6 +3307,15 @@ impl Grid {
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.mark_all_dirty();
+    }
+
+    fn default_tab_stops(stops: &mut [bool]) {
+        for stop in stops.iter_mut().skip(8).step_by(8) { *stop = true; }
+    }
+
+    pub(super) fn reset_tab_stops(&mut self) {
+        self.tab_stops.fill(false);
+        Self::default_tab_stops(&mut self.tab_stops);
     }
 
     /// Set tab stop at current cursor column (ESC H / HTS)
@@ -3855,6 +3864,8 @@ impl Grid {
     /// Repeat last character (CSI b / REP)
     pub fn repeat_char(&mut self, n: usize) {
         let ch = self.last_char;
+        if ch == '\0' || n == 0 { return; }
+        self.output_changed = true;
         for _ in 0..n {
             self.put_char(ch);
         }

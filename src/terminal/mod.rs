@@ -5423,6 +5423,47 @@ mod animation_tests {
     }
 
     #[test]
+    fn vte_tab_controls_are_passive_and_restore_standard_stops() {
+        let mut t = Terminal::new(24, 3).unwrap();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[5W");
+        assert!(!t.grid.output_changed);
+        feed_output(&mut t, b"\t");
+        assert_eq!(t.grid.cursor_col, 23);
+        feed_output(&mut t, b"\r\x1b[4G\x1b[W\r\t");
+        assert_eq!(t.grid.cursor_col, 3);
+        feed_output(&mut t, b"\x1b[2W\r\t");
+        assert_eq!(t.grid.cursor_col, 23);
+        feed_output(&mut t, b"\r\x1b[?4W\t");
+        assert_eq!(t.grid.cursor_col, 23);
+        t.grid.output_changed = false;
+        for b in b"\x1b[?5W" { feed_output(&mut t, &[*b]); }
+        assert!(!t.grid.output_changed);
+        feed_output(&mut t, b"\r\x1b[2I");
+        assert_eq!(t.grid.cursor_col, 16);
+        feed_output(&mut t, b"\x1b[65535Z");
+        assert_eq!(t.grid.cursor_col, 0);
+        feed_output(&mut t, b"\x1b[65535I");
+        assert_eq!(t.grid.cursor_col, 23);
+    }
+
+    #[test]
+    fn rep_after_reset_has_no_character_to_repeat() {
+        let mut t = Terminal::new(12, 3).unwrap();
+        for init in [b"".as_slice(), b"A\x1bc"] {
+            feed_output(&mut t, init);
+            t.grid.output_changed = false;
+            feed_output(&mut t, b"\x1b[3b");
+            assert_eq!(t.grid.cursor_col, 0);
+            assert!(!t.grid.output_changed);
+            feed_output(&mut t, b" \x1b[3b");
+            assert_eq!(t.grid.cursor_col, 4);
+            feed_output(&mut t, b"A\x1b[2b");
+            assert_eq!(t.grid.cell(0, 6).ch(), 'A');
+        }
+    }
+
+    #[test]
     fn iterm_marks_navigate_without_starting_a_shell_command() {
         let mut t = Terminal::with_scrollback(8, 3, 12, "xterm").unwrap();
         t.grid.output_changed = false;

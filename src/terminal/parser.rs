@@ -183,7 +183,7 @@ impl<'a> Perform for Performer<'a> {
         // display effects, including changes in multi-parameter commands.
         let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         self.grid.output_changed |= matches!((action, intermediates),
-            ('L' | 'M' | 'P' | '@' | 'S' | 'T' | 'b', [])
+            ('L' | 'M' | 'P' | '@' | 'S' | 'T', [])
             | ('p', [b'!']));
 
         match (action, intermediates) {
@@ -459,6 +459,14 @@ impl<'a> Perform for Performer<'a> {
                 }
                 trace!("Kitty keyboard: set flags={} mode={}", flags, mode);
             }
+            // CTC controls horizontal stops. Line tabulation is unsupported.
+            ('W', []) => match param0 {
+                0 => self.grid.set_tab_stop(),
+                2 => self.grid.clear_tab_stop(0),
+                4 | 5 => self.grid.clear_tab_stop(3),
+                _ => {}
+            },
+            ('W', [b'?']) if param0 == 5 => self.grid.reset_tab_stops(), // DECST8C
             ('g', []) => {
                 // TBC - Tabulation Clear
                 // 0: clear at current column, 3: clear all
