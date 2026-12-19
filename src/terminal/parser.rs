@@ -418,17 +418,23 @@ impl<'a> Perform for Performer<'a> {
                 // SGR - Select Graphic Rendition
                 self.handle_sgr(params);
             }
+            ('m', [b'?']) => {
+                // XTQMODKEYS replies can be replayed verbatim (XTMODKEYS).
+                for p in params.iter() {
+                    if p == [4] {
+                        let level = self.grid.keyboard.modify_other_keys;
+                        self.pty_response.extend_from_slice(format!("\x1b[>4;{level}m").as_bytes());
+                    }
+                }
+            }
+            ('n', [b'>']) if param0 == 4 => self.grid.keyboard.modify_other_keys = 0,
             ('m', [b'>']) => {
-                // modifyOtherKeys mode: CSI > 4 ; Pv m
                 if param0 == 4 {
-                    let level = params.iter().nth(1)
-                        .and_then(|p| p.first().copied())
-                        .unwrap_or(0) as u8;
-                    self.grid.keyboard.modify_other_keys = level.min(2);
-                    trace!(
-                        "modifyOtherKeys: level={}",
-                        self.grid.keyboard.modify_other_keys
-                    );
+                    let level = params.iter().nth(1).and_then(|p| p.first()).copied().unwrap_or(0);
+                    self.grid.keyboard.modify_other_keys = level.min(2) as u8;
+                } else if param0 == 0 && params.len() == 1 {
+                    // CSI > m resets modifier options to their initial values.
+                    self.grid.keyboard.modify_other_keys = 0;
                 }
             }
             ('u', [b'>']) => {

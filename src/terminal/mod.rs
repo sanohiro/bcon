@@ -5023,6 +5023,22 @@ mod animation_tests {
     }
 
     #[test]
+    fn xterm_other_keys_query_replays_the_active_level() {
+        let mut t = Terminal::new(12, 3).unwrap();
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[>4;2m\x1b[?4m\x1b[>4n");
+        let reply = t.replies.take();
+        assert_eq!(reply, b"\x1b[>4;2m");
+        assert_eq!(t.grid.modify_other_keys(), 0);
+        feed_output(&mut t, &reply);
+        assert_eq!(t.grid.modify_other_keys(), 2);
+        feed_output(&mut t, b"\x1b[>m\x1b[?4m");
+        assert_eq!(t.replies.take(), b"\x1b[>4;0m");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
     fn xterm_private_modes_save_independently_and_report_status() {
         let mut t = Terminal::new(12, 3).unwrap();
         t.clear_dirty();

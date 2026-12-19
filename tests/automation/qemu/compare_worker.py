@@ -64,6 +64,14 @@ def query_frames(kind):
             "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
             "\033]9;4;0\007\033[?2026l",  # already stopped
         )]
+    elif kind == "xterm":
+        requests = [
+            ("\033[?4m", rb"\x1b\[>4;[012]m"),
+            ("\033[?15n", rb"\x1b\[\?13n"),
+            ("\033[?55n", rb"\x1b\[\?53n"),
+            ("\033P2$t4/7\033\\\033[2$w\033[?5W", rb"\x1bP2\$u4/7\x1b\\"),
+            ("\033[#{\033[0;31m\033P$qm\033\\\033[#}", rb"\x1bP1\$r0;31m\x1b\\"),
+        ]
     elif kind == "hidden":
         # Move between replies, including a synchronized update. No scroll.
         requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
@@ -412,7 +420,7 @@ def workload(name):
     if name == "probe":
         result = probe()
         if Path("frame-timing").exists():
-            for kind in ("query", "state", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
+            for kind in ("query", "state", "xterm", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
                 result[kind + "_frames"] = query_frames(kind)
         return result
     if name == "idle":
