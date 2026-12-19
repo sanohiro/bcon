@@ -42,7 +42,7 @@ pub struct TabBar {
     pub items: Vec<(String, bool, f32, f32)>,
     first: usize,
     titles: Vec<String>,
-    layout: Option<(usize, u32, f32)>,
+    layout: Option<(usize, usize, u32, f32)>,
 }
 
 impl TabBar {
@@ -63,10 +63,25 @@ impl TabBar {
             *self = Self::default();
             return true;
         }
-        let key = (tabs.active_tab, width, cell);
-        let mut changed = self.layout != Some(key) || self.titles.len() != count;
-        self.titles.resize_with(count, String::new);
-        for (cached, tab) in self.titles.iter_mut().zip(&tabs.tabs) {
+        // Leave room for the tab number and two margins.
+        let span = width as f32 + 1.;
+        let min_width = (count.ilog10() + 3) as f32 * cell;
+        let visible = ((span / (min_width + 1.)) as usize).clamp(1, count);
+        // Even the shortest natural label has "1:" and four padding cells.
+        // If those cannot fit, hidden titles cannot affect any visible slot.
+        let overflow = ((6. * cell).min(200.) + 1.) * count as f32 > span;
+        let (first, shown) = if overflow {
+            // Keep neighboring tabs under the pointer until focus crosses an edge.
+            let earliest = (tabs.active_tab + 1).saturating_sub(visible);
+            let latest = tabs.active_tab.min(count - visible);
+            (self.first.clamp(earliest, latest), visible)
+        } else {
+            (0, count)
+        };
+        let key = (tabs.active_tab, count, width, cell);
+        let mut changed = self.layout != Some(key);
+        self.titles.resize_with(shown, String::new);
+        for (cached, tab) in self.titles.iter_mut().zip(&tabs.tabs[first..first + shown]) {
             let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
             if cached != title {
                 title.clone_into(cached);
@@ -78,30 +93,18 @@ impl TabBar {
 
         let mut x = 0.;
         let mut items: Vec<_> = self.titles.iter().enumerate().map(|(i, title)| {
-            let n = i + 1;
+            let n = first + i + 1;
             let label = if title.is_empty() { format!("{n}:Tab {n}") } else { format!("{n}:{title}") };
             let cols = label.width();
             let start = x;
             let end = x + ((cols + 4) as f32 * cell).min(200.);
             x = end + 1.;
-            (label, i == tabs.active_tab, start, end)
+            (label, first + i == tabs.active_tab, start, end)
         }).collect();
 
-        let mut first = 0;
-        if x - 1. > width as f32 {
-            // Leave room for the tab number and two margins. Keep the active
-            // tab on screen even when the numbers alone would overflow.
-            let span = width as f32 + 1.;
-            let min_width = (count.ilog10() + 3) as f32 * cell;
-            let visible = ((span / (min_width + 1.)) as usize).clamp(1, count);
-            // Keep neighboring tabs under the pointer until focus crosses an edge.
-            let earliest = (tabs.active_tab + 1).saturating_sub(visible);
-            let latest = tabs.active_tab.min(count - visible);
-            first = self.first.clamp(earliest, latest);
-            items.drain(..first);
-            items.truncate(visible);
+        if overflow || x - 1. > width as f32 {
             // Round absolute edges to avoid accumulating fractional pixels.
-            let edge = |i: usize| (span * i as f32 / visible as f32).round();
+            let edge = |i: usize| (span * i as f32 / shown as f32).round();
             for (slot, (_, _, start, end)) in items.iter_mut().enumerate() {
                 *start = edge(slot);
                 *end = edge(slot + 1) - 1.;
@@ -201,6 +204,21 @@ mod tests {
         tabs.close_active_tab();
         bar.update(&tabs, 204, 10.);
         assert_eq!(bar.hit(203.), Some(8));
+    }
+
+    #[test]
+    fn overflow_does_not_cache_hidden_titles_until_revealed() {
+        let mut bar = TabBar::default();
+        let mut tabs = tabs(10, "terminal");
+        bar.update(&tabs, 122, 10.);
+        tabs.tabs[0].active_pane_mut().terminal.grid.window_title = Some("updated".into());
+        assert!(!bar.update(&tabs, 122, 10.));
+        assert_eq!(bar.titles.len(), 3);
+        tabs.select_tab(0);
+        assert!(bar.update(&tabs, 122, 10.));
+        assert_eq!(bar.titles[0], "updated");
+        assert!(bar.update(&tabs, 1600, 10.));
+        assert_eq!(bar.items[0].0, "1:updated");
     }
 
     #[test]
