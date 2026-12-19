@@ -64,7 +64,18 @@ def kitty_command():
     return "$HOME/kitty-build/bin/kitty" if os.getenv("BCON_COMPARE_KITTY_TXZ") else "kitty"
 
 
+def foot_command():
+    return "$HOME/foot-build/foot" if os.getenv("BCON_COMPARE_FOOT_BUILD") else "foot"
+
+
 def upload(g, term, result, warm):
+    if term == "foot" and os.getenv("BCON_COMPARE_FOOT_BUILD"):
+        # Use the matching terminfo entries without replacing the guest package.
+        build = Path(os.environ["BCON_COMPARE_FOOT_BUILD"])
+        archive = subprocess.check_output(["tar", "-C", build, "-cf", "-", "foot", "f/foot", "f/foot-direct"])
+        result["foot_sha256"] = hashlib.sha256((build / "foot").read_bytes()).hexdigest()
+        g.shell("mkdir foot-build && tar -xf - -C foot-build", archive)
+
     if term == "kitty" and os.getenv("BCON_COMPARE_KITTY_TXZ"):
         archive = Path(os.environ["BCON_COMPARE_KITTY_TXZ"]).read_bytes()
         result["kitty_sha256"] = hashlib.sha256(archive).hexdigest()
@@ -963,7 +974,7 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                 {
                     "bcon": "./bcon --version",
                     "rio": "rio --version",
-                    "foot": "foot --version",
+                    "foot": foot_command() + " --version",
                     "alacritty": "alacritty --version",
                     "kitty": kitty_command() + " --version",
                     "ghostty": "ghostty +version",

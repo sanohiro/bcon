@@ -29,6 +29,23 @@ indexed image refresh costs with used and unused palette entries.
 See the [results](../../docs/kitty-terminal.ja.md) and
 [pinned archive and commands](../../docs/kitty-terminal-probes.ja.md).
 
+## foot comparison
+
+After [preparing the GUI guest](#comparing-terminals-in-the-background),
+run `python3 tests/automation/qemu/vt_audit.py --reference foot` to compare
+the common 211 probes and 33 additional cases. They cover mode changes,
+visibility, selection colors, OSC 66, pointer queries, keypad input and
+wheel delivery on the alternate screen. Run
+`python3 tests/automation/qemu/foot_pixels.py` to compare Sixel overwrites
+and partial scrolling against full redraws.
+
+Both tests and `compare --term foot` use the Debian package by default.
+To test a local release build of foot 1.29.0, set `BCON_COMPARE_FOOT_BUILD`
+to a guest-compatible Meson build directory containing `foot`, `f/foot`
+and `f/foot-direct`. The binaries and terminfo entries are used only in
+disposable guests. See the [results](../../docs/foot-terminal.ja.md)
+and [build and replay commands](../../docs/foot-terminal-probes.ja.md).
+
 ## Ghostty comparison
 
 Prepare the [GUI guest](#comparing-terminals-in-the-background) first.

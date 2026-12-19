@@ -141,13 +141,56 @@ def kitty_extensions():
                     ESC + "]30101" + ST + ESC + "]11;?" + ST + ESC + "]111" + ST)
 
 
+# Exercise the mode with physical input. Fence only after a complete notch.
+FOOT_INPUT = {
+    "keypad-normal": ("?66l", "kp_1"),
+    "keypad-app": ("?66h", "kp_1"),
+    "wheel-off": ("?1049h\033[?1007l", "wheel-up"),
+    "wheel-on": ("?1049h\033[?1007h", "wheel-up"),
+    "wheel-cursor": ("?1049h\033[?1007h\033[?1h", "wheel-down"),
+    "wheel-sgr": ("?1049h\033[?1007h\033[?1000h\033[?1006h", "wheel-up"),
+}
+
+
+def foot_extensions():
+    """Probe negotiated behavior separately from the common terminal baseline."""
+    for mode in (1034, 1035, 1036, 1042, 1070, 2033, 8452, 737769):
+        yield f"mode-{mode}", f"{CSI}?{mode}$p"
+    yield "visibility", CSI + "?998n"
+    yield "subscribe", CSI + "?2033h" + CSI + "?2033$p" + CSI + "?2033l"
+    for mode in (66, 1007, 2027):
+        yield f"toggle-{mode}", "".join(
+            f"{CSI}?{mode}{op}{CSI}?{mode}$p" for op in "slhr")
+    for slot in (17, 19):
+        for name, spec in (("query", "?"), ("set", "#123456"), ("reset", None)):
+            osc = ESC + "]"
+            change = "" if spec == "?" else osc + (str(slot + 100) if spec is None
+                                                    else f"{slot};{spec}") + ST
+            yield f"{slot}-{name}", change + osc + f"{slot};?" + ST
+    for name, data in (("ascii", "w=2;A"), ("cjk", "w=1;日"), ("multi", "w=3;abc"),
+                       ("emoji", "w=1;👩‍💻"), ("scale", "s=2;A")):
+        yield "width-" + name, CSI + "H" + ESC + "]66;" + data + ST + CSI + "6n"
+    for item in ("pointer", "text", "wait"):
+        osc = ESC + "]22;"
+        yield item, osc + item + ST + osc + "?__current__" + ST + osc + ST
+
+
 def worker():
     result = probe()
-    if Path("audit-kitty").exists():
-        for name, seq in kitty_extensions():
+    for group, extensions in (("kitty", kitty_extensions), ("foot", foot_extensions)):
+        if not Path("audit-" + group).exists():
+            continue
+        for name, seq in extensions():
             os.write(1, (seq + CSI + "5n").encode())
-            result["kitty/" + name] = receive(b"\033[0n")
+            result[group + "/" + name] = receive(b"\033[0n")
         os.write(1, RESET.encode())
+    if Path("audit-foot").exists():
+        for name, (mode, _) in FOOT_INPUT.items():
+            os.write(1, (CSI + mode + CSI + "5n").encode())
+            receive(b"\033[0n")
+            Path("audit-ready").write_text(name)
+            result["foot/" + name] = receive(b"\033[15~")
+            os.write(1, b"\033[?66l\033[?1000l\033[?1006l\033[?1l\033[?1049l")
     for flags in FLAGS:
         os.write(1, f"\033[>{flags}u".encode())
         try:
@@ -177,18 +220,29 @@ def worker():
     return result
 
 
-def guest_probe(directory, term, extensions=False):
+def guest_probe(directory, term, extensions=None):
     import compare
 
     path = directory / term
     path.mkdir()
-    with compare.machine(path, base=compare.GUI, display=(1024, 768)) as g:
+    base = compare.EXTRA_GUI if term in compare.EXTRA_TERMS else compare.GUI
+    with compare.machine(path, base=base, display=(1024, 768)) as g:
         info = {}
         if extensions:
-            g.shell("touch audit-kitty")
+            g.shell("touch audit-" + extensions)
         compare.upload(g, term, info, False)
         g.shell("cat >vt_audit.py", Path(__file__).read_bytes())
         compare.command(g, "vt-audit")
+        if extensions == "foot":
+            for name, (_, event) in FOOT_INPUT.items():
+                g.shell(f"timeout 8 sh -c 'until grep -Fxq {name} audit-ready 2>/dev/null; do sleep .02; done'")
+                if event.startswith("wheel-"):
+                    g.pointer(153, 117, event)
+                    g.pointer(153, 117, event, False)
+                    time.sleep(.15)
+                else:
+                    g.key(event)
+                g.key("f5")
         for flags in FLAGS:
             for key in KEYS:
                 index = f"{flags}-{key}"
@@ -201,6 +255,7 @@ def guest_probe(directory, term, extensions=False):
             raise RuntimeError(data["error"])
         result = data["value"]
         version = {"ghostty": "ghostty +version", "bcon": "./bcon --version",
+                   "foot": compare.foot_command() + " --version",
                    "kitty": compare.kitty_command() + " --version"}
         result["version"] = g.shell(version[term]).splitlines()[0]
         (directory / (term + ".json")).write_text(json.dumps(result, indent=2, ensure_ascii=False))
@@ -210,7 +265,7 @@ def guest_probe(directory, term, extensions=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pty", type=Path, help="write VT results from a fresh, disposable terminal")
-    parser.add_argument("--reference", choices=["ghostty", "kitty"], default="ghostty")
+    parser.add_argument("--reference", choices=["ghostty", "kitty", "foot"], default="ghostty")
     args = parser.parse_args()
     if args.pty:
         saved = termios.tcgetattr(0)
@@ -222,11 +277,15 @@ if __name__ == "__main__":
             termios.tcsetattr(0, termios.TCSANOW, saved)
     else:
         import compare
+        compare.prepare()
+        if args.reference in compare.EXTRA_TERMS:
+            compare.prepare_extra()
         subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", "target"],
                        cwd=compare.ROOT, check=True)
         directory = Path(tempfile.mkdtemp(prefix="vt-audit-", dir=compare.CACHE))
         print(directory, flush=True)
-        a, b = [guest_probe(directory, term, args.reference == "kitty") for term in ("bcon", args.reference)]
+        group = args.reference if args.reference != "ghostty" else None
+        a, b = [guest_probe(directory, term, group) for term in ("bcon", args.reference)]
         print(f"{len(a) - 2} probes", a["version"], b["version"])
         for name in a:
             if a[name] != b[name]:

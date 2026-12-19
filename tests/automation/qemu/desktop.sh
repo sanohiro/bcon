@@ -78,6 +78,11 @@ TOML
         done
         exec rio -e "$cmd" ;;
     foot)
+        if [[ -x "$HOME/foot-build/foot" ]]; then
+            export TERMINFO="$HOME/foot-build"
+            exec "$HOME/foot-build/foot" -o pad=8x8 -o line-height=20px -f "$font:size=12" \
+                -o colors-dark.background=000000 -o colors-dark.foreground=ffffff "$cmd"
+        fi
         exec foot -o pad=8x8 -o line-height=20px -f "$font:size=12" -o colors.background=000000 -o colors.foreground=ffffff "$cmd" ;;
     alacritty)
         exec alacritty -o window.padding.x=8 -o window.padding.y=8 -o font.offset.y=1 -o "font.normal.family='$font'" -o 'font.size=12.0' \
