@@ -867,6 +867,16 @@ class Guest:
             self.key("ret")
             self.expect("kitty-virtual", lambda im: image_bars(im, "kitty", kitty_size=(60, 40)))
             self.key("ret")
+            red, green = (255, 0, 0), (0, 255, 0)
+            self.expect("kitty-base", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, red)])
+            self.key("ret")
+            expected_patch = Image.new("RGB", (60, 40), red)
+            expected_patch.paste(green, (10, 10, 30, 22))
+            # Linear filtering can mix adjacent texels on the two edges.
+            self.expect("kitty-patch", lambda im: all(
+                high <= 32 for _, high in ImageChops.difference(
+                    im.crop((8, 8, 68, 48)), expected_patch).getextrema()))
+            self.key("ret")
         if name == "sixel":
             self.expect("sixel-palette", lambda im: self.font.find(im, "palette", [3])
                         and all(im.crop((8, y, 28, y + 6)).getcolors(1) == [(120, color)]

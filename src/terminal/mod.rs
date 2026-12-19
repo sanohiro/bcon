@@ -301,11 +301,20 @@ pub struct ImageFrame {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct ImagePatch {
+    before: (u64, u32),
+    after: (u64, u32),
+    rect: [u32; 4],
+}
+
 /// Generic image data (shared by Sixel, Kitty)
 #[derive(Debug)]
 pub struct TerminalImage {
     // A client can replace an image under the same Kitty ID.
     revision: u64,
+    // Previous GPU contents required for an incremental upload.
+    patch: Option<ImagePatch>,
     /// Virtual placements are visible only through rendered Unicode tiles.
     pub(crate) placeholder_visible: std::cell::Cell<bool>,
     pub id: u32,
@@ -373,6 +382,11 @@ fn next_image_revision() -> u64 {
 }
 
 impl TerminalImage {
+    pub(crate) fn patch_since(&self, uploaded: Option<(u64, u32)>) -> Option<[u32; 4]> {
+        let patch = self.patch.as_ref()?;
+        (Some(patch.before) == uploaded && patch.after == self.scanout_key()).then_some(patch.rect)
+    }
+
     pub(crate) fn scanout_key(&self) -> (u64, u32) {
         (self.revision, self.current_frame)
     }
@@ -385,6 +399,7 @@ impl TerminalImage {
             height,
             data,
             revision: next_image_revision(),
+            patch: None,
             placeholder_visible: std::cell::Cell::new(false),
             frames: Vec::new(),
             animation_state: AnimationState::Stopped,
@@ -704,22 +719,24 @@ impl ImageRegistry {
         if append && image.data.len() > MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_bytes) {
             return Err("ENOMEM:animation exceeds memory budget");
         }
-        let base = if append { frame.base_frame } else { number };
-        let mut canvas = match base {
-            0 => frame.bgcolor.to_be_bytes().repeat(image.data.len() / 4),
-            1 => image.data.clone(),
-            n => image
-                .frames
-                .get(n as usize - 2)
-                .ok_or("ENOENT:base frame not found")?
-                .data
-                .clone(),
-        };
         let width = frame.width.min(image.width.saturating_sub(frame.x)) as usize;
         let height = frame.height.min(image.height.saturating_sub(frame.y)) as usize;
         if width == 0 || height == 0 {
             return Err("EINVAL:frame outside image");
         }
+        // All validation precedes taking an existing canvas. Only appended
+        // frames need an independent copy of the base.
+        let mut canvas = if !append {
+            let data = if number == 1 { &mut image.data } else { &mut image.frames[number as usize - 2].data };
+            std::mem::take(data)
+        } else {
+            match frame.base_frame {
+                0 => frame.bgcolor.to_be_bytes().repeat(image.data.len() / 4),
+                1 => image.data.clone(),
+                n => image.frames.get(n as usize - 2)
+                    .ok_or("ENOENT:base frame not found")?.data.clone(),
+            }
+        };
         for row in 0..height {
             let dst = ((frame.y as usize + row) * image.width as usize + frame.x as usize) * 4;
             let src = row * frame.width as usize * 4;
@@ -903,6 +920,7 @@ pub struct Terminal {
     pty_response: Vec<u8>,
     /// Image IDs whose GPU textures need re-upload (image data changed for existing ID)
     pub dirty_image_ids: std::collections::HashSet<u32>,
+    placement_order: std::cell::OnceCell<Vec<usize>>,
     /// Notification history (oldest first, max MAX_NOTIFICATIONS)
     pub notifications: VecDeque<Notification>,
     /// Monotonically increasing counter for notification toast detection
@@ -995,6 +1013,7 @@ impl Terminal {
             current_directory: None,
             pty_response: Vec::with_capacity(256),
             dirty_image_ids: Default::default(),
+            placement_order: Default::default(),
             notifications: VecDeque::new(),
             notification_seq: 0,
             last_notification_seq: 0,
@@ -1135,6 +1154,7 @@ impl Terminal {
         }
         let searched = points[3].is_some();
         self.grid.resize_tracking(new_cols, new_rows, &mut points);
+        self.placement_order.take();
         self.images.sync_placements(self.grid.placed_image_ids());
 
         let history = self.grid.scrollback_len();
@@ -1284,12 +1304,28 @@ impl Terminal {
         Ok(consumed - start)
     }
 
+    /// Stable order for both image passes. Already ordered placements
+    /// need no allocation. Invalidate on placement sync and resize.
+    pub fn placements_by_z(&self) -> impl Iterator<Item = &grid::ImagePlacement> + Clone {
+        let placements = &self.grid.image_placements;
+        let order = self.placement_order.get_or_init(|| {
+            if placements.windows(2).all(|pair| pair[0].z <= pair[1].z) {
+                return Vec::new();
+            }
+            let mut order: Vec<_> = (0..placements.len()).collect();
+            order.sort_by_key(|&i| placements[i].z);
+            order
+        });
+        (0..placements.len()).map(move |i| &placements[order.get(i).copied().unwrap_or(i)])
+    }
+
     fn sync_image_placements(&mut self) {
         self.grid.placement_added = false;
         if self.grid.remove_orphaned_placements() {
             self.grid.mark_images_dirty();
             self.grid.output_changed = true;
         }
+        self.placement_order.take();
         self.images.sync_placements(self.grid.placed_image_ids());
         self.dirty_image_ids.retain(|id| self.images.contains(*id));
     }
@@ -2103,9 +2139,16 @@ impl Terminal {
         }
     }
 
-    fn current_frame_changed(&mut self, id: u32) {
+    fn current_frame_changed(&mut self, id: u32, rect: Option<[u32; 4]>) {
         let Some(image) = self.images.images.get_mut(&id) else { return };
+        let before = image.scanout_key();
         image.revision = next_image_revision();
+        image.patch = rect.and_then(|[x, y, w, h]| {
+            let width = w.min(image.width.saturating_sub(x));
+            let height = h.min(image.height.saturating_sub(y));
+            (width > 0 && height > 0 && (width < image.width || height < image.height))
+                .then(|| ImagePatch { before, after: image.scanout_key(), rect: [x, y, width, height] })
+        });
         self.dirty_image_ids.insert(id);
         if Self::image_visible(&self.grid, self.scroll_offset, image) {
             self.grid.output_changed = true;
@@ -2390,9 +2433,10 @@ impl Terminal {
                 );
 
                 let id = frame_data.image_id;
+                let rect = [frame_data.x, frame_data.y, frame_data.width, frame_data.height];
                 let result = self.images.store_frame(frame_data);
                 if matches!(result, Ok(true)) {
-                    self.current_frame_changed(id);
+                    self.current_frame_changed(id, Some(rect));
                 }
                 self.maybe_send_kitty_response(
                     client_requested_response,
@@ -2425,7 +2469,7 @@ impl Terminal {
                 if result.is_ok() && self.images.get(cmd.image_id)
                     .is_some_and(|image| image.current_frame + 1 == cmd.dst_frame)
                 {
-                    self.current_frame_changed(cmd.image_id);
+                    self.current_frame_changed(cmd.image_id, Some([cmd.dst_x, cmd.dst_y, cmd.width, cmd.height]));
                 }
                 let result = result.as_ref().map(|()| "").map_err(String::as_str);
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
@@ -2485,7 +2529,7 @@ impl Terminal {
                             image.loop_count = cmd.loop_count;
                         }
                         if changed {
-                            self.current_frame_changed(cmd.image_id);
+                            self.current_frame_changed(cmd.image_id, None);
                         }
                         Ok("")
                     }
@@ -2572,72 +2616,46 @@ fn compose_frames(
     if src_frame == dst_frame && src_x.abs_diff(dst_x) < width && src_y.abs_diff(dst_y) < height {
         return Err("EINVAL:overlapping rectangles".into());
     }
-    let src_data = if src_frame == 1 {
-        &image.data
-    } else {
-        &image.frames[src_frame as usize - 2].data
-    };
-    let img_width = image.width as usize;
-    let copy_width = width as usize;
-    let copy_height = height as usize;
-    let alloc_size = copy_width * copy_height * 4;
-    let mut copied_data = vec![0u8; alloc_size];
-    for row in 0..copy_height {
-        let src_row_start = ((src_y as usize + row) * img_width + src_x as usize) * 4;
-        let dst_row_start = row * copy_width * 4;
-        copied_data[dst_row_start..dst_row_start + copy_width * 4]
-            .copy_from_slice(&src_data[src_row_start..src_row_start + copy_width * 4]);
-    }
-
-    // Get destination data and apply
-    let dst_data = if dst_frame == 1 {
-        &mut image.data
-    } else {
-        let idx = (dst_frame - 2) as usize;
-        if idx >= image.frames.len() {
-            return Err(format!("ENOENT:destination frame {} not found", dst_frame));
-        }
-        &mut image.frames[idx].data
-    };
-
-    // Compose: 0 = alpha blend, 1 = overwrite
-    for row in 0..copy_height {
-        let src_row_start = row * copy_width * 4;
-        let dst_row_start = ((dst_y as usize + row) * img_width + dst_x as usize) * 4;
-
+    // The protocol forbids overlap, including across rows of one frame.
+    let stride = image.width as usize * 4;
+    let bytes = width as usize * 4;
+    for row in 0..height {
+        let src = (src_y + row) as usize * stride + src_x as usize * 4;
+        let dst = (dst_y + row) as usize * stride + dst_x as usize * 4;
+        let from = src..src + bytes;
+        let to = dst..dst + bytes;
+        let [source, target] = match (src_frame, dst_frame) {
+            (a, b) if a == b => {
+                let data = if a == 1 { &mut image.data } else { &mut image.frames[a as usize - 2].data };
+                data.get_disjoint_mut([from, to]).expect("validated disjoint rectangles")
+            }
+            (1, b) => [&mut image.data[from], &mut image.frames[b as usize - 2].data[to]],
+            (a, 1) => [&mut image.frames[a as usize - 2].data[from], &mut image.data[to]],
+            (a, b) => {
+                let [first, second] = image.frames.get_disjoint_mut([a as usize - 2, b as usize - 2])
+                    .expect("validated distinct frames");
+                [&mut first.data[from], &mut second.data[to]]
+            }
+        };
         if compose_mode == 1 {
-            let bytes = copy_width * 4;
-            dst_data[dst_row_start..dst_row_start + bytes]
-                .copy_from_slice(&copied_data[src_row_start..src_row_start + bytes]);
+            target.copy_from_slice(source);
             continue;
         }
-
-        for col in 0..copy_width {
-            let src_idx = src_row_start + col * 4;
-            let dst_idx = dst_row_start + col * 4;
-
-            // Alpha blend
-            let src_a = copied_data[src_idx + 3] as u32;
-            if src_a == 255 {
-                dst_data[dst_idx..dst_idx + 4]
-                    .copy_from_slice(&copied_data[src_idx..src_idx + 4]);
-            } else if src_a > 0 {
-                let dst_a = dst_data[dst_idx + 3] as u32;
-                let out_a = src_a + dst_a * (255 - src_a) / 255;
-                if out_a > 0 {
-                    for c in 0..3 {
-                        let src_c = copied_data[src_idx + c] as u32;
-                        let dst_c = dst_data[dst_idx + c] as u32;
-                        dst_data[dst_idx + c] = ((src_c * src_a
-                            + dst_c * dst_a * (255 - src_a) / 255)
-                            / out_a) as u8;
-                    }
-                    dst_data[dst_idx + 3] = out_a as u8;
+        for (src, dst) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            let alpha = src[3] as u32;
+            if alpha == 255 {
+                dst.copy_from_slice(src);
+            } else if alpha > 0 {
+                let dst_alpha = dst[3] as u32;
+                let out = alpha + dst_alpha * (255 - alpha) / 255;
+                for c in 0..3 {
+                    dst[c] = ((src[c] as u32 * alpha
+                        + dst[c] as u32 * dst_alpha * (255 - alpha) / 255) / out) as u8;
                 }
+                dst[3] = out as u8;
             }
         }
     }
-
     Ok(())
 }
 
@@ -3766,6 +3784,7 @@ impl Terminal {
     pub fn process_output(&mut self, data: &[u8]) {
         // Use fast path (single Performer) for external data
         let initial_cursor = (self.grid.cursor_row, self.grid.cursor_col);
+        self.placement_order.take();
         // APC sequences are not expected in /etc/issue
         self.pty_response.clear();
 
@@ -4096,6 +4115,41 @@ mod animation_tests {
             let reply = t.kitty_replies.borrow_mut().pop().unwrap();
             assert!(reply.contains(";E"), "{reply:?}");
         }
+    }
+
+    #[test]
+    fn partial_upload_requires_the_immediately_previous_texture() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.cell_width = 8;
+        t.cell_height = 16;
+        feed_output(&mut t, b"\x1b_Ga=T,q=2,i=23,f=24,s=2,v=2;AAAAAAAAAAAAAAAA\x1b\\");
+        let first = t.images.get(23).unwrap().scanout_key();
+        let pixels = t.images.get(23).unwrap().data.as_ptr();
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,x=1,y=1,f=24,s=1,v=1;AQID\x1b\\");
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.data.as_ptr(), pixels);
+        assert_eq!(image.patch_since(Some(first)), Some([1, 1, 1, 1]));
+        assert_eq!(image.patch_since(None), None);
+        let second = image.scanout_key();
+        feed_output(&mut t, b"\x1b_Ga=f,q=2,i=23,r=1,f=24,s=1,v=1;BAUG\x1b\\");
+        let image = t.images.get(23).unwrap();
+        assert_eq!(image.patch_since(Some(first)), None);
+        assert_eq!(image.patch_since(Some(second)), Some([0, 0, 1, 1]));
+        assert_eq!(&image.data[12..], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn placement_order_is_stable_and_refreshes_after_deletion() {
+        let mut t = Terminal::new(12, 4).unwrap();
+        t.cell_width = 8;
+        t.cell_height = 16;
+        for (id, z) in [(1, 2), (2, -1), (3, 2)] {
+            feed_output(&mut t, format!("\x1b_Ga=T,q=2,i={id},z={z},f=24,s=1,v=1;AQID\x1b\\").as_bytes());
+        }
+        let ids = |t: &Terminal| t.placements_by_z().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&t), [2, 1, 3]);
+        feed_output(&mut t, b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\");
+        assert_eq!(ids(&t), [2, 3]);
     }
 
     #[test]
@@ -4783,6 +4837,17 @@ mod animation_tests {
         assert_eq!(images.total_bytes, allocated);
         images.remove(1);
         assert_eq!(images.total_bytes, 0);
+    }
+
+    #[test]
+    fn compose_blends_distinct_non_root_frames() {
+        let mut image = TerminalImage::new(7, 1, 1, vec![0; 4]);
+        for (number, data) in [(2, vec![255, 0, 0, 128]), (3, vec![0, 0, 255, 255])] {
+            image.frames.push(ImageFrame { number, data, width: 1, height: 1, gap: 40, x: 0, y: 0 });
+        }
+        compose_frames(&mut image, 2, 3, 0, 0, 0, 0, 1, 1, 0).unwrap();
+        assert_eq!(image.frames[1].data, [128, 0, 127, 255]);
+        assert_eq!(image.frames[0].data, [255, 0, 0, 128]);
     }
 
     #[test]

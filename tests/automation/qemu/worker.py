@@ -327,6 +327,13 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[0m\033[8;1H")
         input()
         display("\033_Ga=d,d=I,i=42,q=2;\033\\")
+        display("\033[2J\033[H\033[?25l\033_Ga=T,i=44,f=24,s=60,v=40,q=2;"
+                + base64.b64encode(b"\xff\0\0" * 2400).decode() + "\033\\")
+        input()
+        display("\033_Ga=f,i=44,r=1,x=10,y=10,f=24,s=20,v=12,q=2;"
+                + base64.b64encode(b"\0\xff\0" * 240).decode() + "\033\\")
+        input()
+        display("\033_Ga=d,d=I,i=44,q=2;\033\\\033[?25h")
     if case == "sixel" and check_removal:
         display("\033[2J\033[H\033[?1070l\033Pq#42;2;100;0;0!20~\033\\"
                 "\033[2;1H\033Pq#42!20~\033\\\033[?1070h"

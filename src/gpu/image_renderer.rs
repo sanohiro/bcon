@@ -56,6 +56,7 @@ const MAX_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
 struct CachedTexture {
     size: (u32, u32),
     dirty: bool,
+    uploaded: Option<(u64, u32)>,
     texture: glow::Texture,
     generation: u64,
     bytes: usize,
@@ -67,10 +68,22 @@ impl CachedTexture {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if self.dirty {
                 crate::latency::video(crate::latency::VideoStage::Upload, || {
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, image.width as i32,
-                        image.height as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(image.current_frame_data()));
+                    // ES 2 has no core row-length unpack state.
+                    let [x, y, w, h] = image.patch_since(self.uploaded)
+                        .filter(|rect| rect[2] == image.width || gl.version().major >= 3)
+                        .unwrap_or([0, 0, image.width, image.height]);
+                    let offset = (y as usize * image.width as usize + x as usize) * 4;
+                    if w != image.width {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, image.width as i32);
+                    }
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32,
+                        h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(&image.current_frame_data()[offset..]));
+                    if w != image.width {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    }
                 });
+                self.uploaded = Some(image.scanout_key());
                 self.dirty = false;
             }
         }
@@ -290,6 +303,7 @@ impl ImageRenderer {
             if entry.size == (image.width, image.height) && entry.bytes == bytes {
                 // flush uploads all pixels before the first draw of this key.
                 // No old image ID or placement survives the transfer.
+                entry.uploaded = None;
                 entry.dirty = true;
                 self.texture_bytes += bytes;
                 self.textures.insert(key, entry);
@@ -351,6 +365,7 @@ impl ImageRenderer {
                 CachedTexture {
                     size: (image.width, image.height),
                     dirty: false,
+                    uploaded: Some(image.scanout_key()),
                     texture,
                     generation: self.generation,
                     bytes,
@@ -388,6 +403,7 @@ impl ImageRenderer {
                 && !term.images.contains(old as u32)
         }) else { return };
         let mut entry = self.textures.remove(&previous).unwrap();
+        entry.uploaded = None;
         entry.dirty = true;
         crate::latency::video(crate::latency::VideoStage::Preupload, || entry.bind(gl, image));
         unsafe { gl.bind_texture(glow::TEXTURE_2D, None); }

@@ -18,10 +18,11 @@ class KittyFixtureTest(unittest.TestCase):
                     run("kitty", check_removal=True)
                 else:
                     run("kitty")
-                self.assertEqual(key.call_count, 6 if standalone else 1)
+                self.assertEqual(key.call_count, 8 if standalone else 1)
                 output = "".join(call.args[0] for call in display.call_args_list)
                 self.assertIn("\033_Ga=T,", output)
                 self.assertEqual("U=1,i=42" in output, standalone)
+                self.assertEqual("a=f,i=44,r=1,x=10,y=10" in output, standalone)
                 self.assertEqual("retained" in output, standalone)
                 self.assertEqual("updated" in output, standalone)
                 self.assertEqual("\033[2;5r" in output, standalone)
