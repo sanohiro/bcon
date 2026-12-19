@@ -191,6 +191,7 @@ pub const UI_TAB_ACTIVE_BG: [f32; 4] = [0.2, 0.3, 0.5, 1.0];
 
 /// Active tab indicator line
 pub const UI_TAB_INDICATOR: [f32; 4] = [0.4, 0.6, 1.0, 1.0];
+pub const UI_TAB_BELL: [f32; 4] = [1.0, 0.7, 0.2, 1.0];
 
 /// Toast notification background
 pub const UI_TOAST_BG: [f32; 4] = [0.15, 0.18, 0.25, 0.92];

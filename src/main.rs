@@ -5556,6 +5556,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         });
         let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none() && !display_paused);
         if visible_changed { startup.mark("pty_change"); }
+        if tab_mgr.take_visual_bell(cfg.terminal.bell == "visual") {
+            needs_redraw = true;
+            bell_flash_until = Some(Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
+        }
         needs_redraw |= tab_bar.update(&tab_mgr, screen_w, cell_w);
         let same_pane = tab_mgr.active_pane_id() == current_active_pid;
         let term = tab_mgr.active_terminal_mut();
@@ -5586,12 +5590,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         for pane in tab_mgr.tabs.iter_mut().flat_map(|tab| tab.panes.values_mut()) {
             let term = &mut pane.terminal;
             needs_redraw |= term.advance_search();
-            if std::mem::take(&mut term.grid.bell_triggered) && cfg.terminal.bell == "visual" {
-                needs_redraw = true;
-                bell_flash_until =
-                    Some(std::time::Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
-            }
-
             // Detect new notifications and create toast entries (skip when muted)
             let current_seq = term.notification_seq;
             needs_redraw |= notification_panel_open && current_seq > term.last_notification_seq;
@@ -8505,12 +8503,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let drop_slot = pointer.tab.as_ref().and_then(|drag| drag.target).and_then(|i| tab_bar.slot(i));
             text_renderer.begin();
             for (slot, (_, is_active, x_start, x_end)) in tab_bar_info.iter().enumerate() {
-                if *is_active || drop_slot == Some(slot) {
+                let selected = *is_active || drop_slot == Some(slot);
+                if selected || tab_bar.bells[slot] {
                     let tab_w = x_end - x_start;
                     text_renderer.push_rect(
                         *x_start + 2.0, tab_bar_y + tab_bar_h - indicator_h,
                         tab_w - 4.0, indicator_h,
-                        UI_TAB_INDICATOR, &glyph_atlas,
+                        if selected { UI_TAB_INDICATOR } else { constants::UI_TAB_BELL }, &glyph_atlas,
                     );
                 }
             }

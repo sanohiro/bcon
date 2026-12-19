@@ -42,6 +42,7 @@ pub struct TabBar {
     pub items: Vec<(String, bool, f32, f32)>,
     first: usize,
     titles: Vec<String>,
+    pub bells: Vec<bool>,
     layout: Option<(usize, usize, u32, f32)>,
 }
 
@@ -55,7 +56,7 @@ impl TabBar {
             .map(|slot| self.first + slot)
     }
 
-    /// Return true only for changes to visible labels or geometry.
+    /// Return true only for changes to visible labels, bells or geometry.
     pub fn update(&mut self, tabs: &TabManager, width: u32, cell: f32) -> bool {
         let count = tabs.tab_count();
         if count < 2 {
@@ -80,6 +81,12 @@ impl TabBar {
         };
         let key = (tabs.active_tab, count, width, cell);
         let mut changed = self.layout != Some(key);
+        self.bells.resize(shown, false);
+        let mut bell_changed = false;
+        for (cached, tab) in self.bells.iter_mut().zip(&tabs.tabs[first..first + shown]) {
+            bell_changed |= *cached != tab.bell;
+            *cached = tab.bell;
+        }
         self.titles.resize_with(shown, String::new);
         for (cached, tab) in self.titles.iter_mut().zip(&tabs.tabs[first..first + shown]) {
             let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
@@ -88,7 +95,7 @@ impl TabBar {
                 changed = true;
             }
         }
-        if !changed { return false; }
+        if !changed { return bell_changed; }
         self.layout = Some(key);
 
         let mut x = 0.;
@@ -121,7 +128,7 @@ impl TabBar {
             }
         }
         self.first = first;
-        if items == self.items { return false; }
+        if items == self.items { return bell_changed; }
         self.items = items;
         true
     }
@@ -142,6 +149,33 @@ mod tests {
             tab.active_pane_mut().terminal.grid.window_title = Some(title.into());
         }
         tabs
+    }
+
+    #[test]
+    fn background_bell_marks_once_and_follows_a_reordered_tab() {
+        let mut tabs = tabs(2, "shell");
+        let mut bar = TabBar::default();
+        assert!(bar.update(&tabs, 800, 10.));
+        for first in [true, false] {
+            tabs.tabs[0].active_pane_mut().terminal.grid.bell_triggered = true;
+            assert!(!tabs.take_visual_bell(true));
+            assert_eq!(bar.update(&tabs, 800, 10.), first);
+            assert_eq!(bar.bells, [true, false]);
+        }
+        assert!(tabs.move_active_tab(0));
+        assert!(!tabs.take_visual_bell(true));
+        assert!(bar.update(&tabs, 800, 10.));
+        assert_eq!(bar.bells, [false, true]);
+        assert!(tabs.select_tab(1));
+        assert!(!tabs.take_visual_bell(true));
+        assert!(bar.update(&tabs, 800, 10.));
+        assert_eq!(bar.bells, [false, false]);
+        tabs.active_terminal_mut().grid.bell_triggered = true;
+        assert!(tabs.take_visual_bell(true));
+        tabs.tabs[0].active_pane_mut().terminal.grid.bell_triggered = true;
+        assert!(!tabs.take_visual_bell(false));
+        assert!(!tabs.take_visual_bell(true));
+        assert!(!bar.update(&tabs, 800, 10.));
     }
 
     #[test]

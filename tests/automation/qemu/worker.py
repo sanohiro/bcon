@@ -393,6 +393,7 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     elif case == "ime-bottom":
         display("\033[37;99H")
     elif case in ("ime-search", "ime-search-timeout"):
+        Path("search-tty").write_text(os.ttyname(0))
         display("日本語 > Build42 ")
     elif case == "ime-edge":
         display("\033[1;99H")

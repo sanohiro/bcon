@@ -1069,6 +1069,9 @@ class Guest:
                 # The 26-pixel tab strip must leave room for bottom overlays.
                 self.keys("ctrl+shift+t")
                 self.expect("tabs-ready", lambda im: im.getpixel((140, 767))[:3] == (102, 153, 255))
+                self.shell(r"""printf '\007' > "$(cat search-tty)" """)
+                self.expect("tabs-bell", lambda im: im.getpixel((20, 767))[:3] in ((255, 178, 51), (255, 179, 51))
+                            and im.getpixel((140, 767))[:3] == (102, 153, 255))
                 self.keys("ctrl+shift+f a b c")
                 self.expect("tabs-search", lambda im: bar(im.crop((0, 0, 1024, 742)), "abc"))
                 self.keys("ctrl+spc n i h o n g o")

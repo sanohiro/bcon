@@ -117,7 +117,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Font Scaling**: Runtime font size adjustment (Ctrl+Plus/Minus)
 - **Notification Panel**: Open with `Ctrl+Shift+N`. Press Enter or click to jump to the source pane. Toggle mute with `Ctrl+Shift+M`
 - **[Monitor switching](docs/display-selection.md)** — Set resolution and rotation per monitor and switch automatically on connection
-- **Visual Bell**: Screen flash on bell character
+- **Visual Bell**: Flash the current tab on a bell, or mark the ringing background tab with an amber underline until selected
 - **URL Detection**: Ctrl+Click to copy URLs
 
 ## Documentation

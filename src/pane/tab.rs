@@ -16,6 +16,7 @@ pub struct Tab {
     last_left: u64,
     focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
+    pub(crate) bell: bool,
 }
 
 impl Tab {
@@ -32,6 +33,7 @@ impl Tab {
             last_left: 0,
             focus_serial: 0,
             zoomed_pane: None,
+            bell: false,
         }
     }
 
@@ -294,6 +296,24 @@ impl TabManager {
                 return id;
             }
         }
+    }
+
+    /// A visible tab flashes immediately. Other tabs keep a single mark until selected.
+    pub fn take_visual_bell(&mut self, enabled: bool) -> bool {
+        let mut flash = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let mut rang = false;
+            for pane in tab.panes.values_mut() {
+                rang |= std::mem::take(&mut pane.terminal.grid.bell_triggered);
+            }
+            if index == self.active_tab {
+                flash = enabled && rang;
+                tab.bell = false;
+            } else {
+                tab.bell = enabled && (tab.bell || rang);
+            }
+        }
+        flash
     }
 
     /// Get the active tab
