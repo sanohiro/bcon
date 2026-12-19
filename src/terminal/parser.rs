@@ -401,6 +401,18 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
+            ('|', [b'#']) => {
+                let mut bounds = [0; 4];
+                if params.len() > 4 || _ignore { return; }
+                for (value, param) in bounds.iter_mut().zip(params.iter()) {
+                    let [n] = *param else { return };
+                    *value = usize::from(n);
+                }
+                if let Some((rows, cols)) = self.grid.rectangle(bounds) {
+                    let sgr = self.grid.rectangle_sgr(rows, cols);
+                    self.pty_response.extend_from_slice(format!("\x1b[{sgr}m").as_bytes());
+                }
+            }
             ('P' | 'Q', [b'#']) => self.xterm_palette(action, params),
             ('R', [b'#']) => {
                 let depth = self.grid.palette_depth;

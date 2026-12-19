@@ -3914,7 +3914,9 @@ impl Grid {
         }
         let Some((mask, saved)) = self.sgr_stack.pop() else { return };
         if mask == u32::MAX {
+            let protected = self.protected();
             self.pen = saved;
+            self.pen.attrs.set(CellAttrs::PROTECTED, protected);
             return;
         }
         for (code, attr) in [
@@ -3935,10 +3937,48 @@ impl Grid {
         if mask & (1 << 31) != 0 { self.pen.bg = saved.bg; }
     }
 
+    /// DEC rectangles are inclusive and one-based, relative to the margins in DECOM.
+    pub(super) fn rectangle(&self, [top, left, bottom, right]: [usize; 4])
+        -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)>
+    {
+        let (base, last) = if self.modes.origin_mode { self.scroll_region() } else { (0, self.rows - 1) };
+        let start = base + top.saturating_sub(1).min(last - base);
+        let end = if bottom == 0 { last + 1 } else { (base + bottom).min(last + 1) };
+        let left = left.saturating_sub(1).min(self.cols - 1);
+        let right = if right == 0 { self.cols } else { right.min(self.cols) };
+        (start < end && left < right).then_some((start..end, left..right))
+    }
+
+    pub(super) fn rectangle_sgr(&self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> String {
+        let first = self.cell(rows.start, cols.start);
+        let mut common = Pen {
+            attrs: first.attrs,
+            fg: first.fg.clone(),
+            bg: first.bg.clone(),
+            underline_style: first.underline_style,
+            underline_color: first.underline_color.clone(),
+        };
+        for row in rows {
+            for col in cols.clone() {
+                let cell = self.cell(row, col);
+                common.attrs &= cell.attrs;
+                if cell.fg != common.fg { common.fg = Color::Default; }
+                if cell.bg != common.bg { common.bg = Color::Default; }
+                if cell.underline_style != common.underline_style { common.underline_style = UnderlineStyle::None; }
+                if cell.underline_color != common.underline_color { common.underline_color = None; }
+                if common == Pen::default() { return "0".into(); }
+            }
+        }
+        Self::format_sgr(&common)
+    }
+
     /// The current SGR state as SGR parameters (for DECRQSS), starting
     /// with 0 so that replaying it reproduces the state exactly
     pub fn pen_sgr(&self) -> String {
-        let pen = &self.pen;
+        Self::format_sgr(&self.pen)
+    }
+
+    fn format_sgr(pen: &Pen) -> String {
         let mut sgr = vec!["0".to_string()];
         for (attr, code) in [
             (CellAttrs::BOLD, "1"),

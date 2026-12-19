@@ -5023,6 +5023,33 @@ mod animation_tests {
     }
 
     #[test]
+    fn xterm_sgr_pop_does_not_restore_erase_protection() {
+        let mut t = Terminal::new(10, 4).unwrap();
+        feed_output(&mut t, b"\x1b[1\"q\x1b[#{\x1b[2\"q\x1b[#}");
+        assert!(!t.grid.protected());
+        feed_output(&mut t, b"\x1b[#{\x1b[1\"q\x1b[#}");
+        assert!(t.grid.protected());
+    }
+
+    #[test]
+    fn xterm_rectangle_reports_only_common_attributes_without_damage() {
+        let mut t = Terminal::new(10, 4).unwrap();
+        feed_output(&mut t, b"\x1b[3;31;42mAA\x1b[32mBB\x1b[2;4r\x1b[?6h\x1b[0;4:3;38;2;8;9;10m");
+        feed_output(&mut t, "漢字".as_bytes());
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[1;2;1;3#|\x1b[2;1;1;4#|\x1b[#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;4:3;38;2;8;9;10m\x1b[0m");
+        feed_output(&mut t, b"\x1b[?6l");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed_output(&mut t, b"\x1b[1;1;1;4#|\x1b[1;1;1;2#|\x1b[1;1;1;99#|");
+        assert_eq!(t.replies.take(), b"\x1b[0;3;42m\x1b[0;3;31;42m\x1b[0m");
+        assert_eq!(t.grid.pen_sgr(), "0;4:3;38;2;8;9;10");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
     fn xterm_palette_and_title_stacks_are_independent() {
         let mut t = Terminal::new(12, 3).unwrap();
         t.clear_dirty();
