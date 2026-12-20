@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support VTE progress properties over OSC 666 and conditional newlines before shell prompts with OSC 133 L.
+- Answer DEC display extent, terminal state and device status requests without scheduling a frame.
+
 - Support backward horizontal and vertical positioning, VT terminal parameter reports, rxvt private mode toggles, foreground and background color aliases, and cell metrics queries.
 - Support UTF-8 mouse coordinates and DEC application keypad input. Applications can control scrollback following within the user's input preferences.
 
@@ -83,6 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip cursor updates within the same display pixel, including motion against the screen edge.
 
 ### Fixed
+
+- Keep mouse clicks on scrollback local and adjust cell and pixel reports for the visible portion of the live screen. A drag released over history ends at its last live position.
+- Show static segments for indeterminate progress instead of a percentage.
+- Recognize mixed-case links, FTP, FTPS, SFTP and local file paths with a file scheme. Exclude unmatched brackets and avoid listing embedded URLs twice.
 
 - Wait for a complete string terminator before answering OSC and DCS queries. Cancelled queries no longer send stray replies or apply partial changes.
 - Keep selective erase protection independent of saved SGR styles. Ignore multi-parameter mouse sequences that previously scrolled the screen or deleted lines.

@@ -393,9 +393,9 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
 | `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. Check the background of blank cells left by wide character insertion and deletion. Check a late emoji selector before a wide character in insert mode and restore horizontal tab stops. |
-| `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. Jump to an OSC 1337 bookmark at row label 11920 and return to the live view. |
+| `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. Enable tracking while scrolled back, check a local click and a drag release from live text into history, then verify the reported row. Jump to an OSC 1337 bookmark at row label 11920 and return to the live view. |
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
-| `events` | Check X10 press-only tracking, UTF-8 and decimal press/release at column 96, DEC application keypad bytes, SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
+| `events` | Check X10 press-only tracking, UTF-8 and decimal press/release at column 96, DEC application keypad bytes, VTE and indeterminate progress bars, SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
 | `split-drag` | Check Alt+Shift+Arrow delivery to the PTY, cancel the swap prompt and swap panes with modifiers released and held. Jump to an OSC 777 notification by keyboard and mouse, and change pane focus during a held left click. Check that only the original pane receives the press and release. |
 | `ime-search` | Compose hiragana and convert to kanji in the search bar. Recall the submitted query, check a case-insensitive regex highlight and verify only the next normal key reaches the worker. Open a second tab, verify that a background bell marks its source tab and check that the tab strip leaves search, preedit, candidates, copy status and notification controls visible. |
 | `ime-search-timeout` (separate) | Suspend Fcitx5 after opening search. Verify the returned keys appear in the query and only the next key after dismissal reaches the worker. |
@@ -814,7 +814,8 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   A second pass sends 100 groups of controls that leave the display
   unchanged, each followed by a status request. The same timing and
   zero-frame checks apply to `state_us` and `state_frames`. The `xterm`
-  pass checks 300 exchanges covering cell metrics, rxvt color aliases,
+  pass checks 500 exchanges covering DEC display extent and device status,
+  VTE termprops, conditional prompt newlines, cell metrics, rxvt color aliases,
   terminal parameters, scroll mode, key modifiers, printer and locator
   status, palette and rendition stacks, tab stops, cursor reports,
   rectangle attributes, cancelled queries and status strings. Three more
