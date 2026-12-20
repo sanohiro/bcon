@@ -95,7 +95,7 @@ paste_on_middle_click = false
 
 - Ordinary and bracketed paste replace control characters with spaces, except tabs and line breaks. Ordinary paste converts LF and CRLF to Enter. Bracketed paste preserves line endings.
 - `confirm_multiline_paste` defaults to `false`. When enabled, any CR or LF in ordinary paste, even a trailing newline, prompts for confirmation. Repeat the same paste in the same pane within five seconds to send it, or press Esc to cancel. Search and applications already using bracketed paste skip this check. Changes to the clipboard, foreground process group or bracketed paste mode during confirmation require a fresh confirmation.
-- `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application.
+- `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application. Applications can suspend input following with `CSI ? 1011 l` and restore the configured behavior with `CSI ? 1011 h`. Output preserves the view by default. Use `CSI ? 1010 l` to follow screen edits and `CSI ? 1010 h` to restore the default. Search, copy mode and active selections suppress output following.
 - `paste_on_middle_click` defaults to `true`. Disabling it preserves mouse reporting to applications.
 
 These actions are unbound in every preset. Set the desired actions in `[keybinds]` and check for conflicts with `bcon --check-config`.
@@ -114,6 +114,8 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
 
 ## Keyboard reports to applications
+
+Applications select application keypad mode with `ESC =` or `CSI ? 66 h` and leave it with `ESC >` or `CSI ? 66 l`. It applies to unmodified legacy keypad input with Num Lock off. Dedicated arrows and enhanced Kitty reports retain their usual encoding.
 
 Applications can suppress key repeat in their terminal with `CSI ? 8 l` and allow it again with `CSI ? 8 h`. This respects a repeat rate of zero. Use `CSI ? 1037 h` to send DEL (`0x7f`) for plain Delete and `CSI ? 1037 l` to restore the default `CSI 3 ~`. Modified Delete and enhanced Kitty key reports keep their usual encoding.
 

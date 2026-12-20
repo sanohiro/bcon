@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support backward horizontal and vertical positioning, VT terminal parameter reports, rxvt private mode toggles, foreground and background color aliases, and cell metrics queries.
+- Support UTF-8 mouse coordinates and DEC application keypad input. Applications can control scrollback following within the user's input preferences.
+
 - Report common text attributes in a rectangle, and support DEC rectangular fill, copy, erase, selective erase and attribute changes.
 - Report and restore cursor position, pending wrap, DEC attributes and supported character sets. Answer status requests for attribute extent, screen height and modifyOtherKeys.
 - Insert and delete columns within scrolling margins, shift text horizontally, and support DEC back and forward index controls.
