@@ -217,7 +217,7 @@ impl DisplayConfig {
 /// Detect HDR capabilities from connector EDID
 fn detect_hdr_capabilities(device: &Device, connector: connector::Handle) -> HdrCapabilities {
     // Try to get EDID blob from connector properties
-    match get_connector_edid(device, connector) {
+    match ConnectorProperties::read(device, connector).and_then(|props| props.edid(device)) {
         Ok(Some(edid)) => {
             debug!("EDID data: {} bytes", edid.len());
             hdr::parse_edid_hdr(&edid)
@@ -230,38 +230,49 @@ fn detect_hdr_capabilities(device: &Device, connector: connector::Handle) -> Hdr
     }
 }
 
-/// Get EDID blob from connector
-pub(super) fn get_connector_edid(device: &impl ControlDevice, connector: connector::Handle) -> Result<Option<Vec<u8>>> {
-    #![allow(unused_imports)]
-    use drm::control::property;
+#[derive(Default)]
+pub(super) struct ConnectorProperties {
+    pub non_desktop: bool,
+    edid: Option<u64>,
+}
 
-    // Get connector properties
-    let props = device
-        .get_properties(connector)
-        .context("Failed to get connector properties")?;
-
-    // Find EDID property
-    for (&prop_handle, &value) in props.iter() {
-        let prop_info = device
-            .get_property(prop_handle)
-            .context("Failed to get property info")?;
-
-        if prop_info.name().to_str() == Ok("EDID") {
-            // Value is a blob ID
-            if value == 0 {
-                return Ok(None);
-            }
-
-            // Get blob data
-            let blob = device
-                .get_property_blob(value)
-                .context("Failed to get EDID blob")?;
-
-            return Ok(Some(blob));
+impl ConnectorProperties {
+    fn record(&mut self, name: &[u8], value: u64) {
+        match name {
+            b"non-desktop" => self.non_desktop = value != 0,
+            b"EDID" => self.edid = (value != 0).then_some(value),
+            _ => {}
         }
     }
 
-    Ok(None)
+    pub fn read(device: &impl ControlDevice, connector: connector::Handle) -> Result<Self> {
+        let props = device.get_properties(connector)?;
+        let mut result = Self::default();
+        for (&handle, &value) in props.iter() {
+            // Zero is the default for both properties. Avoid a name ioctl.
+            if value == 0 { continue; }
+            result.record(device.get_property(handle)?.name().to_bytes(), value);
+            if result.non_desktop { break; }
+        }
+        Ok(result)
+    }
+
+    pub fn edid(&self, device: &impl ControlDevice) -> Result<Option<Vec<u8>>> {
+        self.edid.map(|id| device.get_property_blob(id))
+            .transpose().context("Failed to get EDID blob")
+    }
+}
+
+#[test]
+fn non_desktop_takes_precedence_even_after_edid() {
+    let mut props = ConnectorProperties::default();
+    props.record(b"EDID", 17);
+    props.record(b"DPMS", 1);
+    props.record(b"non-desktop", 0);
+    assert!(!props.non_desktop);
+    assert_eq!(props.edid, Some(17));
+    props.record(b"non-desktop", 1);
+    assert!(props.non_desktop);
 }
 
 /// DRM framebuffer management

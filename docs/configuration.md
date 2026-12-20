@@ -115,6 +115,10 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
 
+## Keyboard layout
+
+If XKB cannot compile the configured layout, bcon logs a warning and retries with the system XKB settings from `/etc/default/keyboard` or `/etc/vconsole.conf`. This retry drops all four bcon overrides (model, layout, variant and options). Check the service journal for the selected layout before entering a password if keys produce unexpected characters.
+
 ## Keyboard reports to applications
 
 Applications select application keypad mode with `ESC =` or `CSI ? 66 h` and leave it with `ESC >` or `CSI ? 66 l`. It applies to unmodified legacy keypad input with Num Lock off. Dedicated arrows and enhanced Kitty reports retain their usual encoding.
@@ -199,6 +203,8 @@ Clipboard and image transfers normally need no configuration. To change what app
 Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
 
 ## Display settings
+
+bcon skips DRM outputs marked `non-desktop`, such as VR headsets, when selecting a monitor.
 
 Settings in `[display]` apply to all monitors. To customize one screen, find its monitor ID with `bcon --list-modes`. See [per-monitor examples and priority](display-selection.md).
 

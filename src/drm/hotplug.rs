@@ -140,7 +140,14 @@ pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
         if snapshot.connected {
             // Startup can use the port alone. During a switch, never
             // replace an existing observation on an ioctl error.
-            snapshot.edid = match super::display::get_connector_edid(device, handle) {
+            let properties = super::display::ConnectorProperties::read(device, handle);
+            if properties.as_ref().is_ok_and(|props| props.non_desktop) {
+                snapshot.connected = false;
+                snapshot.mode_count = 0;
+                snapshot.modes.clear();
+                return Some(snapshot);
+            }
+            snapshot.edid = match properties.and_then(|props| props.edid(device)) {
                 Ok(edid) => edid,
                 Err(_) if previous.is_empty() => None,
                 Err(_) => return None,

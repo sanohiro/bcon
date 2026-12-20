@@ -311,13 +311,21 @@ impl Device {
         self.file.try_clone().context("Failed to dup DRM fd")
     }
 
+    // Only filter output candidates. A headset already using a CRTC
+    // still counts as occupying it when routing other displays.
+    fn desktop_connector(&self, info: &connector::Info) -> bool {
+        info.state() == connector::State::Connected
+            && super::display::ConnectorProperties::read(self, info.handle())
+                .map_or(true, |props| !props.non_desktop)
+    }
+
     /// Before claiming the VT, only check for a usable display. The full
     /// probe after acquiring the seat reads EDID and resolves profiles.
     pub fn display_availability(&self, prefer_active: bool) -> Result<DisplayAvailability> {
         let resources = self.resource_handles()?;
         let displays = resources.connectors().iter()
             .filter_map(|&handle| ControlDevice::get_connector(self, handle, true).ok())
-            .filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty());
+            .filter(|c| !c.modes().is_empty() && self.desktop_connector(c));
         Ok(availability(displays, prefer_active, |c| self.is_driving_display(&c)))
     }
 
@@ -334,7 +342,7 @@ impl Device {
     pub fn find_connected_connector(&self) -> Result<(connector::Handle, connector::Info)> {
         for &handle in self.resource_handles()?.connectors() {
             let Ok(info) = self.get_connector(handle) else { continue };
-            if info.state() == connector::State::Connected {
+            if self.desktop_connector(&info) {
                 debug!("Found connected connector: {:?}", handle);
                 return Ok((handle, info));
             }
@@ -357,7 +365,7 @@ impl Device {
 
         for &handle in self.resource_handles()?.connectors() {
             let Ok(info) = self.get_connector(handle) else { continue };
-            if info.state() == connector::State::Connected && !info.modes().is_empty() {
+            if !info.modes().is_empty() && self.desktop_connector(&info) {
                 let priority = if prefer_active && self.is_driving_display(&info) {
                     -1
                 } else { connector_priority(info.interface(), prefer_external) };
@@ -386,7 +394,7 @@ impl Device {
         let Ok(resources) = self.resource_handles() else { return result };
         for &handle in resources.connectors() {
             if let Ok(info) = self.get_connector(handle) {
-                if info.state() == connector::State::Connected {
+                if self.desktop_connector(&info) {
                     result.push((handle, info));
                 }
             }
