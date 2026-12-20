@@ -1760,6 +1760,18 @@ impl<'a> Performer<'a> {
         let position = (self.grid.scrollback_total() + self.grid.cursor_row as u64, self.grid.cursor_col);
         let marker = std::str::from_utf8(params[1]).unwrap_or("");
         match marker {
+            "L" => {
+                // Column zero after a soft wrap still belongs to the preceding
+                // logical line. A pending wrap also needs exactly one CR/LF.
+                let line = self.grid.scrollback_len() + self.grid.cursor_row;
+                if self.grid.cursor_col != 0 || (line > 0 && self.grid.line_wrapped(line - 1)) {
+                    let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+                    self.grid.carriage_return();
+                    self.grid.linefeed();
+                    self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+                        && cursor != (self.grid.cursor_row, self.grid.cursor_col);
+                }
+            }
             "A" => {
                 // Prompt started (fresh line)
                 trace!("Shell integration: prompt started");

@@ -75,7 +75,7 @@ def query_frames(kind):
             ("\033[?75n", rb"\x1b\[\?70n"),
             ("\033[?85n", rb"\x1b\[\?83n"),
             ("\033]666;vte.progress.hint?;vte.progress.value?\033\\", rb"\x1b\]666\x1b\\"),
-            ("\033]666;vte.progress.hint=1;vte.progress.value=21;vte.progress.\033\\\033[5n", rb"\x1b\[0n"),
+            ("\033]133;L\033\\\033]666;vte.progress.hint=1;vte.progress.value=21;vte.progress.\033\\\033[5n", rb"\x1b\[0n"),
             ("\033]776;?\007", rb"\x1b\]776;[1-9]\d*;[1-9]\d*;[1-9]\d*\x07"),
             ("\033[x", rb"\x1b\[2;1;1;128;128;1;0x"),
             ("\033]39;?\007", rb"\x1b\]39;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x07"),

@@ -8858,6 +8858,26 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn vte_fresh_line_starts_a_logical_line_once() {
+        for text in [b"abc".as_slice(), b"abcd", b"abcde\r"] {
+            let mut t = term(4, 4, text);
+            let expected = t.grid.cursor_row + 1;
+            feed(&mut t, b"\x1b]133;L\x1b\\\x1b]133;L\x07");
+            assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (expected, 0));
+            t.clear_dirty();
+            t.grid.output_changed = false;
+            feed(&mut t, b"\x1b]133;L\x07");
+            assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        }
+        let mut t = term(5, 2, b"old\r\nlast\x1b]133;L\x07\x1b]133;A\x07$ ");
+        assert_eq!(t.grid.scrollback_len(), 1);
+        assert_eq!(t.grid.cell(0, 0).ch(), 'l');
+        assert_eq!(t.grid.cell(1, 0).ch(), '$');
+        feed(&mut t, b"\x1b[?1049h\x1b[HA\x1b]133;L\x07");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 1));
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;
