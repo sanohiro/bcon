@@ -2220,24 +2220,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let (compile_keymap, keymap) = input::layout::prepare(&cfg.keyboard);
     let setup_input = || -> Result<_> {
         info!("Initializing keyboard and evdev...");
-        // TTY keyboard (may fail when running from GDM without a TTY)
-        let keyboard: Option<input::Keyboard> = if use_seatd {
-            match input::Keyboard::new() {
-                Ok(kb) => {
-                    info!("TTY keyboard initialized");
-                    Some(kb)
-                }
-                Err(e) => {
-                    // In seatd mode, TTY keyboard can be unavailable (non-TTY session).
-                    info!("TTY keyboard unavailable (seatd mode): {}", e);
-                    None
-                }
-            }
-        } else {
-            Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
-        };
-
-        startup.mark("tty_keyboard");
         // Auto-scale mouse speed for high-resolution displays
         // libinput's relative deltas are calibrated for ~1080p; scale up for higher resolutions
         // Mouse speed: if explicitly set in config, use that value directly.
@@ -2272,15 +2254,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 Some(kb)
             }
             Err(e) => {
-                info!("evdev input unavailable (continuing with SSH stdin): {}", e);
+                info!("evdev input unavailable, trying terminal input: {}", e);
                 None
             }
         };
 
-        // Require at least one input method
-        if keyboard.is_none() && evdev_keyboard.is_none() {
-            anyhow::bail!("No input method available (both TTY keyboard and evdev failed)");
-        }
+        // With libseat and evdev the input loop never reads stdin. Raw
+        // mode and O_NONBLOCK would also affect the launching shell if
+        // SIGKILL prevents Keyboard::drop from restoring them. The direct
+        // VT backend still needs stdin for keyboard hotplug fallback.
+        let keyboard = if use_seatd && evdev_keyboard.is_some() {
+            None
+        } else {
+            Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
+        };
+        startup.mark("tty_keyboard");
         Ok((keyboard, evdev_keyboard))
     };
 
