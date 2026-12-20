@@ -13,26 +13,83 @@ from package_guest import authenticate
 from run import CACHE, ROOT, check_flip_timeouts, machine, wait_for
 
 
-def fallback(guest, password, oom):
+def fallback(guest, password, case):
     sh = guest.shell
+    oom = case == "oom"
+    if case == "missing-autovt":
+        # Remove the vendor alias only in this disposable overlay.
+        sh("""set -e
+test -L /usr/lib/systemd/system/autovt@.service
+sudo mv /usr/lib/systemd/system/autovt@.service /run/autovt.saved
+sudo systemctl daemon-reload
+test "$(systemctl show -p LoadState --value autovt@tty2.service)" = not-found""")
+    elif case == "masked-autovt":
+        sh("sudo systemctl mask --runtime autovt@tty2.service")
+    elif case == "provider-failure":
+        # Model kmsconvt's own OnFailure handoff without requiring a second GPU client.
+        sh("""set -e
+sudo tee /run/systemd/system/testvt@.service
+sudo ln -s testvt@.service /run/systemd/system/autovt@.service""", b"""[Unit]
+Conflicts=getty@%i.service
+OnFailure=getty@%i.service
+[Service]
+ExecStart=/bin/false
+""")
     failure = "MemoryMax=1M\nMemorySwapMax=0" if oom else "ExecStart=\nExecStart=/bin/false"
     sh("""set -e
 sudo systemctl daemon-reload
 sudo systemd-analyze verify bcon@tty2.service bcon-recovery@tty2.service
+systemctl show -p After --value bcon@tty2 | grep -Fw systemd-vconsole-setup.service
 sudo chvt 2
 sudo systemctl start bcon@tty2
 sleep 2
 sudo systemctl stop bcon@tty2
 test "$(systemctl is-active getty@tty2)" = inactive
-sudo systemctl reset-failed bcon@tty2 2>/dev/null || true
+sudo systemctl reset-failed bcon@tty2 2>/dev/null || true""")
+    if case in ("crash", "fedora"):
+        sh("sudo systemctl start bcon@tty2")
+        seen = set()
+        def ready():
+            pid = sh('pid=$(systemctl show -p MainPID --value bcon@tty2); '
+                     'if [ "$pid" -gt 0 ] && pgrep -P "$pid" -x "bcon-prompt|login" >/dev/null; then echo "$pid"; fi').strip()
+            if not pid or pid in seen:
+                return False
+            seen.add(pid)
+            return True
+
+        for _ in range(3):
+            wait_for("new bcon login prompt", ready, 20)
+            sh("sudo systemctl kill --kill-whom=main --signal=KILL bcon@tty2")
+    else:
+        sh("""set -e
 sudo mkdir -p /run/systemd/system/bcon@tty2.service.d
 sudo tee /run/systemd/system/bcon@tty2.service.d/test.conf
 sudo systemctl daemon-reload
 sudo systemctl start bcon@tty2""", f"[Service]\n{failure}\n".encode())
     time.sleep(3)
     assert sh("systemctl is-active getty@tty2 || true").strip() == "inactive"
+    if case == "masked-autovt":
+        wait_for("masked provider", lambda: sh("systemctl is-failed bcon-recovery@tty2 || true").strip() == "failed")
+        sh("systemctl is-failed --quiet bcon@tty2")
+        assert sh("systemctl is-active getty@tty2 || true").strip() == "inactive"
+        print("PASS masked provider respected", flush=True)
+        return
+    if case == "fedora":
+        wait_for("kmscon fallback", lambda: sh("systemctl is-active kmsconvt@tty2 || true").strip() == "active")
+        sh("systemctl is-failed --quiet bcon@tty2")
+        assert sh("systemctl show -p NRestarts --value bcon@tty2").strip() == "3"
+        time.sleep(2)
+        authenticate(guest, password)
+        wait_for("kmscon shell", lambda: sh("ps -u tester -o tty=,comm= | grep -E '^pts/[0-9]+ +bash$' || true").strip(), 10)
+        sessions = sh("loginctl list-sessions")
+        assert any("seat0" in line and "pts/" in line for line in sessions.splitlines()), sessions
+        print(sh("rpm -q kmscon"), sessions)
+        print("PASS Fedora kmscon login after repeated crashes", flush=True)
+        return
     wait_for("getty fallback", lambda: sh("systemctl is-active getty@tty2 || true").strip() == "active")
     sh("systemctl is-failed --quiet bcon@tty2")
+    if case == "provider-failure":
+        sh("systemctl is-failed --quiet testvt@tty2")
     if oom:
         assert sh("systemctl show -p Result --value bcon@tty2").strip() == "oom-kill"
     time.sleep(1)
@@ -160,6 +217,10 @@ def build_fault_binary():
         source = source.replace(flip, """if std::fs::remove_file("/home/tester/deny-flip").is_ok() {
                     return Err(std::io::Error::from_raw_os_error(libc::EACCES).into());
                 }
+                if std::fs::remove_file("/home/tester/busy-flip").is_ok() {
+                    log::info!("injecting busy flip");
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY).into());
+                }
                 if std::path::Path::new("/home/tester/hold-flip").exists() {
                     log::info!("holding test flip");
                     let deadline = Instant::now() + Duration::from_secs(10);
@@ -174,7 +235,7 @@ def build_fault_binary():
                 """ + flip)
         # Simulate a press already read by libinput but delayed behind a
         # blocked key. The post-recovery SGR check rejects any extra press.
-        cancel = "pointer.cancel(tab_mgr.active_terminal());"
+        cancel = "pointer.cancel(tab_mgr.active_terminal());\n            // Input already queued"
         assert source.count(cancel) == 1
         path.write_text(source.replace(cancel, """if std::fs::remove_file("/home/tester/queued-press").is_ok() {
             pending_input.push_back(input::evdev::InputEvent::Mouse(input::MouseEvent::ButtonPress {
@@ -202,7 +263,7 @@ def check_drag_recovery(guest):
         wait_for("SGR press", lambda: "M" in sh("cat keys"), 5)
         if case == "gpu":
             sh("touch block fault queued-press")
-            guest.key("b")
+            guest.key("h")
             wait_for("second loss", lambda: "delaying test context" in sh("tail -3 bcon.log"), 8)
         elif case == "panel":
             guest.key("ctrl", "shift", "n")
@@ -218,23 +279,32 @@ def check_drag_recovery(guest):
         guest.key("q")
         wait_for("post-drag input", lambda: "q" in sh("cat keys"), 5)
         data = sh("cat keys")
-        assert re.fullmatch(r'\x1b\[<(0;\d+;\d+)Mb?\x1b\[<\1mq', data), (case, repr(data))
+        assert re.fullmatch(r'\x1b\[<(0;\d+;\d+)Mh?\x1b\[<\1mq', data), (case, repr(data))
         print("PASS matching SGR release after", case, flush=True)
 
 
 def rootless(guest, password, case):
     sh = guest.shell
+    if case == "direct":
+        sh("touch direct")
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
 [[ $- == *i* ]] || return
 if [[ $(tty) == /dev/tty2 ]]; then
     export SHELL=/bin/bash RUST_LOG=info
+    if [[ -e direct ]]; then
+        /usr/local/bin/bcon 2>bcon.log
+        echo $$ >returned
+        read -r line
+        echo "$line" >parent-input
+        exit
+    fi
     exec /usr/local/bin/bcon 2>bcon.log
 fi
 printf '\033[?1002h\033[?1006h\033[?25l\033[48;2;20;170;80m\033[2J\033[HSTATIC 日本語 😀'
 while IFS= read -rsn1 k; do
     printf %s "$k" >>keys
-    if [[ $k == g ]]; then printf '\033[H\033[7mSTATIC\033[27m'; else printf '\033[HSTATIC'; fi
+    if [[ $k == f || $k == h ]]; then printf '\033[H\033[7mSTATIC\033[27m'; else printf '\033[HSTATIC'; fi
 done
 EOF
 cp .bash_profile .bashrc
@@ -257,7 +327,10 @@ sudo chvt 2""")
         sh("sudo timeout 5 chvt 3 && sleep .3 && rm hold-flip")
         wait_for("seat disabled", lambda: "libseat: session disabled" in sh("tail bcon.log"), 5)
         sh("sudo chvt 2")
-        guest.expect("flip-restored", lambda im: im.tobytes() == before.tobytes())
+        text = (0, 0, 120, 48)
+        guest.expect("flip-restored", lambda im: im.crop(text).tobytes() != before.crop(text).tobytes()
+                     and im.getpixel((200, 200)) == (20, 170, 80))
+        inverted = guest.frame("inverted")
         log = sh("cat bcon.log")
         assert "held flip result: Err(" in log and "os error 13" in log
         assert "Display presentation failed" not in log
@@ -265,9 +338,11 @@ sudo chvt 2""")
         sh("touch deny-flip")
         guest.key("g")
         wait_for("foreground denial", lambda: "Display presentation failed" in sh("tail bcon.log"), 5)
-        text = (0, 0, 120, 48)
-        guest.expect("foreground-retry", lambda im: im.crop(text).tobytes() != before.crop(text).tobytes()
-                     and im.getpixel((200, 200)) == (20, 170, 80))
+        guest.expect("foreground-retry", lambda im: im.tobytes() == before.tobytes())
+        sh("touch busy-flip")
+        guest.key("h")
+        wait_for("busy flip", lambda: "injecting busy flip" in sh("tail bcon.log"), 5)
+        guest.expect("busy-retry", lambda im: im.tobytes() == inverted.tobytes())
         sh("touch block fault")
         guest.key("b")
         wait_for("failed recreate", lambda: "delaying test context" in sh("tail bcon.log"), 8)
@@ -279,7 +354,7 @@ sudo chvt 2""")
         guest.expect("restored", lambda im: im.tobytes() == before.tobytes())
         assert sh(f"pgrep -P {pid} -x bash") == shell
         guest.key("d")
-        wait_for("post-recovery input", lambda: sh("cat keys") == "afgbd", 5)
+        wait_for("post-recovery input", lambda: sh("cat keys") == "afghbd", 5)
         check_drag_recovery(guest)
     elif case == "cursor":
         assert "Hardware cursor enabled" in sh("cat bcon.log")
@@ -300,10 +375,21 @@ sudo chvt 2""")
         guest.pointer(300, 250)
         guest.expect("pointer-return", lambda im: im.tobytes() == original.tobytes())
         assert sh(f"pgrep -P {pid} -x bash") == shell
-    elif case == "logind":
-        sh("sudo systemctl restart systemd-logind")
+    elif case == "direct":
+        parent = sh(f"ps -p {pid} -o ppid=").strip()
+        sh(f"kill -TERM {pid}")
+        wait_for("original shell", lambda: sh("cat returned 2>/dev/null || true").strip() == parent, 10)
+        guest.keys("o k ret")
+        wait_for("shell input", lambda: sh("cat parent-input 2>/dev/null || true").strip() == "ok", 5)
+    elif case in ("logind", "exec-crash"):
+        if case == "logind":
+            sh("sudo systemctl restart systemd-logind")
+        else:
+            sh(f"kill -KILL {pid}")
         wait_for("return to getty", lambda: not sh(f"ps -p {pid} -o pid= || true").strip(), 10)
-        assert "Seat control lost" in sh("cat bcon.log")
+        if case == "logind":
+            assert "Seat control lost" in sh("cat bcon.log")
+        assert sh("systemctl show -p InvocationID --value bcon-recovery@tty2").strip() == ""
         wait_for("fresh login", lambda: sh("pgrep -t tty2 -x agetty || true").strip(), 10)
         authenticate(guest, password)
         guest.expect("again", lambda im: im.getpixel((200, 200)) == (20, 170, 80))
@@ -769,7 +855,11 @@ exec 4>&-""")
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["fallback", "oom", "soak", "auth", "shared-auth", "getty", "logind", "limits", "gpu", "pointer", "routing", "tabs", "cursor"])
+    parser.add_argument("case", choices=[
+        "fallback", "missing-autovt", "masked-autovt", "provider-failure", "crash", "fedora", "oom",
+        "soak", "auth", "shared-auth", "getty", "direct", "exec-crash", "logind", "limits", "gpu", "pointer",
+        "routing", "tabs", "cursor",
+    ])
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--interval", type=float, default=0)
     args = parser.parse_args()
@@ -780,12 +870,13 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix="console-recovery-", dir=CACHE))
     print(folder, flush=True)
     fault = build_fault_binary() if args.case in ("gpu", "cursor") else None
-    with machine(folder, bochs=args.case != "cursor", display=(1280, 800)) as guest:
+    base = ROOT / "work/rpm/fedora/cache" if args.case == "fedora" else None
+    with machine(folder, base=base, bochs=args.case not in ("cursor", "fedora"), display=(1280, 800)) as guest:
         assert guest.qmp("query-kvm")["enabled"], "requires KVM"
         password, _ = install_console(guest, args.case in ("soak", "shared-auth"), "release")
         if args.case in ("auth", "getty", "shared-auth"):
             authenticate_cases(guest, ("getty" if args.case == "getty" else "bcon") + "@tty2")
-        elif args.case in ("logind", "limits", "gpu", "cursor"):
+        elif args.case in ("direct", "exec-crash", "logind", "limits", "gpu", "cursor"):
             if fault:
                 guest.shell("sudo install -m755 /dev/stdin /usr/local/bin/bcon", fault)
             rootless(guest, password, args.case)
@@ -797,7 +888,10 @@ def main():
             finally:
                 guest.shell("sudo journalctl -b -u bcon@tty2 --no-pager >bcon.log")
         else:
-            fallback(guest, password, args.case == "oom")
+            try:
+                fallback(guest, password, args.case)
+            finally:
+                guest.shell("sudo journalctl -b -u bcon@tty2 -u bcon-recovery@tty2 -u kmsconvt@tty2 --no-pager >bcon.log")
     if args.case == "soak":
         check_flip_timeouts(folder / "bcon.log")
 

@@ -227,6 +227,8 @@ Debian 13.8 と login 2.42.4 では Zsh と Fish の両方で分割時の PTY �
 
 ### サービスの起動失敗
 
+[常用 VT の復旧と kmscon の調査](kmscon.ja.md) に、起動順、autovt の有無、強制終了後の再ログインをまとめた。
+
 以前の Restart=always と 5 秒間隔では高速な異常終了を繰り返した。OnFailure で直接 getty を起動した試作では、再試行のたびに getty が停止して入力途中の利用者を切断した。[systemd の再起動処理](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html) と [起動頻度制限](https://manpages.debian.org/bookworm/systemd/systemd.unit.5.en.html) を分け、補助ユニットは bcon が failed の場合に限り、その VT の autovt を要求する。停止ジョブと競合する要求は置換しない。通常の停止では起動しない。既存の getty をマスクせず disable にとどめる。
 
 | 条件 | 観測結果 |

@@ -92,6 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Start the console after systemd's VT setup and recover through getty when the automatic VT provider is missing. Respect masked providers.
+- Retry system XKB settings when a configured keyboard layout fails to compile.
+- Retry the first busy frame after one refresh interval when available, keeping the longer backoff for repeated failures.
+- Skip non-desktop DRM outputs such as VR headsets during monitor selection and hotplug.
+
 - Keep mouse clicks on scrollback local and adjust cell and pixel reports for the visible portion of the live screen. A drag released over history ends at its last live position.
 - Show static segments for indeterminate progress instead of a percentage.
 - Recognize mixed-case links, FTP, FTPS, SFTP and local file paths with a file scheme. Exclude unmatched brackets and avoid listing embedded URLs twice.

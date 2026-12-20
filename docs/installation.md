@@ -321,7 +321,9 @@ if [ "$(tty)" = /dev/tty2 ] && command -v bcon >/dev/null 2>&1; then
 fi
 ```
 
-Exit bcon to log out. Remove the block to undo.
+`exec bcon` replaces your login shell. Exiting logs you out and the original `getty` normally accepts a new login. The block starts bcon again on your next login. Remove it to disable automatic startup.
+
+To return to the same shell on exit, run `bcon` directly from the shell. Both rootless launch methods leave the systemd recovery service `bcon-recovery@` unused.
 
 </details>
 
@@ -360,7 +362,7 @@ sudo systemctl enable --now bcon@tty2
 
 Do not use the rootless `exec bcon` startup block on the same console.
 
-If the service hits its start limit (three starts in three minutes), bcon asks systemd to start the usual VT login on that console. This requires both service templates and an unmasked `autovt@` provider. The boot configuration stays unchanged. After fixing the cause, log out of the fallback console first. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`. Starting bcon stops the login on that VT.
+If the service hits its start limit (three starts in three minutes), bcon asks systemd to start the usual VT login on that console. Install both service templates. Recovery starts `autovt@` on that VT. If systemd reports the unit as missing, recovery requests `getty@` directly. Masking the provider blocks recovery. The boot configuration stays unchanged. After fixing the cause, log out of the fallback console first. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`. Starting bcon stops the login on that VT.
 
 ### 3. Switch to bcon
 

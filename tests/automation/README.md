@@ -199,17 +199,21 @@ log in again, enable the IME and request administrative termination of the
 new session. Check that the private Fcitx5 process exits promptly.
 
 Run `tests/automation/qemu/test console-recovery CASE` on a KVM host.
-Each invocation uses a fresh Debian overlay with 16 MiB VGA (Virtio VGA for `cursor`), checks QMP
+Each invocation uses a fresh overlay (Debian with 16 MiB VGA by default, Virtio VGA for `cursor` and `fedora`), checks QMP
 for KVM and installs the checkout's release build and service templates.
 Keep these fault tests inside the guest.
 
 | CASE | Check |
 |---|---|
+| `fedora` | Use the Fedora 45 cache from the RPM suite (`work/rpm/fedora/cache`). Repeat the crash test with the distribution’s kmscon service and verify interactive login. |
+| `crash` | Kill three successive service processes after the login prompt starts and verify a real getty login on the same VT. |
+| `missing-autovt`, `masked-autovt`, `provider-failure` | Remove the alias, mask one instance or simulate a provider with its own getty handoff. Only the masked case must leave the VT without a login. |
 | `fallback`, `oom` | Stop normally, force rapid exits or a 1 MiB service limit, then authenticate through the native getty on the same VT. |
 | `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
+| `direct`, `exec-crash` | End a rootless process with SIGTERM and check input in the original shell. Kill an exec-launched instance and verify a fresh getty login. |
 | `logind` | Restart logind during rootless use and log in again through getty. |
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
-| `gpu` | In a temporary debug build, switch VTs just before a real page flip. Check that losing DRM master during the switch skips display recovery while a foreground EACCES retries the frame. Force a one-shot swap failure and block context recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
+| `gpu` | In a temporary debug build, switch VTs just before a real page flip. Check that losing DRM master during the switch skips display recovery while a foreground EACCES retries the frame. Inject a busy flip and compare the retried frame. Force a one-shot swap failure and block context recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
 | `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
 | `routing` | Detach a running pane and join it below and beside its neighbor. Check both shell PIDs and terminal sizes. Toggle split orientation twice and verify the PTY, dimensions and resize pointer. Check that a two-part config save takes effect on close. Test idle hiding across a drag, wheel input and atomic config replacement. Switch PTYs twice with the previous pane binding. Check that shortcuts leave the pointer visible and a held key sends one character with repeat disabled. Check OSC 22 pointer shapes across a modal panel and a drag between panes. Reveal a hidden pointer with a stationary wheel, check DEC 1003 hover reports and keyboard focus in separate panes, click a divider and drag across the split. Check the resize pointer and guide, cancel with Escape, commit a new PTY width on release and double-click to restore equal sizes. Check a second button and the wheel before releasing the last button. Unplug the last pointing device and reconnect a USB tablet without moving it. |
 | `tabs` | Reorder by keyboard and drag, cancel a drop and verify the focused PTY and neighbor order. Fill the strip with long OSC titles and check a joined color emoji. Check the first and last active indicators and PTYs, scroll at the edge and back, carry fractional horizontal wheel steps across a tab switch, and release an application drag over the bar. Close the first tab and verify the next key reaches the most recently used surviving PTY. Hold both tab shortcuts at the ends, then tap to wrap. |
