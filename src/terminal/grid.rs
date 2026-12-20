@@ -3170,7 +3170,7 @@ impl Grid {
                 if p.overlay || p.is_virtual {
                     return true;
                 }
-                if !p.is_sixel && (top > 0 || bottom + 1 < self.rows) {
+                if !p.is_sixel && (top > 0 || bottom + 1 < self.rows || self.alternate_screen.is_some()) {
                     return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
@@ -4638,8 +4638,10 @@ impl Grid {
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
             let inside = (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row);
             let bottom = if inside { self.scroll_bottom } else { self.rows - 1 };
-            let partial_region = self.scroll_top > 0 || self.scroll_bottom + 1 < self.rows;
-            let mut deferred = if !placement.is_sixel && inside && target_cursor_row > bottom && partial_region {
+            let non_scrollback_region = self.scroll_top > 0
+                || self.scroll_bottom + 1 < self.rows
+                || self.alternate_screen.is_some();
+            let mut deferred = if !placement.is_sixel && inside && target_cursor_row > bottom && non_scrollback_region {
                 Some(placement)
             } else {
                 self.push_placement(placement);
@@ -5434,6 +5436,9 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
             cont.fg = cell.fg;
             cont.bg = cell.bg;
             cont.attrs = cell.attrs;
+            cont.hyperlink = cell.hyperlink.clone();
+            cont.underline_style = cell.underline_style;
+            cont.underline_color = cell.underline_color;
             current_row[col + 1] = cont;
         }
         col += w;

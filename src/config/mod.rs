@@ -1871,13 +1871,22 @@ impl ConfigWatcher {
         } else {
             std::env::current_dir()?.join(config_path)
         };
-        // Track both the link name and its destination. Editors can replace
-        // either file atomically. A reload rebuilds the watches after retargeting.
-        let parent = config_path.parent().unwrap_or(&config_path);
+        // Track the link name and every hop in its symlink chain (e.g.
+        // Home Manager / NixOS profiles). Editors or profile switches can
+        // replace any link or the final file atomically.
         let mut paths = vec![config_path.clone()];
-        if let Ok(link) = config_path.read_link() {
-            let target = parent.join(link);
-            paths.push(target.canonicalize().unwrap_or(target));
+        let mut current = config_path.clone();
+        for _ in 0..40 {
+            let Ok(link) = current.read_link() else { break };
+            let next = current.parent().unwrap_or(&current).join(link);
+            if paths.iter().any(|p| p == &next) { break; }
+            paths.push(next.clone());
+            current = next;
+        }
+        if let Ok(canon) = current.canonicalize() {
+            if !paths.iter().any(|p| p == &canon) {
+                paths.push(canon);
+            }
         }
 
         // Deduplicate watched directories by (dev, ino) so a symlinked parent
@@ -1942,9 +1951,11 @@ impl ConfigWatcher {
             | EventKind::Remove(_)
             | EventKind::Create(CreateKind::Folder) => true,
             // A regular save can contain a valid but incomplete TOML prefix.
-            // Wait for CLOSE_WRITE. Creating a link needs no subsequent write.
-            EventKind::Create(_) => config.symlink_metadata().is_ok_and(|m| {
-                m.is_symlink() || m.nlink() > 1
+            // Wait for CLOSE_WRITE. Creating a link (including a symlinked
+            // parent directory) needs no subsequent write.
+            EventKind::Create(_) => event.paths.iter().any(|p| {
+                config.starts_with(p)
+                    && p.symlink_metadata().is_ok_and(|m| m.is_symlink() || m.nlink() > 1)
             }),
             _ => false,
         }
@@ -2151,6 +2162,47 @@ mod tests {
         check(&|| std::fs::rename(&tmp, &target).unwrap());
         std::fs::write(&tmp, "").unwrap();
         check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_parent_creation_and_multihop_links() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("config.toml"), "[display]\nrotation = 0\n").unwrap();
+
+        // Start watching before ~/.config/bcon exists, then symlink the directory.
+        let linked_dir = dir.path().join("bcon");
+        let config_path = linked_dir.join("config.toml");
+        let watcher = ConfigWatcher::new(&config_path).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &linked_dir).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "symlinked config dir creation was missed");
+
+        // Multi-hop symlink: config.toml -> mid/current.toml -> store/v1.toml
+        let mid_dir = dir.path().join("mid");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir(&mid_dir).unwrap();
+        std::fs::create_dir(&store_dir).unwrap();
+        let v1 = store_dir.join("v1.toml");
+        let v2 = store_dir.join("v2.toml");
+        std::fs::write(&v1, "").unwrap();
+        std::fs::write(&v2, "").unwrap();
+        let mid = mid_dir.join("current.toml");
+        std::os::unix::fs::symlink(&v1, &mid).unwrap();
+        let hop_link = dir.path().join("hop-config.toml");
+        std::os::unix::fs::symlink(&mid, &hop_link).unwrap();
+
+        let watcher = ConfigWatcher::new(&hop_link).unwrap();
+        let mid_tmp = mid_dir.join("next.toml");
+        std::os::unix::fs::symlink(&v2, &mid_tmp).unwrap();
+        std::fs::rename(&mid_tmp, &mid).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "intermediate symlink replacement was missed");
     }
 
     #[cfg(target_os = "linux")]

@@ -1537,7 +1537,14 @@ impl Terminal {
         self.grid.frame_complete = false;
         let colors = self.grid.colors;
         if self.file_pending() {
+            let initial_cursor = (self.grid.cursor_row, self.grid.cursor_col);
+            let previous_total = self.grid.scrollback_total();
+            self.grid.edited_from = u64::MAX;
+            self.grid.follow_output_pending = false;
             self.poll_file();
+            if !self.file_pending() {
+                self.finish_output_batch(initial_cursor, previous_total, colors);
+            }
             if self.grid.output_changed { self.grid.defer_sync_redraw(); }
             return Ok(0);
         }
@@ -1569,11 +1576,33 @@ impl Terminal {
         };
         self.pending_output.start = consumed;
         self.finish_reset();
+        self.finish_output_batch(initial_cursor, previous_total, colors);
+        if std::mem::take(&mut self.grid.palette_changed) {
+            self.refresh_indexed_images();
+        }
+        // Text edits and scrolling can remove placements. A put can also
+        // replace one without changing the count, including at the cap.
+        if self.grid.placement_added || self.grid.image_placements.len() != placements
+            || self.grid.is_alternate_screen() != alternate
+            || self.images.seq != image_seq || self.images.images.len() != image_count
+        {
+            self.sync_image_placements();
+        }
+        if self.grid.output_changed { self.grid.defer_sync_redraw(); }
+        Ok(consumed - start)
+    }
+
+    fn finish_output_batch(
+        &mut self,
+        initial_cursor: (usize, usize),
+        previous_total: u64,
+        colors: grid::DynamicColors,
+    ) {
         // Only the cursor at the end of this PTY batch is presented.
         self.grid.output_changed |= self.grid.cursor_visible()
             && initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
+        let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
         if self.scroll_offset > 0 {
-            let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
             let anchored = self.scroll_offset.saturating_add(added);
             let follow = self.grid.follow_output_pending && self.search.is_none()
                 && self.copy_mode.is_none() && self.selection.is_none();
@@ -1590,6 +1619,8 @@ impl Terminal {
                     self.grid.mark_all_dirty();
                 }
             }
+        } else if added > 0 {
+            self.drag_anchor = None;
         }
         self.update_search_after_output();
         if self.selection.is_some() && (colors.selection_fg != self.grid.colors.selection_fg
@@ -1598,19 +1629,6 @@ impl Terminal {
             self.grid.output_changed = true;
             self.grid.mark_all_dirty();
         }
-        if std::mem::take(&mut self.grid.palette_changed) {
-            self.refresh_indexed_images();
-        }
-        // Text edits and scrolling can remove placements. A put can also
-        // replace one without changing the count, including at the cap.
-        if self.grid.placement_added || self.grid.image_placements.len() != placements
-            || self.grid.is_alternate_screen() != alternate
-            || self.images.seq != image_seq || self.images.images.len() != image_count
-        {
-            self.sync_image_placements();
-        }
-        if self.grid.output_changed { self.grid.defer_sync_redraw(); }
-        Ok(consumed - start)
     }
 
     /// Stable order for both image passes. Already ordered placements
@@ -3174,6 +3192,7 @@ impl Terminal {
     fn set_scroll_offset(&mut self, offset: usize) -> bool {
         if offset == self.scroll_offset { return false; }
         self.scroll_offset = offset;
+        self.drag_anchor = None;
         self.grid.mark_all_dirty();
         true
     }
@@ -3224,6 +3243,16 @@ impl Terminal {
             }
         }
         (start, end)
+    }
+
+    pub fn start_selection(&mut self, row: usize, col: usize) {
+        self.drag_anchor = None;
+        self.selection = Some(Selection {
+            anchor_row: row,
+            anchor_col: col,
+            end_row: row,
+            end_col: col,
+        });
     }
 
     pub fn project_drag(&mut self, drag: &CopyModeState) {
@@ -9392,6 +9421,34 @@ mod review_regression_tests {
         t.project_drag(&drag);
         t.select_line(1);
         assert_eq!(t.get_selection_text(), "three four");
+        t.project_drag(&drag);
+        t.start_selection(1, 0);
+        assert_eq!(t.get_selection_text(), "t");
+    }
+
+    #[test]
+    fn reflow_preserves_wide_continuation_hyperlink_and_underline() {
+        let mut t = term(8, 3, b"\x1b]8;;https://example.com\x1b\\\x1b[4:3;58:2::255:0:0m\xe6\x97\xa5\x1b[m\x1b]8;;\x1b\\");
+        t.grid.resize(6, 3);
+        let lead = t.grid.cell(0, 0);
+        let cont = t.grid.cell(0, 1);
+        assert_eq!(cont.width, 0);
+        assert_eq!(cont.hyperlink, lead.hyperlink);
+        assert_eq!(cont.underline_style, lead.underline_style);
+        assert_eq!(cont.underline_color, lead.underline_color);
+    }
+
+    #[test]
+    fn alt_screen_inline_kitty_image_clips_top_instead_of_vanishing() {
+        let mut t = term(10, 4, b"\x1b[?1049h\x1b[3;1H");
+        t.grid.place_image(
+            1, 1, 20, 100, 10, 20,
+            grid::ImageMode::Kitty { overlay: false, named: true },
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        assert_eq!(t.grid.image_placements.len(), 1);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.height_cells, p.clipped_top), (0, 4, 1));
     }
 
 
