@@ -26,7 +26,10 @@ def compare_pixels(name, diff, degrees):
     # A scaled color bitmap may round a channel up or down by one.
     # Restrict this to the individual scaled glyphs, never candidate labels.
     boxes = {
-        "unicode": [(8, 68, 28, 88)],
+        # Japanese flag and heart on line two, joined emoji on line four.
+        "unicode": [(38, 28, 58, 48), (68, 28, 88, 48), (8, 68, 28, 88)],
+        "wide-cursor": [(8, 68, 28, 88)],
+        "wide-cursor-restored": [(8, 68, 28, 88)],
         "ime-emoji": [(78, 8, 98, 28), (126, 132, 146, 152), (126, 156, 146, 176)],
     }
     if name in ("ime-flag-page", "ime-flag-selected"):

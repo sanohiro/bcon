@@ -32,9 +32,19 @@ def suspend(guest, mode, index):
 
 
 def content(image):
-    # Bochs may switch to a software mouse pointer on the first modeset.
+    # On resume Bochs may switch to the software cursor. Normalize only
+    # the complete outlined crosshair on the fixture's solid background.
     x, y = image.width // 2, image.height // 2
-    image.paste((0, 0, 0), (x - 5, y - 5, x + 5, y + 5))
+    box = (x - 6, y - 6, x + 7, y + 7)
+    green = (20, 170, 80)
+    def pixel(dx, dy):
+        if min(dx, dy) <= 1 and max(dx, dy) <= 5:
+            return (255, 255, 255)
+        return (0, 0, 0) if min(dx, dy) <= 2 else green
+
+    cursor = bytes(c for j in range(-6, 7) for i in range(-6, 7) for c in pixel(abs(i), abs(j)))
+    if image.crop(box).tobytes() == cursor:
+        image.paste(green, box)
     return image.tobytes()
 
 
