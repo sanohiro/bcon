@@ -6990,7 +6990,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 (cell_w, cell_h),
                             ) {
                                 image.placeholder_visible.set(true);
-                                placeholder_tiles.push((key, x + dx, y + dy, w, h, u0, v0, u1, v1));
+                                PlaceholderTile {
+                                    key, placement: p.placement_id,
+                                    rect: [x + dx, y + dy, w, h],
+                                    uv: (u0, v0, u1, v1),
+                                }.append_to(&mut placeholder_tiles);
                             }
                         }
                     }
@@ -7791,8 +7795,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Z-order pass 2: Images with z >= 0 (above text) ===
         image_renderer.begin();
-        for (key, x, y, w, h, u0, v0, u1, v1) in placeholder_tiles {
-            image_renderer.draw_uv(key, [x, y, w, h], (u0, v0, u1, v1), None);
+        for tile in placeholder_tiles {
+            image_renderer.draw_uv(tile.key, tile.rect, tile.uv, None);
         }
         for placement in by_z.filter(|p| p.z >= 0) {
             queue_placement(&mut image_renderer, placement);
@@ -9337,4 +9341,55 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     drop(restore);
     info!("bcon terminated");
     Ok(())
+}
+
+/// Merge adjacent cells while collecting them, before the above-text pass.
+#[derive(Clone, Copy)]
+struct PlaceholderTile {
+    key: u64,
+    placement: u32,
+    rect: [f32; 4],
+    uv: (f32, f32, f32, f32),
+}
+
+impl PlaceholderTile {
+    fn append_to(self, tiles: &mut Vec<Self>) {
+        if let Some(last) = tiles.last_mut() {
+            let [x, y, w, h] = self.rect;
+            let [rx, ry, rw, rh] = last.rect;
+            let (u0, v0, u1, v1) = self.uv;
+            if last.key == self.key && last.placement == self.placement
+                && (ry - y).abs() < 0.01 && (rh - h).abs() < 0.01
+                && (rx + rw - x).abs() < 0.01
+                && (last.uv.2 - u0).abs() < 1e-6
+                && (last.uv.1 - v0).abs() < 1e-6 && (last.uv.3 - v1).abs() < 1e-6
+            {
+                last.rect[2] += w;
+                last.uv.2 = u1;
+                return;
+            }
+        }
+        tiles.push(self);
+    }
+}
+
+#[test]
+fn placeholder_merge_requires_contiguous_pixels_and_texture_coordinates() {
+    let first = PlaceholderTile { key: 1, placement: 3, rect: [0., 0., 8., 16.], uv: (0., 0., 0.25, 1.) };
+    let next = PlaceholderTile { rect: [8., 0., 8., 16.], uv: (0.25, 0., 0.5, 1.), ..first };
+    for separate in [
+        PlaceholderTile { key: 2, ..next },
+        PlaceholderTile { placement: 4, ..next },
+        PlaceholderTile { rect: [16., 0., 8., 16.], ..next },
+        PlaceholderTile { uv: (0.5, 0., 0.75, 1.), ..next },
+    ] {
+        let mut tiles = vec![first];
+        separate.append_to(&mut tiles);
+        assert_eq!(tiles.len(), 2);
+    }
+    let mut tiles = vec![first];
+    next.append_to(&mut tiles);
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(tiles[0].rect, [0., 0., 16., 16.]);
+    assert_eq!(tiles[0].uv, (0., 0., 0.5, 1.));
 }

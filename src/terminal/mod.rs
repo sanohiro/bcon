@@ -8461,6 +8461,19 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn virtual_placement_without_cr_is_sized_from_the_image() {
+        // 24x32 px RGB image, 8x16 cells: 3x2 cells; one of c/r keeps the aspect.
+        let pixels = "A".repeat(24 * 32 * 3 * 4 / 3);
+        for (extra, size) in [("", (3, 2)), (",c=2", (2, 2)), (",r=1", (2, 1)), (",c=5,r=4", (5, 4))] {
+            let cmd = format!("\x1b_Ga=T,U=1,i=42,p=7{extra},f=24,s=24,v=32,q=2;{pixels}\x1b\\");
+            let t = term(8, 4, cmd.as_bytes());
+            let p = &t.grid.image_placements[0];
+            assert!(p.is_virtual);
+            assert_eq!((p.width_cells, p.height_cells), size, "{extra:?}");
+        }
+    }
+
+    #[test]
     fn sixel_display_mode_and_cursor_right() {
         // DECSDM: top-left, cursor unchanged.
         let mut t = term(10, 6, b"\x1b[?80h\x1b[3;4H");
