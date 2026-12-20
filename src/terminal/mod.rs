@@ -1119,7 +1119,6 @@ pub struct Terminal {
     pub allow_clipboard_read: bool,
     /// Current directory (OSC 7)
     pub current_directory: Option<String>,
-    pub scroll_on_input: bool,
     #[cfg(test)]
     replies: std::cell::RefCell<Vec<u8>>,
     /// PTY response buffer (reused across parser calls)
@@ -1286,7 +1285,6 @@ impl Terminal {
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
             current_directory: None,
-            scroll_on_input: true,
             #[cfg(test)]
             replies: Default::default(),
             pty_response: Vec::with_capacity(256),
@@ -1553,6 +1551,7 @@ impl Terminal {
         let image_seq = self.images.seq;
         let image_count = self.images.images.len();
         self.grid.edited_from = u64::MAX;
+        self.grid.follow_output_pending = false;
         let consumed = if needs_slow {
             self.process_pty_output_slow(range)
         } else {
@@ -1566,7 +1565,9 @@ impl Terminal {
         if self.scroll_offset > 0 {
             let added = self.grid.scrollback_total().saturating_sub(previous_total) as usize;
             let anchored = self.scroll_offset.saturating_add(added);
-            if self.grid.is_alternate_screen() {
+            let follow = self.grid.follow_output_pending && self.search.is_none()
+                && self.copy_mode.is_none() && self.selection.is_none();
+            if self.grid.is_alternate_screen() || follow {
                 self.scroll_to_bottom();
             } else {
                 self.scroll_offset = anchored.min(self.grid.scrollback_len());
@@ -3148,7 +3149,7 @@ impl Terminal {
 
     /// User input may follow the live viewport independently of explicit navigation.
     pub fn follow_input(&mut self) {
-        if self.scroll_on_input { self.scroll_to_bottom(); }
+        if self.grid.scroll_on_input && !self.grid.modes.inhibit_input_follow { self.scroll_to_bottom(); }
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -5874,12 +5875,12 @@ mod animation_tests {
         term.pending_output = 0..frames.len();
         let mut tabs = TabManager::new(term, PaneRect::new(0., 0., 80., 80.));
         for _ in 0..2 {
-            assert!(tabs.process_all_pty(true).1);
+            assert!(tabs.process_all_pty(true, 12).1);
             assert_eq!(tabs.active_terminal().grid.cursor_col, 1);
             assert!(tabs.active_terminal().has_buffered_output());
         }
         tabs.active_terminal_mut().grid.frame_complete = false;
-        assert!(tabs.process_all_pty(true).1);
+        assert!(tabs.process_all_pty(true, 12).1);
         assert_eq!(tabs.active_terminal().grid.cursor_col, 2);
         assert!(!tabs.active_terminal().has_buffered_output());
     }
@@ -6836,10 +6837,12 @@ mod review_regression_tests {
             assert_eq!(next.text, "changed");
             assert_eq!(t.scroll_offset, 1);
         }
-        t.scroll_on_input = false;
+        t.grid.scroll_on_input = false;
+        feed(&mut t, b"\x1b[?1011h");
+        assert_eq!(t.grid.is_mode_set(1011), Some(false));
         t.follow_input();
         assert_eq!(t.scroll_offset, 1);
-        t.scroll_on_input = true;
+        t.grid.scroll_on_input = true;
         t.follow_input();
         assert_eq!(t.scroll_offset, 0);
         assert_eq!(single_line_paste("\nhello\r\n\n\t日本語\x03\u{2028}ok\r"), "hello 日本語 ok");
@@ -8721,6 +8724,42 @@ mod review_regression_tests {
         assert_eq!(t.grid.is_mode_set(66), Some(false));
         feed(&mut t, b"\x1b[?66h\x1b[!p");
         assert_eq!(t.grid.is_mode_set(66), Some(false));
+    }
+
+    #[test]
+    fn urxvt_follow_only_on_edits_while_enabled() {
+        let mut t = term(8, 3, b"a\r\nb\r\nc\r\nd");
+        assert!(t.scroll_back(1));
+        feed(&mut t, b"X\x1b[?1010l\x1b[?1010$p\x1b]39;?\x07");
+        assert!(t.replies.take().starts_with(b"\x1b[?1010;2$y"));
+        assert_eq!(t.scroll_offset, 1);
+        feed(&mut t, b"\x1b[6n\x1b[?1049l");
+        assert_eq!(t.scroll_offset, 1);
+        t.start_search();
+        feed(&mut t, b"S");
+        assert_eq!(t.scroll_offset, 1);
+        t.end_search();
+        feed(&mut t, b"Y\x1b[?1010h");
+        assert_eq!(t.scroll_offset, 0);
+        assert!(t.scroll_back(1));
+        feed(&mut t, b"Z\x1b[?1011l");
+        t.follow_input();
+        assert_eq!(t.scroll_offset, 1);
+        feed(&mut t, b"\x1b[?1011h");
+        t.follow_input();
+        assert_eq!(t.scroll_offset, 0);
+    }
+
+    #[test]
+    fn urxvt_metrics_query_only() {
+        let mut t = term(8, 3, b"");
+        t.set_cell_size(8, 16);
+        t.grid.cell_baseline = 12;
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]776;?\x07\x1b]776;123\x07\x1b]776;?\x1b\\");
+        assert_eq!(t.replies.take(), b"\x1b]776;8;16;12\x07\x1b]776;8;16;12\x1b\\");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
     }
 
     #[test]

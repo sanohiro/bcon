@@ -1127,7 +1127,7 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     );
     let (r, g, b) = cfg.appearance.selection_rgb();
     term.grid.default_colors.selection_bg = [r, g, b].map(|c| (c * 255.0).round() as u8).into();
-    term.scroll_on_input = cfg.terminal.scroll_on_input;
+    term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
     term.notifications_enabled = cfg.notifications.enabled;
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
@@ -3327,7 +3327,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             tab_mgr.update_visibility(false);
-            tab_mgr.process_all_pty(false);
+            tab_mgr.process_all_pty(false, glyph_atlas.ascent.round() as u32);
             idle_fds.clear();
             if let Some(vt) = &vt_switcher { idle_fds.push(read_pollfd(vt.as_raw_fd())); }
             #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -3388,7 +3388,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         last_present_warning = Some(now);
                     }
                     tab_mgr.update_visibility(false);
-                    tab_mgr.process_all_pty(false);
+                    tab_mgr.process_all_pty(false, glyph_atlas.ascent.round() as u32);
                     continue;
                 }
             };
@@ -3506,7 +3506,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
-                        pane.terminal.scroll_on_input = new_cfg.terminal.scroll_on_input;
+                        pane.terminal.grid.scroll_on_input = new_cfg.terminal.scroll_on_input;
                         pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
                         pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
                         pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
@@ -5562,7 +5562,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let grid = &tab_mgr.active_terminal().grid;
             (grid.cursor_row, grid.cursor_col)
         });
-        let (focused_changed, visible_changed) = tab_mgr.process_all_pty(present_retry.is_none() && !display_paused);
+        let (focused_changed, visible_changed) = tab_mgr.process_all_pty(
+            present_retry.is_none() && !display_paused, glyph_atlas.ascent.round() as u32,
+        );
         if visible_changed { startup.mark("pty_change"); }
         if tab_mgr.take_visual_bell(cfg.terminal.bell == "visual") {
             needs_redraw = true;

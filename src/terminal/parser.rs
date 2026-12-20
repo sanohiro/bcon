@@ -369,7 +369,7 @@ impl<'a> Perform for Performer<'a> {
                     // Only independent switches. Buffer transitions, mouse tracking
                     // groups and synchronized updates have separate lifetimes.
                     if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 66 | 67 | 80 | 1004..=1006 | 1007
-                        | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
+                        | 1010 | 1011 | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
                     let Some(current) = self.grid.is_mode_set(mode) else { continue };
                     if action == 't' {
                         self.handle_decset(mode, !current);
@@ -951,6 +951,11 @@ impl<'a> Perform for Performer<'a> {
         match cmd {
             "0" | "1" | "2" => self.handle_osc_title(params),
             "4" => self.handle_osc_4(params),
+            "776" if params.len() == 2 && params[1] == b"?" && self.grid.cell_baseline > 0 => {
+                let response = format!("\x1b]776;{};{};{}{}", self.cell_width, self.cell_height,
+                    self.grid.cell_baseline, self.osc_st);
+                self.pty_response.extend_from_slice(response.as_bytes());
+            }
             "22" => self.handle_pointer_shape(params.get(1).copied().unwrap_or_default()),
             "21" | "30001" | "30101" => self.handle_color_control(params),
             "7" => self.handle_osc_7(params),
@@ -1179,6 +1184,8 @@ impl<'a> Performer<'a> {
                 self.grid.modes.bracketed_paste = enable;
             }
             45 => self.grid.modes.reverse_wrap = enable,
+            1010 => self.grid.modes.follow_output = !enable,
+            1011 => self.grid.modes.inhibit_input_follow = !enable,
             1007 => self.grid.modes.alternate_scroll = enable,
             66 => self.grid.modes.application_keypad = enable,
             67 => self.grid.modes.backarrow_sends_bs = enable,

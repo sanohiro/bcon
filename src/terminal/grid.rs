@@ -1170,6 +1170,8 @@ pub struct TerminalModes {
     pub synchronized_update: bool,
     pub reverse_wrap: bool,
     pub theme_updates: bool,
+    pub follow_output: bool,
+    pub inhibit_input_follow: bool,
     pub alternate_scroll: bool,
     pub visibility_updates: bool,
     pub size_updates: bool,
@@ -1437,6 +1439,9 @@ pub struct Grid {
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
+    pub scroll_on_input: bool,
+    pub cell_baseline: u32,
+    pub(super) follow_output_pending: bool,
     /// Earliest absolute row edited during this PTY batch, independent of paint damage.
     pub(super) edited_from: u64,
     // The last viewport checked and found to contain no blinking text.
@@ -1570,6 +1575,9 @@ impl Grid {
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
             text_dirty: true,
+            scroll_on_input: true,
+            cell_baseline: 0,
+            follow_output_pending: false,
             edited_from: u64::MAX,
             no_blink_at: None,
             ansi_palette: None,
@@ -1580,8 +1588,11 @@ impl Grid {
     pub fn reset(&mut self) {
         let palette = self.ansi_palette;
         let default_colors = self.default_colors;
+        let (scroll_on_input, baseline) = (self.scroll_on_input, self.cell_baseline);
         let visible = self.visible;
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
+        self.scroll_on_input = scroll_on_input;
+        self.cell_baseline = baseline;
         self.visible = visible;
         self.ansi_palette = palette;
         self.default_colors = default_colors;
@@ -1734,8 +1745,15 @@ impl Grid {
 
     // Painting the cursor, selection or a blink must not invalidate searches.
     #[inline]
-    fn mark_edited(&mut self, row: usize) {
+    fn note_edit(&mut self, row: usize) {
+        // A single PTY read can contain edits on both sides of a mode change.
+        self.follow_output_pending |= self.modes.follow_output;
         self.edited_from = self.edited_from.min(self.scrollback_total + row as u64);
+    }
+
+    #[inline]
+    fn mark_edited(&mut self, row: usize) {
+        self.note_edit(row);
         self.mark_dirty(row);
     }
 
@@ -2035,6 +2053,8 @@ impl Grid {
         self.modes.mouse_sgr = false;
         self.modes.mouse_sgr_pixels = false;
         self.modes.mouse_urxvt = false;
+        self.modes.follow_output = false;
+        self.modes.inhibit_input_follow = false;
         self.modes.mouse_utf8 = false;
         self.modes.application_keypad = false;
 
@@ -2865,7 +2885,7 @@ impl Grid {
                 for row in &mut self.cells {
                     row.reset(self.cols, self.pen.bg);
                 }
-                self.edited_from = self.edited_from.min(self.scrollback_total);
+                self.note_edit(0);
                 self.discard_moved_output(0, self.rows - 1);
                 // Clear all wrapped flags
                 self.wrapped_lines.make_contiguous().fill(false);
@@ -3080,7 +3100,7 @@ impl Grid {
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
         if !to_scrollback { self.discard_moved_output(top, bottom); }
         let first = if to_scrollback { self.rows } else { top };
-        self.edited_from = self.edited_from.min(self.scrollback_total + first as u64);
+        self.note_edit(first);
         if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
         if to_scrollback {
             // The history limit can be reduced after the grid is created.
@@ -3283,7 +3303,7 @@ impl Grid {
         self.cancel_pending_wrap();
         // Breaking a logical line changes search results even without new ink.
         if std::mem::take(&mut self.wrapped_lines[self.cursor_row]) {
-            self.edited_from = self.edited_from.min(self.scrollback_total + self.cursor_row as u64);
+            self.note_edit(self.cursor_row);
         }
         if self.cursor_row == self.scroll_bottom {
             // Scrolling changes pixels even with a hidden cursor.
@@ -3346,7 +3366,7 @@ impl Grid {
     /// 'E', reset the margins and home the cursor
     pub fn screen_alignment(&mut self) {
         self.discard_moved_output(0, self.rows - 1);
-        self.edited_from = self.edited_from.min(self.scrollback_total);
+        self.note_edit(0);
         self.break_history_wrap();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -3737,7 +3757,7 @@ impl Grid {
     /// Scroll down n lines (blank lines enter from top)
     /// Scrolls within scroll region if set
     pub fn scroll_down(&mut self, n: usize) {
-        self.edited_from = self.edited_from.min(self.scrollback_total + self.scroll_top as u64);
+        self.note_edit(self.scroll_top);
         self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
@@ -3854,6 +3874,8 @@ impl Grid {
         self.modes.reverse_wrap = false;
         self.modes.theme_updates = false;
         self.modes.alternate_scroll = false;
+        self.modes.follow_output = false;
+        self.modes.inhibit_input_follow = false;
         self.modes.visibility_updates = false;
         self.modes.auto_repeat = true;
         self.modes.delete_sends_del = false;
@@ -3971,6 +3993,8 @@ impl Grid {
             1049 => Some(self.alternate_screen.is_some()),
             2004 => Some(self.modes.bracketed_paste),
             45 => Some(self.modes.reverse_wrap),
+            1010 => Some(!self.modes.follow_output),
+            1011 => Some(self.scroll_on_input && !self.modes.inhibit_input_follow),
             1007 => Some(self.modes.alternate_scroll),
             2031 => Some(self.modes.theme_updates),
             2033 => Some(self.modes.visibility_updates),
@@ -4297,7 +4321,7 @@ impl Grid {
 
     /// Switch to alternate screen buffer (?1049 set)
     pub fn enter_alternate_screen(&mut self) {
-        self.edited_from = self.edited_from.min(self.scrollback_total);
+        self.note_edit(0);
         if self.alternate_screen.is_some() {
             return; // Already in alternate screen
         }
@@ -4345,8 +4369,8 @@ impl Grid {
 
     /// Return to main screen buffer (?1049 reset)
     pub fn leave_alternate_screen(&mut self) {
-        self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
+            self.note_edit(0);
             self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
@@ -4384,7 +4408,7 @@ impl Grid {
 
     /// Switch to alternate screen without cursor save (?1047 set)
     pub fn enter_alternate_screen_1047(&mut self) {
-        self.edited_from = self.edited_from.min(self.scrollback_total);
+        self.note_edit(0);
         if self.alternate_screen.is_some() {
             return;
         }
@@ -4426,8 +4450,8 @@ impl Grid {
     /// Return from alternate screen (?1047 reset)
     /// Clears alternate screen before switching back (per xterm spec)
     pub fn leave_alternate_screen_1047(&mut self) {
-        self.edited_from = self.edited_from.min(self.scrollback_total);
         if let Some(saved) = self.alternate_screen.take() {
+            self.note_edit(0);
             self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);

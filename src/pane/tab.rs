@@ -529,7 +529,7 @@ impl TabManager {
     }
 
     /// Read the focused PTY first, then rotate through peers within the frame budget.
-    pub fn process_all_pty(&mut self, preserve_frames: bool) -> (bool, bool) {
+    pub fn process_all_pty(&mut self, preserve_frames: bool, baseline: u32) -> (bool, bool) {
         use std::time::{Duration, Instant};
         const QUANTUM: usize = 4096;
         // Return to the input loop between long PTY bursts, even with
@@ -564,6 +564,7 @@ impl TabManager {
             if visible && preserve_frames && pane.terminal.grid.frame_complete {
                 return true;
             }
+            pane.terminal.grid.cell_baseline = baseline;
             pane.terminal.grid.output_changed = false;
             // Large images arrive as hundreds of short chunks. Keep draining
             // until the deadline, checking for synchronized updates after
