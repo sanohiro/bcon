@@ -349,6 +349,30 @@ impl<'a> Perform for Performer<'a> {
             }
             ('w', [b'$']) if param0 == 1 => self.pty_response.extend_from_slice(self.grid.cursor_report().as_bytes()),
             ('w', [b'$']) if param0 == 2 => self.grid.report_tab_stops(self.pty_response),
+            // DECRQDE reports the full page, independent of scrolling margins.
+            ('v', [b'"']) if !ignore && params.len() == 1 && param0 == 0 => {
+                let (rows, cols) = (self.grid.rows(), self.grid.cols());
+                self.pty_response.extend_from_slice(format!("\x1b[{rows};{cols};1;1;1\"w").as_bytes());
+            }
+            // DECRQTSR: no restorable terminal state string.
+            ('u', [b'$']) if !ignore && params.len() == 1 && param0 == 1 => {
+                self.pty_response.extend_from_slice(b"\x1bP0$s\x1b\\");
+            }
+            ('n', [b'?']) if !ignore && param0 == 63 && params.len() <= 2
+                && params.iter().all(|p| p.len() == 1) => {
+                // No DEC macros. Echo the request identifier with the empty checksum.
+                let id = params.iter().nth(1).map_or(0, |p| p[0]);
+                self.pty_response.extend_from_slice(format!("\x1bP{id}!~0000\x1b\\").as_bytes());
+            }
+            ('n', [b'?']) if !ignore && params.len() == 1 && matches!(param0, 25 | 26 | 62 | 75 | 85) => {
+                self.pty_response.extend_from_slice(match param0 {
+                    25 => b"\x1b[?21n",       // User-defined keys locked
+                    26 => b"\x1b[?27;0;0;5n", // PC keyboard, language unspecified
+                    62 => b"\x1b[0*{",        // No macro storage
+                    75 => b"\x1b[?70n",       // Normal operation
+                    _ => b"\x1b[?83n",        // DEC multiple sessions not configured
+                });
+            }
             // DEC printer and locator status. Ordinary mouse tracking is not a DEC locator.
             ('n', [b'?']) if param0 == 15 => self.pty_response.extend_from_slice(b"\x1b[?13n"),
             ('n', [b'?']) if param0 == 55 => self.pty_response.extend_from_slice(b"\x1b[?53n"),

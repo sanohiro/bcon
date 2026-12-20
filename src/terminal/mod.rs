@@ -8763,6 +8763,21 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn vte_display_extent_and_status_queries_are_passive() {
+        let mut t = term(80, 24, b"\x1b[3;10r\x1b[?6h");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[\"v\x1b[1$u\x1b[?25n\x1b[?26n\x1b[?62n\x1b[?63;42n\x1b[?75n\x1b[?85n");
+        assert_eq!(t.replies.take(), b"\x1b[24;80;1;1;1\"w\x1bP0$s\x1b\\\x1b[?21n\x1b[?27;0;0;5n\x1b[0*{\x1bP42!~0000\x1b\\\x1b[?70n\x1b[?83n");
+        feed(&mut t, b"\x1b[2\"v\x1b[0$u\x1b[1;2$u\x1b[?25:1n\x1b[?63;42;3n\x1b[?75;1n");
+        assert!(t.replies.take().is_empty());
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        t.resize(43, 9);
+        feed(&mut t, b"\x1b[\"v");
+        assert_eq!(t.replies.take(), b"\x1b[9;43;1;1;1\"w");
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;
