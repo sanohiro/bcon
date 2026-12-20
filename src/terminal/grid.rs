@@ -3799,7 +3799,7 @@ impl Grid {
             if p.overlay || p.is_virtual {
                 return true;
             }
-            if !p.is_sixel && (top > 0 || bottom + 1 < self.rows) {
+            if !p.is_sixel {
                 return p.scroll_kitty(abs_top, abs_bottom + 1, n, false);
             }
             if p.row >= abs_top && p.row <= abs_bottom {

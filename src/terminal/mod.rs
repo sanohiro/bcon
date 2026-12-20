@@ -9451,6 +9451,20 @@ mod review_regression_tests {
         assert_eq!((p.row, p.height_cells, p.clipped_top), (0, 4, 1));
     }
 
+    #[test]
+    fn full_screen_scroll_down_clips_kitty_image_bottom() {
+        let mut t = term(10, 6, b"\x1b[4;1H");
+        t.grid.place_image(
+            1, 1, 20, 60, 10, 20,
+            grid::ImageMode::Kitty { overlay: false, named: true },
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        feed(&mut t, b"\x1b[1T");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.height_cells, p.clipped_bottom), (4, 2, 1));
+    }
+
 
 }
 

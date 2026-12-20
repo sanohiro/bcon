@@ -3523,6 +3523,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if pointer_present {
                 let pos = display_config.cursor_position(mouse_x, mouse_y);
                 if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+            } else if let Some(cursor) = &hw_cursor {
+                cursor.hide();
             }
         }
         // Cursor blink update
@@ -3902,6 +3904,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if pointer_present {
                         let pos = display_config.cursor_position(mouse_x, mouse_y);
                         drm::HardwareCursor::position(&mut hw_cursor, pos, false);
+                    } else if let Some(cursor) = &hw_cursor {
+                        cursor.hide();
                     }
                     output_retry = None;
                     present_retry = None;
@@ -3986,11 +3990,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Ok(0) => {}
                     Ok(_) if blind || trial_until.is_some() => (),
                     // Never send overlay input to the underlying shell.
-                    Ok(n) if term.search.is_some() || term.copy_mode.is_some() || notification_panel_open => {
+                    Ok(n) if term.search.is_some() || term.copy_mode.is_some()
+                        || notification_panel_open || url_menu.is_some() =>
+                    {
                         if key_buf[..n].contains(&0x1b) {
                             if term.search.is_some() { term.end_search(); }
                             if term.copy_mode.is_some() { term.exit_copy_mode(); }
                             notification_panel_open = false;
+                            url_menu = None;
                             needs_redraw = true;
                         }
                     }
