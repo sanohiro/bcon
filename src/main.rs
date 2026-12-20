@@ -6374,18 +6374,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let scrollback_total = grid.scrollback_total();
             let scroll_offset = term.scroll_offset as u64;
             grid.image_placements.iter().filter(|p| p.z < 0 && !p.is_virtual).filter_map(|p| {
-                let display_row = if p.overlay {
+                let display_row = if p.screen_fixed {
                     p.row as isize
                 } else {
                     (p.row as i64 - scrollback_total as i64 + scroll_offset as i64) as isize
                 };
-                if display_row < 0 || display_row >= view_rows as isize {
+                let end = display_row + p.covered_rows() as isize;
+                if end <= 0 || display_row >= view_rows as isize {
                     return None;
                 }
                 Some((
-                    display_row as usize,
+                    display_row.max(0) as usize,
                     p.col,
-                    display_row as usize + p.height_cells,
+                    end as usize,
                     p.col + p.width_cells,
                     p.z < i32::MIN / 2,
                 ))
@@ -7746,7 +7747,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if term.images.get(placement.id).is_none() {
                 return;
             }
-            let display_row = if placement.overlay {
+            let display_row = if placement.screen_fixed {
                 placement.row as isize
             } else {
                 let scrollback_total = grid.scrollback_total();
@@ -7759,7 +7760,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let key = gpu::image_key(pane_num, placement.id);
             let x = margin_x + placement.col as f32 * cell_w + placement.offset_x as f32;
             let (offset, draw_w, draw_h, uv) = placement.visible_region(cell_w, cell_h);
-            let y = if placement.overlay { view_top } else { margin_y }
+            let y = if placement.screen_fixed { view_top } else { margin_y }
                 + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, [x, y, draw_w, draw_h], uv, Some(placement.source_rect()));
         };

@@ -685,12 +685,6 @@ pub struct ImageRegistry {
     placed: std::collections::HashSet<u32>,
 }
 
-/// The row a placement stores for `screen_row`: overlays (C=1) keep
-/// screen-relative rows, others absolute ones.
-fn placement_row(placement: &grid::ImagePlacement, screen_row: u64, scrollback: u64) -> u64 {
-    if placement.overlay { screen_row } else { screen_row + scrollback }
-}
-
 fn image_byte_size(image: &TerminalImage) -> usize {
     image.data.capacity()
         + image.frames.iter().map(|f| f.data.capacity()).sum::<usize>()
@@ -2343,7 +2337,7 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         let col = self.grid.cursor_col;
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -2354,7 +2348,7 @@ impl Terminal {
                         let screen_row = params.y.saturating_sub(1) as u64;
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells)
                         });
@@ -2371,7 +2365,7 @@ impl Terminal {
                         let screen_row = params.y.saturating_sub(1) as u64;
                         let sb = self.grid.scrollback_total();
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64)
                         });
                     }
@@ -2387,7 +2381,7 @@ impl Terminal {
                         let sb = self.grid.scrollback_total();
                         let z = params.z_index;
                         self.grid.image_placements.retain(|p| {
-                            let abs_row = placement_row(p, screen_row, sb);
+                            let abs_row = screen_row + sb;
                             p.is_sixel || p.is_virtual || !(abs_row >= p.row && abs_row < p.row + p.height_cells as u64
                               && col >= p.col && col < p.col + p.width_cells
                               && p.z == z)
@@ -2607,7 +2601,7 @@ impl Terminal {
                 height,
                 self.cell_width,
                 self.cell_height,
-                grid::ImageMode::Kitty { overlay: spec.no_cursor_move, named: !self.images.unnamed.contains(&id) },
+                grid::ImageMode::Kitty { no_cursor_move: spec.no_cursor_move, named: !self.images.unnamed.contains(&id) },
                 spec.cols,
                 spec.rows,
                 spec.z,
@@ -2630,7 +2624,7 @@ impl Terminal {
             .grid
             .find_parent(spec.parent_id, spec.parent_placement_id)
             .ok_or("ENOPARENT:parent placement not found")?;
-        let (parent_row, parent_col, parent_overlay) = (parent.row, parent.col, parent.overlay);
+        let (parent_row, parent_col) = (parent.row, parent.col);
         self.grid.check_relative_chain(id, spec.placement_id, parent)?;
         if self.cell_width == 0 || self.cell_height == 0 {
             return Ok(Vec::new());
@@ -2645,9 +2639,7 @@ impl Terminal {
             height_cells: 0,
             pixel_width: width,
             pixel_height: height,
-            // Rows count the same way as the parent's (screen or absolute);
-            // the cursor never moves for a relative placement.
-            overlay: parent_overlay,
+            screen_fixed: false,
             z: spec.z,
             offset_x: spec.cell_x,
             offset_y: spec.cell_y,
@@ -2692,7 +2684,7 @@ impl Terminal {
             height_cells: 0,
             pixel_width: image.width,
             pixel_height: image.height,
-            overlay: false,
+            screen_fixed: false,
             z,
             offset_x: 0,
             offset_y: 0,
@@ -3947,7 +3939,7 @@ impl Terminal {
         // Relative placements can start beyond the right edge. Keep column
         // cols itself: a pane may have a partial cell after its last column.
         if p.col > grid.cols() { return false; }
-        let top = if p.overlay {
+        let top = if p.screen_fixed {
             p.row as i64
         } else {
             p.row as i64 - grid.scrollback_total() as i64 + scroll_offset as i64
@@ -4024,7 +4016,7 @@ impl Terminal {
             return None;
         }
         let image = self.images.get(p.id)?;
-        let top = if p.overlay { p.row } else { p.row.checked_sub(self.grid.scrollback_total())? };
+        let top = if p.screen_fixed { p.row } else { p.row.checked_sub(self.grid.scrollback_total())? };
         let top = usize::try_from(top).ok()?;
         let (offset, _, pixels, _) = p.visible_region(cell_w, cell_h);
         let height = (offset + pixels) / cell_h;
@@ -7396,7 +7388,11 @@ mod review_regression_tests {
         assert!(!t.images.contains(sixel));
         assert_eq!(t.grid.image_placements.len(), 1);
         let p = &t.grid.image_placements[0];
-        assert_eq!((p.id, p.row, p.col), (4, 2, 0));
+        // C=1 images are anchored to their line of text: the line below
+        // "ij" after the reflow, which is absolute row 4 (screen row 3).
+        assert_eq!((p.id, p.row, p.col), (4, 4, 0));
+        assert_eq!(p.row - t.grid.scrollback_total(), 3);
+        assert_eq!(row_text(&t, 2).trim_end(), "ij");
         feed(&mut t, b"\x1b_Ga=p,i=5,q=2\x1b\\");
         assert!(t.grid.references_image(5));
     }
@@ -7701,6 +7697,22 @@ mod review_regression_tests {
         feed(&mut t, b"\x07ok");
         assert_eq!(t.grid.window_title.as_ref().map(String::len), Some(2000));
         assert_eq!(row_text(&t, 0).trim_end(), "ok");
+    }
+
+    #[test]
+    fn kitty_stay_scrolls_but_sixel_display_stays_on_screen() {
+        let mut t = term(8, 4, b"\x1b[?80h\x1bPq#1~\x1b\\\x1b[2;1Habcdefgh");
+        feed(&mut t, b"\x1b_Ga=T,i=42,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 8));
+        feed(&mut t, b"\x1b[1S");
+        let placements = &t.grid.image_placements;
+        assert!(placements[0].screen_fixed);
+        assert_eq!((placements[1].row, placements[1].col), (1, 7));
+        assert_eq!(t.grid.scrollback_total(), 1);
+        // Delete at the new screen position. DECSDM is unaffected.
+        feed(&mut t, b"\x1b_Ga=d,d=p,x=8,y=1;\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert!(t.grid.image_placements[0].screen_fixed);
     }
 
     #[test]
@@ -8229,7 +8241,7 @@ mod review_regression_tests {
         let mut p = grid::ImagePlacement {
             is_sixel: false, named: true, clipped_top: 0, clipped_bottom: 0,
             id: 1, row: 0, col: 0, width_cells: 0, height_cells: 0,
-            pixel_width: 100, pixel_height: 50, overlay: false, z: 0,
+            pixel_width: 100, pixel_height: 50, screen_fixed: false, z: 0,
             offset_x: 0, offset_y: 0, src_x: 0, src_y: 0, src_w: 0, src_h: 0,
             req_cols: 0, req_rows: 0, is_virtual: false, placement_id: 0,
             parent_id: 0, parent_placement_id: 0, rel_h: 0, rel_v: 0,
@@ -8479,7 +8491,7 @@ mod review_regression_tests {
         let mut t = term(10, 6, b"\x1b[?80h\x1b[3;4H");
         feed(&mut t, b"\x1bP0;1q\"1;1;8;16#1~~~~~~~~-~~~~~~~~-~~~~\x1b\\");
         let p = &t.grid.image_placements[0];
-        assert_eq!((p.row, p.col, p.overlay), (0, 0, true));
+        assert_eq!((p.row, p.col, p.screen_fixed), (0, 0, true));
         assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 3));
         // ?8452: cursor right of the image on its last row.
         let mut t = term(10, 6, b"\x1b[?8452h\x1b[2;3H");

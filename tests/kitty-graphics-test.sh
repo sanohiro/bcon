@@ -423,24 +423,22 @@ pause
 cleanup
 
 ########################################################################
-section "17. Overlay Image (C=1) Stays Fixed During Scroll"
+section "17. Image (C=1) Scrolls With Text"
 ########################################################################
 
-echo "  Placing overlay image (C=1) at top, then scrolling..."
-move 3 50
-# Send with C=1 (do_not_move_cursor / overlay)
+move 9 1
+printf '  Image anchor'
+move 9 24
 printf '\033_Ga=T,i=170,f=100,C=1,q=2;%s\033\\' "$IMG_ICON"
-sleep 0.3
-
-# Scroll by printing lines
-for i in $(seq 1 30); do
-    echo "  Scroll line $i — overlay should stay fixed..."
+sleep 0.5
+# Scroll exactly four rows, independent of the terminal height.
+printf '\033[999;1H'
+for i in 1 2 3 4; do
+    printf '\n'
+    sleep 0.2
 done
-sleep 0.3
-
-echo ""
-echo -e "  ${C_GREEN}Expected: Icon stays at fixed screen position (doesn't scroll).${C_RESET}"
-echo -e "  ${C_GREEN}  Text scrolls underneath it.${C_RESET}"
+move 12 1
+echo -e "  ${C_GREEN}The icon and its label should move up four rows together.${C_RESET}"
 pause
 cleanup
 
@@ -681,7 +679,7 @@ echo "    13. Query (a=q)"
 echo "    14. Overwrite at same position"
 echo "    15. Rapid updates (same ID)"
 echo "    16. Scroll tracking (images scroll with text)"
-echo "    17. Overlay (C=1) stays fixed"
+echo "    17. Image (C=1) scrolls with text"
 echo "    18. Z-order: image below text (z<0)"
 echo "    19. Z-order: image above text (z>=0)"
 echo "    20. Z-order: mixed layers"

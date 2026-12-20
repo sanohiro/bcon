@@ -96,11 +96,12 @@ bcon deletes the single frame selected by `r`. Omitting it selects the first fra
 
 Text writes and partial erases preserve Kitty placements. Use the Kitty delete command or clear the screen with `CSI 2 J` to remove visible images. Within vertical scrolling margins, ordinary placements move with the text and are clipped at the edge. Images spanning a margin stay in place.
 
+`C=1` keeps the cursor in place when displaying the image. The image scrolls with its text and follows it into scrollback.
+
 ## Known Limitations
 
 - Z<0 images: text background appears black over image area (LCD subpixel rendering constraint, same behavior as kitty)
 - With both `c` and `r` an image is stretched over the cells, as kitty does. The spec text describes letterboxing instead.
-- Overlays placed with `C=1` remain fixed to the screen when text scrolls.
 - A relative placement cannot use a virtual (Unicode placeholder) placement as its parent (`ENOPARENT`).
 
 ## Test Suite

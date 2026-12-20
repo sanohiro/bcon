@@ -269,7 +269,7 @@ pub fn candidate<'a>(
     {
         return None;
     }
-    let row = if p.overlay {
+    let row = if p.screen_fixed {
         p.row
     } else {
         p.row.checked_sub(grid.scrollback_total())?
