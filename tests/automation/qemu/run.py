@@ -844,6 +844,8 @@ class Guest:
                 return im.crop((x, 8, x + 10, 28)).getbbox() is not None
             self.expect(name, lambda im: [ink(im, c) for c in range(7)] ==
                         [True, True, False, True, False, False, True])
+            self.expect("fbterm-colors", lambda im: im.getpixel((11, 52)) == (17, 170, 204)
+                        and im.getpixel((33, 56)) == (238, 51, 85))
             self.pointer(10, 36, "left")
             self.pointer(54, 36)
             self.pointer(54, 36, "left", False)

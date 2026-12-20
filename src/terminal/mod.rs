@@ -8951,6 +8951,25 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn fbterm_equal_palette_colors_do_not_repaint_or_lose_overrides() {
+        let mut t = term(10, 3, b"");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[3;196;255;0;0}\x1b]104;196\x07\x1b]P9ff0000");
+        assert_eq!(t.grid.custom_palette[9], Some((255, 0, 0)));
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b]R");
+        assert_eq!(t.grid.custom_palette[9], None);
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b]P9ff0000");
+        t.grid.set_ansi_palette([[0.0, 0.0, 0.0, 1.0]; 16]);
+        assert_eq!(t.grid.get_palette_color(9), (255, 0, 0));
+        feed(&mut t, b"\x1b]R");
+        assert_eq!(t.grid.get_palette_color(9), (0, 0, 0));
+        assert!(t.grid.output_changed && t.has_dirty_rows());
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;

@@ -3923,60 +3923,43 @@ impl Grid {
         self.mark_all_dirty();
     }
 
-    /// Set palette color (OSC 4)
-    pub fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
-        let slot = &mut self.custom_palette[index as usize];
-        if *slot == Some((r, g, b)) { return; }
-        *slot = Some((r, g, b));
+    // Preserve explicit overrides across config reloads, even when their
+    // current display color is identical to the configured default.
+    fn replace_palette_entry(&mut self, index: u8, value: Option<Rgb>) -> bool {
+        if self.custom_palette[index as usize] == value { return false; }
+        let color = Color::Indexed(index);
+        let before = self.color_to_rgba(&color, true);
+        self.custom_palette[index as usize] = value;
+        self.color_to_rgba(&color, true) != before
+    }
+
+    fn invalidate_palette(&mut self) {
         self.palette_changed = true;
         self.output_changed = true;
         self.mark_all_dirty();
+    }
+
+    pub fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
+        if self.replace_palette_entry(index, Some((r, g, b))) {
+            self.invalidate_palette();
+        }
     }
 
     /// Get palette color (OSC 4 query)
-    pub fn get_palette_color(&self, index: u8) -> (u8, u8, u8) {
-        if let Some((r, g, b)) = self.custom_palette[index as usize] {
-            (r, g, b)
-        } else if let Some(ref palette) = self.ansi_palette {
-            if (index as usize) < 16 {
-                let c = palette[index as usize];
-                (
-                    (c[0] * 255.0) as u8,
-                    (c[1] * 255.0) as u8,
-                    (c[2] * 255.0) as u8,
-                )
-            } else {
-                let c = PALETTE_256[index as usize];
-                (
-                    (c[0] * 255.0) as u8,
-                    (c[1] * 255.0) as u8,
-                    (c[2] * 255.0) as u8,
-                )
-            }
-        } else {
-            let c = PALETTE_256[index as usize];
-            (
-                (c[0] * 255.0) as u8,
-                (c[1] * 255.0) as u8,
-                (c[2] * 255.0) as u8,
-            )
-        }
+    pub fn get_palette_color(&self, index: u8) -> Rgb {
+        self.custom_palette[index as usize].unwrap_or_else(|| {
+            let [r, g, b, _] = self.color_to_rgba(&Color::Indexed(index), true);
+            ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+        })
     }
 
-    /// Reset palette color (OSC 104)
     pub fn reset_palette_color(&mut self, index: Option<u8>) {
-        match index {
-            Some(idx) => {
-                if self.custom_palette[idx as usize].take().is_none() { return; }
-            }
-            None => {
-                if self.custom_palette.iter().all(Option::is_none) { return; }
-                self.custom_palette = [None; 256];
-            }
+        let indices = index.map_or(0..=255, |i| i..=i);
+        let mut changed = false;
+        for i in indices {
+            changed |= self.replace_palette_entry(i, None);
         }
-        self.palette_changed = true;
-        self.output_changed = true;
-        self.mark_all_dirty();
+        if changed { self.invalidate_palette(); }
     }
 
     /// Check if a DEC private mode is set (for DECRQM)

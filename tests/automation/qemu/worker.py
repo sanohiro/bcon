@@ -177,7 +177,8 @@ def run(case, *, check_removal=False):
         return
     elif case == "sized-text":
         display("\033]66;w=2;A\a \033]66;w=1;日\a  Z\r\n"
-                "\033]17;#112233\a\033]19;#ff0000\a  █  \r\n")
+                "\033]17;#112233\a\033]19;#ff0000\a  █  \r\n"
+                "\033]R\033]Pa11aAcc\033[3;196;238;51;85}\033[1;196}\033[2;10}  █  \033[m\r\n")
     elif case == "path-paste":
         value = base64.b64encode(b"one\r\ntwo\n").decode()
         display(f"\033]52;c;{value}\a\033]1337;CurrentDir=/tmp/a=b;c\aPath > ")
