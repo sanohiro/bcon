@@ -12,6 +12,30 @@ use log::warn;
 
 use super::{set_crtc, Device, DisplayConfig, DrmFramebuffer};
 
+/// A previous commit may still be retiring. Give it one refresh without
+/// blocking input. Keep the normal backoff for persistent or unknown faults.
+pub fn retry_delay(error: &anyhow::Error, failures: u8, hz: u32) -> Duration {
+    let normal = Duration::from_millis(100);
+    if failures == 1 && hz > 0
+        && error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(libc::EBUSY)
+    {
+        return (Duration::from_secs(1) / hz).min(normal);
+    }
+    normal
+}
+
+#[test]
+fn only_the_first_busy_frame_gets_a_short_retry() {
+    let busy = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EBUSY)).context("flip");
+    let denied = std::io::Error::from_raw_os_error(libc::EACCES).into();
+    assert_eq!(retry_delay(&busy, 1, 60), Duration::from_secs(1) / 60);
+    assert_eq!(retry_delay(&busy, 1, 120), Duration::from_secs(1) / 120);
+    for delay in [retry_delay(&busy, 2, 60), retry_delay(&busy, 1, 0),
+                  retry_delay(&busy, 1, 5), retry_delay(&denied, 1, 60)] {
+        assert_eq!(delay, Duration::from_millis(100));
+    }
+}
+
 pub struct Frame {
     fb: framebuffer::Handle,
     // Keep the buffer locked until a later flip retires it.

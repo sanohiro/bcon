@@ -9274,7 +9274,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             failed_modes.record(display_config.connector_handle.into(), display_config.mode, now);
                             display_request = Some(Request::Recover);
                         }
-                        present_retry = Some(now + Duration::from_millis(100));
+                        let delay = drm::scanout::retry_delay(&e, failed_frames, display_config.mode.vrefresh());
+                        present_retry = Some(now + delay);
                     }
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
                 }
