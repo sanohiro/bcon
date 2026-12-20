@@ -2772,7 +2772,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         .starts_with("llvmpipe");
     let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
-    let mut mixed_bg_rows = Vec::new();
+    #[derive(Clone, Copy)]
+    struct RowPaint {
+        mixed_bg: bool,
+        first_underline: usize,
+    }
+    let mut row_paint = Vec::new();
     let mut previous_background = None;
 
     // A search has its own Fcitx context and receiver. Delayed commits
@@ -6389,8 +6394,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // The wave pass normally precedes the background batch. Preserve
         // that order when any cell uses a curly underline.
         let mut has_curly = false;
-        mixed_bg_rows.clear();
-        mixed_bg_rows.resize(view_rows, false);
+        row_paint.clear();
+        row_paint.resize(view_rows, RowPaint { mixed_bg: false, first_underline: grid.cols() });
         // Combine consecutive cells with same background into single rectangles
         for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
@@ -6403,10 +6408,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Get selection range for this row
             let row_selection = term.selection_cols(row);
 
-            // The pane clear already filled the default background. Compact
-            // rows have no custom attributes or transition glyphs.
-            if term.scroll_offset == 0 && row_selection.is_none()
-                && grid.plain_row(row).is_some()
+            if row_selection.is_none() && grid.display_row(row, term.scroll_offset)
+                .is_some_and(|line| line.foreground_only())
             {
                 continue;
             }
@@ -6418,7 +6421,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue;
                 }
 
-                has_curly |= cell.underline_style == terminal::grid::UnderlineStyle::Curly;
+                if cell.underline_style != terminal::grid::UnderlineStyle::None || cell.hyperlink.is_some() {
+                    row_paint[row].first_underline = row_paint[row].first_underline.min(col);
+                    has_curly |= cell.underline_style == terminal::grid::UnderlineStyle::Curly;
+                }
 
                 // Check if this cell contains a transition character (Powerline, rounded corners, etc.)
                 // These characters have transparent/curved regions where rectangular backgrounds
@@ -6499,7 +6505,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Continue the run
                         continue;
                     } else {
-                        mixed_bg_rows[row] = true;
+                        row_paint[row].mixed_bg = true;
                         // Flush previous run
                         if run_color[3] > 0.0 {
                             // Use floor/ceil to ensure pixel-aligned rectangles without gaps
@@ -6623,7 +6629,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             };
             let current_match_idx = if is_active { term.current_search_match() } else { None };
 
-            let split_backgrounds = mixed_bg_rows[row] || !row_search_matches.is_empty();
+            let split_backgrounds = row_paint[row].mixed_bg || !row_search_matches.is_empty();
 
             let cursor_col = (is_active && term.scroll_offset == 0 && grid.cursor_visible()
                 && term.copy_mode.is_none() && grid.cursor_row == row)
@@ -6679,8 +6685,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 Some(color)
             };
-            // Compact rows cannot have underlines.
-            let mut col = if plain.is_some() { grid.cols() } else { 0 };
+            // The background pass already located the first decorated cell.
+            let mut col = row_paint[row].first_underline;
             while col < grid.cols() {
                 let cell = if term.scroll_offset > 0 {
                     term.display_cell(row, col)
@@ -6697,7 +6703,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Skip if no underline
                 let has_underline = cell.underline_style != terminal::grid::UnderlineStyle::None
                     || cell.hyperlink.is_some();
-                let Some(run_color) = underline_rgba(cell, col).filter(|_| has_underline) else {
+                if !has_underline {
+                    col += 1;
+                    continue;
+                }
+                let Some(run_color) = underline_rgba(cell, col) else {
                     col += 1;
                     continue;
                 };

@@ -611,6 +611,15 @@ impl<'a> DisplayRow<'a> {
         (self.0.cells.get().is_none() && self.0.spans.is_empty()).then_some(&self.0.ascii)
     }
 
+    /// The pane clear covers these runs. Compact ASCII cannot contain
+    /// hyperlinks or transition glyphs. Dense rows need the cell scan.
+    pub fn foreground_only(self) -> bool {
+        self.0.cells.get().is_none() && self.0.spans.iter().all(|span| matches!(span,
+            Span::Styled { pen, .. } if pen.bg == Color::Default
+                && !pen.attrs.contains(CellAttrs::INVERSE)
+                && pen.underline_style == UnderlineStyle::None))
+    }
+
     pub fn cells(self) -> &'a [Cell] { self.0.as_slice() }
     pub fn len(self) -> usize { self.0.cells.get().map_or(self.0.ascii.len(), Vec::len) }
 }

@@ -8937,6 +8937,20 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn fbterm_compact_background_pass_checks_live_and_history_styles() {
+        let mut t = term(20, 3, b"\x1b[1;31mold\r\n\x1b[0mlive\r\n\x1b[44mblue\r\n\x1b[0;4:3mwave");
+        assert!(t.scroll_back(1));
+        for (row, skip) in [true, true, false, false].into_iter().enumerate() {
+            let line = t.grid.display_row(row, t.scroll_offset).unwrap();
+            assert_eq!(line.foreground_only(), skip, "row {row}");
+        }
+        for bytes in [b"\x1b[7mreverse".as_slice(), b"\x1b]8;;https://example.org\x07link", b"\x1b[4mline"] {
+            let t = term(20, 3, bytes);
+            assert!(!t.grid.display_row(0, 0).unwrap().foreground_only());
+        }
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;
