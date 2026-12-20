@@ -1857,21 +1857,36 @@ impl ConfigWatcher {
         } else {
             std::env::current_dir()?.join(config_path)
         };
-        let watched_config = config_path.clone();
+        // Track both the link name and its destination. Editors can replace
+        // either file atomically. A reload rebuilds the watches after retargeting.
+        let parent = config_path.parent().unwrap_or(&config_path);
+        let mut paths = vec![config_path.clone()];
+        if let Ok(link) = config_path.read_link() {
+            let target = parent.join(link);
+            paths.push(target.canonicalize().unwrap_or(target));
+        }
+        let watched = paths.clone();
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                if Self::reload_event(&watched_config, &event) {
+                if watched.iter().any(|path| Self::reload_event(path, &event)) {
                     let _ = tx.send(&[1]);
                 }
             }
         })?;
 
-        // Watch the parent directory to catch rename operations
-        let watch_path = config_path.parent().unwrap_or(&config_path);
-        let existing = watch_path.ancestors().find(|p| p.is_dir())
-            .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
-        watcher.watch(existing, RecursiveMode::NonRecursive)?;
+        let mut previous = None;
+        for path in &paths {
+            let parent = path.parent().unwrap_or(path);
+            let existing = parent.ancestors().find(|p| p.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
+            if previous == Some(existing) { continue; }
+            if let Err(err) = watcher.watch(existing, RecursiveMode::NonRecursive) {
+                if previous.is_none() { return Err(err.into()); }
+                log::warn!("Cannot watch config target {}: {err}", existing.display());
+            }
+            previous = Some(existing);
+        }
 
         Ok(Self {
             _watcher: watcher,
@@ -2051,6 +2066,32 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(wait(2000), "deletion was missed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_link_and_target_replacement() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("real/target", &link).unwrap();
+        let check = |save: &dyn Fn()| {
+            let watcher = ConfigWatcher::new(&link).unwrap();
+            save();
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+            assert!(watcher.check_reload());
+        };
+        check(&|| std::fs::write(&link, "[terminal]").unwrap());
+        let tmp = real.join("replacement");
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &target).unwrap());
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &link).unwrap());
     }
 
     #[cfg(target_os = "linux")]
