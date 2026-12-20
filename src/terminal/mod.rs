@@ -1003,6 +1003,7 @@ enum ApcState {
     Escape,
     Osc,
     DiscardOsc,
+    LinuxPalette { value: u32, digits: u8 },
     /// ESC _ detected, collecting APC data
     InApc,
     /// Waiting for APC termination (ESC detected)
@@ -1871,6 +1872,31 @@ impl Terminal {
                         self.apc_state = ApcState::Normal;
                         self.process_byte_with_vte(0x1B);
                         self.process_byte_with_vte(byte);
+                    }
+                }
+                // Linux console palette commands have no BEL or ST. Consume
+                // precisely the index and six RGB digits, even across reads.
+                ApcState::Osc if self.apc_buffer.is_empty() && byte == b'R' => {
+                    self.grid.reset_palette_color(None);
+                    self.apc_state = ApcState::Normal;
+                }
+                ApcState::Osc if self.apc_buffer.is_empty() && byte == b'P' => {
+                    self.apc_state = ApcState::LinuxPalette { value: 0, digits: 0 };
+                }
+                ApcState::LinuxPalette { value, digits } => {
+                    if let Some(nibble) = (byte as char).to_digit(16) {
+                        let value = (value << 4) | nibble;
+                        if digits == 6 {
+                            let [index, r, g, b] = value.to_be_bytes();
+                            self.grid.set_palette_color(index, r, g, b);
+                            self.apc_state = ApcState::Normal;
+                        } else {
+                            self.apc_state = ApcState::LinuxPalette { value, digits: digits + 1 };
+                        }
+                    } else {
+                        // The invalid byte may start text or a new escape.
+                        self.apc_state = ApcState::Normal;
+                        i -= 1;
                     }
                 }
                 ApcState::Osc | ApcState::DiscardOsc => {
@@ -8875,6 +8901,39 @@ mod review_regression_tests {
         assert_eq!(t.grid.cell(1, 0).ch(), '$');
         feed(&mut t, b"\x1b[?1049h\x1b[HA\x1b]133;L\x07");
         assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (0, 1));
+    }
+
+    #[test]
+    fn fbterm_indexed_colors_share_the_osc_palette() {
+        let mut t = term(10, 3, b"");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[1;196}\x1b[2;25}\x1b[1;256}\x1b[2;4;5}\x1b[1;4:5}\x1b[3;196;300;1;2}");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"X\x1b[3;196;17;34;51}\x1b]4;196;?\x07");
+        let cell = t.grid.cell(0, 0);
+        assert_eq!((cell.fg, cell.bg), (grid::Color::Indexed(196), grid::Color::Indexed(25)));
+        assert_eq!(t.replies.take(), b"\x1b]4;196;rgb:1111/2222/3333\x07");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[3;196;17;34;51}");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
+    fn fbterm_linux_palette_has_no_string_terminator() {
+        let bytes = b"\x1b]Pa01Ff82X\x1b]4;10;?\x07\x1b]RY";
+        for split in 0..=bytes.len() {
+            let mut t = term(10, 3, &bytes[..split]);
+            feed(&mut t, &bytes[split..]);
+            assert_eq!(t.replies.take(), b"\x1b]4;10;rgb:0101/ffff/8282\x07");
+            assert_eq!(t.grid.custom_palette[10], None);
+            assert_eq!((t.grid.cell(0, 0).ch(), t.grid.cell(0, 1).ch()), ('X', 'Y'));
+        }
+        let t = term(10, 3, b"\x1b]P012\x18A\x1b]P012\x1b[31mB\x1b]P01Z");
+        assert_eq!(t.grid.custom_palette[0], None);
+        assert_eq!(t.grid.cell(0, 1).fg, grid::Color::Indexed(1));
+        assert_eq!(t.grid.cell(0, 2).ch(), 'Z');
     }
 
     #[test]

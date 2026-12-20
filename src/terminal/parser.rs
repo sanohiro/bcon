@@ -447,6 +447,21 @@ impl<'a> Perform for Performer<'a> {
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
             ('x', [b'*']) if param0 <= 2 => self.grid.attribute_extent = param0,
+            // FbTerm's terminfo uses bare CSI } for setaf, setab and initc.
+            ('}', []) if !ignore && matches!(params.len(), 2 | 5) => {
+                let mut values = [0u8; 5];
+                for (out, p) in values.iter_mut().zip(params.iter()) {
+                    let [value] = *p else { return };
+                    let Ok(value) = u8::try_from(value) else { return };
+                    *out = value;
+                }
+                match &values[..params.len()] {
+                    [1, index] => self.grid.set_fg(Color::Indexed(*index)),
+                    [2, index] => self.grid.set_bg(Color::Indexed(*index)),
+                    [3, index, r, g, b] => self.grid.set_palette_color(*index, *r, *g, *b),
+                    _ => {}
+                }
+            }
             ('}' | '~', [b'\'']) => self.grid.edit_columns(self.grid.cursor_col, param_or_default(param0, 1), action == '}'),
             ('|', [b'#']) | ('x' | 'z' | '{' | 'v' | 'r' | 't', [b'$']) => {
                 if ignore || params.iter().any(|p| p.len() != 1) { return; }
