@@ -2659,8 +2659,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let issue_vt = vt_switcher.as_ref().filter(|_| is_root).map(|vt| format!("tty{}", vt.target_vt()));
     let show_issue = |term: &mut terminal::Terminal| {
         if let Some(issue) = issue_vt.as_deref().and_then(terminal::pty::read_issue) {
-            term.process_output(issue.as_bytes());
-            term.process_output(b"\r\n");
+            term.show_issue(&issue);
         }
     };
     show_issue(tab_mgr.active_terminal_mut());

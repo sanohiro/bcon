@@ -4686,6 +4686,15 @@ impl Terminal {
         self.grid.modes.synchronized_update
     }
 
+    pub fn show_issue(&mut self, issue: &str) {
+        self.process_output(issue.as_bytes());
+        // The expanded banner can end mid-command at its byte limit.
+        // Never let an unfinished control string consume the login prompt.
+        self.vt_parser = vte::Parser::new();
+        self.dcs_handler = None;
+        self.process_output(b"\r\n");
+    }
+
     /// Process arbitrary output data (e.g., /etc/issue before login)
     ///
     /// This is similar to process_pty_output but takes external data.
@@ -7306,6 +7315,44 @@ mod review_regression_tests {
         t.resize_with_cells(12, 10, 4, 8);
         assert_eq!(t.grid.image_placements[0].height_cells, 6);
         assert!(row_text(&t, 5).starts_with("abcdefgh"));
+    }
+
+    #[test]
+    fn unfinished_banner_commands_do_not_consume_the_login_prompt() {
+        for tail in ["\x1b]0;ti", "\x1bPq#1", "\x1b[3"] {
+            let mut t = term(20, 4, b"");
+            t.show_issue(&format!("Welcome{tail}"));
+            feed(&mut t, b"host login: ");
+            assert!(row_text(&t, 1).starts_with("host login: "), "{tail:?}");
+            assert!(t.dcs_handler.is_none());
+        }
+    }
+
+    #[test]
+    fn inline_images_resolve_pending_wrap_before_placement() {
+        for image in [&b"\x1b_Ga=T,i=4,f=24,s=1,v=1,q=2;/wAA\x1b\\"[..], b"\x1bPq#1~\x1b\\"] {
+            let mut t = term(4, 6, b"abcd");
+            feed(&mut t, image);
+            let p = &t.grid.image_placements[0];
+            assert_eq!((p.row, p.col), (1, 0));
+            assert!(t.grid.is_line_wrapped(0));
+            let mut t = term(4, 6, b"abcd\x1b[?7l");
+            feed(&mut t, image);
+            let p = &t.grid.image_placements[0];
+            assert_eq!((p.row, p.col), (0, 3));
+        }
+    }
+
+    #[test]
+    fn sixel_scroll_respects_the_status_row() {
+        let mut t = term(10, 6, b"\x1b[6;1HSTATUS\x1b[2;5r\x1b[5;1H");
+        feed(&mut t, b"\x1bPq#1~\x1b\\X");
+        assert_eq!(t.grid.cursor_row, 4);
+        assert_eq!(t.grid.image_placements[0].row, 3);
+        assert!(row_text(&t, 5).starts_with("STATUS"));
+        feed(&mut t, b"\x1b[6;8H\x1bPq#1~\x1b\\");
+        assert_eq!(t.grid.cursor_row, 5);
+        assert_eq!(t.grid.image_placements[0].row, 3);
     }
 
     #[test]

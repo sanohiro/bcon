@@ -2632,7 +2632,7 @@ impl Grid {
         }
     }
 
-    fn put_glyph(&mut self, ch: char, emoji: bool, char_width: usize, forced: Option<&str>) {
+    fn resolve_pending_wrap(&mut self) {
         // Wrap at right edge (only if auto_wrap is enabled)
         if self.cursor_col >= self.cols {
             if self.modes.auto_wrap {
@@ -2642,7 +2642,10 @@ impl Grid {
                 self.cursor_col = self.cols - 1;
             }
         }
+    }
 
+    fn put_glyph(&mut self, ch: char, emoji: bool, char_width: usize, forced: Option<&str>) {
+        self.resolve_pending_wrap();
         // Wide character doesn't fit at right edge -> fill current cell with space and move to next line
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
@@ -4579,7 +4582,11 @@ impl Grid {
         }
 
         let overlay = placement.overlay;
-        if !overlay { placement.row += self.scrollback_total; }
+        if !overlay {
+            self.resolve_pending_wrap();
+            placement.row = self.scrollback_total + self.cursor_row as u64;
+            placement.col = self.cursor_col;
+        }
         // Only the last numbered overlay can be replaced without changing
         // stacking order, moving the cursor or creating another placement.
         if overlay && placement.named && placement_id != 0
@@ -4628,8 +4635,10 @@ impl Grid {
             let right = self.cursor_col + width_cells;
             let beside = matches!(mode, ImageMode::Kitty { overlay: false, .. } | ImageMode::SixelRight) && right < self.cols;
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
-            if target_cursor_row >= self.rows {
-                let scroll_needed = target_cursor_row + 1 - self.rows;
+            let inside = (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row);
+            let bottom = if inside { self.scroll_bottom } else { self.rows - 1 };
+            if inside && target_cursor_row > bottom {
+                let scroll_needed = target_cursor_row - bottom;
                 let region_height = self.scroll_bottom - self.scroll_top + 1;
                 let mut remaining = scroll_needed;
                 while remaining > 0 {
@@ -4637,10 +4646,8 @@ impl Grid {
                     self.scroll_up(batch);
                     remaining -= batch;
                 }
-                self.cursor_row = self.rows - 1;
-            } else {
-                self.cursor_row = target_cursor_row;
             }
+            self.cursor_row = target_cursor_row.min(bottom);
             self.cursor_col = if beside { right } else { 0 };
         }
 
