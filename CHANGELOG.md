@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-20
+
+bcon 1.11.0 lets you rearrange running shells without restarting them. Drag tabs to reorder them, drag a divider to resize a split, or double-click it to restore equal sizes. Optional shortcuts let you move a pane into its own tab or join it to a neighboring tab.
+
+### Kitty graphics contributions
+
+Thank you to @ChaosTheChaotic for sharing two fixes they had been using locally for months.
+
+- [#83](https://github.com/sanohiro/bcon/pull/83) removes visible seams between adjacent Unicode placeholder tiles by drawing them together. Rendering a 26-column, 6-row test image took 6 quads instead of 156.
+- [#84](https://github.com/sanohiro/bcon/pull/84) keeps images placed with `C=1` attached to their text as it scrolls. Placing the image still leaves the cursor in place.
+
+### Other highlights
+
+- Large bursts of output below a fixed header appear sooner. See the [performance measurements](https://github.com/sanohiro/bcon/blob/v1.11.0/docs/performance.md) for results and input latency trade-offs.
+- Press Ctrl+W in search to match whole words. Selecting either half of a wide character now copies the full character.
+- Closing the active tab returns you to the most recently used tab. A bell in a background tab marks it with an amber underline.
+- Pasting now replaces control characters other than tabs and line breaks with spaces, including in bracketed paste mode.
+
+<details>
+<summary>Full list of changes</summary>
+
 ### Added
 
 - Support FbTerm indexed foreground, background and palette settings alongside standard SGR. Parse fixed-length Linux console palette changes and resets without consuming subsequent text.
@@ -52,6 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
 
 ### Changed
+
+- Coalesce queued output inside scroll margins and draw large scrolling regions directly when most rows change.
 
 - Skip background scans for compact foreground-only text in the grid and scrollback. Start underline rendering at the first underline or hyperlink found in the background pass.
 - Avoid redrawing text and indexed images for equivalent palette overrides while preserving them across configuration reloads.
@@ -170,6 +193,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the aspect ratio of non-square emoji bitmaps.
 - Avoid unnecessary display recovery when logind revokes DRM master during a VT switch. Permission errors while the seat remains active still trigger a retry.
 - Selecting from the second cell of a wide character now highlights and copies the whole character, including in scrollback.
+
+</details>
 
 ## [1.10.0] - 2026-12-18
 
