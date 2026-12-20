@@ -1211,6 +1211,81 @@ bindings! {
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
 
+impl Bindings {
+    /// Direction chosen at the swap prompt. Arrows always work. The pane
+    /// navigation keys work too, with or without their modifiers, so a
+    /// preset keeps one set of direction keys.
+    fn swap_choice(&self, key: &input::evdev::RawKeyEvent) -> Option<pane::NavDirection> {
+        use pane::NavDirection::*;
+        use xkbcommon::xkb::keysyms;
+        if !key.mods_alt && !key.mods_super {
+            match key.keysym {
+                keysyms::KEY_Left => return Some(Left),
+                keysyms::KEY_Right => return Some(Right),
+                keysyms::KEY_Up => return Some(Up),
+                keysyms::KEY_Down => return Some(Down),
+                _ => {}
+            }
+        }
+        let panes = [(Left, &self.pane_left), (Right, &self.pane_right),
+                     (Up, &self.pane_up), (Down, &self.pane_down)];
+        panes.iter().find(|(_, keys)| key.matches_binding(keys))
+            .or_else(|| (!key.mods_alt && !key.mods_super).then(|| {
+                panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym))
+            }).flatten())
+            .map(|(direction, _)| *direction)
+    }
+}
+
+#[test]
+fn swap_prompt_accepts_arrows_and_pane_navigation_keys() {
+    use pane::NavDirection::*;
+    use xkbcommon::xkb::keysyms;
+    let key = |keycode, keysym, held| input::evdev::RawKeyEvent {
+        alternate: None, keypad: None, num_lock: false, mods_super: false,
+        repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
+        keysym, xkb_state: 0, utf8: "".into(), is_press: true,
+        mods_ctrl: held, mods_shift: held, mods_alt: false,
+    };
+    let arrows = [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
+                  (103, keysyms::KEY_Up, Up), (108, keysyms::KEY_Down, Down)];
+    let letters = [(35, keysyms::KEY_h, Left), (38, keysyms::KEY_l, Right),
+                   (37, keysyms::KEY_k, Up), (36, keysyms::KEY_j, Down)];
+    for held in [false, true] {
+        for keys in [config::KeybindConfig::default(), config::KeybindConfig::vim_preset(),
+                     config::KeybindConfig::emacs_preset()] {
+            let bindings = Bindings::new(&keys);
+            for (code, sym, direction) in arrows {
+                assert!(bindings.swap_choice(&key(code, sym, held)) == Some(direction));
+            }
+        }
+        let vim = Bindings::new(&config::KeybindConfig::vim_preset());
+        let default = Bindings::new(&config::KeybindConfig::default());
+        for (code, sym, direction) in letters {
+            assert!(vim.swap_choice(&key(code, sym, held)) == Some(direction));
+            assert!(default.swap_choice(&key(code, sym, held)).is_none());
+        }
+    }
+    // An exact chord wins when two directions share a key.
+    let mut keys = config::KeybindConfig::default();
+    keys.pane_left = vec!["ctrl+a".into()];
+    keys.pane_right = vec!["ctrl+shift+a".into()];
+    let bindings = Bindings::new(&keys);
+    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, true)) == Some(Right));
+    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, false)) == Some(Left));
+
+    // Alt-bound pane navigation chords still work at the swap prompt.
+    let mut alt_keys = config::KeybindConfig::default();
+    alt_keys.pane_left = vec!["alt+h".into()];
+    let alt_bindings = Bindings::new(&alt_keys);
+    let mut alt_h = key(35, keysyms::KEY_h, false);
+    alt_h.mods_alt = true;
+    assert_eq!(alt_bindings.swap_choice(&alt_h), Some(Left));
+    let mut alt_left = key(105, keysyms::KEY_Left, false);
+    alt_left.mods_alt = true;
+    assert_eq!(alt_bindings.swap_choice(&alt_left), None);
+}
+
 #[test]
 fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
     for mut keys in [
@@ -3441,12 +3516,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(old) = &mut previous_output { old.forget_mode(); }
             display_request = Some(Request::Resume);
             cursor_restore_pending = false;
-            mouse_hidden = false;
+            mouse_hidden = !pointer_present;
             idle_hidden = false;
             last_pointer_activity = Instant::now();
             if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
-            let pos = display_config.cursor_position(mouse_x, mouse_y);
-            if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+            if pointer_present {
+                let pos = display_config.cursor_position(mouse_x, mouse_y);
+                if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
+            } else if let Some(cursor) = &hw_cursor {
+                cursor.hide();
+            }
         }
         // Cursor blink update
         let now = std::time::Instant::now();
@@ -3818,12 +3897,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         (mouse_x,mouse_y) = kb.resize_display(display_config.width, display_config.height, cfg.mouse.speed);
                     }
                     drop(hw_cursor.take());
-                    mouse_hidden = false;
+                    mouse_hidden = !pointer_present;
                     idle_hidden = false;
                     last_pointer_activity = Instant::now();
                     hw_cursor = drm::HardwareCursor::new(&drm_device,display_config.crtc_handle);
-                    let pos = display_config.cursor_position(mouse_x, mouse_y);
-                    drm::HardwareCursor::position(&mut hw_cursor, pos, false);
+                    if pointer_present {
+                        let pos = display_config.cursor_position(mouse_x, mouse_y);
+                        drm::HardwareCursor::position(&mut hw_cursor, pos, false);
+                    } else if let Some(cursor) = &hw_cursor {
+                        cursor.hide();
+                    }
                     output_retry = None;
                     present_retry = None;
                     failed_frames = 0;
@@ -3907,11 +3990,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Ok(0) => {}
                     Ok(_) if blind || trial_until.is_some() => (),
                     // Never send overlay input to the underlying shell.
-                    Ok(n) if term.search.is_some() || term.copy_mode.is_some() || notification_panel_open => {
+                    Ok(n) if term.search.is_some() || term.copy_mode.is_some()
+                        || notification_panel_open || url_menu.is_some() =>
+                    {
                         if key_buf[..n].contains(&0x1b) {
                             if term.search.is_some() { term.end_search(); }
                             if term.copy_mode.is_some() { term.exit_copy_mode(); }
                             notification_panel_open = false;
+                            url_menu = None;
                             needs_redraw = true;
                         }
                     }
@@ -4108,15 +4194,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         toast_notifications.retain(|t| t.show_until != deadline);
                         needs_redraw = true;
                         if let InputEvent::Key(k) = &event {
-                            if k.action == input::KeyAction::Press && !k.mods_alt && !k.mods_super && Instant::now() < deadline {
-                                swap_direction = match k.keysym {
-                                    keysyms::KEY_Escape => { evdev_kb.cancel_repeat(); continue; }
-                                    keysyms::KEY_Left => Some(pane::NavDirection::Left),
-                                    keysyms::KEY_Right => Some(pane::NavDirection::Right),
-                                    keysyms::KEY_Up => Some(pane::NavDirection::Up),
-                                    keysyms::KEY_Down => Some(pane::NavDirection::Down),
-                                    _ => None,
-                                };
+                            if k.action == input::KeyAction::Press && Instant::now() < deadline {
+                                if !k.mods_alt && !k.mods_super && k.keysym == keysyms::KEY_Escape {
+                                    evdev_kb.cancel_repeat();
+                                    continue;
+                                }
+                                swap_direction = bindings.swap_choice(k);
                             }
                         }
                     }
@@ -4135,6 +4218,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 needs_redraw = true;
                             }
                             if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                evdev_kb.cancel_repeat();
                                 continue;
                             }
                         }
@@ -4148,11 +4232,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
                             || bindings.close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                        InputEvent::Mouse(input::MouseEvent::Move { .. }
+                            | input::MouseEvent::ButtonRelease { .. }) => {}
                         _ => {
                             toast_notifications.retain(|t| t.show_until != close.deadline);
                             pending_close = None;
                             needs_redraw = true;
                             if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                evdev_kb.cancel_repeat();
                                 continue;
                             }
                         }
@@ -4299,6 +4386,79 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let ctrl = raw.mods_ctrl;
                     let keysym = raw.keysym;
 
+                    // Notification panel toggle (configurable)
+                    // Modal overlay — opens even during copy mode (higher z-order)
+                    if raw.matches_binding(&bindings.notification_panel) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
+                        pointer.cancel(term);
+                        evdev_kb.cancel_gesture();
+                        notification_panel_open = !notification_panel_open;
+                        panel_targets.clear();
+                        notification_panel_scroll = 0;
+                        needs_redraw = true;
+                        continue;
+                    }
+
+                    // Notification panel key handling (modal)
+                    // Recognized keys are consumed; unrecognized keys close the panel and fall through
+                    if notification_panel_open {
+                        use xkbcommon::xkb::keysyms as key;
+                        let page = panel_rows.max(1) as isize;
+                        let steps = match raw.keysym {
+                            key::KEY_Down => 1,
+                            key::KEY_Up => -1,
+                            key::KEY_Page_Down => page,
+                            key::KEY_Page_Up => -page,
+                            _ => 0,
+                        };
+                        if steps != 0 {
+                            needs_redraw |= move_in_list(&mut notification_panel_scroll, panel_targets.len(), steps);
+                            continue;
+                        }
+                        let consumed = match raw.keysym {
+                            xkbcommon::xkb::keysyms::KEY_Escape => {
+                                notification_panel_open = false;
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_Return
+                            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
+                                if raw.action != input::KeyAction::Press { continue; }
+                                if let Some(&key) = panel_targets.get(notification_panel_scroll) {
+                                    evdev_kb.cancel_repeat();
+                                    if tab_mgr.visit_notification(key, is_root, available_rect) {
+                                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
+                                        notification_panel_open = false;
+                                    }
+                                    needs_redraw = true;
+                                    continue 'main_loop;
+                                }
+                                true
+                            }
+                            xkbcommon::xkb::keysyms::KEY_c => {
+                                let active_uid = term.logged_in_uid();
+                                tab_mgr.clear_notifications(is_root);
+                                toast_notifications.retain(|t| {
+                                    is_root && t.owner.is_some_and(|uid| Some(uid) != active_uid)
+                                });
+                                panel_targets.clear();
+                                notification_panel_scroll = 0;
+                                needs_redraw = true;
+                                continue 'main_loop;
+                            }
+                            _ => {
+                                if input::is_modifier_keysym(keysym) { continue; }
+                                // Unrecognized key: close panel and fall through
+                                notification_panel_open = false;
+                                false
+                            }
+                        };
+                        needs_redraw = true;
+                        if consumed {
+                            continue;
+                        }
+                        // Fall through to normal key handling
+                    }
+
                     let previous = raw.matches_binding(&bindings.previous_prompt);
                     if previous || raw.matches_binding(&bindings.next_prompt) {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
@@ -4394,75 +4554,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         );
                         needs_redraw = true;
                         continue;
-                    }
-
-                    // Notification panel toggle (configurable)
-                    // Modal overlay — opens even during copy mode (higher z-order)
-                    if raw.matches_binding(&bindings.notification_panel) {
-                        if raw.action == input::KeyAction::Repeat { continue; }
-                        pointer.cancel(term);
-                        evdev_kb.cancel_gesture();
-                        notification_panel_open = !notification_panel_open;
-                        panel_targets.clear();
-                        notification_panel_scroll = 0;
-                        needs_redraw = true;
-                        continue;
-                    }
-
-                    // Notification panel key handling (modal)
-                    // Recognized keys are consumed; unrecognized keys close the panel and fall through
-                    if notification_panel_open {
-                        use xkbcommon::xkb::keysyms as key;
-                        let page = panel_rows.max(1) as isize;
-                        let steps = match raw.keysym {
-                            key::KEY_Down => 1,
-                            key::KEY_Up => -1,
-                            key::KEY_Page_Down => page,
-                            key::KEY_Page_Up => -page,
-                            _ => 0,
-                        };
-                        if steps != 0 {
-                            needs_redraw |= move_in_list(&mut notification_panel_scroll, panel_targets.len(), steps);
-                            continue;
-                        }
-                        let consumed = match raw.keysym {
-                            xkbcommon::xkb::keysyms::KEY_Escape => {
-                                notification_panel_open = false;
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_Return
-                            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                                if raw.action != input::KeyAction::Press { continue; }
-                                if let Some(&key) = panel_targets.get(notification_panel_scroll) {
-                                    evdev_kb.cancel_repeat();
-                                    if tab_mgr.visit_notification(key, is_root, available_rect) {
-                                        tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                                        notification_panel_open = false;
-                                    }
-                                    needs_redraw = true;
-                                    continue 'main_loop;
-                                }
-                                true
-                            }
-                            xkbcommon::xkb::keysyms::KEY_c => {
-                                term.notifications.clear();
-                                toast_notifications.clear();
-                                term.last_notification_seq = term.notification_seq;
-                                notification_panel_scroll = 0;
-                                true
-                            }
-                            _ => {
-                                if input::is_modifier_keysym(keysym) { continue; }
-                                // Unrecognized key: close panel and fall through
-                                notification_panel_open = false;
-                                false
-                            }
-                        };
-                        needs_redraw = true;
-                        if consumed {
-                            continue;
-                        }
-                        // Fall through to normal key handling
                     }
 
                     // === Pane management keybinds ===
@@ -5263,12 +5354,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 }
                                 _ => {
                                     // Single click: Start normal selection
-                                    term.selection = Some(terminal::Selection {
-                                        anchor_row: clamped_row,
-                                        anchor_col: clamped_col,
-                                        end_row: clamped_row,
-                                        end_col: clamped_col,
-                                    });
+                                    term.start_selection(clamped_row, clamped_col);
                                     pointer.drag = Some(input::pointer::Drag::new(term, clamped_row, clamped_col));
                                 }
                             }
@@ -8583,7 +8669,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
-        if !notification_panel_open && (!toast_notifications.is_empty() || term.progress.visible().is_some()) {
+        let active_uid = term.logged_in_uid();
+        let visible_toasts: Vec<&ToastEntry> = toast_notifications
+            .iter()
+            .rev()
+            .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid)
+            .take(3)
+            .collect();
+        if !notification_panel_open && (!visible_toasts.is_empty() || term.progress.visible().is_some()) {
             let toast_w = (screen_w as f32 * 0.30).min(400.0);
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
@@ -8609,7 +8702,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 );
             }
 
-            for toast in toast_notifications.iter().rev().take(3) {
+            for toast in &visible_toasts {
                 toast_y -= toast_h + 6.0;
                 let bg = match toast.urgency {
                     2 => UI_TOAST_ERROR_BG,
@@ -8688,7 +8781,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_text_w = toast_w - 16.0;
             let max_chars = (toast_text_w / cell_w).floor() as usize;
 
-            for toast in toast_notifications.iter().rev().take(3) {
+            for toast in &visible_toasts {
                 toast_y -= toast_h + 6.0;
                 let item_bg = match toast.urgency {
                     2 => rgb(UI_TOAST_ERROR_BG),
@@ -8745,7 +8838,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     emoji_toast_y -= progress_bar_h + 6.0;
                 }
 
-                for toast in toast_notifications.iter().rev().take(3) {
+                for toast in &visible_toasts {
                     emoji_toast_y -= toast_h + 6.0;
                     let title = truncate_to_width(&toast.title, max_chars);
                     let title_y = emoji_toast_y + 4.0;
@@ -8793,7 +8886,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Draw text cursor directly to screen (outside FBO cache)
         // This prevents cursor trails in cached content
-        {
+        if !notification_panel_open {
             text_renderer.begin();
 
             if let Some(ref cm) = term.copy_mode {
@@ -9101,6 +9194,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 text_renderer.push_text_with_bg(&line, 0.0, ascent + i as f32 * cell_h,
                     [0.88, 0.95, 1.0, 1.0], [bg[0], bg[1], bg[2]], &glyph_atlas);
             }
+            glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 

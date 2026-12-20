@@ -1536,7 +1536,9 @@ pub fn keysym_to_bytes_with_mods(
         return Vec::new();
     }
     if (kitty_disambiguate || kitty_all_keys) && kitty_keypad(original).is_some() {
-        return encode_kitty_keyboard(original, ctrl, alt, shift, config, utf8).unwrap_or_default();
+        if let Some(bytes) = encode_kitty_keyboard(original, ctrl, alt, shift, config, utf8) {
+            return bytes;
+        }
     }
     // Only unmodified legacy keypad keys use DEC application sequences.
     if config.application_keypad && !has_mods && !config.mods_super && config.kitty_flags == 0 {
@@ -1721,9 +1723,10 @@ fn encode_kitty_keyboard(
     let all_keys = config.kitty_flags & 8 != 0;
     let report_events = config.kitty_flags & 2 != 0;
     let action = config.key_action;
-    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(config.mods_super);
+    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
     let has_mods = mod_code > 1;
-    let disambiguate_mods = ctrl || alt || config.mods_super;
+    let disambiguate_mods = ctrl || alt || super_key;
 
     // Event type encoding: 1=press, 2=repeat, 3=release
     let event_type = match action {
@@ -1745,6 +1748,12 @@ fn encode_kitty_keyboard(
 
 
     if let Some(code) = kitty_keypad(raw) {
+        // Disambiguation only covers keypad keys that produce no text.
+        // Digits and operators stay text until every key is reported.
+        let text_key = (57399..=57416).contains(&code) && code != 57414;
+        if text_key && !all_keys && !disambiguate_mods {
+            return None;
+        }
         let suffix = if code == 57427 { '~' } else { 'u' };
         let text = all_keys && config.kitty_flags & 16 != 0 && action != KeyAction::Release
             && !disambiguate_mods && !utf8_input.is_empty() && !utf8_input.chars().any(char::is_control);
@@ -1992,6 +2001,11 @@ mod keypad_navigation_tests {
         use KeyAction::*;
         assert_eq!(send(KEY_KP_Up, "", 1, Press, false), b"\x1b[57419u");
         assert_eq!(send(KEY_KP_9, "9", 24, Press, false), b"\x1b[57408;1;57u");
+        assert_eq!(send(KEY_KP_9, "9", 1, Press, false), b"9");
+        assert_eq!(send(KEY_KP_Add, "+", 3, Repeat, false), b"+");
+        assert_eq!(send(KEY_KP_9, "", 3, Release, false), b"");
+        assert_eq!(send(KEY_KP_9, "9", 1, Press, true), b"\x1b[57408;9u");
+        assert_eq!(send(KEY_KP_Enter, "\r", 1, Press, false), b"\x1b[57414u");
         assert_eq!(send(KEY_KP_9, "9", 26, Release, false), b"\x1b[57408;1:3u");
         assert_eq!(send(KEY_Super_R, "", 10, Press, true), b"\x1b[57450;9u");
         assert_eq!(send(KEY_Super_L, "", 10, Release, false), b"\x1b[57444;1:3u");
@@ -2581,5 +2595,21 @@ mod modifier_state_tests {
             (event.mods_shift, event.mods_ctrl, event.mods_alt),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn super_modifier_matches_kitty_flag_gating_for_escape() {
+        let mut cfg = KeyboardConfig::default();
+        cfg.kitty_flags = 2; // report_events only
+        cfg.mods_super = true;
+        cfg.key_action = KeyAction::Press;
+        let esc = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Escape), "", false, false, false, &cfg,
+        );
+        let left = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Left), "", false, false, false, &cfg,
+        );
+        assert_eq!(esc, b"\x1b[27;1u");
+        assert_eq!(left, b"\x1b[D");
     }
 }

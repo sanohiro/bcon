@@ -165,6 +165,14 @@ impl Tab {
             .then_some(second)
     }
 
+    pub fn split_rect_in(&self, direction: Direction, area: PaneRect, min_w: f32, min_h: f32) -> Option<PaneRect> {
+        let mut next = layout::Layout::default();
+        next.update(&self.tree, area);
+        let (first, second) = layout::split_rect(next.tile(self.active_pane)?, direction, 0.5);
+        (first.width.min(second.width) >= min_w && first.height.min(second.height) >= min_h)
+            .then_some(second)
+    }
+
     /// Resize the active pane's split ratio in the given direction. A resize
     /// that would shrink any pane below `min_w` x `min_h` pixels is refused.
     pub fn resize_active(
@@ -385,7 +393,7 @@ impl TabManager {
     pub fn join_tab(&mut self, direction: Direction, area: PaneRect, cell_w: f32, cell_h: f32, service: bool) -> bool {
         let Some(target) = self.active_tab.checked_sub(1) else { return false };
         let dest = &self.tabs[target];
-        if self.active_tab().pane_count() != 1 || dest.split_rect(direction, cell_w, cell_h).is_none() {
+        if self.active_tab().pane_count() != 1 || dest.split_rect_in(direction, area, cell_w, cell_h).is_none() {
             return false;
         }
         if service && !same_login(self.active_terminal().logged_in_uid(),
@@ -482,6 +490,23 @@ impl TabManager {
         }
         rows.sort_by_key(|(_, n)| std::cmp::Reverse(n.timestamp));
         rows
+    }
+
+    pub fn clear_notifications(&mut self, service: bool) {
+        let active_tab = self.active_tab;
+        let active_pane = self.active_tab().active_pane;
+        let active_uid = self.active_terminal().logged_in_uid();
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in tab.panes.values_mut() {
+                let visible = !service
+                    || (tab_idx == active_tab && pane.id == active_pane)
+                    || active_uid.is_some_and(|uid| pane.terminal.logged_in_uid() == Some(uid));
+                if visible {
+                    pane.terminal.notifications.clear();
+                    pane.terminal.last_notification_seq = pane.terminal.notification_seq;
+                }
+            }
+        }
     }
 
     /// Resolve the displayed notification again in case the pane closed,

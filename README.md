@@ -128,6 +128,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 | **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
 | **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
 | **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
+| **[Escape sequences](docs/escape-sequences.md)** | Supported control characters, CSI, private modes, OSC and DCS |
 | **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
 | **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
 

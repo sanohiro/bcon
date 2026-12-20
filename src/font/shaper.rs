@@ -139,7 +139,10 @@ impl<'a> TextShaper<'a> {
             };
             if source.ascii().is_none() {
                 for (col, pair) in source.cells().windows(2).enumerate() {
-                    if pair[0].fg != pair[1].fg || pair[0].attrs != pair[1].attrs {
+                    if pair[0].fg != pair[1].fg
+                        || pair[0].attrs != pair[1].attrs
+                        || (pair[0].attrs.contains(CellAttrs::INVERSE) && pair[0].bg != pair[1].bg)
+                    {
                         split(col + 1);
                     }
                 }

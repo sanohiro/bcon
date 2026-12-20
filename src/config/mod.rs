@@ -1199,13 +1199,13 @@ impl Config {
     ///    later layer. See [`Config::load_layers`] for the
     ///    pure form used by tests.
     pub fn load() -> Self {
-        let (cfg, diagnostics) = Self::load_checked();
+        let (cfg, diagnostics) = Self::load_checked(true);
         diagnostics.log();
         cfg
     }
 
     pub fn reload() -> Result<(Self, usize), ()> {
-        let (cfg, diagnostics) = Self::load_checked();
+        let (cfg, diagnostics) = Self::load_checked(false);
         diagnostics.log();
         if diagnostics.errors.is_empty() {
             Ok((cfg, diagnostics.warnings.len()))
@@ -1214,7 +1214,7 @@ impl Config {
         }
     }
 
-    fn load_checked() -> (Self, Diagnostics) {
+    fn load_checked(fallback_on_override_error: bool) -> (Self, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
         if let Some(p) = std::env::var_os("BCON_CONFIG") {
             let path = PathBuf::from(p);
@@ -1227,7 +1227,12 @@ impl Config {
                     info!("BCON_CONFIG override (bypassing layered merge): {}", path.display());
                     return diagnostics.finish(cfg);
                 }
-                Err(e) => diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display())),
+                Err(e) => {
+                    diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display()));
+                    if !fallback_on_override_error {
+                        return diagnostics.finish(Self::default());
+                    }
+                }
             }
         }
 
@@ -1690,6 +1695,15 @@ impl ParsedKeybinds {
             .iter()
             .any(|kb| kb.matches(ctrl, shift, alt, keycode, keysym))
     }
+
+    /// Check the key alone, whichever modifiers the binding names.
+    pub fn matches_key(&self, keycode: u32, keysym: u32) -> bool {
+        self.bindings.iter().any(|kb| match kb.target() {
+            Some(KeyTarget::Code(code)) => keycode == code,
+            Some(KeyTarget::Sym(sym)) => keysym == sym,
+            None => false,
+        })
+    }
 }
 
 /// Parse keybind string
@@ -1857,15 +1871,48 @@ impl ConfigWatcher {
         } else {
             std::env::current_dir()?.join(config_path)
         };
-        // Track both the link name and its destination. Editors can replace
-        // either file atomically. A reload rebuilds the watches after retargeting.
-        let parent = config_path.parent().unwrap_or(&config_path);
+        // Track the link name and every hop in its symlink chain (e.g.
+        // Home Manager / NixOS profiles). Editors or profile switches can
+        // replace any link or the final file atomically.
         let mut paths = vec![config_path.clone()];
-        if let Ok(link) = config_path.read_link() {
-            let target = parent.join(link);
-            paths.push(target.canonicalize().unwrap_or(target));
+        let mut current = config_path.clone();
+        for _ in 0..40 {
+            let Ok(link) = current.read_link() else { break };
+            let next = current.parent().unwrap_or(&current).join(link);
+            if paths.iter().any(|p| p == &next) { break; }
+            paths.push(next.clone());
+            current = next;
         }
-        let watched = paths.clone();
+        if let Ok(canon) = current.canonicalize() {
+            if !paths.iter().any(|p| p == &canon) {
+                paths.push(canon);
+            }
+        }
+
+        // Deduplicate watched directories by (dev, ino) so a symlinked parent
+        // directory (e.g. Stow/Home Manager) does not register two watches on
+        // the same inode and overwrite notify's wd -> PathBuf prefix.
+        use std::os::unix::fs::MetadataExt;
+        let mut watch_dirs: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+        let mut watched: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            let parent = path.parent().unwrap_or(path);
+            let existing = parent.ancestors().find(|p| p.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
+            let dir_id = std::fs::metadata(existing).ok().map(|m| (m.dev(), m.ino()));
+            if let Some((watched_dir, _)) = watch_dirs.iter().find(|(dir, id)| {
+                dir == existing || (dir_id.is_some() && *id == dir_id)
+            }) {
+                if let Ok(rel) = path.strip_prefix(existing) {
+                    watched.push(watched_dir.join(rel));
+                } else {
+                    watched.push(path.clone());
+                }
+            } else {
+                watch_dirs.push((existing.to_path_buf(), dir_id));
+                watched.push(path.clone());
+            }
+        }
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
@@ -1875,17 +1922,11 @@ impl ConfigWatcher {
             }
         })?;
 
-        let mut previous = None;
-        for path in &paths {
-            let parent = path.parent().unwrap_or(path);
-            let existing = parent.ancestors().find(|p| p.is_dir())
-                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
-            if previous == Some(existing) { continue; }
+        for (index, (existing, _)) in watch_dirs.iter().enumerate() {
             if let Err(err) = watcher.watch(existing, RecursiveMode::NonRecursive) {
-                if previous.is_none() { return Err(err.into()); }
+                if index == 0 { return Err(err.into()); }
                 log::warn!("Cannot watch config target {}: {err}", existing.display());
             }
-            previous = Some(existing);
         }
 
         Ok(Self {
@@ -1910,9 +1951,11 @@ impl ConfigWatcher {
             | EventKind::Remove(_)
             | EventKind::Create(CreateKind::Folder) => true,
             // A regular save can contain a valid but incomplete TOML prefix.
-            // Wait for CLOSE_WRITE. Creating a link needs no subsequent write.
-            EventKind::Create(_) => config.symlink_metadata().is_ok_and(|m| {
-                m.is_symlink() || m.nlink() > 1
+            // Wait for CLOSE_WRITE. Creating a link (including a symlinked
+            // parent directory) needs no subsequent write.
+            EventKind::Create(_) => event.paths.iter().any(|p| {
+                config.starts_with(p)
+                    && p.symlink_metadata().is_ok_and(|m| m.is_symlink() || m.nlink() > 1)
             }),
             _ => false,
         }
@@ -2092,6 +2135,74 @@ mod tests {
         check(&|| std::fs::rename(&tmp, &target).unwrap());
         std::fs::write(&tmp, "").unwrap();
         check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_dir_and_link_in_same_dir() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles");
+        let linked_dir = dir.path().join("bcon");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &linked_dir).unwrap();
+        let target = real.join("active.toml");
+        let link = linked_dir.join("config.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("active.toml", &link).unwrap();
+        let check = |save: &dyn Fn()| {
+            let watcher = ConfigWatcher::new(&link).unwrap();
+            save();
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+            assert!(watcher.check_reload());
+        };
+        let tmp = real.join("replacement");
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &target).unwrap());
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_parent_creation_and_multihop_links() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("config.toml"), "[display]\nrotation = 0\n").unwrap();
+
+        // Start watching before ~/.config/bcon exists, then symlink the directory.
+        let linked_dir = dir.path().join("bcon");
+        let config_path = linked_dir.join("config.toml");
+        let watcher = ConfigWatcher::new(&config_path).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &linked_dir).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "symlinked config dir creation was missed");
+
+        // Multi-hop symlink: config.toml -> mid/current.toml -> store/v1.toml
+        let mid_dir = dir.path().join("mid");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir(&mid_dir).unwrap();
+        std::fs::create_dir(&store_dir).unwrap();
+        let v1 = store_dir.join("v1.toml");
+        let v2 = store_dir.join("v2.toml");
+        std::fs::write(&v1, "").unwrap();
+        std::fs::write(&v2, "").unwrap();
+        let mid = mid_dir.join("current.toml");
+        std::os::unix::fs::symlink(&v1, &mid).unwrap();
+        let hop_link = dir.path().join("hop-config.toml");
+        std::os::unix::fs::symlink(&mid, &hop_link).unwrap();
+
+        let watcher = ConfigWatcher::new(&hop_link).unwrap();
+        let mid_tmp = mid_dir.join("next.toml");
+        std::os::unix::fs::symlink(&v2, &mid_tmp).unwrap();
+        std::fs::rename(&mid_tmp, &mid).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "intermediate symlink replacement was missed");
     }
 
     #[cfg(target_os = "linux")]

@@ -29,7 +29,7 @@ start a different configured shortcut.
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
-| Swap Panes | `Ctrl+Shift+P` then `Arrow` | same | same | Exchange positions with a neighbor and keep focus on the moved pane |
+| Swap Panes | `Ctrl+Shift+P` then `Arrow` | `Ctrl+Shift+P` then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
@@ -65,7 +65,8 @@ searches report an error if a logical line exceeds 1 MiB of UTF-8.
 
 Press `Ctrl+Shift+P` and choose a neighbor with an arrow within four
 seconds. Hold or release `Ctrl+Shift` between the two keys. Press `Esc`
-to cancel. Focus follows the moved pane and the split ratios stay fixed.
+to cancel. The pane navigation keys also choose a direction, so the Vim
+preset accepts `H/J/K/L`. Focus follows the moved pane and the split ratios stay fixed.
 With a single pane or while zoomed, the prefix goes to the application.
 The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
 
@@ -82,7 +83,7 @@ such as `alt+shift+left` from older settings to release those keys.
 
 ```toml
 [keybinds]
-swap_pane = "ctrl+shift+g"
+swap_pane = "alt+shift+s"
 swap_right = "alt+shift+l"
 ```
 

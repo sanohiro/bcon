@@ -451,8 +451,10 @@ impl LcdTextRendererInstanced {
         let scale = width / (right - left);
         for glyph in glyphs {
             let x = origin + (glyph.rect[0] - left) * scale;
+            let scaled_w = glyph.rect[2] * scale;
             glyph.rect[0] = x.round();
-            glyph.rect[2] = (x + glyph.rect[2] * scale).round() - glyph.rect[0];
+            let rounded_w = (x + scaled_w).round() - glyph.rect[0];
+            glyph.rect[2] = if glyph.rect[2] > 0.0 { rounded_w.max(1.0) } else { 0.0 };
             glyph.lcd_disable = 1.0;
         }
     }

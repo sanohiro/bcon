@@ -126,6 +126,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 | **[設定リファレンス](docs/configuration.ja.md)** | 設定ファイル詳細、プリセット、フォント、Nerd Fonts |
 | **[ディスプレイ設定](docs/display-selection.ja.md)** | モニター ID、解像度、回転、画面の切替と復旧 |
 | **[キーバインド](docs/keybinds.ja.md)** | キーバインド一覧 (Default / Vim / Emacs) + コピーモード |
+| **[エスケープシーケンス一覧](docs/escape-sequences.ja.md)** | 対応している制御文字、CSI、プライベートモード、OSC、DCS |
 | **[Kitty Graphics 対応一覧](docs/kitty-compatibility.ja.md)** | 検証バージョン、そのまま使えるアプリ、必要な指定と注意点 |
 | **[アプリ別 Kitty Graphics ガイド](docs/kitty-apps.ja.md)** | 画像・動画の表示、エディタの設定、alias、トラブル対処 |
 

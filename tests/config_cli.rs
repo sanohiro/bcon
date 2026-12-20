@@ -37,6 +37,26 @@ fn inspect_override_without_starting_a_terminal() {
             assert!(result.stdout.is_empty());
         }
     }
+
+    // A broken BCON_CONFIG must not leak warnings from the user's XDG config.
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("bcon")).unwrap();
+    std::fs::write(
+        xdg.join("bcon/config.toml"),
+        "[keybinds]\ncopy = 'Shift+Control+V'\n",
+    )
+    .unwrap();
+    std::fs::write(&path, "[keybinds]\ncopy = [").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_bcon"))
+        .env("BCON_CONFIG", &path)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("BCON_CONFIG"));
+    assert!(!stderr.contains("copy and paste"));
 }
 
 #[test]
