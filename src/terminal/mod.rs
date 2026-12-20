@@ -8660,6 +8660,41 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn urxvt_position_and_parameter_queries() {
+        let mut t = term(18, 5, b"\x1b[4;10H\x1b[3j\x1b[2k\x1b[6n\x1b[j\x1b[k\x1b[6n");
+        assert_eq!(t.replies.take(), b"\x1b[2;7R\x1b[1;6R");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b[x\x1b[1x\x1b[2x\x1b[1;2x\x1b[1:2x");
+        assert_eq!(t.replies.take(), b"\x1b[2;1;1;128;128;1;0x\x1b[3;1;1;128;128;1;0x");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+    }
+
+    #[test]
+    fn urxvt_dynamic_colors_share_slots_and_preserve_query_numbers() {
+        let mut t = term(8, 4, b"\x1b]39;#112233\x07\x1b]49;#223344\x1b\\");
+        assert_eq!(t.grid.colors.fg, Some((17, 34, 51)));
+        assert_eq!(t.grid.colors.bg, Some((34, 51, 68)));
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]39;?\x07\x1b]49;?\x1b\\\x1b]10;?;?\x07");
+        assert_eq!(t.replies.take(), b"\x1b]39;rgb:1111/2222/3333\x07\x1b]49;rgb:2222/3333/4444\x1b\\\x1b]10;rgb:1111/2222/3333\x07\x1b]11;rgb:2222/3333/4444\x07");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b]110\x07\x1b]111\x07");
+        assert!(t.grid.colors.fg.is_none() && t.grid.colors.bg.is_none());
+    }
+
+    #[test]
+    fn urxvt_toggle_does_not_overwrite_saved_modes() {
+        let mut t = term(8, 4, b"\x1b[?1;2004s\x1b[?1;2004;9999t");
+        assert!(t.grid.application_cursor_keys() && t.grid.modes.bracketed_paste);
+        feed(&mut t, b"\x1b[?1r\x1b[?2004t");
+        assert!(!t.grid.application_cursor_keys() && !t.grid.modes.bracketed_paste);
+        feed(&mut t, b"\x1b[?1049;2026t");
+        assert!(!t.grid.is_alternate_screen() && !t.grid.synchronized_update());
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;

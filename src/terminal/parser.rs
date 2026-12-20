@@ -198,8 +198,8 @@ impl<'a> Perform for Performer<'a> {
         match (action, intermediates) {
             // Cursor movement
             // === Cursor Movement (CUU/CUD/CUF/CUB/CNL/CPL) ===
-            ('A', []) => {
-                // CUU - Cursor Up Ps times (default 1)
+            ('A' | 'k', []) => {
+                // CUU / VPB - Cursor Up Ps times (default 1)
                 self.grid.move_cursor_up(param_or_default(param0, 1));
             }
             ('B', []) => {
@@ -210,8 +210,8 @@ impl<'a> Perform for Performer<'a> {
                 // CUF - Cursor Forward Ps times (default 1)
                 self.grid.move_cursor_forward(param_or_default(param0, 1));
             }
-            ('D', []) => {
-                // CUB - Cursor Backward Ps times (default 1)
+            ('D' | 'j', []) => {
+                // CUB / HPB - Cursor Backward Ps times (default 1)
                 self.grid.move_cursor_backward(param_or_default(param0, 1));
             }
             ('E', []) => {
@@ -356,13 +356,25 @@ impl<'a> Perform for Performer<'a> {
             ('n', [b'?']) if param0 == 998 => {
                 self.pty_response.extend_from_slice(self.grid.visibility_report());
             }
-            ('s' | 'r', [b'?']) => {
+            // DECREQTPARM uses the conventional VT response for a pseudo-terminal.
+            ('x', []) if !ignore && params.len() == 1 && param0 <= 1 => {
+                self.pty_response.extend_from_slice(if param0 == 0 {
+                    b"\x1b[2;1;1;128;128;1;0x"
+                } else {
+                    b"\x1b[3;1;1;128;128;1;0x"
+                });
+            }
+            ('s' | 'r' | 't', [b'?']) if !ignore => {
                 for mode in params.iter().filter_map(|p| p.first().copied()) {
                     // Only independent switches. Buffer transitions, mouse tracking
                     // groups and synchronized updates have separate lifetimes.
                     if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 67 | 80 | 1004 | 1006 | 1007
                         | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
                     let Some(current) = self.grid.is_mode_set(mode) else { continue };
+                    if action == 't' {
+                        self.handle_decset(mode, !current);
+                        continue;
+                    }
                     let saved = self.grid.saved_modes.iter_mut().find(|(id, _)| *id == mode);
                     match (action, saved) {
                         ('s', Some(entry)) => entry.1 = current,
@@ -951,7 +963,7 @@ impl<'a> Perform for Performer<'a> {
                 }
             }
             "8" => self.handle_osc_8(params),
-            "10" | "11" | "12" => self.handle_dynamic_colors(params),
+            "10" | "11" | "12" | "39" | "49" => self.handle_dynamic_colors(params),
             "17" | "19" | "117" | "119" => {
                 let bg = cmd.ends_with("17");
                 let grid = &mut self.grid;
@@ -1655,14 +1667,21 @@ impl<'a> Performer<'a> {
     /// the foreground and the background.
     fn handle_dynamic_colors(&mut self, params: &[&[u8]]) {
         let first: u8 = std::str::from_utf8(params[0]).ok().and_then(|c| c.parse().ok()).unwrap_or(10);
-        for (slot, &spec) in (first..=12).zip(&params[1..]) {
+        // rxvt aliases address only one color and retain their own reply number.
+        let slots = match first {
+            39 => 10..=10,
+            49 => 11..=11,
+            _ => first..=12,
+        };
+        for (slot, &spec) in slots.zip(&params[1..]) {
             if spec == b"?" {
                 let (r, g, b) = match slot {
                     10 => self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg),
                     11 => self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg),
                     _ => self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor),
                 };
-                let response = format!("\x1b]{slot};{}{}", x11_rgb(r, g, b), self.osc_st);
+                let report = if matches!(first, 39 | 49) { first } else { slot };
+                let response = format!("\x1b]{report};{}{}", x11_rgb(r, g, b), self.osc_st);
                 self.pty_response.extend_from_slice(response.as_bytes());
             } else if let Some(rgb) = parse_osc_color(spec) {
                 self.set_dynamic_color(slot, Some(rgb));
