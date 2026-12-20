@@ -62,8 +62,11 @@ pub struct NotificationProgress {
 
 impl NotificationProgress {
     pub fn visible(self) -> Option<(u8, u8)> {
-        let percent = self.percent?;
-        (self.state != 0).then_some((self.state, if self.state == 3 { 0 } else { percent }))
+        match self.state {
+            0 => None,
+            3 => Some((3, 0)),
+            state => self.percent.map(|percent| (state, percent)),
+        }
     }
 }
 
@@ -3364,6 +3367,7 @@ impl Terminal {
                     None => open = Some((ch, pos)),
                     Some((quote, left)) if ch == quote => {
                         if left + 1 < pos && (left..=pos).contains(&(row * cols + click_col)) {
+                            self.drag_anchor = None;
                             self.selection = Some(Selection {
                                 anchor_row: (left + 1) / cols, anchor_col: (left + 1) % cols,
                                 end_row: (pos - 1) / cols, end_col: (pos - 1) % cols,
@@ -3401,6 +3405,7 @@ impl Terminal {
         {
             end += 1;
         }
+        self.drag_anchor = None;
         self.selection = Some(Selection {
             anchor_row: start / cols,
             anchor_col: start % cols,
@@ -3413,6 +3418,7 @@ impl Terminal {
     /// Triple click: line selection
     pub fn select_line(&mut self, row: usize) {
         let cols = self.grid.cols();
+        self.drag_anchor = None;
         self.selection = Some(Selection {
             anchor_row: row,
             anchor_col: 0,
@@ -3793,7 +3799,12 @@ impl Terminal {
             }) else { continue };
             let start = colon - scheme.len();
             let double = line_text[colon..].starts_with("://");
-            if !double && scheme != "file" { continue; }
+            if !double {
+                if scheme != "file" { continue; }
+                if start > 0 && line_text.as_bytes()[start - 1].is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
             let body = colon + if double { 3 } else { 2 };
             let mut balanced = body;
             let mut stack = Vec::new();
@@ -9317,6 +9328,70 @@ mod review_regression_tests {
         assert_eq!(t.grid.pen_sgr(), "0;94;101");
         let t = term(10, 5, b"\x1b[1m\x1b[0m");
         assert_eq!(t.grid.pen_sgr(), "0");
+    }
+
+    #[test]
+    fn osc66_and_sixel_rect_erase_mark_output_changed() {
+        let mut t = term(10, 5, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]66;w=2;A\x1b\\");
+        assert!(t.grid.output_changed);
+
+        feed(&mut t, b"\x1b[2;1H");
+        t.grid.place_image(1, 0, 20, 20, 10, 20, grid::ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        t.grid.output_changed = false;
+        // DECERA over already-blank cells still removes the Sixel and must trigger a redraw.
+        feed(&mut t, b"\x1b[2;1;2;2$z");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.grid.output_changed);
+    }
+
+    #[test]
+    fn vte_indeterminate_progress_is_visible_without_value() {
+        let mut t = term(10, 5, b"");
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]666;vte.progress.hint=3\x1b\\");
+        assert_eq!(t.progress.visible(), Some((3, 0)));
+        assert!(t.grid.output_changed);
+    }
+
+    #[test]
+    fn inline_kitty_image_scrolls_inside_partial_scroll_region() {
+        let mut t = term(10, 8, b"\x1b[3;6r\x1b[5;1H");
+        t.grid.place_image(
+            1, 1, 20, 60, 10, 20,
+            grid::ImageMode::Kitty { overlay: false, named: true },
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        assert_eq!(t.grid.image_placements.len(), 1);
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.row, p.height_cells, p.clipped_top), (3, 3, 0));
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (5, 2));
+    }
+
+    #[test]
+    fn url_ranges_reject_embedded_file_scheme_prefixes() {
+        assert!(Terminal::url_ranges("profile:/etc/passwd").is_empty());
+        assert!(Terminal::url_ranges("Makefile:/tmp/a").is_empty());
+        assert_eq!(
+            Terminal::url_ranges("(file:/etc/passwd) url=https://example.com"),
+            vec![1..17, 23..42]
+        );
+    }
+
+    #[test]
+    fn select_word_and_line_clear_stale_drag_anchor() {
+        let mut t = term(10, 3, b"one two\r\nthree four");
+        let drag = CopyModeState {
+            cursor_row: 0, cursor_col: 2, selecting: true, anchor_row: 0, anchor_col: 0,
+        };
+        t.project_drag(&drag);
+        assert_eq!(t.get_selection_text(), "one");
+        t.select_word(1, 0, " ", false);
+        assert_eq!(t.get_selection_text(), "three");
+        t.project_drag(&drag);
+        t.select_line(1);
+        assert_eq!(t.get_selection_text(), "three four");
     }
 
 

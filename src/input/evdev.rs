@@ -1723,9 +1723,10 @@ fn encode_kitty_keyboard(
     let all_keys = config.kitty_flags & 8 != 0;
     let report_events = config.kitty_flags & 2 != 0;
     let action = config.key_action;
-    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(config.mods_super);
+    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
     let has_mods = mod_code > 1;
-    let disambiguate_mods = ctrl || alt || config.mods_super;
+    let disambiguate_mods = ctrl || alt || super_key;
 
     // Event type encoding: 1=press, 2=repeat, 3=release
     let event_type = match action {
@@ -2594,5 +2595,21 @@ mod modifier_state_tests {
             (event.mods_shift, event.mods_ctrl, event.mods_alt),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn super_modifier_matches_kitty_flag_gating_for_escape() {
+        let mut cfg = KeyboardConfig::default();
+        cfg.kitty_flags = 2; // report_events only
+        cfg.mods_super = true;
+        cfg.key_action = KeyAction::Press;
+        let esc = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Escape), "", false, false, false, &cfg,
+        );
+        let left = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Left), "", false, false, false, &cfg,
+        );
+        assert_eq!(esc, b"\x1b[27;1u");
+        assert_eq!(left, b"\x1b[D");
     }
 }

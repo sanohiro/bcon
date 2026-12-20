@@ -1199,13 +1199,13 @@ impl Config {
     ///    later layer. See [`Config::load_layers`] for the
     ///    pure form used by tests.
     pub fn load() -> Self {
-        let (cfg, diagnostics) = Self::load_checked();
+        let (cfg, diagnostics) = Self::load_checked(true);
         diagnostics.log();
         cfg
     }
 
     pub fn reload() -> Result<(Self, usize), ()> {
-        let (cfg, diagnostics) = Self::load_checked();
+        let (cfg, diagnostics) = Self::load_checked(false);
         diagnostics.log();
         if diagnostics.errors.is_empty() {
             Ok((cfg, diagnostics.warnings.len()))
@@ -1214,7 +1214,7 @@ impl Config {
         }
     }
 
-    fn load_checked() -> (Self, Diagnostics) {
+    fn load_checked(fallback_on_override_error: bool) -> (Self, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
         if let Some(p) = std::env::var_os("BCON_CONFIG") {
             let path = PathBuf::from(p);
@@ -1227,7 +1227,12 @@ impl Config {
                     info!("BCON_CONFIG override (bypassing layered merge): {}", path.display());
                     return diagnostics.finish(cfg);
                 }
-                Err(e) => diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display())),
+                Err(e) => {
+                    diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display()));
+                    if !fallback_on_override_error {
+                        return diagnostics.finish(Self::default());
+                    }
+                }
             }
         }
 
@@ -1874,7 +1879,31 @@ impl ConfigWatcher {
             let target = parent.join(link);
             paths.push(target.canonicalize().unwrap_or(target));
         }
-        let watched = paths.clone();
+
+        // Deduplicate watched directories by (dev, ino) so a symlinked parent
+        // directory (e.g. Stow/Home Manager) does not register two watches on
+        // the same inode and overwrite notify's wd -> PathBuf prefix.
+        use std::os::unix::fs::MetadataExt;
+        let mut watch_dirs: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+        let mut watched: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            let parent = path.parent().unwrap_or(path);
+            let existing = parent.ancestors().find(|p| p.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
+            let dir_id = std::fs::metadata(existing).ok().map(|m| (m.dev(), m.ino()));
+            if let Some((watched_dir, _)) = watch_dirs.iter().find(|(dir, id)| {
+                dir == existing || (dir_id.is_some() && *id == dir_id)
+            }) {
+                if let Ok(rel) = path.strip_prefix(existing) {
+                    watched.push(watched_dir.join(rel));
+                } else {
+                    watched.push(path.clone());
+                }
+            } else {
+                watch_dirs.push((existing.to_path_buf(), dir_id));
+                watched.push(path.clone());
+            }
+        }
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
@@ -1884,17 +1913,11 @@ impl ConfigWatcher {
             }
         })?;
 
-        let mut previous = None;
-        for path in &paths {
-            let parent = path.parent().unwrap_or(path);
-            let existing = parent.ancestors().find(|p| p.is_dir())
-                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
-            if previous == Some(existing) { continue; }
+        for (index, (existing, _)) in watch_dirs.iter().enumerate() {
             if let Err(err) = watcher.watch(existing, RecursiveMode::NonRecursive) {
-                if previous.is_none() { return Err(err.into()); }
+                if index == 0 { return Err(err.into()); }
                 log::warn!("Cannot watch config target {}: {err}", existing.display());
             }
-            previous = Some(existing);
         }
 
         Ok(Self {
@@ -2096,6 +2119,33 @@ mod tests {
             assert!(watcher.check_reload());
         };
         check(&|| std::fs::write(&link, "[terminal]").unwrap());
+        let tmp = real.join("replacement");
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &target).unwrap());
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_dir_and_link_in_same_dir() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles");
+        let linked_dir = dir.path().join("bcon");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &linked_dir).unwrap();
+        let target = real.join("active.toml");
+        let link = linked_dir.join("config.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("active.toml", &link).unwrap();
+        let check = |save: &dyn Fn()| {
+            let watcher = ConfigWatcher::new(&link).unwrap();
+            save();
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+            assert!(watcher.check_reload());
+        };
         let tmp = real.join("replacement");
         std::fs::write(&tmp, "").unwrap();
         check(&|| std::fs::rename(&tmp, &target).unwrap());

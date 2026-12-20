@@ -2619,7 +2619,8 @@ impl Grid {
 
     pub(super) fn put_sized_text(&mut self, text: &str, width: usize) {
         use unicode_segmentation::UnicodeSegmentation;
-        if text.chars().any(char::is_control) { return; }
+        if text.is_empty() || text.chars().any(char::is_control) { return; }
+        self.output_changed = true;
         if matches!(width, 1 | 2) && text.len() <= MAX_GRAPHEME_BYTES
             && text.graphemes(true).count() == 1
         {
@@ -3034,6 +3035,7 @@ impl Grid {
                 && col < p.col + p.width_cells && (shifting || source > p.col)
         };
         let Some(first) = self.image_placements.iter().position(overlaps) else { return };
+        self.output_changed = true;
         // Replace each intersecting placement in place in the stacking order.
         // Appending all strips at the end would cover newer overlapping images.
         let mut removed = Vec::new();
@@ -4626,8 +4628,7 @@ impl Grid {
                 true
             });
         }
-        self.push_placement(placement);
-
+        let mut placed = true;
         if !overlay {
             // Kitty and Sixel mode 8452 leave the cursor just to the right
             // on the last row. Resolve wrapping before scrolling so a
@@ -4637,6 +4638,13 @@ impl Grid {
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
             let inside = (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row);
             let bottom = if inside { self.scroll_bottom } else { self.rows - 1 };
+            let partial_region = self.scroll_top > 0 || self.scroll_bottom + 1 < self.rows;
+            let mut deferred = if !placement.is_sixel && inside && target_cursor_row > bottom && partial_region {
+                Some(placement)
+            } else {
+                self.push_placement(placement);
+                None
+            };
             if inside && target_cursor_row > bottom {
                 let scroll_needed = target_cursor_row - bottom;
                 let region_height = self.scroll_bottom - self.scroll_top + 1;
@@ -4646,17 +4654,33 @@ impl Grid {
                     self.scroll_up(batch);
                     remaining -= batch;
                 }
+                if let Some(mut p) = deferred.take() {
+                    let room = self.cursor_row - self.scroll_top;
+                    let clipped = scroll_needed.saturating_sub(room);
+                    if clipped < p.height_cells {
+                        p.row = self.scrollback_total + (self.cursor_row - (scroll_needed - clipped)) as u64;
+                        p.height_cells -= clipped;
+                        p.clipped_top += clipped;
+                        self.push_placement(p);
+                    } else {
+                        placed = false;
+                    }
+                }
             }
             self.cursor_row = target_cursor_row.min(bottom);
             self.cursor_col = if beside { right } else { 0 };
+        } else {
+            self.push_placement(placement);
         }
 
         // The new image changes the pixels of the rows it covers. Without
         // this a pane that prints nothing after the image (yazi's preview,
         // `img2sixel; sleep`) is never redrawn and the image stays unseen.
-        if let Some(p) = self.image_placements.last() {
-            let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
-            self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+        if placed {
+            if let Some(p) = self.image_placements.last() {
+                let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
+                self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+            }
         }
 
         // A covered placement can share its pixel data with another placement.

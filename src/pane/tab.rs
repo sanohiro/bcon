@@ -484,6 +484,23 @@ impl TabManager {
         rows
     }
 
+    pub fn clear_notifications(&mut self, service: bool) {
+        let active_tab = self.active_tab;
+        let active_pane = self.active_tab().active_pane;
+        let active_uid = self.active_terminal().logged_in_uid();
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in tab.panes.values_mut() {
+                let visible = !service
+                    || (tab_idx == active_tab && pane.id == active_pane)
+                    || active_uid.is_some_and(|uid| pane.terminal.logged_in_uid() == Some(uid));
+                if visible {
+                    pane.terminal.notifications.clear();
+                    pane.terminal.last_notification_seq = pane.terminal.notification_seq;
+                }
+            }
+        }
+    }
+
     /// Resolve the displayed notification again in case the pane closed,
     /// its history expired, or its login changed while the panel was open.
     pub fn visit_notification(&mut self, key: (PaneId, std::time::Instant), service: bool,

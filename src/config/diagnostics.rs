@@ -129,7 +129,7 @@ impl KeybindConfig {
 
 impl Config {
     pub fn inspect(list: bool) -> Result<()> {
-        let (cfg, diagnostics) = Self::load_checked();
+        let (cfg, diagnostics) = Self::load_checked(false);
         for warning in &diagnostics.warnings {
             eprintln!("Warning: {warning}");
         }

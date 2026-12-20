@@ -51,10 +51,11 @@ vec4 weighted_sample(vec2 uv) {
     if (pixel.a == 1.0) return pixel;
     if (pixel.a == 0.0) return vec4(0.0);
 
-    vec2 size = vec2(textureSize(u_image, 0));
+    ivec2 tex_size = textureSize(u_image, 0);
+    vec2 size = vec2(tex_size);
     vec2 pos = clamp(uv * size - 0.5, floor(u_bounds.xy * size), floor(u_bounds.zw * size));
-    ivec2 lo = ivec2(floor(pos));
-    ivec2 hi = ivec2(ceil(pos));
+    ivec2 lo = clamp(ivec2(floor(pos)), ivec2(0), tex_size - 1);
+    ivec2 hi = clamp(ivec2(ceil(pos)), ivec2(0), tex_size - 1);
     vec2 f = fract(pos);
     vec4 top = mix(premultiply(texelFetch(u_image, lo, 0)),
                    premultiply(texelFetch(u_image, ivec2(hi.x, lo.y), 0)), f.x);
@@ -561,11 +562,16 @@ impl ImageRenderer {
                 entry.bind(gl, image);
                 // CLAMP_TO_EDGE applies to the entire texture. For a crop the
                 // first and last texel centers are the safe bilinear limits.
+                if image.width == 0 || image.height == 0 { continue; }
                 let (x, y, w, h) = source.unwrap_or((0, 0, image.width, image.height));
+                let x0 = x.min(image.width - 1);
+                let y0 = y.min(image.height - 1);
+                let x1 = x.saturating_add(w).clamp(x0 + 1, image.width);
+                let y1 = y.saturating_add(h).clamp(y0 + 1, image.height);
                 let (pw, ph) = (image.width as f32, image.height as f32);
                 gl.uniform_4_f32(Some(&self.shader.u_bounds),
-                    (x as f32 + 0.5) / pw, (y as f32 + 0.5) / ph,
-                    ((x + w) as f32 - 0.5) / pw, ((y + h) as f32 - 0.5) / ph);
+                    (x0 as f32 + 0.5) / pw, (y0 as f32 + 0.5) / ph,
+                    (x1 as f32 - 0.5) / pw, (y1 as f32 - 0.5) / ph);
                 for (call, quad) in self.draw_queue[batch].iter().zip(vertices.chunks_exact_mut(16)) {
                     let DrawCall { x, y, w, h, u0, v0, u1, v1, .. } = *call;
                     quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,

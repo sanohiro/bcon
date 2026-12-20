@@ -1218,17 +1218,21 @@ impl Bindings {
     fn swap_choice(&self, key: &input::evdev::RawKeyEvent) -> Option<pane::NavDirection> {
         use pane::NavDirection::*;
         use xkbcommon::xkb::keysyms;
-        match key.keysym {
-            keysyms::KEY_Left => return Some(Left),
-            keysyms::KEY_Right => return Some(Right),
-            keysyms::KEY_Up => return Some(Up),
-            keysyms::KEY_Down => return Some(Down),
-            _ => {}
+        if !key.mods_alt && !key.mods_super {
+            match key.keysym {
+                keysyms::KEY_Left => return Some(Left),
+                keysyms::KEY_Right => return Some(Right),
+                keysyms::KEY_Up => return Some(Up),
+                keysyms::KEY_Down => return Some(Down),
+                _ => {}
+            }
         }
         let panes = [(Left, &self.pane_left), (Right, &self.pane_right),
                      (Up, &self.pane_up), (Down, &self.pane_down)];
         panes.iter().find(|(_, keys)| key.matches_binding(keys))
-            .or_else(|| panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym)))
+            .or_else(|| (!key.mods_alt && !key.mods_super).then(|| {
+                panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym))
+            }).flatten())
             .map(|(direction, _)| *direction)
     }
 }
@@ -1269,6 +1273,17 @@ fn swap_prompt_accepts_arrows_and_pane_navigation_keys() {
     let bindings = Bindings::new(&keys);
     assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, true)) == Some(Right));
     assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, false)) == Some(Left));
+
+    // Alt-bound pane navigation chords still work at the swap prompt.
+    let mut alt_keys = config::KeybindConfig::default();
+    alt_keys.pane_left = vec!["alt+h".into()];
+    let alt_bindings = Bindings::new(&alt_keys);
+    let mut alt_h = key(35, keysyms::KEY_h, false);
+    alt_h.mods_alt = true;
+    assert_eq!(alt_bindings.swap_choice(&alt_h), Some(Left));
+    let mut alt_left = key(105, keysyms::KEY_Left, false);
+    alt_left.mods_alt = true;
+    assert_eq!(alt_bindings.swap_choice(&alt_left), None);
 }
 
 #[test]
@@ -4168,8 +4183,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         toast_notifications.retain(|t| t.show_until != deadline);
                         needs_redraw = true;
                         if let InputEvent::Key(k) = &event {
-                            if k.action == input::KeyAction::Press && !k.mods_alt && !k.mods_super && Instant::now() < deadline {
-                                if k.keysym == keysyms::KEY_Escape {
+                            if k.action == input::KeyAction::Press && Instant::now() < deadline {
+                                if !k.mods_alt && !k.mods_super && k.keysym == keysyms::KEY_Escape {
                                     evdev_kb.cancel_repeat();
                                     continue;
                                 }
@@ -4192,6 +4207,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 needs_redraw = true;
                             }
                             if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                evdev_kb.cancel_repeat();
                                 continue;
                             }
                         }
@@ -4210,6 +4226,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pending_close = None;
                             needs_redraw = true;
                             if matches!(&event, InputEvent::Key(k) if k.keysym == xkbcommon::xkb::keysyms::KEY_Escape) {
+                                evdev_kb.cancel_repeat();
                                 continue;
                             }
                         }
@@ -4502,11 +4519,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 true
                             }
                             xkbcommon::xkb::keysyms::KEY_c => {
-                                term.notifications.clear();
-                                toast_notifications.clear();
-                                term.last_notification_seq = term.notification_seq;
+                                let active_uid = term.logged_in_uid();
+                                tab_mgr.clear_notifications(is_root);
+                                toast_notifications.retain(|t| {
+                                    is_root && t.owner.is_some_and(|uid| Some(uid) != active_uid)
+                                });
+                                panel_targets.clear();
                                 notification_panel_scroll = 0;
-                                true
+                                needs_redraw = true;
+                                continue 'main_loop;
                             }
                             _ => {
                                 if input::is_modifier_keysym(keysym) { continue; }
@@ -9153,6 +9174,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 text_renderer.push_text_with_bg(&line, 0.0, ascent + i as f32 * cell_h,
                     [0.88, 0.95, 1.0, 1.0], [bg[0], bg[1], bg[2]], &glyph_atlas);
             }
+            glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
