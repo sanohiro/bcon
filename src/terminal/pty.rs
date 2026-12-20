@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+mod issue;
+pub use issue::read_issue;
 pub mod session;
 
 use crate::utils::trusted_text;
@@ -113,8 +115,10 @@ fn prepare_child_tty() -> io::Result<()> {
     Ok(())
 }
 
+const LOGIN: &str = "/bin/login";
+
 fn login_command() -> Command {
-    let mut cmd = Command::new("/bin/login");
+    let mut cmd = Command::new(LOGIN);
     cmd.arg0("login").arg("-p");
     login_environment(cmd)
 }
@@ -159,6 +163,23 @@ fn login_name(line: &[u8]) -> Option<&str> {
     Some(name)
 }
 
+fn plain_prompt(defs: &str) -> bool {
+    defs.lines().rev().find_map(|line| {
+        let line = line.split('#').next()?.trim();
+        let (key, value) = line.split_once(|c: char| c.is_ascii_whitespace() || c == '=')?;
+        key.eq_ignore_ascii_case("LOGIN_PLAIN_PROMPT").then(|| {
+            value.trim_start_matches([' ', '\t', '=']).trim_matches('"').eq_ignore_ascii_case("yes")
+        })
+    }).unwrap_or(false)
+}
+
+#[test]
+fn login_prompt_policy_uses_last_assignment() {
+    assert!(plain_prompt("# LOGIN_PLAIN_PROMPT no\n LOGIN_PLAIN_PROMPT = \"YES\" # local"));
+    assert!(!plain_prompt("LOGIN_PLAIN_PROMPT yes\nLOGIN_PLAIN_PROMPT no"));
+    assert!(!plain_prompt("OTHER_LOGIN_PLAIN_PROMPT yes"));
+}
+
 /// Wait only for a name on a fresh canonical PTY. Running agetty directly
 /// here selects its serial-line settings, disabling IEXTEN and ECHOCTL.
 /// All authentication, including time limits, belongs to login and PAM.
@@ -168,15 +189,46 @@ pub fn console_prompt() -> Result<()> {
     ensure!(nix::unistd::isatty(0)?, "Expected a terminal");
     // SAFETY: PR_SET_NAME copies this constant string before returning.
     unsafe { libc::prctl(libc::PR_SET_NAME, c"bcon-prompt".as_ptr()) };
-    let mut hostname = get_uname().nodename;
-    hostname.retain(|ch| !ch.is_control());
+    // Ctrl-C and Ctrl-\ cancel a canonical line. They must not terminate
+    // the prompt and count toward the service's child failure limit.
+    // Caught handlers (unlike SIG_IGN) reset to defaults on exec of login.
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+    extern "C" fn cancel_line(_: libc::c_int) {}
+    let cancel = SigAction::new(SigHandler::Handler(cancel_line), SaFlags::empty(), SigSet::empty());
+    // SAFETY: This dedicated prompt process uses a static, empty handler.
+    unsafe {
+        sigaction(Signal::SIGINT, &cancel)?;
+        sigaction(Signal::SIGQUIT, &cancel)?;
+    }
+    let plain = trusted_text(std::path::Path::new("/etc/login.defs"), true)
+        .is_some_and(|defs| plain_prompt(&defs));
+    let host = get_uname().nodename;
+    let host = host.split('.').next().unwrap_or_default();
     let mut line = [0u8; 4096];
     loop {
-        print!("{hostname} login: ");
+        // During a package replacement login may temporarily be absent.
+        // Wait for a line instead of polling or accepting a name for later.
+        let ready = nix::unistd::access(LOGIN, nix::unistd::AccessFlags::X_OK).is_ok()
+            && std::path::Path::new(LOGIN).is_file();
+        if !ready {
+            println!("Login unavailable. Press Enter to retry.");
+        } else if plain || host.is_empty() || host.chars().any(char::is_control) {
+            print!("login: ");
+        } else {
+            print!("{host} login: ");
+        }
         io::stdout().flush()?;
         // One canonical read cannot prefetch the next line.
-        let n = nix::unistd::read(0, &mut line)?;
-        if n == 0 { return Ok(()); }
+        let n = match nix::unistd::read(0, &mut line) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => {
+                println!();
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !ready { continue; }
         let Some(name) = login_name(&line[..n]) else { continue };
         let mut cmd = login_command();
         session::configure_login(&mut cmd, name);
@@ -989,174 +1041,6 @@ impl Drop for Pty {
     }
 }
 
-/// Read and expand /etc/issue file (like getty does)
-///
-/// Expands the following escape sequences:
-/// - \d  Current date
-/// - \l  TTY name (e.g., tty2)
-/// - \m  Machine architecture
-/// - \n  Hostname (nodename)
-/// - \o  Domain name
-/// - \r  Kernel release
-/// - \S  Distribution name from os-release
-/// - \s  Kernel name (e.g., Linux)
-/// - \t  Current time
-/// - \v  Kernel version
-/// - \\  Literal backslash
-///
-/// Read the local, runtime and vendor banners in agetty order.
-pub fn read_issue(tty_name: &str) -> Option<String> {
-    let mut content = String::new();
-    for root in ["/etc", "/run", "/usr/lib"] {
-        append_banner(std::path::Path::new(root), &mut content);
-    }
-    (!content.is_empty()).then(|| expand_issue(&content, tty_name))
-}
-
-fn append_banner(root: &std::path::Path, content: &mut String) {
-    use std::os::unix::fs::MetadataExt;
-    let trusted = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
-    if !root.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) { return; }
-    let local = root == std::path::Path::new("/etc");
-    let mut append = |text: &str, controls: bool| {
-        if text.len() + content.len() > 65536 { return; }
-        content.extend(text.chars().filter(|c| controls || !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
-    };
-    // Only the traditional /etc/issue may supply terminal control sequences.
-    if let Some(base) = trusted_text(&root.join("issue"), local) {
-        append(&base, local);
-    } else if local {
-        // agetty skips /etc/issue.d when /etc/issue is missing.
-        return;
-    }
-    let dir = root.join("issue.d");
-    if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && trusted(&m)) {
-        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-            .filter(|f| f.path().extension().is_some_and(|e| e == "issue"))
-            .take(128).collect();
-        files.sort_by_cached_key(|f| {
-            let name = f.file_name();
-            let prefix = name.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
-            let number = std::str::from_utf8(&name.as_bytes()[..prefix]).ok()
-                .and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
-            (number, name)
-        });
-        for file in files {
-            if !file.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
-            if let Some(text) = trusted_text(&file.path(), false) { append(&text, false); }
-        }
-    }
-}
-
-// Read the display name as data. Never source shell code in the login service.
-fn pretty_name(release: &str) -> Option<&str> {
-    let value = release.lines().find_map(|line| line.strip_prefix("PRETTY_NAME="))?;
-    let value = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(value);
-    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
-}
-
-/// Expand /etc/issue escape sequences
-fn expand_issue(content: &str, tty_name: &str) -> String {
-    let mut result = String::with_capacity(content.len() * 2);
-    let mut chars = content.chars().peekable();
-
-    // Get system info (cached)
-    let uname = get_uname();
-    let hostname = uname.nodename.clone();
-    let machine = uname.machine.clone();
-    let release = uname.release.clone();
-    let sysname = uname.sysname.clone();
-    let version = uname.version.clone();
-
-    // Get domain name
-    let domainname = get_domainname().unwrap_or_default();
-    let mut distribution = None;
-
-    while let Some(c) = chars.next() {
-        if result.len() >= 65536 { break; }
-        if c == '\\' {
-            match chars.next() {
-                Some('d') => {
-                    // Current date
-                    let now = chrono::Local::now();
-                    result.push_str(&now.format("%a %b %d %Y").to_string());
-                }
-                Some('l') => {
-                    // TTY name
-                    result.push_str(tty_name);
-                }
-                Some('m') => {
-                    // Machine architecture
-                    result.push_str(&machine);
-                }
-                Some('n') => {
-                    // Hostname
-                    result.push_str(&hostname);
-                }
-                Some('o') => {
-                    // Domain name
-                    result.push_str(&domainname);
-                }
-                Some('r') => {
-                    // Kernel release
-                    result.push_str(&release);
-                }
-                Some('S') => {
-                    // Arch's issue file names the default os-release field explicitly.
-                    if chars.peek() == Some(&'{') {
-                        let field = "{PRETTY_NAME}";
-                        if !chars.clone().take(field.len()).eq(field.chars()) {
-                            result.push_str(r"\S");
-                            continue;
-                        }
-                        chars.by_ref().take(field.len()).for_each(drop);
-                    }
-                    let release = distribution.get_or_insert_with(|| {
-                        trusted_text(std::path::Path::new("/etc/os-release"), true)
-                            .or_else(|| trusted_text(std::path::Path::new("/usr/lib/os-release"), true))
-                            .unwrap_or_default()
-                    });
-                    result.push_str(pretty_name(release).unwrap_or(&sysname));
-                }
-                Some('s') => {
-                    // Kernel name
-                    result.push_str(&sysname);
-                }
-                Some('t') => {
-                    // Current time
-                    let now = chrono::Local::now();
-                    result.push_str(&now.format("%H:%M:%S").to_string());
-                }
-                Some('v') => {
-                    // Kernel version
-                    result.push_str(&version);
-                }
-                Some('\\') => {
-                    result.push('\\');
-                }
-                Some(other) => {
-                    // Unknown escape, keep as-is
-                    result.push('\\');
-                    result.push(other);
-                }
-                None => {
-                    result.push('\\');
-                }
-            }
-        } else {
-            // The banner bypasses the PTY's normal output newline conversion.
-            if c == '\n' && !result.ends_with('\r') {
-                result.push('\r');
-            }
-            result.push(c);
-        }
-    }
-
-    result
-}
-
 /// System info from uname()
 struct UnameInfo {
     sysname: String,
@@ -1198,19 +1082,6 @@ fn get_domainname() -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-
-    #[test]
-    fn issue_expands_distribution_name() {
-        assert_eq!(pretty_name("NAME=Fedora\nPRETTY_NAME=\"Fedora Linux 45\""), Some("Fedora Linux 45"));
-        assert_eq!(pretty_name("PRETTY_NAME='openSUSE Leap'"), Some("openSUSE Leap"));
-        assert_eq!(pretty_name("PRETTY_NAME=Linux"), Some("Linux"));
-        assert_eq!(pretty_name("PRETTY_NAME=\x1b[31m"), None);
-        assert_eq!(expand_issue("a\nb\r\n", "tty2"), "a\r\nb\r\n");
-        assert_ne!(expand_issue(r"\S", "tty2"), r"\S");
-        assert_eq!(expand_issue(r"\S{PRETTY_NAME}!", "tty2"), expand_issue(r"\S!", "tty2"));
-        assert_eq!(expand_issue(r"\S{ID}", "tty2"), r"\S{ID}");
-        assert_eq!(expand_issue(r"\\S", "tty2"), r"\S");
-    }
 
     #[test]
     fn credentials_require_complete_real_and_effective_ids() {

@@ -52,6 +52,8 @@ test "$(systemctl show -p ActiveState --value testvt@tty2)" = inactive""")
     original = prompt()
     wait_for("kernel input", lambda: "VT keyboard input enabled" in guest.shell(journal), 5)
     time.sleep(1)
+    guest.keys("x y ctrl+c")
+    assert prompt() == original
     guest.keys("t e s")
     time.sleep(9)
     guest.frame("prefix")

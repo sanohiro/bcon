@@ -13,6 +13,44 @@ from package_guest import authenticate
 from run import CACHE, ROOT, check_flip_timeouts, machine, wait_for
 
 
+def banner(guest):
+    """Compare literal and merged issue files on the same real VT."""
+    sh = guest.shell
+    sh(r"""set -e
+printf 'debian tty2\nLOCAL\nRUNTIME\nVENDOR\n' | sudo tee /etc/issue
+sudo systemctl daemon-reload
+sudo chvt 2
+sudo systemctl start bcon@tty2""")
+
+    def prompt():
+        return sh('pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt || true').strip()
+
+    wait_for("initial prompt", prompt, 10)
+    pid = prompt()
+    time.sleep(1)
+
+    def pixels(frame):
+        return frame.crop((0, 0, 440, 98)).tobytes()
+
+    expected = pixels(guest.frame("literal"))
+    assert len(set(expected)) > 2
+    sh(r"""set -e
+sudo mkdir -p /etc/issue.d /run/issue.d /usr/lib/issue.d
+sudo rm /etc/issue
+printf '%s\n' '\S{ID} \l' | sudo tee /run/issue
+echo HIDDEN | sudo tee /usr/lib/issue /usr/lib/issue.d/10-a.issue /usr/lib/issue.d/20-b.issue
+echo LOCAL | sudo tee /etc/issue.d/10-a.issue
+echo RUNTIME | sudo tee /run/issue.d/20-b.issue
+echo VENDOR | sudo tee /usr/lib/issue.d/30-c.issue
+echo MASKED | sudo tee /usr/lib/issue.d/05-mask.issue
+sudo ln -s /dev/null /etc/issue.d/05-mask.issue""")
+    guest.key("ctrl", "d")
+    wait_for("replacement prompt", lambda: prompt() not in ("", pid), 6)
+    time.sleep(1)
+    assert pixels(guest.frame("merged")) == expected
+    print("PASS issue priority, drop-ins, os-release and VT expansion", flush=True)
+
+
 def fallback(guest, password, case):
     sh = guest.shell
     oom = case == "oom"
@@ -878,7 +916,7 @@ exec 4>&-""")
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=[
-        "fallback", "missing-autovt", "masked-autovt", "provider-failure", "prompt-crash", "crash", "fedora", "oom",
+        "banner", "prompt", "fallback", "missing-autovt", "masked-autovt", "provider-failure", "prompt-crash", "crash", "fedora", "oom",
         "soak", "auth", "shared-auth", "getty", "direct", "direct-crash", "exec-crash", "logind", "limits", "gpu", "pointer",
         "routing", "tabs", "cursor",
     ])
@@ -896,7 +934,13 @@ def main():
     with machine(folder, base=base, bochs=args.case not in ("cursor", "fedora"), display=(1280, 800)) as guest:
         assert guest.qmp("query-kvm")["enabled"], "requires KVM"
         password, _ = install_console(guest, args.case in ("soak", "shared-auth"), "release")
-        if args.case in ("auth", "getty", "shared-auth"):
+        if args.case == "banner":
+            banner(guest)
+        elif args.case == "prompt":
+            guest.shell("sudo unshare --mount --uts --propagation private python3 -",
+                        Path(__file__).with_name("login_prompt.py").read_bytes())
+            print("PASS login availability, retry, plain and short hostname prompts", flush=True)
+        elif args.case in ("auth", "getty", "shared-auth"):
             authenticate_cases(guest, ("getty" if args.case == "getty" else "bcon") + "@tty2")
         elif args.case in ("direct", "direct-crash", "exec-crash", "logind", "limits", "gpu", "cursor"):
             if fault:
