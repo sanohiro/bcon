@@ -1440,8 +1440,9 @@ pub struct Grid {
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
-    /// Scrolling within margins does not advance the history counter.
-    pub(crate) region_scrolled: bool,
+    /// Rows scrolled outside history since the last draw. A single region
+    /// scroll dirties the entire region even when just one row moved.
+    pub(crate) region_scrolled: usize,
     /// Cursor appearance
     pub cursor: CursorAppearance,
     /// Shell integration
@@ -1584,7 +1585,7 @@ impl Grid {
             frame_complete: false,
             sync_pending: false,
             output_changed: true,
-            region_scrolled: false,
+            region_scrolled: 0,
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),
@@ -1812,6 +1813,14 @@ impl Grid {
         self.cells.iter().any(Row::has_color_symbols)
     }
 
+    // Use accumulated damage here. A final short PTY read may no longer
+    // contain the scroll that invalidated most of the pane before a flip.
+    pub(crate) fn large_region_update(&self) -> bool {
+        self.region_scrolled >= self.rows
+            && (self.scroll_top != 0 || self.scroll_bottom + 1 != self.rows)
+            && self.dirty_row_indices().nth(self.rows * 3 / 4).is_some()
+    }
+
     /// Conservatively count styled and expanded rows as occupied.
     pub fn is_sparse_screen(&self) -> bool {
         let mut occupied = 0;
@@ -1839,6 +1848,7 @@ impl Grid {
     /// Clear all dirty flags (call after rendering)
     #[inline]
     pub fn clear_dirty(&mut self) {
+        self.region_scrolled = 0;
         self.pending_scroll = None;
         self.text_dirty = false;
         self.all_dirty = false;
@@ -3126,7 +3136,7 @@ impl Grid {
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
         if !to_scrollback {
-            self.region_scrolled |= n != 0;
+            self.region_scrolled = self.region_scrolled.saturating_add(n);
             self.discard_moved_output(top, bottom);
         }
         let first = if to_scrollback { self.rows } else { top };
@@ -5935,6 +5945,26 @@ mod tests {
     }
 
     #[test]
+    fn large_region_damage_survives_the_next_read_but_not_a_draw() {
+        let mut grid = Grid::new(80, 24);
+        assert!(!grid.large_region_update());
+        grid.clear_dirty();
+        grid.set_scroll_region(7, 24);
+        grid.scroll_up(18);
+        grid.scroll_up(6);
+        assert!(!grid.large_region_update());
+        grid.clear_dirty();
+        grid.set_scroll_region(2, 24);
+        grid.scroll_up(23);
+        assert!(!grid.large_region_update());
+        grid.scroll_up(1);
+        assert!(grid.large_region_update());
+        grid.clear_dirty();
+        assert!(!grid.large_region_update());
+        assert_eq!(grid.region_scrolled, 0);
+    }
+
+    #[test]
     fn scrolling_inside_margins_leaves_history_and_header_intact() {
         let mut grid = Grid::new(10, 4);
         grid.put_char('H');
@@ -5942,15 +5972,15 @@ mod tests {
         grid.cursor_row = 3;
         grid.put_char('X');
         grid.linefeed();
-        assert!(grid.region_scrolled);
+        assert_eq!(grid.region_scrolled, 1);
         assert_eq!(grid.scrollback_total(), 0);
         assert_eq!(grid.cell(0, 0).ch(), 'H');
         assert_eq!(grid.cell(2, 0).ch(), 'X');
 
-        grid.region_scrolled = false;
+        grid.region_scrolled = 0;
         grid.set_scroll_region(1, 4);
         grid.scroll_up(1);
-        assert!(!grid.region_scrolled);
+        assert_eq!(grid.region_scrolled, 0);
         assert_eq!(grid.scrollback_total(), 1);
     }
 

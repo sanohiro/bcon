@@ -6,6 +6,80 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 20, 2026 direct rendering below a fixed header
+
+A program can replace nearly every row without adding anything to
+scrollback. Count the rows scrolled outside history since the last
+draw. A partial scrolling region qualifies for a direct redraw once
+a screenful has scrolled and more than three quarters of the rows are
+dirty. The existing single-pane and content checks still apply.
+A margin change that only moves the cursor can also stay direct.
+A screenful in one PTY pass allows up to 1 ms for trailing writes,
+within the existing frame deadline. Isolated region edits stay immediate.
+
+We compared `fda977e` and this change on x86-64 KVM at 1024×768 with
+llvmpipe. Each build ran `compare --term bcon --only regionburst latency`
+with `BCON_LATENCY=1` on three fresh overlays. We also ran foot and
+Alacritty under Weston. The first column of times takes the median
+of the three first bursts. The second pools all 33 bursts. Each burst
+measures a key through the visible completion marker for 10,000 lines.
+The fixture checks the header and the body.
+
+| Terminal | First burst ms | All bursts ms | Worst ms |
+| --- | ---: | ---: | ---: |
+| bcon `fda977e` | 115.40 | 24.43 | 125.67 |
+| bcon direct | 18.15 | 17.68 | 23.60 |
+| foot | 30.62 | 24.49 | 30.84 |
+| Alacritty | 42.16 | 41.54 | 42.77 |
+
+The bcon logs showed one intermediate framebuffer allocation per guest
+before the change and none afterwards in this test. All three new
+first bursts finished in 17.12–18.29 ms. Some first-use costs remain.
+On the third key after the scrolling test, the old build took 17–19 ms
+and the new build took 28–30 ms. The same spike occurred on both builds
+when typing started on a fresh terminal. Replacing clipped clears with
+solid text rectangles moved the cost into loaded input. Extending that
+experiment to partial framebuffer updates raised the loaded key median
+to 19.23 ms over two runs. We dropped both experiments.
+
+| Terminal | Key ms | Loaded key ms | Loaded click ms | ASCII ms | Japanese ms | Launch ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bcon `fda977e` | 12.03 / 12.99 | 13.51 / 19.25 | 13.48 / 14.22 | 17.74 | 17.97 | 486.51 | 121.14 |
+| bcon direct | 12.02 / 12.67 | 13.49 / 19.18 | 13.46 / 14.02 | 17.68 | 17.75 | 476.50 | 121.36 |
+| foot | 17.61 / 18.80 | 19.41 / 24.47 | 19.60 / 25.65 | 24.52 | 40.86 | 237.36 | 12.62 |
+| Alacritty | 18.25 / 19.10 | 20.65 / 33.09 | 20.70 / 33.32 | 42.07 | 36.72 | 327.45 | 129.82 |
+
+We ran `compare --term bcon --bench --repeat 3` separately without
+tracing. Desktop clients ran the same input, scroll, listing and burst
+cases in three fresh guests each, omitting the intervening sync, buffered
+and sustained output tests. Launch measures time to a visible marker.
+Weston was already running and its memory is excluded. Input
+columns show median / p95 across 300 events per case.
+Other columns show medians. QMP capture includes polling delay and
+cannot measure physical scanout. Alacritty displayed separate letters
+for the flag in the emoji fixture on all three runs. We omit emoji
+timings from this comparison.
+
+Loaded key p99 rose from 19.66 to 21.01 ms and the slowest first loaded
+key rose from 19.89 to 25.70 ms. Both builds showed all 120 scroll
+markers on each run and matched a full redraw. Median idle RSS went
+from 121.14 to 121.36 MiB and RSS after mixed output from 170.05 to
+170.70 MiB. Release size grew by 1,120 bytes.
+
+A separate startup test alternated binaries for eight pairs per cache
+state with no delay before the first input. Cold launch medians were
+455.31 and 451.46 ms, warm launch medians 106.23 and 103.04 ms.
+First echo took 14.63–14.94 ms across these groups. The small differences
+do not establish a startup improvement.
+
+Three additional virgl guests per build ran the fixed-header test,
+then input and scrolling. Fixed-header median improved from 42.83
+to 26.68 ms. Loaded click median fell from 30.49 to 29.45 ms while
+p99 rose from 55.63 to 60.23 ms and the maximum from 64.08 to
+111.97 ms. Both builds captured 115–116 of 120 scroll markers per
+guest and matched the final redraw. These virtual GPU runs do not
+establish physical display latency.
+
 ## December 20, 2026 scroll bursts
 
 The first comparison used v1.10.0 (`94b5077`), the integrated tree
