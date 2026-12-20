@@ -258,12 +258,13 @@
 - [x] [PR 前レビュー](performance.md#pre-merge-review)で、送信側が古い共有メモリを別名に移したときに次のフレームを削除する問題を修正。再現テストと QEMU の転送復帰試験で確認。
 - [ ] 共有メモリの照合を追加した後の通常版 mpv の速度と映像欠落を再測定。同一 inode の再利用や、照合から削除までの間の置き換えは引き続き区別できない。
 - [x] [ASCII の連続区間の判定を AVX2 化](performance.md#printable-ascii-scanning)。64 バイト以上を対象とし、80 バイトの走査は5.89→3.53 ns。1万行の表示時間は17.52→17.44 msとほぼ同じ。AVX2、NEON、汎用経路を共通テストで確認。
+  - [Parallels 上の AArch64 で同じ8種類の入力を計測](performance.md#printable-ascii-prefixes)。v1.10.0 と比べて、80 バイトの走査は4.19→3.57 ns、4,096 バイトは109.00→109.23 ns。先頭から1、8バイトの位置で止まる場合は NEON を無効にした方が速かった。
 - [x] [AArch64 の NEON 経路を Parallels で実行検証](performance.md#aarch64-neon)。224件成功、失敗0件、12件除外。日本語・英数字、Kitty の RGB 画像、mpv の動画再生とシェルへの復帰を確認。
 
 - [ ] 同じゲスト条件でデバイス初期化とフォント探索の所要時間を反復測定する。Kitty 画像送信中のキー応答の p95 は、14.49→18.82ms と18.82→14.24ms で順番を逆にすると差が反転した。試行数を増やしてばらつきの要因を調べる。
   - 2026-12-19 に[機器ごとの初期化とフォント探索](performance.md#tablet-and-keyboard-timing)を再計測。USB タブレットのオープンは中央値55.70 ms、virtio は0.57 ms。機器の列挙とキーマップの準備を並行化し、通常起動で初回表示は112.08 msから110.45 msになった。
   - [USB 入力機器の列挙と初回描画の並行処理](performance.md#first-draw-during-input-enumeration)を実装。llvmpipe で USB タブレットのオープンに約56 msかかる間に文字描画の準備を進める。計測有効時の初回表示は110.46→104.85 ms、通常起動は107.06→105.63 ms。通常起動時の常駐メモリは中央値で66 KiB増えた。
-  - [AVX2 と NEON で非圧縮 RGB を直接 RGBA に復号](performance.md#direct-rgb-decoding-with-avx2-and-neon)。x86-64 ゲストで復号と色変換は150→63 µs、300回の入力の p95 は18.35→18.69 ms。NEON は QEMU 上で共通の復号テストに合格。ARM 実機での動作確認と性能測定は未実施。
+  - [AVX2 と NEON で非圧縮 RGB を直接 RGBA に復号](performance.md#direct-rgb-decoding-with-avx2-and-neon)。x86-64 ゲストで復号と色変換は150→63 µs、300回の入力の p95 は18.35→18.69 ms。NEON は QEMU と Parallels 上で共通の復号テストに合格。[Apple M1 上の単体計測](performance.md#kitty-rgb-decoding)では、640×360 の画像1枚の復号と色変換が v1.10.0 の126.04 µs から80.88 µs に短縮（35.8%減）。描画と表示は計測対象外。
   - [Kitty 転送中の入力と処理バイト数](performance.md#bytes-processed-during-kitty-input)を各条件300回計測。640×360 の単色 RGB で p95 は18.90 ms、同じ画像を送信側で事前に zlib 圧縮すると13.98 ms。通常の非圧縮転送では読み取り方法を3通り試したが p95 は改善せず、引き続き課題。
   - [2026-12-19 の試行順と転送頻度の比較](performance.md#input-percentiles-during-image-transfers)。各順序で300回分のキー入力を集計し、Kitty の p95 は18.41 msと18.28 ms、Sixel は13.38 msと13.36 ms。毎秒の転送枚数を入れ替えても差が残った。次は転送量とフレームごとの待ち時間を分けて調べる。
   - [同条件の2組](performance.md#repeated-short-runs)で Kitty 転送中のキー入力の p95 は18.40msと13.83ms。Sixel でも遅い試行があり、引き続き検証する。
