@@ -3340,6 +3340,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
+        } else if egl_context.context_lost() {
+            pointer.cancel(tab_mgr.active_terminal());
+            // Input already queued behind a blocked key bypasses input_since.
+            // Do not restart an interrupted drag after rebuilding the display.
+            pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Mouse(_)));
+            if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
+        }
+        // A blocked display must not block PTY writers. Drain output and
+        // service VT events between attempts without shortening the backoff.
+        let display_wait = if !restore.master {
+            Some(next_master_retry)
+        } else if egl_context.context_lost() {
+            recovery_at.filter(|at| *at > Instant::now())
+        } else {
+            None
+        };
+        if let Some(mut until) = display_wait {
             tab_mgr.update_visibility(false);
             tab_mgr.process_all_pty(false, glyph_atlas.ascent.round() as u32);
             idle_fds.clear();
@@ -3351,7 +3368,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(anchor) = &login_anchor { idle_fds.push(read_pollfd(anchor.output_fd())); }
             poll_terminals(&mut idle_fds, &tab_mgr, false);
             let now = Instant::now();
-            let mut until = next_master_retry;
             for pane in tab_mgr.tabs.iter().flat_map(|t| t.panes.values()) {
                 if let Some(at) = pane.terminal.file_wait(&mut idle_fds, now) {
                     until = until.min(at);
@@ -3361,29 +3377,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             wait_for_activity(&mut idle_fds, until);
             if drm::shutdown_requested() {
-                info!("Shutdown signal received while VT inactive, exiting...");
+                info!("Shutdown signal received while display unavailable, exiting...");
                 break;
             }
             continue;
         }
         if egl_context.context_lost() {
-            pointer.cancel(tab_mgr.active_terminal());
-            // Input already queued behind a blocked key bypasses input_since.
-            // Do not restart an interrupted drag after rebuilding the display.
-            pending_input.retain(|event| !matches!(event, input::evdev::InputEvent::Mouse(_)));
-            if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
-            // Do not spin if a driver accepts a new context but loses it
-            // again on its first swap. Keep dispatching VT and stop events.
-            if let Some(at) = recovery_at.filter(|at| *at > Instant::now()) {
-                idle_fds.clear();
-                if let Some(vt) = &vt_switcher { idle_fds.push(read_pollfd(vt.as_raw_fd())); }
-                #[cfg(all(target_os = "linux", feature = "seatd"))]
-                if let Some(seat) = &seat_session {
-                    if let Ok(fd) = seat.borrow_mut().get_fd() { idle_fds.push(read_pollfd(fd)); }
-                }
-                wait_for_activity(&mut idle_fds, at);
-                continue;
-            }
             let rebuilt = egl_context.rebuild(|egl| {
                 let fresh = gpu::GlRenderer::new(egl)?;
                 fresh.set_viewport(0, 0, display_config.width as i32, display_config.height as i32);
@@ -3401,8 +3400,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         warn!("EGL recovery failed, keeping sessions active: {e:#}");
                         last_present_warning = Some(now);
                     }
-                    tab_mgr.update_visibility(false);
-                    tab_mgr.process_all_pty(false, glyph_atlas.ascent.round() as u32);
                     continue;
                 }
             };
