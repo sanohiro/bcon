@@ -2752,7 +2752,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Set when input will likely be echoed: render once the echo is in, or
     // at this deadline, rather than present a frame without it first.
     let mut echo_wait_until: Option<Instant> = None;
-    let mut scroll_batch_until: Option<Instant> = None;
+    let mut scroll_batch: Option<(Instant, u8)> = None;
     let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
@@ -5865,7 +5865,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         {
             tab_mgr.active_terminal_mut().grid.defer_sync_redraw();
             needs_redraw = false;
-            scroll_batch_until = None;
+            scroll_batch = None;
         }
         let focused = tab_mgr.active_terminal_mut();
         let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
@@ -5881,26 +5881,33 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut scroll_poll = None;
         let mut prefetch_scroll = false;
         if visible_changed && (!had_input || (cursor_only && hw_cursor.is_some()))
-            && !awaiting_echo && scrolled > 0
+            && !awaiting_echo && (scrolled > 0 || focused.grid.region_scrolled)
             && !focused.grid.frame_complete && !focused.is_synchronized_update()
             && focused.grid.image_placements.is_empty()
         {
-            let burst = scrolled >= 3 || scroll_batch_until.is_some();
+            // Partial regions often contain interactive UI. Only group their
+            // writes while more output is ready, with no extra wait at the end.
+            let burst = scrolled >= 3 || (scrolled > 0 && scroll_batch.is_some());
             let queued = focused.has_buffered_output()
                 || terminal::pty::fd_has_unread_bytes(focused.output_fd());
-            prefetch_scroll = tab_mgr.active_tab().pane_count() == 1;
+            prefetch_scroll = (scrolled > 0 || queued) && tab_mgr.active_tab().pane_count() == 1;
             if (queued || burst) && prefetch_scroll {
                 tab_mgr.active_terminal_mut().start_scroll_reader();
                 let now = Instant::now();
-                let until = *scroll_batch_until.get_or_insert_with(|| {
+                let (until, backlog) = scroll_batch.get_or_insert_with(|| {
                     let hz = display_config.mode.vrefresh().max(1) as u64;
-                    now + Duration::from_micros((1_000_000 / hz).min(12_000))
+                    (now + Duration::from_micros((1_000_000 / hz).min(12_000)), 0)
                 });
-                if now < until {
-                    scroll_poll = Some(if queued { now } else {
-                        // Allow the next buffered write to join a scrolling burst.
-                        // The fixed deadline above still bounds the entire batch.
-                        until.min(now + Duration::from_millis(2))
+                if now < *until {
+                    scroll_poll = Some(if queued {
+                        *backlog = backlog.saturating_add(1);
+                        now
+                    } else {
+                        // Allow spaced buffered writes to join the batch. Once
+                        // four PTY passes have left more data waiting, favor
+                        // presenting the tail of the continuous stream sooner.
+                        let grace = if *backlog >= 4 { 1 } else { 2 };
+                        (*until).min(now + Duration::from_millis(grace))
                     });
                 }
             }
@@ -6011,7 +6018,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A full PTY can stall the writer while the driver is busy. Drain
         // between rendering stages without changing this frame's grid.
         if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
-        scroll_batch_until = None;
+        scroll_batch = None;
         needs_redraw = false;
         startup.mark("frame_start");
         latency::frame_start();

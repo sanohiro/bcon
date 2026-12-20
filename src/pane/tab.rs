@@ -597,6 +597,7 @@ impl TabManager {
             }
             pane.terminal.grid.cell_baseline = baseline;
             pane.terminal.grid.output_changed = false;
+            pane.terminal.grid.region_scrolled = false;
             // Large images arrive as hundreds of short chunks. Keep draining
             // until the deadline, checking for synchronized updates after
             // every quantum. A queued peer still gets its turn below.

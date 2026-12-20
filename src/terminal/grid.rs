@@ -1440,6 +1440,8 @@ pub struct Grid {
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
+    /// Scrolling within margins does not advance the history counter.
+    pub(crate) region_scrolled: bool,
     /// Cursor appearance
     pub cursor: CursorAppearance,
     /// Shell integration
@@ -1582,6 +1584,7 @@ impl Grid {
             frame_complete: false,
             sync_pending: false,
             output_changed: true,
+            region_scrolled: false,
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),
@@ -3122,7 +3125,10 @@ impl Grid {
 
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
-        if !to_scrollback { self.discard_moved_output(top, bottom); }
+        if !to_scrollback {
+            self.region_scrolled |= n != 0;
+            self.discard_moved_output(top, bottom);
+        }
         let first = if to_scrollback { self.rows } else { top };
         self.note_edit(first);
         if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
@@ -5926,6 +5932,26 @@ mod tests {
         assert_eq!(grid.scrollback_total(), 6);
         assert!(grid.scrollback_wrapped.is_empty());
         assert!(grid.screen_row(0).iter().all(|c| c.bg == Color::Indexed(3)));
+    }
+
+    #[test]
+    fn scrolling_inside_margins_leaves_history_and_header_intact() {
+        let mut grid = Grid::new(10, 4);
+        grid.put_char('H');
+        grid.set_scroll_region(2, 4);
+        grid.cursor_row = 3;
+        grid.put_char('X');
+        grid.linefeed();
+        assert!(grid.region_scrolled);
+        assert_eq!(grid.scrollback_total(), 0);
+        assert_eq!(grid.cell(0, 0).ch(), 'H');
+        assert_eq!(grid.cell(2, 0).ch(), 'X');
+
+        grid.region_scrolled = false;
+        grid.set_scroll_region(1, 4);
+        grid.scroll_up(1);
+        assert!(!grid.region_scrolled);
+        assert_eq!(grid.scrollback_total(), 1);
     }
 
     #[test]

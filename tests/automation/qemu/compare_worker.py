@@ -460,14 +460,18 @@ def workload(name):
         return round(
             100 * (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - start), 2
         )
-    if name in ("burst", "cjkburst", "emojiburst"):
+    if name in ("burst", "cjkburst", "emojiburst", "regionburst"):
         # The marker is the final write, with no intervening cursor query.
         with raw():
+            if name == "regionburst":
+                display("\033[2;r\033[1;26HHEADER")
             Path(f"{name}.ready").touch()
             for i in range(11):
                 if os.read(0, 1) != b"x":
                     raise ValueError("unexpected burst input")
-                if name == "burst":
+                if name == "regionburst":
+                    display("\033[999;1H")
+                if name in ("burst", "regionburst"):
                     write_burst()
                 else:
                     batch = (MIXED[name.removesuffix("burst")] + "\r\n") * 100
@@ -476,6 +480,8 @@ def workload(name):
                 color = "17;153;221" if i % 2 == 0 else "237;91;63"
                 display(f"\033[H\033[48;2;{color}m" + " " * 22 + "\033[0m")
             os.read(0, 1)
+            if name == "regionburst":
+                display("\033[r")
         return
     if name in ("listing", "syncls", "buffered", "bdir"):
         directory = Path("files")
