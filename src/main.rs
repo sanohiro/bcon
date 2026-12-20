@@ -1211,6 +1211,66 @@ bindings! {
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
 
+impl Bindings {
+    /// Direction chosen at the swap prompt. Arrows always work. The pane
+    /// navigation keys work too, with or without their modifiers, so a
+    /// preset keeps one set of direction keys.
+    fn swap_choice(&self, key: &input::evdev::RawKeyEvent) -> Option<pane::NavDirection> {
+        use pane::NavDirection::*;
+        use xkbcommon::xkb::keysyms;
+        match key.keysym {
+            keysyms::KEY_Left => return Some(Left),
+            keysyms::KEY_Right => return Some(Right),
+            keysyms::KEY_Up => return Some(Up),
+            keysyms::KEY_Down => return Some(Down),
+            _ => {}
+        }
+        let panes = [(Left, &self.pane_left), (Right, &self.pane_right),
+                     (Up, &self.pane_up), (Down, &self.pane_down)];
+        panes.iter().find(|(_, keys)| key.matches_binding(keys))
+            .or_else(|| panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym)))
+            .map(|(direction, _)| *direction)
+    }
+}
+
+#[test]
+fn swap_prompt_accepts_arrows_and_pane_navigation_keys() {
+    use pane::NavDirection::*;
+    use xkbcommon::xkb::keysyms;
+    let key = |keycode, keysym, held| input::evdev::RawKeyEvent {
+        alternate: None, keypad: None, num_lock: false, mods_super: false,
+        repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
+        keysym, xkb_state: 0, utf8: "".into(), is_press: true,
+        mods_ctrl: held, mods_shift: held, mods_alt: false,
+    };
+    let arrows = [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
+                  (103, keysyms::KEY_Up, Up), (108, keysyms::KEY_Down, Down)];
+    let letters = [(35, keysyms::KEY_h, Left), (38, keysyms::KEY_l, Right),
+                   (37, keysyms::KEY_k, Up), (36, keysyms::KEY_j, Down)];
+    for held in [false, true] {
+        for keys in [config::KeybindConfig::default(), config::KeybindConfig::vim_preset(),
+                     config::KeybindConfig::emacs_preset()] {
+            let bindings = Bindings::new(&keys);
+            for (code, sym, direction) in arrows {
+                assert!(bindings.swap_choice(&key(code, sym, held)) == Some(direction));
+            }
+        }
+        let vim = Bindings::new(&config::KeybindConfig::vim_preset());
+        let default = Bindings::new(&config::KeybindConfig::default());
+        for (code, sym, direction) in letters {
+            assert!(vim.swap_choice(&key(code, sym, held)) == Some(direction));
+            assert!(default.swap_choice(&key(code, sym, held)).is_none());
+        }
+    }
+    // An exact chord wins when two directions share a key.
+    let mut keys = config::KeybindConfig::default();
+    keys.pane_left = vec!["ctrl+a".into()];
+    keys.pane_right = vec!["ctrl+shift+a".into()];
+    let bindings = Bindings::new(&keys);
+    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, true)) == Some(Right));
+    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, false)) == Some(Left));
+}
+
 #[test]
 fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
     for mut keys in [
@@ -4109,14 +4169,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw = true;
                         if let InputEvent::Key(k) = &event {
                             if k.action == input::KeyAction::Press && !k.mods_alt && !k.mods_super && Instant::now() < deadline {
-                                swap_direction = match k.keysym {
-                                    keysyms::KEY_Escape => { evdev_kb.cancel_repeat(); continue; }
-                                    keysyms::KEY_Left => Some(pane::NavDirection::Left),
-                                    keysyms::KEY_Right => Some(pane::NavDirection::Right),
-                                    keysyms::KEY_Up => Some(pane::NavDirection::Up),
-                                    keysyms::KEY_Down => Some(pane::NavDirection::Down),
-                                    _ => None,
-                                };
+                                if k.keysym == keysyms::KEY_Escape {
+                                    evdev_kb.cancel_repeat();
+                                    continue;
+                                }
+                                swap_direction = bindings.swap_choice(k);
                             }
                         }
                     }

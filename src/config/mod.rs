@@ -1690,6 +1690,15 @@ impl ParsedKeybinds {
             .iter()
             .any(|kb| kb.matches(ctrl, shift, alt, keycode, keysym))
     }
+
+    /// Check the key alone, whichever modifiers the binding names.
+    pub fn matches_key(&self, keycode: u32, keysym: u32) -> bool {
+        self.bindings.iter().any(|kb| match kb.target() {
+            Some(KeyTarget::Code(code)) => keycode == code,
+            Some(KeyTarget::Sym(sym)) => keysym == sym,
+            None => false,
+        })
+    }
 }
 
 /// Parse keybind string
