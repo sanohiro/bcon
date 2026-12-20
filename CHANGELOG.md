@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Leave the launching shell's terminal settings untouched when libseat and evdev handle input, even if bcon is killed.
+- Let systemd recover from repeated rapid login child failures while keeping normal logouts in the same process.
+- Keep draining terminal output between EGL recovery attempts so applications can continue writing while the display is unavailable.
+
 - Start the console after systemd's VT setup and recover through getty when the automatic VT provider is missing. Respect masked providers.
 - Retry system XKB settings when a configured keyboard layout fails to compile.
 - Retry the first busy frame after one refresh interval when available, keeping the longer backoff for repeated failures.

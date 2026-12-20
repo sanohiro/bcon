@@ -46,7 +46,18 @@ sleep 2
 sudo systemctl stop bcon@tty2
 test "$(systemctl is-active getty@tty2)" = inactive
 sudo systemctl reset-failed bcon@tty2 2>/dev/null || true""")
-    if case in ("crash", "fedora"):
+    if case == "prompt-crash":
+        sh("sudo systemctl start bcon@tty2")
+        # Repeated failures in the login child must reach the same start
+        # limit as a broken renderer. Do not kill the service itself.
+        sh("""set -e
+sudo timeout 65 bash -c '
+for i in {1..15}; do
+    until pid=$(pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt); do sleep .1; done
+    kill -KILL "$pid"
+    sleep .2
+done'""")
+    elif case in ("crash", "fedora"):
         sh("sudo systemctl start bcon@tty2")
         seen = set()
         def ready():
@@ -88,6 +99,9 @@ sudo systemctl start bcon@tty2""", f"[Service]\n{failure}\n".encode())
         return
     wait_for("getty fallback", lambda: sh("systemctl is-active getty@tty2 || true").strip() == "active")
     sh("systemctl is-failed --quiet bcon@tty2")
+    if case == "prompt-crash":
+        log = sh("sudo journalctl -b -u bcon@tty2 --no-pager")
+        assert log.count("Login child failed five times") == 3
     if case == "provider-failure":
         sh("systemctl is-failed --quiet testvt@tty2")
     if oom:
@@ -285,7 +299,7 @@ def check_drag_recovery(guest):
 
 def rootless(guest, password, case):
     sh = guest.shell
-    if case == "direct":
+    if case in ("direct", "direct-crash"):
         sh("touch direct")
     sh(r"""set -e
 cat >.bash_profile <<'EOF'
@@ -293,7 +307,9 @@ cat >.bash_profile <<'EOF'
 if [[ $(tty) == /dev/tty2 ]]; then
     export SHELL=/bin/bash RUST_LOG=info
     if [[ -e direct ]]; then
+        stty -g >tty-before
         /usr/local/bin/bcon 2>bcon.log
+        stty -g >tty-after
         echo $$ >returned
         read -r line
         echo "$line" >parent-input
@@ -347,6 +363,10 @@ sudo chvt 2""")
         guest.key("b")
         wait_for("failed recreate", lambda: "delaying test context" in sh("tail bcon.log"), 8)
         guest.key("x")  # A blind keystroke must not reach the shell.
+        # More than a PTY queue and several parser budgets. The writer
+        # must finish while EGL is still unavailable. NUL preserves pixels.
+        sh(f'timeout 5 dd if=/dev/zero bs=64K count=16 status=none '
+           f'of=/dev/$(ps -p {int(shell)} -o tty=)')
         sh("rm block")
         wait_for("EGL recovery", lambda: "Restored EGL context" in sh("tail -50 bcon.log"), 8)
         guest.expect("repainted", lambda im: im.tobytes() == before.tobytes())
@@ -375,10 +395,12 @@ sudo chvt 2""")
         guest.pointer(300, 250)
         guest.expect("pointer-return", lambda im: im.tobytes() == original.tobytes())
         assert sh(f"pgrep -P {pid} -x bash") == shell
-    elif case == "direct":
+    elif case in ("direct", "direct-crash"):
         parent = sh(f"ps -p {pid} -o ppid=").strip()
-        sh(f"kill -TERM {pid}")
+        signal = "TERM" if case == "direct" else "KILL"
+        sh(f"kill -{signal} {pid}")
         wait_for("original shell", lambda: sh("cat returned 2>/dev/null || true").strip() == parent, 10)
+        sh("cmp tty-before tty-after")
         guest.keys("o k ret")
         wait_for("shell input", lambda: sh("cat parent-input 2>/dev/null || true").strip() == "ok", 5)
     elif case in ("logind", "exec-crash"):
@@ -856,8 +878,8 @@ exec 4>&-""")
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=[
-        "fallback", "missing-autovt", "masked-autovt", "provider-failure", "crash", "fedora", "oom",
-        "soak", "auth", "shared-auth", "getty", "direct", "exec-crash", "logind", "limits", "gpu", "pointer",
+        "fallback", "missing-autovt", "masked-autovt", "provider-failure", "prompt-crash", "crash", "fedora", "oom",
+        "soak", "auth", "shared-auth", "getty", "direct", "direct-crash", "exec-crash", "logind", "limits", "gpu", "pointer",
         "routing", "tabs", "cursor",
     ])
     parser.add_argument("--cycles", type=int, default=3)
@@ -876,7 +898,7 @@ def main():
         password, _ = install_console(guest, args.case in ("soak", "shared-auth"), "release")
         if args.case in ("auth", "getty", "shared-auth"):
             authenticate_cases(guest, ("getty" if args.case == "getty" else "bcon") + "@tty2")
-        elif args.case in ("direct", "exec-crash", "logind", "limits", "gpu", "cursor"):
+        elif args.case in ("direct", "direct-crash", "exec-crash", "logind", "limits", "gpu", "cursor"):
             if fault:
                 guest.shell("sudo install -m755 /dev/stdin /usr/local/bin/bcon", fault)
             rootless(guest, password, args.case)
