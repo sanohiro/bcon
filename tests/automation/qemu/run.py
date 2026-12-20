@@ -1198,6 +1198,16 @@ class Guest:
             self.expect("kitty-virtual", lambda im: image_bars(im, "kitty", kitty_size=(60, 40)))
             self.key("ret")
             red, green = (255, 0, 0), (0, 255, 0)
+            def anchored(im, row):
+                y = 8 + row * 20
+                return (im.crop((8, y, 68, y + 40)).getcolors(1) == [(2400, red)]
+                        and self.font.find(im, "anchor", [row]))
+
+            self.expect("kitty-stay", lambda im: anchored(im, 3))
+            self.key("ret")
+            self.expect("kitty-stay-scrolled", lambda im: anchored(im, 1)
+                        and im.crop((8, 68, 68, 108)).getbbox() is None)
+            self.key("ret")
             self.expect("kitty-base", lambda im: im.crop((8, 8, 68, 48)).getcolors(1) == [(2400, red)])
             self.key("ret")
             expected_patch = Image.new("RGB", (60, 40), red)

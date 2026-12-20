@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from console_sleep import content
 from pixels import check
 from rotation import compare_pixels
 
@@ -22,6 +23,31 @@ class PixelTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "unicode"):
                 compare_pixels("unicode", diff.copy(), 180)
             diff.putpixel(point, (0, 0, 0))
+
+    def test_rotation_rounding_excludes_spaces_and_adjacent_text(self):
+        for name, x, y in [("unicode", 38, 28), ("unicode", 68, 28),
+                           ("wide-cursor", 8, 68), ("wide-cursor-restored", 8, 68)]:
+            diff = Image.new("RGB", (120, 100))
+            diff.putpixel((x, y), (1, 1, 1))
+            compare_pixels(name, diff.copy(), 90)
+            for point, value in [((x, y), 2), ((x + 20, y), 1), ((x, y - 1), 1)]:
+                damaged = diff.copy()
+                damaged.putpixel(point, (0, value, 0))
+                with self.assertRaises(AssertionError):
+                    compare_pixels(name, damaged, 90)
+
+    def test_resume_accepts_only_an_intact_crosshair(self):
+        frame = Image.new("RGB", (40, 40), (20, 170, 80))
+        expected = content(frame)
+        frame.paste("black", (14, 18, 27, 23))
+        frame.paste("black", (18, 14, 23, 27))
+        frame.paste("white", (15, 19, 26, 22))
+        frame.paste("white", (19, 15, 22, 26))
+        self.assertEqual(content(frame.copy()), expected)
+        for point in [(14, 14), (14, 20), (20, 20), (27, 20)]:
+            damaged = frame.copy()
+            damaged.putpixel(point, (0, 1, 0))
+            self.assertNotEqual(content(damaged), expected)
 
     def test_candidate_text_has_no_rounding_allowance(self):
         diff = Image.new("RGB", (1024, 768))

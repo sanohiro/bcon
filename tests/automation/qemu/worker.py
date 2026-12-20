@@ -499,6 +499,13 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[0m\033[8;1H")
         input()
         display("\033_Ga=d,d=I,i=42,q=2;\033\\")
+        # C=1 keeps the cursor next to the label. Both move with the text.
+        display("\033[2J\033[4;1H\033_Ga=T,i=43,C=1,c=6,r=2,f=24,s=1,v=1,q=2;/wAA\033\\"
+                "\033[8Canchor\033[8;1H")
+        input()
+        display("\033[2S")
+        input()
+        display("\033_Ga=d,d=I,i=43,q=2;\033\\")
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=44,f=24,s=60,v=40,q=2;"
                 + base64.b64encode(b"\xff\0\0" * 2400).decode() + "\033\\")
         input()
