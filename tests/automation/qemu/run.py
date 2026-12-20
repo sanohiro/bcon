@@ -561,11 +561,18 @@ class Guest:
             for button in ("right", "wheel-up"):
                 self.pointer(103, 98, button)
                 self.pointer(103, 98, button, False)
+            for key, label in [("u", "utfmouse"), ("v", "decimal")]:
+                self.key(key)
+                self.words(label, label)
+                self.pointer(963, 98, "right")
+                self.pointer(963, 98, "right", False)
+            self.keys("kp_8 kp_enter")
             expected = ("\033[<2;10;5M\033[<2;10;5m\033[<64;10;5M"
                         "\033[<16;10;5M\033[<16;10;5m\033[<10;10;5M\033[<10;10;5m\033[<80;10;5M"
                         "\033[<0;10;5M\033[<0;10;5m"
                         "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
-                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10\033[<2;10;5M")
+                        "\033[1;4A\033[1;4B\033[1;4C\033[1;4D\x10\033[<2;10;5M"
+                        'u\033[M"\u0080%\033[M#\u0080%v\033[34;96;5M\033[35;96;5M\033Ox\033OM')
         elif name == "ime-timeout":
             # Stop the guest daemon only after both input contexts are ready.
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))

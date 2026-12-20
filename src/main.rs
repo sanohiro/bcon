@@ -1233,7 +1233,8 @@ fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent)
         _ => {}
     }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
-        raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super);
+        raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
+        raw.xkb_state & constants::XKB_MOD_NUM != 0);
 }
 
 fn write_key(
@@ -1246,8 +1247,10 @@ fn write_key(
     action: input::KeyAction,
     alternate: Option<input::evdev::AlternateKeys>,
     mods_super: bool,
+    num_lock: bool,
 ) {
     let config = input::KeyboardConfig {
+        application_keypad: term.grid.modes.application_keypad && !num_lock,
         mods_super,
         application_cursor_keys: term.grid.modes.application_cursor_keys,
         delete_sends_del: term.grid.modes.delete_sends_del,
@@ -1468,7 +1471,8 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 }
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
-                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None, state & constants::XKB_MOD_SUPER != 0);
+                    state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None, state & constants::XKB_MOD_SUPER != 0,
+                    state & constants::XKB_MOD_NUM != 0);
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(

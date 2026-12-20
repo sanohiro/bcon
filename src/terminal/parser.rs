@@ -368,7 +368,7 @@ impl<'a> Perform for Performer<'a> {
                 for mode in params.iter().filter_map(|p| p.first().copied()) {
                     // Only independent switches. Buffer transitions, mouse tracking
                     // groups and synchronized updates have separate lifetimes.
-                    if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 67 | 80 | 1004 | 1006 | 1007
+                    if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 66 | 67 | 80 | 1004..=1006 | 1007
                         | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
                     let Some(current) = self.grid.is_mode_set(mode) else { continue };
                     if action == 't' {
@@ -753,6 +753,7 @@ impl<'a> Perform for Performer<'a> {
         self.grid.output_changed |= matches!((byte, intermediates),
             (b'c', []) | (b'8', [b'#']));
         match (byte, intermediates) {
+            (b'=' | b'>', []) => self.handle_decset(66, byte == b'='),
             (b'6' | b'9', []) => self.grid.column_index(byte == b'6'),
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
@@ -1143,6 +1144,12 @@ impl<'a> Performer<'a> {
                     self.grid.modes.mouse_mode = new_mode;
                 }
             }
+            1005 => {
+                if self.grid.modes.mouse_utf8 != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_utf8 = enable;
+                }
+            }
             1006 => {
                 // SGR Extended Mouse Mode
                 // Uses CSI < Pb ; Px ; Py M/m format (supports coordinates > 223)
@@ -1173,6 +1180,7 @@ impl<'a> Performer<'a> {
             }
             45 => self.grid.modes.reverse_wrap = enable,
             1007 => self.grid.modes.alternate_scroll = enable,
+            66 => self.grid.modes.application_keypad = enable,
             67 => self.grid.modes.backarrow_sends_bs = enable,
             1037 => self.grid.modes.delete_sends_del = enable,
             2031 => self.grid.modes.theme_updates = enable,

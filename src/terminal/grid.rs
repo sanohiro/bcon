@@ -1152,6 +1152,7 @@ pub struct TerminalModes {
     pub auto_wrap: bool,
     /// Application cursor keys mode (DECCKM, ?1)
     pub application_cursor_keys: bool,
+    pub application_keypad: bool,
     pub auto_repeat: bool,
     pub delete_sends_del: bool,
     pub backarrow_sends_bs: bool,
@@ -1185,6 +1186,7 @@ pub struct TerminalModes {
     pub sixel_cursor_right: bool,
     /// Line feed/new line mode (LNM, CSI 20 h): LF, VT and FF also return
     pub linefeed_newline: bool,
+    pub mouse_utf8: bool,
     /// URXVT mouse encoding (?1015)
     pub mouse_urxvt: bool,
 }
@@ -2033,6 +2035,8 @@ impl Grid {
         self.modes.mouse_sgr = false;
         self.modes.mouse_sgr_pixels = false;
         self.modes.mouse_urxvt = false;
+        self.modes.mouse_utf8 = false;
+        self.modes.application_keypad = false;
 
         // Reset other enhanced modes
         self.modes.bracketed_paste = false;
@@ -3865,6 +3869,7 @@ impl Grid {
         self.modes.reverse_video = false;
         self.modes.cursor_visible = true;
         self.modes.application_cursor_keys = false;
+        self.modes.application_keypad = false;
         // Reset cursor style
         self.cursor = CursorAppearance::default();
         // Reset scroll region
@@ -3951,6 +3956,7 @@ impl Grid {
             6 => Some(self.modes.origin_mode),
             7 => Some(self.modes.auto_wrap),
             8 => Some(self.modes.auto_repeat),
+            66 => Some(self.modes.application_keypad),
             67 => Some(self.modes.backarrow_sends_bs),
             1037 => Some(self.modes.delete_sends_del),
             25 => Some(self.modes.cursor_visible),
@@ -3959,6 +3965,7 @@ impl Grid {
             1002 => Some(self.modes.mouse_mode == MouseMode::ButtonEvent),
             1003 => Some(self.modes.mouse_mode == MouseMode::AnyEvent),
             1004 => Some(self.modes.send_focus_events),
+            1005 => Some(self.modes.mouse_utf8),
             1006 => Some(self.modes.mouse_sgr),
             1016 => Some(self.modes.mouse_sgr_pixels),
             1049 => Some(self.alternate_screen.is_some()),

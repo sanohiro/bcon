@@ -3496,6 +3496,11 @@ impl Terminal {
             self.write_mouse_report(format_args!(
                 "\x1b[{};{};{}M", u32::from(cb) + 32, col.saturating_add(1), row.saturating_add(1)
             ))?;
+        } else if self.grid.modes.mouse_utf8 {
+            // Mode 1005 uses one or two UTF-8 bytes per field, including Cb.
+            let coord = |v: usize| char::from_u32(v.min(2014) as u32 + 33).unwrap();
+            let button = char::from_u32(u32::from(cb) + 32).unwrap();
+            self.write_mouse_report(format_args!("\x1b[M{button}{}{}", coord(col), coord(row)))?;
         } else {
             let cx = col.saturating_add(1).min(223);
             let cy = row.saturating_add(1).min(223);
@@ -8692,6 +8697,30 @@ mod review_regression_tests {
         assert!(!t.grid.application_cursor_keys() && !t.grid.modes.bracketed_paste);
         feed(&mut t, b"\x1b[?1049;2026t");
         assert!(!t.grid.is_alternate_screen() && !t.grid.synchronized_update());
+    }
+
+    #[test]
+    fn urxvt_mouse_formats_are_independent_and_reset_motion() {
+        let mut t = term(8, 4, b"\x1b[?1003h");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        assert!(t.motion_report_changed((3, 1, 35)));
+        feed(&mut t, b"\x1b[?1005;1015h\x1b[?1005s\x1b[?1005t\x1b[?1005$p\x1b[?1005r\x1b[?1005$p");
+        assert_eq!(t.replies.take(), b"\x1b[?1005;2$y\x1b[?1005;1$y");
+        assert!(t.motion_report_changed((3, 1, 35)));
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        t.reset_enhanced_modes();
+        assert_eq!(t.grid.is_mode_set(1005), Some(false));
+    }
+
+    #[test]
+    fn urxvt_keypad_selectors_share_one_mode() {
+        let mut t = term(8, 4, b"\x1b=\x1b[?66$p\x1b[?66s\x1b>\x1b[?66$p\x1b[?66r\x1b[?66$p");
+        assert_eq!(t.replies.take(), b"\x1b[?66;1$y\x1b[?66;2$y\x1b[?66;1$y");
+        t.reset_enhanced_modes();
+        assert_eq!(t.grid.is_mode_set(66), Some(false));
+        feed(&mut t, b"\x1b[?66h\x1b[!p");
+        assert_eq!(t.grid.is_mode_set(66), Some(false));
     }
 
     #[test]

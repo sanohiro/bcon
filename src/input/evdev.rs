@@ -1443,6 +1443,7 @@ pub struct KeyboardConfig {
     pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
+    pub application_keypad: bool,
     pub delete_sends_del: bool,
     pub backarrow_sends_bs: bool,
     pub linefeed_newline: bool,
@@ -1533,6 +1534,27 @@ pub fn keysym_to_bytes_with_mods(
     }
     if (kitty_disambiguate || kitty_all_keys) && kitty_keypad(original).is_some() {
         return encode_kitty_keyboard(original, ctrl, alt, shift, config, utf8).unwrap_or_default();
+    }
+    // Only unmodified legacy keypad keys use DEC application sequences.
+    if config.application_keypad && !has_mods && !config.mods_super && config.kitty_flags == 0 {
+        let suffix = match original {
+            keysyms::KEY_KP_Insert => b'p',
+            keysyms::KEY_KP_End => b'q',
+            keysyms::KEY_KP_Down => b'r',
+            keysyms::KEY_KP_Next => b's',
+            keysyms::KEY_KP_Left => b't',
+            keysyms::KEY_KP_Begin => b'u',
+            keysyms::KEY_KP_Right => b'v',
+            keysyms::KEY_KP_Home => b'w',
+            keysyms::KEY_KP_Up => b'x',
+            keysyms::KEY_KP_Prior => b'y',
+            keysyms::KEY_KP_Delete => b'n',
+            keysyms::KEY_KP_Enter => b'M',
+            keysyms::KEY_KP_Equal => b'X',
+            keysyms::KEY_KP_Multiply..=keysyms::KEY_KP_9 => b'j' + (original - keysyms::KEY_KP_Multiply) as u8,
+            _ => 0,
+        };
+        if suffix != 0 { return vec![0x1b, b'O', suffix]; }
     }
     if let Some((mut code, mut suffix)) = functional_key(raw) {
         let enhanced = kitty_disambiguate || kitty_report_events || kitty_all_keys;
@@ -1973,6 +1995,21 @@ mod keypad_navigation_tests {
         assert_eq!(send(KEY_a, "a", 1, Press, true), b"\x1b[97;9u");
         assert_eq!(send(KEY_a, "a", 0, Press, true), b"a");
         assert_eq!(send(KEY_Left, "", 1, Press, true), b"\x1b[1;9D");
+    }
+
+    #[test]
+    fn urxvt_application_keypad_preserves_dedicated_and_negotiated_keys() {
+        let send = |key, flags, shift| {
+            let config = KeyboardConfig { application_keypad: true, kitty_flags: flags, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(key), "", false, false, shift, &config)
+        };
+        for (key, suffix) in [(keysyms::KEY_KP_Enter, b'M'), (keysyms::KEY_KP_Delete, b'n'),
+            (keysyms::KEY_KP_Up, b'x'), (keysyms::KEY_KP_8, b'x'), (keysyms::KEY_KP_Add, b'k')] {
+            assert_eq!(send(key, 0, false), [27, b'O', suffix]);
+        }
+        assert_eq!(send(keysyms::KEY_Up, 0, false), b"\x1b[A");
+        assert_eq!(send(keysyms::KEY_KP_Up, 0, true), b"\x1b[1;2A");
+        assert_eq!(send(keysyms::KEY_KP_Up, 8, false), b"\x1b[57419u");
     }
 
     #[test]
