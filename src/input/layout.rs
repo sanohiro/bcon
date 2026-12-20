@@ -65,6 +65,12 @@ pub fn prepare(cfg: &KeyboardInputConfig) -> (
 fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let build = |c: &KeyboardInputConfig| {
+        // The XKB bindings convert these names to C strings.
+        if [&c.xkb_model, &c.xkb_layout, &c.xkb_variant, &c.xkb_options]
+            .iter().any(|s| s.contains('\0'))
+        {
+            return None;
+        }
         xkb::Keymap::new_from_names(
             &context,
             "",
@@ -75,20 +81,32 @@ fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
             xkb::COMPILE_NO_FLAGS,
         )
     };
-    if cfg.xkb_layout.is_empty() && std::env::var_os("XKB_DEFAULT_LAYOUT").is_none() {
+    let system_map = |settings: &KeyboardInputConfig| {
         for path in ["/etc/default/keyboard", "/etc/vconsole.conf"] {
             if let Some(system) = crate::utils::trusted_text(std::path::Path::new(path), true)
-                .and_then(|text| assignments(&text, cfg))
+                .and_then(|text| assignments(&text, settings))
             {
                 if let Some(keymap) = build(&system) {
                     log::info!("Using XKB layout {} from {path}", system.xkb_layout);
-                    return Ok(keymap);
+                    return Some(keymap);
                 }
-                log::warn!("Ignoring invalid keyboard layout in {path}");
+                log::warn!("Cannot compile XKB settings from {path}");
             }
         }
+        None
+    };
+    if cfg.xkb_layout.is_empty() && std::env::var_os("XKB_DEFAULT_LAYOUT").is_none() {
+        if let Some(map) = system_map(cfg) {
+            return Ok(map);
+        }
     }
-    build(cfg).ok_or_else(|| {
+    if let Some(map) = build(cfg) {
+        return Ok(map);
+    }
+    // Discard overrides together. A variant for the rejected layout can
+    // also invalidate the system layout. Keep kernel input as the last resort.
+    log::warn!("Cannot compile configured XKB settings, trying system layout");
+    system_map(&KeyboardInputConfig::default()).ok_or_else(|| {
         anyhow!(
             "Failed to create XKB keymap for layout {:?}",
             cfg.xkb_layout
@@ -139,4 +157,14 @@ fn failed_device_open_can_discard_the_keymap() {
     let (compile, receive) = prepare(&cfg);
     drop(receive);
     compile();
+}
+
+#[test]
+fn invalid_xkb_name_does_not_panic_on_the_input_thread() {
+    let cfg = KeyboardInputConfig {
+        xkb_layout: "us\0invalid".into(),
+        ..Default::default()
+    };
+    // The host may or may not supply a usable system layout.
+    let _ = keymap(&cfg);
 }

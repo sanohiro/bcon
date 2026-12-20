@@ -20,7 +20,7 @@ def check(guest):
     guest.shell("""set -e
 printf 'XKBLAYOUT=us\nXKBVARIANT=intl\nXKBOPTIONS=compose:ralt\n' | sudo tee /etc/default/keyboard
 sudo mkdir -p /etc/bcon
-printf '[terminal]\nime=false\n' | sudo tee /etc/bcon/config.toml
+printf '[terminal]\nime=false\n[keyboard]\nxkb_layout="bcon-invalid"\nxkb_variant="bcon-invalid"\n' | sudo tee /etc/bcon/config.toml
 sudo sed -i '/^LOGIN_TIMEOUT/d' /etc/login.defs
 echo 'LOGIN_TIMEOUT 8' | sudo tee -a /etc/login.defs
 sudo mkdir -p /run/udev/rules.d
@@ -46,6 +46,9 @@ test "$(systemctl show -p ActiveState --value testvt@tty2)" = inactive""")
                            'pgrep -P "$pid" -x bcon-prompt || true').strip()
 
     wait_for("bcon-prompt", prompt, 10)
+    log = guest.shell(journal)
+    assert "Cannot compile configured XKB settings" in log
+    assert "Using XKB layout us from /etc/default/keyboard" in log
     original = prompt()
     wait_for("kernel input", lambda: "VT keyboard input enabled" in guest.shell(journal), 5)
     time.sleep(1)
