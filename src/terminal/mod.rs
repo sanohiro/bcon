@@ -3736,35 +3736,36 @@ impl Terminal {
 
     fn url_ranges(line_text: &str) -> Vec<std::ops::Range<usize>> {
         let mut ranges = Vec::new();
-        // Search for URL pattern (simple regex-like match)
-        let url_starts = ["http://", "https://", "file://"];
-        let url_chars =
-            |c: char| -> bool { c.is_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c) };
-
-        for prefix in &url_starts {
-            let mut search_start = 0;
-            while let Some(pos) = line_text[search_start..].find(prefix) {
-                let start = search_start + pos;
-                let mut stack = Vec::new();
-                let mut end = start + prefix.len();
-                for c in line_text[end..].chars().take_while(|&c| url_chars(c)) {
-                    match c {
-                        '(' => stack.push(')'),
-                        '[' => stack.push(']'),
-                        ')' | ']' if stack.pop() != Some(c) => break,
-                        _ => {}
-                    }
-                    end += c.len_utf8();
+        let mut scanned = 0;
+        // Walk in display order. An embedded URL in a query is part of the
+        // outer target, and the text copied must retain its original case.
+        for (colon, _) in line_text.match_indices(":/") {
+            if colon < scanned { continue; }
+            let Some(scheme) = ["https", "http", "file", "sftp", "ftps", "ftp"].into_iter().find(|s| {
+                let prefix = &line_text.as_bytes()[scanned..colon];
+                prefix.len() >= s.len() && prefix[prefix.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
+            }) else { continue };
+            let start = colon - scheme.len();
+            let double = line_text[colon..].starts_with("://");
+            if !double && scheme != "file" { continue; }
+            let body = colon + if double { 3 } else { 2 };
+            let mut balanced = body;
+            let mut stack = Vec::new();
+            scanned = body;
+            for c in line_text[body..].chars() {
+                match c {
+                    '(' => stack.push(')'),
+                    '[' => stack.push(']'),
+                    ')' | ']' if stack.pop() != Some(c) => break,
+                    _ if !c.is_alphanumeric() && !"-._~:/?#[]@!$&'()*+,;=%".contains(c) => break,
+                    _ => {}
                 }
-                let end = start + line_text[start..end].trim_end_matches(
-                    ['.', ',', ':', ';', '?', '!', '\'', '(', '[']
-                ).len();
-
-                if end > start + prefix.len() { ranges.push(start..end); }
-                search_start = end.max(start + prefix.len());
+                scanned += c.len_utf8();
+                if stack.is_empty() { balanced = scanned; }
             }
+            let tail = line_text[body..balanced].trim_end_matches(['.', ',', ':', ';', '?', '!', '\'']);
+            if !tail.is_empty() { ranges.push(start..body + tail.len()); }
         }
-        ranges.sort_by_key(|r| r.start);
         ranges
     }
 
@@ -8812,6 +8813,18 @@ mod review_regression_tests {
         assert!(t.progress.visible().is_none());
         feed(&mut t, b"\x1b]9;4;1;80\x07\x1bc");
         assert!(t.progress.visible().is_none());
+    }
+
+    #[test]
+    fn gnome_link_ranges_preserve_case_and_balanced_paths() {
+        let t = term(16, 10, b"HTTPS://x/a(b[c])! sftp://host/a(unfinished FTPS://[::1]/z file:/tmp/a https://x/?u=http://y");
+        assert_eq!(t.visible_urls(), ["HTTPS://x/a(b[c])", "sftp://host/a", "FTPS://[::1]/z",
+            "file:/tmp/a", "https://x/?u=http://y"]);
+        assert_eq!(t.detect_url_at(1, 0).as_deref(), Some("HTTPS://x/a(b[c])"));
+        assert_eq!(t.detect_url_at(1, 1), None);
+        let t = term(50, 2, b"https://a/(x[y) https://a/b[c] 'https://a/z'");
+        assert_eq!(t.visible_urls(), ["https://a/", "https://a/b[c]", "https://a/z"]);
+        assert_eq!(t.detect_url_at(0, 12), None);
     }
 
     #[test]
