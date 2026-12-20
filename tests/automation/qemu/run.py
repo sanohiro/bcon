@@ -564,6 +564,13 @@ class Guest:
             for key, label in [("u", "utfmouse"), ("v", "decimal")]:
                 self.key(key)
                 self.words(label, label)
+                color = (51, 178, 76) if key == "u" else (102, 102, 204)
+                def progress_visible(im):
+                    # Drivers can round half-integer channels in either direction.
+                    area = im.crop((im.width - 320, im.height - 100, im.width, im.height))
+                    return sum(n for n, rgb in area.getcolors(32000)
+                               if all(abs(a - b) <= 1 for a, b in zip(rgb, color))) >= 400
+                self.expect(label + "-progress", progress_visible)
                 self.pointer(963, 98, "right")
                 self.pointer(963, 98, "right", False)
             self.keys("kp_8 kp_enter")

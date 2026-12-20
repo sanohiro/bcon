@@ -6060,7 +6060,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && url_menu.is_none() && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
-            && preedit.is_empty() && candidate_state.is_none() && term.active_progress.is_none()
+            && preedit.is_empty() && candidate_state.is_none() && term.progress.visible().is_none()
             && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
         {
             grid.cursor_edit_band().and_then(|band| {
@@ -6195,7 +6195,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && tab_bar_info.is_empty() && url_menu.is_none() && !notification_panel_open
             && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
-            && bell_flash_until.is_none() && term.active_progress.is_none()
+            && bell_flash_until.is_none() && term.progress.visible().is_none()
         {
             let grid = &term.grid;
             let tiles = grid.rows().div_ceil(64).max(1);
@@ -8566,7 +8566,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
-        if !notification_panel_open && (!toast_notifications.is_empty() || term.active_progress.is_some()) {
+        if !notification_panel_open && (!toast_notifications.is_empty() || term.progress.visible().is_some()) {
             let toast_w = (screen_w as f32 * 0.30).min(400.0);
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
@@ -8578,7 +8578,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Pass 1: Backgrounds
             ui_renderer.begin();
 
-            if term.active_progress.is_some() {
+            if term.progress.visible().is_some() {
                 toast_y -= progress_bar_h + 6.0;
                 ui_renderer.push_shadow_rounded_rect(
                     toast_x,
@@ -8619,17 +8619,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             toast_y = toast_bottom;
 
             // Standalone progress bar rendering
-            if let Some(ref progress) = term.active_progress {
+            if let Some((state, percent)) = term.progress.visible() {
                 toast_y -= progress_bar_h + 6.0;
                 let progress_bg = rgb(UI_PROGRESS_BG);
-                let bar_color = match progress.state {
+                let bar_color = match state {
                     1 => PROGRESS_SUCCESS,
                     2 => PROGRESS_ERROR,
                     3 => PROGRESS_DEFAULT,
                     4 => PROGRESS_WARNING,
                     _ => PROGRESS_DEFAULT,
                 };
-                let pct_text = format!("{}%", progress.percent);
+                let pct_text = if state == 3 { "...".to_owned() } else { format!("{percent}%") };
                 for ch in pct_text.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
@@ -8647,7 +8647,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let bar_x = toast_x + 8.0 + label_w;
                 let bar_w = toast_w - 16.0 - label_w;
                 let bar_y = toast_y + (progress_bar_h - 6.0) / 2.0;
-                let fill_w = bar_w * (progress.percent as f32 / 100.0);
                 text_renderer.push_rect(
                     bar_x,
                     bar_y,
@@ -8656,7 +8655,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     [0.25, 0.25, 0.3, 0.6],
                     &glyph_atlas,
                 );
-                text_renderer.push_rect(bar_x, bar_y, fill_w, 6.0, bar_color, &glyph_atlas);
+                if state == 3 {
+                    // Static segments indicate unknown progress without a frame timer.
+                    for i in 0..12 {
+                        let step = bar_w / 12.0;
+                        text_renderer.push_rect(bar_x + i as f32 * step, bar_y, step * 0.6, 6.0,
+                            bar_color, &glyph_atlas);
+                    }
+                } else {
+                    let fill_w = bar_w * (percent as f32 / 100.0);
+                    text_renderer.push_rect(bar_x, bar_y, fill_w, 6.0, bar_color, &glyph_atlas);
+                }
             }
 
             let toast_text_w = toast_w - 16.0;
@@ -8715,7 +8724,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Reset toast_y for emoji pass
                 let mut emoji_toast_y = toast_bottom;
-                if term.active_progress.is_some() {
+                if term.progress.visible().is_some() {
                     emoji_toast_y -= progress_bar_h + 6.0;
                 }
 

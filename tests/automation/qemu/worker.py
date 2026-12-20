@@ -165,14 +165,14 @@ def run(case, *, check_removal=False):
                 if case == "events" and data.endswith(b"\x10"):
                     display("\033[?9h\033[2;1HXclick")
                 if case == "events" and data.endswith(b"u"):
-                    display("\033[?9;1006l\033[?1000;1005h\033[3;1Hutfmouse")
+                    display("\033[?9;1006l\033[?1000;1005h\033[3;1Hutfmouse\033]666;vte.progress.hint=1;vte.progress.value=65\033\\")
                 if case == "events" and data.endswith(b"v"):
-                    display("\033[?1015h\033=\033[4;1Hdecimal")
+                    display("\033[?1015h\033=\033[4;1Hdecimal\033]9;4;3;65\007")
                 if case in ("split-drag", "receiver") and data.endswith((b"a", b"b")):
                     Path(case + ".focused").touch()
             Path(case + ".received").write_bytes(data[:-1])
         finally:
-            display("\033>\033[?9;1005;1006;1015;1000l")
+            display("\033]9;4;0\007\033>\033[?9;1005;1006;1015;1000l")
             termios.tcsetattr(0, termios.TCSANOW, previous)
         return
     elif case == "sized-text":

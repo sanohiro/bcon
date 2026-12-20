@@ -89,7 +89,7 @@ pub struct Performer<'a> {
     /// Monotonically increasing counter for toast detection
     pub notification_seq: &'a mut u64,
     /// Active progress bar state
-    pub active_progress: &'a mut Option<NotificationProgress>,
+    pub progress: &'a mut NotificationProgress,
     /// Pending (incomplete) OSC 99 notifications
     pub pending_notifications: &'a mut HashMap<String, Notification>,
     /// Whether notifications are enabled
@@ -113,7 +113,7 @@ impl<'a> Performer<'a> {
         pty_response: &'a mut Vec<u8>,
         notifications: &'a mut VecDeque<Notification>,
         notification_seq: &'a mut u64,
-        active_progress: &'a mut Option<NotificationProgress>,
+        progress: &'a mut NotificationProgress,
         pending_notifications: &'a mut HashMap<String, Notification>,
         notifications_enabled: &'a bool,
     ) -> Self {
@@ -131,7 +131,7 @@ impl<'a> Performer<'a> {
             allow_clipboard_read,
             notifications,
             notification_seq,
-            active_progress,
+            progress,
             pending_notifications,
             notifications_enabled,
             printed: false,
@@ -795,6 +795,7 @@ impl<'a> Perform for Performer<'a> {
             (b'c', []) => {
                 // RIS - Full Reset
                 self.grid.reset();
+                *self.progress = Default::default();
                 *self.current_dir = None;
                 self.images.clear();
                 self.dcs_handler.take();
@@ -980,6 +981,7 @@ impl<'a> Perform for Performer<'a> {
                     self.grid.cell_baseline, self.osc_st);
                 self.pty_response.extend_from_slice(response.as_bytes());
             }
+            "666" if !bell_terminated => self.vte_progress(&params[1..]),
             "22" => self.handle_pointer_shape(params.get(1).copied().unwrap_or_default()),
             "21" | "30001" | "30101" => self.handle_color_control(params),
             "7" => self.handle_osc_7(params),
@@ -1880,6 +1882,38 @@ impl<'a> Performer<'a> {
         }
     }
 
+    // VTE termprops use ST only. Keep the hint and value independent, and
+    // compare just the final visible result of the whole OSC transaction.
+    fn vte_progress(&mut self, fields: &[&[u8]]) {
+        let before = self.progress.visible();
+        let mut query = false;
+        for &field in fields {
+            if matches!(field, b"vte." | b"vte.progress.") {
+                *self.progress = Default::default();
+                continue;
+            }
+            let mut pair = field.splitn(2, |&b| b == b'=');
+            let name = pair.next().unwrap();
+            let value = pair.next();
+            if value.is_none() && name.ends_with(b"?") && !name[..name.len() - 1].contains(&b'?') {
+                query = true;
+                continue;
+            }
+            let number = || value.filter(|s| s.iter().all(u8::is_ascii_digit))
+                .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok());
+            match name {
+                b"vte.progress.hint" => self.progress.state = number().filter(|&n| n <= 4).unwrap_or(0),
+                b"vte.progress.value" => self.progress.percent = number().filter(|&n| n <= 100),
+                _ => {}
+            }
+        }
+        self.grid.output_changed |= before != self.progress.visible();
+        if query {
+            // Acknowledge once without exposing property values.
+            self.pty_response.extend_from_slice(b"\x1b]666\x1b\\");
+        }
+    }
+
     /// OSC 9 (iTerm2 notification / ConEmu progress) handler
     /// Note: vte crate splits on ';', so params are already separated:
     ///   OSC 9 ; message ST          → params = ["9", "message"]
@@ -1907,13 +1941,15 @@ impl<'a> Performer<'a> {
                 "4" => {
                     let [state @ b'0'..=b'4'] = params[2] else { return };
                     let state = *state - b'0';
-                    let progress = (state != 0).then(|| NotificationProgress {
-                        state,
-                        percent: params.get(3).and_then(|p| std::str::from_utf8(p).ok())
-                            .and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(100),
-                    });
-                    self.grid.output_changed |= *self.active_progress != progress;
-                    *self.active_progress = progress;
+                    let percent = match state {
+                        0 => None,
+                        3 => Some(0),
+                        _ => Some(params.get(3).and_then(|p| std::str::from_utf8(p).ok())
+                            .and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(100)),
+                    };
+                    let progress = NotificationProgress { state, percent };
+                    self.grid.output_changed |= self.progress.visible() != progress.visible();
+                    *self.progress = progress;
                     return;
                 }
                 "1" | "2" | "3" | "5" | "6" | "7" | "8" | "10" | "11" | "12" => return,

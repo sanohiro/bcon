@@ -52,13 +52,19 @@ pub struct Notification {
     pub timestamp: std::time::Instant,
 }
 
-/// Progress state from OSC 9;4
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Shared OSC 9;4 and VTE progress properties.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NotificationProgress {
-    /// 0=stop, 1=normal, 2=error, 3=indeterminate, 4=warning
+    /// 0=stop, 1=normal, 2=error, 3=indeterminate, 4=paused
     pub state: u8,
-    /// 0-100 percent
-    pub percent: u8,
+    pub percent: Option<u8>,
+}
+
+impl NotificationProgress {
+    pub fn visible(self) -> Option<(u8, u8)> {
+        let percent = self.percent?;
+        (self.state != 0).then_some((self.state, if self.state == 3 { 0 } else { percent }))
+    }
 }
 
 /// Maximum APC buffer size (4MB - for Kitty graphics images)
@@ -1133,8 +1139,8 @@ pub struct Terminal {
     pub last_notification_seq: u64,
     /// Whether notifications are enabled (config: notifications.enabled)
     pub notifications_enabled: bool,
-    /// Current progress bar state (OSC 9;4)
-    pub active_progress: Option<NotificationProgress>,
+    /// Current progress bar properties
+    pub progress: NotificationProgress,
     /// Pending OSC 99 notifications (incomplete, keyed by id)
     pub pending_notifications: HashMap<String, Notification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
@@ -1294,7 +1300,7 @@ impl Terminal {
             notification_seq: 0,
             last_notification_seq: 0,
             notifications_enabled: true,
-            active_progress: None,
+            progress: Default::default(),
             pending_notifications: HashMap::new(),
             allow_kitty_remote: crate::config::SecurityConfig::default().allow_kitty_remote,
             file_job: None,
@@ -1688,7 +1694,7 @@ impl Terminal {
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
-            &mut self.active_progress,
+            &mut self.progress,
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
@@ -2034,7 +2040,7 @@ impl Terminal {
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
-            &mut self.active_progress,
+            &mut self.progress,
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
@@ -2062,7 +2068,7 @@ impl Terminal {
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
-            &mut self.active_progress,
+            &mut self.progress,
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
@@ -4658,7 +4664,7 @@ impl Terminal {
             &mut self.pty_response,
             &mut self.notifications,
             &mut self.notification_seq,
-            &mut self.active_progress,
+            &mut self.progress,
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
@@ -4989,7 +4995,7 @@ mod animation_tests {
             }).collect::<Vec<_>>();
             let notices = t.notifications.into_iter().map(|n| (n.title, n.body)).collect::<Vec<_>>();
             (rows, g.cursor_row, g.cursor_col, t.replies.into_inner(), t.current_directory,
-             notices, t.active_progress, g.image_placements.clone())
+             notices, t.progress, g.image_placements.clone())
         };
         let reference = run(0);
         for seed in (1..=32).chain([u32::MAX]) {
@@ -8439,7 +8445,7 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]99;i=demo;a;;b;\x07");
         assert_eq!(t.notifications.back().unwrap().title, "a;;b;");
         feed(&mut t, b"\x1b]9;4;1;75\x07");
-        assert_eq!(t.active_progress.as_ref().unwrap().percent, 75);
+        assert_eq!(t.progress.visible().unwrap().1, 75);
         feed(&mut t, b"\x1b]9;hello;world;;\x07");
         assert_eq!(t.notifications.back().unwrap().title, "hello;world;;");
     }
@@ -8778,6 +8784,37 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn vte_progress_updates_are_atomic_and_queries_are_passive() {
+        let mut t = term(10, 3, b"");
+        t.clear_dirty();
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]666;vte.progress.hint?;vte.progress.value?\x1b\\\x1b]666;vte.progress.hint=1\x07");
+        assert_eq!(t.replies.take(), b"\x1b]666\x1b\\");
+        feed(&mut t, b"\x1b]666;vte.progress.value=41\x1b\\");
+        assert!(!t.grid.output_changed && !t.has_dirty_rows());
+        feed(&mut t, b"\x1b]666;vte.progress.hint=1\x1b");
+        feed(&mut t, b"\\");
+        assert_eq!(t.progress.visible().unwrap().1, 41);
+        assert!(t.grid.output_changed);
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]666;vte.progress.value=10;vte.progress.value=41\x1b\\");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1b]9;4;3;99\x07");
+        assert_eq!(t.progress.visible().unwrap().1, 0);
+        t.grid.output_changed = false;
+        feed(&mut t, b"\x1b]666;vte.progress.value=56\x1b\\");
+        assert!(!t.grid.output_changed);
+        feed(&mut t, b"\x1b]666;vte.progress.hint=4\x1b\\");
+        assert_eq!(t.progress.visible().unwrap().1, 56);
+        feed(&mut t, b"\x1b]666;vte.progress.value=101\x1b\\");
+        assert!(t.progress.visible().is_none());
+        feed(&mut t, b"\x1b]666;vte.progress.value=12;vte.progress.\x1b\\");
+        assert!(t.progress.visible().is_none());
+        feed(&mut t, b"\x1b]9;4;1;80\x07\x1bc");
+        assert!(t.progress.visible().is_none());
+    }
+
+    #[test]
     fn batch_colors_share_slots_and_do_not_repaint_queries() {
         let mut t = term(8, 3, b"\x1b[?2031h\x1b]10;#102030\x07\x1b]4;1;#aabbcc\x07");
         t.grid.output_changed = false;
@@ -8896,7 +8933,7 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]9;4;5;20\x07\x1b]9;4;bad\x07\x1b]9;3;title\x07");
         feed(&mut t, b"\x1b]777;notify;incomplete\x07\x1b]777;other;a;b\x07");
         assert!(t.notifications.is_empty() && !t.grid.output_changed);
-        assert_eq!(t.active_progress.as_ref().unwrap().percent, 42);
+        assert_eq!(t.progress.visible().unwrap().1, 42);
         feed(&mut t, b"\x1b]9;4\x07");
         assert_eq!(t.notifications.back().unwrap().title, "4");
         feed(&mut t, b"\x1b]777;notify;Job;");
@@ -8926,11 +8963,11 @@ mod review_regression_tests {
     #[test]
     fn osc_9_4_percent_is_optional() {
         let mut t = term(10, 3, b"\x1b]9;4;1;40\x07");
-        assert_eq!(t.active_progress.as_ref().map(|p| (p.state, p.percent)), Some((1, 40)));
+        assert_eq!(t.progress.visible(), Some((1, 40)));
         feed(&mut t, b"\x1b]9;4;3\x07");
-        assert_eq!(t.active_progress.as_ref().map(|p| p.state), Some(3));
+        assert_eq!(t.progress.visible().map(|p| p.0), Some(3));
         feed(&mut t, b"\x1b]9;4;0\x07");
-        assert!(t.active_progress.is_none());
+        assert!(t.progress.visible().is_none());
     }
 
 

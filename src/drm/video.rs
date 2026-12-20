@@ -250,7 +250,7 @@ pub fn candidate<'a>(
         || term.selection.is_some()
         || term.copy_mode.is_some()
         || term.search.is_some()
-        || term.active_progress.is_some()
+        || term.progress.visible().is_some()
     {
         return None;
     }
