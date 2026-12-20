@@ -92,6 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the service username prompt alive on `Ctrl+C` and `Ctrl+\`. Honor `LOGIN_PLAIN_PROMPT` and offer a manual retry when login is unavailable.
+- Select one main login banner, merge same-named issue fragments by directory priority and expand os-release fields independently in each file.
+
 - Leave the launching shell's terminal settings untouched when libseat and evdev handle input, even if bcon is killed.
 - Let systemd recover from repeated rapid login child failures while keeping normal logouts in the same process.
 - Keep draining terminal output between EGL recovery attempts so applications can continue writing while the display is unavailable.

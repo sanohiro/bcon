@@ -207,6 +207,8 @@ Keep these fault tests inside the guest.
 |---|---|
 | `fedora` | Use the Fedora 45 cache from the RPM suite (`work/rpm/fedora/cache`). Repeat the crash test with the distribution’s kmscon service and verify interactive login. |
 | `prompt-crash` | Kill only the login child 15 times. Check three groups of five rapid failures and authenticate through getty. |
+| `prompt` | Run the username reader on a PTY with private guest mount and hostname namespaces. Check unavailable login, manual retry, hostname suppression and repeated line cancellation. |
+| `banner` | Compare literal text with merged issue fragments on tty2. Check masked and shadowed entries, OS identity and VT number after EOF. |
 | `crash` | Kill three successive service processes after the login prompt starts and verify a real getty login on the same VT. |
 | `missing-autovt`, `masked-autovt`, `provider-failure` | Remove the alias, mask one instance or simulate a provider with its own getty handoff. Only the masked case must leave the VT without a login. |
 | `fallback`, `oom` | Stop normally, force rapid exits or a 1 MiB service limit, then authenticate through the native getty on the same VT. |

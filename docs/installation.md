@@ -336,6 +336,10 @@ The service replaces `getty` on one console and starts bcon at boot, before logi
 
 The service normally waits for a username before starting `/bin/login`. On SELinux systems `login` displays the username prompt, so the login timeout also applies while entering the username. Passwords and account policies stay with `login` and PAM.
 
+At bcon’s username prompt, Ctrl+C clears the current line. Set `LOGIN_PLAIN_PROMPT yes` in `/etc/login.defs` to omit the short hostname. If `/bin/login` is unavailable, press Enter after it is restored to retry. These controls apply when bcon reads the username.
+
+The service uses the first available trusted `issue` file in `/etc`, `/run`, then `/usr/lib`. It merges `issue.d/*.issue` from all three locations in filename order. For duplicate names, the same directory priority applies. Use a local link to `/dev/null` to suppress a vendor fragment. Changes appear at the next fresh login prompt.
+
 When the service loses its typing keyboard in libinput, the foreground VT can still use the kernel console keymap. This may differ from your XKB layout. Reconnecting a typing keyboard restores bcon shortcuts and XKB input.
 
 ### 1. Create the system config (optional)
