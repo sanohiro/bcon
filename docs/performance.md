@@ -685,7 +685,8 @@ Shared tests checked every possible byte and compared unaligned
 slices of lengths 0–128 with a bytewise reference. They ran on the
 AVX2 host and under QEMU user emulation for a Nehalem CPU without
 AVX2 and a Cortex-A53 with NEON. AArch64 also passed a Linux
-cross-check with tests enabled. Native ARM timing was not measured.
+cross-check with tests enabled. See the [native ARM measurements](#neon-benchmarks-on-parallels)
+for the same eight inputs.
 
 ## Direct RGB decoding with AVX2 and NEON
 
@@ -705,8 +706,8 @@ and cancel a continuation near the end of the buffer.
 
 The AArch64 Linux build passed `cargo check --tests`. The shared
 alphabet and pixel test ran with NEON enabled under QEMU user
-emulation (Cortex-A53). A native ARM run and timing are pending.
-All performance results below are for x86-64.
+emulation (Cortex-A53) and [natively on AArch64](#neon-benchmarks-on-parallels).
+The following WSL2 and KVM measurements are for x86-64.
 
 On the WSL2 host a release harness replayed 225 chunks per 640×360
 frame. It alternated nine samples of 80 frames per implementation on
@@ -765,6 +766,57 @@ compiler auto-vectorization and dependency internals.
 Every explicit AVX2 operation has a NEON counterpart. Each NEON
 operation also has an x86 SIMD implementation, including SSSE3
 for wide text.
+
+## NEON benchmarks on Parallels
+
+On December 20, 2026, we ran the shared RGB and ASCII tests with NEON
+on an Apple M1 in an Ubuntu 24.04.5 AArch64 guest under Parallels.
+We then built a standalone Rust 1.94.0 release benchmark from the
+functions in v1.10.0 (`94b5077`) and `0ed2ced`. A third variant of
+`0ed2ced` disabled just the NEON path under test. We pinned the process
+to one of the two virtual CPUs and rotated through all six execution
+orders. Each time below is the median of 48 batch averages across two
+runs, excluding one warm-up batch per variant and input in each run.
+
+### Kitty RGB decoding
+
+| Decode and expand one frame | v1.10.0 | `0ed2ced` without direct decoding | `0ed2ced` |
+| --- | ---: | ---: | ---: |
+| 640×360 RGB | 126.04 µs | 127.54 µs | 80.88 µs |
+
+Direct decoding cut the median time by 35.8% compared with v1.10.0.
+Enabling it on `0ed2ced` cut the median by 36.6% and reduced the time
+in all 48 pairs. Both baselines retained `base64-simd` and NEON RGB
+expansion. Each batch replayed the same synthetic frame
+80 times, writing 225 unpadded 4,096-byte chunks into recycled RGBA
+storage per frame. Before and after each batch we checked every output
+pixel against the source RGB and opaque alpha. We also verified that
+only direct decoding avoided a staging buffer.
+These timings exclude first-frame allocation, PTY reads, parsing and
+display. They do not measure playback rate or input latency.
+
+### Printable ASCII prefixes
+
+Both revisions used the same 16-byte NEON helper. The newer scanner
+changed how it handles the remaining bytes. Disabling the helper
+selects the 8-byte word scan. Times are in nanoseconds per search.
+
+| Input | v1.10.0 | `0ed2ced` word scan | `0ed2ced` |
+| --- | ---: | ---: | ---: |
+| 32 printable bytes | 2.62 | 3.26 | 1.95 |
+| 64 printable bytes | 3.90 | 4.63 | 3.21 |
+| 80 printable bytes | 4.19 | 5.74 | 3.57 |
+| 120 printable bytes | 5.27 | 8.57 | 4.56 |
+| 4,096 printable bytes | 109.00 | 309.99 | 109.23 |
+| 80 bytes, UTF-8 lead at offset 1 | 2.10 | 1.29 | 1.94 |
+| 80 bytes, UTF-8 lead at offset 20 | 2.60 | 2.92 | 2.28 |
+| 4,096 bytes, UTF-8 lead at offset 8 | 2.54 | 1.91 | 2.31 |
+
+Each batch repeated a search on the same buffer of `A` bytes, with
+`0xe3` at the indicated offset for mixed inputs. We verified the stop
+positions over 50,000 searches per full 4,096-byte batch and one million
+per batch for the other cases. The two revisions took about the same
+time to scan all 4,096 bytes. The word scan was faster at offsets 1 and 8.
 
 ## First draw during input enumeration
 
