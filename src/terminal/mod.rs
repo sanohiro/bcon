@@ -3439,6 +3439,22 @@ impl Terminal {
         self.grid.modes.mouse_mode != grid::MouseMode::None
     }
 
+    /// Translate a viewport point into the live screen. History belongs
+    /// to the terminal, even if the application just enabled tracking.
+    pub fn live_mouse_position(&self, col: usize, row: usize, pixels: Option<(u32, u32)>)
+        -> Option<(usize, usize, Option<(u32, u32)>)>
+    {
+        let Some(row) = row.checked_sub(self.scroll_offset) else {
+            self.grid.last_motion_report.set(None);
+            return None;
+        };
+        let pixels = pixels.map(|(x, y)| {
+            let offset = (self.scroll_offset as u32).saturating_mul(self.cell_height);
+            (x, y.saturating_sub(offset))
+        });
+        Some((col, row, pixels))
+    }
+
     /// Check if SGR-Pixels mouse mode (1016) is enabled
     pub fn mouse_sgr_pixels(&self) -> bool {
         self.grid.modes.mouse_sgr_pixels
@@ -8825,6 +8841,20 @@ mod review_regression_tests {
         let t = term(50, 2, b"https://a/(x[y) https://a/b[c] 'https://a/z'");
         assert_eq!(t.visible_urls(), ["https://a/", "https://a/b[c]", "https://a/z"]);
         assert_eq!(t.detect_url_at(0, 12), None);
+    }
+
+    #[test]
+    fn vte_mouse_tracking_excludes_history_and_offsets_pixels() {
+        let mut t = term(10, 4, b"a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[?1003;1016h");
+        t.set_cell_size(8, 16);
+        assert!(t.scroll_back(2));
+        assert!(t.motion_report_changed((9, 3, 35)));
+        assert_eq!(t.live_mouse_position(1, 1, Some((9, 19))), None);
+        assert!(t.motion_report_changed((9, 3, 35)));
+        assert_eq!(t.live_mouse_position(1, 2, Some((9, 35))), Some((1, 0, Some((9, 3)))));
+        assert_eq!(t.live_mouse_position(1, 3, None), Some((1, 1, None)));
+        t.scroll_to_bottom();
+        assert_eq!(t.live_mouse_position(1, 2, Some((9, 35))), Some((1, 2, Some((9, 35)))));
     }
 
     #[test]

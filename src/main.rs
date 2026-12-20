@@ -5211,7 +5211,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         // Shift+Left/Middle overrides the app's mouse reporting
                         // so text can still be selected and pasted.
-                        let mouse_mode = term.mouse_mode_enabled();
+                        let position = term.live_mouse_position(col.min(last_col), row.min(last_row),
+                            sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y));
+                        let mouse_mode = term.mouse_mode_enabled() && position.is_some();
                         let bit = forced_local_bit(*button);
                         if !mouse_mode || mouse_mods.shift {
                             pointer.forced_local |= bit;
@@ -5219,20 +5221,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pointer.forced_local &= !bit;
                         }
                         let report_to_app = mouse_mode && pointer.forced_local & bit == 0;
-                        if report_to_app && *button == input::MouseButton::Left {
-                            // The app owns this drag; drop any stale local one.
-                            pointer.drag = None;
-                        }
-
-                        // Send to PTY if mouse mode is enabled
-                        if report_to_app {
-                            let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
-                            pointer.position = (col.min(last_col), row.min(last_row), pixel_coords);
+                        if let Some((col, row, pixels)) = position.filter(|_| report_to_app) {
+                            if *button == input::MouseButton::Left {
+                                pointer.drag = None;
+                            }
+                            pointer.position = (col, row, pixels);
                             if term.send_mouse_press(
-                                *button as u8 | mouse_mods.bits(),
-                                col.min(last_col),
-                                row.min(last_row),
-                                pixel_coords,
+                                *button as u8 | mouse_mods.bits(), col, row, pixels,
                             ).is_ok() && term.grid.modes.mouse_mode != terminal::grid::MouseMode::X10 {
                                 pointer.held.retain(|held| held != button);
                                 pointer.held.push(*button);
@@ -5304,19 +5299,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let row = (((*y - oy).max(0.0) / cell_h as f64) as usize)
                                     .min(target.grid.rows().saturating_sub(1));
                                 let pixels = sgr_pixel_coords(target, *x, *y, ox, oy);
+                                let (col, row, pixels) = target.live_mouse_position(col, row, pixels)?;
                                 let _ = target.send_mouse_move(col, row,
                                     pointer.held.last().map(|b| *b as u8), mouse_mods.bits(), pixels);
-                                (col, row, pixels)
+                                Some((col, row, pixels))
                             };
                             if multi_pane_mouse && !captured {
                                 let Some((pid, rect)) = pane_at(*x, *y) else { continue };
                                 let target = &tab_mgr.active_tab().panes[pid].terminal;
                                 if target.mouse_mode_enabled() {
-                                    report(target, rect.x as f64, rect.y as f64);
+                                    let _ = report(target, rect.x as f64, rect.y as f64);
                                 }
                                 term = tab_mgr.active_terminal_mut();
                             } else if term.mouse_mode_enabled() {
-                                pointer.position = report(term, mouse_offset_x, mouse_offset_y);
+                                if let Some(point) = report(term, mouse_offset_x, mouse_offset_y) {
+                                    pointer.position = point;
+                                }
                             }
                         }
                     }
@@ -5337,13 +5335,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         if !forced_local {
                             let pixel_coords = sgr_pixel_coords(term, *x, *y, mouse_offset_x, mouse_offset_y);
-                            pointer.position = (col.min(last_col), row.min(last_row), pixel_coords);
-                            let _ = term.send_mouse_release(
-                                *button as u8 | mouse_mods.bits(),
-                                col.min(last_col),
-                                row.min(last_row),
-                                pixel_coords,
-                            );
+                            // A captured drag may end over history. Balance the press
+                            // at the last live point, as on focus loss.
+                            let (col, row, pixels) = term.live_mouse_position(
+                                col.min(last_col), row.min(last_row), pixel_coords,
+                            ).unwrap_or(pointer.position);
+                            pointer.position = (col, row, pixels);
+                            let _ = term.send_mouse_release(*button as u8 | mouse_mods.bits(), col, row, pixels);
                         } else if *button == input::MouseButton::Left {
                             // Left button release: Confirm selection + auto copy
                             if let Some(drag) = pointer.drag.take() {
@@ -5386,9 +5384,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
-                        // Send wheel to PTY if any mouse mode is active
-                        // (xterm sends wheel events even in X10 mode)
-                        let use_mouse_wheel = term.mouse_mode_enabled();
+                        // Keep scrolling local until the live screen is restored.
+                        let use_mouse_wheel = term.mouse_mode_enabled() && term.scroll_offset == 0;
 
                         if *finger && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
                             && !term.grid.is_alternate_screen() && term.search.is_none()

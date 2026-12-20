@@ -402,6 +402,26 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("".join(("\033]1337;SetMark\a" if i == 11920 else "")
                         + f"{i:05d} " + "abcdefgh" * 8 + "\r\n" for i in range(11999)))
         display("11999 日本語 \033[1mfinished\033[0m")
+        # Start tracking only after bcon has scrolled back three rows.
+        previous = termios.tcgetattr(0)
+        try:
+            tty.setraw(0)
+            Path(case + ".ready").touch()
+            while not Path("history.track").exists():
+                time.sleep(.02)
+            display("\033[?1000;1006h\033[5n")
+            data = bytearray()
+            while not data.endswith(b"\033[0n"):
+                data.extend(os.read(0, 256))
+            Path("history.tracking").touch()
+            data.clear()
+            while not data.endswith(b"\r"):
+                data.extend(os.read(0, 256))
+            Path(case + ".received").write_bytes(data[:-1])
+        finally:
+            display("\033[?1000;1006l")
+            termios.tcsetattr(0, termios.TCSANOW, previous)
+        return
     elif case in ("wheel", "touchpad"):
         display("scrollback\r\n" + "scrolling\r\n"*36 + "bottom")
     elif case == "mouse":

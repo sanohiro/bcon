@@ -736,6 +736,14 @@ class Guest:
             self.pointer(450, 200, "wheel-up")
             self.pointer(450, 200, "wheel-up", False)
             self.expect(name + "-up", lambda im: self.font.numbered_rows(im, 11960))
+            self.shell("touch history.track && timeout 5 sh -c 'until test -e history.tracking; do sleep .02; done'")
+            # Row 2 is history, row 5 is live row 2. Drag back into history
+            # and release at the last live position, then scroll locally.
+            self.pointer(103, 38, "right")
+            self.pointer(103, 38, "right", False)
+            self.pointer(103, 98, "right")
+            self.pointer(103, 38, "right", False)
+            expected = "\033[<2;10;2M\033[<2;10;2m"
             self.pointer(450, 200, "wheel-down")
             self.pointer(450, 200, "wheel-down", False)
             self.expect(name + "-down", live)
