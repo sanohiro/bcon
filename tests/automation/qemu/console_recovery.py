@@ -210,6 +210,24 @@ systemctl show bcon@tty2 -p NRestarts --value""").split()
         time.sleep(max(0, start+(i+1)*interval-time.monotonic()))
 
 
+def login_state(guest, service):
+    # On tty2 agetty execs login directly. In bcon the prompt child does so.
+    return guest.shell(f"""
+pid=$(systemctl show -p MainPID --value {service})
+[ "$pid" -gt 0 ] || exit 0
+if [ "{service}" = bcon@tty2 ]; then
+    pid=$(pgrep -P "$pid" -x 'bcon-prompt|login') || exit 0
+fi
+comm=$(cat /proc/$pid/comm 2>/dev/null) || exit 0
+case "$comm" in
+    agetty|bcon-prompt) echo prompt ;;
+    login)
+        mode=$(sudo stty -a -F /proc/$pid/fd/0 2>/dev/null) || exit 0
+        if echo "$mode" | grep -qw -- '-echo'; then echo password; else echo retry; fi ;;
+esac
+""").strip()
+
+
 def authenticate_cases(guest, service):
     sh = guest.shell
     sh("sudo systemctl daemon-reload && sudo chvt 2")
@@ -227,16 +245,38 @@ def authenticate_cases(guest, service):
         sh(f"sudo useradd -m -s /bin/bash {user} && sudo chpasswd", f"{user}:{password}\n".encode())
         sh(f"sudo {setup} {user}" if setup else "sudo touch /etc/nologin")
         sh(f"sudo systemctl reset-failed {service} 2>/dev/null || true; sudo systemctl restart {service}")
-        time.sleep(2)
+        wait_for("username prompt", lambda: login_state(guest, service) == "prompt", 15)
         guest.keys(" ".join(user) + " ret")
-        time.sleep(1)
-        guest.keys(" ".join(password) + " ret")
-        time.sleep(4)
-        guest.frame(service + "-" + name)
-        shell = sh(f"pgrep -u {user} -x bash || true").strip()
-        assert bool(shell) == (name in ("valid", "missing")), (name, shell)
-        if shell:
+        # Debian PAM checks /etc/nologin before requesting a password.
+        if name != "maintenance":
+            wait_for("password prompt", lambda: login_state(guest, service) == "password", 10)
+            guest.keys(" ".join(password) + " ret")
+
+        def shell_started(account=user):
+            return sh(f"pgrep -u {account} -x bash || true").strip()
+
+        allowed = name in ("valid", "missing")
+        if allowed:
+            wait_for("login shell", shell_started, 15)
             assert "seat0" in sh(f"loginctl list-sessions | grep -w {user}")
+        else:
+            # Echo can return briefly while PAM is still working. Require the
+            # account-specific decision before checking the next prompt.
+            evidence, expected = {
+                "locked": ("authentication failure", ("retry", "prompt")),
+                "expired": ("account expired", ("retry", "prompt")),
+                "change": ("expired password", ("password",)),
+                "nologin": ("session opened", ("prompt",)),
+                "maintenance": ("FAILED LOGIN", ("retry", "prompt")),
+            }[name]
+            wait_for(f"login decision for {name}", lambda account=user, text=evidence: sh(
+                f"sudo journalctl -b -t login --no-pager | grep -Fi '{text}' | grep -w {account} || true"
+            ).strip(), 15)
+            wait_for(f"{expected} after {name}",
+                     lambda states=expected: login_state(guest, service) in states, 20)
+        sh(f"systemctl is-active --quiet {service}")
+        assert bool(shell_started()) == allowed, name
+        guest.frame(service + "-" + name)
         sh(f"sudo rm -f /etc/nologin; sudo systemctl stop {service}")
         print("PASS", service, name, flush=True)
 

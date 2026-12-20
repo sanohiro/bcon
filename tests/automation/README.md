@@ -212,7 +212,7 @@ Keep these fault tests inside the guest.
 | `crash` | Kill three successive service processes after the login prompt starts and verify a real getty login on the same VT. |
 | `missing-autovt`, `masked-autovt`, `provider-failure` | Remove the alias, mask one instance or simulate a provider with its own getty handoff. Only the masked case must leave the VT without a login. |
 | `fallback`, `oom` | Stop normally, force rapid exits or a 1 MiB service limit, then authenticate through the native getty on the same VT. |
-| `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
+| `getty`, `auth`, `shared-auth` | Compare seven login policies on Debian. Check service liveness, account-specific login journal entries and prompt state for denied or restricted sessions, and verify seat membership for successful shells. Frames are saved for visual review. |
 | `direct`, `direct-crash`, `exec-crash` | End a rootless process with SIGTERM or SIGKILL and check terminal settings and input in the original shell. Kill an exec-launched instance and verify a fresh getty login. |
 | `logind` | Restart logind during rootless use and log in again through getty. |
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
