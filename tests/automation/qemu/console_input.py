@@ -168,9 +168,14 @@ finally:
         assert children() == before
 
     single_prompt()
-    original = prompt()
-    guest.key("ctrl", "d")
-    wait_for("fresh prompt after EOF", lambda: prompt() not in ("", original), 6)
+    service = "systemctl show -p MainPID --value bcon@tty2"
+    renderer = guest.shell(service)
+    for _ in range(6):
+        original = prompt()
+        guest.key("ctrl", "d")
+        wait_for("fresh prompt after EOF", lambda: prompt() not in ("", original), 6)
+    assert guest.shell(service) == renderer
+    print("PASS consecutive EOFs keep the service running", flush=True)
     original = prompt()
     guest.keys("t e s t e r ret")
     wait_for("login started", lambda: not prompt(), 4)

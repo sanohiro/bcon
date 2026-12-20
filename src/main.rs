@@ -144,6 +144,20 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_
     }
 }
 
+// A broken login child can keep exiting while the renderer stays healthy.
+// Only consecutive, short-lived failures count toward service recovery.
+fn login_failures(previous: u8, failed: bool, lifetime: Duration) -> u8 {
+    if failed && lifetime < Duration::from_secs(2) { previous.saturating_add(1) } else { 0 }
+}
+
+#[test]
+fn successful_or_long_lived_logins_break_the_failure_streak() {
+    let short = Duration::from_millis(100);
+    assert_eq!(login_failures(4, true, short), 5);
+    assert_eq!(login_failures(4, false, short), 0);
+    assert_eq!(login_failures(4, true, Duration::from_secs(2)), 0);
+}
+
 fn has_user_session() -> bool {
     std::env::var("XDG_SESSION_ID").is_ok() || std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok()
 }
@@ -2636,7 +2650,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut prev_tab_bar_visible = false;
 
     configure_terminal(tab_mgr.active_terminal_mut(), &cfg, cell_w, cell_h);
-    let mut next_login = Instant::now();
+    let mut login_started = Instant::now();
+    let mut next_login = login_started;
+    let mut rapid_failures = 0;
     let mut login_anchor: Option<terminal::pty::Pty> = None;
     let mut next_session_input = Instant::now();
 
@@ -3212,14 +3228,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             drop(login_anchor.take());
             terminal::pty::finish_reaping();
         }
-        if tab_mgr.tabs.is_empty() || tab_mgr.reap_finished(available_rect) {
+        let reaped = tab_mgr.reap_finished(available_rect);
+        if tab_mgr.tabs.is_empty() || reaped.changed {
             if tab_mgr.tabs.is_empty() {
                 if !persistent_login { break 'main_loop; }
+                rapid_failures = login_failures(rapid_failures,
+                    reaped.failed && login_anchor.is_none(), login_started.elapsed());
+                anyhow::ensure!(rapid_failures < 5, "Login child failed five times in rapid succession");
                 if login_anchor.take().is_some() { terminal::pty::finish_reaping(); }
                 // Administrators may set LOGIN_TIMEOUT in login.defs. Replace the
                 // last login PTY without tearing down the VT and scanout.
                 if let Some(delay) = next_login.checked_duration_since(Instant::now()) { std::thread::sleep(delay); }
-                next_login = Instant::now() + Duration::from_secs(1);
+                login_started = Instant::now();
+                next_login = login_started + Duration::from_secs(1);
                 if drm::shutdown_requested() { break 'main_loop; }
                 let mut login = terminal::Terminal::spawn((grid_cols, grid_rows),
                     (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;

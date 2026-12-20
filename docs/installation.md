@@ -362,6 +362,8 @@ sudo systemctl enable --now bcon@tty2
 
 Do not use the rootless `exec bcon` startup block on the same console.
 
+If five consecutive login children each fail in under two seconds, bcon exits so systemd can restart the service.
+
 If the service hits its start limit (three starts in three minutes), bcon asks systemd to start the usual VT login on that console. Install both service templates. Recovery starts `autovt@` on that VT. If systemd reports the unit as missing, recovery requests `getty@` directly. Masking the provider blocks recovery. The boot configuration stays unchanged. After fixing the cause, log out of the fallback console first. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`. Starting bcon stops the login on that VT.
 
 ### 3. Switch to bcon

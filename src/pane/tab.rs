@@ -258,6 +258,12 @@ impl Tab {
     }
 }
 
+#[derive(Default)]
+pub struct ReapResult {
+    pub changed: bool,
+    pub failed: bool,
+}
+
 /// Manages multiple tabs
 pub struct TabManager {
     pub tabs: Vec<Tab>,
@@ -640,8 +646,8 @@ impl TabManager {
     }
 
     /// Reap every child while preserving the current tab and pane when possible.
-    pub fn reap_finished(&mut self, available: PaneRect) -> bool {
-        let mut changed = false;
+    pub fn reap_finished(&mut self, available: PaneRect) -> ReapResult {
+        let mut result = ReapResult::default();
         for index in (0..self.tabs.len()).rev() {
             let tab = &mut self.tabs[index];
             let dead: Vec<_> = tab
@@ -653,7 +659,8 @@ impl TabManager {
             if dead.is_empty() {
                 continue;
             }
-            changed = true;
+            result.changed = true;
+            result.failed |= dead.iter().any(|id| tab.panes[id].terminal.child_failed());
             if dead.len() == tab.panes.len() {
                 self.remove_tab(index);
             } else {
@@ -662,7 +669,7 @@ impl TabManager {
                 }
             }
         }
-        changed
+        result
     }
 
     /// Number of tabs

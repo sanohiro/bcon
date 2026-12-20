@@ -239,6 +239,13 @@ fn relay_scroll(master: OwnedFd, mut tx: std::os::unix::net::UnixStream) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    Exited,
+    Failed,
+}
+
 /// PTY management structure
 pub struct Pty {
     /// Master side file descriptor
@@ -251,7 +258,7 @@ pub struct Pty {
     /// The direct child or the authenticated supervisor. Only direct
     /// children are signalled and waited for by the renderer.
     child_pid: Pid,
-    reaped: std::cell::Cell<bool>,
+    state: std::cell::Cell<ChildState>,
     hung_up: std::cell::Cell<bool>,
     /// Process and UID the login user was last found in. While that process
     /// keeps that UID one status read confirms it, instead of the /proc walk
@@ -417,7 +424,7 @@ impl Pty {
             short_reads: 0,
             reader: None,
             child_pid,
-            reaped: std::cell::Cell::new(false),
+            state: std::cell::Cell::new(ChildState::Running),
             hung_up: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
             pending_input: Default::default(),
@@ -616,12 +623,14 @@ impl Pty {
     /// Check if child process is alive
     pub fn is_alive(&self) -> bool {
         if let Some(pane) = &self.shared { return pane.alive(); }
-        if self.reaped.get() {
-            return false;
+        if self.state.get() == ChildState::Running {
+            self.state.set(child_state(self.child_pid));
         }
-        let live = child_running(self.child_pid);
-        self.reaped.set(!live);
-        live
+        self.state.get() == ChildState::Running
+    }
+
+    pub fn failed(&self) -> bool {
+        self.state.get() == ChildState::Failed
     }
 
     pub fn unread_output(&self) -> bool {
@@ -660,7 +669,7 @@ impl Pty {
     /// the child first, then walks to grandchildren to find a non-root UID.
     pub fn logged_in_uid(&self) -> Option<u32> {
         if let Some(pane) = &self.shared { return pane.alive().then_some(pane.session.uid); }
-        if self.reaped.get() {
+        if self.state.get() != ChildState::Running {
             return None;
         }
         if let Some((pid, uid)) = self.login_uid.get() {
@@ -779,14 +788,14 @@ pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
     unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) == 0 && count > 0 }
 }
 
-fn child_running(pid: Pid) -> bool {
+fn child_state(pid: Pid) -> ChildState {
     use nix::sys::wait::WaitStatus;
     loop {
         match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..))
-            | Err(nix::errno::Errno::ECHILD) => return false,
+            Ok(WaitStatus::Exited(_, 0)) | Err(nix::errno::Errno::ECHILD) => return ChildState::Exited,
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => return ChildState::Failed,
             Err(nix::errno::Errno::EINTR) => continue,
-            _ => return true,
+            _ => return ChildState::Running,
         }
     }
 }
@@ -905,7 +914,7 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         None => {}
                     }
                     children.retain_mut(|(pid, deadline)| {
-                        if !child_running(*pid) {
+                        if child_state(*pid) != ChildState::Running {
                             return false;
                         }
                         if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -967,7 +976,7 @@ impl Drop for Pty {
         }
         // Closing the controlling PTY also hangs up its foreground job.
         unsafe { ManuallyDrop::drop(&mut self.master) };
-        if self.shared.is_some() || self.reaped.get() {
+        if self.shared.is_some() || self.state.get() != ChildState::Running {
             return;
         }
         if !reaper()
@@ -1255,7 +1264,7 @@ mod tests {
         let child = Pty::spawn_command(cmd, pair, "xterm", &[])?;
         assert!(matches!(waitpid(child.child_pid, None)?,
             nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)));
-        child.reaped.set(true);
+        child.state.set(ChildState::Exited);
         Ok(())
     }
 
@@ -1410,7 +1419,7 @@ mod tests {
             let visible = start.elapsed();
             assert_eq!(marker, *b"ready");
             let status = waitpid(pty.child_pid, None)?;
-            pty.reaped.set(true);
+            pty.state.set(ChildState::Exited);
             assert_eq!(status, nix::sys::wait::WaitStatus::Exited(pty.child_pid, 0));
             if round >= 10 {
                 for (times, value) in samples.iter_mut().zip([opened, spawned, visible]) {

@@ -1651,6 +1651,10 @@ impl Terminal {
     pub fn wants_write(&self) -> bool {
         self.pty.wants_write()
     }
+    pub fn child_failed(&self) -> bool {
+        self.pty.failed()
+    }
+
     pub fn finished(&self) -> bool {
         !self.pty.is_alive() && !self.has_buffered_output() && !self.pty.unread_output()
     }
