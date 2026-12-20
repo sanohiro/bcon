@@ -3,7 +3,10 @@ import unittest
 
 from unittest.mock import Mock
 
-from compare import check_key_frames, key_stages, listing_phases, measure_io, memory_kib, scroll_frames, terminal_counters, timing_gap
+from compare import (
+    check_key_frames, key_stages, image_key_stages, listing_phases, measure_io, memory_kib,
+    pooled_latency, scroll_frames, scanout_stats, terminal_counters, timing_gap, touchpad_samples,
+)
 
 
 class MemoryTest(unittest.TestCase):
@@ -27,6 +30,21 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(memory["Mapping_Heap"]["rss"], memory["Heap_Rss"])
 
 
+class TouchpadTest(unittest.TestCase):
+    def test_first_report_is_timed_and_missing_or_reversed_gestures_are_visible(self):
+        samples = touchpad_samples(
+            [(0, -4), (20_000_000, 4), (40_000_000, -12), (60_000_000, 12)],
+            [(1_500_000, 64), (3_000_000, 64), (42_000_000, 65), (60_000_000, 65)],
+        )
+        self.assertEqual(samples[0], dict(step=-4, reports=2, wrong_direction=0, first_ms=1.5, first_correct_ms=1.5))
+        self.assertEqual(samples[1], dict(step=4, reports=0, wrong_direction=0, first_ms=None, first_correct_ms=None))
+        self.assertEqual(samples[2]["wrong_direction"], 1)
+        self.assertIsNone(samples[2]["first_correct_ms"])
+        late = touchpad_samples([(0, 4)], [(1000000, 64), (5000000, 65)])[0]
+        self.assertEqual((late["first_ms"], late["first_correct_ms"]), (1, 5))
+        self.assertEqual(samples[3], dict(step=12, reports=1, wrong_direction=0, first_ms=0, first_correct_ms=0))
+
+
 class ScrollFramesTest(unittest.TestCase):
     def test_zero_sequences_and_independent_clocks(self):
         flips, events = scroll_frames(
@@ -35,8 +53,29 @@ class ScrollFramesTest(unittest.TestCase):
         self.assertEqual(flips, [200, 210])
         self.assertEqual([event["kms_us"] for event in events], [5010, 5011])
 
+    def test_scanout_uses_refresh_counts_not_number_of_presentations(self):
+        # Three flips over 30 refresh cycles, including sequence wrap.
+        events = [{"sequence": seq, "kms_us": t, "dispatch_us": t + delay}
+                  for seq, t, delay in [(0xfffffff6, 100, 0), (0, 166767, 40000), (20, 500100, 1)]]
+        self.assertEqual(scanout_stats(events), {"scroll_scanout_hz": 60, "scroll_flip_p95_ms": 333.333})
+        self.assertNotIn("scroll_scanout_hz", scanout_stats(events[:2]))
+        for seq in (0, 19):
+            events[0]["sequence"] = seq
+            self.assertEqual(scanout_stats(events), {"scroll_flip_p95_ms": 333.333})
+        events[1]["kms_us"] = 1
+        self.assertEqual(scanout_stats(events), {})
+        self.assertEqual(scanout_stats([]), {})
+
+
 
 class KeyStagesTest(unittest.TestCase):
+    def test_image_response_groups_only_complete_sequences(self):
+        stages = dict(total_ms=[3, 6, 8, 9], echo_ms=[1, 2, 3, 4], queue_ms=[1, 1])
+        result = image_key_stages(stages, [13, 19, 11, 21])
+        self.assertEqual(result["echo_ms"], [1, 2, 3, 4])
+        self.assertNotIn("queue_ms", result)
+        self.assertFalse(image_key_stages(stages, [1, 2, 3]))
+
     def test_one_visible_change_per_key(self):
         frame = "INFO IME round trip: 480 us\nBCON_FRAME_US 10000\n"
         self.assertEqual(check_key_frames(frame * 101, 100), 101)
@@ -47,12 +86,14 @@ class KeyStagesTest(unittest.TestCase):
     def test_key_and_ime_samples_are_independent(self):
         stages = key_stages(
             "INFO IME round trip: 521 us\n"
+            "INFO latency: focused PTY bytes 92518\n"
             "INFO latency: total 8.4 ms = queue ? + send 0.8 + echo 1.1 + wait 0.1\n"
             "INFO IME round trip: 702 us\n"
         )
         self.assertEqual(stages["ime_ms"], [0.521, 0.702])
         self.assertEqual(stages["total_ms"], [8.4])
         self.assertEqual(stages["send_ms"], [0.8])
+        self.assertEqual(stages["pty_bytes"], [92518])
         self.assertNotIn("queue_ms", stages)
 
 
@@ -118,6 +159,11 @@ class TimingGapTest(unittest.TestCase):
         self.assertFalse(timing_gap(self.results, "burst_ms", 1))
         self.assertIn("-30.0% vs foot", timing_gap(self.results, "listing_ms", 1))
 
+    def test_no_ranking_for_different_scroll_thresholds(self):
+        for result in self.results.values():
+            result["touchpad_4_median_ms"] = result["listing_ms"]
+        self.assertFalse(timing_gap(self.results, "touchpad_4_median_ms", 1))
+
     def test_no_terminal_ranking_for_separate_pty(self):
         for result in self.results.values():
             result["drain_ms"] = result["listing_ms"]
@@ -130,3 +176,18 @@ class TimingGapTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.results["kitty"] = invalid
                 self.assertFalse(timing_gap(self.results, "listing_ms", 1))
+
+
+class PooledLatencyTest(unittest.TestCase):
+    def test_pool_raw_keys_across_complete_cycles(self):
+        rows = [
+            dict(cycles_completed=1, latency_ms=[2] * 100, kittyload_latency_ms=[1] * 100),
+            dict(cycles_completed=2, latency_ms=[4] * 100, kittyload_latency_ms=[1] * 90 + [20] * 10),
+        ]
+        stats = pooled_latency(rows, 2)
+        self.assertEqual(stats["latency"]["median_ms"], 3)
+        self.assertEqual(stats["kittyload"], dict(samples=200, median_ms=1, p95_ms=1, p99_ms=20))
+        self.assertEqual(pooled_latency(rows, 3), {})
+        self.assertEqual(pooled_latency(rows[::-1], 2), {})
+        rows[0]["kittyload_latency_ms"].pop()
+        self.assertNotIn("kittyload", pooled_latency(rows, 2))

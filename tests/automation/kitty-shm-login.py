@@ -126,6 +126,14 @@ def main():
             image.write_bytes(b"RGB")
             if not transmit(image, medium="f") or not image.exists():
                 raise RuntimeError("home directory image rejected or removed")
+            if os.getenv("BCON_TEST_FILE_TIMING"):
+                samples = []
+                for _ in range(32):
+                    start = time.monotonic_ns()
+                    if not transmit(image, medium="f"):
+                        raise RuntimeError("repeated file transfer failed")
+                    samples.append(time.monotonic_ns() - start)
+                Path("file-replies-ns").write_text(" ".join(map(str, samples)))
             link = Path(home) / "link"
             link.symlink_to(image)
             if not transmit(link, medium="f") or not link.is_symlink():

@@ -93,7 +93,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Colored Underlines**: SGR 58/59 colored underline with 5 styles (single, double, curly, dotted, dashed)
 - **Synchronized Output**: Mode 2026 flicker-free rendering for fast-updating applications
 - **OSC 4/10/11/12**: Dynamic palette, foreground, background, and cursor color changes
-- **Notifications**: OSC 9 (iTerm2) and OSC 99 (Kitty) desktop notification protocols with toast overlay and progress bar
+- **Notifications**: OSC 9 (iTerm2), OSC 99 (Kitty) and OSC 777 (rxvt) desktop notification protocols with toast overlay and progress bar
 
 ### Input
 - **Keyboard** settings let you change the layout and remap keys such as Caps Lock.
@@ -103,21 +103,21 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 
 ### Split Panes & Tabs
 - **Split panes** to the right with `Ctrl+Shift+Enter` or below with `Ctrl+Shift+D`.
-- **Move between panes** with `Ctrl+Shift+Arrow`. See [shortcuts by preset](docs/keybinds.md).
-- **Pane Resize**: Adjust split ratios with keyboard shortcuts
+- **Move between panes** with `Ctrl+Shift+Arrow` and swap positions with `Ctrl+Shift+P` then `Arrow`. See [shortcuts by preset](docs/keybinds.md).
+- **Resize panes** with the keyboard or drag a divider. Double-click the divider to restore an even split.
 - **Pane Zoom**: Toggle zoom to expand active pane to full screen
-- **Tabs**: Multiple tabs with tab bar display
+- **Tabs**: Click a tab or scroll horizontally or vertically over the tab bar to switch tabs. Scrolling stops at either end. Drag a tab onto another tab to reorder it. Press `Esc` to cancel.
 - **Auto Close**: Dead panes are automatically cleaned up
 - **Mouse Focus**: Click to switch pane focus
 
 ### UX
 - **Copy Mode**: Vim-like keyboard navigation for text selection
-- **Text Search**: Incremental search in scrollback (Ctrl+Shift+F)
+- **Text Search**: Search scrollback with `Ctrl+Shift+F`, optional regular expressions, case controls and per-pane history
 - **Screenshot**: Save terminal as PNG (PrintScreen or Ctrl+Shift+S)
 - **Font Scaling**: Runtime font size adjustment (Ctrl+Plus/Minus)
-- **Notification Panel**: Browse notification history (Ctrl+Shift+N), mute toggle (Ctrl+Shift+M)
+- **Notification Panel**: Open with `Ctrl+Shift+N`. Press Enter or click to jump to the source pane. Toggle mute with `Ctrl+Shift+M`
 - **[Monitor switching](docs/display-selection.md)** — Set resolution and rotation per monitor and switch automatically on connection
-- **Visual Bell**: Screen flash on bell character
+- **Visual Bell**: Flash the current tab on a bell, or mark the ringing background tab with an amber underline until selected
 - **URL Detection**: Ctrl+Click to copy URLs
 
 ## Documentation
@@ -128,6 +128,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 | **[Configuration](docs/configuration.md)** | Config file reference, presets, fonts, Nerd Fonts |
 | **[Display settings](docs/display-selection.md)** | Monitor IDs, resolution, rotation, switching and recovery |
 | **[Keybinds](docs/keybinds.md)** | Full keybind tables (Default / Vim / Emacs) + Copy Mode keys |
+| **[Escape sequences](docs/escape-sequences.md)** | Supported control characters, CSI, private modes, OSC and DCS |
 | **[Kitty graphics compatibility](docs/kitty-compatibility.md)** | Tested versions, apps that work out of the box, required options and caveats |
 | **[Kitty graphics by application](docs/kitty-apps.md)** | Image and video commands, editor settings, aliases and troubleshooting |
 

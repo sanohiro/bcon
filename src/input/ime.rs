@@ -8,7 +8,8 @@
 use super::evdev::{KeyAction, RawKeyEvent};
 use anyhow::{anyhow, Result};
 use log::{debug, info, warn};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// Discover the desktop session bus without mutating the process environment.
 pub fn ensure_ime_environment() -> Option<String> {
@@ -239,6 +240,7 @@ pub enum ImeEvent {
 
 /// Candidate state
 #[allow(dead_code)]
+#[derive(PartialEq, Eq)]
 pub struct CandidateState {
     /// Candidate list (label, text)
     pub candidates: Vec<(String, String)>,
@@ -252,7 +254,48 @@ pub struct CandidateState {
     pub has_next: bool,
 }
 
+/// Only the visible part of an IME page. Indices stay relative to Fcitx's
+/// original page so labels and the selected candidate remain paired.
+pub struct CandidateWindow {
+    pub rows: std::ops::Range<usize>,
+    pub top: f32,
+    pub height: f32,
+    pub indicator: bool,
+}
+
+impl CandidateState {
+    pub const PADDING: f32 = 8.0;
+    pub const GAP: f32 = 4.0;
+
+    pub fn window(&self, anchor: f32, cell: f32, bottom: f32) -> Option<CandidateWindow> {
+        let count = self.candidates.len();
+        let step = cell + Self::GAP;
+        let base = 2.0 * Self::PADDING - Self::GAP;
+        let below = bottom - anchor - cell;
+        let above = anchor.min(bottom);
+        let paging = self.has_prev || self.has_next;
+        let full = base + step * count as f32 + if paging { cell } else { 0.0 };
+        let up = below < full && above > below;
+        let room = if up { above } else { below };
+        // With only one row of space the candidate takes priority over arrows.
+        let indicator = paging && room >= base + step + cell;
+        let fixed = base + if indicator { cell } else { 0.0 };
+        let visible = count.min(((room - fixed) / step) as usize);
+        if visible == 0 { return None; }
+        let selected = self.selected_index.max(0) as usize;
+        let first = selected.min(count - 1).saturating_sub(visible / 2).min(count - visible);
+        let height = fixed + step * visible as f32;
+        Some(CandidateWindow {
+            rows: first..first + visible,
+            height,
+            top: if up { above - height } else { anchor + cell },
+            indicator,
+        })
+    }
+}
+
 /// Preedit segment
+#[derive(PartialEq, Eq)]
 pub struct PreeditSegment {
     pub text: String,
     /// Fcitx format flags, including 16 for the conversion target
@@ -267,6 +310,15 @@ pub struct PreeditState {
 }
 
 impl PreeditState {
+    pub fn update(&mut self, segments: Vec<PreeditSegment>, cursor: i32) -> bool {
+        if self.cursor == cursor && self.segments == segments {
+            return false;
+        }
+        self.segments = segments;
+        self.cursor = cursor;
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
@@ -349,6 +401,42 @@ impl PreeditState {
 #[cfg(test)]
 mod preedit_tests {
     use super::*;
+
+    #[test]
+    fn candidates_follow_the_selection_without_covering_composition() {
+        let mut state = CandidateState {
+            candidates: vec![Default::default(); 9], selected_index: 8,
+            has_prev: false, has_next: true, layout_hint: 0,
+        };
+        let normal = state.window(728., 20., 768.).unwrap();
+        assert_eq!(normal.rows, 0..9);
+        assert_eq!((normal.top, normal.height), (480., 248.));
+        for selected in 0..9 {
+            state.selected_index = selected;
+            let win = state.window(676., 88., 768.).unwrap();
+            assert!(win.rows.contains(&(selected as usize)));
+            assert!(win.indicator && win.top >= 0. && win.top + win.height <= 676.);
+        }
+        let small = state.window(8., 20., 64.).unwrap();
+        assert_eq!(small.rows, 8..9);
+        assert!(!small.indicator);
+        assert_eq!(small.top, 28.);
+        assert!(state.window(8., 20., 40.).is_none());
+        state.candidates.clear();
+        assert!(state.window(8., 20., 768.).is_none());
+    }
+
+    #[test]
+    fn repeated_preedit_keeps_the_same_overlay() {
+        let mut state = PreeditState::default();
+        let text = |format| vec![PreeditSegment { text: "かな".into(), format }];
+        assert!(state.update(text(0), 0));
+        assert!(!state.update(text(0), 0));
+        assert!(state.update(text(0), 3));
+        assert!(state.update(text(16), 3));
+        state.clear();
+        assert!(state.update(text(16), 3));
+    }
 
     #[test]
     fn preedit_keeps_joined_emoji_intact_across_segments() {
@@ -479,14 +567,17 @@ pub struct PaneIme {
 struct EventSender {
     events: mpsc::Sender<ImeEvent>,
     wake: std::os::unix::net::UnixStream,
+    notified: Arc<AtomicBool>,
 }
 
 impl EventSender {
     fn send(&self, event: ImeEvent) -> Result<(), mpsc::SendError<ImeEvent>> {
         use std::io::Write;
         self.events.send(event)?;
-        // A full wakeup pipe is already readable.
-        let _ = (&self.wake).write(&[1]);
+        // The channel owns every event. One byte wakes the entire batch.
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            let _ = (&self.wake).write_all(&[1]);
+        }
         Ok(())
     }
 }
@@ -517,6 +608,7 @@ pub struct ImeClient {
     /// IME event receiver channel
     event_rx: mpsc::Receiver<ImeEvent>,
     wake: std::os::unix::net::UnixStream,
+    notified: Arc<AtomicBool>,
     focus: tokio::sync::watch::Sender<bool>,
     /// Key event sender channel
     key_tx: tokio::sync::mpsc::Sender<RawKeyEvent>,
@@ -539,7 +631,9 @@ impl ImeClient {
         let (wake, signal) = std::os::unix::net::UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         signal.set_nonblocking(true)?;
+        let notified = Arc::new(AtomicBool::new(false));
         let event_tx = EventSender {
+            notified: notified.clone(),
             events: event_tx,
             wake: signal,
         };
@@ -566,6 +660,7 @@ impl ImeClient {
 
         Ok(Self {
             event_rx,
+            notified,
             key_tx,
             wake,
             focus,
@@ -602,8 +697,12 @@ impl ImeClient {
     /// Get all pending IME events
     pub fn poll_events(&self) -> mpsc::TryIter<'_, ImeEvent> {
         use std::io::Read;
-        let mut bytes = [0; 256];
-        while matches!((&self.wake).read(&mut bytes), Ok(n) if n == bytes.len()) {}
+        // The sender can be between setting the flag and writing the byte.
+        // Rearm only after reading it, before draining the channel. A racing
+        // send either belongs to this batch or posts a new wakeup.
+        if self.notified.load(Ordering::Acquire) && matches!((&self.wake).read(&mut [0]), Ok(1)) {
+            self.notified.swap(false, Ordering::AcqRel);
+        }
         self.event_rx.try_iter()
     }
 }
@@ -624,33 +723,31 @@ pub fn connect_in_background(
     uid: Option<u32>,
     address: Option<String>,
     restart_user_daemon: bool,
-) -> std::io::Result<std::thread::JoinHandle<ImeAttempt>> {
-    std::thread::Builder::new()
-        .name("bcon-ime-connect".into())
-        .spawn(move || {
-            let mut bus = None;
-            let client = (|| {
-                let launching = address.is_none() || (uid.is_none() && restart_user_daemon);
-                let address = match address {
-                    Some(address) => {
-                        if uid.is_none() && restart_user_daemon {
-                            start_fcitx5(&address);
-                        }
-                        address
+) -> std::io::Result<crate::utils::background::Background<ImeAttempt>> {
+    crate::utils::background::Background::spawn("bcon-ime-connect", move || {
+        let mut bus = None;
+        let client = (|| {
+            let launching = address.is_none() || (uid.is_none() && restart_user_daemon);
+            let address = match address {
+                Some(address) => {
+                    if uid.is_none() && restart_user_daemon {
+                        start_fcitx5(&address);
                     }
-                    None => {
-                        let new_bus = start_user_bus(
-                            uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()),
-                        )?;
-                        let address = new_bus.address.clone();
-                        bus = Some(new_bus);
-                        address
-                    }
-                };
-                ImeClient::try_new(Endpoint { address, launching })
-            })();
-            ImeAttempt { bus, client }
-        })
+                    address
+                }
+                None => {
+                    let new_bus = start_user_bus(
+                        uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()),
+                    )?;
+                    let address = new_bus.address.clone();
+                    bus = Some(new_bus);
+                    address
+                }
+            };
+            ImeClient::try_new(Endpoint { address, launching })
+        })();
+        ImeAttempt { bus, client }
+    })
 }
 
 async fn preload_group_mozc(connection: &zbus::Connection) -> zbus::Result<()> {
@@ -1023,24 +1120,77 @@ mod launcher_tests {
         Ok(())
     }
 
-    #[test]
-    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
-        let (event_tx, event_rx) = mpsc::channel();
-        let (wake, _signal) = UnixStream::pair()?;
+    fn test_client() -> Result<(EventSender, ImeClient)> {
+        let (events, event_rx) = mpsc::channel();
+        let (wake, signal) = UnixStream::pair()?;
+        signal.set_nonblocking(true)?;
+        let notified = Arc::new(AtomicBool::new(false));
+        let event_tx = EventSender { events, wake: signal, notified: notified.clone() };
         wake.set_nonblocking(true)?;
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let client = ImeClient {
             event_rx,
+            notified,
             wake,
             focus: tokio::sync::watch::channel(false).0,
             key_tx: tokio::sync::mpsc::channel(1).0,
             _cancel: cancel,
             thread: std::thread::spawn(move || { let _ = cancelled.blocking_recv(); }),
         };
+        Ok((event_tx, client))
+    }
+
+    #[test]
+    fn one_wakeup_per_batch_preserves_order_and_rearms() -> Result<()> {
+        let (tx, client) = test_client()?;
+        let mut poll = [crate::read_pollfd(client.wake_fd())];
+        for count in [1024, 1, 2] {
+            for n in 0..count {
+                tx.send(ImeEvent::Commit(n.to_string())).unwrap();
+            }
+            crate::wait_for_activity(&mut poll, std::time::Instant::now() + Duration::from_secs(1));
+            assert_ne!(poll[0].revents & libc::POLLIN, 0);
+            let mut bytes: libc::c_int = 0;
+            // The live client owns this socket and bytes is a writable int.
+            let status = unsafe { libc::ioctl(client.wake_fd(), libc::FIONREAD, &mut bytes) };
+            assert_eq!(status, 0);
+            assert_eq!(bytes, 1);
+            let mut batch = client.poll_events();
+            for n in 0..count {
+                assert!(matches!(batch.next(), Some(ImeEvent::Commit(s)) if s == n.to_string()));
+            }
+            assert!(batch.next().is_none());
+            assert!(!crate::terminal::pty::fd_has_unread_bytes(client.wake_fd()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polling_between_publication_and_wakeup_does_not_lose_the_next_batch() -> Result<()> {
+        use std::io::Write;
+        let (tx, client) = test_client()?;
+        tx.events.send(ImeEvent::Commit("a".into())).unwrap();
+        tx.notified.store(true, Ordering::Release);
+        assert_eq!(client.poll_events().count(), 1);
+        assert!(tx.notified.load(Ordering::Acquire));
+
+        (&tx.wake).write_all(&[1])?;
+        tx.send(ImeEvent::Commit("b".into())).unwrap();
+        assert!(matches!(client.poll_events().next(), Some(ImeEvent::Commit(s)) if s == "b"));
+        assert!(!tx.notified.load(Ordering::Acquire));
+        assert!(!crate::terminal::pty::fd_has_unread_bytes(client.wake_fd()));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
+        let (event_tx, client) = test_client()?;
         let mut state = PaneIme { client: Some(client), ..Default::default() };
         let mut term = crate::terminal::Terminal::new(10, 3)?;
         // A root session without a logged-in owner cannot accept generated text.
         event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
+            alternate: None,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keysym: b'a' as u32, keycode: 30, xkb_state: 0, utf8: "a".into(),
             is_press: true, action: KeyAction::Press, time_usec: 0,
             mods_shift: false, mods_ctrl: false, mods_alt: false,

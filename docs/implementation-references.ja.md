@@ -4,6 +4,20 @@
 
 2026-12-17、bcon `983c19e` を基準に整理。番号は改善計画と共通。今後も症状から参照先を探せるよう、読む関数と bcon に適用できる範囲を記す。リンク先の main/master は変わるので、実験を採用するときは確認した版・コミットと実測結果を追記する。ディストリビューションのパッチがある場合はゲストの版も記録する。
 
+[Windows Terminal の実装調査と採用候補](windows-terminal.ja.md) では、文字・GPU・履歴・設定の比較、[VT と入力](windows-terminal-vt.ja.md)、[bcon での再現実験](windows-terminal-probes.ja.md) を扱う。
+
+[Alacritty の実装調査と採用候補](alacritty.ja.md) では、描画と PTY、[VT と入力の差分](alacritty-vt.ja.md)、[45 件の再生・xterm との照合・検索計測の手順](alacritty-probes.ja.md)をまとめた。
+
+[6 端末のソース再調査と bcon の変更](terminal-review.ja.md) では Windows Terminal、Alacritty、Ghostty、Kitty、foot、Tabby を順に確認し、画像・全角文字の編集、同期描画、貼り付けの修正を記録した。
+
+[WezTerm、iTerm2、VTE の追加調査](terminal-review-extra.ja.md) には絵文字の幅変更、履歴の目印、水平タブ、文字の反復に関する確認と変更を記録した。
+
+[gamescope の実装調査](gamescope.ja.md) は画像の補間、絵文字の透明度、マウス修飾キー、KMS の表示間隔と走査周波数を扱う。
+
+[river と river-classic の実装調査](river.ja.md) はキーの長押し、絶対座標と相対移動の切り替え、ペイン操作時の再描画を扱う。
+
+[wlroots の実装調査](wlroots.ja.md) は表示済みバッファの差分、部分転送と透過判定、virgl の画面検査を扱う。
+
 ## コンソールで問題が起きたときの切り分け
 
 | 症状 | 最初に見るもの | 次に読む箇所 |

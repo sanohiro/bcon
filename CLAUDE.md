@@ -232,6 +232,11 @@ Reference: https://vt100.net/emu/dec_ansi_parser
 - Use `anyhow` for application errors, `thiserror` for library errors
 - Prefer returning `Result` over panicking
 - Use `log` macros for debugging (trace/debug/info/warn/error)
+- When adding or changing an x86-64 AVX optimization (including AVX2 and
+  AVX-512), include the equivalent AArch64 NEON path in the same change.
+  Keep runtime feature checks and a portable fallback. Use shared tests
+  that check both paths against the same reference. Report which paths
+  ran on hardware, ran under emulation or were only cross-compiled.
 - Keep unsafe blocks minimal and well-documented
 - Module structure: one file per major component
 

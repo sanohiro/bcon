@@ -24,8 +24,6 @@ pub struct UiRenderer {
     ebo: glow::Buffer,
     /// Vertex buffer (CPU side)
     vertices: Vec<f32>,
-    /// Current number of rectangles in buffer
-    rect_count: usize,
     rotation: u32,
 }
 
@@ -41,8 +39,6 @@ impl UiRenderer {
 
             // VBO
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let vbo_size = MAX_RECTS * VERTICES_PER_QUAD * VERTEX_FLOATS * 4;
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             // EBO (index buffer)
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
@@ -94,7 +90,6 @@ impl UiRenderer {
                 vbo,
                 ebo,
                 vertices: Vec::with_capacity(MAX_RECTS * VERTICES_PER_QUAD * VERTEX_FLOATS),
-                rect_count: 0,
                 rotation: 0,
             })
         }
@@ -107,7 +102,6 @@ impl UiRenderer {
     /// Clear draw buffer
     pub fn begin(&mut self) {
         self.vertices.clear();
-        self.rect_count = 0;
     }
 
     /// Add rounded rectangle to draw buffer
@@ -120,10 +114,6 @@ impl UiRenderer {
         radius: f32,
         color: [f32; 4],
     ) {
-        if self.rect_count >= MAX_RECTS {
-            return;
-        }
-
         let cx = x + w / 2.0;
         let cy = y + h / 2.0;
         let hw = w / 2.0;
@@ -139,8 +129,6 @@ impl UiRenderer {
             x + w, y + h, cx, cy, hw, hh, radius, r, g, b, a,  // bottom-right
             x,     y + h, cx, cy, hw, hh, radius, r, g, b, a,  // bottom-left
         ]);
-
-        self.rect_count += 1;
     }
 
     /// Add rounded rectangle with drop shadow to draw buffer
@@ -172,7 +160,7 @@ impl UiRenderer {
 
     /// Upload buffer contents to GPU and draw
     pub fn flush(&self, gl: &glow::Context, width: u32, height: u32) {
-        if self.rect_count == 0 {
+        if self.vertices.is_empty() {
             return;
         }
 
@@ -193,17 +181,17 @@ impl UiRenderer {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
 
-            let vertex_bytes: &[u8] = bytemuck_cast_slice(&self.vertices);
-            // Fresh storage each upload: the previous draw may still read the old one.
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);
-
-            // Draw
-            gl.draw_elements(
-                glow::TRIANGLES,
-                (self.rect_count * INDICES_PER_QUAD) as i32,
-                glow::UNSIGNED_SHORT,
-                0,
-            );
+            let stride = VERTICES_PER_QUAD * VERTEX_FLOATS;
+            // Reuse the same indices from zero for each batch, in painter's order.
+            for batch in self.vertices.chunks(MAX_RECTS * stride) {
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
+                gl.draw_elements(
+                    glow::TRIANGLES,
+                    (batch.len() / stride * INDICES_PER_QUAD) as i32,
+                    glow::UNSIGNED_SHORT,
+                    0,
+                );
+            }
 
             gl.bind_vertex_array(None);
             gl.disable(glow::BLEND);

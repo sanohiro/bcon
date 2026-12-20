@@ -1,5 +1,65 @@
 # Real-VT application testing
 
+## Alacritty reference recordings
+
+Run `python3 tests/automation/alacritty_ref.py --checkout /path/to/alacritty`
+as an ordinary user with Python 3.11+ and the bcon build dependencies.
+The tool builds a temporary copy of bcon and compares visible cells
+after replaying the same recording in blocks and one byte at a time.
+Set an absolute `CARGO_TARGET_DIR` to reuse the build across runs.
+A chunk-dependent result fails the run. Differences with Alacritty are
+reported for review since the two terminals intentionally differ.
+See the [pinned revision and probe commands](../../docs/alacritty-probes.ja.md)
+and [expected differences](../../docs/alacritty-vt.ja.md).
+
+## Kitty comparison
+
+After preparing the [GUI guest](#comparing-terminals-in-the-background),
+run `python3 tests/automation/qemu/vt_audit.py --reference kitty` to include
+graphics, text sizing, color and pointer queries. The audit disables Kitty
+shortcuts so key sequences reach the worker. Regular comparisons retain them.
+The guest uses Debian's kitty by default. Set `BCON_COMPARE_KITTY_TXZ` to
+the path of a verified official Linux x86-64 archive to test a different
+version in disposable guests. The comparison records its SHA-256 digest.
+The touchpad samples include both the first report and the first report
+matching the direction of the current gesture.
+
+Run `python3 tests/automation/kitty_indexed.py` on the host to measure
+indexed image refresh costs with used and unused palette entries.
+See the [results](../../docs/kitty-terminal.ja.md) and
+[pinned archive and commands](../../docs/kitty-terminal-probes.ja.md).
+
+## foot comparison
+
+After [preparing the GUI guest](#comparing-terminals-in-the-background),
+run `python3 tests/automation/qemu/vt_audit.py --reference foot` to compare
+the common 211 probes and 33 additional cases. They cover mode changes,
+visibility, selection colors, OSC 66, pointer queries, keypad input and
+wheel delivery on the alternate screen. Run
+`python3 tests/automation/qemu/foot_pixels.py` to compare Sixel overwrites
+and partial scrolling against full redraws.
+
+Both tests and `compare --term foot` use the Debian package by default.
+To test a local release build of foot 1.29.0, set `BCON_COMPARE_FOOT_BUILD`
+to a guest-compatible Meson build directory containing `foot`, `f/foot`
+and `f/foot-direct`. The binaries and terminfo entries are used only in
+disposable guests. See the [results](../../docs/foot-terminal.ja.md)
+and [build and replay commands](../../docs/foot-terminal-probes.ja.md).
+
+## Ghostty comparison
+
+Prepare the [GUI guest](#comparing-terminals-in-the-background) first.
+Run `python3 tests/automation/qemu/vt_audit.py` to compare terminal replies,
+cursor positions and keyboard input. The script prints differences and saves
+both JSON files in the directory it prints. Differences need manual review.
+Use `--pty` only in a disposable terminal since the probes clear the screen
+and change modes.
+
+Run `python3 tests/automation/ghostty_history.py` separately on the host to
+measure bcon search and copy costs in a temporary source tree.
+See the [measurements](../../docs/ghostty.ja.md) and
+[probe details](../../docs/ghostty-probes.ja.md).
+
 ## RPM guests
 
 Run one command per distribution from the repository root. Use the same QEMU
@@ -111,7 +171,8 @@ mpv and casty interactions in a single release build on KVM. Each cycle
 checks video stepping, still image changes, browser form submission,
 history and return to a clean console. The VM directory contains
 `memory.jsonl` with bcon RSS, PSS, per-mapping totals, peak RSS in KiB
-and file descriptor counts during use and after exit. Screenshots show
+and file descriptor counts during use and after exit. `elapsed_s` counts
+seconds since the start of sampling. Screenshots show
 the last cycle. Compare the trend after warm-up since memory retained by
 the allocator or graphics driver can outlive individual applications.
 
@@ -138,20 +199,33 @@ log in again, enable the IME and request administrative termination of the
 new session. Check that the private Fcitx5 process exits promptly.
 
 Run `tests/automation/qemu/test console-recovery CASE` on a KVM host.
-Each invocation uses a fresh Debian overlay with 16 MiB VGA (Virtio VGA for `cursor`), checks QMP
+Each invocation uses a fresh overlay (Debian with 16 MiB VGA by default, Virtio VGA for `cursor` and `fedora`), checks QMP
 for KVM and installs the checkout's release build and service templates.
 Keep these fault tests inside the guest.
 
 | CASE | Check |
 |---|---|
+| `fedora` | Use the Fedora 45 cache from the RPM suite (`work/rpm/fedora/cache`). Repeat the crash test with the distribution’s kmscon service and verify interactive login. |
+| `prompt-crash` | Kill only the login child 15 times. Check three groups of five rapid failures and authenticate through getty. |
+| `prompt` | Run the username reader on a PTY with private guest mount and hostname namespaces. Check unavailable login, manual retry, hostname suppression and repeated line cancellation. |
+| `banner` | Compare literal text with merged issue fragments on tty2. Check masked and shadowed entries, OS identity and VT number after EOF. |
+| `crash` | Kill three successive service processes after the login prompt starts and verify a real getty login on the same VT. |
+| `missing-autovt`, `masked-autovt`, `provider-failure` | Remove the alias, mask one instance or simulate a provider with its own getty handoff. Only the masked case must leave the VT without a login. |
 | `fallback`, `oom` | Stop normally, force rapid exits or a 1 MiB service limit, then authenticate through the native getty on the same VT. |
-| `getty`, `auth`, `shared-auth` | Compare seven login policies on the native and service paths. Inspect the saved frames for prompts. |
+| `getty`, `auth`, `shared-auth` | Compare seven login policies on Debian. Check service liveness, account-specific login journal entries and prompt state for denied or restricted sessions, and verify seat membership for successful shells. Frames are saved for visual review. |
+| `direct`, `direct-crash`, `exec-crash` | End a rootless process with SIGTERM or SIGKILL and check terminal settings and input in the original shell. Kill an exec-launched instance and verify a fresh getty login. |
 | `logind` | Restart logind during rootless use and log in again through getty. |
 | `limits` | Fail a split with EMFILE, fill a private tmpfs and check the original shell and VT input isolation. |
-| `gpu` | Build a temporary debug copy with a one-shot swap failure and blocked recreation. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
+| `gpu` | In a temporary debug build, switch VTs just before a real page flip. Check that losing DRM master during the switch skips display recovery while a foreground EACCES retries the frame. Inject a busy flip and compare the retried frame. Force a one-shot swap failure and write 1 MiB through the PTY while context recreation is blocked. Compare the restored frame, shell PID and keyboard input. Check SGR drags through a failed swap, the notification panel and a tab switch. |
 | `cursor` | Force a failed cursor move in a temporary debug build. Verify software cursor movement and removal at the previous position. |
-| `pointer` | Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, partial high-resolution wheel steps, local double clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
+| `routing` | Detach a running pane and join it below and beside its neighbor. Check both shell PIDs and terminal sizes. Toggle split orientation twice and verify the PTY, dimensions and resize pointer. Check that a two-part config save takes effect on close. Test idle hiding across a drag, wheel input and atomic config replacement. Switch PTYs twice with the previous pane binding. Check that shortcuts leave the pointer visible and a held key sends one character with repeat disabled. Check OSC 22 pointer shapes across a modal panel and a drag between panes. Reveal a hidden pointer with a stationary wheel, check DEC 1003 hover reports and keyboard focus in separate panes, click a divider and drag across the split. Check the resize pointer and guide, cancel with Escape, commit a new PTY width on release and double-click to restore equal sizes. Check a second button and the wheel before releasing the last button. Unplug the last pointing device and reconnect a USB tablet without moving it. |
+| `tabs` | Reorder by keyboard and drag, cancel a drop and verify the focused PTY and neighbor order. Fill the strip with long OSC titles and check a joined color emoji. Check the first and last active indicators and PTYs, scroll at the edge and back, carry fractional horizontal wheel steps across a tab switch, and release an application drag over the bar. Close the first tab and verify the next key reaches the most recently used surviving PTY. Hold both tab shortcuts at the ends, then tap to wrap. |
+| `pointer` | Verify that a swipe or pinch during a drag cannot switch tabs or resize the font. Check that a vertical swipe turning sideways keeps the tab. Use uinput to interrupt swipes and pinches by unplug, focus change, VT switch and sleep. Check concurrent devices, distinct SGR pixel positions during a drag, partial high-resolution wheel steps across device changes and pauses, local double clicks, interrupted and fourth clicks and recovery of a lost release after 8192 motion reports with the guest process stopped. |
 | `soak` | Use the same verified login package as console-session. Record RSS, thread and FD counts after each logout and fail on zombies, PTY sessions or restarts. |
+
+The login soak saves each completed cycle in `soak.tsv` and the service
+journal in `bcon.log`. Both login and media soaks check the log for DRM
+page flip timeouts, including cases where a modeset restored the image.
 
 For a day of repeated logins, use
 `tests/automation/qemu/test console-recovery soak --cycles 1000 --interval 86.4`.
@@ -240,7 +314,9 @@ geometry and tablet selection at 0°, 90°, 180° and 270°.
 Run `tests/automation/qemu/test pointer-latency` on an idle KVM host to
 measure hardware cursor updates. The test instruments a temporary release
 build and uses a disposable guest. A uinput mouse generates 3,000 relative
-motions at a target rate of 1,000 Hz per workload. The output lists rows
+motions at a target rate of 1,000 Hz per workload in ten balanced sweeps.
+A separate check sends 250 outward motions at the right edge and expects
+no cursor moves until the direction reverses. The output lists rows
 written in complete 640-row batches, successful cursor moves, the age of
 the latest input at ioctl completion and gaps between completions. Both
 distributions use milliseconds and include p50, p95, p99 and maximum.
@@ -251,8 +327,10 @@ Run `tests/automation/qemu/test display-recovery` to verify that unplugging a
 preview on a three-output guest returns to its origin. The suite checks safe
 mode and restore history after timeout, mouse modifiers, a custom F12 binding,
 queued key and mouse input during an outage and stale pixels during
-reconnection. It also switches connectors 16 times while another VT
-is active and verifies the final output, mouse coordinates and key input.
+reconnection. The same-size reconnect case splits the terminal again and
+checks that the existing framebuffer served both layouts. It also switches
+connectors 16 times while another VT is active and verifies the final output,
+mouse coordinates and key input.
 
 Run `tests/automation/qemu/test display-profiles` to exercise all 16 pairs of
 source and destination rotations on two virtual connectors. QMP captures both
@@ -317,35 +395,43 @@ or layout changes intentionally, review the frames before adjusting a check.
 
 | Cases | Actions and assertions |
 | --- | --- |
+| `paste-confirm` (opt-in) | Reload the multiline confirmation setting, verify the prompt and Esc cancellation, then check the exact confirmed bytes and bracketed paste bypass. |
+| `word-search`, `path-paste` | Check whole-word highlighting, matching nested brackets and selecting a Japanese word in copy mode, single-line paste, and copying a reported directory containing delimiters. |
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
-| `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. |
-| `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. |
+| `sized-text` | Check OSC 66 cell widths, selection colors, and exact foreground and background pixels after Linux console and FbTerm palette sequences. |
+| `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. Check the background of blank cells left by wide character insertion and deletion. Check a late emoji selector before a wide character in insert mode and restore horizontal tab stops. |
+| `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. Enable tracking while scrolled back, check a local click and a drag release from live text into history, then verify the reported row. Jump to an OSC 1337 bookmark at row label 11920 and return to the live view. |
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
-| `events` | Check SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
-| `split-drag` | Change pane focus during a held left click. Check that only the original pane receives the press and release. |
-| `ime-search` | Compose hiragana and convert to kanji in the search bar. Verify the highlighted result, dismiss search and check that only the next normal key reaches the worker. |
+| `events` | Check X10 press-only tracking, UTF-8 and decimal press/release at column 96, DEC application keypad bytes, VTE and indeterminate progress bars, SGR mouse coordinates, right button, wheel and tap-to-click, plus exact bytes from navigation, editing, function and modified keys. |
+| `split-drag` | Check Alt+Shift+Arrow delivery to the PTY, cancel the swap prompt and swap panes with modifiers released and held. Jump to an OSC 777 notification by keyboard and mouse, and change pane focus during a held left click. Check that only the original pane receives the press and release. |
+| `ime-search` | Compose hiragana and convert to kanji in the search bar. Recall the submitted query, check a case-insensitive regex highlight and verify only the next normal key reaches the worker. Open a second tab, verify that a background bell marks its source tab and check that the tab strip leaves search, preedit, candidates, copy status and notification controls visible. |
 | `ime-search-timeout` (separate) | Suspend Fcitx5 after opening search. Verify the returned keys appear in the query and only the next key after dismissal reaches the worker. |
 | `ime-timeout` (separate) | Suspend fcitx5 in the guest during a focus change and verify that queued keys reach the terminal in order before resuming the daemon. |
 | `split-load` | Type in one pane while the other prints continuously. Change focus by mouse, interrupt the writer, find and clear a match in the left pane, compose Japanese in the right pane and close the split. |
 | `ime-flag` | Type kokki in Mozc, page through conversions, check the British and Japanese flag glyphs in the inline selection and candidate list, then verify the committed pair of regional indicators. |
-| `ime-bottom` | Check the candidate window above the last row and commit Japanese at the right edge. |
+| `ime-bottom` | Check the candidate window above the last row, then enlarge the font and select the last Mozc candidate without obscuring the search bar. |
 | `ime-edge` | Compose at column 99 of 100. Verify that both the hiragana and converted kanji move left enough to leave room for the caret, then check the committed line. |
 | `ime`, `bash`, `zsh` | Type nihongo, verify the hiragana and converted kanji at the insertion cell, move between segments in a multi-segment Mozc conversion, verify the inline red apple and the red and green apples in the candidate list, check cancellation and commit, echo Japanese in both shells and check OSC 133 hooks on command failure. Navigate from live output to an earlier Starship prompt and back. |
 | `nvim`, `lazyvim`, `emacs`, `doom` | Complete a filename, split a 62-line document, search for an off-screen target, close the split, edit, undo, compose Japanese at the insertion point, save and compare the entire file. |
 | `tmux`, `nvim52` | Set the clipboard with OSC 52 through the application and check a real paste. |
 | `link`, `rg`, `delta`, `eza-link` | Ctrl-click the displayed OSC 8 links and compare pasted URIs. Also check search and diff content and the full-width diff separator. |
 | `tmux-panes` | Switch panes with the tmux prefix, type on each side, check the continuous divider and verify that closing the pane clears it. |
-| `kitty-shm` | Run the login probe, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
+| `kitty-shm` | Run the login probe, save 32 regular file reply times in `file-replies-ns.txt`, verify the first RGB image, remove one image before delivery and check the open error, reversed colors on the next frame and cleanup. |
 | `fetch-logo` | Resize the test bars with img2sixel, pass the encoded logo to fastfetch, verify the bars beside OS information and check cleanup. |
 | `fastfetch`, `starship`, `eza` | Check system and terminal fields, Git branch, filenames and distinct Nerd Font icons. |
-| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts. |
+| `sixel`, `kitty`, `chafa`, `timg` | Check color order, image origin and scaled dimensions. Timg can dither pixels in the first band. The standalone Kitty case also verifies a 60×40 virtual image with omitted cell counts and a 20×12 update inside an existing 60×40 frame, followed by two edits in one synchronized update. Verify the surviving frame after deleting the middle and root frames. The Sixel case checks that a Kitty transmission with the highest 32-bit ID followed by a Kitty delete-all preserves Sixel pixels, then checks pixel shifts after character insertion and deletion and the covered area when VS16 arrives in a later frame. |
 | `fetch-kitty` (opt-in) | Run `tests/automation/qemu/test --only fetch-kitty` to check the PNG logo and adjacent Debian text after Fastfetch queries the cursor position. |
-| `yazi` | Inspect the preview divider, switch to a reversed image, move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
+| `yazi` | Inspect the preview divider, press j four times in quick succession and require both the fifth selection and its reversed image. Record the sampled blank duration, stale previews, decodes, texture uploads and time from the last key in `yazi-rapid.json`. Move to a text preview, page through 61 entries and restore the first image. Check for an old preview beneath the text. |
 | `lazygit`, `btop`, `zellij` | Stage and unstage a diff and verify the Git index, filter and reset the process view, check the dividers, run commands in both sides of a split and close the right pane. |
 | `mpv`, `video` | Switch images forward and back, step a paused YUV video and resume playback. Check both color regions, their seam and the empty margins. |
 | `casty` | Click an input on a local page, submit a form, verify the HTTP request, go back and forward and check the displayed page colors. |
 | `ucs` | Save the ucs-detect wide-character sample to `width.json`. Any difference from the guest's wcwidth tables fails the case. |
+
+The touchpad case pauses the two fingers before the first complete
+scroll step. It checks for the same 1–19 pixel shift across the grid,
+including the last row, and verifies that the bottom margin stays clear.
+It then completes the gesture and returns to live output.
 
 The guest creates a temporary Linux uinput touchpad for libinput. No host
 input device or host root access is needed. LazyVim uses its starter with
@@ -401,21 +487,54 @@ alone. `tests/automation/qemu/check shared` also runs stock mpv playback tests.
 
 Run `tests/automation/qemu/test --only planes vt` for the direct scanout
 regression. The pinned virtio guest must show the expected pixels, enter
-direct scanout and return to GPU composition with a release fence. Check
+direct scanout even with another placement in scrollback, and return to
+GPU composition with a release fence. Check
 `planes-*.png` alongside the KMS layout transitions in `bcon.log`.
 
+Run `tests/automation/qemu/test --only kitty-keys bash zsh` to check
+Shift+A and Shift+3 in raw Kitty keyboard reports and copy Japanese
+command output using OSC 133 marks. The guest binds Ctrl+Shift+O for
+the shell test only. The worker reads the pasted result after shell exit.
+
+Run `tests/automation/qemu/test --only key-modes input` to hold A for 800 ms with DECARM off and on, check Enter with LNM enabled and disabled, check Backspace and Delete in both legacy modes, and verify that the next input starts with an empty line. Before sending keys, the guest verifies modifyOtherKeys, printer status, tab stop, palette and rendition replies. It cancels three requests before a valid one and checks the reply stream. The `dec-rectangle` frame checks every pixel in an 80×60 fill copied to a second rectangle and then erased from the original.
+
+Run `tests/automation/qemu/test --only kitty-pad paste-bytes drag-history mouse`
+to check Super+Ctrl+0 alongside the Ctrl+0 binding, keypad press/release reports, raw plain and bracketed
+paste bytes, stationary edge scrolling, and ordinary horizontal selections.
+The drag case checks every copied line, including those outside the viewport.
+
+Set `BCON_TEST_DAMAGE_PNG=damage.png` when running the ignored `bench_gpu_text`
+test to save the updated region in blue for each ASCII edit. The test compares
+the full RGBA target with a fresh repaint before adding the tint.
+The test replaces four textures of different sizes over eight frames,
+verifies all replacement pixels and expects only four allocations.
+It also checks clipped image quads and restores all five software pointer
+shapes at the center and edges. The pointer timings include the background
+copy and GL completion only. Run `tests/automation/qemu/test console-recovery cursor`
+to check for trails across buffer swaps after hardware cursor failure.
+The standalone `kitty` case checks alpha blending in reverse image ID order
+and reveals the lower layer by deleting the higher one. It also reduces two
+240×80 images to 60×20. A pattern with 25% white coverage must produce gray.
+Opaque red and transparent blue alternate in pairs and as single columns.
+Both halves must produce half-intensity red on black. Additional fixtures
+check 4× reduction on each axis alone and 8× reduction on both axes using
+different colors to detect stale frames.
+
 Run `tests/automation/qemu/test --only row-damage` to compare eight
-dense edits, including cursor jumps and Japanese text, against a full repaint.
+dense edits against a full repaint. This includes cursor jumps, Japanese text,
+italic overhangs, combining marks and removing decorated text between two
+unchanged rows.
 The same terminal then switches to a sparse prompt for eight more edits.
 The second comparison checks shrinking text, colored Japanese glyphs and
 the adjacent rows after direct back buffer reuse.
 Run `tests/automation/qemu/test rows` for the release timing benchmark,
 or append paths to multiple bcon binaries in the desired order. Each
 binary gets its own disposable guest. The worker reads 80 keys per case
-and waits for the controller to capture the final display. The ten cases
+and waits for the controller to capture the final display. The twelve cases
 cover a line edit, a distant status update, one- and four-line scrolls,
-edits below a Kitty preview, edits in its rows, edits below two previews
-and deletion of both images, followed by plain and styled sparse prompts.
+edits below a Kitty preview, edits in its rows, one- and three-line edits below two
+previews, deletion of both images, a full grid of alternating backgrounds,
+and plain and styled sparse prompts.
 Color probes check both previews and the cleared regions after deletion.
 Inspect the first preview sample as well as the steady-state percentiles.
 
@@ -443,14 +562,31 @@ VRR restoration, safe mode after a simulated flip timeout, invalid layout
 and buffer lifetime checks. The
 video-only comparison excludes common video upload. The text-only
 comparison excludes common foreground rendering. Both exclude vblank.
+The alternating-frame test measures preparation only. It compares forcing
+an upload with reusing the retired buffer, flips between distinct images
+and checks that a late alpha rejection invalidates partially written pixels.
+The patch comparison writes one 64×40 region or two opposite 64×40 corners
+of a retired image. Each case also times a full upload of the same changes.
+All paths include DMA synchronization and dirty notification.
+The live test waits for cursor installation because the initial modeset
+discovers planes only after rendering its first GL frame.
 
 After the probes release DRM, the runner bind-mounts the VKMS card over
 card0 inside the guest and launches the normal bcon binary. Inspect
-`state-0` through `state-10` for guest DRM debugfs snapshots. Only the
+`state-0` through `state-15` for guest DRM debugfs snapshots. Only the
 video framebuffer should change on frames 1, 5 and 8. Only the terminal
 framebuffer should change on frames 2 and 7. Both should change on
 frames 3 and 6. Frames 8–10 compare the combined subtitle planes with
 the GL cursor fallback and verify removal. See `subtitle-*.png`.
+Frames 11–15 compare every pixel after edits in opposite corners and the interior, a transparent
+edit at the lower right that requires GL and a return to opaque scanout.
+Inspect `patch-*.png` for the reconstructed image area.
+The cursor test changes all five OSC 22 shapes twice. It checks the
+256×256 VKMS cursor plane at the original position, compares artwork
+between cycles and verifies that bcon allocates each shape once. The
+terminal and video framebuffer IDs must remain unchanged. The atomic
+probe masks the primary input fence property on one commit and checks
+that rejected layouts also skip fence export.
 Yazi then opens, leaves and revisits a 360×680 Sixel preview.
 The runner checks that a trailing synchronized update keeps the image
 on its plane and that Yazi can still process input and exit.
@@ -504,6 +640,13 @@ tests/automation/qemu/compare --term bcon --virgl --only shm30
 
 Run all three with `tests/automation/qemu/check virgl`. This group is
 opt-in because the host needs a supported GPU and matching modules.
+
+Run `tests/automation/qemu/test --virgl --only planes kitty` to check the
+vertical orientation of direct scanout, GL composition and transitions.
+The capture hook follows the flip argument to QEMU's `egl_fb_blit` for
+both the counter row and full frames. This requires an interposable blit
+symbol for bottom-up sources, as in Debian's modular QEMU 11.1.3.
+Without a blit callback the capture assumes a top-down source.
 
 The guest runs bcon on virtio-vga-gl. Only the QEMU process uses the
 offscreen SDL driver and the capture library compiled in its temporary
@@ -571,11 +714,22 @@ Ghostty 1.4.0 Debian package from mkasberg/ghostty-ubuntu. Both GitHub
 artifacts have pinned SHA-256 digests in `qemu/gui.py`. Prepare one image
 at a time. Selecting foot or Alacritty creates a second cached layer
 (`gui-foot-alacritty.qcow2`) over `gui.qcow2` with both Debian packages.
-If rebuilding the GUI base, rebuild its dependent layer too. Normal runs
+Selecting Tabby creates a separate `gui-tabby-1.0.238.qcow2` layer with
+the SHA-256 checked Linux x64 package. The profile uses xterm.js Canvas
+on Wayland with 10×20 cells. The memory sampler covers only the main
+process, so omit Electron from total-memory comparisons. See the
+[Tabby measurements and limitations](../../docs/tabby-terminal.ja.md).
+If rebuilding the GUI base, rebuild its dependent layers too. Normal runs
 use offline overlays with no host display or input.
 
 ```sh
-# All comparisons, one VM at a time
+# Optional Tabby comparisons and PTY responses
+tests/automation/qemu/compare --term tabby bcon --functional --jobs 2
+tests/automation/qemu/compare --term tabby bcon --bench
+tests/automation/qemu/compare --term tabby bcon --only touchpad
+python3 tests/automation/qemu/vt_audit.py --reference tabby
+
+# Default comparisons, one VM at a time
 tests/automation/qemu/compare
 
 # Parallel functional run, up to four 4 GiB guests
@@ -583,6 +737,7 @@ tests/automation/qemu/compare --functional --jobs 4
 
 # Timing only. For repeated measurements add --repeat 3.
 tests/automation/qemu/compare --bench
+tests/automation/qemu/compare --only touchpad
 
 # Compare the scrolled frame with a full redraw and check Unicode widths
 tests/automation/qemu/check scroll
@@ -660,12 +815,47 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and alternate screen use. Unicode sequence widths are reported separately.
   `ucs` compares the guest's wcwidth sample. A width match does not prove a
   font contains the glyph.
+  With `BCON_FRAME_TIMING=1`, bcon also answers 100 serial PTY queries
+  while the cursor is hidden. Each reply must match its expected format.
+  `query_us` measures the complete exchange on the guest. `query_frames`
+  includes a further 100 ms to catch delayed page flips and must be zero.
+  A second pass sends 100 groups of controls that leave the display
+  unchanged, each followed by a status request. The same timing and
+  zero-frame checks apply to `state_us` and `state_frames`. The `xterm`
+  pass checks 560 exchanges covering FbTerm colors, Linux palette reset,
+  DEC display extent and device status,
+  VTE termprops, conditional prompt newlines, cell metrics, rxvt color aliases,
+  terminal parameters, scroll mode, key modifiers, printer and locator
+  status, palette and rendition stacks, tab stops, cursor reports,
+  rectangle attributes, cancelled queries and status strings. Three more
+  passes cover empty synchronized updates (`sync`), Kitty transfers
+  to an unplaced image ID (`transmit`) and deletes of a missing ID
+  (`delete`). Each records the same `_us` and `_frames` fields. The
+  transfer pass reuses a single 1×1 image across all 100 requests.
+  The remaining passes check a failed put (`missing`), edits and copies
+  to an inactive frame (`animation`) and status requests with 128
+  virtual placements (`registry`). Two more passes clear an already empty
+  line with EL and ECH (`erase`) and rewrite the same status followed by
+  carriage return (`repeat`). Setup and cleanup are outside the measurement
+  window. Two passes exercise cursor moves with the text cursor hidden
+  (`hidden`) and a Kitty animation with one timed frame and a gapless
+  root (`stationary`). Three image passes edit pixels outside a visible
+  source rectangle (`crop`), blend transparent pixels and write matching
+  pixels (`unchanged`), and put the same numbered overlay at its current
+  position (`replace`). All fifteen frame counts must be zero.
+  The `kitty` interaction case also reveals an edited pixel by changing
+  the source rectangle and checks the resulting color.
+  Run `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`.
 - `style` checks an 80-step RGB ramp. Its screenshot also shows typography,
   emoji, Powerline and Braille. `geometry` checks continuous box strokes.
   `chafa`, `timg` and `sixel` explicitly request Sixel. `video` and `mpv`
   explicitly request Kitty graphics. A blank frame is specific to that path.
 - `keys` compares key sequences and SGR mouse coordinates against one wheel
-  report per notch. Terminals may scale wheel events. `ime` checks the
+  report per notch. Terminals may scale wheel events. With
+  `BCON_FRAME_TIMING=1`, the bcon worker also reads two keys with echo
+  disabled and a hidden blinking cursor. Between them, three Shift+PageDown
+  presses try to scroll past the live edge. The scroll attempts and the
+  second key must leave `hidden_key_frames` at zero. `ime` checks the
   preedit, conversion and committed text from the same Ctrl+Space sequence.
   Compositor IME integration and terminal bindings both affect this result.
 - `clipboard`, `tmux` and `nvim52` exercise OSC 52 and compare the actual paste.
@@ -692,6 +882,9 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   shows medians and p95 in microseconds for frames with an image upload.
   The JSON includes sample counts. Main-thread PTY reads, strict Base64
   decoding and streaming RGB expansion accumulate between submissions.
+  AVX2 and NEON can decode straight into recycled RGBA storage.
+  This work counts towards decode. Compare the per-frame sum of decode
+  and convert when evaluating decoder changes.
   Upload measures GL calls including transfers before rendering. The
   `preupload` count tracks timed replacements during pending display flips.
   This time overlaps upload. Swap includes the buffer lock and
@@ -717,8 +910,13 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and its subset `shm_open_errors` for disappearing shared-memory names.
   mpv can report zero drops even when bcon cannot open every frame.
 - `--cycles N` repeats selected timing cases in the same live terminal.
-  The gallery and `result.json` show the last cycle. The gallery also
-  compares first and last memory samples for each workload. Each completed cycle
+  The gallery and `result.json` show the last cycle. For key, typing,
+  click, Sixel preview and Kitty transfer latency, `pooled_latency` and
+  the gallery's “all cycles” rows also summarize all raw events across
+  completed runs. Each case needs 100 samples in every requested cycle.
+  The pooled p95 and p99 use nearest ranks across the combined samples.
+  The gallery compares first and last memory samples for each workload.
+  Each completed cycle
   appends all measurements, cumulative elapsed time and terminal RSS to
   `cycles.jsonl`. Each record also includes `memory_kib` for each completed
   workload. The guest reads the terminal process's `smaps_rollup` and
@@ -814,6 +1012,16 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   and `scroll-redraw.png` pixel for pixel. The surfaceless GPU benchmark also
   compares the final RGBA pixels after 120 frames with 1, 8 and 30 rows
   per step. The 30-row case deliberately exceeds the live cutoff.
+- `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only kittyload preview --cycles 3`
+  records `kittyload_key_stages` and `preview_key_stages` for each cycle.
+  Compare each stage by index with the matching host `*_latency_ms`
+  list. `pty_bytes` counts bytes parsed for the focused pane after
+  key transmission through the batch that first changes its output.
+  The guest tracks the first visible output change after key
+  dispatch, which can be an image update. Only the host checks the
+  response marker. A missing guest total invalidates alignment for the
+  entire cycle of that case. Stages with missing samples are omitted.
+  The idle frame-count check does not apply to continuous image updates.
 - `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only latency`
   records bcon's key stages in `key_stages` and shows medians in the HTML
   report. Queue runs from the libinput timestamp to key handling. Send
@@ -836,6 +1044,11 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   timestamp and guest monotonic dispatch time in microseconds. The scroll
   result includes these as `scroll_drm_flips`. A sequence can remain zero
   on virtual hardware. Check clock domains before subtracting timestamps.
+  For a fixed output, `scroll_flip_p95_ms` measures the nearest-rank 95th
+  percentile of consecutive KMS timestamp gaps. `scroll_scanout_hz` divides
+  refresh counts by elapsed KMS time over at least 500 ms. It is omitted
+  for stationary or reset counters. Neither metric measures key latency.
+  Do not combine traces from different CRTCs or modes.
   Compare `scroll_retired_us` relative to the worker start with
   `updates` and host `scroll_poll_ms`. These clocks have different origins.
 - `BCON_STARTUP_TIMING=1` records cumulative `startup_us` in the guest
@@ -870,6 +1083,21 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   the achieved rows per second alongside each timing. The mouse test
   measures left button press to visible response. It requires a matching
   SGR release before the next press. Both tests record 100 samples.
+  Each entry in `click_capture_counts` counts screen reads up to and
+  including the first matching image for the corresponding entry in
+  `click_latency_ms`. These reads can sample the same guest frame.
+- `--only touchpad` measures the time from the first two-finger motion
+  submitted through guest uinput to the first complete SGR wheel report
+  read by the foreground application. Both timestamps use the same guest
+  monotonic clock. It includes gesture recognition and the distance
+  needed to produce a wheel step. It excludes display response and
+  physical device latency. Run separately from `--bench` with one job.
+  The fixture alternates directions for 20 gestures at each speed,
+  moving 0.4 or 1.2 mm per sample with a 12 ms pause. Each gesture has
+  17 movements and a lift. The JSON records the first delay, report
+  count and wrong-direction count per gesture. Missing or reversed
+  gestures fail the check. Scroll multipliers and thresholds vary, so
+  compare the number of reports as well as the median and p95.
 - `scroll` counts distinct frame markers captured during 120 updates paced
   at 60 Hz, four new lines per update. This is a lower bound on observed
   updates. `flood` reports the median of three 10,000-line bursts of 70 ASCII
@@ -917,7 +1145,8 @@ Run each cache condition separately on both backends. One invocation
 requires KVM and reuses one guest. Round zero primes both builds and
 saves the worker frames. Exclude it from statistics. The next ten pairs
 (change with `--repeat`) alternate AB and BA. Read `summary.json` for inclusive quartiles, median reduction and
-paired wins. See `samples.jsonl`,
+paired wins. The top level covers the first visible marker. The `rss`
+section compares resident memory in KiB. See `samples.jsonl`,
 `builds.json`, per-launch logs and `qemu.log` in the printed directory.
 The worker draws the green strip and text used by `compare`. The launcher
 and signaling differ, so compare times within a harness.
@@ -970,7 +1199,8 @@ The worker sets raw input before displaying the marker. The host sends
 x after the specified delay and waits for the worker to draw a second
 color strip with x. Read `echo_ms` (key injection to visible echo) and
 `launch_to_echo_ms` (from the same start as `visible_ms`, including the
-delay) in `samples.jsonl`. The summary still covers the first marker.
+delay) in `samples.jsonl`. The `echo` and `launch_to_echo` sections in
+`summary.json` compare these times across complete pairs.
 In these runs CPU and memory sampling follows echo detection.
 
 For a diagnostic run add `--virtio-tablet` to replace QEMU's USB tablet
@@ -979,9 +1209,17 @@ earlier reports. Each guest records `input-devices.txt`. Match
 `Handlers=... eventN` against `eventN_start` and `eventN_open` in
 `startup_us`. Their difference measures the first open attempt of the
 node, including any libseat request. It also records failed opens.
-`libinput_start` to `libinput_assign` measures context creation.
+With tracing enabled, `summary.json` pairs the event numbers under
+`device_open` with their device names from that boot. It also summarizes
+`seat_assignment`, `font_lookup` and `keymap`. Each interval is included
+only when both endpoints are present in every measured launch of both
+builds. Compare names across guests because event numbers can change.
+`libinput_start` to `libinput_assign` measures context setup.
 `libinput_assign` to `libinput` includes enumeration and device opens.
-Measure keymap setup separately from `xkb_start` to `input`.
+The font lookup worker compiles the keymap from `xkb_start` to
+`xkb_ready` before `fonts_start`. Measure the remaining wait and
+keyboard setup from `libinput` to `input`. Older builds start keymap
+compilation after `libinput` and lack `xkb_ready`.
 
 If the GPU worker can prepare renderers during input setup,
 `surfaceless_start` precedes the temporary binding, `worker_gles_symbols`
@@ -1313,6 +1551,14 @@ with a pixel readback outside the timer. It also draws 120 equal-sized
 batches of rectangles, both queued and with a finish after each batch,
 and checks every rectangle without any scroll copies. The scroll checks
 compare both copy and ring rendering pixel for pixel with a full redraw.
+
+The image test changes two 64×40 regions of a 1024×768 RGBA texture.
+It reports the size of their bounding rectangle and times a single merged
+edit (`bounds`) against two edits passed to the production upload policy
+(`adaptive`). It runs four passes in ABBA order, discarding the first four
+of 32 frames per pass. Each sample includes texture update, full image draw
+and `glFinish`. After each pass it verifies the unpack stride was reset and
+compares every pixel with the CPU image outside the timer.
 
 On Parallels ARM64 with virgl, reusing a single instance buffer sometimes
 left rows blank or drew a later batch in their place. Even four rotating

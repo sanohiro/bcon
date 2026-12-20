@@ -2,7 +2,7 @@
 use super::{
     device::connector_priority,
     display::select_mode,
-    hotplug::{same_mode, ConnectorChanges},
+    hotplug::{same_timing, ConnectorChanges},
     ConnectorSnapshot, Device, DisplayConfig,
 };
 use crate::config::DisplayOutputConfig;
@@ -225,7 +225,7 @@ impl Profiles {
 
     pub fn baseline(&self, h: Handle, live: Option<Mode>, modes: &[Mode]) -> Option<Mode> {
         live.filter(|m| {
-            !self.replaced.contains(&h) || modes.iter().any(|other| same_mode(m, other))
+            !self.replaced.contains(&h) || modes.iter().any(|other| same_timing(m, other))
         })
         .or_else(|| self.history.get(&h).copied())
     }
@@ -325,12 +325,10 @@ impl Profiles {
 
     pub fn startup(&self, device: &Device) -> Result<DisplayConfig> {
         let mut connected = device.get_connected_connectors();
-        connected.sort_by_key(|(_, c)| {
-            if self.startup == DisplayStartup::Safe
-                && device
-                    .find_crtc_for_connector(c)
-                    .is_ok_and(|(_, m)| m.is_some())
-            {
+        // Keep driver queries out of the comparator. A disconnected route
+        // need not search for a free CRTC just to rank a safe startup.
+        connected.sort_by_cached_key(|(_, c)| {
+            if self.startup == DisplayStartup::Safe && device.is_driving_display(c) {
                 -2
             } else {
                 self.priority(c)
@@ -408,18 +406,18 @@ impl Profiles {
             }
             for mode in current
                 .iter()
-                .filter(|m| !c.modes().iter().any(|other| same_mode(m, other)))
+                .filter(|m| !c.modes().iter().any(|other| same_timing(m, other)))
                 .chain(c.modes())
             {
                 let (w, h) = mode.size();
                 let mut tags = String::new();
-                if current.is_some_and(|m| same_mode(&m, mode)) {
+                if current.is_some_and(|m| same_timing(&m, mode)) {
                     tags.push_str(" [current]");
                 }
                 if mode.mode_type().contains(ModeTypeFlags::PREFERRED) {
                     tags.push_str(" [preferred]");
                 }
-                if candidate.is_some_and(|m| same_mode(&m, mode)) {
+                if candidate.is_some_and(|m| same_timing(&m, mode)) {
                     tags.push_str(" [candidate]");
                 }
                 println!("  {w}x{h} @ {} Hz{tags}", mode.vrefresh());
@@ -483,9 +481,23 @@ mod tests {
         let mut raw = drm_ffi::drm_mode_modeinfo::default();
         let a = Mode::from(raw);
         raw.name[30] = 7;
-        assert!(super::super::hotplug::same_mode(&a, &raw.into()));
+        assert!(super::super::hotplug::same_timing(&a, &raw.into()));
         raw.clock += 1;
-        assert!(!super::super::hotplug::same_mode(&a, &raw.into()));
+        assert!(!super::super::hotplug::same_timing(&a, &raw.into()));
+    }
+
+    #[test]
+    fn changed_preference_still_invalidates_the_connector_snapshot() {
+        let mut before = screen(1, 7);
+        before.modes = vec![mode(1280, 720)];
+        let mut after = before.clone();
+        let mut raw: drm_ffi::drm_mode_modeinfo = before.modes[0].into();
+        raw.type_ = 0;
+        after.modes[0] = raw.into();
+        assert!(same_timing(&before.modes[0], &after.modes[0]));
+        let handle = before.handle;
+        let changes = crate::drm::hotplug::detect_changes(&[before], &[after]);
+        assert_eq!(changes.mode_changed, [handle]);
     }
 
     #[test]
@@ -582,6 +594,31 @@ mod tests {
         let choice = p.resolve(a.handle, &a.port);
         assert!(!choice.primary);
         assert_eq!(choice.rotation, 90);
+    }
+
+    #[test]
+    fn duplicate_monitor_invalidates_a_saved_preview_without_unplugging_it() {
+        use crate::drm::output::RestoreTarget;
+        let original = screen(1, 77);
+        let mut profiles = Profiles::new(&Default::default(), DisplayStartup::Manual,
+            std::slice::from_ref(&original));
+        let config = DisplayConfig {
+            connector_handle: original.handle,
+            crtc_handle: std::num::NonZeroU32::new(3).unwrap().into(),
+            mode: mode(1920, 1080),
+            width: 1920, height: 1080, rotation: 90, hdr: Default::default(),
+        };
+        let mut target = RestoreTarget::new(&config, false);
+        for serial in [78, 77] {
+            let old = [original.clone()];
+            let new = [original.clone(), screen(2, serial)];
+            let changes = crate::drm::hotplug::detect_changes(&old, &new);
+            let invalidated = profiles.update(&new, &changes);
+            assert_eq!(invalidated.contains(&original.handle), serial == 77);
+            assert!(!target.disconnected(&changes, &invalidated));
+            assert_eq!(target.matches(&config), serial != 77);
+            profiles.identify(&old);
+        }
     }
 
     #[test]

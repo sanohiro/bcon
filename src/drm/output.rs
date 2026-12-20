@@ -1,6 +1,6 @@
 //! Reprobe before each display change. Never reuse stale connector routing.
 use super::{
-    hotplug::same_mode,
+    hotplug::same_timing,
     scanout::{Frame, Scanout},
     Device, DisplayConfig, SavedCrtc,
 };
@@ -77,9 +77,11 @@ fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool)
     low.sort_by_key(|m| safe_order(*m, max_pixels));
     let mut result = Vec::new();
     let mut push = |m| {
-        if !result.iter().any(|other| same_mode(other, &m)) {
-            result.push(m);
+        if result.iter().any(|other| same_timing(other, &m)) {
+            return false;
         }
+        result.push(m);
+        true
     };
     if !safe {
         push(first);
@@ -98,8 +100,12 @@ fn ordered_modes(first: Mode, current: Option<Mode>, modes: &[Mode], safe: bool)
     }
     // Try a small range of timings. A broken link must not cause an
     // unbounded series of black flashes for every advertised refresh rate.
-    for m in low.into_iter().take(6) {
-        push(m);
+    let mut remaining = 6;
+    for m in low {
+        if push(m) {
+            remaining -= 1;
+            if remaining == 0 { break; }
+        }
     }
     push(first);
     result
@@ -125,7 +131,7 @@ impl RestoreTarget {
     }
 
     pub fn matches(&self, c: &DisplayConfig) -> bool {
-        self.connector == c.connector_handle && self.mode.is_some_and(|m| same_mode(&m, &c.mode)) && self.rotation == c.rotation
+        self.connector == c.connector_handle && self.mode.is_some_and(|m| same_timing(&m, &c.mode)) && self.rotation == c.rotation
     }
 
     pub fn unverified(&self, uncertain: &[drm::control::connector::Handle]) -> bool {
@@ -136,8 +142,14 @@ impl RestoreTarget {
         self.mode = None;
     }
 
-    pub fn disconnected(&mut self, changes: &super::hotplug::ConnectorChanges) -> bool {
-        if changes.mode_changed.contains(&self.connector) { self.forget_mode(); }
+    /// Keep the port for rollback but drop its timing and rotation even
+    /// when a second monitor made the old profile ambiguous without unplugging.
+    pub fn disconnected(
+        &mut self,
+        changes: &super::hotplug::ConnectorChanges,
+        invalidated: &std::collections::HashSet<drm::control::connector::Handle>,
+    ) -> bool {
+        if invalidated.contains(&self.connector) { self.forget_mode(); }
         if changes
             .disconnected
             .iter()
@@ -181,7 +193,7 @@ pub fn candidates(
         };
         if request == Request::Restore && previous.is_some_and(|p| p.mode.is_none()) {
             // A reconnected port can still report the old CRTC's timing.
-            route.1 = route.1.filter(|m| conn.modes().iter().any(|other| same_mode(other, m)));
+            route.1 = route.1.filter(|m| conn.modes().iter().any(|other| same_timing(other, m)));
         }
         let choice = profiles.selection(&conn);
         let current = profiles.baseline(handle, route.1, conn.modes());
@@ -204,14 +216,14 @@ pub fn candidates(
             // A forced timing may be absent from EDID. After an unplug the
             // saved mode is cleared, so the reconnected port uses config.mode.
             .filter(|m| {
-                (request == Request::Restore && previous.is_some()) || conn.modes().iter().any(|other| same_mode(other, m)) || Some(*m) == current
+                (request == Request::Restore && previous.is_some()) || conn.modes().iter().any(|other| same_timing(other, m)) || current.is_some_and(|active| same_timing(m, &active))
             })
             .unwrap_or(config.mode);
         let conservative = failed.conservative(request, handle.into());
         let mut modes = ordered_modes(first, current, conn.modes(), conservative);
         if !conservative {
-            if let Some(&saved) = profiles.history.get(&handle).filter(|m| !same_mode(m, &first)) {
-                modes.retain(|m| !same_mode(m, &saved));
+            if let Some(&saved) = profiles.history.get(&handle).filter(|m| !same_timing(m, &first)) {
+                modes.retain(|m| !same_timing(m, &saved));
                 modes.insert(1, saved);
             }
         }
@@ -239,6 +251,7 @@ pub struct Output<'a> {
     pub renderer: &'a gpu::GlRenderer,
     pub scanout: &'a mut Scanout,
     pub saved: &'a mut Vec<SavedCrtc>,
+    pub retained: &'a mut Option<gpu::Fbo>,
 }
 
 impl Output<'_> {
@@ -257,7 +270,13 @@ impl Output<'_> {
         };
         let surface = gpu::GbmSurface::new(self.gbm.device(), next.width, next.height)?;
         let gl = self.renderer.gl();
-        let trial = gpu::Fbo::new(gl, next.width, next.height)?;
+        // This changes the EGL window, not the context. The old attachment
+        // stays valid on failure. Never draw a preview from retained pixels.
+        let trial = match self.retained.as_ref() {
+            Some(old) if old.size() == (next.width, next.height) => None,
+            Some(old) => Some(old.with_size(gl, next.width, next.height)?),
+            None => Some(gpu::Fbo::new(gl, next.width, next.height)?),
+        };
         let result = self.egl.try_window(surface, |egl, surface| {
             gpu::Fbo::unbind(gl);
             self.renderer
@@ -269,7 +288,16 @@ impl Output<'_> {
             self.scanout.switch(self.device, old, next, frame, safe)
         });
         gpu::Fbo::unbind(gl);
-        trial.destroy(gl);
+        if let Some(mut buffer) = trial {
+            // Direct rendering may not need a retained frame at all. Keep
+            // that allocation lazy when we only needed a compatibility test.
+            if result.is_ok() {
+                if let Some(old) = self.retained {
+                    std::mem::swap(old, &mut buffer);
+                }
+            }
+            buffer.destroy(gl);
+        }
         if let Err(e) = result {
             if let Some(c) = old {
                 self.renderer
@@ -352,6 +380,18 @@ mod tests {
             [explicit, forced, preferred]
         );
         assert_eq!(ordered_modes(forced, Some(forced), &[], false), [forced]);
+    }
+
+    #[test]
+    fn recovery_counts_unique_timings_not_driver_labels() {
+        let current = mode(1280, 720, 60, false);
+        let preferred = mode(1280, 720, 60, true);
+        let mut raw: drm_ffi::drm_mode_modeinfo = preferred.into();
+        raw.clock += 1;
+        let other = Mode::from(raw);
+        let modes = [preferred, current, preferred, current, current, current, other];
+        assert_eq!(ordered_modes(current, Some(current), &modes, false), [current, other]);
+        assert_eq!(ordered_modes(current, Some(current), &modes, true), [preferred, other]);
     }
 
     #[test]

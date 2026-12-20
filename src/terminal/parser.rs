@@ -19,6 +19,8 @@ use vte::{Params, Perform};
 
 /// Maximum XTGETTCAP buffer size (64KB)
 const MAX_XTGETTCAP_BUFFER: usize = 64 * 1024;
+const TITLE_STACK_LIMIT: usize = 10;
+const PALETTE_STACK_LIMIT: usize = 10;
 
 // ============================================================================
 // Helper functions
@@ -78,7 +80,7 @@ pub struct Performer<'a> {
     cell_width: u32,
     /// Cell height (pixels)
     cell_height: u32,
-    /// Current directory (OSC 7)
+    /// Current directory (OSC 7 or 1337)
     pub current_dir: &'a mut Option<String>,
     /// Permit OSC 52 clipboard queries
     allow_clipboard_read: bool,
@@ -87,7 +89,7 @@ pub struct Performer<'a> {
     /// Monotonically increasing counter for toast detection
     pub notification_seq: &'a mut u64,
     /// Active progress bar state
-    pub active_progress: &'a mut Option<NotificationProgress>,
+    pub progress: &'a mut NotificationProgress,
     /// Pending (incomplete) OSC 99 notifications
     pub pending_notifications: &'a mut HashMap<String, Notification>,
     /// Whether notifications are enabled
@@ -111,7 +113,7 @@ impl<'a> Performer<'a> {
         pty_response: &'a mut Vec<u8>,
         notifications: &'a mut VecDeque<Notification>,
         notification_seq: &'a mut u64,
-        active_progress: &'a mut Option<NotificationProgress>,
+        progress: &'a mut NotificationProgress,
         pending_notifications: &'a mut HashMap<String, Notification>,
         notifications_enabled: &'a bool,
     ) -> Self {
@@ -129,7 +131,7 @@ impl<'a> Performer<'a> {
             allow_clipboard_read,
             notifications,
             notification_seq,
-            active_progress,
+            progress,
             pending_notifications,
             notifications_enabled,
             printed: false,
@@ -141,6 +143,7 @@ impl<'a> Performer<'a> {
 impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
+        if self.grid.repeat_unchanged(c) { return; }
         self.grid.output_changed = true;
         self.printed = true;
         self.grid.put_char(c);
@@ -148,7 +151,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle C0/C1 control character
     fn execute(&mut self, byte: u8) {
-        self.grid.output_changed |= matches!(byte, 0x07..=0x0d);
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
         match byte {
             0x08 => self.grid.backspace(), // BS
             0x09 => self.grid.tab(),       // HT
@@ -167,21 +170,36 @@ impl<'a> Perform for Performer<'a> {
                 trace!("Unhandled control character: 0x{:02x}", byte);
             }
         }
+        // Synchronized updates can finish inside a PTY batch. Otherwise
+        // the terminal compares cursor positions at the batch boundaries.
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// Handle CSI sequence
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        // DSR and DA only write a reply. CUP and HVP check the resolved
-        // cursor position below. Keep other CSI actions conservative.
-        self.grid.output_changed |= !matches!((action, intermediates),
-            ('n', [] | [b'?']) | ('c', [] | [b'>']) | ('H' | 'f', []));
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+        // Multi-parameter T and M are also used for mouse reports. Never
+        // interpret their first coordinate as a scroll or line deletion.
+        if intermediates.is_empty() && matches!(action, 'T' | 'M' | '^')
+            && (ignore || params.len() != 1 || params.iter().any(|p| p.len() != 1))
+        {
+            return;
+        }
+        // Replies, saved state, input modes and future text attributes
+        // do not paint. Track the resolved position even for relative
+        // motion, which may stop at a margin. Modes handle their own
+        // display effects, including changes in multi-parameter commands.
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= matches!((action, intermediates),
+            ('L' | 'M' | 'P' | '@' | 'S' | 'T' | '^', [])
+            | ('p', [b'!']));
 
         match (action, intermediates) {
             // Cursor movement
             // === Cursor Movement (CUU/CUD/CUF/CUB/CNL/CPL) ===
-            ('A', []) => {
-                // CUU - Cursor Up Ps times (default 1)
+            ('A' | 'k', []) => {
+                // CUU / VPB - Cursor Up Ps times (default 1)
                 self.grid.move_cursor_up(param_or_default(param0, 1));
             }
             ('B', []) => {
@@ -192,8 +210,8 @@ impl<'a> Perform for Performer<'a> {
                 // CUF - Cursor Forward Ps times (default 1)
                 self.grid.move_cursor_forward(param_or_default(param0, 1));
             }
-            ('D', []) => {
-                // CUB - Cursor Backward Ps times (default 1)
+            ('D' | 'j', []) => {
+                // CUB / HPB - Cursor Backward Ps times (default 1)
                 self.grid.move_cursor_backward(param_or_default(param0, 1));
             }
             ('E', []) => {
@@ -213,11 +231,7 @@ impl<'a> Perform for Performer<'a> {
                     .and_then(|p| p.first().copied())
                     .map(|v| param_or_default(v, 1))
                     .unwrap_or(1);
-                // Repositioning at the same spot before a chunked frame
-                // must not trigger presentation of the previous image.
-                let before = (self.grid.cursor_row, self.grid.cursor_col);
                 self.grid.move_cursor_to(row, col);
-                self.grid.output_changed |= before != (self.grid.cursor_row, self.grid.cursor_col);
             }
             ('G' | '`', []) => {
                 // CHA / HPA - Cursor Horizontal Absolute (column, 1-based)
@@ -244,13 +258,18 @@ impl<'a> Perform for Performer<'a> {
                 self.grid
                     .move_cursor_to(param_or_default(param0, 1), self.grid.cursor_col + 1);
             }
-            ('J', [] | [b'?']) => {
-                // ED / DECSED - Erase in Display (no protected cells, so
-                // the selective form erases the same)
+            ('q', [b'"']) => match param0 {
+                1 => self.grid.set_attr(CellAttrs::PROTECTED),
+                0 | 2 => self.grid.clear_attr(CellAttrs::PROTECTED),
+                _ => {}
+            },
+            ('J', [b'?']) => self.grid.selective_erase(param0, true),
+            ('K', [b'?']) => self.grid.selective_erase(param0, false),
+            ('J', []) => {
                 self.grid.erase_in_display(param0);
             }
-            ('K', [] | [b'?']) => {
-                // EL / DECSEL - Erase in Line
+            ('K', []) => {
+                // EL - Erase in Line
                 self.grid.erase_in_line(param0);
             }
             // === Line/Character Operations ===
@@ -297,7 +316,8 @@ impl<'a> Perform for Performer<'a> {
                 };
                 self.pty_response.extend_from_slice(reply.as_bytes());
             }
-            ('T', []) => {
+            ('@' | 'A', [b' ']) => self.grid.edit_columns(0, param_or_default(param0, 1), action == 'A'),
+            ('T' | '^', []) => {
                 // SD - Scroll Down Ps lines (default 1)
                 self.grid.scroll_down(param_or_default(param0, 1));
             }
@@ -326,6 +346,70 @@ impl<'a> Perform for Performer<'a> {
                     }
                     _ => {}
                 }
+            }
+            ('w', [b'$']) if param0 == 1 => self.pty_response.extend_from_slice(self.grid.cursor_report().as_bytes()),
+            ('w', [b'$']) if param0 == 2 => self.grid.report_tab_stops(self.pty_response),
+            // DECRQDE reports the full page, independent of scrolling margins.
+            ('v', [b'"']) if !ignore && params.len() == 1 && param0 == 0 => {
+                let (rows, cols) = (self.grid.rows(), self.grid.cols());
+                self.pty_response.extend_from_slice(format!("\x1b[{rows};{cols};1;1;1\"w").as_bytes());
+            }
+            // DECRQTSR: no restorable terminal state string.
+            ('u', [b'$']) if !ignore && params.len() == 1 && param0 == 1 => {
+                self.pty_response.extend_from_slice(b"\x1bP0$s\x1b\\");
+            }
+            ('n', [b'?']) if !ignore && param0 == 63 && params.len() <= 2
+                && params.iter().all(|p| p.len() == 1) => {
+                // No DEC macros. Echo the request identifier with the empty checksum.
+                let id = params.iter().nth(1).map_or(0, |p| p[0]);
+                self.pty_response.extend_from_slice(format!("\x1bP{id}!~0000\x1b\\").as_bytes());
+            }
+            ('n', [b'?']) if !ignore && params.len() == 1 && matches!(param0, 25 | 26 | 62 | 75 | 85) => {
+                self.pty_response.extend_from_slice(match param0 {
+                    25 => b"\x1b[?21n",       // User-defined keys locked
+                    26 => b"\x1b[?27;0;0;5n", // PC keyboard, language unspecified
+                    62 => b"\x1b[0*{",        // No macro storage
+                    75 => b"\x1b[?70n",       // Normal operation
+                    _ => b"\x1b[?83n",        // DEC multiple sessions not configured
+                });
+            }
+            // DEC printer and locator status. Ordinary mouse tracking is not a DEC locator.
+            ('n', [b'?']) if param0 == 15 => self.pty_response.extend_from_slice(b"\x1b[?13n"),
+            ('n', [b'?']) if param0 == 55 => self.pty_response.extend_from_slice(b"\x1b[?53n"),
+            ('n', [b'?']) if param0 == 56 => self.pty_response.extend_from_slice(b"\x1b[?57;0n"),
+            ('n', [b'?']) if param0 == 998 => {
+                self.pty_response.extend_from_slice(self.grid.visibility_report());
+            }
+            // DECREQTPARM uses the conventional VT response for a pseudo-terminal.
+            ('x', []) if !ignore && params.len() == 1 && param0 <= 1 => {
+                self.pty_response.extend_from_slice(if param0 == 0 {
+                    b"\x1b[2;1;1;128;128;1;0x"
+                } else {
+                    b"\x1b[3;1;1;128;128;1;0x"
+                });
+            }
+            ('s' | 'r' | 't', [b'?']) if !ignore => {
+                for mode in params.iter().filter_map(|p| p.first().copied()) {
+                    // Only independent switches. Buffer transitions, mouse tracking
+                    // groups and synchronized updates have separate lifetimes.
+                    if !matches!(mode, 1 | 5..=8 | 12 | 25 | 45 | 66 | 67 | 80 | 1004..=1006 | 1007
+                        | 1010 | 1011 | 1015 | 1016 | 1037 | 2004 | 2031 | 2033 | 2048 | 8452) { continue; }
+                    let Some(current) = self.grid.is_mode_set(mode) else { continue };
+                    if action == 't' {
+                        self.handle_decset(mode, !current);
+                        continue;
+                    }
+                    let saved = self.grid.saved_modes.iter_mut().find(|(id, _)| *id == mode);
+                    match (action, saved) {
+                        ('s', Some(entry)) => entry.1 = current,
+                        ('s', None) => self.grid.saved_modes.push((mode, current)),
+                        ('r', Some(&mut (_, value))) if value != current => self.handle_decset(mode, value),
+                        _ => {}
+                    }
+                }
+            }
+            ('n', [b'?']) if param0 == 996 => {
+                self.pty_response.extend_from_slice(self.grid.theme_report());
             }
             ('n', [b'?']) if param0 == 6 => {
                 // DECXCPR - Extended cursor position report: CSI ? row ; col ; page R
@@ -362,21 +446,124 @@ impl<'a> Perform for Performer<'a> {
                 // REP - Repeat preceding graphic character Ps times (default 1)
                 self.grid.repeat_char(param_or_default(param0, 1));
             }
+            ('x', [b'*']) if param0 <= 2 => self.grid.attribute_extent = param0,
+            // FbTerm's terminfo uses bare CSI } for setaf, setab and initc.
+            ('}', []) if !ignore && matches!(params.len(), 2 | 5) => {
+                let mut values = [0u8; 5];
+                for (out, p) in values.iter_mut().zip(params.iter()) {
+                    let [value] = *p else { return };
+                    let Ok(value) = u8::try_from(value) else { return };
+                    *out = value;
+                }
+                match &values[..params.len()] {
+                    [1, index] => self.grid.set_fg(Color::Indexed(*index)),
+                    [2, index] => self.grid.set_bg(Color::Indexed(*index)),
+                    [3, index, r, g, b] => self.grid.set_palette_color(*index, *r, *g, *b),
+                    _ => {}
+                }
+            }
+            ('}' | '~', [b'\'']) => self.grid.edit_columns(self.grid.cursor_col, param_or_default(param0, 1), action == '}'),
+            ('|', [b'#']) | ('x' | 'z' | '{' | 'v' | 'r' | 't', [b'$']) => {
+                if ignore || params.iter().any(|p| p.len() != 1) { return; }
+                let mut args = params.iter().map(|p| usize::from(p[0]));
+                let fill = if action == 'x' {
+                    let Some(code @ (32..=126 | 160..=255)) = args.next() else { return };
+                    Some(char::from(code as u8))
+                } else { None };
+                let bounds = std::array::from_fn(|_| args.next().unwrap_or(0));
+                let Some((rows, cols)) = self.grid.rectangle(bounds) else { return };
+                match action {
+                    'v' if params.len() <= 8 => {
+                        // DECCRA page parameters both refer to the only active page.
+                        let top = args.nth(1).unwrap_or(1);
+                        let left = args.next().unwrap_or(1);
+                        self.grid.copy_rectangle(rows, cols, top, left);
+                    }
+                    'v' => {}
+                    'r' | 't' => {
+                        let all = CellAttrs::BOLD | CellAttrs::UNDERLINE | CellAttrs::BLINK | CellAttrs::INVERSE;
+                        let (mut set, mut clear, mut toggle) = (CellAttrs::empty(), CellAttrs::empty(), CellAttrs::empty());
+                        // Fold the ordered operations once, including repeated reversals.
+                        for code in args.chain((params.len() <= 4).then_some(0)) {
+                            let attr = match code {
+                                0 => all,
+                                1 | 22 => CellAttrs::BOLD,
+                                4 | 24 => CellAttrs::UNDERLINE,
+                                5 | 25 => CellAttrs::BLINK,
+                                7 | 27 => CellAttrs::INVERSE,
+                                8 | 28 => CellAttrs::HIDDEN, // xterm extension, excluded from code 0
+                                _ => continue,
+                            };
+                            if action == 't' {
+                                if code <= 8 { toggle.toggle(attr); }
+                            } else if code == 0 || code >= 22 {
+                                clear.insert(attr);
+                                set.remove(attr);
+                            } else {
+                                set.insert(attr);
+                                clear.remove(attr);
+                            }
+                        }
+                        self.grid.change_rectangle_attrs(rows, cols, set, clear, toggle);
+                    }
+                    _ if args.next().is_some() => {}
+                    '|' => {
+                        let sgr = self.grid.rectangle_sgr(rows, cols);
+                        self.pty_response.extend_from_slice(format!("\x1b[{sgr}m").as_bytes());
+                    }
+                    _ => self.grid.edit_rectangle(rows, cols, fill, action == '{'),
+                }
+            }
+            ('P' | 'Q', [b'#']) => self.xterm_palette(action, params),
+            ('R', [b'#']) => {
+                let depth = self.grid.palette_depth;
+                let last = self.grid.xterm_palettes.len();
+                self.pty_response.extend_from_slice(format!("\x1b[?{depth};{last}#Q").as_bytes());
+            }
+            ('S', [b'#']) => {
+                let depth = self.grid.title_stack.len();
+                self.pty_response.extend_from_slice(format!("\x1b[{depth};{TITLE_STACK_LIMIT}#S").as_bytes());
+            }
+            ('{' | 'p', [b'#']) => {
+                // XTPUSHSGR. vte represents an omitted parameter as a single zero.
+                let mask = if params.len() == 1 && param0 == 0 {
+                    u32::MAX
+                } else {
+                    params.iter().fold(0, |mask, p| match p[0] {
+                        10 => mask | (1 << 30),
+                        11 => mask | (1 << 31),
+                        n @ 1..=31 => mask | (1 << n),
+                        _ => mask,
+                    })
+                };
+                self.grid.push_sgr(mask);
+            }
+            ('}' | 'q', [b'#']) => self.grid.pop_sgr(),
             ('m', []) => {
                 // SGR - Select Graphic Rendition
                 self.handle_sgr(params);
             }
+            ('m', [b'?']) => {
+                // XTQMODKEYS replies can be replayed verbatim (XTMODKEYS).
+                for p in params.iter() {
+                    if p == [4] {
+                        let level = self.grid.keyboard.modify_other_keys;
+                        self.pty_response.extend_from_slice(format!("\x1b[>4;{level}m").as_bytes());
+                    }
+                }
+            }
+            ('n', [b'>']) if param0 == 4 => self.grid.keyboard.modify_other_keys = 0,
             ('m', [b'>']) => {
-                // modifyOtherKeys mode: CSI > 4 ; Pv m
                 if param0 == 4 {
-                    let level = params.iter().nth(1)
-                        .and_then(|p| p.first().copied())
-                        .unwrap_or(0) as u8;
-                    self.grid.keyboard.modify_other_keys = level.min(2);
-                    trace!(
-                        "modifyOtherKeys: level={}",
-                        self.grid.keyboard.modify_other_keys
-                    );
+                    let level = params.iter().nth(1).and_then(|p| p.first()).copied().unwrap_or(0);
+                    // Out-of-range values (including xterm's disabled sentinel)
+                    // must not accidentally enable level two.
+                    if level <= 2 {
+                        self.grid.keyboard.modify_other_keys = level as u8;
+                    }
+                } else if param0 == 0 && params.len() == 1 {
+                    // CSI > m resets modifier options to their initial values.
+                    self.grid.keyboard.modify_other_keys = 0;
                 }
             }
             ('u', [b'>']) => {
@@ -429,6 +616,14 @@ impl<'a> Perform for Performer<'a> {
                 }
                 trace!("Kitty keyboard: set flags={} mode={}", flags, mode);
             }
+            // CTC controls horizontal stops. Line tabulation is unsupported.
+            ('W', []) => match param0 {
+                0 => self.grid.set_tab_stop(),
+                2 => self.grid.clear_tab_stop(0),
+                4 | 5 => self.grid.clear_tab_stop(3),
+                _ => {}
+            },
+            ('W', [b'?']) if param0 == 5 => self.grid.reset_tab_stops(), // DECST8C
             ('g', []) => {
                 // TBC - Tabulation Clear
                 // 0: clear at current column, 3: clear all
@@ -501,6 +696,8 @@ impl<'a> Perform for Performer<'a> {
                 // DECSCUSR - Set Cursor Style (Ps SP q)
                 // 0/1: blinking block, 2: steady block, 3/4: underline, 5/6: bar
                 if let Some((style, blink)) = cursor_style_from_decscusr(param0) {
+                    self.grid.output_changed |= self.grid.cursor_visible()
+                        && (self.grid.cursor.style != style || self.grid.cursor.blink != blink);
                     self.grid.cursor.style = style;
                     self.grid.cursor.blink = blink;
                 }
@@ -553,7 +750,7 @@ impl<'a> Perform for Performer<'a> {
                         // Push the window title (xterm keeps at most 10)
                         let ps = params.iter().nth(1).and_then(|p| p.first().copied()).unwrap_or(0);
                         if matches!(ps, 0 | 2) {
-                            if self.grid.title_stack.len() >= 10 {
+                            if self.grid.title_stack.len() >= TITLE_STACK_LIMIT {
                                 self.grid.title_stack.remove(0);
                             }
                             let title = self.grid.window_title.clone();
@@ -583,12 +780,20 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// Handle escape sequence
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        self.grid.output_changed = true;
+        // Saving state, changing the charset and terminating a control
+        // string leave the displayed cells alone.
+        let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+        self.grid.output_changed |= matches!((byte, intermediates),
+            (b'c', []) | (b'8', [b'#']));
         match (byte, intermediates) {
+            (b'=' | b'>', []) => self.handle_decset(66, byte == b'='),
+            (b'6' | b'9', []) => self.grid.column_index(byte == b'6'),
             (b'D', []) => {
                 // IND - Index (move cursor down 1 line, with scroll)
                 self.grid.linefeed();
@@ -605,6 +810,8 @@ impl<'a> Perform for Performer<'a> {
             (b'c', []) => {
                 // RIS - Full Reset
                 self.grid.reset();
+                *self.progress = Default::default();
+                *self.current_dir = None;
                 self.images.clear();
                 self.dcs_handler.take();
             }
@@ -659,6 +866,8 @@ impl<'a> Perform for Performer<'a> {
                 );
             }
         }
+        self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+            && cursor != (self.grid.cursor_row, self.grid.cursor_col);
     }
 
     /// DCS sequence start
@@ -675,7 +884,7 @@ impl<'a> Perform for Performer<'a> {
             ('q', []) | ('q', [b'0'..=b'9']) => {
                 trace!("Sixel DCS started");
                 let params: Vec<u16> = params.iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_params(&params)));
+                *self.dcs_handler = Some(DcsHandler::Sixel(SixelDecoder::with_registers(&params, self.grid.sixel_registers.as_ref())));
             }
             // XTGETTCAP: DCS + q Pt ST
             ('q', [b'+']) => {
@@ -715,7 +924,6 @@ impl<'a> Perform for Performer<'a> {
 
     /// DCS sequence end
     fn unhook(&mut self) {
-        self.grid.output_changed = true;
         if let Some(handler) = self.dcs_handler.take() {
             match handler {
                 DcsHandler::XtGetTcap(buffer) => {
@@ -728,11 +936,12 @@ impl<'a> Perform for Performer<'a> {
                 }
                 DcsHandler::Sixel(decoder) => {
                     let id = self.images.unnamed_id();
-                    if let Some(sixel_img) = decoder.finish(id) {
+                    if let Some(sixel_img) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) {
                         info!(
                             "Sixel image decode complete: {}x{} (id={})",
                             sixel_img.width, sixel_img.height, sixel_img.id
                         );
+                        self.grid.output_changed = true;
                         // Convert SixelImage to TerminalImage
                         let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
                         let img_id = self.images.insert_unnamed(term_img);
@@ -769,7 +978,6 @@ impl<'a> Perform for Performer<'a> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
-        self.grid.output_changed = true;
         if params.is_empty() {
             return;
         }
@@ -777,17 +985,66 @@ impl<'a> Perform for Performer<'a> {
         self.osc_st = if bell_terminated { "\x07" } else { "\x1b\\" };
 
         let cmd = std::str::from_utf8(params[0]).unwrap_or("");
+        // Only setters that affect the display request a frame. OSC 4
+        // and 10–12 can contain both queries and changes in one command.
         trace!("OSC dispatch: cmd={}, params.len()={}", cmd, params.len());
         match cmd {
             "0" | "1" | "2" => self.handle_osc_title(params),
             "4" => self.handle_osc_4(params),
+            "776" if params.len() == 2 && params[1] == b"?" && self.grid.cell_baseline > 0 => {
+                let response = format!("\x1b]776;{};{};{}{}", self.cell_width, self.cell_height,
+                    self.grid.cell_baseline, self.osc_st);
+                self.pty_response.extend_from_slice(response.as_bytes());
+            }
+            "666" if !bell_terminated => self.vte_progress(&params[1..]),
+            "22" => self.handle_pointer_shape(params.get(1).copied().unwrap_or_default()),
+            "21" | "30001" | "30101" => self.handle_color_control(params),
             "7" => self.handle_osc_7(params),
+            "1337" => {
+                // CurrentDir is plain text, not an OSC 7 URI. Preserve '=' and ';'.
+                let data = osc_rest(params, 1);
+                if matches!(data.as_ref(), b"SetMark" | b"SetMark=" | b"SetMark=saveCursorLine") {
+                    self.grid.mark_cursor_line();
+                } else if let Some(path) = data.strip_prefix(b"CurrentDir=") {
+                    self.report_directory(path);
+                }
+            }
             "8" => self.handle_osc_8(params),
-            "10" | "11" | "12" => self.handle_dynamic_colors(params),
+            "10" | "11" | "12" | "39" | "49" => self.handle_dynamic_colors(params),
+            "17" | "19" | "117" | "119" => {
+                let bg = cmd.ends_with("17");
+                let grid = &mut self.grid;
+                let (slot, default) = if bg {
+                    (&mut grid.colors.selection_bg, grid.default_colors.selection_bg)
+                } else {
+                    (&mut grid.colors.selection_fg, grid.colors.fg.unwrap_or(grid.default_colors.fg))
+                };
+                if cmd.len() == 3 {
+                    *slot = None;
+                } else if let Some(&spec) = params.get(1) {
+                    if spec == b"?" {
+                        let (r, g, b) = slot.unwrap_or(default);
+                        let reply = format!("\x1b]{cmd};{}{}", x11_rgb(r, g, b), self.osc_st);
+                        self.pty_response.extend_from_slice(reply.as_bytes());
+                    } else if let Some(rgb) = parse_osc_color(spec) {
+                        *slot = Some(rgb);
+                    }
+                }
+            }
+            "66" if params.len() >= 3 => {
+                let width = std::str::from_utf8(params[1]).unwrap_or_default().split(':')
+                    .find_map(|s| s.strip_prefix("w=")?.parse().ok()).unwrap_or(0);
+                if let Ok(text) = std::str::from_utf8(&osc_rest(params, 2)) {
+                    self.grid.put_sized_text(text, width);
+                }
+            }
             "52" => self.handle_osc_52(params),
             "104" => self.handle_osc_104(params),
             "110" | "111" | "112" => self.set_dynamic_color(cmd.as_bytes()[2] - b'0' + 10, None),
             "9" => self.handle_osc_9(params),
+            "777" if params.len() >= 4 && params[1] == b"notify" => {
+                self.simple_notification(params[2], &osc_rest(params, 3));
+            }
             "99" => self.handle_osc_99(params),
             "133" => self.handle_osc_133(params),
             _ => {
@@ -803,6 +1060,9 @@ impl<'a> Performer<'a> {
     /// These control DEC private modes. DECSET enables, DECRST disables.
     /// Reference: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-which-begin-with-CSI>
     fn handle_decset(&mut self, mode: u16, enable: bool) {
+        if matches!(mode, 47 | 1047 | 1049) {
+            self.grid.output_changed |= self.grid.is_alternate_screen() != enable;
+        }
         match mode {
             // === DEC VT Modes ===
             1 => {
@@ -815,6 +1075,7 @@ impl<'a> Performer<'a> {
                 // DECSCNM: Screen Mode (reverse video)
                 // When set, swap foreground/background for entire screen
                 if self.grid.modes.reverse_video != enable {
+                    self.grid.output_changed = true;
                     self.grid.modes.reverse_video = enable;
                     self.grid.mark_all_dirty();
                 }
@@ -837,13 +1098,16 @@ impl<'a> Performer<'a> {
                 // When set, text wraps to next line at right margin
                 self.grid.modes.auto_wrap = enable;
             }
+            8 => self.grid.modes.auto_repeat = enable, // DECARM
             25 => {
                 // DECTCEM: Text Cursor Enable Mode
                 // When set, cursor is visible
+                self.grid.output_changed |= self.grid.cursor_visible() != enable;
                 self.grid.modes.cursor_visible = enable;
             }
             12 => {
                 // Cursor blinking (att610)
+                self.grid.output_changed |= self.grid.cursor_visible() && self.grid.cursor.blink != enable;
                 self.grid.cursor.blink = enable;
             }
             47 => {
@@ -856,11 +1120,21 @@ impl<'a> Performer<'a> {
             }
             1015 => {
                 // URXVT mouse encoding: CSI Cb ; Cx ; Cy M (decimal)
-                self.grid.modes.mouse_urxvt = enable;
+                if self.grid.modes.mouse_urxvt != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_urxvt = enable;
+                }
             }
             80 => {
                 // DECSDM: Sixel Display Mode (no scrolling, image at top-left)
                 self.grid.modes.sixel_display_mode = enable;
+            }
+            1070 => {
+                if enable {
+                    self.grid.sixel_registers = None;
+                } else {
+                    self.grid.sixel_registers.get_or_insert_default();
+                }
             }
             8452 => {
                 // Sixel graphics leave the cursor to the right of the image
@@ -895,10 +1169,11 @@ impl<'a> Performer<'a> {
             }
 
             // === Mouse Tracking (mutually exclusive) ===
-            1000 | 1002 | 1003 => {
+            9 | 1000 | 1002 | 1003 => {
                 use super::grid::MouseMode;
                 let requested = match mode {
-                        1000 => MouseMode::X10,         // X10 compatibility (button press only)
+                        9 => MouseMode::X10,
+                        1000 => MouseMode::Normal,
                         1002 => MouseMode::ButtonEvent, // Report button press/release/motion with button
                         1003 => MouseMode::AnyEvent,    // Report all motion events
                         _ => unreachable!(),
@@ -910,17 +1185,32 @@ impl<'a> Performer<'a> {
                     if enable { "h" } else { "l" },
                     new_mode
                 );
-                self.grid.modes.mouse_mode = new_mode;
+                if self.grid.modes.mouse_mode != new_mode {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_mode = new_mode;
+                }
+            }
+            1005 => {
+                if self.grid.modes.mouse_utf8 != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_utf8 = enable;
+                }
             }
             1006 => {
                 // SGR Extended Mouse Mode
                 // Uses CSI < Pb ; Px ; Py M/m format (supports coordinates > 223)
-                self.grid.modes.mouse_sgr = enable;
+                if self.grid.modes.mouse_sgr != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_sgr = enable;
+                }
             }
             1016 => {
                 // SGR-Pixels Mouse Mode
                 // Like 1006 but reports pixel coordinates instead of cell coordinates
-                self.grid.modes.mouse_sgr_pixels = enable;
+                if self.grid.modes.mouse_sgr_pixels != enable {
+                    self.grid.last_motion_report.set(None);
+                    self.grid.modes.mouse_sgr_pixels = enable;
+                }
             }
 
             // === Modern Extensions ===
@@ -933,6 +1223,27 @@ impl<'a> Performer<'a> {
                 // Bracketed Paste Mode
                 // Wraps pasted text with CSI 200~ and CSI 201~
                 self.grid.modes.bracketed_paste = enable;
+            }
+            45 => self.grid.modes.reverse_wrap = enable,
+            1010 => self.grid.modes.follow_output = !enable,
+            1011 => self.grid.modes.inhibit_input_follow = !enable,
+            1007 => self.grid.modes.alternate_scroll = enable,
+            66 => self.grid.modes.application_keypad = enable,
+            67 => self.grid.modes.backarrow_sends_bs = enable,
+            1037 => self.grid.modes.delete_sends_del = enable,
+            2031 => self.grid.modes.theme_updates = enable,
+            2033 => {
+                if enable && !self.grid.modes.visibility_updates {
+                    self.pty_response.extend_from_slice(self.grid.visibility_report());
+                }
+                self.grid.modes.visibility_updates = enable;
+            }
+            2048 => {
+                if enable && !self.grid.modes.size_updates {
+                    self.pty_response.extend_from_slice(
+                        self.grid.size_report(self.cell_width, self.cell_height).as_bytes());
+                }
+                self.grid.modes.size_updates = enable;
             }
             2026 => {
                 // Synchronized Update Mode (iTerm2/Kitty extension)
@@ -1165,18 +1476,45 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// OSC 7 (current directory): `7 ; file://hostname/path`, the path
-    /// percent-encoded.
+    /// Only file URLs use percent encoding. Shells also send literal paths.
     fn handle_osc_7(&mut self, params: &[&[u8]]) {
         let uri = osc_rest(params, 1);
-        let Some(rest) = uri.strip_prefix(b"file://") else {
+        if uri.starts_with(b"/") || uri.is_empty() || uri.get(1) == Some(&b':') {
+            self.report_absolute_directory(&uri);
             return;
-        };
-        if let Some(pos) = rest.iter().position(|&b| b == b'/') {
-            let dir_path = String::from_utf8_lossy(&percent_decode(&rest[pos..])).into_owned();
-            trace!("OSC 7: current directory = {}", dir_path);
-            *self.current_dir = Some(dir_path);
         }
+        let Some(colon) = memchr::memchr(b':', &uri) else { return };
+        let scheme = &uri[..colon];
+        let Some(rest) = uri[colon..].strip_prefix(b"://") else { return };
+        if scheme.eq_ignore_ascii_case(b"file") {
+            let path = &rest[..memchr::memchr2(b'?', b'#', rest).unwrap_or(rest.len())];
+            if let Some(pos) = memchr::memchr(b'/', path) {
+                let path = &path[pos..];
+                if path.contains(&b'%') {
+                    self.report_directory(&percent_decode(path));
+                } else {
+                    self.report_directory(path);
+                }
+            }
+        } else if scheme.eq_ignore_ascii_case(b"kitty-shell-cwd") {
+            if let Some(pos) = memchr::memchr(b'/', rest) {
+                self.report_directory(&rest[pos..]);
+            }
+        }
+    }
+
+    fn report_absolute_directory(&mut self, path: &[u8]) {
+        let drive = matches!(path, [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        if path.is_empty() || drive || path.starts_with(b"/") {
+            self.report_directory(path);
+        }
+    }
+
+    fn report_directory(&mut self, path: &[u8]) {
+        // Display/copy metadata only. Never use a remote report for chdir.
+        *self.current_dir = std::str::from_utf8(path).ok()
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
     }
 
     /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
@@ -1203,19 +1541,203 @@ impl<'a> Performer<'a> {
         self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
     }
 
+    fn handle_pointer_shape(&mut self, spec: &[u8]) {
+        use super::pointer_shape::PointerShape;
+        let screen = self.grid.is_alternate_screen() as usize;
+        let stack = &mut self.grid.pointers[screen];
+        if let Some(names) = spec.strip_prefix(b"?") {
+            self.pty_response.extend_from_slice(b"\x1b]22;");
+            for (i, name) in names.split(|&b| b == b',').enumerate() {
+                if i != 0 { self.pty_response.push(b','); }
+                let result = match name {
+                    b"__current__" => stack.last().copied().map_or("0", PointerShape::name),
+                    b"__default__" | b"__grabbed__" => PointerShape::default().name(),
+                    _ if PointerShape::parse(name).is_some() => "1",
+                    _ => "0",
+                };
+                self.pty_response.extend_from_slice(result.as_bytes());
+            }
+            self.pty_response.extend_from_slice(self.osc_st.as_bytes());
+        } else if spec.starts_with(b"<") {
+            stack.pop();
+        } else if let Some(names) = spec.strip_prefix(b">") {
+            for shape in names.split(|&b| b == b',').filter_map(PointerShape::parse) {
+                if stack.len() == 16 { stack.remove(0); }
+                stack.push(shape);
+            }
+        } else {
+            let name = spec.strip_prefix(b"=").unwrap_or(spec);
+            if name.is_empty() {
+                stack.clear();
+            } else if let Some(shape) = PointerShape::parse(name) {
+                stack.pop();
+                stack.push(shape);
+            }
+        }
+    }
+
+    pub(super) fn dispatch_osc_bytes(&mut self, data: &[u8], bell: bool) {
+        if let Some(rest) = data.strip_prefix(b"52;") {
+            // OSC 52 consumes only the selection and first data field. Avoid
+            // allocating a parameter vector proportional to the separator count.
+            if let Some(split) = memchr::memchr(b';', rest) {
+                let data = &rest[split + 1..];
+                let end = memchr::memchr(b';', data).unwrap_or(data.len());
+                self.osc_dispatch(&[b"52", &rest[..split], &data[..end]], bell);
+            } else {
+                self.osc_dispatch(&[b"52", rest], bell);
+            }
+        } else if let Some(rest) = data.strip_prefix(b"777;notify;") {
+            if let Some(split) = memchr::memchr(b';', rest) {
+                self.osc_dispatch(&[b"777", b"notify", &rest[..split], &rest[split + 1..]], bell);
+            }
+        } else if let Some((fields, count)) = super::osc_text_fields(data) {
+            self.osc_dispatch(&fields[..count], bell);
+        } else {
+            let params: Vec<_> = data.split(|b| *b == b';').collect();
+            self.osc_dispatch(&params, bell);
+        }
+    }
+
+    fn xterm_palette(&mut self, action: char, params: &Params) {
+        let grid = &mut self.grid;
+        let mut restore = None;
+        for p in params.iter() {
+            let [slot] = *p else { continue };
+            let slot = usize::from(slot);
+            if slot > PALETTE_STACK_LIMIT { continue; }
+            // A numbered save or restore does not move the stack pointer.
+            if action == 'P' {
+                let index = if slot == 0 {
+                    if grid.palette_depth == PALETTE_STACK_LIMIT { continue; }
+                    grid.palette_depth += 1;
+                    grid.palette_depth - 1
+                } else { slot - 1 };
+                if grid.xterm_palettes.len() <= index {
+                    grid.xterm_palettes.resize(index + 1, None);
+                }
+                grid.xterm_palettes[index] = Some((grid.colors, grid.custom_palette));
+            } else {
+                let index = if slot == 0 {
+                    if grid.palette_depth == 0 { continue; }
+                    grid.palette_depth -= 1;
+                    grid.palette_depth
+                } else { slot - 1 };
+                if let Some(Some(saved)) = grid.xterm_palettes.get(index) {
+                    restore = Some(*saved);
+                }
+            }
+        }
+        if let Some(saved) = restore {
+            let before = (grid.colors, grid.custom_palette);
+            let theme = grid.theme_report();
+            (grid.colors, grid.custom_palette) = saved;
+            self.finish_palette_change(before, theme);
+        }
+    }
+
+    fn handle_color_control(&mut self, params: &[&[u8]]) {
+        let grid = &mut self.grid;
+        let before = (grid.colors, grid.custom_palette);
+        let theme = grid.theme_report();
+        match params[0] {
+            b"30001" => {
+                if grid.color_stack.len() == 16 {
+                    grid.color_stack.pop_front();
+                }
+                grid.color_stack.push_back(before);
+                return;
+            }
+            b"30101" => {
+                let Some(saved) = grid.color_stack.pop_back() else { return };
+                (grid.colors, grid.custom_palette) = saved;
+            }
+            _ => {
+                use std::fmt::Write;
+                let mut reply = String::new();
+                for field in &params[1..] {
+                    let mut parts = field.splitn(2, |&b| b == b'=');
+                    let name = parts.next().unwrap_or_default();
+                    let value = parts.next();
+                    let index = std::str::from_utf8(name).ok()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u8>().ok());
+                    let (slot, current) = match name {
+                        b"foreground" => (&mut grid.colors.fg, grid.default_colors.fg),
+                        b"background" => (&mut grid.colors.bg, grid.default_colors.bg),
+                        b"selection_background" => (&mut grid.colors.selection_bg, grid.default_colors.selection_bg),
+                        b"selection_foreground" => (&mut grid.colors.selection_fg, grid.colors.fg.unwrap_or(grid.default_colors.fg)),
+                        b"cursor" => (&mut grid.colors.cursor, grid.default_colors.cursor),
+                        _ => {
+                            let Some(i) = index else {
+                                if value == Some(b"?") {
+                                    let key = base64_simd::STANDARD.encode_to_string(name);
+                                    let _ = write!(reply, ";unknown={}", key.trim_end_matches('='));
+                                }
+                                continue;
+                            };
+                            let rgb = grid.get_palette_color(i);
+                            (&mut grid.custom_palette[i as usize], rgb)
+                        }
+                    };
+                    match value {
+                        Some(b"?") => {
+                            let (r, g, b) = slot.unwrap_or(current);
+                            let key = std::str::from_utf8(name).unwrap_or_default();
+                            let _ = write!(reply, ";{key}=rgb:{r:02x}/{g:02x}/{b:02x}");
+                        }
+                        None | Some(b"") => *slot = None,
+                        Some(spec) => {
+                            if let Some(rgb) = parse_osc_color(spec) {
+                                *slot = Some(rgb);
+                            }
+                        }
+                    }
+                }
+                if !reply.is_empty() {
+                    self.pty_response.extend_from_slice(b"\x1b]21");
+                    self.pty_response.extend_from_slice(reply.as_bytes());
+                    self.pty_response.extend_from_slice(self.osc_st.as_bytes());
+                }
+            }
+        }
+        self.finish_palette_change(before, theme);
+    }
+
+    fn finish_palette_change(&mut self, before: super::grid::PaletteSnapshot, theme: &[u8]) {
+        let grid = &mut self.grid;
+        if before.0.fg != grid.colors.fg || before.0.bg != grid.colors.bg
+            || before.0.cursor != grid.colors.cursor || before.1 != grid.custom_palette
+        {
+            if grid.modes.theme_updates && theme != grid.theme_report() {
+                self.pty_response.extend_from_slice(grid.theme_report());
+            }
+            grid.palette_changed = true;
+            grid.output_changed = true;
+            grid.mark_all_dirty();
+        }
+    }
+
     /// OSC 10/11/12 (foreground, background, cursor color). As in xterm,
     /// each further parameter applies to the next color: `10;?;?` queries
     /// the foreground and the background.
     fn handle_dynamic_colors(&mut self, params: &[&[u8]]) {
         let first: u8 = std::str::from_utf8(params[0]).ok().and_then(|c| c.parse().ok()).unwrap_or(10);
-        for (slot, &spec) in (first..=12).zip(&params[1..]) {
+        // rxvt aliases address only one color and retain their own reply number.
+        let slots = match first {
+            39 => 10..=10,
+            49 => 11..=11,
+            _ => first..=12,
+        };
+        for (slot, &spec) in slots.zip(&params[1..]) {
             if spec == b"?" {
                 let (r, g, b) = match slot {
                     10 => self.grid.colors.fg.unwrap_or(self.grid.default_colors.fg),
                     11 => self.grid.colors.bg.unwrap_or(self.grid.default_colors.bg),
                     _ => self.grid.colors.cursor.unwrap_or(self.grid.default_colors.cursor),
                 };
-                let response = format!("\x1b]{slot};{}{}", x11_rgb(r, g, b), self.osc_st);
+                let report = if matches!(first, 39 | 49) { first } else { slot };
+                let response = format!("\x1b]{report};{}{}", x11_rgb(r, g, b), self.osc_st);
                 self.pty_response.extend_from_slice(response.as_bytes());
             } else if let Some(rgb) = parse_osc_color(spec) {
                 self.set_dynamic_color(slot, Some(rgb));
@@ -1225,6 +1747,7 @@ impl<'a> Performer<'a> {
 
     /// Set (or with None reset) dynamic color 10, 11 or 12
     fn set_dynamic_color(&mut self, slot: u8, rgb: Option<(u8, u8, u8)>) {
+        let before = self.grid.theme_report();
         let color = match slot {
             10 => &mut self.grid.colors.fg,
             11 => &mut self.grid.colors.bg,
@@ -1233,6 +1756,11 @@ impl<'a> Performer<'a> {
         };
         if *color != rgb {
             *color = rgb;
+            if self.grid.modes.theme_updates && before != self.grid.theme_report() {
+                self.pty_response.extend_from_slice(self.grid.theme_report());
+            }
+            self.grid.palette_changed = true;
+            self.grid.output_changed = true;
             self.grid.mark_all_dirty();
         }
     }
@@ -1243,12 +1771,29 @@ impl<'a> Performer<'a> {
             return;
         }
 
+        if self.grid.is_alternate_screen() { return; }
+        let position = (self.grid.scrollback_total() + self.grid.cursor_row as u64, self.grid.cursor_col);
         let marker = std::str::from_utf8(params[1]).unwrap_or("");
         match marker {
+            "L" => {
+                // Column zero after a soft wrap still belongs to the preceding
+                // logical line. A pending wrap also needs exactly one CR/LF.
+                let line = self.grid.scrollback_len() + self.grid.cursor_row;
+                if self.grid.cursor_col != 0 || (line > 0 && self.grid.line_wrapped(line - 1)) {
+                    let cursor = (self.grid.cursor_row, self.grid.cursor_col);
+                    self.grid.carriage_return();
+                    self.grid.linefeed();
+                    self.grid.output_changed |= self.grid.synchronized_update() && self.grid.cursor_visible()
+                        && cursor != (self.grid.cursor_row, self.grid.cursor_col);
+                }
+            }
             "A" => {
                 // Prompt started (fresh line)
                 trace!("Shell integration: prompt started");
+                if self.grid.shell.output[1].is_none() { self.grid.shell.output[0] = None; }
                 self.grid.mark_prompt();
+                let prompt = self.grid.shell.pending_prompt;
+                self.grid.shell.commands.retain(|cmd| Some(cmd[0]) != prompt);
             }
             "B" => {
                 // Prompt ended, command input starts
@@ -1257,6 +1802,7 @@ impl<'a> Performer<'a> {
             "C" => {
                 // Command started (user pressed enter)
                 trace!("Shell integration: command execution started");
+                self.grid.shell.output = [Some(position), None];
                 self.grid.shell.command_row = Some(self.grid.cursor_row);
             }
             "D" => {
@@ -1272,6 +1818,16 @@ impl<'a> Performer<'a> {
                     "Shell integration: command finished, exit_code={:?}",
                     exit_code
                 );
+                if self.grid.shell.output[0].is_some() && self.grid.shell.output[1].is_none() {
+                    let shell = &mut self.grid.shell;
+                    shell.output[1] = Some(position);
+                    if let (Some(prompt), Some(start)) = (shell.pending_prompt.take(), shell.output[0]) {
+                        if prompt <= start && start <= position {
+                            if shell.commands.len() == 256 { shell.commands.pop_front(); }
+                            shell.commands.push_back([prompt, start, position]);
+                        }
+                    }
+                }
                 self.grid.shell.last_exit_code = exit_code;
                 self.grid.shell.command_row = None;
             }
@@ -1288,7 +1844,9 @@ impl<'a> Performer<'a> {
         if params.len() < 2 || params[0] == b"1" {
             return;
         }
-        self.grid.window_title = Some(String::from_utf8_lossy(&osc_rest(params, 1)).into_owned());
+        let title = String::from_utf8_lossy(&osc_rest(params, 1)).into_owned();
+        // The main loop invalidates the tab bar only when the title is visible.
+        self.grid.window_title = Some(title);
         trace!("OSC title updated");
     }
 
@@ -1351,6 +1909,38 @@ impl<'a> Performer<'a> {
         }
     }
 
+    // VTE termprops use ST only. Keep the hint and value independent, and
+    // compare just the final visible result of the whole OSC transaction.
+    fn vte_progress(&mut self, fields: &[&[u8]]) {
+        let before = self.progress.visible();
+        let mut query = false;
+        for &field in fields {
+            if matches!(field, b"vte." | b"vte.progress.") {
+                *self.progress = Default::default();
+                continue;
+            }
+            let mut pair = field.splitn(2, |&b| b == b'=');
+            let name = pair.next().unwrap();
+            let value = pair.next();
+            if value.is_none() && name.ends_with(b"?") && !name[..name.len() - 1].contains(&b'?') {
+                query = true;
+                continue;
+            }
+            let number = || value.filter(|s| s.iter().all(u8::is_ascii_digit))
+                .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok());
+            match name {
+                b"vte.progress.hint" => self.progress.state = number().filter(|&n| n <= 4).unwrap_or(0),
+                b"vte.progress.value" => self.progress.percent = number().filter(|&n| n <= 100),
+                _ => {}
+            }
+        }
+        self.grid.output_changed |= before != self.progress.visible();
+        if query {
+            // Acknowledge once without exposing property values.
+            self.pty_response.extend_from_slice(b"\x1b]666\x1b\\");
+        }
+    }
+
     /// OSC 9 (iTerm2 notification / ConEmu progress) handler
     /// Note: vte crate splits on ';', so params are already separated:
     ///   OSC 9 ; message ST          → params = ["9", "message"]
@@ -1363,36 +1953,45 @@ impl<'a> Performer<'a> {
 
         let first = std::str::from_utf8(params[1]).unwrap_or("");
 
-        // Progress: params[1] == "4"
-        if first == "4" {
-            // OSC 9;4;state[;percent]. The percent is optional (state 3,
-            // indeterminate, has none); state 0 or none removes the bar.
-            let num = |i: usize| {
-                params.get(i).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u8>().ok())
-            };
-            let state = num(2).unwrap_or(0);
-            if state == 0 || state > 4 {
-                *self.active_progress = None;
-                debug!("OSC 9: progress stopped");
-            } else {
-                let percent = num(3).unwrap_or(0).min(100);
-                *self.active_progress = Some(NotificationProgress { state, percent });
-                debug!("OSC 9: progress state={} percent={}%", state, percent);
-            }
+        // ConEmu working directory. Keep literal semicolons inside the path.
+        if first == "9" && params.len() >= 3 {
+            let path = osc_rest(params, 2);
+            let value = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")).unwrap_or(&path);
+            self.report_absolute_directory(value);
             return;
         }
 
-        // Regular notification — rejoin remaining params with ';' (message may contain ';')
-        let mut title = first.to_string();
-        for p in &params[2..] {
-            title.push(';');
-            title.push_str(&String::from_utf8_lossy(p));
+        // ConEmu subcommands require the second separator. A lone "4"
+        // is an iTerm2 notification, not a progress reset.
+        if params.len() >= 3 {
+            match first {
+                "4" => {
+                    let [state @ b'0'..=b'4'] = params[2] else { return };
+                    let state = *state - b'0';
+                    let percent = match state {
+                        0 => None,
+                        3 => Some(0),
+                        _ => Some(params.get(3).and_then(|p| std::str::from_utf8(p).ok())
+                            .and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(100)),
+                    };
+                    let progress = NotificationProgress { state, percent };
+                    self.grid.output_changed |= self.progress.visible() != progress.visible();
+                    *self.progress = progress;
+                    return;
+                }
+                "1" | "2" | "3" | "5" | "6" | "7" | "8" | "10" | "11" | "12" => return,
+                _ => {}
+            }
         }
-        debug!("OSC 9 notification received");
+        self.simple_notification(&osc_rest(params, 1), b"");
+    }
+
+    fn simple_notification(&mut self, title: &[u8], body: &[u8]) {
         self.push_notification(Notification {
+            live: None,
             id: None,
-            title,
-            body: String::new(),
+            title: String::from_utf8_lossy(title).into_owned(),
+            body: String::from_utf8_lossy(body).into_owned(),
             urgency: 1,
             timestamp: std::time::Instant::now(),
         });
@@ -1417,7 +2016,7 @@ impl<'a> Performer<'a> {
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
-                    "i" if value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
+                    "i" if !value.is_empty() && value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
                         id = Some(value.to_owned());
                     }
                     "d" => done = value != "0",
@@ -1443,6 +2042,7 @@ impl<'a> Performer<'a> {
             "close" => {
                 if let Some(close_id) = id {
                     self.pending_notifications.remove(&close_id);
+                    self.retire_notification(&close_id);
                 }
                 return;
             }
@@ -1459,7 +2059,9 @@ impl<'a> Performer<'a> {
         };
 
         // Chunks without an id cannot be continued, so each stands alone.
-        let key = id.clone().unwrap_or_else(|| format!("_auto_{}", self.notification_seq));
+        // The empty string cannot collide with an explicit ID.
+        if id.is_none() && !done { return; }
+        let key = id.clone().unwrap_or_default();
         const MAX_PENDING: usize = 32;
         if !self.pending_notifications.contains_key(&key) && self.pending_notifications.len() >= MAX_PENDING {
             if let Some(oldest) = self.pending_notifications.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone()) {
@@ -1467,6 +2069,7 @@ impl<'a> Performer<'a> {
             }
         }
         let entry = self.pending_notifications.entry(key.clone()).or_insert_with(|| Notification {
+            live: id.as_ref().map(|_| std::sync::Arc::new(())),
             id: id.clone(),
             title: String::new(),
             body: String::new(),
@@ -1500,11 +2103,19 @@ impl<'a> Performer<'a> {
         self.push_notification(notif);
     }
 
+    fn retire_notification(&mut self, id: &str) {
+        if let Some(old) = self.notifications.iter_mut().rev().find(|n| n.id.as_deref() == Some(id)) {
+            old.live = None;
+        }
+    }
+
     /// Push a notification to the history list (capped at MAX_NOTIFICATIONS)
     fn push_notification(&mut self, notif: Notification) {
         if !*self.notifications_enabled {
             return;
         }
+        self.grid.output_changed = true;
+        if let Some(id) = &notif.id { self.retire_notification(id); }
         self.notifications.push_back(notif);
         *self.notification_seq += 1;
         if self.notifications.len() > super::MAX_NOTIFICATIONS {
@@ -1515,7 +2126,7 @@ impl<'a> Performer<'a> {
     /// XTGETTCAP (DCS + q) handler
     /// Query: DCS + q Pt ST (Pt is hex-encoded capability name, ; separated)
     /// Response: DCS 1 + r Pt = Pv ST (capability exists) or DCS 0 + r Pt ST (not found)
-    fn handle_xtgettcap(&mut self, buffer: &[u8]) {
+    pub(super) fn handle_xtgettcap(&mut self, buffer: &[u8]) {
         // Only validated capability names may be echoed to the PTY.
         if !buffer.split(|&b| b == b';').all(|name| {
             name.len() % 2 == 0 && name.iter().all(u8::is_ascii_hexdigit)
@@ -1563,7 +2174,7 @@ impl<'a> Performer<'a> {
     /// DECRQSS (DCS $ q) handler
     /// Query: DCS $ q Pt ST (Pt is the setting to query)
     /// Response: DCS Ps $ r Pt ST (Ps=1 valid, Ps=0 invalid)
-    fn handle_decrqss(&mut self, buffer: &[u8]) {
+    pub(super) fn handle_decrqss(&mut self, buffer: &[u8]) {
         let query = std::str::from_utf8(buffer).unwrap_or("");
         trace!("DECRQSS: query={:?}", query);
 
@@ -1572,11 +2183,15 @@ impl<'a> Performer<'a> {
             "m" => {
                 Some(format!("\x1bP1$r{}m\x1b\\", self.grid.pen_sgr()))
             }
+            ">4m" => Some(format!("\x1bP1$r>4;{}m\x1b\\", self.grid.modify_other_keys())),
+            "*x" => Some(format!("\x1bP1$r{}*x\x1b\\", self.grid.attribute_extent)),
+            "*|" => Some(format!("\x1bP1$r{}*|\x1b\\", self.grid.rows())),
             // DECSTBM (scroll region)
             "r" => {
                 let (top, bottom) = self.grid.scroll_region_1based();
                 Some(format!("\x1bP1$r{};{}r\x1b\\", top, bottom))
             }
+            "\"q" => Some(format!("\x1bP1$r{}\"q\x1b\\", if self.grid.protected() { 1 } else { 2 })),
             // DECSCUSR (cursor style)
             " q" => {
                 let style_code = match (self.grid.cursor.style, self.grid.cursor.blink) {
@@ -1635,6 +2250,7 @@ impl<'a> Performer<'a> {
             "focus" => Some("".to_string()),
             // Kitty keyboard protocol version
             "fullkbd" => Some("1".to_string()),
+            key if key.starts_with('k') => crate::input::evdev::navigation_capability(key),
             // Unsupported capability
             _ => {
                 trace!("XTGETTCAP: unknown capability: {}", cap);
@@ -1678,8 +2294,12 @@ fn hex_decode(input: &[u8]) -> Vec<u8> {
 
 /// The OSC parameters from `from` on, joined again with `;`: titles, URIs
 /// and payloads may themselves contain `;`.
-fn osc_rest(params: &[&[u8]], from: usize) -> Vec<u8> {
-    params.get(from..).unwrap_or_default().join(&b';')
+fn osc_rest<'a>(params: &[&'a [u8]], from: usize) -> std::borrow::Cow<'a, [u8]> {
+    match params.get(from..).unwrap_or_default() {
+        [] => std::borrow::Cow::Borrowed(&[]),
+        [text] => std::borrow::Cow::Borrowed(text),
+        fields => std::borrow::Cow::Owned(fields.join(&b';')),
+    }
 }
 
 /// An 8-bit color as an X11 16-bit `rgb:` spec, as xterm replies

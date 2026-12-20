@@ -76,6 +76,15 @@ def summarize(output):
         gaps = distribution([b[1]-a[1] for a, b in zip(samples, samples[1:])])
         print(load, rows, len(samples), "|", age, "|", gaps, flush=True)
 
+    for label in ("edge", "return"):
+        start, end = map(int, next(s for s in lines if s.startswith(label + " ")).split()[1:])
+        updates = sum(start <= int(line.split()[1]) < end for line in lines if line.startswith("MOTION "))
+        print(label, "cursor moves", updates, flush=True)
+        if label == "edge":
+            assert updates == 0, "motion against the edge moved the cursor"
+        else:
+            assert updates > 0, "cursor stayed pinned after reversing direction"
+
 
 def main():
     binary = build()

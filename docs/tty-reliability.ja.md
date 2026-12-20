@@ -5,7 +5,7 @@
 | 観点 | 参考実装 | bcon の扱い |
 |---|---|---|
 | 起動と復旧 | [systemd getty@](https://github.com/systemd/systemd/blob/v257/units/getty%40.service.in) | 同じ VT の getty と autovt と競合させ、getty-pre の後、getty.target の前に起動する。rescue.service に端末を譲る。停止時の TTYReset、TTYVHangup、TTYVTDisallocate を維持する。 |
-| ログイン前の表示 | [agetty](https://github.com/util-linux/util-linux/blob/v2.41/term-utils/agetty.c) | 各ログインで /etc、/run、/usr/lib の順に issue と issue.d を読み直す。/etc/issue.d は本体を読めた場合のみ。通常ファイル、root 所有、グループとその他に書き込み不可、各ディレクトリ最大128断片、入力合計64 KiB。従来の /etc/issue 以外の制御文字を改行・タブ等に制限する。シリアルの通信速度設定や全書式の互換性は対象外。 |
+| ログイン前の表示 | [agetty 2.42.4](https://github.com/util-linux/util-linux/blob/v2.42.4/term-utils/agetty.c) | [調査と検証](agetty.ja.md)。本体は最優先の 1 ファイル、issue.d は 3 か所を統合する。ファイル所有者、書き込み権限、件数、入出力長を制限する。 |
 | 認証と終了 | [login](https://github.com/util-linux/util-linux/blob/v2.41/login-utils/login.c)・[pam_systemd](https://github.com/systemd/systemd/blob/v257/src/login/pam_systemd.c) | サービスの主ログインだけに検証済みの VT と seat0 を渡す。PAM の開閉は login が担当する。最後のペインやタブを閉じても同じ親で新しい PTY を開き、入力待ち・IME・通知状態を消去する。直接起動は最後のペインで終了する。 |
 | PTY とジョブ制御 | [kmscon の exec_child](https://github.com/kmscon/kmscon/blob/63193101afb46979f2eeb48e9c4949ed80e53b79/src/misc/pty.c) | setsid、TIOCSCTTY、IUTF8、初期ウィンドウ寸法に加え、exec 前に子のシグナルマスクと対話用シグナルの無視設定を解除する。親の設定は変えない。 |
 | VT と入力 | [logind のセッション](https://github.com/systemd/systemd/blob/v257/src/login/logind-session.c) | 直接起動は libseat の停止・再開に従う。割り込みは再試行し、接続の致命的エラーを無視しない。サービスの取得通知は VT_GETSTATE と照合する。グラフィックスモードとキーボード抑止を再設定してから入力を再開する。 |
@@ -226,6 +226,8 @@ Debian 13.8 と login 2.42.4 では Zsh と Fish の両方で分割時の PTY �
 2026-12-17 に使い捨ての x86_64 QEMU/KVM ゲストで確認。主試験は Debian Trixie、Standard VGA 16 MiB、1280×800、llvmpipe。ホストの PAM、polkit、デバイス権限は変更していない。再実行手順は [console-recovery](../tests/automation/README.md) を参照。
 
 ### サービスの起動失敗
+
+[常用 VT の復旧と kmscon の調査](kmscon.ja.md) に、起動順、autovt の有無、強制終了後の再ログインをまとめた。
 
 以前の Restart=always と 5 秒間隔では高速な異常終了を繰り返した。OnFailure で直接 getty を起動した試作では、再試行のたびに getty が停止して入力途中の利用者を切断した。[systemd の再起動処理](https://manpages.debian.org/trixie/systemd/systemd.service.5.en.html) と [起動頻度制限](https://manpages.debian.org/bookworm/systemd/systemd.unit.5.en.html) を分け、補助ユニットは bcon が failed の場合に限り、その VT の autovt を要求する。停止ジョブと競合する要求は置換しない。通常の停止では起動しない。既存の getty をマスクせず disable にとどめる。
 

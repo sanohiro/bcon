@@ -140,6 +140,11 @@ def stale_frame(guest):
     wait_for("unsplit", lambda: dimensions(guest, pid) == original, 5)
     emit("\033[2J\033[H\033[48;2;5;121;237m" + "NEW SCREEN " * 3 + "\033[0m")
     guest.expect("new", lambda im: has_color(im, new, 1000) and not has_color(im, old, 100))
+    def allocations():
+        return int(guest.shell("grep -c 'FBO created:' bcon.log || true"))
+
+    before = allocations()
+    assert before > 0, "split did not allocate a retained frame"
     cable(1, "off")
     wait_for("disconnected", lambda: logged("No usable display"), 5)
     # Defer normal presentation for one synchronized update to expose the
@@ -153,6 +158,11 @@ def stale_frame(guest):
         time.sleep(.03)
     emit("\033[?2026l")
     guest.expect("final", lambda im: has_color(im, new, 1000))
+    # Force a retained draw even if the first single-pane frame was direct.
+    guest.keys("ctrl+shift+ret")
+    wait_for("split after recovery", lambda: dimensions(guest, pid) != original, 5)
+    guest.expect("retained", lambda im: has_color(im, new, 1000) and not has_color(im, old, 100))
+    assert allocations() == before, "same-size recovery allocated another framebuffer"
 
 
 def main():

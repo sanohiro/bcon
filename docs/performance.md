@@ -6,6 +6,909 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 19, 2026 input response across six terminals
+
+We ran bcon `dc2a95d`, kitty 0.41.1, WezTerm 20240203, Ghostty 1.4.0,
+foot 1.21.0 and Alacritty 0.15.1 in separate x86-64 KVM guests at
+1024×768 with software rendering. bcon used DRM/KMS. The other five
+used a running Weston compositor. bcon, foot and Alacritty had 100×37
+cells, WezTerm 100×39, kitty and Ghostty 102×40. These results include
+the whole virtual display path. They cannot isolate renderer speed or
+predict physical display latency.
+
+We ran `compare --functional --jobs 4` separately. All 33 bcon checks
+passed. For timing we ran `compare --bench` sequentially in pairs
+(bcon/kitty, foot/Alacritty, WezTerm/Ghostty). We excluded an interrupted
+first run. Each input case measured 100 events from injection until a
+changed color strip appeared in a QMP capture. Loaded cases sent 32
+lines per batch at up to 120 Hz. Every click required a matching release.
+Times are median / p95 in milliseconds. The two throughput figures are
+rows/s during typing and clicking. The scroll column counts captured
+updates out of 120, a lower bound. The final columns give median time
+to see a 10,000-file listing and to see the marker after a key triggered
+10,000 lines of Japanese text, each over 11 samples.
+
+| Terminal | Idle key | Loaded key | Loaded click | Rows/s | Scroll | Listing (ms) | Japanese (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bcon | 11.77 / 12.81 | 13.3 / 19.36 | 13.32 / 13.87 | 3773 / 3777 | 120 | 55.92 | 17.53 |
+| kitty | 33.8 / 34.86 | 46.72 / 52.86 | 42.63 / 52.98 | 3473 / 3477 | 81 | 80.46 | 40.08 |
+| WezTerm | 36.0 / 36.77 | 37.78 / 43.76 | 37.77 / 44.6 | 3625 / 3627 | 102 | 70.26 | 69.99 |
+| Ghostty | 46.78 / 47.84 | 68.02 / 80.16 | 64.16 / 82.29 | 3627 / 3628 | 112 | 95.22 | 81.14 |
+| foot | 17.12 / 18.23 | 19.01 / 24.56 | 19.09 / 26.57 | 3762 / 3763 | 120 | 68.12 | 39.23 |
+| Alacritty | 17.33 / 18.24 | 22.72 / 31.99 | 20.71 / 32.48 | 3733 / 3738 | 120 | 68.47 | 39.91 |
+
+Each terminal completed all 100 key and click samples per case. We
+excluded emoji burst times because the cell checks differed on kitty,
+WezTerm and Alacritty. bcon's last scrolled frame matched a full redraw pixel for pixel.
+Its plain listing showed partial output in all 11 runs. Synchronized
+output showed none. The first visible launch marker took 487 ms for
+bcon and 232 ms for foot. The latter excludes compositor startup.
+An earlier [scroll batching trial](#scroll-batching-trial) and the
+[PTY read experiments](#separating-buffering-from-display-updates)
+found no consistent advantage from extending the wait or using a short
+settle timer. Retain immediate input handling during output.
+
+### Two-finger response
+
+The [touchpad comparison](../tests/automation/README.md) uses
+`tests/automation/qemu/compare --only touchpad`. It measures the first
+motion to the first complete wheel report received by the application,
+including libinput recognition and each terminal's movement threshold.
+It does not time pixels. The guest moves the contacts every 12 ms,
+17 times per gesture, alternating directions between gestures. Each
+terminal delivered all 40 gestures without a wrong-direction report.
+The timing columns are median / p95 in milliseconds. Counts are mean
+wheel reports per gesture over 20 attempts at each speed.
+
+| Terminal | 0.4 mm/sample | Reports | 1.2 mm/sample | Reports |
+| --- | ---: | ---: | ---: | ---: |
+| bcon | 85.48 / 85.773 | 3.0 | 36.77 / 36.938 | 12.0 |
+| kitty | 122.38 / 147.296 | 2.0 | 43.06 / 49.86 | 9.0 |
+| WezTerm | 49.38 / 49.823 | 13.0 | 25.0 / 25.4 | 15.0 |
+| Ghostty | 49.23 / 49.406 | 26.0 | 24.95 / 25.204 | 92.85 |
+| foot | 61.21 / 61.502 | 8.0 | 24.72 / 24.878 | 28.0 |
+| Alacritty | 110.04 / 110.819 | 2.0 | 49.17 / 49.252 | 8.0 |
+
+A shorter delay can come with much larger scroll distances. In a
+separate bcon build we tried emitting the first vertical step at half
+a unit, subtracting that step from the accumulator and keeping the
+usual threshold for subsequent steps. Against a fresh control, median
+delay fell from 85.44 to 61.11 ms and from 36.75 to 24.62 ms. Straight
+gestures still sent 3 and 12 reports respectively.
+
+We also moved both contacts five times by 0.6 mm and immediately
+retraced the path before lifting them. Over 20 such gestures the
+prototype delivered 60 reports compared with 20 on the control.
+The prototype sent one step out and two back, the control one back.
+Even with the same net movement, a program can act on each step.
+We kept the original threshold. These synthetic reversals also show why
+a return to the starting position cannot guarantee zero reports.
+
+### Local scrolling and diagonal input
+
+Following [kitty's approach to pixel scrolling](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.pixel_scroll),
+bcon moves the history viewport before a full row accumulates. It clips
+both ends of the grid and draws one additional row. A paused two-finger
+gesture in the 10×20 fixture moved text, Japanese glyphs and a Kitty
+placement by the same 11 pixels. The original build failed the
+partial-motion check. Selection, search and copy mode retain whole rows.
+Lifting the fingers or beginning another interaction aligns to the
+nearest row before hit testing.
+
+For a diagonal gesture we moved both contacts by 0.8 mm horizontally
+and 1.2 mm vertically per sample for 25 movements, 12 ms apart. With
+mouse reporting enabled the guest received 19 vertical and 12 horizontal
+wheel events before filtering. After filtering it received the same
+19 vertical events and zero horizontal events. Horizontal-only and
+vertical-only controls at 1.2 mm per sample each delivered 19 events
+on both builds. The filter only applies to simultaneous touchpad axes.
+These are synthetic gestures in a KVM guest.
+
+### First draw with grayscale glyphs
+
+The default R8 glyph atlas contains a single coverage value. Compiling
+the text shader for that format skips subpixel reordering, fringe
+reduction and channel mixing. LCD modes keep their RGB path. Rewriting
+only the color transfer functions as vector operations did not improve
+startup in a separate six-pair trial.
+
+We alternated ten release pairs against `ca7c62b` on llvmpipe with the
+USB tablet and `--echo-delay-ms 0`, excluding the initial pair. Each
+entry gives median milliseconds before and after. Shader mode clears
+the guest shader cache and keeps the file cache warm.
+
+| Cache | Launch to visible marker | Faster launches | Immediate key to visible echo | Launch to visible echo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh shader cache | 161.36 → 154.79 | 9/10 | 14.42 → 14.60 | 175.50 → 169.30 |
+| Warm | 105.72 → 104.90 | 6/10 | 14.47 → 14.48 | 120.63 → 119.12 |
+
+The improvement is concentrated in first use. Warm startup and immediate
+key response were close. Comparing the functional runs found 49 identical
+captures and eight with differences confined to known dynamic regions.
+Both live btop views passed manual review. These timings exclude physical
+scanout and do not predict the cost of other GPU drivers.
+
+## Repeated output and image updates
+
+We compared optimized builds against `90848ea` in fresh 1024×768 KVM
+guests with llvmpipe. Each [probe](../tests/automation/README.md) sent
+100 groups and waited for a status reply after each group. The cursor
+was hidden. The flip count includes another 100 ms after the final reply.
+
+| Workload | Flips before | Flips after | Exchange before (ms) | Exchange after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Clear a blank line and erase 12 cells | 53 | 0 | 32.76 | 4.80 |
+| Rewrite the same status and return to column one | 49 | 0 | 16.35 | 5.79 |
+
+A literal overwrite must match the glyph, width and rendition. The
+terminal checks final cursor motion at the end of each PTY batch.
+Synchronized updates keep their own frame boundaries. Erases preserve
+background, prompt, wrap and image handling. A changed background
+still repaints the line.
+
+### Image copies and uploads
+
+Kitty composition reads disjoint rows directly and uses slice copies
+for overwrite mode. A 1920×1080 RGBA overwrite avoids an 8,294,400-byte
+scratch buffer. A local optimized Rust loop compared staging and copying
+each row against copying directly. Median time per overwrite across
+11 alternating batches dropped from 39.2 to 17.1 µs at 640×360 and
+from 517 to 159 µs at 1920×1080. This measures CPU copies alone.
+
+Editing an existing frame reuses its canvas. Appending a frame still
+preserves the base. A cached texture can accept a rectangle only when
+its revision and frame match the predecessor of that edit. Skipped
+edits, replacement textures and unsupported row strides fall back to
+a full upload. In the Kitty guest case the 20×12 patch covers 960
+of 9,600 RGBA bytes. The test checks every output pixel, allowing
+for linear filtering at the edges. The two image passes share stable
+Z order until placement synchronization or resize.
+
+We also ran `--only click --cycles 3` twice per build, reversing build
+order for the second pair. The final build with the ES 2 fallback was
+then measured for six cycles. Each cycle includes 100 button presses
+and verifies matching releases while the guest scrolls about 3,780
+lines per second. Percentiles below pool the individual samples.
+
+| Build | Clicks | Median (ms) | p95 (ms) | p99 (ms) | Above 17 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `90848ea` | 600 | 13.48 | 15.34 | 19.70 | 27 |
+| First optimized build | 600 | 13.27 | 18.74 | 20.04 | 39 |
+| Final build | 600 | 13.29 | 18.85 | 19.38 | 42 |
+
+The final build had no samples between 16 and 18 ms. Its first three
+cycles had p95 values of 19.06, 18.85 and 19.27 ms. The next three
+measured 13.82, 14.33 and 13.78 ms in the same guest. A small change
+in the share of slower samples moves the 95th percentile between
+these groups.
+
+We recorded every QMP capture time in another 100-click run per
+binary. The baseline needed three captures for seven clicks and
+the final binary needed three for three clicks. All remaining clicks
+took two captures. Only the three-capture samples exceeded 17 ms.
+On the final binary their median second and third captures finished
+at 13.84 and 20.05 ms. This explains the size of the step in the
+reported latency. It does not identify why the marker missed the
+second capture or separate guest delays from host scheduling.
+We kept the input scheduler unchanged. Compare `click_capture_counts`
+with `click_latency_ms` in future runs and check hardware separately.
+
+### Rapid Yazi navigation
+
+The debug KVM test presses j four times about 40 ms apart. It waits
+for both the highlight on `reverse.png` and the reversed color bars.
+Two runs observed 48.6 and 48.7 ms from the last key to that capture.
+Once the final row was selected, the preview area was blank for an
+estimated 31.6 and 31.9 ms. Each blank observation counts until the
+next sample. No sample showed the first image on the last selection.
+
+The focused run logged one Sixel decode and one texture upload between
+the initial and final images. There was no duplicate transfer to drop
+in this sequence. The guest log placed the upload 2 ms after the final
+decode message. Sampling includes application work, guest presentation
+and host screen capture. It cannot isolate physical display latency.
+The runner records these observations in `yazi-rapid.json`.
+
+### Input under load
+
+In a single mixed run, median key, typing under load and click delays
+went from 11.88/13.51/13.35 to 12.16/13.63/13.46 ms. Click p95 was
+14.18/14.07 ms at 3,781/3,778 lines per second. The listing took
+55.32/55.94 ms and the ASCII flood took 2.47/2.52 ms. RSS after the
+flood was 153,072/150,376 KiB. These small differences do not establish
+a general throughput or latency improvement.
+
+## Image work, software rendering and IME updates
+
+### Image lifetime and redraws
+
+The PTY parser used to rebuild the set of placed image IDs, look for
+orphaned relative placements, prune dirty IDs and check indexed images
+after every read. A batch of plain text can still erase images. Check
+the placement count, screen, insertion sequence and image count, and
+track puts explicitly because one placement can replace another at the
+same count. Palette setters separately invalidate indexed colors.
+
+A Kitty command now reports the display effect of its result. A failed put,
+a frame appended for later playback and a copy into a different frame
+can all leave the screen and its scanout key unchanged. Updating the
+current frame still invalidates the texture. The tests edit an inactive
+frame, select it and check its pixels, and verify that failed commands
+return errors.
+
+Animation deadlines and advances skip unplaced images, placements
+outside the viewport and panes hidden by zoom. Virtual placements
+only participate while the pane has drawn a corresponding Unicode tile.
+A hidden animation keeps its frame. On return it can advance one frame
+if already due. Missed ticks are not replayed.
+
+We compared optimized builds with `67926a6` in fresh 1024×768 KVM
+guests using llvmpipe. Each probe sends 100 groups with a checked
+status reply after every group. The animation group writes and
+composes a second frame of an unplaced 1×1 image. The registry
+group times ordinary status requests after 128 virtual placements.
+See the [probe procedure](../tests/automation/README.md).
+
+```sh
+BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe
+```
+
+| Group | Frames before | Frames after | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Put missing image | 53 | 0 | 73.72 | 5.77 |
+| Edit and compose inactive frame | 54 | 0 | 73.60 | 5.70 |
+| Status with 128 virtual placements | 0 | 0 | 5.28 | 6.45 |
+
+The registry run includes guest scheduling and did not show a faster
+round trip. To isolate parser work, the following test sends 10,000
+attribute changes and resets as separate batches with 128 virtual
+placements. It compares normal operation with forcing both image
+checks in the same binary, alternating 11 batches per variant.
+
+```sh
+cargo test --locked --release --bin bcon bench_unchanged_placements -- --ignored --nocapture
+```
+
+Median elapsed time for 10,000 batches was 15.31 ms with both checks
+forced and 0.90 ms with unchanged placements. This local x86-64 test
+excludes PTY I/O and display work.
+
+### Overwriting image rectangles
+
+The overwrite path copies complete RGBA rows with `copy_from_slice`.
+This lets the platform copy routine handle wide transfers. The blend
+path still computes alpha per pixel. A local optimized x86-64 loop
+included allocation and filling of the temporary source rectangle.
+For each size we alternated 11 batches per version in ABBA order and
+checked the copied bytes. These medians describe the copy loop only.
+
+| Rectangle | Copies per batch | Per-pixel overwrite (µs) | Row overwrite (µs) |
+| --- | ---: | ---: | ---: |
+| 64×64 | 2,000 | 2.12 | 0.52 |
+| 640×360 | 70 | 124.61 | 41.28 |
+| 1920×1080 | 8 | 1,255.96 | 592.92 |
+
+### Initial memory and input
+
+On Linux with glibc and llvmpipe, the first submitted draw starts one
+background heap trim. The allocator decides which free pages it can
+return. There is no recurring trim or change to hardware driver settings.
+An earlier experiment restricted the trim to the offscreen warmup
+worker. The measured guest finished input setup too early to run it.
+
+The first baseline had 124,980 KiB resident. LLVM and graphics libraries
+accounted for most file-backed pages. These measurements use the PTY
+worker at startup and include driver allocations. Hardware GPU and
+empty-shell measurements are still open.
+
+| Initial mapping (KiB) | Before | After |
+| --- | ---: | ---: |
+| RSS | 124,980 | 122,960 |
+| PSS | 119,466 | 117,459 |
+| Heap RSS | 16,072 | 14,080 |
+| LLVM RSS | 56,792 | 56,792 |
+| Graphics libraries RSS | 13,044 | 13,032 |
+| Font files RSS | 1,116 | 1,116 |
+
+The frame probe guests also showed lower initial RSS, from 125,184
+to 123,020 KiB. RSS after the mixed workload was 149,664 → 150,376
+KiB. The initial reduction need not persist once memory is reused.
+
+Repeated IME notifications skip drawing identical preedit segments
+and candidates. Changes to byte cursor, formatting, candidate selection
+or paging still repaint. The ownership checks run before comparing
+content. A separate trial polled the IME runtime for I/O after each
+task. In two runs, median key dispatch including IME was 0.58 and
+0.585 ms at idle, but 0.705 and 0.90 ms during Kitty traffic. The
+controls took 0.61 and 0.59 ms at idle and 0.73 and 0.625 ms under
+load. Keep the default runtime scheduling.
+
+```sh
+BCON_STARTUP_TIMING=1 BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only latency typing listing burst mixed kittyload ime
+```
+
+| Median (ms) | Before | After |
+| --- | ---: | ---: |
+| fcitx5 round trip, 100 presses | 0.439 | 0.429 |
+| Key dispatch including IME | 0.61 | 0.58 |
+| Input to visible frame | 11.53 | 12.16 |
+| Typing during output | 13.95 | 13.64 |
+| Listing 10,000 files | 54.37 | 56.56 |
+| ASCII burst | 16.65 | 17.98 |
+
+The listing child itself took 38.79 → 41.62 ms. Both runs showed
+intermediate frames on all 11 listings. Mozc preedit, conversion and
+commit screenshots matched, as did the listing, history and burst.
+The timing samples cover ordinary physical keys passing through
+fcitx5. They do not establish a speedup in Japanese conversion.
+
+A second pair reversed the execution order and ran only latency,
+listing and burst. Initial RSS was 125,072 → 123,092 KiB. Key latency
+was 12.05 → 12.06 ms and burst latency was 17.85 → 17.59 ms.
+Listing time was 48.44 → 52.09 ms, with child time 35.23 → 38.15 ms.
+Both builds showed intermediate frames on all 11 runs.
+
+A separate untraced listing-only comparison used four fresh guests
+in baseline, final, final, baseline order. Across 22 samples per build,
+median visible time rose from 51.67 to 52.57 ms. Child time rose from
+37.09 to 37.44 ms. All 44 listings showed intermediate frames and
+the expected final rows. The 0.90 ms difference remains unexplained.
+There is no evidence of a listing speedup.
+
+## Empty updates, image storage and idle scans
+
+An application can enter and leave synchronized output without touching
+the display. The parser carries pending changes across reads until the
+update ends or times out. An empty update no longer holds up following
+PTY bytes for a page flip. A skipped UI redraw, such as a resize during
+the update, still needs to be presented.
+
+Kitty transfers to an unplaced ID can populate the image registry
+without scheduling a frame. Replacing a placed image removes its old
+placements and still repaints. Evicting a placed image does too.
+Deletes check whether placements disappeared or a displayed animation
+returned to its first frame. A missing target leaves the screen alone.
+
+The idle loop remembers when a scan found no blinking text. Subsequent
+ticks skip the grid and history scan until text damage or a different
+viewport invalidates that result. The cursor timer remains independent.
+
+### Frame counts
+
+We ran `BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe`
+in fresh KVM guests with llvmpipe at 1024×768. Each group uses 100
+commands, each followed by a device status request and a checked
+reply. The transfer pass repeatedly stores a 1×1 pixel image without
+placing it. The delete pass addresses a different ID. Timing includes
+the guest worker and PTY round trips. Frame counts include another
+100 ms after the final reply. The comparison is one run per build.
+
+| Group | Frames before | Frames after | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Empty synchronized update | 100 | 0 | 136.35 | 5.74 |
+| Unplaced Kitty transfer | 58 | 0 | 79.38 | 7.09 |
+| Delete missing ID | 51 | 0 | 68.16 | 6.11 |
+
+The original query and state groups also remained at zero frames.
+The probe fails if any group presents a frame.
+
+### Scroll batching trial
+
+We tried raising the upper limit on a scroll batch from 12 to 16 ms,
+still capped at one refresh period. Each release ran 11 listings of
+10,000 files. Intermediate output was visible in every run.
+
+| Build | Listing visible (ms) | Child process (ms) | Key median (ms) | Parser reply (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous build (`64e7c5f`) | 52.63 | 38.05 | 12.17 | 2.43 |
+| Initial redraw changes, 12 ms | 52.61 | 37.81 | 12.11 | 2.51 |
+| Trial, 16 ms | 52.26 | 37.28 | 11.91 | 2.82 |
+
+The host measures the first visible listing including capture overhead.
+The child runs on the guest. The small change in listing latency is
+within the variation in child time, while the parser reply took longer.
+Keep the 12 ms cap and leave the sub-50 ms goal open.
+
+### Final measurements
+
+The final build uses the 12 ms limit. In a fresh untraced guest per
+build, key latency (median/p95) was 12.17/12.83 → 12.02/13.56 ms.
+The 10,000-file listing took 52.63 → 51.99 ms, with intermediate
+frames in all 11 runs on each build. A 10,000-line ASCII burst took
+17.74 → 18.24 ms. Listing, history, burst and preview images matched.
+
+The first comparison showed higher RSS after mixed output
+(150,100 → 171,728 KiB) and higher p95 input latency during Kitty
+traffic (14.22 → 18.56 ms). We ran the final build first in another
+pair of fresh guests and repeated the workload twice in each terminal.
+
+```sh
+tests/automation/qemu/compare --term bcon --only listing burst mixed flood preview kittyload --cycles 2
+```
+
+| Measurement | Before, cycles 1 and 2 | After, cycles 1 and 2 |
+| --- | ---: | ---: |
+| Listing (ms) | 53.34, 53.12 | 53.94, 53.17 |
+| ASCII burst (ms) | 17.64, 17.96 | 17.69, 17.95 |
+| RSS after mixed output (KiB) | 149,252, 152,692 | 149,560, 152,904 |
+| Input during Kitty traffic, p95 (ms) | 18.81, 14.70 | 15.29, 13.97 |
+
+The first large differences did not repeat. These runs establish
+the reduction in redundant frames but no general speedup under load.
+
+The standard idle test samples process CPU ticks over three seconds.
+Five cycles gave 0% each time before, and 0.33%, 0%, 0.33%, 0% and
+0.33% after. The smallest nonzero reading is one tick.
+A separate diagnostic hid the cursor, settled for 500 ms and read
+the first field of `/proc/<pid>/schedstat` twice, three seconds apart.
+The median main-thread runtime over five such intervals fell from
+1.31 to 1.19 ms. The ranges overlap (1.12–2.02 and 0.93–1.98 ms).
+The cache skips repeated scans but the samples do not establish
+a reduction in total process CPU usage.
+
+## Terminal queries without redraws
+
+Applications often ask for geometry, keyboard modes and colors while
+preparing to draw. A reply still goes straight to the PTY. It no longer
+requests a frame, clears the selection, or counts as the visible echo of
+a key. SGR sets attributes for subsequent text and saving the cursor
+only updates saved state. A string terminator arriving in a separate
+read also leaves the display alone. A visible change in the same batch
+still wins. Color setters handle mixed queries and writes individually.
+
+Input modes, character sets, empty hyperlinks and shell metadata
+can change without affecting the displayed cells. Cursor motion uses
+the final position after margin clamping. Reapplying the same cursor
+visibility, palette override or progress value leaves the frame alone.
+A synchronized update still releases earlier writes when it ends.
+The main loop handles tab titles and visual bells independently.
+Cursor blinking stops requesting frames during scrollback and copy
+mode. Blinking text and animation in panes hidden by zoom no longer
+schedule frames. The later [image changes](#image-lifetime-and-redraws)
+also pause hidden animations.
+
+We compared release builds against `2046d01` in fresh Debian KVM
+guests with llvmpipe on WSL2 at 1024×768. The test hides the cursor,
+lets earlier flips retire and sends 20 rounds of five requests. Each
+round reads the grid size, Kitty keyboard flags, background color,
+palette entry 1 and device status. The last request follows an SGR
+change and reset. The worker verifies each reply before sending the
+next request. Guest elapsed time includes Python and PTY scheduling.
+
+A second pass repeats five groups of controls 20 times. They cover
+the cursor, mouse and paste modes, keyboard and charset selection,
+empty hyperlinks, and inactive progress and synchronization modes.
+A status reply confirms each group was parsed. Each frame count includes
+a further 100 ms after the last reply.
+
+```sh
+BCON_FRAME_TIMING=1 tests/automation/qemu/compare --term bcon --only probe
+```
+
+| 100 exchanges | Before (ms) | After (ms) | Frames before | Frames after |
+| --- | --- | --- | --- | --- |
+| Queries | 70.79, 73.53, 73.06 | 5.46, 5.49, 6.38 | 53, 54, 54 | 0, 0, 0 |
+| State changes and repeated controls | 70.93, 71.39, 71.34 | 5.79, 5.48, 5.50 | 53, 53, 53 | 0, 0, 0 |
+
+The median time fell by about 92% in both cases. Each build ran
+first in at least one pair. The old build returned the expected
+replies but failed the new zero-frame assertion every time.
+
+In a separate run with tracing disabled, the final build ran first.
+Key latency was 12.05 → 12.03 ms, listing time 53.36 → 53.77 ms
+and the 10,000-line burst 17.82 → 17.96 ms (before → after).
+RSS after mixed output was 152,576 → 150,408 KiB. An earlier pair
+with only the query changes and the baseline running first saw key
+latency rise from 12.11 to 13.18 ms. These samples do not establish
+a general speedup for typing or bulk output.
+
+## Printable ASCII scanning
+
+Text and OSC parsing share a scanner for the first byte outside
+0x20–0x7e. On x86-64, slices of at least 64 bytes start with one
+8-byte word. This catches an early escape or UTF-8 lead byte before
+checking for AVX2. The vector path adds one with byte wraparound,
+so a single signed comparison rejects control characters, DEL and
+non-ASCII bytes. A 32-byte load ending at the slice boundary may
+overlap previously checked input. Short slices and CPUs without
+AVX2 retain the word scan. AArch64 still uses 16-byte NEON blocks.
+
+We timed the old and new scanners on an x86-64 WSL2 host with
+runtime feature detection and optimized Rust builds. Each entry
+is the median of 11 batches per version, alternating in ABBA order.
+These times measure a single prefix search on a hot buffer.
+
+| Input | Previous (ns) | AVX2 build (ns) |
+| --- | ---: | ---: |
+| 32 printable bytes | 2.47 | 2.48 |
+| 64 printable bytes | 4.80 | 3.11 |
+| 80 printable bytes | 5.89 | 3.53 |
+| 120 printable bytes | 8.91 | 3.89 |
+| 4,096 printable bytes | 300.97 | 91.07 |
+| 80 bytes, UTF-8 lead at offset 1 | 1.23 | 1.02 |
+| 80 bytes, UTF-8 lead at offset 20 | 2.07 | 2.49 |
+| 4,096 bytes, UTF-8 lead at offset 8 | 1.69 | 2.51 |
+
+Starting AVX2 at 32 bytes slowed short lines. Testing the first word
+before dispatch also avoids the vector call on very short prefixes.
+A stop shortly after that first word still costs more. Both builds
+used the same printable input with 0xe3 inserted for the mixed cases.
+
+One untraced 1024×768 llvmpipe KVM run per build compared release
+binaries against `e72cb27`. The 10,000-line ASCII burst reached its
+visible marker in 17.52 → 17.44 ms and its cursor reply in a separate
+test in 2.63 → 2.62 ms. Listing took 52.12 → 51.96 ms. Median key,
+typing and click latency moved from 12.11/13.00/13.00 ms to
+11.91/13.46/13.38 ms. Initial RSS changed from 124,908 to 125,056
+KiB and RSS after mixed output from 158,944 to 150,528 KiB. The
+benefit is local to the scanner. The end-to-end differences in this
+single comparison are inconclusive.
+
+Shared tests checked every possible byte and compared unaligned
+slices of lengths 0–128 with a bytewise reference. They ran on the
+AVX2 host and under QEMU user emulation for a Nehalem CPU without
+AVX2 and a Cortex-A53 with NEON. AArch64 also passed a Linux
+cross-check with tests enabled. Native ARM timing was not measured.
+
+## Direct RGB decoding with AVX2 and NEON
+
+For uncompressed, chunked Kitty RGB transfers, each group of four
+Base64 characters encodes one three-byte pixel. AVX2 decodes eight pixels per
+block and AArch64 NEON decodes sixteen. Both write RGBA directly, avoiding
+staging the RGB bytes and reading them back during expansion. The
+decoder only uses storage already recycled from a previous frame.
+A first frame still grows as data arrives. The normal decoder handles
+padding, partial pixels, short chunks and CPUs without either extension.
+
+A chunk commits only after its entire alphabet checks out. Rejected
+bytes can touch the unwritten tail, which is overwritten or truncated
+before display. Tests exercise all 256 byte values at every lane,
+compare pixels with scalar expansion, mix independently padded chunks
+and cancel a continuation near the end of the buffer.
+
+The AArch64 Linux build passed `cargo check --tests`. The shared
+alphabet and pixel test ran with NEON enabled under QEMU user
+emulation (Cortex-A53). A native ARM run and timing are pending.
+All performance results below are for x86-64.
+
+On the WSL2 host a release harness replayed 225 chunks per 640×360
+frame. It alternated nine samples of 80 frames per implementation on
+the same generated pixels. The median per-frame decode and expansion
+time fell from 98 to 31 µs. This excludes PTY reads, parsing, drawing
+and display.
+
+We compared release builds against `34a686d` in 1024×768 Debian KVM
+guests on WSL2 with llvmpipe. With `BCON_VIDEO_TIMING=1` we took the
+median of each uploaded frame's decode plus conversion time. Fused
+expansion is charged to decode. The final 300 uploads include the
+padding frames in the 640 px mpv fixture.
+
+| Workload | Decode + convert (µs) | Main thread read (µs) | Result |
+| --- | ---: | ---: | --- |
+| 640×360 direct Kitty during input | 150 → 63 | 4,153 → 4,154 | 60 Hz both |
+| 640 px mpv at 60 fps | 146 → 59 | 3,197 → 3,313 | 240/240 visible both |
+
+The same comparison measured median key, typing and click latencies
+of 12.04/13.50/13.33 ms before and 11.74/13.27/13.20 ms after.
+Listing and burst times went from 56.21/17.20 to 51.32/16.64 ms.
+Initial RSS went from 125,528 to 125,072 KiB and RSS after mixed
+output from 158,144 to 159,604 KiB. These are single runs.
+
+A separate three-cycle comparison with `BCON_LATENCY=1` measured
+median/p95 key-to-marker intervals of 12.88/18.35 ms before and
+13.06/18.69 ms after. Of 300 keys, 28 and 26 respectively exceeded
+16.67 ms. The decoder saves CPU time but the host p95 did not improve.
+
+Changing the PTY read limit was less useful. We compared the default
+64 KiB limit with 8 KiB during a direct RGB stream. In Debian KVM on
+WSL2 the first 300 keys per build gave a host p95 of 18.35 → 14.68 ms.
+Reversing the order for another 400 keys gave 18.75 → 18.59 ms. In
+the second run 40 keys exceeded 16.67 ms with the original reader and
+45 did so with the shorter reads. We dropped the limit change.
+
+A separate guest probe wrote 923,660 bytes in a single write to a raw
+PTY and drained the nonblocking master after the initial ready event.
+Over 38 transfers per limit the median was 3.93 ms for 8 KiB and
+3.93–4.02 ms for 64 KiB. This Python probe includes scheduling and
+copying. It ran without bcon, image decoding or rendering.
+
+### Explicit CPU paths on December 19, 2026
+
+This inventory covers bcon's own runtime dispatch. It excludes
+compiler auto-vectorization and dependency internals.
+
+| Operation | x86-64 | AArch64 | Call site |
+| --- | --- | --- | --- |
+| Direct Base64 RGB to RGBA | AVX2 | NEON | [decode_into_spare](../src/terminal/kitty.rs) |
+| RGB to RGBA expansion | AVX2 or SSSE3 | NEON | [expand_rgb](../src/terminal/kitty.rs) |
+| DRM channel swap and opacity check | AVX2 | NEON | [copy_rows](../src/drm/video.rs) |
+| Ordinary wide UTF-8 | SSSE3 | NEON | [decode_wide](../src/terminal/grid.rs) |
+| Printable ASCII in text and OSC | AVX2 or 8-byte word scan | NEON | [printable_prefix](../src/terminal/grid.rs) |
+
+Every explicit AVX2 operation has a NEON counterpart. Each NEON
+operation also has an x86 SIMD implementation, including SSSE3
+for wide text.
+
+## First draw during input enumeration
+
+While the seat is opening devices, the surfaceless EGL worker now draws
+one pixel on llvmpipe using the selected glyph format. This lets the
+software rasterizer compile the text pipeline before it receives the
+window surface. The worker skips the draw if input is ready, the driver
+is different or the necessary BGRA target is unavailable. No USB device
+is skipped and presentation still waits for the keyboard.
+
+We alternated release builds against `456291d` in 1024×768 KVM guests
+on WSL2 with `--echo-delay-ms 0`, excluding round zero. Times are
+medians in ms. All five saved marker pairs matched pixel for pixel.
+
+| Condition | Pairs | First marker | Earlier | Launch to echo | RSS change (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm llvmpipe, USB, traced | 14 | 110.46 → 104.85 | 13 | 126.22 → 119.19 | +188 |
+| Warm llvmpipe, USB, tracing off | 10 | 107.06 → 105.63 | 7 | 122.10 → 119.72 | +66 |
+| Cold llvmpipe, USB | 10 | 456.63 → 450.99 | 7 | 471.32 → 465.69 | +74 |
+| Warm llvmpipe, virtio | 10 | 85.26 → 88.52 | 3 | 100.05 → 103.23 | +96 |
+| Warm virgl on D3D12, USB | 10 | 145.40 → 142.58 | 8 | 179.19 → 175.48 | +10 |
+
+For traced warm USB starts on llvmpipe, the tablet open still took
+56.25 ms. The worker draw took 5.00 ms. Frame start to text drawn
+fell from 5.30 to 0.30 ms and input ready to frame retirement fell
+from 14.14 to 10.65 ms, improving in all 14 pairs. Guest CPU time
+rose from 90 to 100 ms at 10 ms resolution. No worker draw occurred
+in the last three conditions. Their timing differences include normal
+launch variation. An earlier trial preparing the cursor buffer while
+waiting barely changed cursor setup after modeset (2.41 → 2.36 ms)
+and made the first marker later, so we removed it.
+
+One separate untraced llvmpipe run per build measured key, typing and
+click medians of 11.96/13.27/13.23 ms before and 12.00/13.64/13.43 ms
+after. Listing and the 10,000-line burst took 50.93/17.33 ms before
+and 52.66/17.78 ms after. Initial RSS was 125,064 → 124,864 KiB and
+RSS after mixed output was 153,560 → 149,888 KiB. Both runs showed
+240/240 video frames at 640 px with zero Kitty errors. Uncompressed
+Kitty input p95 was 18.04 → 18.36 ms, with both senders at 60 Hz.
+
+The first mixed-output comparison showed an emoji median of 3.45 →
+9.97 ms over five batches. Reversing build order and pooling 25
+batches per kind across five cycles gave 3.90 → 3.97 ms for ANSI,
+3.26 → 3.33 ms for CJK and 3.67 → 3.67 ms for emoji.
+
+## Bytes processed during Kitty input
+
+With `BCON_LATENCY=1`, the comparison now pairs each host response
+with the guest's first visible change after dispatch. This can be an
+image update. Only the host observes the actual color marker.
+`pty_bytes` counts focused output parsed after transmission, including
+the last parser batch. It does not count bytes already parsed before
+the key or measure the kernel queue length.
+
+On warm llvmpipe we sent 640×360 RGB at 60 Hz and measured 100 keys
+in each of three cycles. A direct frame carries 921,600 Base64 bytes
+plus headers. The worker writes the whole frame before waiting for
+another key. Here are per-group medians in ms except for the byte count.
+
+| Host response | Keys | Parsed bytes | Queue | Send | Echo | Render | Swap | Flip |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Within 16.67 ms | 276 | 51 | 0.37 | 0.64 | 0.19 | 0.12 | 1.67 | 0.13 |
+| Over 16.67 ms | 24 | 858,175 | 0.34 | 0.76 | 4.27 | 0.21 | 1.73 | 3.35 |
+
+Of the 31 keys with more than 850,000 bytes, 17 exceeded 16.67 ms.
+Only seven of the other 269 did. Large transfers and flip timing both
+matter. The continuous image test cannot attribute the entire delay to
+decoding, and no terminal can display a response the client has yet to
+write.
+
+Before adding the byte counter, we tried three reader changes under
+the same load. Each row pools 300 presses. All sent 59–60 images/s.
+We kept the original reader because none improved p95.
+
+| Trial | Median / p95 / p99 (ms) | Over 16.67 ms |
+| --- | ---: | ---: |
+| Baseline | 12.97 / 18.57 / 19.32 | 33 |
+| Fill larger read buffers during RGB | 12.85 / 18.76 / 19.17 | 45 |
+| Retry transient gaps up to eight times | 12.97 / 18.60 / 19.10 | 29 |
+| Start the scroll reader on input during RGB | 13.06 / 18.77 / 19.26 | 25 |
+
+We then varied the sender in temporary copies of `compare_worker.py`.
+The default fixture remains unchanged. Each guest ran three cycles at
+59–60 images/s with the byte counter enabled. For the smaller image
+we also moved the host color probe to (150, 100).
+
+| Payload | Base64 bytes/frame | Median / p95 / p99 (ms) | Over 16.67 ms |
+| --- | ---: | ---: | ---: |
+| 640×360 direct RGB | 921,600 | 13.14 / 18.90 / 19.67 | 24/300 |
+| 320×180 direct RGB | 230,400 | 12.84 / 13.56 / 13.93 | 0/300 |
+| 640×360 RGB with zlib | 4,052–4,056 | 13.19 / 13.98 / 14.81 | 1/300 |
+
+Both 640×360 image regions matched pixel for pixel for each color.
+Clients that control encoding can use Kitty's existing `o=z` support
+for compressible RGB. In `kitty_frame`, compress the raw pixels before
+Base64 encoding and include the compression field in the first header.
+
+```python
+import zlib
+data = base64.b64encode(zlib.compress(pixel * (640 * 360), 1)).decode("ascii")
+header = "a=T,f=24,o=z,s=640,v=360,C=1,q=2," if pos == 0 else ""
+```
+
+Both colors were pre-encoded. These solid images compress unusually
+well. The comparison excludes encoding cost and cannot predict live
+video latency. The terminal cannot retroactively compress a frame
+already on the PTY.
+
+## Streaming vertex buffers on December 19, 2026
+
+UI rectangles, curly underlines, images and emoji now allocate vertex
+storage at the first upload. Each upload already replaces the buffer.
+This skips 44, 224, 4 and 64 KiB respectively at creation. The index
+buffers stay resident. UI drawing now reuses the indices in batches of
+256 rectangles. An offscreen test draws a shadow at rectangle 256 and
+checks that the foreground at 257 appears over it.
+
+We alternated release builds against `7f4bc21` in warm 1024×768 KVM
+guests on WSL2 with the USB tablet, tracing and immediate key echo.
+Medians exclude round zero. Both saved marker pairs matched exactly.
+
+| Backend | Pairs | RSS before → after (KiB) | Lower RSS | Marker (ms) | Echo (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe | 14 | 117,598 → 117,292 | 12 | 113.12 → 108.50 | 14.42 → 14.34 |
+| virgl on D3D12 | 10 | 90,790 → 90,690 | 6 | 145.99 → 150.29 | 32.34 → 32.27 |
+
+First PTY frame retirement improved in six llvmpipe pairs and four virgl
+pairs. The guest CPU median moved from 90 to 100 ms on llvmpipe and
+90 to 80 ms on virgl, at 10 ms resolution. The benefit measured here
+is lower startup memory. Timing varied in both directions.
+
+One separate llvmpipe run per build measured median key, typing and
+click latency of 11.98/13.41/13.38 ms before and 11.88/13.28/13.28 ms
+after. Listing and the 10,000-line burst went from 52.00/17.67 to
+51.75/17.61 ms. Initial RSS fell from 125,316 to 124,860 KiB. After
+mixed output it rose from 150,080 to 152,576 KiB, so the startup
+saving cannot be extrapolated to a busy session.
+
+### Input percentiles during image transfers
+
+We ran the new build on llvmpipe with one fresh guest per order and
+three cycles per guest. The worker alternates solid red and blue
+640×360 images while the host measures 100 key-to-marker intervals
+per case per cycle. Each cell below pools the raw intervals across all
+three cycles in a single guest. The terminal and PTY stay open between
+cycles. Inspect `pooled_latency` in `result.json` or the “all cycles”
+rows of the HTML report.
+
+```sh
+BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only kittyload preview --cycles 3
+BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only preview kittyload --cycles 3
+```
+
+| Run order | Kitty median / p95 / p99 (ms) | Sixel median / p95 / p99 (ms) |
+| --- | ---: | ---: |
+| Kitty first | 13.00 / 18.41 / 19.07 | 12.76 / 13.38 / 13.72 |
+| Sixel first | 12.86 / 18.28 / 18.80 | 12.79 / 13.36 / 13.71 |
+
+Individual Kitty p95 values ranged from 13.97 to 18.56 ms. The first
+100-key sample had five intervals above 16.67 ms. The remaining
+samples had seven to nine each. For 100 events the sixth slowest
+interval sets the nearest-rank p95. Of 600
+Kitty intervals, 37 took 18–20 ms. Reversing order alone did not move
+the pooled p95 out of that range. Default rates differ, with Kitty
+sending 59–60 images/s and Sixel 30.
+
+For an additional diagnostic guest we changed only the temporary copy
+of `compare_worker.py` to request 30 Hz for `kittyload` and 60 Hz
+for `preview`, then repeated the Kitty-first order for three cycles.
+Both reached the requested send rates. Kitty measured 12.73/17.88/18.94 ms
+and Sixel 12.79/13.32/13.93 ms. The difference persisted after swapping
+rates. This does not isolate protocol overhead. Kitty transfers the
+full Base64 RGB payload and the Sixel fixture encodes repeated colors
+as short runs. The measurements also include host capture time.
+
+## Keyboard setup on December 19, 2026
+
+The font lookup worker now compiles the configured XKB keymap first.
+It sends the map through a one-slot channel and continues with font
+lookup. The input thread retains libseat, libinput and all keyboard
+state. It waits for the map after opening the devices and falls back to
+local compilation if the worker could not start. This preserves device
+enumeration before the first frame. A separate XKB thread raised median
+RSS by 220 KiB on traced warm llvmpipe launches and lost seven of twelve
+virgl marker comparisons, so we dropped that version.
+
+We compared release builds against `9485bf8` on Debian KVM under WSL2
+with the USB tablet, 1024×768 and `--echo-delay-ms 0`. The startup
+runner alternated order after one warm-up pair. The table gives host
+medians in ms before and after. Virgl used D3D12 on an RTX 4070 Ti.
+
+| Backend and cache | Pairs | Visible marker | Marker wins | Key to echo | Launch to echo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llvmpipe warm | 16 | 112.08 → 110.45 | 11 | 14.34 → 14.52 | 126.32 → 124.49 |
+| llvmpipe warm, traced | 20 | 112.54 → 106.46 | 13 | 14.43 → 14.46 | 126.83 → 121.12 |
+| virgl warm, traced | 12 | 147.38 → 147.16 | 7 | 32.80 → 31.95 | 179.85 → 180.07 |
+| llvmpipe cold, traced | 8 | 452.70 → 447.20 | 6 | 14.67 → 14.79 | 467.34 → 462.31 |
+
+Across all 20 traced warm llvmpipe pairs, the time from device enumeration
+to input readiness fell from a median 1.977 ms to 0.027 ms. The keymap
+was ready before enumeration finished in every run. Total input setup
+fell from 69.68 to 68.59 ms. Warm virgl measured 1.967 to 0.027 ms after
+enumeration. Other stages and host capture vary, so the full difference
+in marker times cannot be attributed to keymap preparation alone.
+
+Cold llvmpipe input setup fell from 95.27 to 85.67 ms. Font lookup
+also starts later, and the interval from input readiness through device
+and font initialization grew from 151.00 to 164.33 ms. Only four of
+eight cold pairs retired the first PTY frame sooner in the guest.
+The saved startup frames matched pixel for pixel in all four comparisons.
+
+A separate bcon-only llvmpipe run measured 100 events per case. Key,
+typing under load and click medians went from 12.05/13.48/13.41 to
+11.98/13.57/13.41 ms. Listing and the 10,000-line burst went from
+53.33/17.64 to 51.96/17.72 ms. Initial RSS was 125,308 and 125,324 KiB.
+These runs show no clear change in steady-state input latency.
+
+### Tablet and keyboard timing
+
+The same release (`7f4bc21`) ran ten additional traced warm llvmpipe
+launches with `--virtio-tablet`. We used the same binary in both slots,
+excluded round zero and pooled the remaining launches. The USB column
+uses the 20 new-build launches from the traced warm comparison above.
+These are different guest devices. The comparison isolates a wait in
+this test setup and does not predict physical hardware performance.
+
+| Median in ms | USB | Virtio |
+| --- | ---: | ---: |
+| Tablet open | 55.70 | 0.57 |
+| Seat assignment including opens | 68.52 | 11.33 |
+| Font lookup | 16.23 | 16.59 |
+| First visible marker | 106.46 | 88.15 |
+| First key to echo | 14.46 | 14.54 |
+
+The tablet moved from event3 to event4. The power button took event3
+on the virtio guest. Use the device names in the startup summary to
+identify the relevant intervals. GPU initialization runs concurrently,
+so the marker difference is smaller than the device wait. Both runs
+kept all devices available before presentation.
+
+## Grayscale glyph storage on December 19, 2026
+
+The default grayscale atlas keeps one coverage byte per texel on the CPU
+and uses R8 on GLES. Texture swizzles replicate red into green and blue.
+LCD modes retain RGB8 and color emoji use their own atlas. A full 2048²
+grayscale atlas now contains 4 MiB of pixel data per copy, down from
+12 MiB. Actual allocation depends on populated rows and driver storage.
+
+We compared release builds on Debian KVM, WSL2, llvmpipe, 1024×768.
+The startup harness alternated builds with warm caches, a USB tablet,
+`BCON_STARTUP_TIMING=1` and `--echo-delay-ms 0`. Excluding round zero,
+the medians over 12 pairs were as follows.
+
+| Measurement | RGB8 | R8 |
+| --- | ---: | ---: |
+| ASCII preload through atlas creation (µs) | 670.5 | 436.0 |
+| First visible marker (ms) | 113.65 | 112.70 |
+| First key to visible echo (ms) | 14.45 | 14.43 |
+| RSS after echo (KiB) | 118,210 | 117,600 |
+
+RSS fell in every pair. First visibility improved in six pairs and echo
+in seven. Neither shows a consistent end-to-end speedup. In a separate
+eight-pair memory check we appended 32 rows of 40 consecutive characters
+starting at U+4E00 to the worker's ready string, positioning each row at
+column 1 of lines 2–33. Median RSS fell from 129,818 to 125,718 KiB
+with lower RSS in all eight pairs. The saved frames matched pixel for
+pixel for both fixtures.
+
+One bcon-only comparison measured key, typing and click medians of
+11.73/13.24/14.21 ms before and 11.87/13.38/13.29 ms after. Listing
+took 56.38/56.51 ms and the 10,000-line burst took 18.39/17.46 ms.
+RSS after mixed output rose from 154,940 to 157,328 KiB in that run.
+Repeating only mixed output three times per process in reverse then
+forward order gave final RSS of 150,200 and 150,456 KiB for RGB8 and
+150,768 and 150,028 KiB for R8. There was no consistent saving for
+this workload.
+
+The surfaceless test compared partial uploads with full restores on
+llvmpipe and WSL D3D12 (RTX 4070 Ti). It also checked that grayscale
+text on black produced equal red, green and blue values.
+
 ## Yazi previews and Kitty placement
 
 On December 17, 2026, Debian KVM on WSL2 ran the release build on
@@ -4434,3 +5337,133 @@ bottom-edge preedit. That review only checked the AArch64 build.
 - Repeat on native DRM hardware
   with a real GPU. Check physical trackpads, display scanout and audible
   sync separately from the QEMU input and player clock tests.
+
+## Windows Terminal rendering experiments
+
+2026-12-19. Follow-up to the [Windows Terminal source review](windows-terminal.ja.md).
+These are isolated bcon experiments on WSL with Mesa GLES, D3D12 on an
+NVIDIA GeForce RTX 4070 Ti and llvmpipe (LLVM 19.1.7, 256 bits).
+The test used a temporary release build of the surfaceless `bench_gpu_text`
+harness with the existing instanced LCD renderer. No Windows Terminal
+process, KMS presentation or input timing was involved.
+
+Each cell below gives p50 / p95 in microseconds, taking the median of
+each percentile across three runs per driver. Each run discarded 20 warmup
+frames and timed 100 frames from CPU preparation through `glFinish`.
+Both paths produced identical final RGBA readbacks for each pair.
+
+| Workload | D3D12 | llvmpipe |
+|---|---:|---:|
+| Background, 32 rectangles | 321 / 351 | 1493 / 1650 |
+| Background, texture, runs of 128 cells | 328 / 369 | 1099 / 1222 |
+| Background, 512 rectangles | 322 / 350 | 1930 / 2115 |
+| Background, texture, runs of 8 cells | 329 / 367 | 1109 / 1242 |
+| Background, 4096 rectangles | 411 / 436 | 3884 / 4028 |
+| Background, texture, runs of 1 cell | 338 / 371 | 1090 / 1254 |
+| Static image and 31 text rows, repaint all | 360 / 403 | 1972 / 2248 |
+| Same content, repaint only the last row | 331 / 397 | 874 / 966 |
+
+**Background experiment.** Cover 1024×768 with 128×32 cells of 8×24
+pixels. Alternate solid red and green by run, row and frame parity.
+Compare one `push_rect` per run against populating a 16 KiB RGBA8 array,
+uploading it via `glTexSubImage2D`, then drawing one full-screen triangle
+using integer cell coordinates and `texelFetch`. The latter incurred a
+small cost on D3D12 at 32 and 512 rectangles. The dense case saved
+about 73 µs on D3D12 and 2.79 ms on llvmpipe. This measured opaque
+backgrounds alone. It omits selection, color conversion for arbitrary
+colors, glyph drawing and the cost of switching between the two paths.
+Keep existing batching for ordinary text. Before adding a shader, measure
+how often real TUI frames exceed 512 **merged** rectangles and how many
+of those frames require a complete repaint.
+
+**Independent damage.** In a retained FBO draw one resident opaque
+384×600 RGBA image at the origin and 31 rows of 50 ASCII glyphs at
+x=400, spaced by 24 pixels. Move the last row horizontally by one pixel
+on alternate frames. The partial path clears and repaints only the
+1024×24 strip starting at y=720 after the initial frame. Verify that
+the image is present in readback. The improvement includes avoiding 30
+rows of static text. Previously measured isolated-image reuse still
+applies. The next useful experiment is a conservative extension to
+multiple stationary placements with disjoint dirty rows. First rule out
+texture changes, movement, deletion, scaling, scroll, virtual placements,
+overhanging ink, transparent overlaps and invalid frame history. The
+present experiment cannot establish correctness in those cases.
+
+**Atlas capacity.** Use Noto Sans CJK Regular TTC face 0, grayscale,
+light hinting and the normal ASCII preload. Insert distinct characters
+from U+4E00 in order into the 2048² logical atlas until the first
+packing failure. Upload, finish, recycle and repeat. Both passes on both
+drivers gave the same counts.
+
+| Font size in pixels | 16 | 24 | 32 | 48 |
+|---|---:|---:|---:|---:|
+| CJK glyphs before full | 9893 | 5357 | 3307 | 1610 |
+
+Recycling recovers capacity after historical churn. It cannot fit a
+single frame that itself needs more distinct glyphs than the atlas can
+hold. Counts depend on the font and packing order. They do not establish
+a missing glyph on a typical screen. Keep the current size and measure
+a real repeated overflow before introducing extra pages or intermediate
+draws. The texture and image prototypes were confined to the experiment.
+
+### Dense backgrounds and multiline preview edits
+
+2026-12-19. Two changes from the experiments above are now in the renderer.
+
+* With stationary images, EGL buffer reuse accepts consecutive dirty
+  rows that include the cursor. A gap could hide an image, so it ends
+  reuse. The edit range, placement order, revisions and geometry must
+  match throughout the buffer age interval. A one-row guard on either
+  side must also be free of images. Multiline edits redraw both guards
+  and replay ink from their neighbours under a scissor. Single-line
+  preview edits retain the original one-row scissor.
+* On llvmpipe a full opaque grid can use one RGBA8 texel per cell and
+  a nearest-neighbour framebuffer blit. The threshold is 2,048 merged
+  rectangles and at least half as many rectangles as cells. The
+  original rectangle batch remains available until the copy succeeds.
+  Incomplete coverage, fractional geometry, rotation, low contrast,
+  curly underlines, selection, split views, images and partial updates
+  use the normal text path. The extra texture and framebuffer are allocated on demand.
+  The glyph atlas size is unchanged.
+
+Run `cargo test --release --locked --bin bcon bench_gpu_text -- --ignored --nocapture`
+with `GALLIUM_DRIVER=llvmpipe` or `GALLIUM_DRIVER=d3d12`. The benchmark
+enables the candidate on both drivers. It includes constructing the
+rectangle batch, validating geometry, packing colors, upload and
+`glFinish`. The 32- and 512-rectangle cases exercise the ordinary
+path. The test compares full RGBA readbacks and checks incomplete grids,
+nonzero margins and a retained target with text over the background.
+
+One release run on the same WSL drivers as above gave these p50 / p95
+times in microseconds for the background alone. The tests overlapped
+guest automation. The D3D12 median increased at 2,048 runs and decreased
+slightly at 4,096, so the production switch stays off on that driver.
+
+| Renderer | Merged rectangles | Instanced | Adaptive |
+|---|---:|---:|---:|
+| llvmpipe | 512 | 1988 / 2350 | 1981 / 2228 |
+| llvmpipe | 2048 | 2867 / 3181 | 1068 / 1220 |
+| llvmpipe | 4096 | 3982 / 4295 | 1065 / 1211 |
+| D3D12 | 512 | 344 / 396 | 351 / 410 |
+| D3D12 | 2048 | 356 / 442 | 390 / 449 |
+| D3D12 | 4096 | 413 / 495 | 397 / 452 |
+
+The extended `tests/automation/qemu/test rows` ran 80 keys per case on
+1024×768 KVM guests with llvmpipe. All 12 final screenshots matched
+571c38d pixel for pixel. The two new cases recorded all 80 timings in
+each build. Times are guest key-to-flip p50 / p95 in milliseconds.
+
+| Scene | 571c38d | Updated |
+|---|---:|---:|
+| Three adjacent rows below two Kitty previews | 7.49 / 8.79 | 2.32 / 3.29 |
+| Full grid of alternating ANSI backgrounds | 8.04 / 9.10 | 4.30 / 5.39 |
+| One row below two previews | 2.09 / 2.44 | 1.62 / 2.30 |
+| Edit overlapping a preview | 7.70 / 9.12 | 6.78 / 7.35 |
+| After deletion | 2.29 / 2.81 | 2.00 / 3.20 |
+
+These single runs overlapped the guest suite and the control also
+overlapped a release build. Even unchanged paths varied, including a
+higher p95 after deletion. Treat the magnitudes as estimates. In the
+two new cases guest process CPU time over 80 keys fell from 1,670 to
+390 ms and from 1,690 to 680 ms respectively. Physical display latency
+and the frequency of dense grids in everyday workloads remain unmeasured.

@@ -34,6 +34,9 @@ pub const XKB_MOD_CONTROL: u32 = 0x4;
 
 /// Alt (Mod1) modifier bit
 pub const XKB_MOD_ALT: u32 = 0x8;
+/// NumLock (Mod2) modifier bit
+pub const XKB_MOD_NUM: u32 = 0x10;
+pub const XKB_MOD_SUPER: u32 = 0x40;
 
 // ============================================================================
 // Rendering Constants
@@ -190,6 +193,7 @@ pub const UI_TAB_ACTIVE_BG: [f32; 4] = [0.2, 0.3, 0.5, 1.0];
 
 /// Active tab indicator line
 pub const UI_TAB_INDICATOR: [f32; 4] = [0.4, 0.6, 1.0, 1.0];
+pub const UI_TAB_BELL: [f32; 4] = [1.0, 0.7, 0.2, 1.0];
 
 /// Toast notification background
 pub const UI_TOAST_BG: [f32; 4] = [0.15, 0.18, 0.25, 0.92];

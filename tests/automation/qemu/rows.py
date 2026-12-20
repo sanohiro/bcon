@@ -11,8 +11,8 @@ import time
 from PIL import ImageChops
 from run import CACHE, HERE, ROOT, machine, wait_for
 
-CASES = ("edit", "status", "scroll-one", "scroll-four", "preview", "overlap", "two-previews", "removed",
-         "prompt", "styled-prompt")
+CASES = ("edit", "status", "scroll-one", "scroll-four", "preview", "overlap", "two-previews", "preview-band",
+         "removed", "dense-bg", "prompt", "styled-prompt")
 WORKER = r'''#!/usr/bin/python3
 import base64
 import os
@@ -34,9 +34,15 @@ for case in range(first, stop):
         out("\033[3;20H\033_Ga=T,i=84,f=24,s=32,v=24,c=40,r=22,C=1,q=2;" + data + "\033\\")
     if case == 6:
         out("\033[3;68H\033_Ga=T,i=85,f=24,s=1,v=1,c=20,r=10,C=1,q=2;AAD/\033\\")
-    if case == 7:
+    if case == 8:
         out("\033_Ga=d,d=A,q=2;\033\\")
-    if case >= 8:
+    if case == 9:
+        cols, rows = os.get_terminal_size()
+        stripes = ["".join(f"\033[{41 if (x + y) % 2 else 44}m " for x in range(cols))
+                   for y in range(2)]
+        patterns = ["".join(f"\033[{y+1};1H" + stripes[(y + i) % 2] for y in range(rows))
+                    for i in range(2)]
+    if case >= 10:
         out("\033[2J\033[Hheader 日本語\033[3;1H$ ")
     else:
         out("\033[999;1H")
@@ -51,9 +57,14 @@ for case in range(first, stop):
                 "\033[3mfoo->bar\033[0m\033[17;12H")
         elif case == 1:
             out(f"\033[?2026h\033[3;1H{i:04} test 日本語\033[33;1Hstatus {i:04}\033[?2026l")
-        elif case == 8:
-            out(f"\033[3;3H{i:04} test")
+        elif case == 7:
+            out(f"\033[?2026h\033[31;3H{i:04} first\033[32;3H{i:04} 日本語"
+                f"\033[33;3H{i:04} last\033[?2026l")
         elif case == 9:
+            out("\033[?2026h\033[2J" + patterns[i % 2] + "\033[0m\033[H\033[?2026l")
+        elif case == 10:
+            out(f"\033[3;3H{i:04} test")
+        elif case == 11:
             out(f"\033[3;3H\033[K\033[35m{i:04} 日本語 e\u0301\033[0m" + (" tail" if i % 2 == 0 else ""))
         elif case >= 4:
             out(f"\033[{12 if case == 5 else 33};3H{i:04} test 日本語")
@@ -108,19 +119,23 @@ def run(binary, reference, *, large=False, virgl=False, mixed=False):
             picture = guest.frame(name)
             if picture.size != size:
                 raise AssertionError(f"expected {size}, got {picture.size}")
-            if name in ("preview", "overlap", "two-previews", "removed"):
+            if name in ("preview", "overlap", "two-previews", "preview-band", "removed"):
                 # The preview covers columns 19..58. Check both halves
                 # and the underlying text after deleting the placement.
                 colors = [picture.getpixel((x, 180)) for x in (280, 530)]
                 expected = [(255, 0, 0), (0, 255, 0)]
                 blue = picture.getpixel((770, 130)) == (0, 0, 255)
-                if blue != (name == "two-previews"):
+                if blue != (name in ("two-previews", "preview-band")):
                     raise AssertionError(f"unexpected second preview state in {name}")
                 if name == "removed":
                     if any(rgb in expected for rgb in colors):
                         raise AssertionError("preview remained after deletion")
                 elif colors != expected:
                     raise AssertionError(f"missing preview in {name}: {colors}")
+            if name == "dense-bg":
+                a, b, c = (picture.getpixel((x, 16)) for x in (32, 42, 52))
+                if a != c or a == b:
+                    raise AssertionError(f"missing alternating backgrounds: {a}, {b}, {c}")
             if ImageChops.difference(reference.setdefault(name, picture), picture).getbbox():
                 raise AssertionError(f"{name} differs from the first binary")
             log = guest.shell(f"tail -c +{offset + 1} bcon.log")

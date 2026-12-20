@@ -147,6 +147,12 @@ pub enum InputEvent {
 /// Raw key event to send to IME
 #[derive(Clone)]
 pub struct RawKeyEvent {
+    /// Original keypad symbol, before normalizing for local shortcuts and IME.
+    pub keypad: Option<u32>,
+    pub num_lock: bool,
+    pub mods_super: bool,
+    pub repeat_chord_changed: bool,
+    pub alternate: Option<AlternateKeys>,
     pub keysym: u32,
     /// evdev keycode (no xkb offset)
     pub keycode: u32,
@@ -166,6 +172,26 @@ pub struct RawKeyEvent {
     pub mods_ctrl: bool,
     /// Mod1/Alt active in the XKB effective state (honors xkb_options swaps)
     pub mods_alt: bool,
+}
+
+impl RawKeyEvent {
+    /// Configured bindings use Ctrl, Shift and Alt only. A repeat must
+    /// still match the original press, even though PTY text follows XKB.
+    pub fn matches_binding(&self, keys: &crate::config::ParsedKeybinds) -> bool {
+        !self.mods_super && !self.repeat_chord_changed
+            && keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, self.keycode, self.keysym)
+    }
+
+    /// Hide on printable input, including shifted text, while leaving
+    /// navigation keys and modified shortcuts usable with the pointer.
+    pub fn is_typing(&self) -> bool {
+        self.action == KeyAction::Press && !self.mods_ctrl && !self.mods_alt && !self.mods_super
+            && self.utf8.chars().any(|ch| !ch.is_control())
+    }
+
+    fn chord(&self) -> (u32, bool, bool, bool, bool) {
+        (self.keysym, self.mods_ctrl, self.mods_shift, self.mods_alt, self.mods_super)
+    }
 }
 
 /// XKB-derived modifier state.
@@ -259,12 +285,50 @@ impl ModifierState {
     }
 }
 
+/// Printable key identities carried across asynchronous IME forwarding.
+#[derive(Debug, Clone, Copy)]
+pub struct AlternateKeys {
+    unshifted: u32,
+    shifted: Option<u32>,
+    physical: Option<u32>,
+}
+
+impl AlternateKeys {
+    fn from_layout(mods: &ModifierState, code: u32, shift: bool) -> Option<Self> {
+        // evdev positions on the standard PC-101 layout.
+        let physical = match code {
+            2..=13 => b"1234567890-="[(code - 2) as usize],
+            16..=27 => b"qwertyuiop[]"[(code - 16) as usize],
+            30..=41 => b"asdfghjkl;'`"[(code - 30) as usize],
+            43..=53 => b"\\zxcvbnm,./"[(code - 43) as usize],
+            57 => b' ',
+            _ => return None,
+        } as u32;
+        let key = xkb::Keycode::new(code + 8);
+        let group = mods.state.key_get_layout(key);
+        let symbol = |level| {
+            let [sym] = mods.keymap.key_get_syms_by_level(key, group, level) else { return None };
+            let cp = xkb::keysym_to_utf32(*sym);
+            char::from_u32(cp).filter(|c| !c.is_control()).map(|_| cp)
+        };
+        let unshifted = symbol(0)?;
+        Some(Self {
+            unshifted,
+            shifted: if shift { symbol(1).filter(|&c| c != unshifted) } else { None },
+            physical: (physical != unshifted).then_some(physical),
+        })
+    }
+}
+
 /// Refresh a key event's modifier flags from the current XKB state.
 ///
 /// Used for both the initial press and generated repeats so a repeat can
 /// never carry a stale Ctrl/Alt value from when the key was first pressed.
 fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     let (shift, ctrl, alt) = mods.current();
+    event.alternate = AlternateKeys::from_layout(mods, event.keycode, shift);
+    event.num_lock = event.keypad.is_some() && mods.state.led_name_is_active(xkb::LED_NAME_NUM);
+    event.mods_super = mods.state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
     event.mods_shift = shift;
     event.mods_ctrl = ctrl;
     event.mods_alt = alt;
@@ -276,26 +340,81 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 /// Ctrl+A and then releasing Ctrl has to repeat "a", not the stale "\x01"
 /// computed at the initial press.
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
+    let pressed = event.chord();
     let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
-    event.keysym = normalize_keypad_navigation(mods.state.key_get_one_sym(xkb_keycode).raw());
+    let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
+    event.keypad = kitty_keypad(raw).map(|_| raw);
+    event.keysym = normalize_keypad_navigation(raw);
     event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
+    event.repeat_chord_changed = pressed != event.chord();
+}
+
+// A diagonal two-finger drag often includes sideways drift. Keep intentional
+// horizontal movement and always deliver the per-axis stop to clear fractions.
+fn suppress_horizontal(x: f64, y: f64) -> bool {
+    x != 0.0 && x.abs() <= y.abs()
+}
+
+#[test]
+fn horizontal_drift_preserves_stops_and_sideways_swipes() {
+    assert!(suppress_horizontal(-0.2, 1.0));
+    assert!(suppress_horizontal(1.0, -1.0));
+    assert!(!suppress_horizontal(0.0, 1.0));
+    assert!(!suppress_horizontal(1.0, 0.0));
+    assert!(!suppress_horizontal(-2.0, 0.5));
 }
 
 #[derive(PartialEq)]
 enum PointerSource { Button, Wheel, Finger, Continuous }
 
 enum Gesture {
-    Swipe { dx: f64, dy: f64 },
+    Swipe(Swipe),
     Pinch(f64),
+}
+
+#[derive(Default)]
+struct Swipe {
+    dx: f64,
+    dy: f64,
+    horizontal: Option<bool>,
+}
+
+impl Swipe {
+    fn update(&mut self, dx: f64, dy: f64) {
+        self.dx += dx;
+        self.dy += dy;
+        // Ignore initial jitter. Once a vertical swipe is established,
+        // a sideways turn must not redirect typing to another tab.
+        if self.horizontal.is_none() && self.dx.abs().max(self.dy.abs()) >= 5.0 {
+            self.horizontal = Some(self.dx.abs() >= self.dy.abs());
+        }
+    }
+}
+
+#[test]
+fn tab_swipe_requires_horizontal_intent_and_a_horizontal_finish() {
+    let swipe = |first, second, cancelled| {
+        let mut motion = Swipe::default();
+        let (x, y) = first;
+        motion.update(x, y);
+        let (x, y) = second;
+        motion.update(x, y);
+        Gesture::Swipe(motion).finish(cancelled)
+    };
+    assert!(swipe((0., -10.), (-90., 0.), false).is_none());
+    assert!(swipe((-10., 0.), (-80., 120.), false).is_none());
+    assert!(swipe((10., 0.), (90., 0.), true).is_none());
+    assert!(matches!(swipe((0., 1.), (-90., 0.), false), Some(GestureAction::SwipeNextTab)));
+    assert!(matches!(swipe((0., -1.), (90., 0.), false), Some(GestureAction::SwipePrevTab)));
 }
 
 impl Gesture {
     fn finish(self, cancelled: bool) -> Option<GestureAction> {
         if cancelled { return None; }
         match self {
-            Self::Swipe { dx, dy } if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
+            Self::Swipe(Swipe { dx, dy, horizontal: Some(true) }) if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
                 Some(if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
             }
             Self::Pinch(scale) if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 0.2 =>
@@ -315,7 +434,7 @@ pub enum MouseEvent {
     /// Button release
     ButtonRelease { button: MouseButton, x: f64, y: f64 },
     /// Negative values scroll up or left. Local history uses lines.
-    Scroll { axis: Axis, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
+    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
     /// libinput was suspended after a dispatch error.
     Cancel,
     /// Gesture action (resolved from swipe/pinch)
@@ -423,6 +542,7 @@ pub struct EvdevKeyboard {
     screen_height: f64,
     /// Mouse speed multiplier
     mouse_speed: f64,
+    pointers: usize,
     confirm_keyboards: usize,
     keyboards: Vec<LibinputDevice>,
     typing_keyboard: bool,
@@ -438,6 +558,7 @@ pub struct EvdevKeyboard {
     // A device switch must not carry fractional scroll or click counts.
     stream: u64,
     source: Option<(LibinputDevice, PointerSource)>,
+    last_wheel_us: Option<u64>,
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
@@ -474,103 +595,35 @@ impl EvdevKeyboard {
         screen_height: u32,
         kb_config: &KeyboardInputConfig,
         mouse_config: &MouseConfig,
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        session: Option<Rc<RefCell<SeatSession>>>,
+        keymap: impl FnOnce() -> Result<xkb::Keymap>,
     ) -> Result<Self> {
-        // Create libinput context in udev mode and activate it on seat0.
-        // udev_assign_seat() must be called exactly once per context; it
-        // activates event delivery for existing devices and enables hotplug
-        // monitoring for future ones.
+        // Register the seat exactly once, including hotplug monitoring.
         crate::latency::startup_mark("libinput_start");
         let devices = DeviceFds::default();
-        let mut input = Libinput::new_with_udev(InputInterface(devices.clone()));
-        crate::latency::startup_mark("libinput_assign");
-        input
-            .udev_assign_seat("seat0")
-            .map_err(|_| anyhow!("Failed to assign udev seat0 to libinput"))?;
-
-        info!("evdev: libinput udev context initialized (seat0)");
-
-        crate::latency::startup_mark("libinput");
-        // Get libinput fd
-        let fd = input.as_raw_fd();
-
-        // Set fd to non-blocking
-        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFL)
-            .map_err(|e| anyhow!("F_GETFL failed: {}", e))?;
-        let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
-        flags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-        nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFL(flags))
-            .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
-
-        // Initialize xkbcommon with config settings
-        crate::latency::startup_mark("xkb_start");
-        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
-        info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
-            kb_config.repeat_delay, kb_config.repeat_rate);
-
-        Ok(Self {
-            input,
-            devices,
-            mods,
-            fd,
-            mouse_x: screen_width as f64 / 2.0,
-            mouse_y: screen_height as f64 / 2.0,
-            screen_width: screen_width as f64,
-            screen_height: screen_height as f64,
-            mouse_speed: mouse_config.speed.max(0.1),
-
-            confirm_keyboards: 0,
-            keyboards: Vec::new(),
-            typing_keyboard: false,
-            retry_resume: None,
-            user_activity: false,
-            display_keys: Default::default(),
-            repeating: None,
-            repeat_delay_ms: kb_config.repeat_delay,
-            repeat_rate_ms: kb_config.repeat_rate,
-            stream: 0,
-            source: None,
-            gesture: None,
-            mouse_config: mouse_config.clone(),
-            rotation: 0,
-        })
-    }
-
-    /// Initialize evdev input with libseat session
-    ///
-    /// Uses libseat for device access (no root required).
-    #[cfg(all(target_os = "linux", feature = "seatd"))]
-    pub fn new_with_seat(
-        screen_width: u32,
-        screen_height: u32,
-        session: Rc<RefCell<SeatSession>>,
-        kb_config: &KeyboardInputConfig,
-        mouse_config: &MouseConfig,
-    ) -> Result<Self> {
-        // Create libinput context with seat-based interface, in udev mode so
-        // hotplugged devices (USB, uinput virtual devices, etc.) are picked up
-        // automatically after startup. Device enumeration happens via
-        // DeviceEvent::Added in process_raw_events.
-        let seat = session.borrow_mut().name().to_owned();
-        let devices = DeviceFds::default();
-        let interface = SeatInputInterface {
-            devices: devices.clone(),
-            closes: session.borrow().close_queue(),
-            session: session.clone(),
+        let direct = || (Libinput::new_with_udev(InputInterface(devices.clone())), "seat0".to_owned());
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        let (mut input, seat) = if let Some(session) = session {
+            let seat = session.borrow_mut().name().to_owned();
+            let interface = SeatInputInterface {
+                devices: devices.clone(),
+                closes: session.borrow().close_queue(),
+                session: session.clone(),
+            };
+            (Libinput::new_with_udev(interface), seat)
+        } else {
+            direct()
         };
-        crate::latency::startup_mark("libinput_start");
-        let mut input = Libinput::new_with_udev(interface);
+        #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+        let (mut input, seat) = direct();
+
         crate::latency::startup_mark("libinput_assign");
-        input
-            .udev_assign_seat(&seat)
-            .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput (libseat)"))?;
-
-        info!("evdev: libinput udev context initialized via libseat ({seat})");
-
+        input.udev_assign_seat(&seat)
+            .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput"))?;
         crate::latency::startup_mark("libinput");
-        // Get libinput fd
+        info!("evdev: libinput udev context initialized ({seat})");
         let fd = input.as_raw_fd();
-
-        // Set fd to non-blocking
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFL)
             .map_err(|e| anyhow!("F_GETFL failed: {}", e))?;
         let mut flags = nix::fcntl::OFlag::from_bits_truncate(flags);
@@ -578,9 +631,7 @@ impl EvdevKeyboard {
         nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFL(flags))
             .map_err(|e| anyhow!("F_SETFL failed: {}", e))?;
 
-        // Initialize xkbcommon with config settings
-        crate::latency::startup_mark("xkb_start");
-        let mods = ModifierState::new(super::layout::keymap(kb_config)?);
+        let mods = ModifierState::new(keymap()?);
         info!("evdev keyboard initialized (repeat_delay={}ms, repeat_rate={}ms)",
             kb_config.repeat_delay, kb_config.repeat_rate);
 
@@ -595,6 +646,7 @@ impl EvdevKeyboard {
             screen_height: screen_height as f64,
             mouse_speed: mouse_config.speed.max(0.1),
 
+            pointers: 0,
             confirm_keyboards: 0,
             keyboards: Vec::new(),
             typing_keyboard: false,
@@ -607,6 +659,7 @@ impl EvdevKeyboard {
             mouse_config: mouse_config.clone(),
             stream: 0,
             source: None,
+            last_wheel_us: None,
             gesture: None,
             rotation: 0,
         })
@@ -634,6 +687,10 @@ impl EvdevKeyboard {
             speed.max(0.1)
         };
         self.logical_mouse()
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        self.pointers != 0
     }
 
     pub fn can_confirm_display(&self) -> bool {
@@ -775,6 +832,10 @@ impl EvdevKeyboard {
                             KeyState::Released => KeyAction::Release,
                         };
                         let mut raw_event = RawKeyEvent {
+                            alternate: None,
+                            keypad: kitty_keypad(sym.raw()).map(|_| sym.raw()),
+                            num_lock: false,
+                            mods_super: false, repeat_chord_changed: false,
                             time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
@@ -802,7 +863,7 @@ impl EvdevKeyboard {
                         }
                         // Respect XKB locks, layout switches and remapped modifiers.
                         if key_state == KeyState::Pressed {
-                            if self.mods.keymap.key_repeats(xkb_keycode) {
+                            if self.repeat_rate_ms != 0 && self.mods.keymap.key_repeats(xkb_keycode) {
                                 let now = Instant::now();
                                 let first_repeat =
                                     now + Duration::from_millis(self.repeat_delay_ms);
@@ -823,20 +884,21 @@ impl EvdevKeyboard {
                             // The motion is in screen terms; the position is
                             // kept in panel (physical) coordinates.
                             let (dx, dy) = logical_to_physical_delta(m.dx(), m.dy(), self.rotation);
-                            self.mouse_x += dx * self.mouse_speed;
-                            self.mouse_y += dy * self.mouse_speed;
-                            // Clamp to screen bounds
-                            self.mouse_x = self.mouse_x.clamp(0.0, self.screen_width - 1.0);
-                            self.mouse_y = self.mouse_y.clamp(0.0, self.screen_height - 1.0);
+                            (self.mouse_x, self.mouse_y) = panel_position(
+                                self.mouse_x + dx * self.mouse_speed,
+                                self.mouse_y + dy * self.mouse_speed,
+                                self.screen_width, self.screen_height,
+                            );
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
                         PointerEvent::MotionAbsolute(m) => {
                             // Absolute coordinates (touchpad, tablet, etc.)
-                            self.mouse_x =
-                                m.absolute_x_transformed(self.screen_width as u32) as f64;
-                            self.mouse_y =
-                                m.absolute_y_transformed(self.screen_height as u32) as f64;
+                            (self.mouse_x, self.mouse_y) = panel_position(
+                                m.absolute_x_transformed(self.screen_width as u32),
+                                m.absolute_y_transformed(self.screen_height as u32),
+                                self.screen_width, self.screen_height,
+                            );
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Move { x, y }));
                         }
@@ -870,13 +932,28 @@ impl EvdevKeyboard {
                                 PointerEvent::ScrollFinger(_) => PointerSource::Finger,
                                 _ => PointerSource::Continuous,
                             };
+                            let finger = source == PointerSource::Finger;
+                            // Unlike finger scrolling, a wheel has no stop event.
+                            // Split bursts by device time, even in a delayed dispatch.
+                            if source == PointerSource::Wheel {
+                                let now = scroll.time_usec();
+                                if self.last_wheel_us.replace(now).is_some_and(|last| now.wrapping_sub(last) > 500_000) {
+                                    self.source = None;
+                                }
+                            }
                             let stream = self.pointer_stream(scroll.device(), source);
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
                                         (s.scroll_value_v120(axis) / 120.0, 3.0),
-                                    PointerEvent::ScrollFinger(s) if s.has_axis(axis) =>
-                                        (s.scroll_value(axis) / 15.0, 1.0),
+                                    PointerEvent::ScrollFinger(s) if s.has_axis(axis) => {
+                                        let value = s.scroll_value(axis);
+                                        if axis == Axis::Horizontal && s.has_axis(Axis::Vertical)
+                                            && suppress_horizontal(value, s.scroll_value(Axis::Vertical)) {
+                                            continue;
+                                        }
+                                        (value / 15.0, 1.0)
+                                    }
                                     PointerEvent::ScrollContinuous(s) if s.has_axis(axis) =>
                                         (s.scroll_value(axis) / 15.0, 1.0),
                                     _ => continue,
@@ -884,7 +961,7 @@ impl EvdevKeyboard {
                                 // Finger/continuous scrolls end with a zero-valued stop event.
                                 if notches.is_finite() && (notches != 0.0 || !matches!(scroll, PointerEvent::ScrollWheel(_))) {
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                        axis, lines: notches * lines_per_notch, notches, x, y, stream,
+                                        axis, finger, lines: notches * lines_per_notch, notches, x, y, stream,
                                     }));
                                 }
                             }
@@ -902,7 +979,7 @@ impl EvdevKeyboard {
                     let cancelled = match gesture_event {
                         GestureEvent::Swipe(GestureSwipeEvent::Begin(b)) => {
                             self.gesture = (b.finger_count() == 3)
-                                .then_some((device, Gesture::Swipe { dx: 0.0, dy: 0.0 }));
+                                .then_some((device, Gesture::Swipe(Swipe::default())));
                             continue;
                         }
                         GestureEvent::Pinch(GesturePinchEvent::Begin(_)) => {
@@ -911,9 +988,8 @@ impl EvdevKeyboard {
                         }
                         _ if self.gesture.as_ref().is_none_or(|(owner, _)| *owner != device) => continue,
                         GestureEvent::Swipe(GestureSwipeEvent::Update(u)) => {
-                            if let Some((_, Gesture::Swipe { dx, dy })) = &mut self.gesture {
-                                *dx += u.dx();
-                                *dy += u.dy();
+                            if let Some((_, Gesture::Swipe(swipe))) = &mut self.gesture {
+                                swipe.update(u.dx(), u.dy());
                             }
                             continue;
                         }
@@ -922,7 +998,7 @@ impl EvdevKeyboard {
                             continue;
                         }
                         GestureEvent::Swipe(GestureSwipeEvent::End(e))
-                            if matches!(self.gesture, Some((_, Gesture::Swipe { .. }))) => e.cancelled(),
+                            if matches!(self.gesture, Some((_, Gesture::Swipe(_)))) => e.cancelled(),
                         GestureEvent::Pinch(GesturePinchEvent::End(e))
                             if matches!(self.gesture, Some((_, Gesture::Pinch(_)))) => e.cancelled(),
                         _ => continue,
@@ -936,6 +1012,9 @@ impl EvdevKeyboard {
                     DeviceEvent::Added(ev) => {
                         let mut device = ev.device();
                         debug!("Input device added: {:?}", device.name());
+                        if device.has_capability(input::DeviceCapability::Pointer) {
+                            self.pointers += 1;
+                        }
                         if device.has_capability(input::DeviceCapability::Keyboard)
                             && device.keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards += 1;
@@ -953,12 +1032,24 @@ impl EvdevKeyboard {
                     DeviceEvent::Removed(ev) => {
                         debug!("Input device removed: {:?}", ev.device().name());
                         let removed = ev.device();
+                        if removed.has_capability(input::DeviceCapability::Pointer) {
+                            self.pointers = self.pointers.saturating_sub(1);
+                        }
                         // Some backends emit a normal gesture end immediately
                         // before removal, even with fingers still down.
                         events.retain(|event| !matches!(event,
                             InputEvent::Mouse(MouseEvent::Gesture(_, owner)) if *owner == removed));
                         self.gesture.take_if(|(owner, _)| *owner == removed);
-                        self.source.take_if(|(owner, _)| *owner == removed);
+                        if let Some((_, PointerSource::Finger)) =
+                            self.source.take_if(|(owner, _)| *owner == removed)
+                        {
+                            // A disappearing pad may never send its final axis stop.
+                            let (x, y) = self.logical_mouse();
+                            events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
+                                axis: Axis::Vertical, finger: true, lines: 0.0, notches: 0.0,
+                                x, y, stream: self.stream,
+                            }));
+                        }
                         // A mouse or touchpad going away (Bluetooth sleep)
                         // must not drop the modifiers held on the keyboard.
                         if !ev.device().has_capability(input::DeviceCapability::Keyboard) {
@@ -994,7 +1085,6 @@ impl EvdevKeyboard {
 
         // Generate key repeats
         let now = Instant::now();
-        let repeat_interval = Duration::from_millis(self.repeat_rate_ms.max(1));
         if let Some((next_repeat, event)) = &mut self.repeating {
             if now >= *next_repeat {
                 // Generate repeat event, rebuilt from the current XKB state:
@@ -1006,6 +1096,8 @@ impl EvdevKeyboard {
                 repeat_event.time_usec = 0;
                 refresh_repeat(&mut repeat_event, &self.mods);
                 events.push_back(InputEvent::Key(repeat_event));
+                // Only a nonzero interval arms the timer.
+                let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
                 // Update next repeat time
                 let late = now.duration_since(*next_repeat).as_nanos() % repeat_interval.as_nanos();
                 *next_repeat = now + repeat_interval - Duration::from_nanos(late as u64);
@@ -1014,13 +1106,17 @@ impl EvdevKeyboard {
 
     }
 
-    pub fn mouse_modifiers(&self) -> (bool, bool) {
-        let (shift, ctrl, _) = self.mods.current();
-        (ctrl, shift)
+    pub fn mouse_modifiers(&self) -> super::pointer::MouseModifiers {
+        let (shift, ctrl, alt) = self.mods.current();
+        super::pointer::MouseModifiers { shift, ctrl, alt }
     }
 
     pub fn cancel_repeat(&mut self) {
         self.repeating = None;
+    }
+
+    pub fn cancel_key_repeat(&mut self, keycode: u32) {
+        self.repeating.take_if(|(_, event)| event.keycode == keycode);
     }
 
     pub fn next_repeat(&self) -> Option<Instant> {
@@ -1039,6 +1135,7 @@ impl EvdevKeyboard {
     pub fn suspend(&mut self) {
         self.retry_resume = None;
         self.typing_keyboard = false;
+        self.pointers = 0;
         self.confirm_keyboards = 0;
         info!("Suspending libinput");
         self.keyboards.clear();
@@ -1104,6 +1201,12 @@ impl EvdevKeyboard {
     }
 }
 
+// Store a bounded position even for absolute devices. Otherwise the next
+// relative motion must cross the off-screen distance before the cursor moves.
+fn panel_position(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    (x.clamp(0., (width - 1.).max(0.)), y.clamp(0., (height - 1.).max(0.)))
+}
+
 pub(crate) fn physical_to_logical_point(
     px: f64,
     py: f64,
@@ -1113,8 +1216,7 @@ pub(crate) fn physical_to_logical_point(
 ) -> (f64, f64) {
     // Absolute devices can report the outer edge or coordinates outside the
     // active area. Clamp before rotation so the inverse never becomes negative.
-    let px = px.clamp(0.0, (width - 1.0).max(0.0));
-    let py = py.clamp(0.0, (height - 1.0).max(0.0));
+    let (px, py) = panel_position(px, py, width, height);
     match rotation {
         90 => (py, width - 1.0 - px),
         180 => (width - 1.0 - px, height - 1.0 - py),
@@ -1131,6 +1233,19 @@ fn logical_to_physical_delta(dx: f64, dy: f64, rotation: u32) -> (f64, f64) {
         180 => (-dx, -dy),
         270 => (dy, -dx),
         _ => (dx, dy),
+    }
+}
+
+#[test]
+fn relative_motion_starts_at_the_visible_absolute_edge() {
+    let (w, h) = (800., 600.);
+    for (x, y, dx, dy) in [(800., 630., -0.5, -1.), (-4., -2., 0.5, 1.)] {
+        let (px, py) = panel_position(x, y, w, h);
+        for rotation in [0, 90, 180, 270] {
+            let a = physical_to_logical_point(x, y, w, h, rotation);
+            let b = physical_to_logical_point(px + dx, py + dy, w, h, rotation);
+            assert_eq!(logical_to_physical_delta(b.0 - a.0, b.1 - a.1, rotation), (dx, dy));
+        }
     }
 }
 
@@ -1175,8 +1290,12 @@ pub fn check_vt_switch(event: &RawKeyEvent) -> Option<u16> {
         return None;
     }
 
-    // Map F1-F12 to VT 1-12
-    match event.keycode {
+    vt_for_function_key(event.keycode)
+}
+
+// Shared with config diagnostics so a reserved shortcut is never missed.
+pub(crate) fn vt_for_function_key(keycode: u32) -> Option<u16> {
+    match keycode {
         KEY_F1 => Some(1),
         KEY_F2 => Some(2),
         KEY_F3 => Some(3),
@@ -1323,8 +1442,14 @@ pub enum KeyAction {
 /// Terminal keyboard configuration
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyboardConfig {
+    pub mods_super: bool,
+    pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
+    pub application_keypad: bool,
+    pub delete_sends_del: bool,
+    pub backarrow_sends_bs: bool,
+    pub linefeed_newline: bool,
     /// modifyOtherKeys level (0=off, 1=most, 2=all)
     pub modify_other_keys: u8,
     /// Kitty keyboard protocol flags
@@ -1336,6 +1461,32 @@ pub struct KeyboardConfig {
     pub kitty_flags: u32,
     /// Current key action (for event type reporting)
     pub key_action: KeyAction,
+}
+
+fn kitty_keypad(raw: u32) -> Option<u32> {
+    Some(match raw {
+        keysyms::KEY_KP_0..=keysyms::KEY_KP_9 => 57399 + raw - keysyms::KEY_KP_0,
+        keysyms::KEY_KP_Decimal => 57409,
+        keysyms::KEY_KP_Divide => 57410,
+        keysyms::KEY_KP_Multiply => 57411,
+        keysyms::KEY_KP_Subtract => 57412,
+        keysyms::KEY_KP_Add => 57413,
+        keysyms::KEY_KP_Enter => 57414,
+        keysyms::KEY_KP_Equal => 57415,
+        keysyms::KEY_KP_Separator => 57416,
+        keysyms::KEY_KP_Left => 57417,
+        keysyms::KEY_KP_Right => 57418,
+        keysyms::KEY_KP_Up => 57419,
+        keysyms::KEY_KP_Down => 57420,
+        keysyms::KEY_KP_Prior => 57421,
+        keysyms::KEY_KP_Next => 57422,
+        keysyms::KEY_KP_Home => 57423,
+        keysyms::KEY_KP_End => 57424,
+        keysyms::KEY_KP_Insert => 57425,
+        keysyms::KEY_KP_Delete => 57426,
+        keysyms::KEY_KP_Begin => 57427,
+        _ => return None,
+    })
 }
 
 /// Modifier key bitmask (xterm compatible)
@@ -1366,10 +1517,12 @@ pub fn keysym_to_bytes_with_mods(
     shift: bool,
     config: &KeyboardConfig,
 ) -> Vec<u8> {
-    let raw = normalize_keypad_navigation(sym.raw());
+    let original = sym.raw();
+    let raw = normalize_keypad_navigation(original);
     let sym = xkb::Keysym::new(raw);
-    let has_mods = ctrl || alt || shift;
-    let mod_code = modifier_code(ctrl, alt, shift);
+    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
+    let has_mods = mod_code > 1;
 
     // Kitty keyboard protocol
     // flags & 1 = disambiguate escape codes
@@ -1382,8 +1535,37 @@ pub fn keysym_to_bytes_with_mods(
     if release && !kitty_report_events {
         return Vec::new();
     }
+    if (kitty_disambiguate || kitty_all_keys) && kitty_keypad(original).is_some() {
+        if let Some(bytes) = encode_kitty_keyboard(original, ctrl, alt, shift, config, utf8) {
+            return bytes;
+        }
+    }
+    // Only unmodified legacy keypad keys use DEC application sequences.
+    if config.application_keypad && !has_mods && !config.mods_super && config.kitty_flags == 0 {
+        let suffix = match original {
+            keysyms::KEY_KP_Insert => b'p',
+            keysyms::KEY_KP_End => b'q',
+            keysyms::KEY_KP_Down => b'r',
+            keysyms::KEY_KP_Next => b's',
+            keysyms::KEY_KP_Left => b't',
+            keysyms::KEY_KP_Begin => b'u',
+            keysyms::KEY_KP_Right => b'v',
+            keysyms::KEY_KP_Home => b'w',
+            keysyms::KEY_KP_Up => b'x',
+            keysyms::KEY_KP_Prior => b'y',
+            keysyms::KEY_KP_Delete => b'n',
+            keysyms::KEY_KP_Enter => b'M',
+            keysyms::KEY_KP_Equal => b'X',
+            keysyms::KEY_KP_Multiply..=keysyms::KEY_KP_9 => b'j' + (original - keysyms::KEY_KP_Multiply) as u8,
+            _ => 0,
+        };
+        if suffix != 0 { return vec![0x1b, b'O', suffix]; }
+    }
     if let Some((mut code, mut suffix)) = functional_key(raw) {
         let enhanced = kitty_disambiguate || kitty_report_events || kitty_all_keys;
+        if !enhanced && !has_mods && config.delete_sends_del && raw == keysyms::KEY_Delete {
+            return vec![0x7f];
+        }
         if enhanced && raw == keysyms::KEY_F3 {
             (code, suffix) = (13, '~'); // CSI R is reserved for cursor position reports.
         }
@@ -1420,6 +1602,17 @@ pub fn keysym_to_bytes_with_mods(
         }
     }
 
+    // DECBKM affects legacy Backspace after negotiated key reports.
+    if config.backarrow_sends_bs && raw == keysyms::KEY_BackSpace && !ctrl {
+        return if alt { vec![0x1b, 0x08] } else { vec![0x08] };
+    }
+
+    // LNM affects legacy Return only. Negotiated reports above already
+    // encode the key, including a distinct keypad Enter when requested.
+    if config.linefeed_newline && matches!(raw, keysyms::KEY_Return | keysyms::KEY_KP_Enter) {
+        return if alt && !ctrl { b"\x1b\r\n".to_vec() } else { b"\r\n".to_vec() };
+    }
+
     // Shift+Tab is back-tab (CBT) in xterm.
     if raw == keysyms::KEY_Tab && shift && !ctrl {
         return if alt { b"\x1b\x1b[Z".to_vec() } else { b"\x1b[Z".to_vec() };
@@ -1449,6 +1642,30 @@ pub fn keysym_to_bytes_with_mods(
 
     // Default: normal processing without modifiers
     keysym_to_bytes(sym, utf8)
+}
+
+/// Extended terminfo names use no suffix for Shift and the xterm
+/// modifier parameter for other combinations of Shift, Alt and Control.
+pub(crate) fn navigation_capability(name: &str) -> Option<String> {
+    let (key, modifier) = match name.as_bytes() {
+        [key @ .., digit @ b'3'..=b'8'] => (key, digit - b'0'),
+        key => (key, 2),
+    };
+    let raw = match key {
+        b"kLFT" => keysyms::KEY_Left,
+        b"kRIT" => keysyms::KEY_Right,
+        b"kDN" => keysyms::KEY_Down,
+        b"kUP" => keysyms::KEY_Up,
+        b"kHOM" => keysyms::KEY_Home,
+        b"kEND" => keysyms::KEY_End,
+        b"kIC" => keysyms::KEY_Insert,
+        b"kDC" => keysyms::KEY_Delete,
+        b"kPRV" => keysyms::KEY_Page_Up,
+        b"kNXT" => keysyms::KEY_Page_Down,
+        _ => return None,
+    };
+    let (code, suffix) = functional_key(raw)?;
+    Some(format!("\x1b[{code};{modifier}{suffix}"))
 }
 
 /// Numeric parameter and final byte shared by legacy CSI and Kitty function keys.
@@ -1506,10 +1723,10 @@ fn encode_kitty_keyboard(
     let all_keys = config.kitty_flags & 8 != 0;
     let report_events = config.kitty_flags & 2 != 0;
     let action = config.key_action;
-    let mod_code = modifier_code(ctrl, alt, shift);
+    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
+    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
     let has_mods = mod_code > 1;
-    // Disambiguate mode triggers on: Ctrl, Alt, or Ctrl+Alt (Shift alone doesn't count)
-    let disambiguate_mods = ctrl || alt;
+    let disambiguate_mods = ctrl || alt || super_key;
 
     // Event type encoding: 1=press, 2=repeat, 3=release
     let event_type = match action {
@@ -1529,6 +1746,31 @@ fn encode_kitty_keyboard(
         }
     };
 
+
+    if let Some(code) = kitty_keypad(raw) {
+        // Disambiguation only covers keypad keys that produce no text.
+        // Digits and operators stay text until every key is reported.
+        let text_key = (57399..=57416).contains(&code) && code != 57414;
+        if text_key && !all_keys && !disambiguate_mods {
+            return None;
+        }
+        let suffix = if code == 57427 { '~' } else { 'u' };
+        let text = all_keys && config.kitty_flags & 16 != 0 && action != KeyAction::Release
+            && !disambiguate_mods && !utf8_input.is_empty() && !utf8_input.chars().any(char::is_control);
+        let mut out = format!("\x1b[{code}");
+        if text || has_mods || (report_events && action != KeyAction::Press) {
+            out.push(';');
+            out.push_str(&format_mods(mod_code));
+        }
+        if text {
+            for (i, ch) in utf8_input.chars().enumerate() {
+                out.push(if i == 0 { ';' } else { ':' });
+                out.push_str(&(ch as u32).to_string());
+            }
+        }
+        out.push(suffix);
+        return Some(out.into_bytes());
+    }
 
     // === Escape key: always CSI u in disambiguate mode ===
     if raw == keysyms::KEY_Escape {
@@ -1561,6 +1803,35 @@ fn encode_kitty_keyboard(
         }
         // No modifiers and not all_keys and not release: use legacy encoding
         return None;
+    }
+
+    // Flag 4 extends an existing CSI-u report. It never turns text into a report.
+    if all_keys || disambiguate_mods || (report_events && action == KeyAction::Release) {
+        if let Some(keys) = config.alternate.filter(|_| {
+            char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(raw)))
+                .is_some_and(|c| !c.is_control())
+        }) {
+            use std::fmt::Write;
+            let mut out = format!("\x1b[{}", keys.unshifted);
+            let shifted = keys.shifted.filter(|_| shift);
+            if config.kitty_flags & 4 != 0 && (shifted.is_some() || keys.physical.is_some()) {
+                out.push(':');
+                if let Some(c) = shifted { let _ = write!(out, "{c}"); }
+                if let Some(c) = keys.physical { let _ = write!(out, ":{c}"); }
+            }
+            let text = config.kitty_flags & 16 != 0 && all_keys && action != KeyAction::Release
+                && !disambiguate_mods && !utf8_input.is_empty() && !utf8_input.chars().any(char::is_control);
+            if text || has_mods || (report_events && action != KeyAction::Press) {
+                let _ = write!(out, ";{}", format_mods(mod_code));
+            }
+            if text {
+                for (i, c) in utf8_input.chars().enumerate() {
+                    let _ = write!(out, "{}{}", if i == 0 { ';' } else { ':' }, c as u32);
+                }
+            }
+            out.push('u');
+            return Some(out.into_bytes());
+        }
     }
 
     // === Ctrl+key, Alt+key combinations in disambiguate mode ===
@@ -1602,7 +1873,9 @@ fn encode_kitty_keyboard(
             keysyms::KEY_Control_L => Some(57442), keysyms::KEY_Control_R => Some(57448),
             keysyms::KEY_Alt_L => Some(57443), keysyms::KEY_Alt_R => Some(57449),
             keysyms::KEY_Super_L => Some(57444), keysyms::KEY_Super_R => Some(57450),
-            keysyms::KEY_ISO_Level3_Shift => Some(57453),
+            keysyms::KEY_Hyper_L => Some(57445), keysyms::KEY_Hyper_R => Some(57451),
+            keysyms::KEY_Meta_L => Some(57446), keysyms::KEY_Meta_R => Some(57452),
+            keysyms::KEY_ISO_Level3_Shift => Some(57453), keysyms::KEY_ISO_Level5_Shift => Some(57454),
             keysyms::KEY_Caps_Lock => Some(57358), keysyms::KEY_Num_Lock => Some(57360),
             _ => None,
         };
@@ -1703,10 +1976,6 @@ mod keypad_navigation_tests {
                 application_cursor_keys: true,
                 ..KeyboardConfig::default()
             },
-            KeyboardConfig {
-                kitty_flags: 8,
-                ..KeyboardConfig::default()
-            },
         ] {
             for (keypad, dedicated) in pairs {
                 let keypad = xkb::Keysym::new(keypad);
@@ -1720,6 +1989,44 @@ mod keypad_navigation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn kitty_keypad_and_super_are_negotiated() {
+        use keysyms::*;
+        let send = |sym, text, flags, action, mods_super| {
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), text, false, false, false,
+                &KeyboardConfig { kitty_flags: flags, key_action: action, mods_super, ..Default::default() })
+        };
+        use KeyAction::*;
+        assert_eq!(send(KEY_KP_Up, "", 1, Press, false), b"\x1b[57419u");
+        assert_eq!(send(KEY_KP_9, "9", 24, Press, false), b"\x1b[57408;1;57u");
+        assert_eq!(send(KEY_KP_9, "9", 1, Press, false), b"9");
+        assert_eq!(send(KEY_KP_Add, "+", 3, Repeat, false), b"+");
+        assert_eq!(send(KEY_KP_9, "", 3, Release, false), b"");
+        assert_eq!(send(KEY_KP_9, "9", 1, Press, true), b"\x1b[57408;9u");
+        assert_eq!(send(KEY_KP_Enter, "\r", 1, Press, false), b"\x1b[57414u");
+        assert_eq!(send(KEY_KP_9, "9", 26, Release, false), b"\x1b[57408;1:3u");
+        assert_eq!(send(KEY_Super_R, "", 10, Press, true), b"\x1b[57450;9u");
+        assert_eq!(send(KEY_Super_L, "", 10, Release, false), b"\x1b[57444;1:3u");
+        assert_eq!(send(KEY_a, "a", 1, Press, true), b"\x1b[97;9u");
+        assert_eq!(send(KEY_a, "a", 0, Press, true), b"a");
+        assert_eq!(send(KEY_Left, "", 1, Press, true), b"\x1b[1;9D");
+    }
+
+    #[test]
+    fn urxvt_application_keypad_preserves_dedicated_and_negotiated_keys() {
+        let send = |key, flags, shift| {
+            let config = KeyboardConfig { application_keypad: true, kitty_flags: flags, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(key), "", false, false, shift, &config)
+        };
+        for (key, suffix) in [(keysyms::KEY_KP_Enter, b'M'), (keysyms::KEY_KP_Delete, b'n'),
+            (keysyms::KEY_KP_Up, b'x'), (keysyms::KEY_KP_8, b'x'), (keysyms::KEY_KP_Add, b'k')] {
+            assert_eq!(send(key, 0, false), [27, b'O', suffix]);
+        }
+        assert_eq!(send(keysyms::KEY_Up, 0, false), b"\x1b[A");
+        assert_eq!(send(keysyms::KEY_KP_Up, 0, true), b"\x1b[1;2A");
+        assert_eq!(send(keysyms::KEY_KP_Up, 8, false), b"\x1b[57419u");
     }
 
     #[test]
@@ -1763,6 +2070,53 @@ mod kitty_encoding_tests {
             kitty_flags: 1, // disambiguate escape codes
             ..KeyboardConfig::default()
         }
+    }
+
+    #[test]
+    fn newline_mode_only_expands_legacy_return() {
+        let send = |sym, alt, cfg| {
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), "", false, alt, false, &cfg)
+        };
+        let on = KeyboardConfig { linefeed_newline: true, ..Default::default() };
+        for key in [keysyms::KEY_Return, keysyms::KEY_KP_Enter] {
+            assert_eq!(send(key, false, Default::default()), b"\r");
+            assert_eq!(send(key, false, on), b"\r\n");
+            assert_eq!(send(key, true, on), b"\x1b\r\n");
+            assert_eq!(send(key, false, KeyboardConfig { key_action: KeyAction::Repeat, ..on }), b"\r\n");
+            assert!(send(key, false, KeyboardConfig { key_action: KeyAction::Release, ..on }).is_empty());
+        }
+        let kitty = KeyboardConfig { kitty_flags: 8, ..on };
+        assert_eq!(send(keysyms::KEY_Return, false, kitty), b"\x1b[13u");
+        assert_eq!(send(keysyms::KEY_KP_Enter, false, kitty), b"\x1b[57414u");
+        let modified = KeyboardConfig { modify_other_keys: 2, ..on };
+        assert_eq!(send(keysyms::KEY_Return, true, modified), b"\x1b[27;3;13~");
+    }
+
+    #[test]
+    fn backarrow_mode_respects_keyboard_negotiation() {
+        let send = |enabled, alt, kitty_flags, key_action| {
+            let cfg = KeyboardConfig { backarrow_sends_bs: enabled, kitty_flags, key_action, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(keysyms::KEY_BackSpace), "", false, alt, false, &cfg)
+        };
+        assert_eq!(send(false, false, 0, KeyAction::Press), b"\x7f");
+        assert_eq!(send(true, false, 0, KeyAction::Repeat), b"\x08");
+        assert_eq!(send(true, true, 0, KeyAction::Press), b"\x1b\x08");
+        assert_eq!(send(true, false, 8, KeyAction::Press), b"\x1b[127u");
+        assert!(send(true, false, 0, KeyAction::Release).is_empty());
+    }
+
+    #[test]
+    fn delete_mode_keeps_modified_and_kitty_reports() {
+        let send = |shift, kitty_flags, key_action| {
+            let cfg = KeyboardConfig { delete_sends_del: true, kitty_flags, key_action, ..Default::default() };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(keysyms::KEY_Delete), "", false, false, shift, &cfg)
+        };
+        assert_eq!(send(false, 0, KeyAction::Press), b"\x7f");
+        assert_eq!(send(false, 0, KeyAction::Repeat), b"\x7f");
+        assert!(send(false, 0, KeyAction::Release).is_empty());
+        assert_eq!(send(true, 0, KeyAction::Press), b"\x1b[3;2~");
+        assert_eq!(send(false, 1, KeyAction::Press), b"\x1b[3~");
+        assert_eq!(send(false, 3, KeyAction::Release), b"\x1b[3;1:3~");
     }
 
     #[test]
@@ -1840,12 +2194,11 @@ mod kitty_encoding_tests {
     }
 
     #[test]
-    fn alt_keypad_digit_uses_utf8() {
-        // KP_1 keysym (0xffb1) is not a code point; NumLock-on UTF-8 is "1".
+    fn alt_keypad_digit_keeps_keypad_identity() {
         let cfg = config();
         assert_eq!(
             keysym_to_bytes_with_mods(xkb::Keysym::new(0xffb1), "1", false, true, false, &cfg),
-            b"\x1b[49;3u".to_vec()
+            b"\x1b[57400;3u".to_vec()
         );
     }
 
@@ -1890,6 +2243,27 @@ mod kitty_encoding_tests {
             encode(keysyms::KEY_Shift_R, "", 11, KeyAction::Release),
             b"\x1b[57447;1:3u"
         );
+    }
+
+    #[test]
+    fn navigation_capabilities_match_the_legacy_encoder() {
+        for (name, key) in [
+            ("kLFT", keysyms::KEY_Left), ("kRIT", keysyms::KEY_Right),
+            ("kUP", keysyms::KEY_Up), ("kDN", keysyms::KEY_Down),
+            ("kIC", keysyms::KEY_Insert), ("kDC", keysyms::KEY_Delete),
+            ("kHOM", keysyms::KEY_Home), ("kEND", keysyms::KEY_End),
+            ("kPRV", keysyms::KEY_Page_Up), ("kNXT", keysyms::KEY_Page_Down),
+        ] {
+            for bits in 1..=7 {
+                let cap = if bits == 1 { name.to_owned() } else { format!("{name}{}", bits + 1) };
+                let bytes = keysym_to_bytes_with_mods(xkb::Keysym::new(key), "",
+                    bits & 4 != 0, bits & 2 != 0, bits & 1 != 0, &KeyboardConfig::default());
+                assert_eq!(navigation_capability(&cap).unwrap().as_bytes(), bytes, "{cap}");
+            }
+        }
+        for invalid in ["kUP0", "kUP2", "kDN33", "kIC9", "kEnd", "kHOMé"] {
+            assert!(navigation_capability(invalid).is_none());
+        }
     }
 
     #[test]
@@ -1952,6 +2326,60 @@ mod modifier_state_tests {
             .expect("failed to build test keymap")
     }
 
+    #[test]
+    fn kitty_alternate_keys_follow_layout_shift_and_event_flags() {
+        let us = ModifierState::new(test_keymap(false));
+        let send = |code, sym, text, shift, flags, action| {
+            let cfg = KeyboardConfig {
+                alternate: AlternateKeys::from_layout(&us, code, shift),
+                kitty_flags: flags, key_action: action, ..Default::default()
+            };
+            keysym_to_bytes_with_mods(xkb::Keysym::new(sym), text, false, false, shift, &cfg)
+        };
+        assert_eq!(send(4, 35, "#", true, 8, KeyAction::Press), b"\x1b[51;2u");
+        let cfg = KeyboardConfig {
+            alternate: AlternateKeys::from_layout(&us, 3, true),
+            kitty_flags: 1, ..Default::default()
+        };
+        assert_eq!(keysym_to_bytes_with_mods(xkb::Keysym::new(64), "\0", true, false, true, &cfg),
+            b"\x1b[50;6u");
+        assert_eq!(send(30, 65, "A", true, 4, KeyAction::Press), b"A");
+        assert_eq!(send(30, 65, "A", true, 15, KeyAction::Press), b"\x1b[97:65;2u");
+        assert_eq!(send(4, 35, "#", true, 31, KeyAction::Repeat), b"\x1b[51:35;2:2;35u");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Press), b"#");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Repeat), b"#");
+        assert_eq!(send(4, 35, "#", true, 3, KeyAction::Release), b"\x1b[51;2:3u");
+        assert_eq!(send(4, 35, "#", true, 31, KeyAction::Release), b"\x1b[51:35;2:3u");
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let de = ModifierState::new(xkb::Keymap::new_from_names(
+            &context, "", "", "de", "", None, xkb::COMPILE_NO_FLAGS).unwrap());
+        let cfg = KeyboardConfig {
+            alternate: AlternateKeys::from_layout(&de, 21, false),
+            kitty_flags: 15, ..Default::default()
+        };
+        assert_eq!(keysym_to_bytes_with_mods(xkb::Keysym::new(122), "z", false, false, false, &cfg),
+            b"\x1b[122::121u");
+    }
+
+    #[test]
+    fn kitty_alternate_keys_keep_layout_levels_separate_from_text() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let report = |layout: &str, code, shift, text: &str| {
+            let mods = ModifierState::new(xkb::Keymap::new_from_names(
+                &context, "", "", layout, "", None, xkb::COMPILE_NO_FLAGS).unwrap());
+            let cfg = KeyboardConfig {
+                alternate: AlternateKeys::from_layout(&mods, code, shift),
+                kitty_flags: 31, ..Default::default()
+            };
+            let key = xkb::utf32_to_keysym(text.chars().next().unwrap() as u32);
+            keysym_to_bytes_with_mods(key, text, false, false, shift, &cfg)
+        };
+        // Shift+2 is double quote on JIS. German AltGr+E produces a euro.
+        assert_eq!(report("jp", 3, true, "\""), b"\x1b[50:34;2;34u");
+        assert_eq!(report("de", 18, false, "€"), b"\x1b[101;1;8364u");
+        assert_eq!(report("de", 21, true, "Z"), b"\x1b[122:90:121;2;90u");
+    }
+
     fn press(mods: &mut ModifierState, evdev_code: u32) {
         mods.update_key(xkb::Keycode::new(evdev_code + 8), xkb::KeyDirection::Down);
     }
@@ -1961,8 +2389,35 @@ mod modifier_state_tests {
     }
 
     #[test]
+    fn only_printable_presses_hide_the_pointer() {
+        let mut key = RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            keycode: 30, action: KeyAction::Press, time_usec: 100, keysym: 0,
+            xkb_state: 0, utf8: "A".into(), is_press: true,
+            mods_ctrl: false, mods_shift: true, mods_alt: false,
+        };
+        assert!(key.is_typing());
+        key.mods_super = true;
+        assert!(!key.is_typing());
+        key.mods_super = false;
+        key.mods_shift = false;
+        for text in ["", "\t", "\r", "\x1b", "\x7f"] {
+            key.utf8 = text.into();
+            assert!(!key.is_typing());
+        }
+        key.utf8 = "日".into();
+        assert!(key.is_typing());
+        key.action = KeyAction::Repeat;
+        assert!(!key.is_typing());
+        key.action = KeyAction::Release;
+        assert!(!key.is_typing());
+    }
+
+    #[test]
     fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
         let mut key = RawKeyEvent {
+            alternate: None,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
@@ -1983,22 +2438,28 @@ mod modifier_state_tests {
         press(&mut mods, KEY_LEFTCTRL);
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
+            alternate: None,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
-            keysym: 0,
+            keysym: keysyms::KEY_a,
             keycode: 30, // KEY_A
             xkb_state: 0,
             utf8: Default::default(),
             is_press: true,
             action: KeyAction::Repeat,
             mods_shift: false,
-            mods_ctrl: false,
+            mods_ctrl: true,
             mods_alt: false,
         };
         refresh_repeat(&mut event, &mods);
         assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("\x01", true));
 
+        let ctrl_a = crate::config::ParsedKeybinds::parse(&["ctrl+a".into()]);
+        let plain_a = crate::config::ParsedKeybinds::parse(&["a".into()]);
+        assert!(event.matches_binding(&ctrl_a));
         release(&mut mods, KEY_LEFTCTRL);
         refresh_repeat(&mut event, &mods);
+        assert!(!event.matches_binding(&plain_a));
         assert_eq!((event.utf8.as_str(), event.mods_ctrl), ("a", false));
         assert_eq!(event.keysym, keysyms::KEY_a);
     }
@@ -2083,9 +2544,28 @@ mod modifier_state_tests {
     }
 
     #[test]
+    fn keypad_repeat_follows_num_lock() {
+        let mut mods = ModifierState::new(test_keymap(false));
+        let mut event = RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            time_usec: 0, keysym: 0, keycode: 72, // KEY_KP8
+            xkb_state: 0, utf8: Default::default(), is_press: true, action: KeyAction::Repeat,
+            mods_shift: false, mods_ctrl: false, mods_alt: false,
+        };
+        for (flags, sym) in [(0, keysyms::KEY_KP_Up), (2, keysyms::KEY_KP_8), (0, keysyms::KEY_KP_Up)] {
+            mods.import_locks(flags);
+            refresh_repeat(&mut event, &mods);
+            assert_eq!(event.keypad, Some(sym));
+            assert_eq!(event.num_lock, flags != 0);
+        }
+    }
+
+    #[test]
     fn applying_mods_refreshes_alt_on_repeats() {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
+            alternate: None,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,
@@ -2115,5 +2595,21 @@ mod modifier_state_tests {
             (event.mods_shift, event.mods_ctrl, event.mods_alt),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn super_modifier_matches_kitty_flag_gating_for_escape() {
+        let mut cfg = KeyboardConfig::default();
+        cfg.kitty_flags = 2; // report_events only
+        cfg.mods_super = true;
+        cfg.key_action = KeyAction::Press;
+        let esc = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Escape), "", false, false, false, &cfg,
+        );
+        let left = keysym_to_bytes_with_mods(
+            xkb::Keysym::new(keysyms::KEY_Left), "", false, false, false, &cfg,
+        );
+        assert_eq!(esc, b"\x1b[27;1u");
+        assert_eq!(left, b"\x1b[D");
     }
 }

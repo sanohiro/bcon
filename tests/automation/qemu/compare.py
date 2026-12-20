@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 
+from gui import TABBY_GUI, TABBY_SHA, prepare_tabby
 from gui import GUI, EXTRA_GUI, EXTRA_TERMS, RIO_GUI, prepare, prepare_extra, prepare_rio
 from playback import capture, complete_playback, HD, RATES, SECONDS, SHARED, valid_audio
 from PIL import Image, ImageChops
@@ -22,13 +23,14 @@ from screen import Font, bars, video
 
 PASTES = {"clipboard": "bcon-52", "tmux": "tmux52", "nvim52": "nvim52"}
 DEFAULT_TERMS = ("bcon", "kitty", "wezterm", "ghostty", *EXTRA_TERMS)
-TERMS = (*DEFAULT_TERMS, "rio")
+TERMS = (*DEFAULT_TERMS, "rio", "tabby")
 CASES = (
     "probe",
     "idle",
     "latency",
     "typing",
     "click",
+    "touchpad",
     "scroll",
     "flood",
     "burst",
@@ -59,7 +61,27 @@ CASES = (
 )
 
 
+def kitty_command():
+    return "$HOME/kitty-build/bin/kitty" if os.getenv("BCON_COMPARE_KITTY_TXZ") else "kitty"
+
+
+def foot_command():
+    return "$HOME/foot-build/foot" if os.getenv("BCON_COMPARE_FOOT_BUILD") else "foot"
+
+
 def upload(g, term, result, warm):
+    if term == "foot" and os.getenv("BCON_COMPARE_FOOT_BUILD"):
+        # Use the matching terminfo entries without replacing the guest package.
+        build = Path(os.environ["BCON_COMPARE_FOOT_BUILD"])
+        archive = subprocess.check_output(["tar", "-C", build, "-cf", "-", "foot", "f/foot", "f/foot-direct"])
+        result["foot_sha256"] = hashlib.sha256((build / "foot").read_bytes()).hexdigest()
+        g.shell("mkdir foot-build && tar -xf - -C foot-build", archive)
+
+    if term == "kitty" and os.getenv("BCON_COMPARE_KITTY_TXZ"):
+        archive = Path(os.environ["BCON_COMPARE_KITTY_TXZ"]).read_bytes()
+        result["kitty_sha256"] = hashlib.sha256(archive).hexdigest()
+        g.shell("mkdir kitty-build && tar -xJf - -C kitty-build", archive)
+        del archive
     if term == "bcon" and os.getenv("BCON_FRAME_TIMING") == "1":
         g.shell("touch frame-timing")
         result["frame_timing"] = True
@@ -92,6 +114,7 @@ def upload(g, term, result, warm):
             "start.sh",
             "scenarios.py",
             "compare_worker.py",
+            "touchpad.py",
             "playback.py",
             "desktop.sh",
             "-C",
@@ -124,6 +147,12 @@ def upload(g, term, result, warm):
         time.sleep(0.002)
     result["visible_ms"] = round(1000 * (time.perf_counter() - start), 2)
     result["warm"] = warm
+    if term == "tabby":
+        # Give the terminal focus after the first fit in Weston kiosk mode.
+        time.sleep(.6)
+        g.pointer(250, 160, "left")
+        g.pointer(250, 160, "left", False)
+        g.pointer(1000, 747)
     if term == "wezterm":
         wait_for(
             "initial window",
@@ -301,12 +330,31 @@ def scroll_frames(log, start, end):
     return flips, events
 
 
+def scanout_stats(events):
+    """Single-CRTC scroll run. Never subtract dispatch time from a KMS timestamp."""
+    if len(events) < 2 or events[0]["kms_us"] <= 0:
+        return {}
+    gaps = sorted(b["kms_us"] - a["kms_us"] for a, b in zip(events, events[1:]))
+    if gaps[0] <= 0:
+        return {}
+    stats = {"scroll_flip_p95_ms": gaps[(95 * len(gaps) - 1) // 100] / 1000}
+    # A page flip can span several refreshes. Virtual drivers may report
+    # sequence zero throughout. Accept a u32 wrap, but reject resets.
+    cycles = [(b["sequence"] - a["sequence"]) & 0xffffffff for a, b in zip(events, events[1:])]
+    elapsed = events[-1]["kms_us"] - events[0]["kms_us"]
+    if elapsed >= 500_000 and all(0 < n < 0x80000000 for n in cycles):
+        stats["scroll_scanout_hz"] = round(sum(cycles) * 1_000_000 / elapsed, 3)
+    return stats
+
+
 def key_stages(log):
     stages = {}
     for line in log.splitlines():
         if "IME round trip: " in line:
             us = line.split("IME round trip: ")[1].split()[0]
             stages.setdefault("ime_ms", []).append(int(us) / 1000)
+        if "latency: focused PTY bytes " in line:
+            stages.setdefault("pty_bytes", []).append(int(line.split()[-1]))
         if "latency: total " in line:
             total = line.split("latency: total ", 1)[1].split()[0]
             stages.setdefault("total_ms", []).append(float(total))
@@ -315,6 +363,13 @@ def key_stages(log):
                 if elapsed != "?":
                     stages.setdefault(stage + "_ms", []).append(float(elapsed))
     return stages
+
+
+def image_key_stages(stages, samples):
+    """Pair only complete guest stage sequences with host marker samples."""
+    if len(stages.get("total_ms", [])) != len(samples):
+        return {}
+    return {key: values for key, values in stages.items() if len(values) == len(samples)}
 
 
 def check_key_frames(log, presses):
@@ -326,7 +381,7 @@ def check_key_frames(log, presses):
     return frames
 
 
-def latency(g, name, profile=None):
+def latency(g, name, profile=None, *, captures=None):
     if profile is not None:
         offset = int(g.shell("stat -c %s bcon.log"))
     if name == "click":
@@ -345,9 +400,11 @@ def latency(g, name, profile=None):
             ])
         else:
             g.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 30})
+        attempts = 0
         while True:
             frame = g.frame()
             elapsed = time.perf_counter() - start
+            attempts += 1
             if has_color(frame, target, 1000):
                 break
             if elapsed > 5:
@@ -362,19 +419,25 @@ def latency(g, name, profile=None):
             if rgb in ((255, 0, 0), (0, 0, 255)) and rgb not in previews:
                 previews.add(rgb)
                 frame.save(g.artifacts / f"{name}-{len(previews)}.png")
+        if captures is not None:
+            captures.append(attempts)
         samples.append(round(1000 * elapsed, 2))
         time.sleep(0.07)
     frame.save(g.artifacts / f"{name}.png")
     if profile is not None:
         # Exclude the Return key used to release the worker after the samples.
         log = g.shell(f"tail -c +{offset + 1} bcon.log")
-        profile["key_stages"] = key_stages(log)
-        if profile.get("frame_timing"):
-            profile["key_frames"] = check_key_frames(log, len(samples))
-        if profile.get("first_ime_ms") is not None:
-            count = len(profile["key_stages"].get("ime_ms", []))
-            if count != len(samples):
-                raise RuntimeError(f"fcitx5 handled {count}/{len(samples)} key presses")
+        if name in ("kittyload", "preview"):
+            # Background frames make the idle one-frame-per-key check invalid.
+            profile[name + "_key_stages"] = image_key_stages(key_stages(log), samples)
+        else:
+            profile["key_stages"] = key_stages(log)
+            if profile.get("frame_timing"):
+                profile["key_frames"] = check_key_frames(log, len(samples))
+            if profile.get("first_ime_ms") is not None:
+                count = len(profile["key_stages"].get("ime_ms", []))
+                if count != len(samples):
+                    raise RuntimeError(f"fcitx5 handled {count}/{len(samples)} key presses")
     g.key("ret")
     if name in ("preview", "kittyload") and len(previews) != 2:
         raise RuntimeError(f"did not observe both {name} colors")
@@ -536,6 +599,12 @@ def interact(g, name):
             g.keys("ctrl+p r")
 
             def split(im):
+                # Dark themes can have a low-luminance divider. Require a
+                # shell prompt in each half before accepting that layout.
+                screen = normalized(im, g.layout)
+                if all(g.font.find(screen.crop((x, 0, x + 500, 740)), "tester", range(1, 5))
+                       for x in (0, 500)):
+                    return True
                 pane = im.crop((470, 150, 550, 600)).convert("L")
                 return any(pane.crop((x, 0, x + 1, 450)).getextrema()[0] > 50 for x in range(80))
 
@@ -584,6 +653,24 @@ def edit(g, name, bcon):
     return bool(split and g.font.find(edited, "riginal", range(3)))
 
 
+def touchpad_samples(starts, events):
+    """Measure first PTY report per gesture, keeping empty and reversed gestures visible."""
+    samples = []
+    for i, (start, step) in enumerate(starts):
+        end = starts[i + 1][0] if i + 1 < len(starts) else float("inf")
+        reports = [(t, code) for t, code in events if start <= t < end]
+        expected = 64 if step < 0 else 65
+        first_correct = next((t for t, code in reports if code == expected), None)
+        samples.append({
+            "step": step,
+            "first_correct_ms": round((first_correct - start) / 1e6, 3) if first_correct is not None else None,
+            "reports": len(reports),
+            "wrong_direction": sum(code != expected for _, code in reports),
+            "first_ms": round((reports[0][0] - start) / 1e6, 3) if reports else None,
+        })
+    return samples
+
+
 def exercise(g, name, layout, result):
     command(g, name)
     ok = None
@@ -593,7 +680,19 @@ def exercise(g, name, layout, result):
         )
         if name in RATES:
             result[name] = capture(g, name)
+        elif name == "touchpad":
+            g.pointer(380, 280)
+            output = g.shell("sudo modprobe uinput && sudo python3 touchpad.py response")
+            starts = [tuple(map(int, line.split())) for line in output.splitlines()]
+            g.key("ret")
         elif name == "keys":
+            if result.get("frame_timing"):
+                g.key("j")
+                time.sleep(.55)
+                # Repeated attempts to scroll past the live edge are no-ops.
+                g.keys("shift+pgdn shift+pgdn shift+pgdn")
+                g.key("k")
+                time.sleep(.15)
             g.keys(
                 "up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a"
             )
@@ -650,8 +749,12 @@ def exercise(g, name, layout, result):
             with Image.open(g.artifacts / f"{name}.png") as frame:
                 ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
         elif name in ("latency", "typing", "click", "preview", "kittyload"):
-            profile = result if name == "latency" and result.get("key_timing") else None
-            samples = latency(g, name, profile)
+            profile = result if name in ("latency", "kittyload", "preview") and result.get("key_timing") else None
+            # One more screen capture can move a sample across the p95 boundary.
+            captures = [] if name == "click" else None
+            samples = latency(g, name, profile, captures=captures)
+            if captures is not None:
+                result["click_capture_counts"] = captures
             prefix = "" if name == "latency" else name + "_"
             result[prefix + "latency_ms"] = samples
             result[prefix + "median_ms"] = round(statistics.median(samples), 2)
@@ -716,6 +819,7 @@ def exercise(g, name, layout, result):
         log = g.shell("grep -E '^BCON_(FRAME_US|DRM_FLIP) ' bcon.log || true")
         flips, events = scroll_frames(log, start, end)
         result["scroll_drm_flips"] = events
+        result.update(scanout_stats(events))
         result["scroll_retired_us"] = [t - start for t in flips if start <= t <= end]
         result["scroll_retired"] = len(result["scroll_retired_us"])
         if not result["scroll_retired"]:
@@ -733,12 +837,31 @@ def exercise(g, name, layout, result):
             return "difference"
         return "measured" if result[name]["seen"] and not value["status"] else "difference"
     if name == "keys":
+        if result.get("frame_timing"):
+            value, start, end = value
+            log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
+            flips, _ = scroll_frames(log, start, end)
+            count = sum(start <= t <= end for t in flips)
+            result["hidden_key_frames"] = count
+            if not flips or count:
+                raise RuntimeError(f"hidden cursor input caused {count} frames")
         result["keys"] = value
         ok = value == (
             "\033[A\033[B\033[D\033[C\033[H\033[F\033[5~\033[6~\033[3~\033OP\033[15~\t\x7f\x01A"
             "\033[<0;10;5M\033[<0;10;5m\033[<64;10;5M"
         )
     if name == "probe":
+        if result.get("frame_timing"):
+            log = g.shell("grep '^BCON_FRAME_US ' bcon.log || true")
+            frames = {}
+            for kind in ("query", "state", "xterm", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
+                start, end, elapsed = value.pop(kind + "_frames")
+                flips, _ = scroll_frames(log, start, end)
+                result[kind + "_us"] = elapsed
+                frames[kind] = sum(start <= t <= end for t in flips)
+                result[kind + "_frames"] = frames[kind]
+            if not flips or any(frames.values()):
+                raise RuntimeError(f"PTY probe frames {frames} ({len(flips)} frame timestamps)")
         result["cursor"] = value
         ok = [value[k] for k in ("cursor", "save", "origin", "alternate")] == [
             [7, 7],
@@ -746,6 +869,16 @@ def exercise(g, name, layout, result):
             [11, 2],
             [3, 6],
         ]
+    if name == "touchpad":
+        samples = result["touchpad_samples"] = touchpad_samples(starts, value)
+        ok = len(samples) == 40 and all(s["reports"] and not s["wrong_direction"] for s in samples)
+        for step in (4, 12):
+            group = [s for s in samples if abs(s["step"]) == step]
+            result[f"touchpad_{step}_reports"] = sum(s["reports"] for s in group)
+            times = sorted(s["first_ms"] for s in group if s["reports"])
+            if len(times) == 20:
+                result[f"touchpad_{step}_median_ms"] = round(statistics.median(times), 2)
+                result[f"touchpad_{step}_p95_ms"] = times[18]
     if name in ("click", "typing"):
         result[name + "_lines_s"] = value
     if name == "idle":
@@ -841,6 +974,28 @@ awk -v exe="$(readlink /proc/$pid/exe)" '
     return totals
 
 
+def pooled_latency(rows, cycles):
+    """Keep the same nearest-rank percentiles as the single 100-event cases."""
+    groups = {}
+    count = 0
+    for count, row in enumerate(rows, 1):
+        if row.get("cycles_completed") != count:
+            return {}
+        for case in ("latency", "typing", "click", "preview", "kittyload"):
+            key = "latency_ms" if case == "latency" else case + "_latency_ms"
+            if len(row.get(key, [])) == 100:
+                groups.setdefault(case, []).extend(row[key])
+    if count != cycles:
+        return {}
+    result = {}
+    for case, values in groups.items():
+        if len(values) == 100 * cycles:
+            values.sort()
+            result[case] = dict(samples=len(values), median_ms=round(statistics.median(values), 2),
+                                p95_ms=values[95 * cycles - 1], p99_ms=values[99 * cycles - 1])
+    return result
+
+
 def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None):
     path = directory / term
     path.mkdir()
@@ -849,6 +1004,9 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
     try:
         display = (2048, 1152) if set(cases).intersection(HD) else (1024, 768)
         base = EXTRA_GUI if term in EXTRA_TERMS else GUI
+        if term == "tabby":
+            base = TABBY_GUI
+            result["tabby_sha256"] = TABBY_SHA
         if term == "rio":
             base = RIO_GUI
         with machine(path, base=base, display=display, virgl=virgl, audio="hda60" in cases) as g:
@@ -865,9 +1023,10 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                 {
                     "bcon": "./bcon --version",
                     "rio": "rio --version",
-                    "foot": "foot --version",
+                    "tabby": "cat tabby.version",
+                    "foot": foot_command() + " --version",
                     "alacritty": "alacritty --version",
-                    "kitty": "kitty --version",
+                    "kitty": kitty_command() + " --version",
                     "ghostty": "ghostty +version",
                     "wezterm": "./squashfs-root/AppRun --version",
                 }[term]
@@ -940,6 +1099,12 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
                     print(term, "cycle", cycle, "RSS KiB", result["cycle_rss_kib"], flush=True)
                     if "difference" in result["cases"].values():
                         break
+        if (cycles > 1 and result.get("cycles_completed") == cycles
+                and any(k.endswith("latency_ms") for k in result)):
+            with (path / "cycles.jsonl").open() as log:
+                pooled = pooled_latency(map(json.loads, log), cycles)
+            if pooled:
+                result["pooled_latency"] = pooled
     except Exception as error:  # noqa: BLE001 - keep results for the other guests
         result["error"] = f"{stage}: {error}"
         (path / "error.log").write_text(traceback.format_exc())
@@ -950,7 +1115,9 @@ def evaluate(term, cases, directory, warm, cycles=1, virgl=False, mpv_path=None)
 
 def timing_gap(results, key, jobs):
     """Show elapsed time against the fastest peer only for complete sequential data."""
-    if key == "drain_ms":  # Independent of the terminal being compared.
+    # Drain bypasses the terminal. Touchpad delays depend on how much
+    # motion each client consumes per wheel report.
+    if key == "drain_ms" or key.startswith("touchpad_"):
         return ""
     if jobs != 1 or "bcon" not in results or len(results) < 2 or not key.endswith("_ms"):
         return ""
@@ -1023,6 +1190,10 @@ def report(directory, results, cases, jobs):
         ("buffered_partial", "Partial buffered listings / 11"),
         ("bdir_ms", "10k files via bdir (ms)"),
         ("bdir_partial", "Partial bdir listings / 11"),
+        *((f"touchpad_{step}_{stat}_ms", f"Two-finger {step / 10} mm/sample to PTY, {stat} (ms)")
+          for step in (4, 12) for stat in ("median", "p95")),
+        *((f"touchpad_{step}_reports", f"Wheel reports over 20 gestures at {step / 10} mm/sample")
+          for step in (4, 12)),
         ("typing_lines_s", "Rows/s during typing"),
         ("click_lines_s", "Rows/s during clicks"),
         ("startup_ms", "Launch to PTY worker (ms)"),
@@ -1043,6 +1214,8 @@ def report(directory, results, cases, jobs):
         ("preview_p95_ms", "Key during Sixel preview, p95 (ms)"),
         ("updates", "Scroll updates seen / 120"),
         ("scroll_retired", "Guest presentations retired during scroll"),
+        ("scroll_flip_p95_ms", "KMS interval between flips, p95 (ms)"),
+        ("scroll_scanout_hz", "KMS refresh rate during scroll (Hz)"),
         ("parse_ms", "10,000 lines to cursor reply (ms)"),
         *((kind + "_ms", f"10,000 {kind} lines to cursor reply (ms)") for kind in ("ansi", "cjk", "emoji")),
         ("rss_after_mixed_kib", "RSS after mixed output (KiB)"),
@@ -1090,6 +1263,11 @@ def report(directory, results, cases, jobs):
         row(f"Startup · {stage} (µs from start)",
             [r.get("startup_us", {}).get(stage, "—") for r in results.values()])
     for case in cases:
+        pooled = [r.get("pooled_latency", {}).get(case) for r in results.values()]
+        if any(pooled):
+            for key, label in (("samples", "samples"), ("median_ms", "median (ms)"),
+                               ("p95_ms", "p95 (ms)"), ("p99_ms", "p99 (ms)")):
+                row(f"{case} · all cycles · {label}", [p[key] if p else "—" for p in pooled])
         if first_memory:
             for key, label in (("Rss", "RSS"), ("Heap_Size", "heap size"),
                                ("Heap_Rss", "heap RSS"), ("Heap_AnonHugePages", "heap huge pages")):
@@ -1197,14 +1375,14 @@ def main():
     parser.add_argument("--reverse-even", action="store_true", help="reverse the terminal order in even rounds")
     parser.add_argument("--term", nargs="+", choices=TERMS, default=DEFAULT_TERMS)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
+    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "touchpad", "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
     timing = ("idle", "latency", "typing", "click", "scroll", "listing", "syncls", "buffered", "bdir", "flood", "burst", "mixed", "cjkburst", "emojiburst")
     group.add_argument("--playback", action="store_const", const=("play30", "play60", "small60"), dest="only")
     group.add_argument("--bench", action="store_const", const=timing, dest="only")
     group.add_argument(
         "--functional",
         action="store_const",
-        const=[c for c in CASES if c not in timing and c not in RATES and c not in ("preview", "kittyload")],
+        const=[c for c in CASES if c not in timing and c not in RATES and c not in ("preview", "kittyload", "touchpad")],
         dest="only",
     )
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
@@ -1234,17 +1412,19 @@ def main():
         parser.error("run HD playback separately on the larger display")
     if args.warm and args.term != ["bcon"]:
         parser.error("--warm requires --term bcon")
-    if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload") for c in args.only):
+    if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload", "touchpad") for c in args.only):
         parser.error("use --functional for parallel runs, or --jobs 1 for timing")
     if args.cycles < 1:
         parser.error("cycles must be positive")
-    if args.cycles > 1 and set(args.only) - {*timing, *RATES, "preview", "kittyload"}:
+    if args.cycles > 1 and set(args.only) - {*timing, *RATES, "preview", "kittyload", "touchpad"}:
         parser.error("use --cycles with --bench, --playback or individual timing cases")
     if args.repeat < 1:
         parser.error("repeat must be positive")
     prepare()
     if set(args.term).intersection(EXTRA_TERMS):
         prepare_extra()
+    if "tabby" in args.term:
+        prepare_tabby()
     if "rio" in args.term:
         prepare_rio()
     mpv_path = None

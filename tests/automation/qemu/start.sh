@@ -59,6 +59,10 @@ if [[ ! -f comparison && ${1:-} != installed ]]; then
 [keybinds]
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
+copy_last_output = "ctrl+shift+o"
+copy_url = "ctrl+shift+g"
+copy_path = "ctrl+shift+b"
+paste_single_line = "ctrl+shift+e"
 KEYS
 fi
 echo 'return {{ "saghen/blink.cmp", opts = { fuzzy = { implementation = "lua" } } }}' >.config/nvim/lua/plugins/fuzzy.lua
@@ -95,7 +99,7 @@ if [[ $(tty) == /dev/tty2 ]]; then
     if [[ -x /usr/bin/fcitx5 ]]; then
         fcitx5 -d >fcitx.log 2>&1
     fi
-    export RUST_LOG=info,bcon::terminal::parser=trace
+    export RUST_LOG=info,bcon::terminal::parser=trace,bcon::drm::cursor=debug
     python3 -m http.server 8765 --bind 127.0.0.1 --directory "$HOME/images" >http.log 2>&1 &
     echo $$ > bcon.pid
     exec "$HOME/bcon" --backend=seatd 2> bcon.log

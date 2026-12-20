@@ -5,7 +5,10 @@
 
 #![allow(dead_code)]
 
-use anyhow::{Context, Result};
+mod diagnostics;
+use diagnostics::Diagnostics;
+
+use anyhow::Result;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -174,6 +177,10 @@ pub struct TerminalConfig {
     pub scrollback_lines: usize,
     /// Open new rootless panes in the foreground login shell's directory.
     pub inherit_cwd: bool,
+    /// Return to live output on keyboard, IME and paste input.
+    pub scroll_on_input: bool,
+    /// Confirm line breaks before sending unbracketed clipboard text.
+    pub confirm_multiline_paste: bool,
     /// Require a second close-tab shortcut when it would close multiple panes.
     pub confirm_close_tab: bool,
     /// Bell type ("visual", "none")
@@ -194,7 +201,7 @@ pub struct TerminalConfig {
 pub struct KeyboardInputConfig {
     /// Key repeat delay in milliseconds (default: 400)
     pub repeat_delay: u64,
-    /// Key repeat rate in milliseconds (default: 30)
+    /// Key repeat interval in milliseconds (default 30, zero disables repeat)
     pub repeat_rate: u64,
     /// XKB keyboard model (empty = default)
     pub xkb_model: String,
@@ -233,6 +240,12 @@ pub struct MouseConfig {
     pub natural_scroll: bool,
     /// Disable touchpad while typing (default: true)
     pub disable_while_typing: bool,
+    pub hide_when_typing: bool,
+    /// Hide a stationary pointer after this many milliseconds. Zero disables it.
+    pub hide_after_ms: u32,
+    pub word_delimiters: String,
+    pub select_quoted: bool,
+    pub paste_on_middle_click: bool,
 }
 
 impl Default for MouseConfig {
@@ -242,6 +255,11 @@ impl Default for MouseConfig {
             tap_to_click: true,
             natural_scroll: false,
             disable_while_typing: true,
+            hide_when_typing: false,
+            hide_after_ms: 0,
+            word_delimiters: String::new(),
+            select_quoted: false,
+            paste_on_middle_click: true,
         }
     }
 }
@@ -335,9 +353,19 @@ pub struct KeybindConfig {
     /// Copy (default: "ctrl+shift+c")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy: Vec<String>,
+    /// Copy the last completed OSC 133 output. Unbound by default.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_last_output: Vec<String>,
+    /// Show a numbered list of visible URLs for copying.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_url: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub copy_path: Vec<String>,
     /// Paste (default: "ctrl+shift+v")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub paste: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub paste_single_line: Vec<String>,
     /// Screenshot (default: "ctrl+shift+s")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub screenshot: Vec<String>,
@@ -431,6 +459,21 @@ pub struct KeybindConfig {
     /// Navigate pane down
     #[serde(deserialize_with = "deserialize_keybind")]
     pub pane_down: Vec<String>,
+    /// Start a pane swap and wait for an arrow key.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_pane: Vec<String>,
+    /// Exchange positions with the pane to the left.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_left: Vec<String>,
+    /// Exchange positions with the pane to the right.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_right: Vec<String>,
+    /// Exchange positions with the pane above.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_up: Vec<String>,
+    /// Exchange positions with the pane below.
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub swap_down: Vec<String>,
     /// Resize pane left
     #[serde(deserialize_with = "deserialize_keybind")]
     pub resize_left: Vec<String>,
@@ -461,6 +504,22 @@ pub struct KeybindConfig {
     /// Previous tab (default: "ctrl+pageup")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub prev_tab: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub toggle_last_tab: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub toggle_last_pane: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub move_tab_left: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub move_tab_right: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub toggle_split_orientation: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub detach_pane: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub join_tab_right: Vec<String>,
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub join_tab_down: Vec<String>,
 }
 
 /// Keybind deserializer: accepts string or array
@@ -660,6 +719,8 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: 10000,
             inherit_cwd: false,
+            scroll_on_input: true,
+            confirm_multiline_paste: false,
             confirm_close_tab: false,
             bell: "visual".to_string(),
             term_env: "xterm-256color".to_string(),
@@ -674,7 +735,7 @@ impl Default for TerminalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationConfig {
-    /// Enable notification system (OSC 9/99). Default: true
+    /// Enable notification system (OSC 9/99/777). Default: true
     pub enabled: bool,
 }
 
@@ -721,6 +782,11 @@ impl KeybindConfig {
             pane_right: vec!["ctrl+shift+right".to_string()],
             pane_up: vec!["ctrl+shift+up".to_string()],
             pane_down: vec!["ctrl+shift+down".to_string()],
+            swap_pane: vec!["ctrl+shift+p".to_string()],
+            swap_left: Vec::new(),
+            swap_right: Vec::new(),
+            swap_up: Vec::new(),
+            swap_down: Vec::new(),
             resize_left: vec!["ctrl+shift+alt+left".to_string()],
             resize_right: vec!["ctrl+shift+alt+right".to_string()],
             resize_up: vec!["ctrl+shift+alt+up".to_string()],
@@ -754,7 +820,11 @@ impl KeybindConfig {
         let pane = Self::default_pane_keybinds();
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
+            copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -785,6 +855,11 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -794,6 +869,14 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
+            toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
+            toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 
@@ -804,7 +887,11 @@ impl KeybindConfig {
         pane.close_pane = vec!["alt+shift+w".to_string()];
         Self {
             copy: vec!["ctrl+shift+w".to_string()],
+            copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+y".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -835,6 +922,11 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -844,6 +936,14 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
+            toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
+            toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 
@@ -852,7 +952,11 @@ impl KeybindConfig {
         let pane = Self::vim_pane_keybinds();
         Self {
             copy: vec!["ctrl+shift+c".to_string()],
+            copy_last_output: Vec::new(),
+            copy_url: Vec::new(),
+            copy_path: Vec::new(),
             paste: vec!["ctrl+shift+v".to_string()],
+            paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
             display_restore: vec!["ctrl+alt+shift+r".into()],
             display_safe: vec!["ctrl+alt+shift+s".into()],
@@ -883,6 +987,11 @@ impl KeybindConfig {
             pane_right: pane.pane_right,
             pane_up: pane.pane_up,
             pane_down: pane.pane_down,
+            swap_pane: pane.swap_pane,
+            swap_left: pane.swap_left,
+            swap_right: pane.swap_right,
+            swap_up: pane.swap_up,
+            swap_down: pane.swap_down,
             resize_left: pane.resize_left,
             resize_right: pane.resize_right,
             resize_up: pane.resize_up,
@@ -892,6 +1001,14 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            toggle_last_tab: Vec::new(),
+            toggle_last_pane: Vec::new(),
+            move_tab_left: Vec::new(),
+            move_tab_right: Vec::new(),
+            toggle_split_orientation: Vec::new(),
+            detach_pane: Vec::new(),
+            join_tab_right: Vec::new(),
+            join_tab_down: Vec::new(),
         }
     }
 }
@@ -905,6 +1022,11 @@ struct PaneTabKeybinds {
     pane_right: Vec<String>,
     pane_up: Vec<String>,
     pane_down: Vec<String>,
+    swap_pane: Vec<String>,
+    swap_left: Vec<String>,
+    swap_right: Vec<String>,
+    swap_up: Vec<String>,
+    swap_down: Vec<String>,
     resize_left: Vec<String>,
     resize_right: Vec<String>,
     resize_up: Vec<String>,
@@ -947,11 +1069,23 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
 /// [`merge_value`] before coercing the merged tree back into [`Config`] —
 /// this preserves field-level missing-vs-present semantics across layers.
 fn parse_layer(path: &std::path::Path) -> Result<toml::Value> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read config layer: {}", path.display()))?;
-    let value: toml::Value = toml::from_str(&content)
-        .with_context(|| format!("Failed to parse config layer: {}", path.display()))?;
-    Ok(value)
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    // Reload runs on the display thread. Opening a FIFO can block before fstat.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // BCON_CONFIG=/dev/null selects built-in defaults, including via symlink.
+    if meta.file_type().is_char_device() && meta.rdev() == libc::makedev(1, 3) {
+        return Ok(toml::Value::Table(Default::default()));
+    }
+    anyhow::ensure!(meta.is_file(), "expected a regular configuration file or /dev/null");
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(toml::from_str(&content)?)
 }
 
 /// Where `Config::write_config_with_preset` should write the generated file.
@@ -1065,43 +1199,54 @@ impl Config {
     ///    later layer. See [`Config::load_layers`] for the
     ///    pure form used by tests.
     pub fn load() -> Self {
-        Self::load_checked().0
+        let (cfg, diagnostics) = Self::load_checked(true);
+        diagnostics.log();
+        cfg
     }
 
-    pub fn reload() -> Option<Self> {
-        let (cfg, valid) = Self::load_checked();
-        valid.then_some(cfg)
+    pub fn reload() -> Result<(Self, usize), ()> {
+        let (cfg, diagnostics) = Self::load_checked(false);
+        diagnostics.log();
+        if diagnostics.errors.is_empty() {
+            Ok((cfg, diagnostics.warnings.len()))
+        } else {
+            Err(())
+        }
     }
 
-    fn load_checked() -> (Self, bool) {
-        let mut valid = true;
-        if let Ok(p) = std::env::var("BCON_CONFIG") {
-            let path = std::path::Path::new(&p);
-            if path.exists() {
-                match Self::load_from_file(&p) {
-                    Ok(c) => {
-                        info!("BCON_CONFIG override (bypassing layered merge): {}", p);
-                        return (c, true);
-                    }
-                    Err(e) => warn!("BCON_CONFIG load failed ({}): {}", p, e),
+    fn load_checked(fallback_on_override_error: bool) -> (Self, Diagnostics) {
+        let mut diagnostics = Diagnostics::default();
+        if let Some(p) = std::env::var_os("BCON_CONFIG") {
+            let path = PathBuf::from(p);
+            match parse_layer(&path).and_then(|value| {
+                let cfg = value.clone().try_into::<Config>()?;
+                diagnostics.check_fields(&path, &value, &cfg);
+                Ok(cfg)
+            }) {
+                Ok(cfg) => {
+                    info!("BCON_CONFIG override (bypassing layered merge): {}", path.display());
+                    return diagnostics.finish(cfg);
                 }
-            } else {
-                warn!("BCON_CONFIG points to non-existent path: {}", p);
+                Err(e) => {
+                    diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display()));
+                    if !fallback_on_override_error {
+                        return diagnostics.finish(Self::default());
+                    }
+                }
             }
-            valid = false;
         }
 
         let user_path = dirs::config_dir().map(|d| d.join("bcon").join("config.toml"));
         Self::load_layers(
             std::path::Path::new(Self::SYSTEM_CONFIG_PATH),
             user_path.as_deref(),
-            valid,
+            diagnostics,
         )
     }
 
     #[cfg(test)]
     fn load_layered_from_paths(system: &std::path::Path, user: Option<&std::path::Path>) -> Self {
-        Self::load_layers(system, user, true).0
+        Self::load_layers(system, user, Diagnostics::default()).0
     }
 
     // Keep valid lower layers on startup, but never grant additional access
@@ -1109,36 +1254,26 @@ impl Config {
     fn load_layers(
         system: &std::path::Path,
         user: Option<&std::path::Path>,
-        mut valid: bool,
-    ) -> (Self, bool) {
-        let default_cfg = Self::default();
-        // Config::default() is TOML-serializable by construction; failure here
-        // would be a programming error in a Default impl, not a runtime input
-        // problem, so we panic instead of warn-and-fall-back.
-        let mut merged: toml::Value = toml::Value::try_from(&default_cfg)
+        mut diagnostics: Diagnostics,
+    ) -> (Self, Diagnostics) {
+        let mut result = Self::default();
+        let mut merged = toml::Value::try_from(&result)
             .expect("Config::default must serialize cleanly");
-
-        let mut result = default_cfg;
         for path in Some(system).into_iter().chain(user) {
             if matches!(path.try_exists(), Ok(false)) { continue; }
             let layer = parse_layer(path).and_then(|value| {
                 let mut candidate = merged.clone();
-                merge_value(&mut candidate, value);
+                merge_value(&mut candidate, value.clone());
                 let config = candidate.clone().try_into::<Config>()?;
+                diagnostics.check_fields(path, &value, &config);
                 Ok((candidate, config))
             });
             match layer {
                 Ok((value, config)) => { merged = value; result = config; }
-                Err(e) => {
-                    valid = false;
-                    warn!("Skipping invalid configuration {}: {e}", path.display());
-                }
+                Err(e) => diagnostics.errors.push(format!("{}: {e:#}", path.display())),
             }
         }
-        if !valid {
-            result.security.allow_kitty_remote = false;
-        }
-        (result, valid)
+        diagnostics.finish(result)
     }
 
     /// Serialize `Config::default()` to a TOML string suitable for installation
@@ -1153,15 +1288,6 @@ impl Config {
     pub fn default_template() -> String {
         toml::to_string_pretty(&Self::default())
             .expect("Config::default must serialize")
-    }
-
-    /// Load settings from specified path
-    fn load_from_file(path: &str) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file: {}", path))?;
-        let config: Config = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file: {}", path))?;
-        Ok(config)
     }
 
     /// Write a config template to disk for the given target and preset list.
@@ -1414,7 +1540,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # =============================================================================
 # [keyboard]
 # repeat_delay = 400        # Key repeat delay in milliseconds
-# repeat_rate = 30          # Key repeat rate in milliseconds
+# repeat_rate = 30          # Key repeat interval in ms, 0 disables repeat
 # xkb_layout = "us"         # XKB keyboard layout (e.g., "us", "jp", "de")
 # xkb_variant = ""          # XKB layout variant (e.g., "dvorak", "nodeadkeys")
 # xkb_options = ""          # XKB options (e.g., "ctrl:nocaps", "compose:ralt")
@@ -1428,6 +1554,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # tap_to_click = true        # Enable tap-to-click on touchpads
 # natural_scroll = false     # Enable natural (reverse) scrolling
 # disable_while_typing = true # Disable touchpad while typing
+# hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
 
 # =============================================================================
 # Display Settings (Optional)
@@ -1568,6 +1695,15 @@ impl ParsedKeybinds {
             .iter()
             .any(|kb| kb.matches(ctrl, shift, alt, keycode, keysym))
     }
+
+    /// Check the key alone, whichever modifiers the binding names.
+    pub fn matches_key(&self, keycode: u32, keysym: u32) -> bool {
+        self.bindings.iter().any(|kb| match kb.target() {
+            Some(KeyTarget::Code(code)) => keycode == code,
+            Some(KeyTarget::Sym(sym)) => keysym == sym,
+            None => false,
+        })
+    }
 }
 
 /// Parse keybind string
@@ -1578,6 +1714,12 @@ pub struct ParsedKeybind {
     pub shift: bool,
     pub alt: bool,
     pub key: String,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+enum KeyTarget {
+    Code(u32),
+    Sym(u32),
 }
 
 impl ParsedKeybind {
@@ -1592,11 +1734,11 @@ impl ParsedKeybind {
 
         for part in parts {
             match part {
-                "ctrl" | "control" => result.ctrl = true,
-                "shift" => result.shift = true,
-                "alt" => result.alt = true,
+                "ctrl" | "control" if !result.ctrl => result.ctrl = true,
+                "shift" if !result.shift => result.shift = true,
+                "alt" if !result.alt => result.alt = true,
                 other if !other.is_empty() && result.key.is_empty() => result.key = other.to_owned(),
-                _ => { warn!("Invalid key binding: {s}"); return Self::default(); }
+                _ => return Self::default(),
             }
         }
 
@@ -1609,88 +1751,95 @@ impl ParsedKeybind {
             return false;
         }
 
-        // Determine keycode/keysym from key name
-        // Special keys use keysym, normal keys use keycode
-        match self.key.as_str() {
-            // Alphabet (evdev keycode)
-            "a" => keycode == 30,
-            "b" => keycode == 48,
-            "c" => keycode == 46,
-            "d" => keycode == 32,
-            "e" => keycode == 18,
-            "f" => keycode == 33,
-            "g" => keycode == 34,
-            "h" => keycode == 35,
-            "i" => keycode == 23,
-            "j" => keycode == 36,
-            "k" => keycode == 37,
-            "l" => keycode == 38,
-            "m" => keycode == 50,
-            "n" => keycode == 49,
-            "o" => keycode == 24,
-            "p" => keycode == 25,
-            "q" => keycode == 16,
-            "r" => keycode == 19,
-            "s" => keycode == 31,
-            "t" => keycode == 20,
-            "u" => keycode == 22,
-            "v" => keycode == 47,
-            "w" => keycode == 17,
-            "x" => keycode == 45,
-            "y" => keycode == 21,
-            "z" => keycode == 44,
-            // Numbers
-            "0" => keycode == 11,
-            "1" => keycode == 2,
-            "2" => keycode == 3,
-            "3" => keycode == 4,
-            "4" => keycode == 5,
-            "5" => keycode == 6,
-            "6" => keycode == 7,
-            "7" => keycode == 8,
-            "8" => keycode == 9,
-            "9" => keycode == 10,
-            // Punctuation (evdev keycode, not keysym: Shift changes the keysym but not the key)
-            "bracketleft" | "[" => keycode == 26,
-            "bracketright" | "]" => keycode == 27,
-            "backslash" | "\\" => keycode == 43,
-            // Special keys (evdev keycode)
-            "space" => keycode == 57,
-            "plus" | "=" => keycode == 13,
-            "minus" | "-" => keycode == 12,
-            "enter" | "return" => keycode == 28,
-            "tab" => keycode == 15,
-            "escape" | "esc" => keycode == 1,
-            "backspace" => keycode == 14,
-            "insert" | "ins" => keycode == 110,
-            "delete" | "del" => keycode == 111,
-            "printscreen" | "print" | "prtsc" | "sysrq" => keycode == 99,
-            "scrolllock" => keycode == 70,
-            "pause" | "break" => keycode == 119,
-            // Function keys
-            "f1" => keycode == 59,
-            "f2" => keycode == 60,
-            "f3" => keycode == 61,
-            "f4" => keycode == 62,
-            "f5" => keycode == 63,
-            "f6" => keycode == 64,
-            "f7" => keycode == 65,
-            "f8" => keycode == 66,
-            "f9" => keycode == 67,
-            "f10" => keycode == 68,
-            "f11" => keycode == 87,
-            "f12" => keycode == 88,
-            // Navigation keys (use keysym)
-            "pageup" => keysym == 0xff55,   // XK_Page_Up
-            "pagedown" => keysym == 0xff56, // XK_Page_Down
-            "home" => keysym == 0xff50,     // XK_Home
-            "end" => keysym == 0xff57,      // XK_End
-            "up" => keysym == 0xff52,       // XK_Up
-            "down" => keysym == 0xff54,     // XK_Down
-            "left" => keysym == 0xff51,     // XK_Left
-            "right" => keysym == 0xff53,    // XK_Right
-            _ => false,
+        match self.target() {
+            Some(KeyTarget::Code(code)) => keycode == code,
+            Some(KeyTarget::Sym(sym)) => keysym == sym,
+            None => false,
         }
+    }
+
+    fn target(&self) -> Option<KeyTarget> {
+        use KeyTarget::*;
+        Some(match self.key.as_str() {
+            // Alphabet (evdev keycode)
+            "a" => Code(30),
+            "b" => Code(48),
+            "c" => Code(46),
+            "d" => Code(32),
+            "e" => Code(18),
+            "f" => Code(33),
+            "g" => Code(34),
+            "h" => Code(35),
+            "i" => Code(23),
+            "j" => Code(36),
+            "k" => Code(37),
+            "l" => Code(38),
+            "m" => Code(50),
+            "n" => Code(49),
+            "o" => Code(24),
+            "p" => Code(25),
+            "q" => Code(16),
+            "r" => Code(19),
+            "s" => Code(31),
+            "t" => Code(20),
+            "u" => Code(22),
+            "v" => Code(47),
+            "w" => Code(17),
+            "x" => Code(45),
+            "y" => Code(21),
+            "z" => Code(44),
+            // Numbers
+            "0" => Code(11),
+            "1" => Code(2),
+            "2" => Code(3),
+            "3" => Code(4),
+            "4" => Code(5),
+            "5" => Code(6),
+            "6" => Code(7),
+            "7" => Code(8),
+            "8" => Code(9),
+            "9" => Code(10),
+            // Punctuation (evdev keycode, not keysym: Shift changes the keysym but not the key)
+            "bracketleft" | "[" => Code(26),
+            "bracketright" | "]" => Code(27),
+            "backslash" | "\\" => Code(43),
+            // Special keys (evdev keycode)
+            "space" => Code(57),
+            "plus" | "=" => Code(13),
+            "minus" | "-" => Code(12),
+            "enter" | "return" => Code(28),
+            "tab" => Code(15),
+            "escape" | "esc" => Code(1),
+            "backspace" => Code(14),
+            "insert" | "ins" => Code(110),
+            "delete" | "del" => Code(111),
+            "printscreen" | "print" | "prtsc" | "sysrq" => Code(99),
+            "scrolllock" => Code(70),
+            "pause" | "break" => Code(119),
+            // Function keys
+            "f1" => Code(59),
+            "f2" => Code(60),
+            "f3" => Code(61),
+            "f4" => Code(62),
+            "f5" => Code(63),
+            "f6" => Code(64),
+            "f7" => Code(65),
+            "f8" => Code(66),
+            "f9" => Code(67),
+            "f10" => Code(68),
+            "f11" => Code(87),
+            "f12" => Code(88),
+            // Navigation keys (use keysym)
+            "pageup" => Sym(0xff55),   // XK_Page_Up
+            "pagedown" => Sym(0xff56), // XK_Page_Down
+            "home" => Sym(0xff50),     // XK_Home
+            "end" => Sym(0xff57),      // XK_End
+            "up" => Sym(0xff52),       // XK_Up
+            "down" => Sym(0xff54),     // XK_Down
+            "left" => Sym(0xff51),     // XK_Left
+            "right" => Sym(0xff53),    // XK_Right
+            _ => return None,
+        })
     }
 }
 
@@ -1722,38 +1871,94 @@ impl ConfigWatcher {
         } else {
             std::env::current_dir()?.join(config_path)
         };
-        let watched_config = config_path.clone();
+        // Track the link name and every hop in its symlink chain (e.g.
+        // Home Manager / NixOS profiles). Editors or profile switches can
+        // replace any link or the final file atomically.
+        let mut paths = vec![config_path.clone()];
+        let mut current = config_path.clone();
+        for _ in 0..40 {
+            let Ok(link) = current.read_link() else { break };
+            let next = current.parent().unwrap_or(&current).join(link);
+            if paths.iter().any(|p| p == &next) { break; }
+            paths.push(next.clone());
+            current = next;
+        }
+        if let Ok(canon) = current.canonicalize() {
+            if !paths.iter().any(|p| p == &canon) {
+                paths.push(canon);
+            }
+        }
+
+        // Deduplicate watched directories by (dev, ino) so a symlinked parent
+        // directory (e.g. Stow/Home Manager) does not register two watches on
+        // the same inode and overwrite notify's wd -> PathBuf prefix.
+        use std::os::unix::fs::MetadataExt;
+        let mut watch_dirs: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+        let mut watched: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            let parent = path.parent().unwrap_or(path);
+            let existing = parent.ancestors().find(|p| p.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
+            let dir_id = std::fs::metadata(existing).ok().map(|m| (m.dev(), m.ino()));
+            if let Some((watched_dir, _)) = watch_dirs.iter().find(|(dir, id)| {
+                dir == existing || (dir_id.is_some() && *id == dir_id)
+            }) {
+                if let Ok(rel) = path.strip_prefix(existing) {
+                    watched.push(watched_dir.join(rel));
+                } else {
+                    watched.push(path.clone());
+                }
+            } else {
+                watch_dirs.push((existing.to_path_buf(), dir_id));
+                watched.push(path.clone());
+            }
+        }
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                // The parent directory is watched to catch atomic renames, but
-                // changes to sibling files must not reload the config. In
-                // particular, a log in that directory would feed back forever.
-                if !event.paths.iter().any(|path| watched_config.starts_with(path)) {
-                    return;
-                }
-                // Detect Modify, Create, and Rename events
-                // (editors often save by writing to temp file then rename)
-                use notify::EventKind;
-                match event.kind {
-                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
-                        let _ = tx.send(&[1]);
-                    }
-                    _ => {}
+                if watched.iter().any(|path| Self::reload_event(path, &event)) {
+                    let _ = tx.send(&[1]);
                 }
             }
         })?;
 
-        // Watch the parent directory to catch rename operations
-        let watch_path = config_path.parent().unwrap_or(&config_path);
-        let existing = watch_path.ancestors().find(|p| p.is_dir())
-            .ok_or_else(|| anyhow::anyhow!("No config parent directory"))?;
-        watcher.watch(existing, RecursiveMode::NonRecursive)?;
+        for (index, (existing, _)) in watch_dirs.iter().enumerate() {
+            if let Err(err) = watcher.watch(existing, RecursiveMode::NonRecursive) {
+                if index == 0 { return Err(err.into()); }
+                log::warn!("Cannot watch config target {}: {err}", existing.display());
+            }
+        }
 
         Ok(Self {
             _watcher: watcher,
             rx,
         })
+    }
+
+    fn reload_event(config: &Path, event: &Event) -> bool {
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind};
+        use notify::EventKind;
+        use std::os::unix::fs::MetadataExt;
+
+        // Queue overflow can hide our save and has no path.
+        if event.need_rescan() { return true; }
+        // Ignore siblings (especially logs) while watching the parent for
+        // atomic replacements and the creation of missing directories.
+        if !event.paths.iter().any(|path| config.starts_with(path)) { return false; }
+        match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Remove(_)
+            | EventKind::Create(CreateKind::Folder) => true,
+            // A regular save can contain a valid but incomplete TOML prefix.
+            // Wait for CLOSE_WRITE. Creating a link (including a symlinked
+            // parent directory) needs no subsequent write.
+            EventKind::Create(_) => event.paths.iter().any(|p| {
+                config.starts_with(p)
+                    && p.symlink_metadata().is_ok_and(|m| m.is_symlink() || m.nlink() > 1)
+            }),
+            _ => false,
+        }
     }
 
     pub fn fd(&self) -> std::os::fd::RawFd {
@@ -1839,6 +2044,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_requires_a_regular_file_but_allows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        std::fs::write(dir.path().join("target"), "value = 42").unwrap();
+        assert_eq!(parse_layer(&path).unwrap()["value"].as_integer(), Some(42));
+        assert!(parse_layer(std::path::Path::new("/dev/null")).unwrap().as_table().unwrap().is_empty());
+        assert!(parse_layer(dir.path()).is_err());
+    }
+
+    #[test]
     fn keybind_plus_key_can_be_written_literally() {
         for spec in ["ctrl++", "ctrl+shift++", "+"] {
             let bind = ParsedKeybind::parse(spec);
@@ -1848,6 +2064,145 @@ mod tests {
         }
         assert!(ParsedKeybind::parse("ctrl++").matches(true, false, false, 13, 0));
         assert!(ParsedKeybind::parse("ctrl+").key.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_handles_overflow_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let overflow = Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(ConfigWatcher::reload_event(&path, &overflow));
+        let link = Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
+            .add_path(path.clone());
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(ConfigWatcher::reload_event(&path, &link));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(ConfigWatcher::reload_event(&path, &link));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_waits_for_close_before_applying_partial_toml() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let watcher = ConfigWatcher::new(&path).unwrap();
+        let wait = |ms| {
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_millis(ms));
+            watcher.check_reload()
+        };
+        for rotation in [90, 180] {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "[display]").unwrap();
+            assert!(!wait(150), "valid but incomplete config triggered reload");
+            writeln!(file, "rotation = {rotation}").unwrap();
+            drop(file);
+            assert!(wait(2000), "completed save was missed");
+            let _ = std::fs::read(&path).unwrap();
+            assert!(!wait(100), "reading the config retriggered reload");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(wait(2000), "deletion was missed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_link_and_target_replacement() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("real/target", &link).unwrap();
+        let check = |save: &dyn Fn()| {
+            let watcher = ConfigWatcher::new(&link).unwrap();
+            save();
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+            assert!(watcher.check_reload());
+        };
+        check(&|| std::fs::write(&link, "[terminal]").unwrap());
+        let tmp = real.join("replacement");
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &target).unwrap());
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_dir_and_link_in_same_dir() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles");
+        let linked_dir = dir.path().join("bcon");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &linked_dir).unwrap();
+        let target = real.join("active.toml");
+        let link = linked_dir.join("config.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("active.toml", &link).unwrap();
+        let check = |save: &dyn Fn()| {
+            let watcher = ConfigWatcher::new(&link).unwrap();
+            save();
+            let mut fd = [crate::read_pollfd(watcher.fd())];
+            crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+            assert!(watcher.check_reload());
+        };
+        let tmp = real.join("replacement");
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &target).unwrap());
+        std::fs::write(&tmp, "").unwrap();
+        check(&|| std::fs::rename(&tmp, &link).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_watcher_tracks_symlinked_parent_creation_and_multihop_links() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("config.toml"), "[display]\nrotation = 0\n").unwrap();
+
+        // Start watching before ~/.config/bcon exists, then symlink the directory.
+        let linked_dir = dir.path().join("bcon");
+        let config_path = linked_dir.join("config.toml");
+        let watcher = ConfigWatcher::new(&config_path).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &linked_dir).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "symlinked config dir creation was missed");
+
+        // Multi-hop symlink: config.toml -> mid/current.toml -> store/v1.toml
+        let mid_dir = dir.path().join("mid");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir(&mid_dir).unwrap();
+        std::fs::create_dir(&store_dir).unwrap();
+        let v1 = store_dir.join("v1.toml");
+        let v2 = store_dir.join("v2.toml");
+        std::fs::write(&v1, "").unwrap();
+        std::fs::write(&v2, "").unwrap();
+        let mid = mid_dir.join("current.toml");
+        std::os::unix::fs::symlink(&v1, &mid).unwrap();
+        let hop_link = dir.path().join("hop-config.toml");
+        std::os::unix::fs::symlink(&mid, &hop_link).unwrap();
+
+        let watcher = ConfigWatcher::new(&hop_link).unwrap();
+        let mid_tmp = mid_dir.join("next.toml");
+        std::os::unix::fs::symlink(&v2, &mid_tmp).unwrap();
+        std::fs::rename(&mid_tmp, &mid).unwrap();
+        let mut fd = [crate::read_pollfd(watcher.fd())];
+        crate::wait_for_activity(&mut fd, Instant::now() + Duration::from_secs(2));
+        assert!(watcher.check_reload(), "intermediate symlink replacement was missed");
     }
 
     #[cfg(target_os = "linux")]
@@ -2160,7 +2515,8 @@ resolution = "auto"
         let cfg = Config::load_layered_from_paths(&system_path, Some(&user_path));
 
         assert!(!cfg.security.allow_kitty_remote);
-        assert!(!Config::load_layers(&system_path, Some(&user_path), true).1);
+        let (_, report) = Config::load_layers(&system_path, Some(&user_path), Diagnostics::default());
+        assert!(!report.errors.is_empty());
         // System layer's font.size must win because the user layer was skipped.
         assert!(
             (cfg.font.size - 20.0).abs() < f32::EPSILON,
@@ -2265,6 +2621,33 @@ resolution = "auto"
             toml::from_str("[display]\nrotation = 90\nresolution = \"1920x1080@60\"").unwrap();
         assert_eq!(new.display.resolution.as_deref(), Some("1920x1080@60"));
         assert_eq!(new.display.normalized_rotation(), 90);
+    }
+
+    #[test]
+    fn presets_distinguish_swap_and_display_keys_and_preserve_application_shortcuts() {
+        use xkbcommon::xkb::keysyms;
+        for preset in [KeybindConfig::default_preset(), KeybindConfig::vim_preset(),
+                       KeybindConfig::emacs_preset()] {
+            assert_eq!(preset.swap_pane, ["ctrl+shift+p"]);
+            assert!([&preset.swap_left, &preset.swap_right, &preset.swap_up, &preset.swap_down]
+                .iter().all(|keys| keys.is_empty()));
+            let table = toml::Value::try_from(preset).unwrap();
+            for (action, keys) in table.as_table().unwrap() {
+                for key in keys.as_array().unwrap() {
+                    let binding = ParsedKeybind::parse(key.as_str().unwrap());
+                    assert_eq!(binding.matches(true, true, false, 25, keysyms::KEY_P),
+                               action == "swap_pane", "Ctrl+Shift+P conflict with {action}");
+                    assert_eq!(binding.matches(true, true, true, 25, keysyms::KEY_P),
+                               action == "display_next", "Ctrl+Alt+Shift+P conflict with {action}");
+                    assert!(!binding.matches(true, true, false, 45, keysyms::KEY_X),
+                            "{action} took Ctrl+Shift+X");
+                    for (code, sym) in [(105, keysyms::KEY_Left), (106, keysyms::KEY_Right),
+                                        (103, keysyms::KEY_Up), (108, keysyms::KEY_Down)] {
+                        assert!(!binding.matches(false, true, true, code, sym), "{action} took {sym}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

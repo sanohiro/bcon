@@ -10,6 +10,7 @@ keywords = ["terminal", "console", "gpu", "drm", "kms"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+regex = "1"
 foldhash = "0.1.5"
 # Display & GPU
 drm = "0.11"
@@ -70,9 +71,6 @@ nix = { version = "0.27", features = ["term", "ioctl", "fs", "process", "signal"
 memmap2 = "0.9"
 tempfile = "3"
 bitflags = "2.4"
-
-# systemd integration (notify ready state)
-sd-notify = "0.4"
 
 # Linux-only dependencies
 [target.'cfg(target_os = "linux")'.dependencies]

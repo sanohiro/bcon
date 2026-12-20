@@ -5,6 +5,14 @@ from startup import exec_to_pty_frame_us, summarize, summarize_launches, validat
 
 
 class StartupTest(unittest.TestCase):
+    def test_optional_worker_draw_precedes_surface_creation(self):
+        frame = dict(renderers_ready=1, worker_draw=2, gpu_ready=3,
+                     surface_start=4, submitted=5, retired=6)
+        validate_frame(frame)
+        for invalid in (dict(worker_draw=0), dict(worker_draw=4), dict(surface_start=2)):
+            with self.assertRaisesRegex(RuntimeError, "worker draw"):
+                validate_frame(frame | invalid)
+
     def test_pair_order_and_inclusive_quartiles(self):
         result = summarize({"before": [10, 40, 20], "after": [15, 10, 20]})
         self.assertEqual(result["before"], dict(q1_ms=15, median_ms=20, q3_ms=30, under_100_ms=3))
@@ -18,6 +26,34 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(result["reduction_percent"], -25)
         with self.assertRaises(ValueError):
             summarize({"before": [4], "after": []})
+
+    def test_echo_and_memory_require_complete_pairs(self):
+        row = dict(visible_ms=130, rss_kib=1024, echo_ms=20, launch_to_echo_ms=150)
+        rows = dict(before=[row, row], after=[row | dict(rss_kib=512, echo_ms=10), row])
+        result = summarize_launches(rows)
+        self.assertEqual(result["rss"]["after"]["median_kib"], 768)
+        self.assertEqual(result["rss"]["reduction_percent"], 25)
+        self.assertNotIn("under_100_ms", result["rss"]["before"])
+        self.assertEqual(result["echo"]["wins"], 1)
+        self.assertEqual(result["launch_to_echo"]["before"]["median_ms"], 150)
+        rows["after"][0].pop("echo_ms")
+        self.assertNotIn("echo", summarize_launches(rows))
+
+    def test_device_and_font_durations_use_complete_guest_pairs(self):
+        inventory = ('N: Name="Power Button"\nH: Handlers=kbd event3 \n\n'
+                     'N: Name="Tablet"\nH: Handlers=mouse2 event14 js0 \n')
+        before = dict(event14_start=200, event14_open=56200, fonts_start=1, fallback_fonts=2101)
+        after = dict(event14_start=300, event14_open=1300, fonts_start=4, fallback_fonts=3004)
+        rows = dict(before=[dict(visible_ms=110, startup_us=before)],
+                    after=[dict(visible_ms=95, startup_us=after)])
+        result = summarize_launches(rows, inventory)
+        self.assertEqual(result["device_open"]["event14"]["name"], "Tablet")
+        self.assertEqual(result["device_open"]["event14"]["before"]["median_ms"], 56)
+        self.assertEqual(result["device_open"]["event14"]["after"]["median_ms"], 1)
+        self.assertEqual(result["font_lookup"]["before"]["median_ms"], 2.1)
+        self.assertNotIn("event3", result["device_open"])
+        after.pop("event14_open")
+        self.assertNotIn("event14", summarize_launches(rows, inventory)["device_open"])
 
     def test_guest_content_requires_pty_before_draw(self):
         frame = dict(frame_start=80000, retired=97000)

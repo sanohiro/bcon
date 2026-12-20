@@ -9,11 +9,14 @@ use crate::terminal::Terminal;
 
 /// A single tab containing a split tree and its panes
 pub struct Tab {
-    pub tree: SplitTree,
+    tree: SplitTree,
+    pub layout: layout::Layout,
     pub panes: HashMap<PaneId, Pane>,
     pub active_pane: PaneId,
+    last_left: u64,
+    focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
-    pub title: String,
+    pub(crate) bell: bool,
 }
 
 impl Tab {
@@ -24,11 +27,22 @@ impl Tab {
         panes.insert(pane_id, Pane::new(pane_id, terminal, rect));
         Self {
             tree,
+            layout: layout::Layout { tiles: vec![(pane_id, rect)], dividers: Vec::new() },
             panes,
             active_pane: pane_id,
+            last_left: 0,
+            focus_serial: 0,
             zoomed_pane: None,
-            title: String::new(),
+            bell: false,
         }
+    }
+
+    /// Focus history follows pane identities through swaps and relayouts.
+    pub fn focus(&mut self, id: PaneId) {
+        if self.active_pane == id { return; }
+        self.focus_serial += 1;
+        self.active_pane = id;
+        self.active_pane_mut().last_focus = self.focus_serial;
     }
 
     /// Get a reference to the active pane
@@ -45,11 +59,14 @@ impl Tab {
 
     /// Recalculate layout for all panes in this tab
     pub fn relayout(&mut self, available: PaneRect) {
-        let rects = layout::calculate_layout(&self.tree, available);
-        for (pid, rect) in &rects {
-            if let Some(pane) = self.panes.get_mut(pid) {
-                pane.rect = if self.zoomed_pane == Some(*pid) { available } else { *rect };
-            }
+        self.layout.update(&self.tree, available);
+        self.apply_layout(available);
+    }
+
+    fn apply_layout(&mut self, available: PaneRect) {
+        for &(id, rect) in &self.layout.tiles {
+            let pane = self.panes.get_mut(&id).expect("every tile has a pane");
+            pane.rect = if self.zoomed_pane == Some(id) { available } else { rect };
         }
     }
 
@@ -70,7 +87,7 @@ impl Tab {
 
         self.zoomed_pane = None;
         // Focus the new pane
-        self.active_pane = new_pane_id;
+        self.focus(new_pane_id);
 
         // Recalculate all rects
         self.relayout(available);
@@ -82,11 +99,14 @@ impl Tab {
     }
 
     fn close_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<PaneId> {
-        let new_focus = self.tree.remove(closing)?;
+        self.take_pane(closing, available).map(|(_, focus)| focus)
+    }
 
-        self.panes.remove(&closing);
+    fn take_pane(&mut self, closing: PaneId, available: PaneRect) -> Option<(Pane, PaneId)> {
+        let new_focus = self.tree.remove(closing, |id| self.panes[&id].last_focus)?;
+        let pane = self.panes.remove(&closing).expect("tree leaf must have a pane");
         if self.active_pane == closing {
-            self.active_pane = new_focus;
+            self.focus(new_focus);
         }
 
         // Clear zoom if the zoomed pane was closed
@@ -95,14 +115,38 @@ impl Tab {
         }
 
         self.relayout(available);
-        Some(new_focus)
+        Some((pane, new_focus))
+    }
+
+    fn neighbor(&self, direction: NavDirection) -> Option<PaneId> {
+        self.layout.navigate(self.active_pane, direction, |id| self.panes[&id].last_focus)
+    }
+
+    /// Keep focus and terminal state with the pane that moves.
+    pub fn swap_active(&mut self, direction: NavDirection, available: PaneRect) -> bool {
+        if self.zoomed_pane.is_some() { return false; }
+        let Some(target) = self.neighbor(direction) else { return false };
+        if !self.tree.swap_leaves(self.active_pane, target) { return false; }
+        self.relayout(available);
+        true
     }
 
     /// Navigate to an adjacent pane
     pub fn navigate(&mut self, direction: NavDirection, available: PaneRect) -> bool {
-        let rects = layout::calculate_layout(&self.tree, available);
-        if let Some(target) = self.tree.navigate(self.active_pane, direction, &rects) {
-            self.active_pane = target;
+        self.focus_target(self.neighbor(direction), available)
+    }
+
+    pub fn toggle_last_pane(&mut self, available: PaneRect) -> bool {
+        let previous = self.panes.values()
+            .filter(|pane| pane.id != self.active_pane)
+            .max_by_key(|pane| pane.last_focus)
+            .map(|pane| pane.id);
+        self.focus_target(previous, available)
+    }
+
+    fn focus_target(&mut self, target: Option<PaneId>, available: PaneRect) -> bool {
+        if let Some(target) = target {
+            self.focus(target);
             if self.zoomed_pane.is_some() {
                 self.zoomed_pane = Some(target);
                 self.relayout(available);
@@ -115,16 +159,18 @@ impl Tab {
 
     /// Whether splitting the active pane leaves both halves at least
     /// `min_w` x `min_h` pixels.
-    pub fn split_rect(&self, direction: Direction, available: PaneRect, min_w: f32, min_h: f32) -> Option<PaneRect> {
-        let new_pane = PaneId(u32::MAX);
-        let mut tree = self.tree.clone();
-        tree.split(self.active_pane, new_pane, direction, 0.5);
-        let rects = layout::calculate_layout(&tree, available);
-        [self.active_pane, new_pane]
-            .iter()
-            .filter_map(|id| rects.get(id))
-            .all(|r| r.width >= min_w && r.height >= min_h)
-            .then(|| rects[&new_pane])
+    pub fn split_rect(&self, direction: Direction, min_w: f32, min_h: f32) -> Option<PaneRect> {
+        let (first, second) = layout::split_rect(self.layout.tile(self.active_pane)?, direction, 0.5);
+        (first.width.min(second.width) >= min_w && first.height.min(second.height) >= min_h)
+            .then_some(second)
+    }
+
+    pub fn split_rect_in(&self, direction: Direction, area: PaneRect, min_w: f32, min_h: f32) -> Option<PaneRect> {
+        let mut next = layout::Layout::default();
+        next.update(&self.tree, area);
+        let (first, second) = layout::split_rect(next.tile(self.active_pane)?, direction, 0.5);
+        (first.width.min(second.width) >= min_w && first.height.min(second.height) >= min_h)
+            .then_some(second)
     }
 
     /// Resize the active pane's split ratio in the given direction. A resize
@@ -137,31 +183,60 @@ impl Tab {
         min_w: f32,
         min_h: f32,
     ) -> bool {
-        let before_tree = self.tree.clone();
-        if !self.tree.resize_ratio(self.active_pane, delta, direction) {
-            return false;
+        if self.zoomed_pane.is_some() { return false; }
+        let mut tree = self.tree.clone();
+        if !tree.resize_ratio(self.active_pane, delta, direction) { return false; }
+        self.apply_resize(tree, available, min_w, min_h)
+    }
+
+    pub fn toggle_split_orientation(&mut self, available: PaneRect, cell_w: f32, cell_h: f32) -> bool {
+        if self.zoomed_pane.is_some() { return false; }
+        let mut tree = self.tree.clone();
+        if !tree.toggle_orientation(self.active_pane) { return false; }
+        self.apply_resize(tree, available, cell_w, cell_h)
+    }
+
+    pub fn grab_divider(&self, x: f32, y: f32, cell_w: f32, cell_h: f32) -> Option<layout::DividerDrag> {
+        if self.zoomed_pane.is_some() { return None; }
+        self.layout.grab(&self.tree, x, y, cell_w, cell_h)
+    }
+
+    pub fn resize_divider(&mut self, drag: layout::DividerDrag, available: PaneRect, min_w: f32, min_h: f32) -> bool {
+        if self.zoomed_pane.is_some() || !drag.valid(&self.layout) { return false; }
+        let mut tree = self.tree.clone();
+        if !drag.apply(&mut tree) { return false; }
+        self.apply_resize(tree, available, min_w, min_h)
+    }
+
+    fn apply_resize(&mut self, tree: SplitTree, available: PaneRect, min_w: f32, min_h: f32) -> bool {
+        let mut next = layout::Layout::default();
+        next.update(&tree, available);
+        if next.tiles == self.layout.tiles { return false; }
+        // A ratio change preserves tree order. Check every descendant before
+        // publishing either the new rectangles or the dividers.
+        for ((_, old), (_, new)) in self.layout.tiles.iter().zip(&next.tiles) {
+            if (new.width < min_w && new.width < old.width)
+                || (new.height < min_h && new.height < old.height)
+            {
+                return false;
+            }
         }
-        let before = layout::calculate_layout(&before_tree, available);
-        let too_small = layout::calculate_layout(&self.tree, available).iter().any(|(id, r)| {
-            let old = before.get(id);
-            (r.width < min_w && old.is_some_and(|o| r.width < o.width))
-                || (r.height < min_h && old.is_some_and(|o| r.height < o.height))
-        });
-        if too_small {
-            self.tree = before_tree;
-            return false;
-        }
-        self.relayout(available);
+        self.tree = tree;
+        self.layout = next;
+        self.apply_layout(available);
         true
     }
 
     /// Toggle zoom for the active pane
-    pub fn toggle_zoom(&mut self) {
+    pub fn toggle_zoom(&mut self) -> bool {
         if self.zoomed_pane.is_some() {
             self.zoomed_pane = None;
         } else if self.panes.len() > 1 {
             self.zoomed_pane = Some(self.active_pane);
+        } else {
+            return false;
         }
+        true
     }
 
     /// Find which pane contains the given pixel coordinate
@@ -191,13 +266,24 @@ impl Tab {
     }
 }
 
+#[derive(Default)]
+pub struct ReapResult {
+    pub changed: bool,
+    pub failed: bool,
+}
+
 /// Manages multiple tabs
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    tab_serial: u64,
     next_pane_id: u32,
     pty_peers: Vec<(usize, PaneId)>,
     next_pty_peer: usize,
+}
+
+fn same_login(source: Option<u32>, mut others: impl Iterator<Item = Option<u32>>) -> bool {
+    source.is_some() && others.all(|uid| uid == source)
 }
 
 impl TabManager {
@@ -208,6 +294,7 @@ impl TabManager {
         Self {
             tabs: vec![tab],
             active_tab: 0,
+            tab_serial: 0,
             next_pane_id: 1,
             pty_peers: Vec::new(),
             next_pty_peer: 0,
@@ -223,6 +310,24 @@ impl TabManager {
                 return id;
             }
         }
+    }
+
+    /// A visible tab flashes immediately. Other tabs keep a single mark until selected.
+    pub fn take_visual_bell(&mut self, enabled: bool) -> bool {
+        let mut flash = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let mut rang = false;
+            for pane in tab.panes.values_mut() {
+                rang |= std::mem::take(&mut pane.terminal.grid.bell_triggered);
+            }
+            if index == self.active_tab {
+                flash = enabled && rang;
+                tab.bell = false;
+            } else {
+                tab.bell = enabled && (tab.bell || rang);
+            }
+        }
+        flash
     }
 
     /// Get the active tab
@@ -257,6 +362,84 @@ impl TabManager {
         new_id
     }
 
+    /// A real tab switch invalidates the retained frame. A single-tab
+    /// swipe or repeated selection must leave its damage state alone.
+    pub fn select_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active_tab { return false; }
+        self.tab_serial += 1;
+        self.tabs[self.active_tab].last_left = self.tab_serial;
+        self.active_tab = index;
+        for pane in self.active_tab_mut().panes.values_mut() {
+            pane.terminal.mark_all_dirty();
+        }
+        true
+    }
+
+    /// Keep the terminal, including its PTY, and its pane ID. Focus history
+    /// within each tab uses a separate serial, so start a new one here.
+    pub fn detach_pane(&mut self, area: PaneRect, cell_w: f32, cell_h: f32) -> bool {
+        let id = self.active_pane_id();
+        let Some((pane, _)) = self.active_tab_mut().take_pane(id, area) else { return false };
+        Self::resize_tab_terminals(self.active_tab_mut(), cell_w, cell_h);
+        let index = self.active_tab + 1;
+        self.tabs.insert(index, Tab::new(id, pane.terminal, area));
+        self.select_tab(index);
+        self.resize_terminals_to_rects(cell_w, cell_h);
+        true
+    }
+
+    /// Insert a single-pane tab beside the focused pane of its left neighbor.
+    /// Check size and login ownership before removing anything from the source.
+    pub fn join_tab(&mut self, direction: Direction, area: PaneRect, cell_w: f32, cell_h: f32, service: bool) -> bool {
+        let Some(target) = self.active_tab.checked_sub(1) else { return false };
+        let dest = &self.tabs[target];
+        if self.active_tab().pane_count() != 1 || dest.split_rect_in(direction, area, cell_w, cell_h).is_none() {
+            return false;
+        }
+        if service && !same_login(self.active_terminal().logged_in_uid(),
+            dest.panes.values().map(|p| p.terminal.logged_in_uid())) {
+            return false;
+        }
+
+        let source = self.active_tab;
+        self.select_tab(target);
+        let pane = self.tabs.remove(source).panes.into_values().next().expect("single pane");
+        self.active_tab_mut().split(pane.id, pane.terminal, direction, area);
+        self.resize_terminals_to_rects(cell_w, cell_h);
+        self.active_terminal_mut().mark_all_dirty();
+        true
+    }
+
+    /// Move the entire tab without changing focus history or terminal damage.
+    pub fn move_active_tab(&mut self, target: usize) -> bool {
+        if target >= self.tabs.len() || target == self.active_tab { return false; }
+        let tab = self.tabs.remove(self.active_tab);
+        self.tabs.insert(target, tab);
+        self.active_tab = target;
+        true
+    }
+
+    pub fn toggle_last_tab(&mut self) -> bool {
+        // This shortcut targets a specific tab. Never substitute an older
+        // tab if the immediate predecessor has already closed.
+        if self.tab_serial == 0 { return false; }
+        let Some(last) = self.tabs.iter().position(|tab| tab.last_left == self.tab_serial) else { return false };
+        self.select_tab(last)
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        self.tabs.remove(index);
+        if index == self.active_tab {
+            // Selection order belongs to each surviving tab, independent of
+            // strip indices and the order in which finished PTYs are reaped.
+            self.active_tab = self.tabs.iter().enumerate()
+                .max_by_key(|(_, tab)| tab.last_left)
+                .map_or(0, |(i, _)| i);
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+        }
+    }
+
     /// Close the active pane. Returns false if it was the last pane in the last tab.
     pub fn close_active_pane(&mut self, available: PaneRect) -> bool {
         let tab = &mut self.tabs[self.active_tab];
@@ -265,10 +448,7 @@ impl TabManager {
             true
         } else if self.tabs.len() > 1 {
             // Close the whole tab
-            self.tabs.remove(self.active_tab);
-            if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len() - 1;
-            }
+            self.remove_tab(self.active_tab);
             true
         } else {
             false // Last pane in last tab
@@ -280,7 +460,7 @@ impl TabManager {
         let pane_id = self.next_pane_id();
         let tab = Tab::new(pane_id, terminal, rect);
         self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        self.select_tab(self.tabs.len() - 1);
         pane_id
     }
 
@@ -289,29 +469,77 @@ impl TabManager {
         if self.tabs.len() <= 1 {
             return false;
         }
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        self.remove_tab(self.active_tab);
+        true
+    }
+
+    /// A service console must never combine histories across login users.
+    fn notification_visible(active: &Terminal, pane: &Terminal, service: bool) -> bool {
+        !service || std::ptr::eq(active, pane)
+            || active.logged_in_uid().is_some_and(|uid| pane.logged_in_uid() == Some(uid))
+    }
+
+    pub fn notification_rows(&self, service: bool) -> Vec<(PaneId, &crate::terminal::Notification)> {
+        let mut rows = Vec::new();
+        for pane in self.tabs.iter().flat_map(|tab| tab.panes.values()) {
+            if !pane.terminal.notifications.is_empty()
+                && Self::notification_visible(self.active_terminal(), &pane.terminal, service)
+            {
+                rows.extend(pane.terminal.notifications.iter().map(|n| (pane.id, n)));
+            }
         }
+        rows.sort_by_key(|(_, n)| std::cmp::Reverse(n.timestamp));
+        rows
+    }
+
+    pub fn clear_notifications(&mut self, service: bool) {
+        let active_tab = self.active_tab;
+        let active_pane = self.active_tab().active_pane;
+        let active_uid = self.active_terminal().logged_in_uid();
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in tab.panes.values_mut() {
+                let visible = !service
+                    || (tab_idx == active_tab && pane.id == active_pane)
+                    || active_uid.is_some_and(|uid| pane.terminal.logged_in_uid() == Some(uid));
+                if visible {
+                    pane.terminal.notifications.clear();
+                    pane.terminal.last_notification_seq = pane.terminal.notification_seq;
+                }
+            }
+        }
+    }
+
+    /// Resolve the displayed notification again in case the pane closed,
+    /// its history expired, or its login changed while the panel was open.
+    pub fn visit_notification(&mut self, key: (PaneId, std::time::Instant), service: bool,
+                              available: PaneRect) -> bool {
+        let (id, timestamp) = key;
+        let Some(index) = self.tabs.iter().position(|tab| tab.panes.get(&id).is_some_and(|p| {
+            Self::notification_visible(self.active_terminal(), &p.terminal, service)
+                && p.terminal.notifications.iter().any(|n| n.timestamp == timestamp)
+        })) else { return false };
+        self.select_tab(index);
+        let tab = self.active_tab_mut();
+        tab.focus(id);
+        if tab.zoomed_pane.is_some() { tab.zoomed_pane = Some(id); }
+        tab.relayout(available);
+        for pane in tab.panes.values_mut() { pane.terminal.mark_all_dirty(); }
         true
     }
 
     /// Switch to next tab
-    pub fn next_tab(&mut self) {
-        if !self.tabs.is_empty() {
-            self.active_tab = (self.active_tab + 1) % self.tabs.len();
-        }
+    pub fn next_tab(&mut self, wrap: bool) -> bool {
+        let next = self.active_tab + 1;
+        self.select_tab(if wrap && next == self.tabs.len() { 0 } else { next })
     }
 
     /// Switch to previous tab
-    pub fn prev_tab(&mut self) {
-        if !self.tabs.is_empty() {
-            self.active_tab = if self.active_tab == 0 {
-                self.tabs.len() - 1
-            } else {
-                self.active_tab - 1
-            };
-        }
+    pub fn prev_tab(&mut self, wrap: bool) -> bool {
+        self.select_tab(if wrap && self.active_tab == 0 {
+            self.tabs.len().saturating_sub(1)
+        } else {
+            self.active_tab.saturating_sub(1)
+        })
     }
 
     /// A completed synchronized frame must survive until it is submitted, even
@@ -322,8 +550,17 @@ impl TabManager {
             && pane.terminal.grid.frame_complete
     }
 
+    pub fn update_visibility(&mut self, displayed: bool) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            for (&id, pane) in &mut tab.panes {
+                pane.terminal.set_visible(displayed && index == self.active_tab
+                    && tab.zoomed_pane.is_none_or(|zoom| zoom == id));
+            }
+        }
+    }
+
     /// Read the focused PTY first, then rotate through peers within the frame budget.
-    pub fn process_all_pty(&mut self, preserve_frames: bool) -> (bool, bool) {
+    pub fn process_all_pty(&mut self, preserve_frames: bool, baseline: u32) -> (bool, bool) {
         use std::time::{Duration, Instant};
         const QUANTUM: usize = 4096;
         // Return to the input loop between long PTY bursts, even with
@@ -358,6 +595,7 @@ impl TabManager {
             if visible && preserve_frames && pane.terminal.grid.frame_complete {
                 return true;
             }
+            pane.terminal.grid.cell_baseline = baseline;
             pane.terminal.grid.output_changed = false;
             // Large images arrive as hundreds of short chunks. Keep draining
             // until the deadline, checking for synchronized updates after
@@ -399,6 +637,9 @@ impl TabManager {
                     break;
                 }
             }
+            if total > 0 && pane.id == focused {
+                crate::latency::focused_bytes(total);
+            }
             pane.terminal.grid.output_changed
         };
         let pane = self.tabs[active_tab].active_pane_mut();
@@ -430,8 +671,8 @@ impl TabManager {
     }
 
     /// Reap every child while preserving the current tab and pane when possible.
-    pub fn reap_finished(&mut self, available: PaneRect) -> bool {
-        let mut changed = false;
+    pub fn reap_finished(&mut self, available: PaneRect) -> ReapResult {
+        let mut result = ReapResult::default();
         for index in (0..self.tabs.len()).rev() {
             let tab = &mut self.tabs[index];
             let dead: Vec<_> = tab
@@ -443,19 +684,17 @@ impl TabManager {
             if dead.is_empty() {
                 continue;
             }
-            changed = true;
+            result.changed = true;
+            result.failed |= dead.iter().any(|id| tab.panes[id].terminal.child_failed());
             if dead.len() == tab.panes.len() {
-                self.tabs.remove(index);
-                if index < self.active_tab || self.active_tab >= self.tabs.len() {
-                    self.active_tab = self.active_tab.saturating_sub(1);
-                }
+                self.remove_tab(index);
             } else {
                 for id in dead {
                     tab.close_pane(id, available);
                 }
             }
         }
-        changed
+        result
     }
 
     /// Number of tabs
@@ -499,15 +738,414 @@ impl TabManager {
     }
 
     fn resize_tab_terminals(tab: &mut Tab, cell_w: f32, cell_h: f32) {
-        let pane_ids: Vec<PaneId> = tab.panes.keys().copied().collect();
-        for pid in pane_ids {
-            if let Some(pane) = tab.panes.get_mut(&pid) {
-                let cols = (pane.rect.width / cell_w).floor() as usize;
-                let rows = (pane.rect.height / cell_h).floor() as usize;
-                let cols = cols.max(1);
-                let rows = rows.max(1);
-                pane.terminal.resize_with_cells(cols, rows, cell_w as u32, cell_h as u32);
-            }
+        for pane in tab.panes.values_mut() {
+            let cols = (pane.rect.width / cell_w).floor() as usize;
+            let rows = (pane.rect.height / cell_h).floor() as usize;
+            pane.terminal.resize_with_cells(cols.max(1), rows.max(1), cell_w as u32, cell_h as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    fn terminal() -> Terminal {
+        Terminal::new(40, 12).unwrap()
+    }
+
+    #[test]
+    fn previous_pane_tracks_live_ids_across_swap_zoom_and_close() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_last_pane(area));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        tab.focus(PaneId(0));
+        assert!(tab.swap_active(NavDirection::Right, area));
+        assert!(tab.toggle_zoom());
+        for id in [PaneId(2), PaneId(0)] {
+            assert!(tab.toggle_last_pane(area));
+            assert_eq!(tab.active_pane, id);
+            assert_eq!(tab.zoomed_pane, Some(id));
+            assert_eq!(tab.active_pane().rect, area);
+        }
+        tab.close_pane(PaneId(2), area).unwrap();
+        assert!(tab.toggle_last_pane(area));
+        assert_eq!(tab.active_pane, PaneId(1));
+    }
+
+    #[test]
+    fn unchanged_pane_commands_report_no_layout_change() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_zoom());
+        assert!(!tab.navigate(NavDirection::Right, area));
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        assert!(tab.toggle_zoom());
+        assert!(!tab.navigate(NavDirection::Right, area));
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert!(tab.toggle_zoom());
+        assert!(tab.resize_active(1., Direction::Horizontal, area, 10., 20.));
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+    }
+
+    #[test]
+    fn retained_tiles_and_dividers_follow_only_committed_layouts() {
+        let area = PaneRect::new(0., 0., 809., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        assert_eq!(tab.layout.dividers[0].x, 404.);
+        assert!(!tab.resize_active(0.1, Direction::Horizontal, area, 390., 20.));
+        assert_eq!(tab.layout.dividers[0].x, 404.);
+        assert!(tab.resize_active(0.1, Direction::Horizontal, area, 10., 20.));
+        assert_eq!(tab.layout.dividers[0].x, 484.);
+        tab.toggle_zoom();
+        tab.relayout(area);
+        let preview = tab.split_rect(Direction::Horizontal, 10., 20.).unwrap();
+        tab.split(PaneId(2), terminal(), Direction::Horizontal, area);
+        assert_eq!(tab.active_pane().rect, preview);
+        assert_eq!(tab.layout.dividers.len(), 2);
+        tab.close_active_pane(area);
+        tab.close_active_pane(area);
+        assert!(tab.layout.dividers.is_empty());
+        assert_eq!(tab.layout.tiles, [(PaneId(0), area)]);
+    }
+
+    #[test]
+    fn orientation_round_trip_preserves_nested_ratio_focus_and_minimum_cells() {
+        let area = PaneRect::new(0., 0., 809., 609.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.toggle_split_orientation(area, 10., 20.));
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.resize_active(0.1, Direction::Vertical, area, 10., 20.));
+        let before = tab.layout.tiles.clone();
+        assert!(!tab.toggle_split_orientation(area, 200., 20.));
+        assert_eq!(tab.layout.tiles, before);
+        assert!(tab.toggle_split_orientation(area, 10., 20.));
+        assert_eq!(tab.layout.tiles[0], before[0]);
+        assert_eq!(tab.layout.tile(PaneId(1)).unwrap().width, 235.);
+        assert_eq!(tab.active_pane, PaneId(2));
+        assert!(tab.toggle_split_orientation(area, 10., 20.));
+        assert_eq!(tab.layout.tiles, before);
+        assert!(tab.toggle_zoom());
+        assert!(!tab.toggle_split_orientation(area, 10., 20.));
+    }
+
+    #[test]
+    fn divider_drag_tracks_the_grabbed_gap_not_the_focused_pane() {
+        let area = PaneRect::new(10., 20., 809., 609.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        tab.focus(PaneId(0));
+        assert!(tab.grab_divider(409., 300., 10., 20.).is_none());
+        assert!(tab.grab_divider(419., 300., 10., 20.).is_none());
+        assert!(tab.grab_divider(200., 324., 10., 20.).is_none());
+        let mut click = tab.grab_divider(410., 50., 10., 20.).unwrap();
+        assert!(!click.motion(412., 80.));
+        assert!(!tab.resize_divider(click, area, 10., 20.));
+        let mut drag = tab.grab_divider(450., 327., 10., 20.).unwrap();
+        assert!(!drag.motion(800., 327.));
+        assert!(drag.motion(200., 427.));
+        assert_eq!(drag.guide(), PaneRect::new(419., 423., 400., 3.));
+        assert_eq!(tab.layout.dividers[1].y, 324.);
+        assert!(tab.resize_divider(drag, area, 10., 20.));
+        assert_eq!(tab.layout.dividers[1].y, 424.);
+        assert_eq!(tab.active_pane, PaneId(0));
+        assert_eq!(tab.active_pane().rect.width, 400.);
+    }
+
+    #[test]
+    fn divider_drag_respects_nested_cells_and_rejects_stale_geometry() {
+        let area = PaneRect::new(0., 0., 309., 300.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Horizontal, area);
+        let mut drag = tab.grab_divider(154., 100., 20., 16.).unwrap();
+        assert!(drag.motion(900., 100.));
+        assert!(tab.resize_divider(drag, area, 20., 16.));
+        assert_eq!(tab.layout.tile(PaneId(1)).unwrap().width, 20.);
+        assert_eq!(tab.layout.tile(PaneId(2)).unwrap().width, 20.);
+        let mut drag = tab.grab_divider(255., 100., 20., 16.).unwrap();
+        assert!(drag.motion(154., 100.));
+        tab.relayout(PaneRect::new(0., 0., 409., 300.));
+        assert!(!tab.resize_divider(drag, area, 20., 16.));
+        assert!(tab.toggle_zoom());
+        assert!(tab.grab_divider(tab.layout.dividers[0].x, 100., 20., 16.).is_none());
+    }
+
+    #[test]
+    fn zoomed_resize_cannot_move_an_invisible_divider() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        let before = tab.active_pane().rect;
+        tab.toggle_zoom();
+        tab.relayout(area);
+        assert!(!tab.resize_active(0.05, Direction::Horizontal, area, 10., 20.));
+        tab.toggle_zoom();
+        tab.relayout(area);
+        assert_eq!(tab.active_pane().rect, before);
+    }
+
+    #[test]
+    fn spanning_pane_has_no_diagonal_neighbor_at_screen_edges() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert_eq!(tab.active_pane, PaneId(0));
+        assert!(!tab.navigate(NavDirection::Up, area));
+        assert!(!tab.swap_active(NavDirection::Down, area));
+        assert_eq!(tab.active_pane().rect.height, area.height);
+    }
+
+    #[test]
+    fn returning_across_an_even_split_recalls_the_last_side() {
+        // Include a single pixel of rounding in an otherwise even split.
+        for height in [600., 601.] {
+            let area = PaneRect::new(0., 0., 1000., height);
+            let mut tab = Tab::new(PaneId(0), terminal(), area);
+            tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+            tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+            assert!(tab.navigate(NavDirection::Left, area));
+            assert!(tab.navigate(NavDirection::Right, area));
+            assert_eq!(tab.active_pane, PaneId(2));
+            assert!(tab.navigate(NavDirection::Up, area));
+            assert!(tab.navigate(NavDirection::Left, area));
+            tab.toggle_zoom();
+            tab.relayout(area);
+            assert!(tab.navigate(NavDirection::Right, area));
+            assert_eq!(tab.zoomed_pane, Some(PaneId(1)));
+        }
+    }
+
+    #[test]
+    fn longer_edge_still_wins_over_recent_focus() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.resize_active(0.1, Direction::Vertical, area, 10., 20.));
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert!(tab.navigate(NavDirection::Right, area));
+        assert_eq!(tab.active_pane, PaneId(1));
+    }
+
+    #[test]
+    fn close_returns_to_the_last_focused_pane_in_the_surviving_split() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.navigate(NavDirection::Left, area));
+        assert_eq!(tab.close_active_pane(area), Some(PaneId(2)));
+        assert_eq!(tab.active_pane, PaneId(2));
+        tab.close_pane(PaneId(1), area);
+        assert_eq!(tab.active_pane, PaneId(2));
+    }
+
+    #[test]
+    fn close_prefers_a_local_sibling_even_after_a_swap_and_zoom() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        assert!(tab.swap_active(NavDirection::Up, area));
+        tab.focus(PaneId(0));
+        tab.focus(PaneId(2));
+        tab.toggle_zoom();
+        assert_eq!(tab.close_active_pane(area), Some(PaneId(1)));
+        assert_eq!(tab.active_pane, PaneId(1));
+        assert!(tab.zoomed_pane.is_none());
+    }
+
+    #[test]
+    fn exchange_keeps_focus_and_nested_split_geometry() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Vertical, area);
+        let original = tab.panes[&PaneId(0)].rect;
+        let moved = tab.active_pane().rect;
+        tab.active_pane_mut().terminal.process_output(b"work");
+        assert!(!tab.swap_active(NavDirection::Down, area));
+        assert!(tab.swap_active(NavDirection::Left, area));
+        assert_eq!(tab.active_pane, PaneId(2));
+        assert_eq!(tab.active_pane().rect, original);
+        assert_eq!(tab.panes[&PaneId(0)].rect, moved);
+        assert_eq!(tab.active_pane().terminal.grid.cell(0, 0).grapheme, "w");
+        tab.toggle_zoom();
+        assert!(!tab.swap_active(NavDirection::Right, area));
+    }
+
+    #[test]
+    fn joining_service_tabs_requires_the_same_known_login_in_all_panes() {
+        assert!(!same_login(None, [None].into_iter()));
+        assert!(!same_login(Some(1000), [Some(1000), None].into_iter()));
+        assert!(!same_login(Some(1000), [Some(1001), Some(1000)].into_iter()));
+        assert!(same_login(Some(1000), [Some(1000), Some(1000)].into_iter()));
+    }
+
+    #[test]
+    fn moving_a_live_pane_preserves_its_grid_and_neighbors() {
+        let area = PaneRect::new(0., 0., 809., 609.);
+        let mut tabs = TabManager::new(terminal(), area);
+        assert!(!tabs.detach_pane(area, 10., 20.));
+        let other = tabs.new_tab(terminal(), area);
+        tabs.select_tab(0);
+        let id = tabs.split(Direction::Horizontal, terminal(), area);
+        tabs.active_terminal_mut().process_output(b"work");
+        assert!(tabs.active_tab_mut().toggle_zoom());
+        assert!(tabs.detach_pane(area, 10., 20.));
+        assert_eq!(tabs.active_tab, 1);
+        assert_eq!(tabs.active_pane_id(), id);
+        assert_eq!(tabs.tabs[2].active_pane, other);
+        assert!(tabs.toggle_last_tab());
+        assert!(!tabs.is_zoomed());
+        assert!(tabs.toggle_last_tab());
+        assert!(!tabs.join_tab(Direction::Horizontal, area, 500., 20., false));
+        assert_eq!(tabs.tab_count(), 3);
+        assert_eq!(tabs.active_pane_id(), id);
+        assert!(tabs.join_tab(Direction::Horizontal, area, 10., 20., false));
+        assert_eq!(tabs.active_pane_id(), id);
+        assert_eq!(tabs.active_terminal().grid.cell(0, 0).grapheme, "w");
+        assert_eq!(tabs.tabs[1].active_pane, other);
+        assert!(!tabs.toggle_last_tab());
+        assert!(tabs.active_tab_mut().toggle_last_pane(area));
+        assert_eq!(tabs.active_pane_id(), PaneId(0));
+    }
+
+    #[test]
+    fn reordering_preserves_neighbors_zoom_and_focus_history() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let first = tabs.active_pane_id();
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        let split = tabs.split(Direction::Vertical, terminal(), area);
+        assert!(tabs.active_tab_mut().toggle_zoom());
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.move_active_tab(3));
+        assert!(!tabs.move_active_tab(2));
+        assert!(tabs.move_active_tab(0));
+        assert_eq!(tabs.active_pane_id(), split);
+        assert!(tabs.is_zoomed());
+        assert!(tabs.active_tab().panes.contains_key(&third));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        assert_eq!(tabs.tabs[1].active_pane, first);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), second);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), split);
+        assert!(tabs.close_active_tab());
+        assert_eq!(tabs.active_pane_id(), second);
+    }
+
+    #[test]
+    fn last_tab_tracks_selection_and_removal_without_retargeting() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.toggle_last_tab());
+        assert!(!tabs.prev_tab(true) && !tabs.next_tab(true) && !tabs.select_tab(0));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        tabs.remove_tab(0);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), second);
+        tabs.select_tab(tabs.active_tab);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), third);
+        tabs.remove_tab(0);
+        assert!(!tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), third);
+    }
+
+    #[test]
+    fn tab_repeat_stops_without_changing_focus_or_damage_at_the_edge() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        tabs.active_terminal_mut().grid.clear_dirty();
+        assert!(!tabs.next_tab(false));
+        assert!(!tabs.active_terminal().grid.has_dirty_rows());
+        assert!(tabs.next_tab(true));
+        assert_eq!(tabs.active_tab, 0);
+        assert!(!tabs.prev_tab(false));
+        assert!(tabs.prev_tab(true));
+        assert_eq!(tabs.active_tab, 2);
+        assert!(tabs.prev_tab(false));
+        assert_eq!(tabs.active_tab, 1);
+        assert!(tabs.next_tab(false));
+    }
+
+    #[test]
+    fn close_follows_surviving_tab_history_but_toggle_never_substitutes() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let second = tabs.new_tab(terminal(), area);
+        let third = tabs.new_tab(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        assert!(tabs.select_tab(0));
+        tabs.remove_tab(3);
+        assert!(!tabs.toggle_last_tab());
+        assert!(tabs.close_active_tab());
+        assert_eq!(tabs.active_pane_id(), third);
+        assert!(tabs.close_active_pane(area));
+        assert_eq!(tabs.active_pane_id(), second);
+        tabs.remove_tab(0);
+        let first = tabs.new_tab(terminal(), area);
+        assert!(!tabs.toggle_last_tab());
+        tabs.new_tab(terminal(), area);
+        assert!(tabs.toggle_last_tab());
+        assert_eq!(tabs.active_pane_id(), first);
+    }
+
+    #[test]
+    fn visibility_follows_tab_zoom_and_vt_ownership() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        let id = tabs.next_pane_id();
+        tabs.active_tab_mut().split(id, terminal(), Direction::Horizontal, area);
+        let visible = |tabs: &TabManager, id| {
+            tabs.tabs[0].panes[&id].terminal.grid.visibility_report() == b"\x1b[?999;1n"
+        };
+        tabs.update_visibility(true);
+        assert!(visible(&tabs, PaneId(0)) && visible(&tabs, id));
+        tabs.active_tab_mut().toggle_zoom();
+        tabs.update_visibility(true);
+        assert!(!visible(&tabs, PaneId(0)) && visible(&tabs, id));
+        tabs.new_tab(terminal(), area);
+        tabs.update_visibility(true);
+        assert!(!visible(&tabs, id));
+        tabs.update_visibility(false);
+        assert_eq!(tabs.active_terminal_mut().grid.visibility_report(), b"\x1b[?999;2n");
+    }
+
+    #[test]
+    fn notification_target_survives_tab_switch_and_zoom_but_not_close() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.active_terminal_mut().process_output(b"\x1b]9;build complete\x07");
+        let id = tabs.next_pane_id();
+        tabs.active_tab_mut().split(id, terminal(), Direction::Horizontal, area);
+        tabs.active_tab_mut().toggle_zoom();
+        tabs.new_tab(terminal(), area);
+        let rows = tabs.notification_rows(false);
+        let target = (rows[0].0, rows[0].1.timestamp);
+        assert!(tabs.visit_notification(target, false, area));
+        assert_eq!(tabs.active_tab, 0);
+        assert_eq!(tabs.active_tab().zoomed_pane, Some(PaneId(0)));
+        assert_eq!(tabs.active_tab().active_pane().rect, area);
+        assert!(tabs.close_active_tab());
+        assert!(!tabs.visit_notification(target, false, area));
+        assert!(tabs.notification_rows(false).is_empty());
     }
 }

@@ -42,6 +42,93 @@ BCON_CONFIG="$HOME/test.toml" bcon
 
 If bcon can load that file, it uses only that file. To try the built-in defaults alone, run `BCON_CONFIG=/dev/null bcon`.
 
+## Check settings and shortcuts
+
+```bash
+bcon --check-config
+bcon --list-keybinds
+BCON_CONFIG="$HOME/test.toml" bcon --check-config
+```
+
+Both commands read the settings for the current invocation without opening a console. Use `BCON_CONFIG=/etc/bcon/config.toml` to check the system file alone. The list includes inherited shortcuts and shows `[]` for unbound actions.
+
+Invalid TOML, type errors, unknown fields, unsupported key names and invalid display rotation or resolution formats cause a nonzero exit. The check does not probe connected monitors. Duplicate shortcuts and conflicts with VT switching (`Ctrl+Alt+F1` through `F12`, including Shift) produce warnings on stderr and allow the configuration to load. Some shortcuts apply only in certain modes.
+
+bcon compares its own bindings at startup, on reload and in both commands. It recognizes aliases and modifier order. It does not read Emacs, Vim or tmux settings. The Vim and Emacs presets configure bcon itself.
+
+When a watched file changes, a brief notice reports success, warnings or failure. On error bcon keeps the previous settings. Run `bcon --check-config` with the same configuration for details. Shortcuts update immediately on a successful reload. Display profile changes require a restart.
+
+## Copy recent or historical command output
+
+Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
+
+Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left, Right or the scroll wheel to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched. Plain text links support HTTP, HTTPS, FTP, FTPS, SFTP and file schemes in any letter case. Copying preserves the original spelling.
+
+Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it.
+
+Clicks on scrollback stay local. When part of the live screen is visible, mouse reports on those rows use the application’s coordinates. Wheel and trackpad scrolling stay local until you return to the bottom.
+
+The shell must emit OSC 133 C before output and D at completion. The action copies text between these marks from the current pane, joining soft wraps and preserving line breaks. The clipboard stays unchanged for an empty or incomplete range, on the alternate screen, or if the start has left scrollback. The action reads the retained cells, so later edits within the range can change what gets copied. At the bottom of the terminal, the last output remains available until the next command starts.
+
+In scrollback, put a command's prompt at the top of the view and use the same binding. This also requires OSC 133 A at the start of each prompt. Each pane tracks up to 256 completed ranges and remaps them when lines reflow. If no retained range matches the top row, the clipboard stays unchanged.
+
+## Mark a line in scrollback
+
+Run this command on the primary screen to mark the current line. Use it before printing a long log to find its beginning later.
+
+```sh
+printf '\033]1337;SetMark\007'
+```
+
+Once the line enters scrollback, use `previous_prompt` and `next_prompt` to visit both marks and OSC 133 prompts. Both actions are unbound by default. Marks leave the command output copy range unchanged and expire with their rows.
+
+## Paste and scroll behavior
+
+This example changes all three defaults. Edit existing entries in place or add missing settings to the corresponding sections.
+
+```toml
+[terminal]
+confirm_multiline_paste = true
+scroll_on_input = false
+
+[mouse]
+paste_on_middle_click = false
+```
+
+- Ordinary and bracketed paste replace control characters with spaces, except tabs and line breaks. Ordinary paste converts LF and CRLF to Enter. Bracketed paste preserves line endings.
+- `confirm_multiline_paste` defaults to `false`. When enabled, any CR or LF in ordinary paste, even a trailing newline, prompts for confirmation. Repeat the same paste in the same pane within five seconds to send it, or press Esc to cancel. Search and applications already using bracketed paste skip this check. Changes to the clipboard, foreground process group or bracketed paste mode during confirmation require a fresh confirmation.
+- `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application. Applications can suspend input following with `CSI ? 1011 l` and restore the configured behavior with `CSI ? 1011 h`. Output preserves the view by default. Use `CSI ? 1010 l` to follow screen edits and `CSI ? 1010 h` to restore the default. Search, copy mode and active selections suppress output following.
+- `paste_on_middle_click` defaults to `true`. Disabling it preserves mouse reporting to applications.
+
+These actions are unbound in every preset. Set the desired actions in `[keybinds]` and check for conflicts with `bcon --check-config`.
+
+| Example | Action |
+|---|---|
+| `copy_path = "ctrl+shift+b"` | Copy the shell working directory. When unavailable, use the OSC 7 (file URL, kitty-shell-cwd URL or literal absolute path), OSC 9;9 or OSC 1337 CurrentDir report. Applications supply these reports, so bcon never uses them to launch a shell. |
+| `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
+| `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
+| `toggle_last_pane = "ctrl+shift+r"` | Return to the most recently focused surviving pane in this tab. Press again to switch back. Zoom follows focus. With one pane, the application receives the key. |
+| `move_tab_left = "ctrl+alt+pageup"` | Move the active tab one position left. |
+| `move_tab_right = "ctrl+alt+pagedown"` | Move the active tab one position right. Neither move wraps at the edge. |
+| `toggle_split_orientation = "ctrl+alt+o"` | Switch the nearest split around the focused pane between side by side and stacked, keeping its ratio. Does nothing while zoomed. |
+| `detach_pane = "ctrl+alt+t"` | Move the focused pane of a split into a new tab immediately to the right. The running process and scrollback follow the pane. |
+| `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
+| `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
+
+## Keyboard layout
+
+If XKB cannot compile the configured layout, bcon logs a warning and retries with the system XKB settings from `/etc/default/keyboard` or `/etc/vconsole.conf`. This retry drops all four bcon overrides (model, layout, variant and options). Check the service journal for the selected layout before entering a password if keys produce unexpected characters.
+
+## Keyboard reports to applications
+
+Applications select application keypad mode with `ESC =` or `CSI ? 66 h` and leave it with `ESC >` or `CSI ? 66 l`. It applies to unmodified legacy keypad input with Num Lock off. Dedicated arrows and enhanced Kitty reports retain their usual encoding.
+
+Applications can suppress key repeat in their terminal with `CSI ? 8 l` and allow it again with `CSI ? 8 h`. This respects a repeat rate of zero. Use `CSI ? 1037 h` to send DEL (`0x7f`) for plain Delete and `CSI ? 1037 l` to restore the default `CSI 3 ~`. Modified Delete and enhanced Kitty key reports keep their usual encoding.
+
+Applications can request BS (0x08) for Backspace with `CSI ? 67 h` and restore the default DEL (0x7f) with `CSI ? 67 l`. They can query the current modifyOtherKeys level with `CSI ? 4 m` and replay the reply to restore it.
+
+Applications can request alternate keys with flag 4 of the Kitty Keyboard Protocol. For keys already reported as CSI u, bcon can include the shifted symbol and the corresponding physical US-layout key. This requires no shortcut configuration. Flag 4 alone keeps ordinary text input unchanged.
+
 ## Japanese input
 
 [Set up Fcitx5](installation.md#japanese-input) and set `ime = true` under `[terminal]`. The `jp` preset already enables it.
@@ -59,9 +146,11 @@ size = 16.0                          # Font size in px (default: 16.0)
 render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
-# Optional OSC 133 prompt navigation, unbound by default
+# Optional OSC 133 prompt and SetMark navigation, unbound by default
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
+# copy_last_output = "ctrl+shift+o"
+# copy_url = "ctrl+shift+g"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 screenshot = ["printscreen", "ctrl+shift+s"]
@@ -75,11 +164,15 @@ scrollback_lines = 10000
 
 [keyboard]
 repeat_delay = 400           # Key repeat delay (ms)
-repeat_rate = 30             # Key repeat rate (ms)
+repeat_rate = 30             # Repeat interval in ms, 0 disables repeat
 xkb_layout = "us"            # XKB keyboard layout
 xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 
 [mouse]
+word_delimiters = ""
+select_quoted = false
+hide_when_typing = false
+hide_after_ms = 0           # Idle pointer timeout in ms. Zero disables it.
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)
 
@@ -94,7 +187,7 @@ device = "auto"              # "auto" probes each GPU and selects one with a con
                              # or explicit path: "/dev/dri/card1"
 
 [notifications]
-enabled = true               # Enable OSC 9/99 notifications (default: true)
+enabled = true               # Enable OSC 9/99/777 notifications (default: true)
 
 [paths]
 screenshot_dir = "~/Pictures"
@@ -110,6 +203,8 @@ Clipboard and image transfers normally need no configuration. To change what app
 Screenshots are saved with mode 0600. In a root service, all open panes and visible notifications must belong to the same non-root login account. The writer runs as that user and resolves `~` to their home. The destination directory must already exist.
 
 ## Display settings
+
+bcon skips DRM outputs marked `non-desktop`, such as VR headsets, when selecting a monitor.
 
 Settings in `[display]` apply to all monitors. To customize one screen, find its monitor ID with `bcon --list-modes`. See [per-monitor examples and priority](display-selection.md).
 

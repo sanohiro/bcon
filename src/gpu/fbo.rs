@@ -67,6 +67,12 @@ struct Blitter {
 /// whole pixels, on a physical framebuffer of `width` x `height`.
 pub fn scissor_logical(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
                        rotation: u32, width: u32, height: u32) {
+    unsafe { gl.enable(glow::SCISSOR_TEST); }
+    set_scissor(gl, (x, y, w, h), rotation, width, height);
+}
+
+fn set_scissor(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
+               rotation: u32, width: u32, height: u32) {
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (x1, y1) = ((x+w).ceil() as i32, (y+h).ceil() as i32);
     let (w, h) = (x1-x0, y1-y0);
@@ -78,7 +84,6 @@ pub fn scissor_logical(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
         _ => (x0, fh - y1, w, h),
     };
     unsafe {
-        gl.enable(glow::SCISSOR_TEST);
         gl.scissor(sx, sy, sw, sh);
     }
 }
@@ -90,7 +95,13 @@ impl Fbo {
     }
 
     pub fn spare(&self, gl: &glow::Context) -> Result<Self> {
-        Self::allocate(gl, self.width, self.height, Some(Rc::clone(&self.blit)))
+        self.with_size(gl, self.width, self.height)
+    }
+
+    /// A new attachment in the same context can share the blit program
+    /// and vertex array even when the physical output dimensions change.
+    pub fn with_size(&self, gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
+        Self::allocate(gl, width, height, Some(Rc::clone(&self.blit)))
     }
 
     fn allocate(gl: &glow::Context, width: u32, height: u32, shared: Option<Rc<Blitter>>) -> Result<Self> {
@@ -196,13 +207,20 @@ impl Fbo {
         }
     }
 
-    /// Clear a logical pane rectangle in physical framebuffer coordinates.
-    pub fn clear_region(&self, gl: &glow::Context, x: f32, y: f32, w: f32, h: f32,
-                        rotation: u32, color: (f32, f32, f32)) {
-        scissor_logical(gl, (x, y, w, h), rotation, self.width, self.height);
+    /// Clear disjoint logical regions of the bound pane without toggling
+    /// the scissor or setting the same clear color between bands.
+    pub fn clear_regions(&self, gl: &glow::Context, regions: impl IntoIterator<Item = (f32, f32, f32, f32)>,
+                         rotation: u32, color: (f32, f32, f32)) {
+        let mut regions = regions.into_iter();
+        let Some(first) = regions.next() else { return };
+        // SAFETY: the caller owns the current GL context and bound target.
         unsafe {
+            gl.enable(glow::SCISSOR_TEST);
             gl.clear_color(color.0, color.1, color.2, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            for rect in std::iter::once(first).chain(regions) {
+                set_scissor(gl, rect, rotation, self.width, self.height);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             gl.disable(glow::SCISSOR_TEST);
         }
     }
@@ -228,7 +246,7 @@ impl Fbo {
 
     /// Blit FBO to screen (default framebuffer)
     pub fn blit_to_screen(&self, gl: &glow::Context, screen_width: u32, screen_height: u32,
-                          bands: Option<(u64, f32, f32)>) {
+                          bands: Option<(BlitDamage, f32, f32)>) {
         unsafe {
             // Bind default framebuffer
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -247,8 +265,14 @@ impl Fbo {
 
             // Draw full screen quad
             gl.bind_vertex_array(Some(self.blit.blit_vao));
-            if let Some((mut rows, margin, step)) = bands {
+            if let Some((BlitDamage { mut rows, pointer }, margin, step)) = bands {
                 gl.enable(glow::SCISSOR_TEST);
+                // Restore the software pointer left in this particular back
+                // buffer, including any part in the margins outside the grid.
+                if let Some([x, y, w, h]) = pointer {
+                    gl.scissor(x, screen_height as i32 - y - h, w, h);
+                    gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
+                }
                 while rows != 0 {
                     let start = rows.trailing_zeros();
                     let end = start + (rows >> start).trailing_ones();
@@ -303,7 +327,6 @@ impl Fbo {
     }
 
     /// Get FBO size
-    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -321,36 +344,48 @@ impl Fbo {
     }
 }
 
-/// Up to 64 groups of rows, tracked across four successful EGL swaps.
-/// Include the cursor from the last use of the buffer even if no cells
-/// changed. An unknown age or incomplete history requires a full copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlitDamage {
+    pub rows: u64,
+    pub pointer: Option<[i32; 4]>,
+}
+
+/// Up to 64 groups of rows across four successful EGL swaps. Include
+/// changed rows since the buffer was used, but only its own old overlays.
 #[derive(Default)]
-pub struct BlitHistory([u64; 4]);
+pub struct BlitHistory([Option<(BlitDamage, u64)>; 4]);
 
 impl BlitHistory {
-    pub fn record(&mut self, age: usize, rows: u64) -> Option<u64> {
+    pub fn record(&mut self, age: usize, dirty: u64, cursor: u64, pointer: Option<[i32; 4]>) -> Option<BlitDamage> {
         let history = self.0;
         self.0.rotate_right(1);
-        self.0[0] = rows;
-        let prior = history.get(..age)?;
-        if prior.is_empty() || prior.contains(&0) { return None; }
-        let mask = prior.iter().fold(rows, |acc, old| acc | old);
+        self.0[0] = Some((BlitDamage { rows: cursor, pointer }, dirty));
+        let (old, newer) = history.get(..age)?.split_last()?;
+        let old = old.as_ref()?.0;
+        let mut mask = dirty | cursor | old.rows;
+        for frame in newer {
+            mask |= frame.as_ref()?.1;
+        }
         // Join runs separated by one or two rows (glyph overhang).
         let expanded = mask | (mask << 1) | (mask >> 1);
         let merged = mask | (expanded & (expanded << 1) & (expanded >> 1));
         let runs = (merged & !(merged << 1)).count_ones();
-        (runs <= 4).then_some(merged)
+        (runs <= 4).then_some(BlitDamage { rows: merged, pointer: old.pointer })
     }
 }
 
 #[test]
 fn blit_history_includes_old_cursors_and_ignores_unknown_buffers() {
     let mut history = BlitHistory::default();
-    assert_eq!(history.record(0, 1), None);
-    assert_eq!(history.record(2, 1 << 63), None);
-    assert_eq!(history.record(2, 2), Some((1 << 63) | 3));
-    assert_eq!(history.record(1, 16), Some(30));
-    assert_eq!(history.record(4, 4), Some((1 << 63) | 31));
-    assert_eq!(history.record(5, 1), None);
-    assert_eq!(history.record(1, 0x111111), None);
+    let edge = Some([-4, -3, 12, 14]);
+    assert_eq!(history.record(0, 1, 2, edge), None);
+    assert_eq!(history.record(2, 1 << 63, 1 << 48, Some([20, 30, 8, 9])), None);
+    // Row 0 was already painted in this buffer. The intervening pointer
+    // and text cursor were drawn in a different buffer.
+    assert_eq!(history.record(2, 4, 8, None),
+        Some(BlitDamage { rows: (1 << 63) | 14, pointer: edge }));
+    assert_eq!(history.record(1, 0, 64, None).unwrap().rows, 120);
+    assert_eq!(history.record(4, 0, 8, None).unwrap().pointer, edge);
+    assert_eq!(history.record(5, 0, 1, None), None);
+    assert_eq!(history.record(1, 0x111111, 1, None), None);
 }

@@ -1,6 +1,8 @@
 //! Keep filesystem latency off the display thread. Only the submitting pane
 //! pauses its parser, preserving the order of placement and cursor commands.
 use super::{kitty, session_image::SessionImageOpener, KittyPlacement, Terminal};
+use crate::utils::background::Background;
+use std::sync::mpsc::TryRecvError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ pub(super) struct Command {
 
 pub(super) struct Job {
     command: Command,
-    worker: std::thread::JoinHandle<Output>,
+    worker: Background<Output>,
     deadline: Instant,
 }
 
@@ -38,6 +40,17 @@ impl Terminal {
         self.file_job.is_some()
     }
 
+    /// Closing the worker end after publishing the result wakes poll even
+    /// if completion raced with registration. Keep the old timer on EMFILE.
+    pub fn file_wait(&self, fds: &mut Vec<libc::pollfd>, now: Instant) -> Option<Instant> {
+        let job = self.file_job.as_ref()?;
+        if job.worker.register(fds) {
+            Some(job.deadline)
+        } else {
+            Some(job.deadline.min(now + Duration::from_millis(4)))
+        }
+    }
+
     pub(super) fn start_file(
         &mut self,
         command: Command,
@@ -50,13 +63,10 @@ impl Terminal {
             .is_ok()
         {
             let permit = Permit;
-            let worker = std::thread::Builder::new()
-                .name("bcon-image".into())
-                .spawn(move || {
-                    let _permit = permit;
-                    decode()
-                });
-            if let Ok(worker) = worker {
+            if let Ok(worker) = Background::spawn("bcon-image", move || {
+                let _permit = permit;
+                decode()
+            }) {
                 self.file_job = Some(Job {
                     command,
                     worker,
@@ -70,26 +80,25 @@ impl Terminal {
 
     pub(super) fn poll_file(&mut self) {
         let Some(job) = &self.file_job else { return };
-        let ready = job.worker.is_finished();
-        if !ready && Instant::now() < job.deadline {
-            return;
-        }
-        let job = self.file_job.take().unwrap();
-        let result = if ready {
-            job.worker.join().ok().map(|(slot, result)| {
+        let result = match job.worker.result.try_recv() {
+            Ok((slot, result)) => {
                 self.image_opener = slot;
-                result
-            })
-        } else {
-            log::warn!("Kitty file transfer timed out");
-            None
+                Some(result)
+            }
+            Err(TryRecvError::Empty) if Instant::now() < job.deadline => return,
+            Err(TryRecvError::Empty) => {
+                log::warn!("Kitty file transfer timed out");
+                None
+            }
+            Err(TryRecvError::Disconnected) => None,
         };
-        self.grid.output_changed = true;
+        let job = self.file_job.take().unwrap();
         self.complete_decode(
             job.command,
             result.unwrap_or_else(|| Err(kitty::FILE_READ_ERROR.into())),
         );
-        self.images.sync_placements(self.grid.placed_image_ids());
+        self.images.prune_evicted(&mut self.grid);
+        self.sync_image_placements();
     }
 }
 
@@ -97,12 +106,9 @@ impl Terminal {
 mod tests {
     use super::*;
 
-    #[test]
-    fn stalled_read_holds_only_its_pane_and_times_out() {
-        let mut pane = Terminal::new(10, 3).unwrap();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let command = Command {
-            action: kitty::KittyAction::Query,
+    fn request(action: kitty::KittyAction) -> Command {
+        Command {
+            action,
             quiet: 0,
             client_requested_response: true,
             reply: kitty::ReplyKeys {
@@ -112,11 +118,49 @@ mod tests {
             number: 0,
             recycle: None,
             spec: KittyPlacement::from_params(&Default::default()),
-        };
-        pane.start_file(command, move || {
+        }
+    }
+
+    #[test]
+    fn completion_wakes_the_display_and_preserves_following_bytes() {
+        let mut pane = Terminal::new(10, 3).unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        pane.start_file(request(kitty::KittyAction::Query), move || {
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            (None, Err(kitty::FILE_READ_ERROR.into()))
+        });
+        pane.read_buf[0] = b'y';
+        pane.pending_output = 0..1;
+        assert_eq!(pane.process_pty_output(1).unwrap(), 0);
+        let mut fds = Vec::new();
+        let now = Instant::now();
+        assert!(pane.file_wait(&mut fds, now).unwrap() > now + Duration::from_secs(1));
+        assert_eq!(fds.len(), 1);
+        release.send(()).unwrap();
+        crate::wait_for_activity(&mut fds, now + Duration::from_secs(2));
+        assert_ne!(fds[0].revents & libc::POLLRDHUP, 0);
+        pane.process_pty_output(1).unwrap();
+        assert_eq!(pane.kitty_replies.borrow().len(), 1);
+        assert!(!pane.file_pending());
+        assert_eq!(pane.process_pty_output(1).unwrap(), 1);
+        assert_eq!(pane.grid.cell(0, 0).ch(), 'y');
+    }
+
+    #[test]
+    fn stalled_read_holds_only_its_pane_and_times_out() {
+        for action in [kitty::KittyAction::Query, kitty::KittyAction::Transmit] {
+            check_stalled_read(action);
+        }
+    }
+
+    fn check_stalled_read(action: kitty::KittyAction) {
+        let mut pane = Terminal::new(10, 3).unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        pane.start_file(request(action), move || {
             let _ = blocked.recv_timeout(Duration::from_secs(10));
             (None, Err(kitty::FILE_READ_ERROR.into()))
         });
+        pane.grid.output_changed = false;
         pane.read_buf[0] = b'x';
         pane.pending_output = 0..1;
         assert_eq!(pane.process_pty_output(1).unwrap(), 0);
@@ -125,8 +169,10 @@ mod tests {
         pane.process_pty_output(1).unwrap();
         assert!(!pane.file_pending());
         assert_eq!(pane.kitty_replies.borrow().len(), 1);
+        assert!(!pane.grid.output_changed);
         assert_eq!(pane.process_pty_output(1).unwrap(), 1);
         assert_eq!(pane.grid.cell(0, 0).ch(), 'x');
+        assert!(pane.grid.output_changed);
         release.send(()).unwrap();
     }
 }

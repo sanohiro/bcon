@@ -2,7 +2,7 @@
 //!
 //! Each leaf holds a PaneId, each internal node is a split with direction and ratio.
 
-use super::{Direction, NavDirection, PaneId, PaneRect};
+use super::{Direction, PaneId};
 
 /// Index into the arena
 pub type NodeId = usize;
@@ -96,8 +96,8 @@ impl SplitTree {
     }
 
     /// Remove a pane, collapsing its parent split.
-    /// Returns the PaneId of the sibling that takes over (for focus).
-    pub fn remove(&mut self, pane_id: PaneId) -> Option<PaneId> {
+    /// Return the most recently focused pane in the expanding sibling subtree.
+    pub fn remove(&mut self, pane_id: PaneId, rank: impl Fn(PaneId) -> u64) -> Option<PaneId> {
         let root = self.root?;
 
         // Special case: removing the only pane
@@ -127,11 +127,32 @@ impl SplitTree {
             self.free(remove_id);
             self.free(keep_id);
 
-            // Return the first leaf in the kept subtree for focus
-            Some(self.first_leaf(parent_id)?)
+            self.recent_leaf(parent_id, &rank).map(|(id, _)| id)
         } else {
             None
         }
+    }
+
+    /// Rotate only the immediate parent, preserving both children and the ratio.
+    pub fn toggle_orientation(&mut self, pane: PaneId) -> bool {
+        let Some((parent, _)) = self.root.and_then(|root| self.find_parent(root, pane)) else {
+            return false;
+        };
+        let Some(Node::Split { direction, .. }) = self.nodes[parent].as_mut() else { return false };
+        *direction = match *direction {
+            Direction::Horizontal => Direction::Vertical,
+            Direction::Vertical => Direction::Horizontal,
+        };
+        true
+    }
+
+    /// Exchange leaf contents without moving split ratios or parent links.
+    pub fn swap_leaves(&mut self, a: PaneId, b: PaneId) -> bool {
+        let (Some(first), Some(second)) = (self.find_leaf(a), self.find_leaf(b)) else {
+            return false;
+        };
+        self.nodes.swap(first, second);
+        true
     }
 
     /// Find the NodeId of the leaf with the given PaneId
@@ -185,11 +206,14 @@ impl SplitTree {
         }
     }
 
-    /// Get the first leaf PaneId in a subtree (leftmost/topmost)
-    fn first_leaf(&self, node_id: NodeId) -> Option<PaneId> {
+    fn recent_leaf(&self, node_id: NodeId, rank: &impl Fn(PaneId) -> u64) -> Option<(PaneId, u64)> {
         match self.get(node_id)? {
-            Node::Leaf { pane_id } => Some(*pane_id),
-            Node::Split { first, .. } => self.first_leaf(*first),
+            Node::Leaf { pane_id } => Some((*pane_id, rank(*pane_id))),
+            Node::Split { first, second, .. } => {
+                let a = self.recent_leaf(*first, rank)?;
+                let b = self.recent_leaf(*second, rank)?;
+                Some(if b.1 > a.1 { b } else { a })
+            }
         }
     }
 
@@ -215,61 +239,6 @@ impl SplitTree {
         }
     }
 
-    /// Navigate from `current_pane` in `direction`.
-    /// Uses layout rects to find the nearest pane in the given direction.
-    pub fn navigate(
-        &self,
-        current_pane: PaneId,
-        direction: NavDirection,
-        rects: &std::collections::HashMap<PaneId, PaneRect>,
-    ) -> Option<PaneId> {
-        let current_rect = rects.get(&current_pane)?;
-        let cx = current_rect.x + current_rect.width / 2.0;
-        let cy = current_rect.y + current_rect.height / 2.0;
-        // Panes beside the current one (sharing rows for left/right, columns
-        // for up/down) win over diagonal ones, whose centers may be closer.
-        let overlaps = |r: &PaneRect| match direction {
-            NavDirection::Left | NavDirection::Right => {
-                r.y < current_rect.y + current_rect.height && current_rect.y < r.y + r.height
-            }
-            NavDirection::Up | NavDirection::Down => {
-                r.x < current_rect.x + current_rect.width && current_rect.x < r.x + r.width
-            }
-        };
-
-        let leaves = self.leaves();
-        let mut best: Option<(PaneId, (bool, f32))> = None;
-
-        for &pid in &leaves {
-            if pid == current_pane {
-                continue;
-            }
-            let rect = match rects.get(&pid) {
-                Some(r) => r,
-                None => continue,
-            };
-            let px = rect.x + rect.width / 2.0;
-            let py = rect.y + rect.height / 2.0;
-
-            let valid = match direction {
-                NavDirection::Left => px < cx,
-                NavDirection::Right => px > cx,
-                NavDirection::Up => py < cy,
-                NavDirection::Down => py > cy,
-            };
-            if !valid {
-                continue;
-            }
-
-            let score = (!overlaps(rect), (px - cx).abs() + (py - cy).abs());
-            if best.is_none_or(|(_, best)| score < best) {
-                best = Some((pid, score));
-            }
-        }
-
-        best.map(|(pid, _)| pid)
-    }
-
     /// Adjust the split ratio of the nearest ancestor with matching direction.
     /// `delta` is added to the ratio (positive = grow first child).
     /// `target_dir` specifies which split direction to look for:
@@ -286,16 +255,21 @@ impl SplitTree {
         }
         // Walk path from leaf towards root, find nearest split with matching direction
         for &nid in path.iter().rev() {
-            if let Some(Node::Split { direction, .. }) = self.get(nid) {
+            if let Some(Node::Split { direction, ratio, .. }) = self.get(nid) {
                 if *direction == target_dir {
-                    if let Some(Node::Split { ratio, .. }) = self.nodes[nid].as_mut() {
-                        *ratio = (*ratio + delta).clamp(0.1, 0.9);
-                        return true;
-                    }
+                    return self.set_ratio(nid, *ratio + delta);
                 }
             }
         }
         false
+    }
+
+    pub(super) fn set_ratio(&mut self, id: NodeId, value: f32) -> bool {
+        let Some(Some(Node::Split { ratio, .. })) = self.nodes.get_mut(id) else { return false };
+        let next = value.clamp(0.1, 0.9);
+        if next == *ratio { return false; }
+        *ratio = next;
+        true
     }
 
     /// Collect the path of node IDs from root to a leaf with the given PaneId.
@@ -338,7 +312,6 @@ impl SplitTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn repeated_split_and_close_reuse_both_child_slots() {
@@ -346,30 +319,9 @@ mod tests {
         for id in 1..100 {
             tree.split(PaneId(0), PaneId(id), Direction::Vertical, 0.5)
                 .unwrap();
-            assert_eq!(tree.remove(PaneId(id)), Some(PaneId(0)));
+            assert_eq!(tree.remove(PaneId(id), |_| 0), Some(PaneId(0)));
         }
         assert_eq!(tree.nodes.len(), 3);
-    }
-
-    #[test]
-    fn navigate_prefers_the_pane_beside_over_a_closer_center_above() {
-        let tree = {
-            let mut tree = SplitTree::new(PaneId(0));
-            tree.split(PaneId(0), PaneId(1), Direction::Vertical, 0.5);
-            tree.split(PaneId(1), PaneId(2), Direction::Horizontal, 0.3);
-            tree
-        };
-        // Top pane spans the width; the bottom row is split 30/70.
-        let rects = HashMap::from([
-            (PaneId(0), PaneRect::new(0.0, 0.0, 1920.0, 535.0)),
-            (PaneId(1), PaneRect::new(0.0, 545.0, 573.0, 535.0)),
-            (PaneId(2), PaneRect::new(583.0, 545.0, 1337.0, 535.0)),
-        ]);
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Left, &rects), Some(PaneId(1)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Right, &rects), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(2), NavDirection::Up, &rects), Some(PaneId(0)));
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Down, &rects), Some(PaneId(2)));
-        assert_eq!(tree.navigate(PaneId(1), NavDirection::Left, &rects), None);
     }
 
     #[test]
@@ -406,7 +358,7 @@ mod tests {
         let mut tree = SplitTree::new(PaneId(0));
         tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
 
-        let focus = tree.remove(PaneId(1));
+        let focus = tree.remove(PaneId(1), |_| 0);
         assert_eq!(focus, Some(PaneId(0)));
         assert_eq!(tree.leaves(), vec![PaneId(0)]);
     }
@@ -416,7 +368,7 @@ mod tests {
         let mut tree = SplitTree::new(PaneId(0));
         tree.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
 
-        let focus = tree.remove(PaneId(0));
+        let focus = tree.remove(PaneId(0), |_| 0);
         assert_eq!(focus, Some(PaneId(1)));
         assert_eq!(tree.leaves(), vec![PaneId(1)]);
     }
@@ -424,29 +376,7 @@ mod tests {
     #[test]
     fn test_cannot_remove_last_pane() {
         let mut tree = SplitTree::new(PaneId(0));
-        assert_eq!(tree.remove(PaneId(0)), None);
-    }
-
-    #[test]
-    fn test_navigate() {
-        let tree = {
-            let mut t = SplitTree::new(PaneId(0));
-            t.split(PaneId(0), PaneId(1), Direction::Horizontal, 0.5);
-            t
-        };
-        let mut rects = HashMap::new();
-        rects.insert(PaneId(0), PaneRect::new(0.0, 0.0, 400.0, 600.0));
-        rects.insert(PaneId(1), PaneRect::new(401.0, 0.0, 400.0, 600.0));
-
-        assert_eq!(
-            tree.navigate(PaneId(0), NavDirection::Right, &rects),
-            Some(PaneId(1))
-        );
-        assert_eq!(
-            tree.navigate(PaneId(1), NavDirection::Left, &rects),
-            Some(PaneId(0))
-        );
-        assert_eq!(tree.navigate(PaneId(0), NavDirection::Left, &rects), None);
+        assert_eq!(tree.remove(PaneId(0), |_| 0), None);
     }
 
     #[test]
@@ -507,7 +437,7 @@ mod tests {
         assert_eq!(tree.leaf_count(), 3);
 
         // Remove middle pane
-        let focus = tree.remove(PaneId(1));
+        let focus = tree.remove(PaneId(1), |_| 0);
         assert!(focus.is_some());
         assert_eq!(tree.leaf_count(), 2);
         let leaves = tree.leaves();

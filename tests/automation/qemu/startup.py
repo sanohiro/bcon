@@ -40,6 +40,11 @@ def upload(g, directory, args):
 def validate_frame(stages):
     if not {"submitted", "retired"} <= stages.keys():
         raise RuntimeError("no completed frame")
+    if "worker_draw" in stages:
+        worker = ("renderers_ready", "worker_draw", "gpu_ready", "surface_start")
+        if (not set(worker).issubset(stages) or
+                any(stages[a] > stages[b] for a, b in zip(worker, worker[1:]))):
+            raise RuntimeError("unexpected worker draw sequence")
     if "modeset_deferred" not in stages:
         return  # Older builds and the neutral startup path.
     # A recovery modeset has different timing boundaries. Keep its logs
@@ -132,7 +137,7 @@ def sample(g, directory, args, index, binary, trace, ticks):
     return result
 
 
-def summarize(samples):
+def summarize(samples, unit="ms"):
     """Compare paired rounds in launch order within each binary."""
     before, after = samples["before"], samples["after"]
     if not before or len(before) != len(after):
@@ -143,17 +148,54 @@ def summarize(samples):
             low = median = high = values[0]
         else:
             low, median, high = statistics.quantiles(values, method="inclusive")
-        result[name] = dict(q1_ms=low, median_ms=median, q3_ms=high,
-                            under_100_ms=sum(t < 100 for t in values))
-    result["reduction_percent"] = 100 * (1 - result["after"]["median_ms"] /
-                                         result["before"]["median_ms"])
+        result[name] = {f"q1_{unit}": low, f"median_{unit}": median, f"q3_{unit}": high}
+        if unit == "ms":
+            result[name]["under_100_ms"] = sum(t < 100 for t in values)
+    baseline = result["before"][f"median_{unit}"]
+    if baseline:
+        result["reduction_percent"] = 100 * (1 - result["after"][f"median_{unit}"] / baseline)
     return result
 
 
-def summarize_launches(rows):
+def summarize_interval(rows, start, end):
+    samples = {}
+    for name, group in rows.items():
+        samples[name] = []
+        for row in group:
+            marks = row.get("startup_us", {})
+            if start not in marks or end not in marks or marks[end] < marks[start]:
+                return None
+            samples[name].append((marks[end] - marks[start]) / 1000)
+    return summarize(samples)
+
+
+def summarize_launches(rows, inventory=""):
     visible = {name: [r["visible_ms"] for r in group] for name, group in rows.items()}
     result = summarize(visible)
+    for metric, unit in (("rss", "kib"), ("echo", "ms"), ("launch_to_echo", "ms")):
+        key = f"{metric}_{unit}"
+        if all(r.get(key) is not None for group in rows.values() for r in group):
+            result[metric] = summarize(
+                {name: [r[key] for r in group] for name, group in rows.items()}, unit)
     if any("startup_us" in r for group in rows.values() for r in group):
+        for label, start, end in (
+            ("seat_assignment", "libinput_assign", "libinput"),
+            ("font_lookup", "fonts_start", "fallback_fonts"),
+            ("keymap", "xkb_start", "xkb_ready"),
+        ):
+            interval = summarize_interval(rows, start, end)
+            if interval is not None:
+                result[label] = interval
+        # event numbers are local to this boot, even for identical guest devices.
+        result["device_open"] = {}
+        for block in inventory.split("\n\n"):
+            name = re.search(r'^N: Name="(.*)"$', block, re.M)
+            event = re.search(r"^H: Handlers=.*?\b(event[0-9]+)\b", block, re.M)
+            if name and event:
+                node = event[1]
+                interval = summarize_interval(rows, node + "_start", node + "_open")
+                if interval is not None:
+                    result["device_open"][node] = dict(name=name[1], **interval)
         frames = {name: [r["exec_to_pty_frame_us"] / 1000 for r in group
                          if r.get("exec_to_pty_frame_us") is not None]
                   for name, group in rows.items()}
@@ -188,7 +230,8 @@ def main():
     with machine(directory, base=GUI, virgl=args.virgl, virtio_tablet=args.virtio_tablet) as g:
         if not g.qmp("query-kvm")["enabled"]:
             raise RuntimeError("startup comparisons require KVM")
-        (directory / "input-devices.txt").write_text(g.shell("cat /proc/bus/input/devices"))
+        inventory = g.shell("cat /proc/bus/input/devices")
+        (directory / "input-devices.txt").write_text(inventory)
         ticks = int(g.shell("getconf CLK_TCK"))
         upload(g, directory, args)
         for index in range(args.repeat + 1):
@@ -199,7 +242,7 @@ def main():
                 print(index, name, row["visible_ms"], flush=True)
                 if index:
                     samples[name].append(row)
-    summary = json.dumps(summarize_launches(samples), indent=2)
+    summary = json.dumps(summarize_launches(samples, inventory), indent=2)
     (directory / "summary.json").write_text(summary + "\n")
     print(summary)
 

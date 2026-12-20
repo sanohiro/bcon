@@ -83,7 +83,7 @@ impl Video {
         })
     }
 
-    pub fn upload(&mut self, rgba: &[u8], fresh: bool) -> Result<bool> {
+    pub fn upload(&mut self, rgba: &[u8], fresh: bool, patch: Option<crate::terminal::UploadPatches>) -> Result<bool> {
         let r = self.region;
         let (x, y) = if r.layout == Layout::Above {
             (0, 0)
@@ -99,6 +99,16 @@ impl Video {
                 && start + (r.height as usize - 1) * self.stride + bytes <= self.pixels.len(),
             "bad image bounds"
         );
+        // Validate both rectangles before opening the DMA write interval.
+        let (first, second) = patch.unwrap_or(([0, 0, r.width, r.height], None));
+        let mut rects = std::iter::once(first).chain(second);
+        ensure!(
+            (!fresh || patch.is_none()) && rects.clone().all(|[left, top, width, height]| {
+                width > 0 && height > 0 && width <= r.width && height <= r.height
+                    && left <= r.width - width && top <= r.height - height
+            }),
+            "bad image patch"
+        );
         sync(&self.dma, 2)?;
         if fresh {
             // Direct scanout is limited to a black canvas. Clear the
@@ -106,7 +116,13 @@ impl Video {
             self.pixels.fill(0);
         }
         let opaque = crate::latency::video(crate::latency::VideoStage::Upload, || {
-            copy_rows(&mut self.pixels[start..], self.stride, rgba, bytes)
+            rects.all(|[left, top, width, height]| {
+                let dst = start + top as usize * self.stride + left as usize * 4;
+                let offset = top as usize * bytes + left as usize * 4;
+                let width = width as usize * 4;
+                let src = &rgba[offset..offset + (height as usize - 1) * bytes + width];
+                copy_rows(&mut self.pixels[dst..], self.stride, src, bytes, width)
+            })
         });
         sync(&self.dma, 2 | 4)?;
         if opaque {
@@ -146,8 +162,9 @@ unsafe fn shuffle_row(dst: &mut [u8], src: &[u8]) -> bool {
     _mm256_testc_si256(bits, alpha) != 0
 }
 
-fn copy_rows(dst: &mut [u8], stride: usize, src: &[u8], width: usize) -> bool {
-    for (out, row) in dst.chunks_mut(stride).zip(src.chunks_exact(width)) {
+fn copy_rows(dst: &mut [u8], stride: usize, src: &[u8], src_stride: usize, width: usize) -> bool {
+    for (out, row) in dst.chunks_mut(stride).zip(src.chunks(src_stride)) {
+        let row = &row[..width];
         let out = &mut out[..width];
         #[cfg(target_arch = "x86_64")]
         let (out, row) = if std::is_x86_feature_detected!("avx2") {
@@ -226,21 +243,19 @@ pub fn candidate<'a>(
     (cw, ch): (f32, f32),
 ) -> Option<(Region, &'a crate::terminal::TerminalImage)> {
     let grid = &term.grid;
-    let [p] = grid.image_placements.as_slice() else {
-        return None;
-    };
     if config.rotation != 0
-        || p.z < i32::MIN / 2
         || grid.modes.cursor_visible
         || term.scroll_offset != 0
         || term.is_synchronized_update()
         || term.selection.is_some()
         || term.copy_mode.is_some()
         || term.search.is_some()
-        || term.active_progress.is_some()
-        || p.is_virtual
-        || !term.placement_in_view(p)
+        || term.progress.visible().is_some()
     {
+        return None;
+    }
+    let p = term.single_visible_placement()?;
+    if p.z < i32::MIN / 2 || p.is_virtual || p.clipped_top != 0 || p.clipped_bottom != 0 {
         return None;
     }
     let image = term.images.get(p.id)?;
@@ -324,13 +339,25 @@ mod tests {
     fn upload_respects_pitch_and_rejects_alpha() {
         let mut dest = [77; 16];
         let mut src = [1, 2, 3, 255, 4, 5, 6, 255];
-        assert!(copy_rows(&mut dest[4..], 8, &src, 4));
+        assert!(copy_rows(&mut dest[4..], 8, &src, 4, 4));
         assert_eq!(
             dest,
             [77, 77, 77, 77, 3, 2, 1, 255, 77, 77, 77, 77, 6, 5, 4, 255]
         );
         src[7] = 254;
-        assert!(!copy_rows(&mut dest[4..], 8, &src, 4));
+        assert!(!copy_rows(&mut dest[4..], 8, &src, 4, 4));
+    }
+
+    #[test]
+    fn narrow_patch_skips_source_and_destination_padding() {
+        let mut dst = [77; 24];
+        let mut src = [1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255];
+        assert!(copy_rows(&mut dst[4..], 12, &src, 8, 4));
+        assert_eq!(&dst[4..8], &[3, 2, 1, 255]);
+        assert_eq!(&dst[8..16], &[77; 8]);
+        assert_eq!(&dst[16..20], &[6, 5, 4, 255]);
+        src[11] = 254;
+        assert!(!copy_rows(&mut dst[4..], 12, &src, 8, 4));
     }
 
     #[test]
@@ -343,11 +370,11 @@ mod tests {
                 expected.extend_from_slice(&[255 - i, 42, i, 255]);
             }
             let mut out = vec![0; input.len()];
-            assert!(copy_rows(&mut out, input.len(), &input, input.len()));
+            assert!(copy_rows(&mut out, input.len(), &input, input.len(), input.len()));
             assert_eq!(out, expected);
             for i in (3..input.len()).step_by(4) {
                 input[i] = 254;
-                assert!(!copy_rows(&mut out, input.len(), &input, input.len()));
+                assert!(!copy_rows(&mut out, input.len(), &input, input.len(), input.len()));
                 input[i] = 255;
             }
         }

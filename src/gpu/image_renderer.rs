@@ -12,7 +12,7 @@ use crate::terminal::TerminalImage;
 
 /// Image drawing vertex shader (GLSL ES 3.00)
 const IMAGE_VERTEX_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
@@ -29,20 +29,70 @@ void main() {
 
 /// Image drawing fragment shader
 const IMAGE_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_uv;
 
 uniform sampler2D u_image;
+uniform vec4 u_bounds;
 
 out vec4 frag_color;
 
+vec4 premultiply(vec4 pixel) {
+    return vec4(pixel.rgb * pixel.a, pixel.a);
+}
+
+// Keep the upload in straight RGBA for frame patches. Only mixed coverage
+// needs manual filtering: hardware linear filtering otherwise mixes RGB
+// from fully transparent neighbors before the alpha weight is applied.
+vec4 weighted_sample(vec2 uv) {
+    uv = clamp(uv, u_bounds.xy, u_bounds.zw);
+    vec4 pixel = textureLod(u_image, uv, 0.0);
+    if (pixel.a == 1.0) return pixel;
+    if (pixel.a == 0.0) return vec4(0.0);
+
+    ivec2 tex_size = textureSize(u_image, 0);
+    vec2 size = vec2(tex_size);
+    vec2 pos = clamp(uv * size - 0.5, floor(u_bounds.xy * size), floor(u_bounds.zw * size));
+    ivec2 lo = clamp(ivec2(floor(pos)), ivec2(0), tex_size - 1);
+    ivec2 hi = clamp(ivec2(ceil(pos)), ivec2(0), tex_size - 1);
+    vec2 f = fract(pos);
+    vec4 top = mix(premultiply(texelFetch(u_image, lo, 0)),
+                   premultiply(texelFetch(u_image, ivec2(hi.x, lo.y), 0)), f.x);
+    vec4 bottom = mix(premultiply(texelFetch(u_image, ivec2(lo.x, hi.y), 0)),
+                      premultiply(texelFetch(u_image, hi, 0)), f.x);
+    return mix(top, bottom, f.y);
+}
+
+vec4 filtered_image() {
+    // The UV footprint also handles rotated, clipped and tiled placements.
+    vec2 size = vec2(textureSize(u_image, 0));
+    vec2 span = fwidth(v_uv) * size;
+    if (max(span.x, span.y) <= 2.001) return weighted_sample(v_uv);
+
+    // Each linear tap covers two texels. Size each axis separately so a
+    // narrow strip stays sharp. Ignore rounding noise at exact ratios.
+    ivec2 taps = ivec2(clamp(ceil((span - 0.001) * 0.5), 1.0, 4.0));
+    vec2 extent = clamp(span - 2.0, 0.0, 6.0) / size;
+    vec2 stride = extent / max(vec2(taps) - 1.0, vec2(1.0));
+    vec2 start = v_uv - extent * 0.5;
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < taps.y; ++y) {
+        for (int x = 0; x < taps.x; ++x) {
+            sum += weighted_sample(start + vec2(x, y) * stride);
+        }
+    }
+    return sum / float(taps.x * taps.y);
+}
+
 void main() {
-    frag_color = texture(u_image, v_uv);
+    vec4 pixel = filtered_image();
+    // Preserve the existing straight-alpha blend state.
+    frag_color = pixel.a > 0.0 ? vec4(pixel.rgb / pixel.a, pixel.a) : vec4(0.0);
 }
 "#;
 
-use super::{INDICES_PER_QUAD, VERTICES_PER_QUAD};
+use super::INDICES_PER_QUAD;
 
 /// Per-vertex data: position(2) + UV(2) = 4 floats
 const VERTEX_FLOATS: usize = 4;
@@ -56,6 +106,7 @@ const MAX_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
 struct CachedTexture {
     size: (u32, u32),
     dirty: bool,
+    uploaded: Option<(u64, u32)>,
     texture: glow::Texture,
     generation: u64,
     bytes: usize,
@@ -67,10 +118,27 @@ impl CachedTexture {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if self.dirty {
                 crate::latency::video(crate::latency::VideoStage::Upload, || {
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, image.width as i32,
-                        image.height as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(image.current_frame_data()));
+                    // ES 2 has no core row-length unpack state.
+                    let strided = gl.version().major >= 3;
+                    let (first, second) = image.upload_patches(self.uploaded, strided)
+                        .filter(|(rect, _)| strided || rect[2] == image.width)
+                        .unwrap_or(([0, 0, image.width, image.height], None));
+                    let set_stride = first[2] != image.width || second.is_some();
+                    if set_stride {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, image.width as i32);
+                    }
+                    let pixels = image.current_frame_data();
+                    for [x, y, w, h] in std::iter::once(first).chain(second) {
+                        let offset = (y as usize * image.width as usize + x as usize) * 4;
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32,
+                            h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(&pixels[offset..]));
+                    }
+                    if set_stride {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    }
                 });
+                self.uploaded = Some(image.scanout_key());
                 self.dirty = false;
             }
         }
@@ -82,6 +150,7 @@ struct ImageShader {
     program: glow::Program,
     u_projection: glow::UniformLocation,
     u_image: glow::UniformLocation,
+    u_bounds: glow::UniformLocation,
 }
 
 impl ImageShader {
@@ -98,11 +167,16 @@ impl ImageShader {
                 .ok_or_else(|| anyhow!("u_image uniform not found"))?
         };
 
+        let u_bounds = unsafe {
+            gl.get_uniform_location(program, "u_bounds")
+                .ok_or_else(|| anyhow!("u_bounds uniform not found"))?
+        };
         cleanup.disarm();
         Ok(Self {
             program,
             u_projection,
             u_image,
+            u_bounds,
         })
     }
 
@@ -136,6 +210,7 @@ impl ImageShader {
 struct DrawCall {
     /// Texture key (pane-scoped: upper 32 bits = pane ID, lower 32 = image ID)
     key: u64,
+    source: Option<(u32, u32, u32, u32)>,
     /// Draw X coordinate (pixels)
     x: f32,
     /// Draw Y coordinate (pixels)
@@ -156,16 +231,18 @@ struct DrawCall {
 /// Texture keys are u64 to support multiple panes with independent image ID spaces.
 /// Use `image_key(pane_id, image_id)` to generate unique keys.
 pub struct ImageRenderer {
+    #[cfg(test)]
+    pub(crate) allocations: usize,
     shader: ImageShader,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     /// Texture cache (key -> (texture, last_access_generation))
     textures: HashMap<u64, CachedTexture>,
-    /// Bytes in active textures, excluding the retired allocation.
+    /// Bytes in active and retired textures combined.
     texture_bytes: usize,
-    /// At most one retired allocation, available only during this render.
-    retired: Option<CachedTexture>,
+    /// Removed IDs are reusable only during this render, within both cache limits.
+    retired: Vec<CachedTexture>,
     /// Monotonic generation counter for LRU tracking
     generation: u64,
     frame_start: u64,
@@ -194,8 +271,6 @@ impl ImageRenderer {
 
             // VBO
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let vbo_size = MAX_IMAGES * VERTICES_PER_QUAD * VERTEX_FLOATS * 4;
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             // EBO
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
@@ -231,13 +306,15 @@ impl ImageRenderer {
             info!("ImageRenderer initialized (max texture {max_texture_size})");
 
             Ok(Self {
+                #[cfg(test)]
+                allocations: 0,
                 shader,
                 vao,
                 vbo,
                 ebo,
                 textures: HashMap::new(),
                 texture_bytes: 0,
-                retired: None,
+                retired: Vec::new(),
                 generation: 0,
                 frame_start: 0,
                 draw_queue: Vec::new(),
@@ -263,9 +340,25 @@ impl ImageRenderer {
                 image.width, image.height, self.max_texture_size);
             return;
         }
-        while self.textures.len() >= MAX_CACHED_TEXTURES
+        if let Some(slot) = self.retired.iter().position(|entry|
+            entry.size == (image.width, image.height) && entry.bytes == bytes)
+        {
+            // The next bind must replace every pixel, even across panes and
+            // when the new frame has a sparse update with a matching serial.
+            let mut entry = self.retired.swap_remove(slot);
+            entry.uploaded = None;
+            entry.dirty = true;
+            self.textures.insert(key, entry);
+            return;
+        }
+        while self.textures.len() + self.retired.len() >= MAX_CACHED_TEXTURES
             || self.texture_bytes + bytes > MAX_TEXTURE_BYTES
         {
+            if let Some(entry) = self.retired.pop() {
+                self.texture_bytes -= entry.bytes;
+                unsafe { gl.delete_texture(entry.texture); }
+                continue;
+            }
             let Some((&oldest, _)) = self
                 .textures
                 .iter()
@@ -288,17 +381,6 @@ impl ImageRenderer {
             }
         }
 
-        if let Some(mut entry) = self.retired.take() {
-            if entry.size == (image.width, image.height) && entry.bytes == bytes {
-                // flush uploads all pixels before the first draw of this key.
-                // No old image ID or placement survives the transfer.
-                entry.dirty = true;
-                self.texture_bytes += bytes;
-                self.textures.insert(key, entry);
-                return;
-            }
-            unsafe { gl.delete_texture(entry.texture); }
-        }
         unsafe {
             let texture = match gl.create_texture() {
                 Ok(t) => t,
@@ -310,6 +392,8 @@ impl ImageRenderer {
 
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
 
+            #[cfg(test)]
+            { self.allocations += 1; }
             // Upload as RGBA texture
             crate::latency::video(crate::latency::VideoStage::Upload, || gl.tex_image_2d(
                 glow::TEXTURE_2D,
@@ -353,6 +437,7 @@ impl ImageRenderer {
                 CachedTexture {
                     size: (image.width, image.height),
                     dirty: false,
+                    uploaded: Some(image.scanout_key()),
                     texture,
                     generation: self.generation,
                     bytes,
@@ -372,10 +457,12 @@ impl ImageRenderer {
     /// Stage a replacement while the previous page flip is pending. Only
     /// recycle a removed image in this pane with identical texture storage.
     pub fn stage_replacement(&mut self, gl: &glow::Context, pane: u32, term: &mut crate::terminal::Terminal) {
-        let [placement] = term.grid.image_placements.as_slice() else { return };
+        if term.dirty_image_ids.is_empty() { return; }
+        let Some(placement) = term.single_visible_placement() else { return };
         let id = placement.id;
         let key = image_key(pane, id);
-        if placement.is_virtual || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
+        if placement.is_virtual
+            || !term.dirty_image_ids.contains(&id) || self.textures.contains_key(&key) {
             return;
         }
         let Some(image) = term.images.get(id) else { return };
@@ -390,6 +477,7 @@ impl ImageRenderer {
                 && !term.images.contains(old as u32)
         }) else { return };
         let mut entry = self.textures.remove(&previous).unwrap();
+        entry.uploaded = None;
         entry.dirty = true;
         crate::latency::video(crate::latency::VideoStage::Preupload, || entry.bind(gl, image));
         unsafe { gl.bind_texture(glow::TEXTURE_2D, None); }
@@ -402,9 +490,20 @@ impl ImageRenderer {
         self.draw_queue.clear();
     }
 
-    /// Add image to draw queue with UV coordinates (texture sub-region)
-    pub fn draw_uv(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
-        self.draw_queue.push(DrawCall { key, x, y, w, h, u0, v0, u1, v1 });
+    /// Clamp filtering to the original source, not to a scrolled fragment
+    /// or an individual Unicode placeholder tile within the image.
+    pub fn draw_uv(&mut self, key: u64, [x, y, w, h]: [f32; 4], (u0, v0, u1, v1): (f32, f32, f32, f32),
+                   source: Option<(u32, u32, u32, u32)>) {
+        self.draw_queue.push(DrawCall { key, source, x, y, w, h, u0, v0, u1, v1 });
+    }
+
+    /// Cull before texture allocation/upload. Round outwards like scissor_logical
+    /// and leave the UVs of partially visible quads to the rasterizer.
+    pub fn retain_visible(&mut self, (x, y, w, h): (f32, f32, f32, f32)) -> bool {
+        let (left, top, right, bottom) = (x.floor(), y.floor(), (x+w).ceil(), (y+h).ceil());
+        self.draw_queue.retain(|q| q.w > 0.0 && q.h > 0.0
+            && q.x < right && q.y < bottom && q.x + q.w > left && q.y + q.h > top);
+        !self.draw_queue.is_empty()
     }
 
     /// Flush draw queue
@@ -445,9 +544,9 @@ impl ImageRenderer {
             let mut vertices = [0.0_f32; MAX_IMAGES * 16];
             let mut index = 0;
             while index < self.draw_queue.len() {
-                let key = self.draw_queue[index].key;
+                let DrawCall { key, source, .. } = self.draw_queue[index];
                 let count = self.draw_queue[index..].iter().take(MAX_IMAGES)
-                    .take_while(|call| call.key == key).count();
+                    .take_while(|call| call.key == key && call.source == source).count();
                 let batch = index..index + count;
                 index += count;
                 let Some(image) = images.get(key as u32) else { continue };
@@ -461,6 +560,18 @@ impl ImageRenderer {
                 self.generation = self.generation.wrapping_add(1);
                 entry.generation = self.generation;
                 entry.bind(gl, image);
+                // CLAMP_TO_EDGE applies to the entire texture. For a crop the
+                // first and last texel centers are the safe bilinear limits.
+                if image.width == 0 || image.height == 0 { continue; }
+                let (x, y, w, h) = source.unwrap_or((0, 0, image.width, image.height));
+                let x0 = x.min(image.width - 1);
+                let y0 = y.min(image.height - 1);
+                let x1 = x.saturating_add(w).clamp(x0 + 1, image.width);
+                let y1 = y.saturating_add(h).clamp(y0 + 1, image.height);
+                let (pw, ph) = (image.width as f32, image.height as f32);
+                gl.uniform_4_f32(Some(&self.shader.u_bounds),
+                    (x0 as f32 + 0.5) / pw, (y0 as f32 + 0.5) / ph,
+                    (x1 as f32 - 0.5) / pw, (y1 as f32 - 0.5) / ph);
                 for (call, quad) in self.draw_queue[batch].iter().zip(vertices.chunks_exact_mut(16)) {
                     let DrawCall { x, y, w, h, u0, v0, u1, v1, .. } = *call;
                     quad.copy_from_slice(&[x, y, u0, v0, x+w, y, u1, v0,
@@ -480,7 +591,7 @@ impl ImageRenderer {
     pub fn sync_textures(&mut self, gl: &glow::Context, state: impl Fn(u32, u32) -> Option<bool>) {
         debug_assert_eq!(
             self.texture_bytes,
-            self.textures.values().map(|entry| entry.bytes).sum::<usize>()
+            self.textures.values().chain(&self.retired).map(|entry| entry.bytes).sum::<usize>()
         );
         self.frame_start = self.generation;
         self.discard_retired(gl);
@@ -489,19 +600,15 @@ impl ImageRenderer {
                 entry.dirty |= changed;
                 true
             } else {
-                self.texture_bytes -= entry.bytes;
-                if self.retired.is_none() {
-                    self.retired = Some(*entry);
-                } else {
-                    unsafe { gl.delete_texture(entry.texture); }
-                }
+                self.retired.push(*entry);
                 false
             }
         });
     }
 
     pub fn discard_retired(&mut self, gl: &glow::Context) {
-        if let Some(entry) = self.retired.take() {
+        for entry in self.retired.drain(..) {
+            self.texture_bytes -= entry.bytes;
             unsafe { gl.delete_texture(entry.texture); }
         }
     }

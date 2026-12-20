@@ -105,7 +105,13 @@ pub struct ImagePlacement {
     pub pixel_width: u32,
     /// Image pixel height
     pub pixel_height: u32,
-    /// Overlay mode (C=1): image is not removed by text writes
+    pub is_sixel: bool,
+    /// Named Kitty placements can be exposed again by deleting a higher layer.
+    pub named: bool,
+    /// Rows permanently clipped by scrolling inside the top/bottom margins.
+    pub clipped_top: usize,
+    pub clipped_bottom: usize,
+    /// Screen-relative placement (Kitty C=1 or Sixel DECSDM)
     pub overlay: bool,
     /// Z-index for layering (negative = below text, positive/zero = above text)
     pub z: i32,
@@ -136,10 +142,11 @@ pub struct ImagePlacement {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ImageCursor {
-    Below,
-    Right,
-    Stay,
+pub enum ImageMode {
+    Kitty { overlay: bool, named: bool },
+    SixelBelow,
+    SixelRight,
+    SixelDisplay,
 }
 
 impl ImagePlacement {
@@ -147,6 +154,48 @@ impl ImagePlacement {
     /// row below its cell height.
     pub fn covered_rows(&self) -> usize {
         self.height_cells + usize::from(self.offset_y > 0)
+    }
+
+    /// Keep the source and requested size intact. A scaled image can have
+    /// fewer source pixels than rows, so integer source cropping loses data.
+    pub fn visible_region(&self, cw: f32, ch: f32) -> (f32, f32, f32, (f32, f32, f32, f32)) {
+        let (width, height) = self.draw_size(cw, ch);
+        let (u0, v0, u1, v1) = self.uv();
+        let offset = self.offset_y as f32;
+        if self.clipped_top == 0 && self.clipped_bottom == 0 {
+            return (offset, width, height, (u0, v0, u1, v1));
+        }
+        let cut = self.clipped_top as f32 * ch;
+        let start = (cut - offset).clamp(0., height);
+        let end = if self.clipped_bottom == 0 {
+            height
+        } else {
+            (cut + self.height_cells as f32 * ch - offset).clamp(start, height)
+        };
+        let uv = (u0, v0 + (v1 - v0) * (start / height), u1, v0 + (v1 - v0) * (end / height));
+        ((offset - cut).max(0.), width, end - start, uv)
+    }
+
+    fn scroll_kitty(&mut self, top: u64, end: u64, n: usize, up: bool) -> bool {
+        // A placement crossing a margin stays fixed, even if its first
+        // row is inside the scrolling region.
+        if self.row < top || self.row + self.height_cells as u64 > end {
+            return true;
+        }
+        let room = if up { self.row - top } else { end - self.row - self.height_cells as u64 };
+        let clipped = n.saturating_sub(room as usize);
+        if clipped >= self.height_cells {
+            return false;
+        }
+        self.height_cells -= clipped;
+        if up {
+            self.row -= (n - clipped) as u64;
+            self.clipped_top += clipped;
+        } else {
+            self.row += n as u64;
+            self.clipped_bottom += clipped;
+        }
+        true
     }
 
     /// The displayed part of the image: the source rectangle (x, y, w, h)
@@ -196,7 +245,8 @@ impl ImagePlacement {
             (c, 0) => ((cw * c as f64 + ox) * h / w / ch).ceil(),
             (_, r) => r as f64,
         };
-        (cols.clamp(1.0, 1e6) as usize, rows.clamp(1.0, 1e6) as usize)
+        let rows = rows.clamp(1.0, 1e6) as usize;
+        (cols.clamp(1.0, 1e6) as usize, rows.saturating_sub(self.clipped_top + self.clipped_bottom).max(1))
     }
 }
 
@@ -472,15 +522,17 @@ bitflags! {
         const HIDDEN    = 0b0000_0100_0000;
         const STRIKE    = 0b0000_1000_0000;
         const OVERLINE  = 0b0001_0000_0000;  // Overline (CSI 53 m)
+        const PROTECTED = 1 << 11; // DECSCA, independent of SGR
         const IS_EMOJI  = 0b0010_0000_0000;  // Contains emoji (cached for rendering)
         /// Blank padding before a wide character that wrapped to the next
         /// row. It is not text: reflow drops it.
         const WIDE_SPACER = 0b0100_0000_0000;
+        const SIZED_TEXT = 1 << 12; // OSC 66 width differs from the natural advance
     }
 }
 
 /// Data for one cell
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub struct Cell {
     /// Grapheme cluster (supports multiple codepoints for emoji ligatures, flags, etc.)
@@ -551,6 +603,27 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayRow<'a>(&'a Row);
+
+impl<'a> DisplayRow<'a> {
+    pub fn ascii(self) -> Option<&'a [u8]> {
+        (self.0.cells.get().is_none() && self.0.spans.is_empty()).then_some(&self.0.ascii)
+    }
+
+    /// The pane clear covers these runs. Compact ASCII cannot contain
+    /// hyperlinks or transition glyphs. Dense rows need the cell scan.
+    pub fn foreground_only(self) -> bool {
+        self.0.cells.get().is_none() && self.0.spans.iter().all(|span| matches!(span,
+            Span::Styled { pen, .. } if pen.bg == Color::Default
+                && !pen.attrs.contains(CellAttrs::INVERSE)
+                && pen.underline_style == UnderlineStyle::None))
+    }
+
+    pub fn cells(self) -> &'a [Cell] { self.0.as_slice() }
+    pub fn len(self) -> usize { self.0.cells.get().map_or(self.0.ascii.len(), Vec::len) }
+}
+
 /// Most lines in a fast text stream reach history before they are displayed.
 /// Store ASCII bytes with spans for styled runs and Unicode symbols.
 /// A slice reader or an overlapping write can request a dense cell array.
@@ -558,6 +631,7 @@ impl Default for Cell {
 #[derive(Default, Clone)]
 struct Row {
     prompt: bool,
+    bookmark: bool,
     ascii: Vec<u8>,
     // Ordered non-overlapping exceptions on a compact line. Destructive
     // edits materialize the line first, including both halves of wide cells.
@@ -583,18 +657,59 @@ impl Span {
     }
 }
 
-// Scan eight bytes per word. With the high bit set, each subtraction
-// stays in its own byte. The first non-printable lane stops the run.
 #[inline]
 pub(super) fn printable_prefix(bytes: &[u8]) -> usize {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let mut pos = 0;
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 64 {
+        // Mixed text and short escape sequences often stop in the first
+        // word even when the remaining input spans a whole row.
+        let n = printable_words(&bytes[..8]);
+        if n != 8 { return n; }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor supports AVX2 and at least 32 bytes remain.
+            return n + unsafe { printable_avx2(&bytes[n..]) };
+        }
+        return n + printable_words(&bytes[n..]);
+    }
     #[cfg(target_arch = "aarch64")]
     if bytes.len() >= 16 && crate::neon::available() {
-        // SAFETY: NEON is available. The helper only reads complete blocks.
-        pos = unsafe { crate::neon::printable_blocks(bytes) };
+        // SAFETY: NEON is available. The helper reads only complete blocks.
+        let n = unsafe { crate::neon::printable_blocks(bytes) };
+        return n + printable_words(&bytes[n..]);
     }
-    for word in bytes[pos..].chunks_exact(8) {
+    printable_words(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn printable_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(bytes.len() >= 32);
+    let last = bytes.len() - 32;
+    let mut pos = 0;
+    loop {
+        // SAFETY: pos never exceeds len - 32. No alignment is required.
+        let data = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(pos).cast()) };
+        // Wrapping addition maps printable ASCII to signed 33..=127.
+        // DEL becomes -128 and all high bytes land in -127..=0.
+        let shifted = _mm256_add_epi8(data, _mm256_set1_epi8(1));
+        let stop = _mm256_cmpgt_epi8(_mm256_set1_epi8(33), shifted);
+        let mask = _mm256_movemask_epi8(stop);
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        if pos == last { return bytes.len(); }
+        // Overlap the last block with bytes already known to be printable.
+        pos = (pos + 32).min(last);
+    }
+}
+
+// With the high bit set, each subtraction stays in its own byte.
+#[inline]
+fn printable_words(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut pos = 0;
+    for word in bytes.chunks_exact(8) {
         let bits = u64::from_le_bytes(word.try_into().unwrap());
         let low = (bits | HIGH) - 0x2020_2020_2020_2020;
         let del = (bits | HIGH) - 0x7f7f_7f7f_7f7f_7f7f;
@@ -679,6 +794,28 @@ impl Row {
         }))[byte as usize])
     }
 
+    /// Resize without reflow. Extend only plain background padding, never
+    /// the attributes or link of the last printed character.
+    fn resize_columns(&mut self, cols: usize) {
+        if self.cells.get().is_none() && self.spans.last().is_none_or(|s| s.end() <= cols) {
+            if let Some(Span::Styled { end, pen, .. }) = self.spans.last_mut() {
+                if *end == self.ascii.len() && self.ascii.last() == Some(&b' ')
+                    && *pen == (Pen { bg: pen.bg, ..Pen::default() })
+                {
+                    *end = cols;
+                }
+            }
+            self.ascii.resize(cols, b' ');
+        } else {
+            // Cutting a span requires materializing the original row.
+            let fill = trailing_fill(self).cloned().unwrap_or_default();
+            self.resize(cols, fill);
+            if let Some(last) = self.last_mut().filter(|c| c.width == 2) {
+                *last = Cell::empty();
+            }
+        }
+    }
+
     fn blank(cols: usize) -> Self {
         Self { ascii: vec![b' '; cols], ..Self::default() }
     }
@@ -722,11 +859,12 @@ impl Row {
     }
 
     fn dense(cells: Vec<Cell>) -> Self {
-        Self { prompt: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
+        Self { prompt: false, bookmark: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
     }
 
     fn reset(&mut self, cols: usize, bg: Color) {
         self.prompt = false;
+        self.bookmark = false;
         // Keep a small number of style changes across reuse, but release
         // larger allocations when output switches back to plain text.
         if self.spans.capacity() > 8 {
@@ -1001,6 +1139,7 @@ fn map_dec_special(ch: char) -> char {
 /// Per VT220 spec, saves: position, pen, charset, origin mode, auto-wrap
 #[derive(Debug, Clone)]
 struct SavedCursor {
+    cols: usize,
     row: usize,
     col: usize,
     pen: Pen,
@@ -1022,9 +1161,13 @@ pub struct TerminalModes {
     pub auto_wrap: bool,
     /// Application cursor keys mode (DECCKM, ?1)
     pub application_cursor_keys: bool,
+    pub application_keypad: bool,
+    pub auto_repeat: bool,
+    pub delete_sends_del: bool,
+    pub backarrow_sends_bs: bool,
     /// Bracketed paste mode (?2004)
     pub bracketed_paste: bool,
-    /// Mouse mode (?1000=X10, ?1002=button, ?1003=all events)
+    /// Mouse mode (?9=X10, ?1000=normal, ?1002=button, ?1003=all events)
     pub mouse_mode: MouseMode,
     /// SGR mouse mode (?1006) - extended coordinate format
     pub mouse_sgr: bool,
@@ -1034,6 +1177,13 @@ pub struct TerminalModes {
     pub send_focus_events: bool,
     /// Synchronized Update mode (?2026)
     pub synchronized_update: bool,
+    pub reverse_wrap: bool,
+    pub theme_updates: bool,
+    pub follow_output: bool,
+    pub inhibit_input_follow: bool,
+    pub alternate_scroll: bool,
+    pub visibility_updates: bool,
+    pub size_updates: bool,
     /// Origin mode (DECOM, ?6) - cursor addressing relative to scroll region
     pub origin_mode: bool,
     /// Insert/Replace mode (IRM, CSI 4 h/l)
@@ -1047,6 +1197,7 @@ pub struct TerminalModes {
     pub sixel_cursor_right: bool,
     /// Line feed/new line mode (LNM, CSI 20 h): LF, VT and FF also return
     pub linefeed_newline: bool,
+    pub mouse_utf8: bool,
     /// URXVT mouse encoding (?1015)
     pub mouse_urxvt: bool,
 }
@@ -1056,6 +1207,7 @@ impl TerminalModes {
         Self {
             cursor_visible: true,
             auto_wrap: true,
+            auto_repeat: true,
             ..Default::default()
         }
     }
@@ -1079,6 +1231,11 @@ pub struct ShellState {
     pub command_row: Option<usize>,
     /// Last command exit code
     pub last_exit_code: Option<i32>,
+    /// Absolute row and column of OSC 133 C and D, with an exclusive end.
+    pub(super) output: [Option<(u64, usize)>; 2],
+    pub(super) pending_prompt: Option<(u64, usize)>,
+    // Prompt, OSC 133 C and exclusive D. Reflow remaps all three together.
+    pub(super) commands: VecDeque<[(u64, usize); 3]>,
 }
 
 /// Keyboard protocol state
@@ -1096,9 +1253,23 @@ pub struct KeyboardState {
     /// Kitty keyboard protocol stack (for nested push/pop)
     /// Max depth: 256 (per Kitty spec)
     pub kitty_stack: Vec<u32>,
+    // Only physical presses delivered past the IME can have a matching release.
+    reported_keys: std::collections::HashSet<u32>,
 }
 
 impl KeyboardState {
+    pub fn note_press(&mut self, code: u32) {
+        if self.kitty_flags & 2 != 0 {
+            self.reported_keys.insert(code);
+        } else {
+            self.reported_keys.remove(&code);
+        }
+    }
+
+    pub fn take_release(&mut self, code: u32) -> bool {
+        self.reported_keys.remove(&code) && self.kitty_flags & 2 != 0
+    }
+
     /// Push current flags onto stack and set new flags
     pub fn kitty_push(&mut self, flags: u32) {
         // Stack limit per Kitty spec
@@ -1129,12 +1300,14 @@ impl KeyboardState {
 }
 
 type Rgb = (u8, u8, u8);
+pub(super) type PaletteSnapshot = (DynamicColors, [Option<Rgb>; 256]);
 
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultColors {
     pub fg: Rgb,
     pub bg: Rgb,
     pub cursor: Rgb,
+    pub selection_bg: Rgb,
 }
 
 impl DefaultColors {
@@ -1142,12 +1315,12 @@ impl DefaultColors {
         let rgb = |(r, g, b): (f32, f32, f32)| {
             ((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8)
         };
-        Self { fg: rgb(fg), bg: rgb(bg), cursor: rgb(cursor) }
+        Self { fg: rgb(fg), bg: rgb(bg), cursor: rgb(cursor), selection_bg: rgb(bg) }
     }
 }
 
 /// Dynamic colors (OSC 10/11/12)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DynamicColors {
     /// OSC 10 foreground color (RGB, None = use default)
     pub fg: Option<(u8, u8, u8)>,
@@ -1155,6 +1328,8 @@ pub struct DynamicColors {
     pub bg: Option<(u8, u8, u8)>,
     /// OSC 12 cursor color (RGB, None = use default)
     pub cursor: Option<(u8, u8, u8)>,
+    pub selection_bg: Option<Rgb>,
+    pub selection_fg: Option<Rgb>,
 }
 
 /// Character grid
@@ -1172,6 +1347,8 @@ pub struct Grid {
     pub cursor_col: usize,
     /// Current pen state
     pen: Pen,
+    sgr_stack: Vec<(u32, Pen)>,
+    sgr_overflow: usize,
     /// Scrollback history (oldest at front, newest at back)
     scrollback: VecDeque<Row>,
     /// Scrollback wrapped flags (true = line continues to the next)
@@ -1180,7 +1357,7 @@ pub struct Grid {
     pub max_scrollback: usize,
     /// Saved cursor position
     saved_cursor: Option<(usize, usize)>,
-    /// Last printed character (for REP)
+    /// Last printed character for REP. NUL means nothing has been printed.
     last_char: char,
     /// Top of scroll region (0-indexed)
     scroll_top: usize,
@@ -1197,6 +1374,8 @@ pub struct Grid {
     pub current_hyperlink: Option<Arc<Hyperlink>>,
     /// Image placement list
     pub image_placements: Vec<ImagePlacement>,
+    pub(super) palette_changed: bool,
+    pub(super) placement_added: bool,
     /// Latest font metrics, also used when restoring a saved main screen.
     pub(super) image_cell_size: Option<(u32, u32)>,
     /// Cumulative number of lines scrolled off the top (for absolute image positioning)
@@ -1217,6 +1396,7 @@ pub struct Grid {
     // ===== DEC saved cursor (ESC 7/8) =====
     /// Saved cursor state (DECSC/DECRC) - separate from SCOSC (CSI s/u)
     saved_dec_cursor: Option<SavedCursor>,
+    inactive_alt_cursor: Option<SavedCursor>,
 
     // ===== Window title (OSC 0/2) =====
     /// Window title (stored for tmux/status line queries)
@@ -1226,13 +1406,27 @@ pub struct Grid {
 
     // ===== Custom 256-color palette (OSC 4) =====
     /// Custom color palette overrides (None = use default)
-    custom_palette: [Option<(u8, u8, u8)>; 256],
+    pub(super) custom_palette: [Option<Rgb>; 256],
+    pub(super) pointers: [Vec<super::pointer_shape::PointerShape>; 2],
+    pub(super) color_stack: VecDeque<PaletteSnapshot>,
+    // xterm numbered entries survive a pop. Kitty's OSC stack consumes entries.
+    pub(super) xterm_palettes: Vec<Option<PaletteSnapshot>>,
+    pub(super) palette_depth: usize,
+    pub(super) attribute_extent: u16,
 
     // ===== Grouped state =====
     /// Terminal mode flags
     pub modes: TerminalModes,
+    /// Last coordinates and button/modifier code in the current mouse protocol.
+    pub(super) last_motion_report: std::cell::Cell<Option<(usize, usize, u8)>>,
+    pub(super) visible: bool,
+    pub(super) saved_modes: Vec<(u16, bool)>,
+    /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
+    pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
     pub(crate) frame_complete: bool,
+    // Changes held back when a synchronized update spans PTY batches.
+    sync_pending: bool,
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
@@ -1254,6 +1448,13 @@ pub struct Grid {
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
+    pub scroll_on_input: bool,
+    pub cell_baseline: u32,
+    pub(super) follow_output_pending: bool,
+    /// Earliest absolute row edited during this PTY batch, independent of paint damage.
+    pub(super) edited_from: u64,
+    // The last viewport checked and found to contain no blinking text.
+    pub(super) no_blink_at: Option<usize>,
     // Some only after a reusable frame. Until the renderer copies it,
     // every shifted row must still appear dirty to ordinary consumers.
     pending_scroll: Option<usize>,
@@ -1269,8 +1470,10 @@ pub enum MouseMode {
     /// Mouse tracking disabled
     #[default]
     None,
-    /// X10 mode (?1000) - button press only
+    /// X10 mode (?9) - primary button presses only
     X10,
+    /// Normal tracking (?1000) - presses and releases
+    Normal,
     /// Button event mode (?1002) - press/release/drag
     ButtonEvent,
     /// Any event mode (?1003) - includes movement
@@ -1319,9 +1522,7 @@ impl Grid {
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
         // Initialize default tab stops at every 8th column
         let mut tab_stops = vec![false; cols];
-        for i in (8..cols).step_by(8) {
-            tab_stops[i] = true;
-        }
+        Self::default_tab_stops(&mut tab_stops);
 
         Self {
             cells: vec![Row::blank(cols); rows].into(),
@@ -1330,11 +1531,13 @@ impl Grid {
             cursor_row: 0,
             cursor_col: 0,
             pen: Pen::default(),
+            sgr_stack: Vec::new(),
+            sgr_overflow: 0,
             scrollback: VecDeque::new(),
             scrollback_wrapped: VecDeque::new(),
             max_scrollback,
             saved_cursor: None,
-            last_char: ' ',
+            last_char: '\0',
             scroll_top: 0,
             scroll_bottom: rows - 1,
             zwj_cursor: None,
@@ -1342,6 +1545,8 @@ impl Grid {
             bell_triggered: false,
             current_hyperlink: None,
             image_placements: Vec::new(),
+            palette_changed: true,
+            placement_added: true,
             image_cell_size: None,
             scrollback_total: 0,
             charset_g0: Charset::Ascii,
@@ -1349,25 +1554,41 @@ impl Grid {
             active_charset: 0,
             tab_stops,
             saved_dec_cursor: None,
+            inactive_alt_cursor: None,
             window_title: None,
             title_stack: Vec::new(),
             custom_palette: [None; 256],
+            pointers: Default::default(),
+            color_stack: VecDeque::new(),
+            xterm_palettes: Vec::new(),
+            palette_depth: 0,
+            attribute_extent: 0,
             modes: TerminalModes::new(),
+            last_motion_report: Default::default(),
+            visible: true,
+            saved_modes: Vec::new(),
+            sixel_registers: None,
             just_reset: false,
             frame_complete: false,
+            sync_pending: false,
             output_changed: true,
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),
             keyboard: KeyboardState::default(),
             colors: DynamicColors::default(),
-            default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255) },
+            default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255), selection_bg: (0, 0, 0) },
             wrapped_lines: vec![false; rows].into(),
             row_pool: Vec::new(),
             pending_scroll: None,
             dirty_rows: vec![true; rows], // All rows dirty initially
             all_dirty: true,
             text_dirty: true,
+            scroll_on_input: true,
+            cell_baseline: 0,
+            follow_output_pending: false,
+            edited_from: u64::MAX,
+            no_blink_at: None,
             ansi_palette: None,
         }
     }
@@ -1376,14 +1597,28 @@ impl Grid {
     pub fn reset(&mut self) {
         let palette = self.ansi_palette;
         let default_colors = self.default_colors;
+        let (scroll_on_input, baseline) = (self.scroll_on_input, self.cell_baseline);
+        let visible = self.visible;
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
+        self.scroll_on_input = scroll_on_input;
+        self.cell_baseline = baseline;
+        self.visible = visible;
         self.ansi_palette = palette;
         self.default_colors = default_colors;
+        self.edited_from = 0;
         self.just_reset = true;
     }
 
+    /// Preserve a paint request that cannot be presented in this update.
+    pub(crate) fn defer_sync_redraw(&mut self) {
+        self.sync_pending |= self.modes.synchronized_update;
+    }
+
     pub fn set_synchronized_update(&mut self, enable: bool) {
-        self.frame_complete |= self.modes.synchronized_update && !enable;
+        if self.modes.synchronized_update && !enable {
+            self.output_changed |= std::mem::take(&mut self.sync_pending);
+            self.frame_complete |= self.output_changed;
+        }
         self.modes.synchronized_update = enable;
         if enable {
             self.sync_deadline.get_or_insert_with(|| {
@@ -1400,7 +1635,7 @@ impl Grid {
             .is_some_and(|when| std::time::Instant::now() >= when)
         {
             self.set_synchronized_update(false);
-            return true;
+            return self.frame_complete;
         }
         false
     }
@@ -1423,6 +1658,25 @@ impl Grid {
         found
     }
 
+    pub fn visibility_report(&self) -> &'static [u8] {
+        if self.visible { b"\x1b[?999;1n" } else { b"\x1b[?999;2n" }
+    }
+
+    /// Classify the pane background, ignoring transient reverse video.
+    pub fn theme_report(&self) -> &'static [u8] {
+        let (r, g, b) = self.colors.bg.unwrap_or(self.default_colors.bg);
+        if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 >= 128000 {
+            b"\x1b[?997;2n"
+        } else {
+            b"\x1b[?997;1n"
+        }
+    }
+
+    pub fn size_report(&self, width: u32, height: u32) -> String {
+        format!("\x1b[48;{};{};{};{}t", self.rows, self.cols,
+            self.rows * height as usize, self.cols * width as usize)
+    }
+
     /// Resolve this pane's default cell colors for both clearing and drawing.
     pub fn display_colors(&self) -> ((f32, f32, f32), (f32, f32, f32)) {
         let normalize = |(r, g, b): Rgb| (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
@@ -1437,6 +1691,7 @@ impl Grid {
 
     pub fn set_ansi_palette(&mut self, palette: [[f32; 4]; 16]) {
         self.ansi_palette = Some(palette);
+        self.palette_changed = true;
     }
 
     /// Convert Color to RGBA using custom palette for indexed colors
@@ -1482,19 +1737,39 @@ impl Grid {
 
     // ========== Dirty row tracking ==========
 
+    #[inline]
+    fn invalidate_text(&mut self) {
+        self.text_dirty = true;
+        self.no_blink_at = None;
+    }
+
     /// Mark a row as dirty (needs redraw)
     #[inline]
     pub fn mark_dirty(&mut self, row: usize) {
         if row < self.rows {
-            self.text_dirty = true;
+            self.invalidate_text();
             self.dirty_rows[row] = true;
         }
+    }
+
+    // Painting the cursor, selection or a blink must not invalidate searches.
+    #[inline]
+    fn note_edit(&mut self, row: usize) {
+        // A single PTY read can contain edits on both sides of a mode change.
+        self.follow_output_pending |= self.modes.follow_output;
+        self.edited_from = self.edited_from.min(self.scrollback_total + row as u64);
+    }
+
+    #[inline]
+    fn mark_edited(&mut self, row: usize) {
+        self.note_edit(row);
+        self.mark_dirty(row);
     }
 
     /// Mark all rows as dirty
     #[inline]
     pub fn mark_all_dirty(&mut self) {
-        self.text_dirty = true;
+        self.invalidate_text();
         self.mark_images_dirty();
     }
 
@@ -1582,6 +1857,20 @@ impl Grid {
 
     pub fn scroll_copied(&mut self) {
         self.pending_scroll = None;
+    }
+
+    /// One scissor can cover the edit only if there are no holes. In
+    /// particular, a clean image between dirty rows must never be erased.
+    pub fn cursor_edit_band(&self) -> Option<(usize, usize)> {
+        if self.all_dirty || !self.is_row_dirty(self.cursor_row) { return None; }
+        let mut rows = self.dirty_row_indices();
+        let first = rows.next()?;
+        let mut end = first + 1;
+        for row in rows {
+            if row != end { return None; }
+            end += 1;
+        }
+        Some((first, end))
     }
 
     /// Get iterator of dirty row indices
@@ -1680,11 +1969,46 @@ impl Grid {
 
     // ShellState
     #[inline]
+    // Absolute anchors survive normal history scrolling, but not a destructive
+    // move of just part of the screen. Never copy unrelated replacement rows.
+    fn discard_moved_output(&mut self, top: usize, bottom: usize) {
+        if self.is_alternate_screen() { return; }
+        let first = self.scrollback_total + top as u64;
+        let after = self.scrollback_total + bottom as u64 + 1;
+        self.shell.commands.retain(|&[(prompt, _), _, end]| prompt >= after || end <= (first, 0));
+        if self.shell.pending_prompt.is_some_and(|(r, _)| (first..after).contains(&r)) {
+            self.shell.pending_prompt = None;
+        }
+        if let [Some((start, _)), end] = self.shell.output {
+            let last = end.map_or(u64::MAX, |(row, col)| row.saturating_sub(u64::from(col == 0)));
+            if start <= self.scrollback_total + bottom as u64 && last >= self.scrollback_total + top as u64 {
+                self.shell.output = [None; 2];
+            }
+        }
+    }
+
+    /// Navigation only. A bookmark cannot begin or end an OSC 133 command.
+    pub(super) fn mark_cursor_line(&mut self) {
+        if self.alternate_screen.is_none() {
+            self.cells[self.cursor_row].bookmark = true;
+        }
+    }
+
     pub fn mark_prompt(&mut self) {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
             self.cells[self.cursor_row].prompt = true;
+            self.shell.pending_prompt = Some((self.scrollback_total + self.cursor_row as u64, 0));
         }
+    }
+
+    pub(super) fn command_at_prompt(&self, offset: usize) -> Option<[(u64, usize); 2]> {
+        let index = self.scrollback.len().checked_sub(offset)?;
+        if !self.scrollback.get(index)?.prompt { return None; }
+        let top = self.scrollback_total.checked_sub(offset as u64)?;
+        self.shell.commands.iter().rev().find_map(|&[(r, _), start, end]| {
+            (r == top).then_some([start, end])
+        })
     }
 
     pub fn prompt_offset(&self, offset: usize, previous: bool) -> usize {
@@ -1692,10 +2016,10 @@ impl Grid {
         let len = self.scrollback.len();
         let top = len.saturating_sub(offset);
         if previous {
-            self.scrollback.range(..top).rposition(|row| row.prompt)
+            self.scrollback.range(..top).rposition(|row| row.prompt || row.bookmark)
                 .map_or(offset, |i| len - i)
         } else {
-            self.scrollback.range((top + 1).min(len)..).position(|row| row.prompt)
+            self.scrollback.range((top + 1).min(len)..).position(|row| row.prompt || row.bookmark)
                 .map_or(0, |i| len - (top + 1 + i))
         }
     }
@@ -1728,13 +2052,20 @@ impl Grid {
         // Reset Kitty keyboard protocol
         self.keyboard.kitty_flags = 0;
         self.keyboard.kitty_stack.clear();
+        self.keyboard.reported_keys.clear();
+        self.pointers = Default::default();
         self.keyboard.modify_other_keys = 0;
 
         // Reset mouse modes
+        self.last_motion_report.set(None);
         self.modes.mouse_mode = MouseMode::None;
         self.modes.mouse_sgr = false;
         self.modes.mouse_sgr_pixels = false;
         self.modes.mouse_urxvt = false;
+        self.modes.follow_output = false;
+        self.modes.inhibit_input_follow = false;
+        self.modes.mouse_utf8 = false;
+        self.modes.application_keypad = false;
 
         // Reset other enhanced modes
         self.modes.bracketed_paste = false;
@@ -1820,12 +2151,12 @@ impl Grid {
         if w == 2 {
             // Overwriting head cell -> clear right neighbor continuation cell
             if col + 1 < self.cols {
-                *self.cell_mut(row, col + 1) = Cell::default();
+                *self.cell_mut(row, col + 1) = self.blank_cell();
             }
         } else if w == 0 {
             // Overwriting continuation cell -> clear left neighbor head cell
             if col > 0 {
-                *self.cell_mut(row, col - 1) = Cell::default();
+                *self.cell_mut(row, col - 1) = self.blank_cell();
             }
         }
     }
@@ -1887,7 +2218,6 @@ impl Grid {
 
         let base_grapheme = &self.cell(row, col).grapheme;
         if base_grapheme.is_empty()
-            || *base_grapheme == " "
             || base_grapheme.len() + combining.len_utf8() > MAX_GRAPHEME_BYTES
         {
             return;
@@ -1900,7 +2230,7 @@ impl Grid {
         // NFC normalization
         let normalized: String = combined.nfc().collect();
         self.cell_mut(row, col).grapheme = SmolStr::new(&normalized);
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Add ZWJ or Variation Selector to previous cell's grapheme
@@ -1916,11 +2246,47 @@ impl Grid {
             let base = text.chars().next()?;
             let widen = match ch {
                 '\u{FE0F}' => has_emoji_variation(base),
+                '\u{20E3}' => matches!(base, '0'..='9' | '#' | '*'),
                 '\u{1F3FB}'..='\u{1F3FF}' => is_emoji(base),
                 _ => false,
             };
             append_scalar(text, ch);
             Some((widen || is_emoji_presentation(ch as u32), widen))
+        }
+
+        // A presentation selector can arrive in a later PTY read. Move
+        // the complete styled grapheme, not just its last scalar.
+        if col + 1 == self.cols
+            && matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}')
+            && self.cell(row, col).width == 1
+        {
+            let mut head = self.cell(row, col).clone();
+            if let Some((_, true)) = extend(&mut head.grapheme, ch) {
+                // Never store a wide presentation in a single cell. Consume
+                // the modifier without replacing the base when it cannot wrap.
+                if self.cols < 2 || !self.modes.auto_wrap || row != self.cursor_row
+                    || (row != self.scroll_bottom && row + 1 >= self.rows)
+                {
+                    return true;
+                }
+                *self.cell_mut(row, col) = Cell::wide_spacer();
+                self.mark_edited(row);
+                self.soft_wrap();
+                let dest = self.cursor_row;
+                if self.modes.insert_mode { self.insert_chars(2); }
+                self.remove_images_at_cell(dest, 0, 2);
+                self.clear_wide_char_at(dest, 0);
+                self.clear_wide_char_at(dest, 1);
+                head.attrs.insert(CellAttrs::IS_EMOJI);
+                head.width = 2;
+                *self.cell_mut(dest, 1) = Cell {
+                    width: 0, grapheme: SmolStr::default(), ..head.clone()
+                };
+                *self.cell_mut(dest, 0) = head;
+                self.cursor_col = 2;
+                self.mark_edited(dest);
+                return true;
+            }
         }
 
         // Only the last span can grow without disturbing another rich cell.
@@ -1933,8 +2299,9 @@ impl Grid {
                 *width = 2;
                 *tail_emoji = *emoji;
                 self.cursor_col = *start + 2;
+                self.remove_images_at_cell(row, col + 1, 1);
             }
-            self.mark_dirty(row);
+            self.mark_edited(row);
             return true;
         }
 
@@ -1953,6 +2320,12 @@ impl Grid {
                 let underline_style = cell.underline_style;
                 let underline_color = cell.underline_color;
                 let hyperlink = cell.hyperlink.clone();
+                // A late presentation selector claims one more column.
+                // In insert mode make room before writing the continuation.
+                if self.modes.insert_mode && self.cursor_row == row {
+                    self.insert_chars(1);
+                }
+                self.remove_images_at_cell(row, col + 1, 1);
                 self.clear_wide_char_at(row, col + 1);
                 static EMPTY: SmolStr = SmolStr::new_inline("");
                 *self.cell_mut(row, col + 1) = Cell {
@@ -1970,7 +2343,7 @@ impl Grid {
                 self.cursor_col = (col + 2).min(self.cols);
             }
         }
-        self.mark_dirty(row);
+        self.mark_edited(row);
         true
     }
 
@@ -2007,7 +2380,7 @@ impl Grid {
                 && merge(&mut self.cell_mut(row, col).grapheme, ch)
         };
         if merged {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
         merged
     }
@@ -2075,7 +2448,7 @@ impl Grid {
         }
         if used > 0 {
             self.cursor_col = col;
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
         }
         used
     }
@@ -2117,9 +2490,38 @@ impl Grid {
         if written != 0 {
             self.last_char = bytes[written - 1] as char;
             self.cursor_col += written;
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
         }
         written
+    }
+
+    /// Skip a literal overwrite only while the batch is otherwise clean.
+    /// Leave wrapping, combining, links and image removal to put_char.
+    pub fn repeat_unchanged(&mut self, ch: char) -> bool {
+        if self.output_changed || self.cursor_col >= self.cols || self.modes.insert_mode
+            || self.zwj_cursor.is_some() || self.current_hyperlink.is_some()
+            || !self.image_placements.is_empty() || self.modes.synchronized_update
+        {
+            return false;
+        }
+        let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
+        if !matches!(charset, Charset::Ascii) { return false; }
+        let width = match ch {
+            ' '..='~' => 1,
+            'ぁ'..='ヿ' | '一'..='鿿' if ch.width() == Some(2) => 2,
+            _ => return false,
+        };
+        let cell = self.cell(self.cursor_row, self.cursor_col);
+        if cell.width != width || cell.grapheme.as_str() != ch.encode_utf8(&mut [0; 4])
+            || cell.fg != self.pen.fg || cell.bg != self.pen.bg || cell.attrs != self.pen.attrs
+            || cell.underline_style != self.pen.underline_style
+            || cell.underline_color != self.pen.underline_color || cell.hyperlink.is_some()
+        {
+            return false;
+        }
+        self.last_char = ch;
+        self.cursor_col += width as usize;
+        true
     }
 
     /// Write character at cursor position and advance cursor.
@@ -2138,43 +2540,25 @@ impl Grid {
             return;
         }
 
-        // Variation Selector-16 (emoji style) combines with previous cell
-        if ch == '\u{FE0F}' {
+        if matches!(ch, '\u{FE0F}' | '\u{20E3}') {
+            if ch == '\u{20E3}' { self.zwj_cursor = None; }
             self.combine_grapheme(ch);
             return;
         }
 
-        // Combining Enclosing Keycap: combines with previous cell to form keycap emoji
-        // Keycap sequence: digit/# + VS16 + U+20E3
-        if ch == '\u{20E3}' {
-            self.zwj_cursor = None;
-            if !self.combine_grapheme(ch) { return; }
-            // Force IS_EMOJI on the combined cell and widen to 2 cells
-            let Some((row, col)) = self.previous_cell() else {
-                return;
-            };
-            let col = if self.cell(row, col).width == 0 && col > 0 { col - 1 } else { col };
-            let cols = self.cols;
-            let cell = self.cell_mut(row, col);
-            cell.attrs.insert(CellAttrs::IS_EMOJI);
-            if cell.width == 1 && col + 1 < cols {
-                cell.width = 2;
-                let fg = cell.fg;
-                let bg = cell.bg;
-                let attrs = cell.attrs;
-                let underline_style = cell.underline_style;
-                let underline_color = cell.underline_color;
-                let hyperlink = cell.hyperlink.clone();
-                self.clear_wide_char_at(row, col + 1);
-                static EMPTY: SmolStr = SmolStr::new_inline("");
-                *self.cell_mut(row, col + 1) = Cell {
-                    grapheme: EMPTY.clone(),
-                    fg, bg, attrs, width: 0, hyperlink, underline_style, underline_color,
-                };
-                // Advance cursor past the widened cell
-                self.cursor_col = (col + 2).min(self.cols);
+        if ch == '\u{FE0E}' {
+            let Some((row, col)) = self.previous_cell() else { return };
+            let col = if col > 0 && self.cell(row, col).width == 0 { col - 1 } else { col };
+            let head = self.cell(row, col);
+            let narrow = row == self.cursor_row && head.width == 2 && head.grapheme.chars().count() == 1
+                && has_emoji_variation(head.ch()) && self.cursor_col == col + 2;
+            if self.combine_grapheme(ch) && narrow {
+                let head = self.cell_mut(row, col);
+                head.width = 1;
+                head.attrs.remove(CellAttrs::IS_EMOJI);
+                *self.cell_mut(row, col + 1) = self.blank_cell();
+                self.cursor_col -= 1;
             }
-            self.mark_dirty(row);
             return;
         }
 
@@ -2230,6 +2614,26 @@ impl Grid {
             }
         };
 
+        self.put_glyph(ch, emoji, char_width, None);
+    }
+
+    pub(super) fn put_sized_text(&mut self, text: &str, width: usize) {
+        use unicode_segmentation::UnicodeSegmentation;
+        if text.is_empty() || text.chars().any(char::is_control) { return; }
+        self.output_changed = true;
+        if matches!(width, 1 | 2) && text.len() <= MAX_GRAPHEME_BYTES
+            && text.graphemes(true).count() == 1
+        {
+            let ch = text.chars().next().unwrap();
+            self.zwj_cursor = None;
+            self.put_glyph(ch, is_emoji_presentation(ch as u32), width, Some(text));
+        } else {
+            // Preserve text when the requested layout cannot fit one Cell.
+            for ch in text.chars() { self.put_char(ch); }
+        }
+    }
+
+    fn resolve_pending_wrap(&mut self) {
         // Wrap at right edge (only if auto_wrap is enabled)
         if self.cursor_col >= self.cols {
             if self.modes.auto_wrap {
@@ -2239,13 +2643,16 @@ impl Grid {
                 self.cursor_col = self.cols - 1;
             }
         }
+    }
 
+    fn put_glyph(&mut self, ch: char, emoji: bool, char_width: usize, forced: Option<&str>) {
+        self.resolve_pending_wrap();
         // Wide character doesn't fit at right edge -> fill current cell with space and move to next line
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
             *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
-            self.mark_dirty(self.cursor_row);
+            self.mark_edited(self.cursor_row);
             self.soft_wrap();
         }
 
@@ -2268,6 +2675,9 @@ impl Grid {
         let fg = self.pen.fg;
         let bg = self.pen.bg;
         let mut attrs = self.pen.attrs;
+        if forced.is_some_and(|text| unicode_width::UnicodeWidthStr::width(text) != char_width) {
+            attrs.insert(CellAttrs::SIZED_TEXT);
+        }
         let underline_style = self.pen.underline_style;
         let underline_color = self.pen.underline_color;
 
@@ -2285,7 +2695,7 @@ impl Grid {
             return;
         };
         let line = &mut self.cells[row];
-        let compact = self.current_hyperlink.is_none() && line.can_append(col);
+        let compact = forced.is_none() && self.current_hyperlink.is_none() && line.can_append(col);
         let symbol = compact && !ch.is_ascii() && self.pen == Pen::default();
         if compact && ch.is_ascii() {
             line.write_ascii(col, &[ch as u8], &self.pen);
@@ -2300,7 +2710,7 @@ impl Grid {
         } else {
             self.clear_wide_char_at(row, col);
             self.cells[row][col] = Cell {
-                grapheme: char_to_smolstr(ch),
+                grapheme: forced.map_or_else(|| char_to_smolstr(ch), SmolStr::new),
                 fg,
                 bg,
                 attrs,
@@ -2332,14 +2742,14 @@ impl Grid {
             }
         }
 
-        // Remove images overlapping with written cells
+        // Remove scrolling Sixel images overlapping the written cells
         self.remove_images_at_cell(self.cursor_row, self.cursor_col, char_width);
 
         self.cursor_col += char_width;
         self.last_char = ch;
 
         // Mark row as dirty
-        self.mark_dirty(self.cursor_row);
+        self.mark_edited(self.cursor_row);
     }
 
     // ========== Cursor movement ==========
@@ -2391,10 +2801,73 @@ impl Grid {
 
     // ========== Erase ==========
 
+    fn already_blank(&self, row: usize, start: usize, end: usize) -> bool {
+        let line = &self.cells[row];
+        if line.prompt || self.wrapped_lines[row] || !self.image_placements.is_empty() {
+            return false;
+        }
+        if let Some(cells) = line.cells.get() {
+            let blank = self.blank_cell();
+            return cells[start..end].iter().all(|cell| cell == &blank);
+        }
+        self.pen.bg == Color::Default && line.can_append(start)
+            && line.ascii[start..end].iter().all(|&b| b == b' ')
+    }
+
+    pub fn protected(&self) -> bool {
+        self.pen.attrs.contains(CellAttrs::PROTECTED)
+    }
+
+    /// DECSEL and DECSED operate on whole characters, including both halves
+    /// of a wide cell when the cursor bisects it.
+    pub fn selective_erase(&mut self, mode: u16, display: bool) {
+        if mode > 2 { return; }
+        self.cancel_pending_wrap();
+        let first = if display && mode != 0 { 0 } else { self.cursor_row };
+        let last = if display && mode != 1 { self.rows - 1 } else { self.cursor_row };
+        let blank = self.blank_cell();
+        for row in first..=last {
+            let mut start = if mode == 0 && row == first { self.cursor_col } else { 0 };
+            let mut end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
+            if self.already_blank(row, start, end) { continue; }
+            if start > 0 && self.cell(row, start).width == 0 { start -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            while start < end {
+                if self.cell(row, start).attrs.contains(CellAttrs::PROTECTED) {
+                    start += 1;
+                    continue;
+                }
+                self.output_changed = true;
+                let left = start;
+                while start < end && !self.cell(row, start).attrs.contains(CellAttrs::PROTECTED) {
+                    *self.cell_mut(row, start) = blank.clone();
+                    start += 1;
+                }
+                if start == self.cols { self.wrapped_lines[row] = false; }
+                self.remove_images_at_cell(row, left, start - left);
+                self.mark_edited(row);
+            }
+        }
+    }
+
     /// Erase display (CSI J)
     /// mode: 0=from cursor, 1=to cursor, 2=entire screen
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_display(&mut self, mode: u16) {
+        if mode <= 2 {
+            self.cancel_pending_wrap();
+            let first = if mode == 0 { self.cursor_row } else { 0 };
+            let last = if mode == 1 { self.cursor_row } else { self.rows - 1 };
+            if (first..=last).all(|row| {
+                let start = if mode == 0 && row == first { self.cursor_col } else { 0 };
+                let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
+                self.already_blank(row, start, end)
+            }) {
+                if mode == 2 { self.break_history_wrap(); }
+                return;
+            }
+        }
+        self.output_changed = true;
         match mode {
             0 => {
                 // Erase from cursor to end
@@ -2403,8 +2876,8 @@ impl Grid {
                 for row in (self.cursor_row + 1)..self.rows {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
-                    self.remove_images_at_row(row);
-                    self.mark_dirty(row);
+                    self.remove_images_at_cell(row, 0, self.cols);
+                    self.mark_edited(row);
                 }
             }
             1 => {
@@ -2412,8 +2885,8 @@ impl Grid {
                 for row in 0..self.cursor_row {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
-                    self.remove_images_at_row(row);
-                    self.mark_dirty(row);
+                    self.remove_images_at_cell(row, 0, self.cols);
+                    self.mark_edited(row);
                 }
                 self.erase_in_line(1);
             }
@@ -2425,6 +2898,8 @@ impl Grid {
                 for row in &mut self.cells {
                     row.reset(self.cols, self.pen.bg);
                 }
+                self.note_edit(0);
+                self.discard_moved_output(0, self.rows - 1);
                 // Clear all wrapped flags
                 self.wrapped_lines.make_contiguous().fill(false);
                 self.break_history_wrap();
@@ -2457,6 +2932,8 @@ impl Grid {
         self.scrollback_wrapped.shrink_to(32);
         // Placements are anchored to absolute rows; drop the ones now gone.
         let first_screen_row = self.scrollback_total;
+        self.shell.commands.retain(|cmd| cmd[0].0 >= first_screen_row);
+        self.shell.pending_prompt = self.shell.pending_prompt.filter(|&(r, _)| r >= first_screen_row);
         self.image_placements.retain(|p| {
             p.overlay || p.is_virtual || p.row + p.covered_rows() as u64 > first_screen_row
         });
@@ -2468,6 +2945,10 @@ impl Grid {
     pub fn erase_in_line(&mut self, mode: u16) {
         self.cancel_pending_wrap();
         let row = self.cursor_row;
+        let start = if mode == 0 { self.cursor_col } else { 0 };
+        let end = if mode == 1 { self.cursor_col + 1 } else { self.cols };
+        if self.already_blank(row, start, end) { return; }
+        self.output_changed = true;
         let blank = self.blank_cell();
         match mode {
             0 => {
@@ -2482,8 +2963,7 @@ impl Grid {
                 }
                 // The line no longer runs on into the next one (xterm).
                 self.wrapped_lines[row] = false;
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, self.cursor_col, self.cols.saturating_sub(self.cursor_col));
             }
             1 => {
                 let end = self.cursor_col.min(self.cols - 1);
@@ -2494,20 +2974,18 @@ impl Grid {
                 for col in 0..=end {
                     *self.cell_mut(row, col) = blank.clone();
                 }
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, 0, end + 1);
             }
             2 => {
                 self.clear_row_with_bg(row);
                 self.wrapped_lines[row] = false;
-                // Delete images overlapping this row
-                self.remove_images_at_row(row);
+                self.remove_images_at_cell(row, 0, self.cols);
             }
             _ => {}
         }
 
         // Mark row as dirty
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Clear row with current background color
@@ -2524,23 +3002,6 @@ impl Grid {
         }
     }
 
-    /// Delete images overlapping specified row (screen-relative)
-    /// Overlay images (C=1) are not removed by text/row operations
-    fn remove_images_at_row(&mut self, row: usize) {
-        let abs_row = row as u64 + self.scrollback_total;
-        let mut removed = Vec::new();
-        self.image_placements.retain(|p| {
-            if p.overlay || p.is_virtual {
-                return true;
-            }
-            let img_end = p.row + p.height_cells.saturating_sub(1) as u64;
-            let keep = abs_row < p.row || abs_row > img_end;
-            if !keep { removed.push((p.row, p.covered_rows())); }
-            keep
-        });
-        self.mark_image_rows_dirty(&removed);
-    }
-
     /// Redraw the screen rows a removed (absolute-row) placement covered
     /// (see `ImagePlacement::covered_rows`),
     /// since the renderer only repaints dirty rows.
@@ -2554,25 +3015,74 @@ impl Grid {
         }
     }
 
-    /// Delete images overlapping specified cell range (screen-relative row)
-    /// Overlay images (C=1) and images below text (z<0) are not removed by text writes
+    /// Only scrolling Sixel images are erased by text operations.
     fn remove_images_at_cell(&mut self, row: usize, col: usize, width: usize) {
-        if self.image_placements.is_empty() {
+        self.splice_sixel_row(row, col, width, width);
+    }
+
+    /// Replace removed cells with blank cells, moving the remaining pixels
+    /// with the text for ICH, DCH and insert mode. Equal lengths just erase.
+    fn splice_sixel_row(&mut self, row: usize, col: usize, removed_cells: usize, inserted: usize) {
+        if (removed_cells == 0 && inserted == 0) || self.image_placements.is_empty() {
             return;
         }
         let abs_row = row as u64 + self.scrollback_total;
-        let col_end = col.saturating_add(width);
+        let source = col.saturating_add(removed_cells);
+        let shifting = removed_cells != inserted;
+        let Some((cw, ch)) = self.image_cell_size else { return };
+        let overlaps = |p: &ImagePlacement| {
+            !p.overlay && p.is_sixel && abs_row >= p.row && abs_row < p.row + p.height_cells as u64
+                && col < p.col + p.width_cells && (shifting || source > p.col)
+        };
+        let Some(first) = self.image_placements.iter().position(overlaps) else { return };
+        self.output_changed = true;
+        // Replace each intersecting placement in place in the stacking order.
+        // Appending all strips at the end would cover newer overlapping images.
         let mut removed = Vec::new();
-        self.image_placements.retain(|p| {
-            if p.overlay || p.is_virtual || p.z < 0 {
-                return true;
+        let mut count = self.image_placements.len();
+        let mut fragments = Vec::with_capacity(count - first);
+        for p in self.image_placements.drain(first..) {
+            if !overlaps(&p) {
+                fragments.push(p);
+                continue;
             }
-            let img_row_end = p.row + p.height_cells as u64;
-            let img_col_end = p.col + p.width_cells;
-            let keep = abs_row >= img_row_end || abs_row < p.row || col >= img_col_end || col_end <= p.col;
-            if !keep { removed.push((p.row, p.covered_rows())); }
-            keep
-        });
+            removed.push((p.row, p.covered_rows()));
+            count -= 1;
+            // The four remaining strips share one texture. Crop in source
+            // pixels so the last partial cell is never stretched.
+            let (x, y, w, h) = p.source_rect();
+            let r = (abs_row - p.row) as usize;
+            let left = col.saturating_sub(p.col);
+            let right = source.saturating_sub(p.col).min(p.width_cells);
+            let dest = (p.col + right).saturating_sub(removed_cells) + inserted;
+            let tail = p.width_cells - right;
+            let visible = if shifting { tail.min(self.cols.saturating_sub(dest)) } else { tail };
+            let before = fragments.len();
+            for (dx, dy, cols, rows, dst_col) in [
+                (0, 0, p.width_cells, r, p.col),
+                (0, r + 1, p.width_cells, p.height_cells - r - 1, p.col),
+                (0, r, left, 1, p.col),
+                (right, r, visible, 1, dest),
+            ] {
+                if cols == 0 || rows == 0 { continue; }
+                let sx = (dx as u32).saturating_mul(cw);
+                let sy = (dy as u32).saturating_mul(ch);
+                if sx >= w || sy >= h { continue; }
+                fragments.push(ImagePlacement {
+                    row: p.row + dy as u64, col: dst_col,
+                    width_cells: cols, height_cells: rows,
+                    src_x: x + sx, src_y: y + sy,
+                    src_w: (cols as u32).saturating_mul(cw).min(w - sx),
+                    src_h: (rows as u32).saturating_mul(ch).min(h - sy),
+                    ..p.clone()
+                });
+            }
+            if count + fragments.len() - before > MAX_IMAGE_PLACEMENTS {
+                fragments.truncate(before);
+            }
+            count += fragments.len() - before;
+        }
+        self.image_placements.extend(fragments);
         self.mark_image_rows_dirty(&removed);
     }
 
@@ -2594,7 +3104,7 @@ impl Grid {
     /// Scroll up (n lines)
     /// Scrolls within scroll region if set
     pub fn scroll_up(&mut self, n: usize) {
-        self.text_dirty = true;
+        self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;
@@ -2602,6 +3112,9 @@ impl Grid {
 
         // Save to scrollback only for full-screen scroll
         let to_scrollback = top == 0 && bottom == self.rows - 1 && self.alternate_screen.is_none();
+        if !to_scrollback { self.discard_moved_output(top, bottom); }
+        let first = if to_scrollback { self.rows } else { top };
+        self.note_edit(first);
         if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
         if to_scrollback {
             // The history limit can be reduced after the grid is created.
@@ -2646,7 +3159,7 @@ impl Grid {
                 if p.overlay || p.is_virtual {
                     return true;
                 }
-                p.row + p.height_cells as u64 > min_visible_abs
+                p.row + p.covered_rows() as u64 > min_visible_abs
             });
         } else {
             // Partial scroll region: adjust images within region using absolute coords
@@ -2656,6 +3169,9 @@ impl Grid {
             self.image_placements.retain_mut(|p| {
                 if p.overlay || p.is_virtual {
                     return true;
+                }
+                if !p.is_sixel && (top > 0 || bottom + 1 < self.rows || self.alternate_screen.is_some()) {
+                    return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
                     if p.row < abs_top + n as u64 {
@@ -2715,6 +3231,14 @@ impl Grid {
         self.scrollback_wrapped.push_back(wrapped);
     }
 
+    pub(crate) fn display_row(&self, row: usize, offset: usize) -> Option<DisplayRow<'_>> {
+        if row < offset {
+            self.scrollback.get(self.scrollback.len().checked_sub(offset - row)?).map(DisplayRow)
+        } else {
+            self.cells.get(row - offset).map(DisplayRow)
+        }
+    }
+
     pub(crate) fn plain_row(&self, row: usize) -> Option<&[u8]> {
         let row = &self.cells[row];
         (row.cells.get().is_none() && row.spans.is_empty()).then_some(&row.ascii)
@@ -2768,6 +3292,11 @@ impl Grid {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn history_is_compact(&self, row: usize) -> bool {
+        self.scrollback[row].cells.get().is_none()
+    }
+
     pub(super) fn history_cell(&self, row: usize, col: usize) -> Option<&Cell> {
         self.scrollback.get(row)?.read_cell(col)
     }
@@ -2786,10 +3315,13 @@ impl Grid {
     /// Line feed (LF)
     pub fn linefeed(&mut self) {
         self.cancel_pending_wrap();
-        // Explicit newline -> mark current row as not wrapped
-        self.wrapped_lines[self.cursor_row] = false;
+        // Breaking a logical line changes search results even without new ink.
+        if std::mem::take(&mut self.wrapped_lines[self.cursor_row]) {
+            self.note_edit(self.cursor_row);
+        }
         if self.cursor_row == self.scroll_bottom {
-            // Scroll if at bottom of scroll region
+            // Scrolling changes pixels even with a hidden cursor.
+            self.output_changed = true;
             self.scroll_up(1);
         } else if self.cursor_row < self.rows - 1 {
             self.cursor_row += 1;
@@ -2800,7 +3332,7 @@ impl Grid {
     pub fn reverse_index(&mut self) {
         self.cancel_pending_wrap();
         if self.cursor_row == self.scroll_top {
-            // Scroll down if at top of scroll region
+            self.output_changed = true;
             self.scroll_down(1);
         } else if self.cursor_row > 0 {
             self.cursor_row -= 1;
@@ -2814,6 +3346,7 @@ impl Grid {
 
     /// Tab (HT) - move to next tab stop
     pub fn tab(&mut self) {
+        if self.cursor_col >= self.cols - 1 { return; }
         // Search for next tab stop from current position
         for col in (self.cursor_col + 1)..self.cols {
             if self.tab_stops[col] {
@@ -2828,6 +3361,7 @@ impl Grid {
     /// Move forward `n` tab stops (CHT)
     pub fn tab_forward(&mut self, n: usize) {
         for _ in 0..n.max(1) {
+            if self.cursor_col >= self.cols - 1 { break; }
             self.tab();
         }
     }
@@ -2837,6 +3371,7 @@ impl Grid {
         self.cancel_pending_wrap();
         for _ in 0..n.max(1) {
             let col = self.cursor_col.min(self.cols - 1);
+            if col == 0 { break; }
             self.cursor_col = (0..col).rev().find(|&c| self.tab_stops[c]).unwrap_or(0);
         }
     }
@@ -2844,6 +3379,8 @@ impl Grid {
     /// Screen alignment pattern (DECALN, ESC # 8): fill the screen with
     /// 'E', reset the margins and home the cursor
     pub fn screen_alignment(&mut self) {
+        self.discard_moved_output(0, self.rows - 1);
+        self.note_edit(0);
         self.break_history_wrap();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -2858,6 +3395,91 @@ impl Grid {
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.mark_all_dirty();
+    }
+
+    fn default_tab_stops(stops: &mut [bool]) {
+        for stop in stops.iter_mut().skip(8).step_by(8) { *stop = true; }
+    }
+
+    /// DECCIR uses physical coordinates, including when DECOM is set.
+    pub(super) fn cursor_report(&self) -> String {
+        let bit = |attr, value| if self.pen.attrs.contains(attr) { value } else { 0 };
+        let rendition = 0x40u8 | bit(CellAttrs::BOLD, 1) | bit(CellAttrs::UNDERLINE, 2)
+            | bit(CellAttrs::BLINK, 4) | bit(CellAttrs::INVERSE, 8);
+        let protection = 0x40u8 | bit(CellAttrs::PROTECTED, 1);
+        let pending = self.modes.auto_wrap && self.cursor_col == self.cols;
+        let flags = 0x40u8 | u8::from(self.modes.origin_mode) | (u8::from(pending) << 3);
+        let code = |cs| match cs { Charset::Ascii => 'B', Charset::DecSpecial => '0' };
+        format!("\x1bP1$u{};{};1;{};{};{};{};2;L;{}{}AA\x1b\\",
+            self.cursor_row + 1, (self.cursor_col + 1).min(self.cols),
+            rendition as char, protection as char, flags as char,
+            self.active_charset, code(self.charset_g0), code(self.charset_g1))
+    }
+
+    pub(super) fn restore_cursor_report(&mut self, data: &[u8]) {
+        // Validate every field before changing the live cursor. The UTF-8 grid
+        // supports GL shifts between G0 and G1 and fixed Latin-1 G2/G3 slots.
+        let mut parts = data.split(|&b| b == b';');
+        let fields: [_; 10] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+        let [row, col, b"1", [rend @ 0x40..=0x4f], [protect @ 0x40..=0x41],
+            [flags @ (0x40 | 0x41 | 0x48 | 0x49)], [gl @ (b'0' | b'1')], b"2", b"L",
+            [g0 @ (b'B' | b'0'), g1 @ (b'B' | b'0'), b'A', b'A']] = fields else { return };
+        if parts.next().is_some() { return; }
+        let position = |field: &[u8], limit| {
+            if !field.iter().all(u8::is_ascii_digit) { return None; }
+            let n = std::str::from_utf8(field).ok()?.parse::<usize>().ok()?;
+            (1..=limit).contains(&n).then(|| n - 1)
+        };
+        let Some(row) = position(row, self.rows) else { return };
+        let Some(col) = position(col, self.cols) else { return };
+        let origin = flags & 1 != 0;
+        if origin && !(self.scroll_top..=self.scroll_bottom).contains(&row) { return; }
+        if flags & 8 != 0 && col + 1 != self.cols { return; }
+        self.cursor_row = row;
+        self.cursor_col = if flags & 8 != 0 && self.modes.auto_wrap { self.cols } else { col };
+        self.modes.origin_mode = origin;
+        self.pen.attrs.set(CellAttrs::BOLD, rend & 1 != 0);
+        self.pen.attrs.set(CellAttrs::BLINK, rend & 4 != 0);
+        self.pen.attrs.set(CellAttrs::INVERSE, rend & 8 != 0);
+        self.pen.attrs.set(CellAttrs::PROTECTED, protect & 1 != 0);
+        self.set_underline_style(if rend & 2 != 0 { UnderlineStyle::Single } else { UnderlineStyle::None });
+        self.active_charset = gl - b'0';
+        let charset = |c| if c == b'0' { Charset::DecSpecial } else { Charset::Ascii };
+        self.charset_g0 = charset(*g0);
+        self.charset_g1 = charset(*g1);
+        self.zwj_cursor = None;
+    }
+
+    pub(super) fn report_tab_stops(&self, reply: &mut Vec<u8>) {
+        reply.extend_from_slice(b"\x1bP2$u");
+        let mut first = true;
+        for (col, &stop) in self.tab_stops.iter().enumerate() {
+            if stop {
+                if !first { reply.push(b'/'); }
+                first = false;
+                reply.extend_from_slice((col + 1).to_string().as_bytes());
+            }
+        }
+        reply.extend_from_slice(b"\x1b\\");
+    }
+
+    pub(super) fn restore_tab_stops(&mut self, data: &[u8]) {
+        let mut stops = vec![false; self.cols];
+        if !data.is_empty() {
+            for field in data.split(|&b| b == b'/') {
+                if !field.iter().all(u8::is_ascii_digit) { return; }
+                let Ok(text) = std::str::from_utf8(field) else { return };
+                let Ok(col) = text.parse::<usize>() else { return };
+                if col == 0 { return; }
+                if col <= self.cols { stops[col - 1] = true; }
+            }
+        }
+        self.tab_stops = stops;
+    }
+
+    pub(super) fn reset_tab_stops(&mut self) {
+        self.tab_stops.fill(false);
+        Self::default_tab_stops(&mut self.tab_stops);
     }
 
     /// Set tab stop at current cursor column (ESC H / HTS)
@@ -2912,6 +3534,12 @@ impl Grid {
         self.cancel_pending_wrap();
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
+        } else if self.modes.reverse_wrap && self.modes.auto_wrap
+            && self.cursor_row > self.scroll_top && self.cursor_row <= self.scroll_bottom
+            && self.wrapped_lines[self.cursor_row - 1]
+        {
+            self.cursor_row -= 1;
+            self.cursor_col = self.cols - 1;
         }
     }
 
@@ -2919,7 +3547,9 @@ impl Grid {
 
     /// SGR reset
     pub fn reset_attrs(&mut self) {
+        let protection = self.pen.attrs & CellAttrs::PROTECTED;
         self.pen = Pen::default();
+        self.pen.attrs = protection;
     }
 
     /// Set foreground color
@@ -2980,6 +3610,7 @@ impl Grid {
         }
 
         // Move rows from start+n to bottom to start
+        self.discard_moved_output(start, bottom);
         self.rotate_rows(start, bottom, n);
 
         // Clear bottom (using current background)
@@ -2990,38 +3621,59 @@ impl Grid {
 
         // Mark affected rows as dirty
         for row in start..=bottom {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
+    }
+
+    pub(super) fn column_index(&mut self, backward: bool) {
+        self.cancel_pending_wrap();
+        if (backward && self.cursor_col == 0) || (!backward && self.cursor_col == self.cols - 1) {
+            self.edit_columns(0, 1, backward);
+        } else if backward {
+            self.cursor_col -= 1;
+        } else {
+            self.cursor_col += 1;
+        }
+    }
+
+    pub(super) fn edit_columns(&mut self, col: usize, count: usize, insert: bool) {
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) { return; }
+        let col = col.min(self.cols - 1);
+        for row in self.scroll_top..=self.scroll_bottom {
+            if insert {
+                self.insert_at(row, col, count);
+            } else {
+                self.delete_at(row, col, count);
+            }
+        }
+        self.output_changed = true;
     }
 
     /// Delete characters (CSI P / DCH)
     /// Delete n characters from cursor position and shift right characters left
     pub fn delete_chars(&mut self, n: usize) {
         self.cancel_pending_wrap();
-        let row = self.cursor_row;
-        let col = self.cursor_col;
+        self.delete_at(self.cursor_row, self.cursor_col, n);
+    }
+
+    fn delete_at(&mut self, row: usize, col: usize, n: usize) {
         let n = n.min(self.cols - col);
+
+        if n == 0 { return; }
+        let blank = self.blank_cell();
+        self.splice_sixel_row(row, col, n, 0);
 
         // Handle wide character at cursor position
         // If cursor is on continuation cell (width=0), clear the orphaned head cell
         if self.cell(row, col).width == 0 && col > 0 {
-            *self.cell_mut(row, col - 1) = Cell::default();
+            *self.cell_mut(row, col - 1) = blank.clone();
         }
 
         // Handle wide character at deletion boundary (col + n)
         // Its head lies inside the deleted range, so the continuation that
         // would shift in to `col` must be blanked.
         if col + n < self.cols && self.cell(row, col + n).width == 0 {
-            *self.cell_mut(row, col + n) = Cell::default();
-        }
-
-        // Handle wide character that will be partially deleted
-        // If the last cell in deletion range is a wide char head, clear its continuation
-        if n > 0 && col + n - 1 < self.cols {
-            let last_deleted = col + n - 1;
-            if self.cell(row, last_deleted).width == 2 && last_deleted + 1 < self.cols {
-                *self.cell_mut(row, last_deleted + 1) = Cell::default();
-            }
+            *self.cell_mut(row, col + n) = blank.clone();
         }
 
         // Left-shift via rotate (avoids per-cell String clone/alloc)
@@ -3030,12 +3682,11 @@ impl Grid {
         }
 
         // Fill right end with spaces (using current background)
-        let blank = self.blank_cell();
         for c in (self.cols - n)..self.cols {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Insert characters (CSI @ / ICH)
@@ -3043,31 +3694,30 @@ impl Grid {
     /// Uses current SGR background color for inserted spaces
     pub fn insert_chars(&mut self, n: usize) {
         self.cancel_pending_wrap();
-        let row = self.cursor_row;
-        let col = self.cursor_col;
+        self.insert_at(self.cursor_row, self.cursor_col, n);
+    }
+
+    fn insert_at(&mut self, row: usize, col: usize, n: usize) {
         let n = n.min(self.cols - col);
+
+        if n == 0 { return; }
+        let blank = self.blank_cell();
+        self.splice_sixel_row(row, col, 0, n);
 
         // Handle wide character at cursor position
         // If cursor is on continuation cell (width=0), the insertion splits the
         // character: clear both halves so neither is left orphaned.
         if self.cell(row, col).width == 0 {
             if col > 0 {
-                *self.cell_mut(row, col - 1) = Cell::default();
+                *self.cell_mut(row, col - 1) = blank.clone();
             }
-            *self.cell_mut(row, col) = Cell::default();
+            *self.cell_mut(row, col) = blank.clone();
         }
 
-        // Handle wide character that will be pushed off the right edge
-        // Check if the cell at (cols-n) is a wide char head that will lose its continuation
-        let shift_boundary = self.cols - n;
-        if shift_boundary > 0 && shift_boundary < self.cols {
-            if self.cell(row, shift_boundary - 1).width == 2 {
-                // Wide char head at shift_boundary-1, continuation at shift_boundary
-                // After shift, continuation goes to shift_boundary+n which might be off-screen
-                // But actually the head will stay, continuation will be overwritten
-                // Clear the head since its continuation will be lost
-                *self.cell_mut(row, shift_boundary - 1) = Cell::default();
-            }
+        // A head shifted into the last column would lose its continuation.
+        let boundary = self.cols - n;
+        if boundary > col && self.cell(row, boundary - 1).width == 2 {
+            *self.cell_mut(row, boundary - 1) = blank.clone();
         }
 
         // Right-shift via rotate (avoids per-cell String clone/alloc)
@@ -3076,12 +3726,11 @@ impl Grid {
         }
 
         // Fill insertion position with spaces (using current background)
-        let blank = self.blank_cell();
         for c in col..(col + n) {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Erase characters (CSI X / ECH)
@@ -3092,6 +3741,10 @@ impl Grid {
         let row = self.cursor_row;
         let col = self.cursor_col;
         let n = n.min(self.cols - col);
+
+        if self.already_blank(row, col, col + n) { return; }
+        self.remove_images_at_cell(row, col, n);
+        self.output_changed = true;
 
         // Handle wide character at start position
         // If start is on continuation cell (width=0), clear the head cell too
@@ -3111,14 +3764,15 @@ impl Grid {
             *self.cell_mut(row, c) = blank.clone();
         }
 
-        self.mark_dirty(row);
+        self.mark_edited(row);
     }
 
     /// Scroll down (CSI T / SD)
     /// Scroll down n lines (blank lines enter from top)
     /// Scrolls within scroll region if set
     pub fn scroll_down(&mut self, n: usize) {
-        self.text_dirty = true;
+        self.note_edit(self.scroll_top);
+        self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;
@@ -3128,6 +3782,7 @@ impl Grid {
         }
 
         // Shift rows down within scroll region
+        self.discard_moved_output(top, bottom);
         self.rotate_rows(top, bottom, bottom + 1 - top - n);
 
         // Fill top with spaces (using current background)
@@ -3143,6 +3798,9 @@ impl Grid {
         self.image_placements.retain_mut(|p| {
             if p.overlay || p.is_virtual {
                 return true;
+            }
+            if !p.is_sixel {
+                return p.scroll_kitty(abs_top, abs_bottom + 1, n, false);
             }
             if p.row >= abs_top && p.row <= abs_bottom {
                 let new_row = p.row + n as u64;
@@ -3171,7 +3829,7 @@ impl Grid {
     pub fn restore_cursor(&mut self) {
         if let Some((row, col)) = self.saved_cursor {
             self.cursor_row = row.min(self.rows - 1);
-            self.cursor_col = col.min(self.cols - 1);
+            self.cursor_col = if col == self.cols && self.modes.auto_wrap { col } else { col.min(self.cols - 1) };
         }
     }
 
@@ -3179,6 +3837,7 @@ impl Grid {
     /// Saves position, pen, charset, origin mode, auto-wrap per VT220 spec
     pub fn save_dec_cursor(&mut self) {
         self.saved_dec_cursor = Some(SavedCursor {
+            cols: self.cols,
             row: self.cursor_row,
             col: self.cursor_col,
             pen: self.pen.clone(),
@@ -3194,7 +3853,11 @@ impl Grid {
     pub fn restore_dec_cursor(&mut self) {
         if let Some(saved) = self.saved_dec_cursor.clone() {
             self.cursor_row = saved.row.min(self.rows - 1);
-            self.cursor_col = saved.col.min(self.cols - 1);
+            self.cursor_col = if saved.auto_wrap && saved.cols == self.cols && saved.col == self.cols {
+                self.cols
+            } else {
+                saved.col.min(self.cols - 1)
+            };
             self.pen = saved.pen;
             self.charset_g0 = saved.charset_g0;
             self.charset_g1 = saved.charset_g1;
@@ -3222,12 +3885,27 @@ impl Grid {
         // Reset pen (SGR)
         self.pen = Pen::default();
         // Reset modes
+        self.modes.reverse_wrap = false;
+        self.modes.theme_updates = false;
+        self.modes.alternate_scroll = false;
+        self.modes.follow_output = false;
+        self.modes.inhibit_input_follow = false;
+        self.modes.visibility_updates = false;
+        self.modes.auto_repeat = true;
+        self.modes.delete_sends_del = false;
+        self.modes.backarrow_sends_bs = false;
+        self.saved_modes.clear();
+        self.sgr_stack.clear();
+        self.attribute_extent = 0;
+        self.sgr_overflow = 0;
+        self.modes.size_updates = false;
         self.modes.insert_mode = false;
         self.modes.origin_mode = false;
         self.modes.auto_wrap = true;
         self.modes.reverse_video = false;
         self.modes.cursor_visible = true;
         self.modes.application_cursor_keys = false;
+        self.modes.application_keypad = false;
         // Reset cursor style
         self.cursor = CursorAppearance::default();
         // Reset scroll region
@@ -3250,54 +3928,43 @@ impl Grid {
         self.mark_all_dirty();
     }
 
-    /// Set palette color (OSC 4)
-    pub fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
-        self.custom_palette[index as usize] = Some((r, g, b));
+    // Preserve explicit overrides across config reloads, even when their
+    // current display color is identical to the configured default.
+    fn replace_palette_entry(&mut self, index: u8, value: Option<Rgb>) -> bool {
+        if self.custom_palette[index as usize] == value { return false; }
+        let color = Color::Indexed(index);
+        let before = self.color_to_rgba(&color, true);
+        self.custom_palette[index as usize] = value;
+        self.color_to_rgba(&color, true) != before
+    }
+
+    fn invalidate_palette(&mut self) {
+        self.palette_changed = true;
+        self.output_changed = true;
         self.mark_all_dirty();
+    }
+
+    pub fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
+        if self.replace_palette_entry(index, Some((r, g, b))) {
+            self.invalidate_palette();
+        }
     }
 
     /// Get palette color (OSC 4 query)
-    pub fn get_palette_color(&self, index: u8) -> (u8, u8, u8) {
-        if let Some((r, g, b)) = self.custom_palette[index as usize] {
-            (r, g, b)
-        } else if let Some(ref palette) = self.ansi_palette {
-            if (index as usize) < 16 {
-                let c = palette[index as usize];
-                (
-                    (c[0] * 255.0) as u8,
-                    (c[1] * 255.0) as u8,
-                    (c[2] * 255.0) as u8,
-                )
-            } else {
-                let c = PALETTE_256[index as usize];
-                (
-                    (c[0] * 255.0) as u8,
-                    (c[1] * 255.0) as u8,
-                    (c[2] * 255.0) as u8,
-                )
-            }
-        } else {
-            let c = PALETTE_256[index as usize];
-            (
-                (c[0] * 255.0) as u8,
-                (c[1] * 255.0) as u8,
-                (c[2] * 255.0) as u8,
-            )
-        }
+    pub fn get_palette_color(&self, index: u8) -> Rgb {
+        self.custom_palette[index as usize].unwrap_or_else(|| {
+            let [r, g, b, _] = self.color_to_rgba(&Color::Indexed(index), true);
+            ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+        })
     }
 
-    /// Reset palette color (OSC 104)
     pub fn reset_palette_color(&mut self, index: Option<u8>) {
-        match index {
-            Some(idx) => {
-                self.custom_palette[idx as usize] = None;
-            }
-            None => {
-                // Reset all
-                self.custom_palette = [None; 256];
-            }
+        let indices = index.map_or(0..=255, |i| i..=i);
+        let mut changed = false;
+        for i in indices {
+            changed |= self.replace_palette_entry(i, None);
         }
-        self.mark_all_dirty();
+        if changed { self.invalidate_palette(); }
     }
 
     /// Check if a DEC private mode is set (for DECRQM)
@@ -3307,29 +3974,244 @@ impl Grid {
             5 => Some(self.modes.reverse_video),
             6 => Some(self.modes.origin_mode),
             7 => Some(self.modes.auto_wrap),
+            8 => Some(self.modes.auto_repeat),
+            66 => Some(self.modes.application_keypad),
+            67 => Some(self.modes.backarrow_sends_bs),
+            1037 => Some(self.modes.delete_sends_del),
             25 => Some(self.modes.cursor_visible),
-            1000 => Some(self.modes.mouse_mode == MouseMode::X10),
+            9 => Some(self.modes.mouse_mode == MouseMode::X10),
+            1000 => Some(self.modes.mouse_mode == MouseMode::Normal),
             1002 => Some(self.modes.mouse_mode == MouseMode::ButtonEvent),
             1003 => Some(self.modes.mouse_mode == MouseMode::AnyEvent),
             1004 => Some(self.modes.send_focus_events),
+            1005 => Some(self.modes.mouse_utf8),
             1006 => Some(self.modes.mouse_sgr),
             1016 => Some(self.modes.mouse_sgr_pixels),
             1049 => Some(self.alternate_screen.is_some()),
             2004 => Some(self.modes.bracketed_paste),
+            45 => Some(self.modes.reverse_wrap),
+            1010 => Some(!self.modes.follow_output),
+            1011 => Some(self.scroll_on_input && !self.modes.inhibit_input_follow),
+            1007 => Some(self.modes.alternate_scroll),
+            2031 => Some(self.modes.theme_updates),
+            2033 => Some(self.modes.visibility_updates),
+            2048 => Some(self.modes.size_updates),
             2026 => Some(self.modes.synchronized_update),
             80 => Some(self.modes.sixel_display_mode),
             12 => Some(self.cursor.blink),
             47 | 1047 => Some(self.alternate_screen.is_some()),
             1015 => Some(self.modes.mouse_urxvt),
+            1070 => Some(self.sixel_registers.is_none()),
             8452 => Some(self.modes.sixel_cursor_right),
             _ => None, // Unknown mode
         }
     }
 
+    pub(super) fn push_sgr(&mut self, mask: u32) {
+        // Count excess pushes so matching pops cannot consume an outer frame.
+        if self.sgr_stack.len() == 10 {
+            self.sgr_overflow = self.sgr_overflow.saturating_add(1);
+        } else {
+            self.sgr_stack.push((mask, self.pen.clone()));
+        }
+    }
+
+    pub(super) fn pop_sgr(&mut self) {
+        if self.sgr_overflow != 0 {
+            self.sgr_overflow -= 1;
+            return;
+        }
+        let Some((mask, saved)) = self.sgr_stack.pop() else { return };
+        if mask == u32::MAX {
+            let protected = self.protected();
+            self.pen = saved;
+            self.pen.attrs.set(CellAttrs::PROTECTED, protected);
+            return;
+        }
+        for (code, attr) in [
+            (1, CellAttrs::BOLD), (2, CellAttrs::DIM), (3, CellAttrs::ITALIC),
+            (5, CellAttrs::BLINK), (7, CellAttrs::INVERSE), (8, CellAttrs::HIDDEN),
+            (9, CellAttrs::STRIKE),
+        ] {
+            if mask & (1u32 << code) != 0 {
+                self.pen.attrs.set(attr, saved.attrs.contains(attr));
+            }
+        }
+        if mask & (1 << 4) != 0 || (mask & (1 << 21) != 0
+            && (saved.underline_style == UnderlineStyle::Double || self.pen.underline_style == UnderlineStyle::Double))
+        {
+            self.set_underline_style(saved.underline_style);
+        }
+        if mask & (1 << 30) != 0 { self.pen.fg = saved.fg; }
+        if mask & (1 << 31) != 0 { self.pen.bg = saved.bg; }
+    }
+
+    /// DEC rectangles are inclusive and one-based, relative to the margins in DECOM.
+    pub(super) fn rectangle(&self, [top, left, bottom, right]: [usize; 4])
+        -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)>
+    {
+        let (base, last) = if self.modes.origin_mode { self.scroll_region() } else { (0, self.rows - 1) };
+        let start = base + top.saturating_sub(1).min(last - base);
+        let end = if bottom == 0 { last + 1 } else { (base + bottom).min(last + 1) };
+        let left = left.saturating_sub(1).min(self.cols - 1);
+        let right = if right == 0 { self.cols } else { right.min(self.cols) };
+        (start < end && left < right).then_some((start..end, left..right))
+    }
+
+    /// DECERA, DECSERA and DECFRA leave the cursor and line wrapping alone.
+    pub(super) fn edit_rectangle(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>,
+        fill: Option<char>, selective: bool)
+    {
+        let blank = self.blank_cell();
+        let replacement = if let Some(ch) = fill {
+            let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
+            let ch = if charset == Charset::DecSpecial { map_dec_special(ch) } else { ch };
+            Cell {
+                grapheme: char_to_smolstr(ch), width: 1, hyperlink: None,
+                fg: self.pen.fg, bg: self.pen.bg, attrs: self.pen.attrs,
+                underline_style: self.pen.underline_style, underline_color: self.pen.underline_color,
+            }
+        } else {
+            blank.clone()
+        };
+        for row in rows {
+            // Repair a bisected wide glyph, but never extend a fill past the rectangle.
+            let mut col = cols.start;
+            let mut end = cols.end;
+            if col > 0 && self.cell(row, col).width == 0 { col -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            let mut changed = false;
+            while col < end {
+                if selective && self.cell(row, col).attrs.contains(CellAttrs::PROTECTED) {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < end {
+                    let old = self.cell(row, col);
+                    if selective && old.attrs.contains(CellAttrs::PROTECTED) { break; }
+                    let mut space;
+                    let target = if selective {
+                        // DECSERA changes the character but keeps its rendition.
+                        space = old.clone();
+                        space.grapheme = SPACE.clone();
+                        space.width = 1;
+                        space.hyperlink = None;
+                        space.attrs.remove(CellAttrs::IS_EMOJI | CellAttrs::WIDE_SPACER | CellAttrs::SIZED_TEXT);
+                        &space
+                    } else if cols.contains(&col) {
+                        &replacement
+                    } else {
+                        &blank
+                    };
+                    if old != target {
+                        *self.cell_mut(row, col) = target.clone();
+                        changed = true;
+                    }
+                    col += 1;
+                }
+                self.remove_images_at_cell(row, start, col - start);
+            }
+            if changed {
+                self.output_changed = true;
+                self.mark_edited(row);
+            }
+        }
+    }
+
+    /// Copy bottom-up when moving down, so overlapping copies need only one row of scratch.
+    pub(super) fn copy_rectangle(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>,
+        top: usize, left: usize)
+    {
+        let Some((dest_rows, dest_cols)) = self.rectangle([top, left, 0, 0]) else { return };
+        let height = rows.len().min(dest_rows.len());
+        let width = cols.len().min(dest_cols.len());
+        let left = dest_cols.start;
+        let end = left + width;
+        let mut line = Vec::with_capacity(width);
+        for i in 0..height {
+            let offset = if dest_rows.start > rows.start { height - i - 1 } else { i };
+            let dest = dest_rows.start + offset;
+            line.clear();
+            line.extend_from_slice(&self.screen_row(rows.start + offset)[cols.start..cols.start + width]);
+            if line[0].width == 0 { line[0] = self.blank_cell(); }
+            if line[width - 1].width == 2 { line[width - 1] = self.blank_cell(); }
+            self.remove_images_at_cell(dest, left, width);
+            if self.screen_row(dest)[left..end] == line { continue; }
+            self.clear_wide_char_at(dest, left);
+            self.clear_wide_char_at(dest, end - 1);
+            self.cells[dest][left..end].clone_from_slice(&line);
+            self.mark_edited(dest);
+            self.output_changed = true;
+        }
+    }
+
+    pub(super) fn change_rectangle_attrs(&mut self, rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>, set: CellAttrs, clear: CellAttrs, toggle: CellAttrs)
+    {
+        for row in rows.clone() {
+            let stream = self.attribute_extent != 2;
+            let mut start = if stream && row > rows.start { 0 } else { cols.start };
+            let mut end = if stream && row + 1 < rows.end { self.cols } else { cols.end };
+            // Compact rows do not distinguish typed trailing spaces from padding.
+            // Follow the same content boundary as reflow, keeping interior spaces.
+            if stream {
+                end = end.min(row_content_len(self.screen_row(row)));
+                if start >= end { continue; }
+            }
+            if start > 0 && self.cell(row, start).width == 0 { start -= 1; }
+            if end < self.cols && self.cell(row, end).width == 0 { end += 1; }
+            let mut changed = false;
+            for col in start..end {
+                let old = self.cell(row, col).attrs;
+                let attrs = ((old - clear) | set) ^ toggle;
+                if attrs == old { continue; }
+                let cell = self.cell_mut(row, col);
+                cell.attrs = attrs;
+                if (old ^ attrs).contains(CellAttrs::UNDERLINE) {
+                    cell.underline_style = if attrs.contains(CellAttrs::UNDERLINE) {
+                        UnderlineStyle::Single
+                    } else { UnderlineStyle::None };
+                }
+                changed = true;
+            }
+            if changed {
+                self.mark_dirty(row);
+                self.output_changed = true;
+            }
+        }
+    }
+
+    pub(super) fn rectangle_sgr(&self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> String {
+        let first = self.cell(rows.start, cols.start);
+        let mut common = Pen {
+            attrs: first.attrs,
+            fg: first.fg,
+            bg: first.bg,
+            underline_style: first.underline_style,
+            underline_color: first.underline_color,
+        };
+        for row in rows {
+            for col in cols.clone() {
+                let cell = self.cell(row, col);
+                common.attrs &= cell.attrs;
+                if cell.fg != common.fg { common.fg = Color::Default; }
+                if cell.bg != common.bg { common.bg = Color::Default; }
+                if cell.underline_style != common.underline_style { common.underline_style = UnderlineStyle::None; }
+                if cell.underline_color != common.underline_color { common.underline_color = None; }
+                if common == Pen::default() { return "0".into(); }
+            }
+        }
+        Self::format_sgr(&common)
+    }
+
     /// The current SGR state as SGR parameters (for DECRQSS), starting
     /// with 0 so that replaying it reproduces the state exactly
     pub fn pen_sgr(&self) -> String {
-        let pen = &self.pen;
+        Self::format_sgr(&self.pen)
+    }
+
+    fn format_sgr(pen: &Pen) -> String {
         let mut sgr = vec!["0".to_string()];
         for (attr, code) in [
             (CellAttrs::BOLD, "1"),
@@ -3374,6 +4256,8 @@ impl Grid {
     /// Repeat last character (CSI b / REP)
     pub fn repeat_char(&mut self, n: usize) {
         let ch = self.last_char;
+        if ch == '\0' || n == 0 { return; }
+        self.output_changed = true;
         for _ in 0..n {
             self.put_char(ch);
         }
@@ -3434,6 +4318,7 @@ impl Grid {
 
     /// Switch to alternate screen buffer (?1049 set)
     pub fn enter_alternate_screen(&mut self) {
+        self.note_edit(0);
         if self.alternate_screen.is_some() {
             return; // Already in alternate screen
         }
@@ -3467,11 +4352,11 @@ impl Grid {
             ),
         };
         self.alternate_screen = Some(saved);
+        self.saved_dec_cursor = self.inactive_alt_cursor.take();
         // Clear screen and reset state for alternate buffer
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
-        self.cursor_row = 0;
-        self.cursor_col = 0;
+        // 1049 inherits the active position, including pending wrap.
         self.pen = Pen::default();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -3482,6 +4367,8 @@ impl Grid {
     /// Return to main screen buffer (?1049 reset)
     pub fn leave_alternate_screen(&mut self) {
         if let Some(saved) = self.alternate_screen.take() {
+            self.note_edit(0);
+            self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
             // Damage and pending scroll copies belong to the alternate screen.
@@ -3518,6 +4405,7 @@ impl Grid {
 
     /// Switch to alternate screen without cursor save (?1047 set)
     pub fn enter_alternate_screen_1047(&mut self) {
+        self.note_edit(0);
         if self.alternate_screen.is_some() {
             return;
         }
@@ -3548,10 +4436,9 @@ impl Grid {
             ),
         };
         self.alternate_screen = Some(saved);
+        self.saved_dec_cursor = self.inactive_alt_cursor.take();
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
-        self.cursor_row = 0;
-        self.cursor_col = 0;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.mark_all_dirty();
@@ -3561,6 +4448,8 @@ impl Grid {
     /// Clears alternate screen before switching back (per xterm spec)
     pub fn leave_alternate_screen_1047(&mut self) {
         if let Some(saved) = self.alternate_screen.take() {
+            self.note_edit(0);
+            self.inactive_alt_cursor = self.saved_dec_cursor.take();
             self.saved_dec_cursor = saved.saved_dec_cursor;
             let (cols, rows) = (self.cols, self.rows);
             // Damage and pending scroll copies belong to the alternate screen.
@@ -3585,8 +4474,10 @@ impl Grid {
         }
     }
 
-    /// Check if in alternate screen
-    #[allow(dead_code)]
+    pub fn pointer_shape(&self) -> super::pointer_shape::PointerShape {
+        self.pointers[self.is_alternate_screen() as usize].last().copied().unwrap_or_default()
+    }
+
     pub fn is_alternate_screen(&self) -> bool {
         self.alternate_screen.is_some()
     }
@@ -3607,6 +4498,7 @@ impl Grid {
         }
 
         // Shift down
+        self.discard_moved_output(self.cursor_row, bottom);
         self.rotate_rows(self.cursor_row, bottom, bottom + 1 - self.cursor_row - n);
 
         // Clear inserted rows (using current background)
@@ -3617,7 +4509,7 @@ impl Grid {
 
         // Mark affected rows as dirty
         for row in self.cursor_row..=bottom {
-            self.mark_dirty(row);
+            self.mark_edited(row);
         }
     }
 
@@ -3636,7 +4528,7 @@ impl Grid {
         pixel_height: u32,
         cell_width: u32,
         cell_height: u32,
-        cursor: ImageCursor,
+        mode: ImageMode,
         display_cols: u32,
         display_rows: u32,
         z_index: i32,
@@ -3654,13 +4546,17 @@ impl Grid {
 
         let mut placement = ImagePlacement {
             id,
-            row: 0,
-            col: 0,
+            row: self.cursor_row as u64,
+            col: self.cursor_col,
             width_cells: 0,
             height_cells: 0,
             pixel_width,
             pixel_height,
-            overlay: cursor == ImageCursor::Stay,
+            clipped_top: 0,
+            clipped_bottom: 0,
+            named: matches!(mode, ImageMode::Kitty { named: true, .. }),
+            is_sixel: matches!(mode, ImageMode::SixelBelow | ImageMode::SixelRight | ImageMode::SixelDisplay),
+            overlay: matches!(mode, ImageMode::Kitty { overlay: true, .. } | ImageMode::SixelDisplay),
             z: z_index,
             offset_x,
             offset_y,
@@ -3677,12 +4573,27 @@ impl Grid {
             rel_h: 0,
             rel_v: 0,
         };
+        if placement.is_sixel { self.image_cell_size = Some((cell_width, cell_height)); }
         let (width_cells, height_cells) = placement.cells(cell_width, cell_height);
         (placement.width_cells, placement.height_cells) = (width_cells, height_cells);
 
         // Decoded images already obey this limit on each pixel axis. Apply
         // the same bound to explicit display sizes before moving the cursor.
         if width_cells > 16_384 || height_cells > 16_384 {
+            return Vec::new();
+        }
+
+        let overlay = placement.overlay;
+        if !overlay {
+            self.resolve_pending_wrap();
+            placement.row = self.scrollback_total + self.cursor_row as u64;
+            placement.col = self.cursor_col;
+        }
+        // Only the last numbered overlay can be replaced without changing
+        // stacking order, moving the cursor or creating another placement.
+        if overlay && placement.named && placement_id != 0
+            && self.image_placements.last() == Some(&placement)
+        {
             return Vec::new();
         }
 
@@ -3693,7 +4604,7 @@ impl Grid {
             self.cursor_col,
             width_cells,
             height_cells,
-            if cursor == ImageCursor::Stay { 1 } else { 0 }
+            u8::from(placement.overlay)
         );
 
         let mut superseded: Vec<u32> = Vec::new();
@@ -3701,107 +4612,43 @@ impl Grid {
         // the earlier one (moving or resizing it without flicker).
         self.remove_placement(id, placement_id);
 
-        if cursor == ImageCursor::Stay {
-            // C=1: place image at cursor position, do not move cursor
-            // Overlay mode: text writes don't remove this image
-            // Overlay uses screen-relative row (doesn't scroll with text)
-            let new_row = self.cursor_row as u64;
-            let new_col = self.cursor_col;
-            let new_row_end = new_row + height_cells as u64;
-            let new_col_end = new_col + width_cells;
+        let row_end = placement.row + height_cells as u64;
+        let col_end = placement.col + width_cells;
+        // Cell coverage can retire anonymous video frames, but is no
+        // proof of opacity and must never delete a named Kitty layer.
+        if !placement.named {
             self.image_placements.retain(|p| {
-                if !p.overlay || p.z != z_index {
-                    return true;
-                }
-                let p_row_end = p.row + p.height_cells as u64;
-                let p_col_end = p.col + p.width_cells;
-                let fully_covered = p.row >= new_row
-                    && p_row_end <= new_row_end
-                    && p.col >= new_col
-                    && p_col_end <= new_col_end;
-                if fully_covered {
+                if !p.named && p.overlay == overlay && !p.is_virtual && p.z == z_index && p.is_sixel == placement.is_sixel
+                    && p.row >= placement.row && p.row + p.height_cells as u64 <= row_end
+                    && p.col >= placement.col && p.col + p.width_cells <= col_end
+                {
                     superseded.push(p.id);
-                    false
-                } else {
-                    true
+                    return false;
                 }
+                true
             });
-
-            placement.row = new_row;
-            placement.col = new_col;
-            self.push_placement(placement);
-        } else {
-            let mut new_row = self.cursor_row as u64 + self.scrollback_total;
-            let mut new_col = self.cursor_col;
-            // Sixel video streaming dedup (z < 0 only): mpv --vo=sixel
-            // sends frames at z=-1 with cursor positions corrupted by
-            // interleaved status text. Reuse the first frame's position.
-            // For z >= 0 (Kitty graphics, static sixel), just remove
-            // fully-covered placements without position reuse — apps like
-            // yazi place different images at different positions.
-            if z_index < 0 {
-                // Sixel video streaming dedup: only supersede z<0
-                // placements whose rows OVERLAP with the new image.
-                // This allows consecutive `chafa -f sixel` calls to
-                // stack images vertically while still deduplicating
-                // mpv's repeated same-position frames.
-                let new_row_end = new_row + height_cells as u64;
-                let mut reuse_pos: Option<(u64, usize)> = None;
-                self.image_placements.retain(|p| {
-                    if p.overlay || p.is_virtual || p.z != z_index {
-                        return true;
-                    }
-                    let p_row_end = p.row + p.height_cells as u64;
-                    let overlaps = new_row < p_row_end && new_row_end > p.row;
-                    if overlaps {
-                        if reuse_pos.is_none() {
-                            reuse_pos = Some((p.row, p.col));
-                        }
-                        superseded.push(p.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some((prev_row, prev_col)) = reuse_pos {
-                    new_row = prev_row;
-                    new_col = prev_col;
-                }
-            } else {
-                // z >= 0: remove fully-covered placements at same z
-                let new_row_end = new_row + height_cells as u64;
-                let new_col_end = new_col + width_cells;
-                self.image_placements.retain(|p| {
-                    if p.overlay || p.is_virtual || p.z != z_index {
-                        return true;
-                    }
-                    let p_row_end = p.row + p.height_cells as u64;
-                    let p_col_end = p.col + p.width_cells;
-                    let fully_covered = p.row >= new_row
-                        && p_row_end <= new_row_end
-                        && p.col >= new_col
-                        && p_col_end <= new_col_end;
-                    if fully_covered {
-                        superseded.push(p.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-
-            placement.row = new_row;
-            placement.col = new_col;
-            self.push_placement(placement);
-
+        }
+        let mut placed = true;
+        if !overlay {
             // Kitty and Sixel mode 8452 leave the cursor just to the right
             // on the last row. Resolve wrapping before scrolling so a
             // placement ending on the bottom row need not scroll twice.
             let right = self.cursor_col + width_cells;
-            let beside = cursor == ImageCursor::Right && right < self.cols;
+            let beside = matches!(mode, ImageMode::Kitty { overlay: false, .. } | ImageMode::SixelRight) && right < self.cols;
             let target_cursor_row = self.cursor_row + height_cells - usize::from(beside);
-            if target_cursor_row >= self.rows {
-                let scroll_needed = target_cursor_row + 1 - self.rows;
+            let inside = (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row);
+            let bottom = if inside { self.scroll_bottom } else { self.rows - 1 };
+            let non_scrollback_region = self.scroll_top > 0
+                || self.scroll_bottom + 1 < self.rows
+                || self.alternate_screen.is_some();
+            let mut deferred = if !placement.is_sixel && inside && target_cursor_row > bottom && non_scrollback_region {
+                Some(placement)
+            } else {
+                self.push_placement(placement);
+                None
+            };
+            if inside && target_cursor_row > bottom {
+                let scroll_needed = target_cursor_row - bottom;
                 let region_height = self.scroll_bottom - self.scroll_top + 1;
                 let mut remaining = scroll_needed;
                 while remaining > 0 {
@@ -3809,19 +4656,33 @@ impl Grid {
                     self.scroll_up(batch);
                     remaining -= batch;
                 }
-                self.cursor_row = self.rows - 1;
-            } else {
-                self.cursor_row = target_cursor_row;
+                if let Some(mut p) = deferred.take() {
+                    let room = self.cursor_row - self.scroll_top;
+                    let clipped = scroll_needed.saturating_sub(room);
+                    if clipped < p.height_cells {
+                        p.row = self.scrollback_total + (self.cursor_row - (scroll_needed - clipped)) as u64;
+                        p.height_cells -= clipped;
+                        p.clipped_top += clipped;
+                        self.push_placement(p);
+                    } else {
+                        placed = false;
+                    }
+                }
             }
+            self.cursor_row = target_cursor_row.min(bottom);
             self.cursor_col = if beside { right } else { 0 };
+        } else {
+            self.push_placement(placement);
         }
 
         // The new image changes the pixels of the rows it covers. Without
         // this a pane that prints nothing after the image (yazi's preview,
         // `img2sixel; sleep`) is never redrawn and the image stays unseen.
-        if let Some(p) = self.image_placements.last() {
-            let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
-            self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+        if placed {
+            if let Some(p) = self.image_placements.last() {
+                let top = if p.overlay { p.row + self.scrollback_total } else { p.row };
+                self.mark_image_rows_dirty(&[(top, p.covered_rows())]);
+            }
         }
 
         // A covered placement can share its pixel data with another placement.
@@ -3834,7 +4695,7 @@ impl Grid {
     /// supported as parents.
     pub fn find_parent(&self, id: u32, placement_id: u32) -> Option<&ImagePlacement> {
         self.image_placements.iter().find(|p| {
-            p.id == id && !p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
+            p.named && p.id == id && !p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
         })
     }
 
@@ -3949,20 +4810,28 @@ impl Grid {
     /// it goes at the cursor, which then moves below it, or with ?8452 to
     /// its right on its last row, as xterm does.
     pub fn place_sixel(&mut self, id: u32, width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u32> {
-        let place = |grid: &mut Self, cursor| {
-            grid.place_image(id, 0, width, height, cell_w, cell_h, cursor, 0, 0,
+        let place = |grid: &mut Self, mode| {
+            grid.place_image(id, 0, width, height, cell_w, cell_h, mode, 0, 0,
                 0, // z=0: removed by text writes (yazi preview clear)
                 0, 0, 0, 0, 0, 0)
         };
         if self.modes.sixel_display_mode {
             let cursor = (self.cursor_row, self.cursor_col);
             (self.cursor_row, self.cursor_col) = (0, 0);
-            let superseded = place(self, ImageCursor::Stay);
+            let superseded = place(self, ImageMode::SixelDisplay);
             (self.cursor_row, self.cursor_col) = cursor;
             return superseded;
         }
-        let cursor = if self.modes.sixel_cursor_right { ImageCursor::Right } else { ImageCursor::Below };
-        place(self, cursor)
+        let mode = if self.modes.sixel_cursor_right { ImageMode::SixelRight } else { ImageMode::SixelBelow };
+        place(self, mode)
+    }
+
+    /// Re-key internal placements without changing their pixels or stacking order.
+    pub(super) fn rename_image(&mut self, old: u32, new: u32) {
+        let saved = self.alternate_screen.iter_mut().flat_map(|alt| &mut alt.image_placements);
+        for placement in self.image_placements.iter_mut().chain(saved) {
+            if placement.id == old { placement.id = new; }
+        }
     }
 
     /// Filter both screens. Returns whether the visible screen changed.
@@ -3982,6 +4851,8 @@ impl Grid {
             self.image_placements.drain(..excess);
             self.mark_images_dirty();
         }
+        self.placement_added = true;
+        self.output_changed = true;
         self.image_placements.push(placement);
     }
 
@@ -4090,15 +4961,7 @@ impl Grid {
             }
             self.cells.resize_with(new_rows, Row::default);
             for row in &mut self.cells {
-                // A cut through a span needs the original dense representation.
-                if row.cells.get().is_none() && row.spans.last().is_none_or(|s| s.end() <= new_cols) {
-                    row.ascii.resize(new_cols, b' ');
-                } else {
-                    row.resize(new_cols, Cell::default());
-                    if let Some(last) = row.last_mut().filter(|c| c.width == 2) {
-                        *last = Cell::empty();
-                    }
-                }
+                row.resize_columns(new_cols);
             }
             self.cols = new_cols;
             self.rows = new_rows;
@@ -4108,6 +4971,15 @@ impl Grid {
         }
 
         if !reflowed {
+            if !self.is_alternate_screen() {
+                let limit = self.scrollback_total + new_rows as u64;
+                self.shell.commands.retain(|cmd| cmd.iter().all(|&(r, c)| r < limit && c <= new_cols));
+                for pos in self.shell.output.iter_mut().chain([&mut self.shell.pending_prompt]) {
+                    if pos.is_some_and(|(r, c)| r >= self.scrollback_total + new_rows as u64 || c > new_cols) {
+                        *pos = None;
+                    }
+                }
+            }
             let lost = self.scrollback_total - self.scrollback.len() as u64 - oldest;
             for mark in positions {
                 *mark = mark.and_then(|(r, c)| {
@@ -4175,11 +5047,7 @@ impl Grid {
             })
         {
             for row in self.scrollback.iter_mut().chain(&mut self.cells) {
-                if let Some(cells) = row.cells.get_mut() {
-                    cells.resize_with(new_cols, Cell::default);
-                } else {
-                    row.ascii.resize(new_cols, b' ');
-                }
+                row.resize_columns(new_cols);
             }
             self.cols = new_cols;
             return false;
@@ -4221,8 +5089,23 @@ impl Grid {
             self.saved_cursor.map(|(row, col)| (history_len + row, col)),
             Some((history_len, 0)),
             positions[0], positions[1], positions[2], positions[3],
+            self.shell.output[0].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
+            self.shell.output[1].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
         ];
-        let mut new_marks = [None; 8];
+        let mut new_marks = [None; 10];
+        // Visit historical endpoints once, even with a long scrollback.
+        let mut history = self.shell.commands.iter().flatten().copied().map(Some)
+            .chain([self.shell.pending_prompt]).collect::<Vec<_>>();
+        let mut ordered = Vec::new();
+        for (index, mark) in history.iter_mut().enumerate() {
+            if let Some((row, col)) = mark.take() {
+                if let Some(row) = row.checked_sub(oldest_line) {
+                    ordered.push((row as usize, col, index));
+                }
+            }
+        }
+        ordered.sort_unstable();
+        let mut ordered = ordered.into_iter().peekable();
         // Most scrollback precedes all cursor and viewport marks.
         let first_mark = marks.iter().flatten().map(|&(r, _)| r).min().unwrap_or(0);
 
@@ -4233,11 +5116,12 @@ impl Grid {
         let mut prompts = VecDeque::new();
 
         for mut logical in self.logical_lines() {
-            let marked = if logical.start_row < history_len {
-                self.scrollback[logical.start_row].prompt
+            let old_row = |i: usize| if i < history_len {
+                &self.scrollback[i]
             } else {
-                self.cells[logical.start_row - history_len].prompt
+                &self.cells[i - history_len]
             };
+            let marked = old_row(logical.start_row).prompt;
             let start = logical.start_row;
             let end = start + logical.row_offsets.len();
             let count = anchors.partition_point(|&(row, _)| row < end);
@@ -4252,7 +5136,7 @@ impl Grid {
                 padding_budget -= extra;
                 reflowed_rows.resize_with(reflowed_rows.len() + extra, || Row::blank(new_cols));
                 reflowed_wrapped.resize(reflowed_rows.len(), false);
-            } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && here.is_empty()
+            } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && !old_row(start).bookmark && here.is_empty()
                 && end == start + 1 && row_content_len(&logical.cells) == 0
                 && !marks[..4].iter().flatten().any(|&(row, _)| row == start)
             {
@@ -4289,6 +5173,18 @@ impl Grid {
                 content_end = content_end.max(dest.saturating_add(p.covered_rows()));
             }
 
+            while let Some((row, col, i)) = ordered.next_if(|&(row, _, _)| row < end) {
+                if row < start { continue; }
+                if i % 3 == 0 {
+                    history[i] = Some((oldest_line + reflowed_rows.len() as u64, 0));
+                } else if let Some(index) = logical.cell_index(row, col) {
+                    let chunk = starts.partition_point(|&s| s <= index).saturating_sub(1);
+                    let col = index - starts[chunk];
+                    if col <= new_cols {
+                        history[i] = Some((oldest_line + (reflowed_rows.len() + chunk) as u64, col));
+                    }
+                }
+            }
             // A position maps to the output row holding its source cell.
             if end > first_mark {
                 // The cursor may stay just past a full row (pending wrap).
@@ -4298,6 +5194,13 @@ impl Grid {
                     let col = index - starts[chunk];
                     // A cursor in blank padding can land exactly at the new
                     // margin. Only preserve wrap after an actual full row.
+                    if i >= 8 {
+                        if col <= new_cols {
+                            *new_mark = Some((reflowed_rows.len() + chunk, col));
+                        }
+                        *mark = None;
+                        continue;
+                    }
                     if i >= 4 && col >= new_cols { continue; }
                     let wrap = i == 0 && col == new_cols
                         && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
@@ -4307,10 +5210,19 @@ impl Grid {
                 }
             }
 
+            let first_chunk = reflowed_rows.len();
             for (i, chunk) in chunks.into_iter().enumerate() {
                 if row_content_len(&chunk) != 0 { content_end = content_end.max(reflowed_rows.len() + 1); }
                 reflowed_rows.push(Row::from_reflow(chunk));
                 reflowed_wrapped.push(i < n_chunks - 1);
+            }
+            // A cursor-line bookmark can also be on a soft continuation.
+            for (i, &offset) in logical.row_offsets.iter().enumerate() {
+                if old_row(start + i).bookmark {
+                    let dest = first_chunk + starts.partition_point(|&s| s <= offset).saturating_sub(1);
+                    reflowed_rows[dest].bookmark = true;
+                    content_end = content_end.max(dest + 1);
+                }
             }
         }
         let [new_cursor, new_saved_dec, new_saved, old_top, ..] = new_marks;
@@ -4366,6 +5278,18 @@ impl Grid {
                 (r < self.scrollback.len() + new_rows).then_some((r, c))
             });
         }
+        for pos in &mut history {
+            *pos = pos.filter(|&(r, _)| (lost..screen_start + new_rows).contains(&((r - oldest_line) as usize)));
+        }
+        self.shell.pending_prompt = history.pop().flatten();
+        self.shell.commands = history.chunks_exact(3).filter_map(|cmd| match cmd {
+            &[Some(prompt), Some(start), Some(end)] => Some([prompt, start, end]),
+            _ => None,
+        }).collect();
+        for (pos, mapped) in self.shell.output.iter_mut().zip(&new_marks[8..]) {
+            *pos = mapped.filter(|&(r, _)| r >= lost && r < screen_start + new_rows)
+                .map(|(r, c)| (oldest_line + r as u64, c));
+        }
         self.scrollback_total = oldest_line + screen_start as u64;
         let retained_start = self.scrollback_total - self.scrollback.len() as u64;
         placements.retain(|p| {
@@ -4385,6 +5309,7 @@ impl Grid {
         (self.cursor_row, self.cursor_col) = screen_pos((new_cursor_row, new_cursor_col));
         if let (Some(saved), Some(pos)) = (&mut self.saved_dec_cursor, new_saved_dec) {
             (saved.row, saved.col) = screen_pos(pos);
+            saved.cols = new_cols;
         }
         if let (Some(saved), Some(pos)) = (&mut self.saved_cursor, new_saved) {
             *saved = screen_pos(pos);
@@ -4445,12 +5370,18 @@ impl LogicalLine {
 /// Re-wrap a logical line's cells to fit within `new_cols` columns.
 /// Returns a Vec of rows, each row is a Vec<Cell> of exactly `new_cols` length.
 fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
-    // Trim trailing empty cells from the logical line
-    let content_len = row_content_len(cells).max(anchor_end);
+    // A uniform background-only suffix fills the remainder of the final
+    // row. It must not create extra rows when the pane gets narrower.
+    let fill = trailing_fill(cells);
+    let content_len = if let Some(fill) = fill {
+        cells.iter().rposition(|c| c != fill).map_or(0, |i| i + 1)
+    } else {
+        row_content_len(cells)
+    }.max(anchor_end);
 
     if content_len == 0 {
         // Empty line -> single empty row
-        return (vec![vec![Cell::default(); new_cols]], vec![0]);
+        return (vec![vec![fill.cloned().unwrap_or_default(); new_cols]], vec![0]);
     }
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
@@ -4505,6 +5436,9 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
             cont.fg = cell.fg;
             cont.bg = cell.bg;
             cont.attrs = cell.attrs;
+            cont.hyperlink = cell.hyperlink.clone();
+            cont.underline_style = cell.underline_style;
+            cont.underline_color = cell.underline_color;
             current_row[col + 1] = cont;
         }
         col += w;
@@ -4515,9 +5449,15 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
         }
     }
 
-    // Push the last row
+    if let Some(fill) = fill {
+        current_row[col..].fill(fill.clone());
+    }
     rows.push(current_row);
     (rows, starts)
+}
+
+fn trailing_fill(cells: &[Cell]) -> Option<&Cell> {
+    cells.last().filter(|c| c.bg != Color::Default && **c == (Cell { bg: c.bg, ..Cell::default() }))
 }
 
 /// Count the number of meaningful (non-empty) cells from the start of a row.
@@ -4586,6 +5526,26 @@ mod tests {
     }
 
     #[test]
+    fn printable_prefix_handles_unaligned_blocks_and_short_tails() {
+        let mut buf = [b'~'; 192];
+        for start in 0..32 {
+            for len in 0..=128 {
+                let bytes = &mut buf[start..start + len];
+                assert_eq!(printable_prefix(bytes), len);
+                for pos in [0, 15, 16, 31, 32, 63, 64, 95, 96, len.saturating_sub(1)] {
+                    if pos >= len { continue; }
+                    for byte in [0, 0x1b, 0x1f, b' ', 0x7f, 0x80, 0xe3, 0xff] {
+                        bytes[pos] = byte;
+                        let expected = bytes.iter().take_while(|&&b| (32..=126).contains(&b)).count();
+                        assert_eq!(printable_prefix(bytes), expected, "start={start} len={len} pos={pos}");
+                    }
+                    bytes[pos] = b'~';
+                }
+            }
+        }
+    }
+
+    #[test]
     fn printable_prefix_stops_at_every_control_and_utf8_lane() {
         let mut buf = [b'x'; 79];
         for offset in 0..buf.len() {
@@ -4596,6 +5556,22 @@ mod tests {
             }
             buf[offset] = b'x';
         }
+    }
+
+    #[test]
+    fn edit_band_requires_contiguous_damage_including_the_cursor() {
+        let mut g = Grid::new(80, 24);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.clear_dirty();
+        g.cursor_row = 21;
+        g.mark_dirty(20);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.mark_dirty(21);
+        assert_eq!(g.cursor_edit_band(), Some((20, 22)));
+        g.mark_dirty(23);
+        assert_eq!(g.cursor_edit_band(), None);
+        g.mark_dirty(22);
+        assert_eq!(g.cursor_edit_band(), Some((20, 24)));
     }
 
     #[test]
@@ -4801,6 +5777,24 @@ mod tests {
                 grid.scroll_up(1);
             }
             assert!(!grid.line_wrapped(0));
+        }
+    }
+
+    #[test]
+    fn a_widening_selector_needs_room_for_both_cells() {
+        for (base, selector) in [('❤', '\u{fe0f}'), ('1', '\u{20e3}'), ('✌', '🏽')] {
+            for cols in [1, 4] {
+                let mut g = Grid::new(cols, 2);
+                g.modes.auto_wrap = cols == 1;
+                g.cursor_col = cols - 1;
+                g.put_char(base);
+                g.clear_dirty();
+                g.put_char(selector);
+                assert_eq!(g.cell(0, cols - 1).grapheme.as_str(), base.to_string());
+                assert_eq!(g.cell(0, cols - 1).width, 1);
+                assert_eq!((g.cursor_row, g.cursor_col), (0, cols));
+                assert!(!g.is_row_dirty(0));
+            }
         }
     }
 
@@ -5118,6 +6112,53 @@ mod tests {
     }
 
     #[test]
+    fn resize_keeps_erase_background_without_wrapping_blank_padding() {
+        for text in ["", "ab", "abcdefg", "日abcde"] {
+            let mut g = Grid::with_scrollback(10, 4, 20);
+            put_str(&mut g, text);
+            g.set_bg(Color::Indexed(4));
+            g.erase_in_line(0);
+            g.set_bg(Color::Default);
+            g.carriage_return();
+            g.linefeed();
+            put_str(&mut g, "next");
+            let original = g.screen_row(0).to_vec();
+            g.resize(5, 4);
+            let last = usize::from(text.len() > 5);
+            assert_eq!(g.scrollback_len(), 0);
+            assert!(!g.is_line_wrapped(last));
+            assert_eq!(g.cell(last, 4).bg, Color::Indexed(4));
+            assert_eq!(g.cell(last + 1, 0).ch(), 'n');
+            g.resize(10, 4);
+            assert_eq!(g.screen_row(0), original);
+            g.resize(14, 4);
+            assert_eq!(g.cell(0, 13).bg, Color::Indexed(4));
+        }
+    }
+
+    #[test]
+    fn resize_extends_background_on_alternate_screen_and_compact_history() {
+        let mut g = Grid::with_scrollback(8, 2, 20);
+        g.set_bg(Color::Indexed(5));
+        g.erase_in_line(0);
+        g.scroll_up(1);
+        g.resize(6, 2);
+        assert!(g.history_is_compact(0));
+        g.resize(12, 2);
+        assert!(g.history_is_compact(0));
+        assert_eq!(g.history_cell(0, 11).unwrap().bg, Color::Indexed(5));
+        g.enter_alternate_screen();
+        g.set_bg(Color::Indexed(6));
+        g.erase_in_line(0);
+        g.resize(16, 2);
+        assert_eq!(g.cell(0, 15).bg, Color::Indexed(6));
+        g.cursor_col = 15;
+        g.put_char('a');
+        g.resize(17, 2);
+        assert_eq!(g.cell(0, 16).bg, Color::Default);
+    }
+
+    #[test]
     fn fast_path_resize_clamps_the_cursor() {
         let mut grid = Grid::with_scrollback(16, 3, 100);
         put_str(&mut grid, "user@host:~$ ");
@@ -5135,6 +6176,28 @@ mod tests {
         grid.resize(4, 10);
         assert_eq!(grid.scrollback_len(), 0);
         assert_eq!(rows_text(&grid)[0], "1234");
+    }
+
+    #[test]
+    fn wide_character_edit_boundaries_use_the_erase_background() {
+        for (col, op, blanks) in [
+            (1, 'P', &[1, 5][..]), (2, 'P', &[1, 5]),
+            (2, '@', &[1, 2, 3, 5]), (1, '@', &[1, 5]),
+            (2, 'x', &[1]), (1, 'x', &[2]),
+        ] {
+            let mut g = Grid::with_scrollback(6, 2, 0);
+            for ch in "a界b字".chars() { g.put_char(ch); }
+            g.cursor_col = col;
+            g.set_bg(Color::Indexed(4));
+            match op {
+                'P' => g.delete_chars(1),
+                '@' => g.insert_chars(1),
+                _ => g.put_char('x'),
+            }
+            for &i in blanks {
+                assert_eq!(g.cell(0, i), &g.blank_cell(), "{op} at {col}, blank {i}");
+            }
+        }
     }
 
     #[test]
@@ -5202,7 +6265,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 480/20 = 24 rows. cursor should land at row 24, not inside image.
         assert_eq!(g.cursor_row, 24);
         assert_eq!(g.cursor_col, 0);
@@ -5216,7 +6279,7 @@ mod tests {
         g.cursor_row = 30; // near bottom (40 rows)
         g.cursor_col = 0;
         // Image 24 rows tall, only 10 rows below cursor → must scroll
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // cursor should be at rows-1 = 39, below image
         assert_eq!(g.cursor_row, 39);
         // image placement should exist
@@ -5228,34 +6291,21 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 16;
         // Image exactly fills remaining rows: 24 rows, rows_below=24
-        g.place_image(1, 0, 640, 480, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 480, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 16 + 24 = 40 = rows → needs scroll
         assert_eq!(g.cursor_row, 39);
     }
 
-    // ---- z<0 dedup (sixel video) ----
-
     #[test]
-    fn sixel_dedup_reuses_position() {
+    fn negative_kitty_images_keep_independent_positions() {
         let mut g = make_grid();
-        g.cursor_row = 0;
-        g.cursor_col = 2;
-        // Frame 1: z=-1, placed at (0,2)
-        let sup = g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
-        assert!(sup.is_empty());
-        assert_eq!(g.image_placements.len(), 1);
-        assert_eq!(g.image_placements[0].col, 2);
-
-        // Frame 2: cursor drifted to col 56 (mpv status pollution)
-        // but same row → overlaps → dedup fires
-        g.cursor_row = 0;
-        g.cursor_col = 56;
-        let sup = g.place_image(2, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, -1, 0, 0, 0, 0, 0, 0);
-        assert_eq!(sup.len(), 1); // superseded frame 1
-        assert_eq!(sup[0], 1);
-        assert_eq!(g.image_placements.len(), 1);
-        // Should reuse frame 1's position, NOT cursor col 56
-        assert_eq!(g.image_placements[0].col, 2);
+        for (id, col) in [(1, 2), (2, 56)] {
+            g.cursor_row = 0;
+            g.cursor_col = col;
+            let old = g.place_image(id, 0, 100, 60, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, -1, 0, 0, 0, 0, 0, 0);
+            assert!(old.is_empty());
+        }
+        assert_eq!(g.image_placements.iter().map(|p| p.col).collect::<Vec<_>>(), [2, 56]);
     }
 
     #[test]
@@ -5264,14 +6314,14 @@ mod tests {
         // First chafa -f sixel at row 0
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 640, 200, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 200/20 = 10 rows. cursor now at row 10.
         assert_eq!(g.cursor_row, 10);
         assert_eq!(g.image_placements.len(), 1);
 
         // Second chafa -f sixel at row 10 (below first)
         g.cursor_col = 2;
-        g.place_image(2, 0, 640, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 640, 200, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Both images should coexist (different rows, no overlap)
         assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.image_placements[0].id, 1);
@@ -5279,16 +6329,37 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_image_by_text_redraws_the_rows_it_covered() {
+    fn cropping_an_image_by_text_redraws_the_rows_it_covered() {
         let mut g = make_grid();
         g.cursor_row = 3;
         g.cursor_col = 0;
-        g.place_image(1, 0, 100, 60, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 60, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.clear_dirty();
         g.cursor_row = 3;
         g.put_char('X');
-        assert!(g.image_placements.is_empty());
+        assert_eq!(g.image_placements.len(), 2);
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn margins_clip_scaled_images_and_preserve_crossing_placements() {
+        let mut g = make_grid();
+        for (id, row, col) in [(1, 2, 0), (2, 4, 8)] {
+            g.cursor_row = row;
+            g.cursor_col = col;
+            g.place_image(id, 0, 1, 1, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 4, 4, 0, 0, 0, 0, 0, 0, 0);
+        }
+        g.scroll_top = 2;
+        g.scroll_bottom = 5;
+        let fixed = g.image_placements[1].clone();
+        g.scroll_up(1);
+        g.scroll_down(2);
+        let p = &g.image_placements[0];
+        assert_eq!((p.row, p.height_cells), (4, 2));
+        assert_eq!(p.visible_region(10., 20.), (0., 40., 40., (0., 0.25, 1., 0.75)));
+        assert_eq!(p.cells(10, 20), (4, 2));
+        g.scroll_up(4);
+        assert_eq!(g.image_placements, [fixed]);
     }
 
     #[test]
@@ -5297,7 +6368,7 @@ mod tests {
         g.cursor_row = 2;
         g.cursor_col = 0;
         // 4 rows tall, starting inside a 2..=3 region and extending below it.
-        g.place_image(1, 0, 100, 80, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 100, 80, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.scroll_top = 2;
         g.scroll_bottom = 3;
         g.clear_dirty();
@@ -5307,16 +6378,111 @@ mod tests {
     }
 
     #[test]
-    fn sixel_removed_by_text_writes() {
+    fn sixel_insert_delete_move_only_the_edited_band() {
+        let mut g = Grid::with_scrollback(8, 6, 10);
+        g.place_sixel(1, 55, 47, 10, 20);
+        g.cursor_row = 1;
+        g.cursor_col = 2;
+        g.insert_chars(1);
+        let strips = |g: &Grid| g.image_placements.iter()
+            .map(|p| (p.row, p.col, p.source_rect())).collect::<Vec<_>>();
+        assert_eq!(strips(&g), [
+            (0, 0, (0, 0, 55, 20)), (2, 0, (0, 40, 55, 7)),
+            (1, 0, (0, 20, 20, 20)), (1, 3, (20, 20, 35, 20)),
+        ]);
+        g.delete_chars(2);
+        assert_eq!(strips(&g)[3], (1, 2, (30, 20, 25, 20)));
+        g.cursor_col = 0;
+        g.insert_chars(5);
+        assert_eq!(strips(&g)[3], (1, 7, (30, 20, 10, 20)));
+        g.delete_chars(8);
+        assert_eq!(strips(&g).len(), 2);
+    }
+
+    #[test]
+    fn partial_line_erase_only_removes_intersecting_sixels() {
+        let mut g = make_grid();
+        g.cursor_col = 5;
+        g.place_sixel(1, 20, 20, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = 7;
+        g.erase_in_line(0);
+        g.cursor_col = 4;
+        g.erase_in_line(1);
+        assert!(g.references_image(1));
+        g.cursor_col = 5;
+        g.erase_in_line(1);
+        assert_eq!(g.image_placements[0].source_rect(), (10, 0, 10, 20));
+        g.erase_in_line(2);
+        assert!(!g.references_image(1));
+    }
+
+    #[test]
+    fn sixel_erase_keeps_layer_order_and_partial_edge_pixels() {
+        let mut g = make_grid();
+        g.place_sixel(1, 45, 55, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = 3;
+        g.place_sixel(2, 10, 20, 10, 20);
+        g.cursor_row = 1;
+        g.cursor_col = 1;
+        g.erase_chars(1);
+        assert_eq!(g.image_placements.last().unwrap().id, 2);
+        assert_eq!(g.image_placements[1].source_rect(), (0, 40, 45, 15));
+        assert_eq!(g.image_placements[3].source_rect(), (20, 20, 25, 20));
+        g.erase_in_display(0);
+        assert_eq!(g.image_placements.iter().map(|p| p.source_rect()).collect::<Vec<_>>(),
+            [(0, 0, 45, 20), (0, 20, 10, 20), (0, 0, 10, 20)]);
+        g.erase_in_display(1);
+        assert!(g.image_placements.is_empty());
+    }
+
+    #[test]
+    fn widening_grapheme_covers_the_entire_destination() {
+        for materialized in [false, true] {
+            let mut g = make_grid();
+            g.place_sixel(1, 30, 20, 10, 20);
+            g.cursor_row = 0;
+            g.put_char('❤');
+            if materialized { assert_eq!(g.cell(0, 0).width, 1); }
+            g.put_char('\u{fe0f}');
+            assert_eq!(g.cell(0, 0).width, 2);
+            assert_eq!(g.image_placements[0].source_rect(), (20, 0, 10, 20));
+        }
+        let mut g = make_grid();
+        g.cursor_row = 1;
+        g.place_sixel(1, 30, 20, 10, 20);
+        g.cursor_row = 0;
+        g.cursor_col = g.cols - 1;
+        for ch in "❤️".chars() { g.put_char(ch); }
+        assert_eq!((g.cursor_row, g.cursor_col), (1, 2));
+        assert_eq!(g.image_placements[0].source_rect(), (20, 0, 10, 20));
+    }
+
+    #[test]
+    fn widening_grapheme_in_insert_mode_keeps_following_text() {
+        let mut g = make_grid();
+        for ch in "界abc".chars() { g.put_char(ch); }
+        g.cursor_col = 0;
+        g.modes.insert_mode = true;
+        for ch in "❤️".chars() { g.put_char(ch); }
+        assert_eq!(g.cell(0, 2).ch(), '界');
+        assert_eq!(g.cell(0, 3).width, 0);
+        assert_eq!(g.cell(0, 4).ch(), 'a');
+    }
+
+    #[test]
+    fn sixel_cropped_by_text_writes() {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 2;
-        g.place_image(1, 0, 960, 720, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 960, 720, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 0;
         g.cursor_col = 2;
         g.put_char('X');
-        // z=0 image removed by text write (yazi preview clear)
-        assert_eq!(g.image_placements.len(), 0);
+        assert_eq!(g.image_placements.len(), 2);
+        assert_eq!(g.image_placements[0].source_rect(), (0, 20, 960, 700));
+        assert_eq!(g.image_placements[1].source_rect(), (10, 0, 950, 20));
     }
 
     // ---- z>=0 dedup (kitty/yazi) ----
@@ -5327,28 +6493,32 @@ mod tests {
         // Image A at (0, 5)
         g.cursor_row = 0;
         g.cursor_col = 5;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements[0].col, 5);
 
         // Image B at (10, 20) — different position, z=0
         g.cursor_row = 10;
         g.cursor_col = 20;
-        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Should NOT reuse image A's position
         assert_eq!(g.image_placements.last().unwrap().col, 20);
     }
 
     #[test]
-    fn kitty_image_removed_by_text_write() {
+    fn kitty_image_survives_text_writes_and_partial_erases() {
         let mut g = make_grid();
         g.cursor_row = 5;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: false, named: true }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(g.image_placements.len(), 1);
-        // Write text over the image area (z>=0 should be removed)
         g.cursor_row = 5;
         g.cursor_col = 0;
         g.put_char('X');
+        g.erase_in_line(2);
+        g.erase_in_display(0);
+        g.erase_in_display(1);
+        assert_eq!(g.image_placements.len(), 1);
+        g.erase_in_display(2);
         assert_eq!(g.image_placements.len(), 0);
     }
 
@@ -5359,7 +6529,7 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Overlay should survive text writes
         g.cursor_row = 0;
         g.cursor_col = 0;
@@ -5371,16 +6541,16 @@ mod tests {
     fn clear_screen_removes_overlays_keeps_scrollback() {
         let mut g = make_grid();
         // A normal image that scrolls fully into the scrollback.
-        g.place_image(1, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 20, 20, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = g.rows - 1;
         for _ in 0..g.rows {
             g.linefeed();
         }
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(2, 0, 20, 20, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 20, 20, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.cursor_row = 3;
-        g.place_image(3, 0, 20, 20, 10, 20, ImageCursor::Below, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(3, 0, 20, 20, 10, 20, ImageMode::SixelBelow, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         g.erase_in_display(2);
         let ids: Vec<u32> = g.image_placements.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![1]);
@@ -5391,10 +6561,27 @@ mod tests {
         let mut g = make_grid();
         g.cursor_row = 0;
         g.cursor_col = 0;
-        g.place_image(1, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        g.place_image(2, 0, 200, 200, 10, 20, ImageCursor::Stay, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(1, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        g.place_image(2, 0, 200, 200, 10, 20, ImageMode::Kitty { overlay: true, named: false }, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // Second overlay at same position should supersede first
         assert_eq!(g.image_placements.len(), 1);
         assert_eq!(g.image_placements[0].id, 2);
     }
+}
+
+#[test]
+fn releases_require_matching_pane_and_negotiated_press() {
+    let mut a = KeyboardState::default();
+    let mut b = KeyboardState::default();
+    a.note_press(4);
+    a.kitty_push(3);
+    b.kitty_push(3);
+    assert!(!a.take_release(4));
+    a.note_press(4);
+    assert!(!b.take_release(4));
+    assert!(a.take_release(4));
+    assert!(!a.take_release(4));
+    a.note_press(4);
+    a.kitty_pop(1);
+    assert!(!a.take_release(4));
 }

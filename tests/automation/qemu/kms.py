@@ -61,6 +61,40 @@ def read_layers(guest, planes):
     return ImageChops.add(top.convert("RGB"), background)
 
 
+def check_cursor_shapes(guest, directory, layers):
+    # This VKMS module exposes a 256px cursor centered at 512,384.
+    def cursor():
+        state = guest.shell("sudo cat /sys/kernel/debug/dri/1/state")
+        if terminal_layers(state) != layers:
+            raise AssertionError("OSC 22 changed the video or text plane")
+        for plane in re.split(r"(?m)^plane\[", state)[1:]:
+            if "crtc-pos=256x256+384+256" in plane:
+                return int(re.search(r"\n\s*fb=(\d+)", plane)[1])
+
+    def read(fb):
+        data = guest.shell(f"sudo ./probe /dev/dri/card1 {fb} | gzip -1", binary=True)
+        return gzip.decompress(data)
+
+    previous = cursor()
+    assert previous
+    shapes = {"crosshair": read(previous)}
+    for i, name in enumerate(("text", "pointer", "wait", "default", "crosshair") * 2):
+        guest.shell(f"touch shape-{i}")
+        # With a live replacement VKMS allocates the new FB before it
+        # releases the previous one. Avoid reading a just-retired ID.
+        wait_for(name, lambda: (fb := cursor()) and fb != previous, 5)
+        previous = cursor()
+        pixels = read(previous)
+        image = Image.frombytes("RGBA", (256, 256), pixels, "raw", "BGRA")
+        image.save(directory / f"cursor-{i}.png")
+        if not image.getbbox() or shapes.setdefault(name, pixels) != pixels:
+            raise AssertionError(f"missing or changed cursor artwork for {name}")
+    assert len(set(shapes.values())) == 5
+    allocations = guest.shell("grep -c 'Allocated cursor shape' bcon.log || true")
+    assert int(allocations) == 5, f"{allocations} cursor buffers for five shapes"
+    print("PASS cursor shapes, position and stable content planes", flush=True)
+
+
 def live_terminal(guest, directory):
     # Only inside this disposable guest, after both probes have released DRM.
     # Present VKMS as the first connected card to the normal seat backend.
@@ -73,9 +107,12 @@ def live_terminal(guest, directory):
     Image.new("RGB", (360, 680), "red").save(preview, format="PNG")
     guest.shell("cat >colors.png && cp colors.png reverse.png", preview.getvalue())
     guest.shell("bash -s", (HERE / "start.sh").read_bytes())
+    # The first modeset discovers planes. An image submitted before that
+    # is correctly composited by GL and has no reason to be repainted.
+    wait_for("VKMS plane discovery", lambda: "Hardware cursor enabled" in guest.shell("cat bcon.log"), 10)
     previous = []
     pictures = {}
-    for i in range(11):
+    for i in range(16):
         guest.shell(f"touch go-{i}")
 
         current = []
@@ -85,7 +122,7 @@ def live_terminal(guest, directory):
             state = guest.shell("sudo cat /sys/kernel/debug/dri/1/state")
             planes = terminal_layers(state)
             (directory / f"state-{i}").write_text(state)
-            if len(planes) != (1 if i == 9 else 2) or planes == previous:
+            if len(planes) != (1 if i in (9, 14) else 2) or planes == previous:
                 return False
             current = planes
             return True
@@ -101,6 +138,23 @@ def live_terminal(guest, directory):
             image = read_layers(guest, current)
             image.save(directory / f"subtitle-{i}.png")
             pictures[i] = image.crop((8, 108, 1008, 608))
+        if i == 10:
+            expected = pictures[10].copy()
+            pair = [current]
+        if i >= 11:
+            if i == 11:
+                if current[1] != previous[1]:
+                    raise AssertionError("image edit replaced terminal plane")
+                pair.append(current)
+            if i in (12, 13) and current != pair[i % 2]:
+                raise AssertionError(f"frame {i} did not reuse retired buffer")
+            x, y = {11: (0, 0), 13: (170, 98)}.get(i, (982, 493))
+            expected.paste((0, 0, 0) if i == 14 else (i, 210, 40), (x, y, x + 18, y + 7))
+            actual = read_layers(guest, current).crop((8, 108, 1008, 608))
+            actual.save(directory / f"patch-{i}.png")
+            diff = ImageChops.difference(actual, expected)
+            if diff.getbbox():
+                raise AssertionError(f"frame {i} patch mismatch at {diff.getbbox()}")
         previous = current
     # The cursor that forces the GL reference is outside the image.
     diff = ImageChops.difference(pictures[8], pictures[9])
@@ -111,6 +165,7 @@ def live_terminal(guest, directory):
     if not ImageChops.difference(pictures[8], pictures[10]).getbbox():
         raise AssertionError("missing subtitle")
     print("PASS bcon independent video and text updates, subtitles and cursor fallback", flush=True)
+    check_cursor_shapes(guest, directory, previous)
     guest.shell("touch start-yazi")
 
     def preview_visible():

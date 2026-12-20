@@ -358,7 +358,7 @@ impl CurlyShader {
 /// Receive rectangle center, radius, corner radius via vertex attributes,
 /// pass SDF calculation parameters to fragment shader.
 const UI_VERTEX_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_center;
@@ -388,7 +388,7 @@ void main() {
 ///
 /// Calculate rounded rectangle using SDF, anti-alias with smoothstep.
 const UI_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_pos;
 in vec2 v_center;

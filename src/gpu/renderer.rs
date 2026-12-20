@@ -392,8 +392,6 @@ impl CurlyRenderer {
             gl.bind_vertex_array(Some(vao));
 
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let vbo_size = CURLY_MAX_RUNS * 4 * CURLY_VERTEX_FLOATS * 4;
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_size as i32, glow::DYNAMIC_DRAW);
 
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 

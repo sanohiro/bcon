@@ -2,6 +2,12 @@
 
 English | **[Japanese](keybinds.ja.md)**
 
+Configured shortcuts require the exact Ctrl, Shift and Alt combination.
+Adding Super leaves the key available to the application. For example,
+Ctrl+0 resets the font, while Super+Ctrl+0 can reach a Kitty keyboard
+protocol application. Changing modifiers during key repeat does not
+start a different configured shortcut.
+
 ## Default Keybinds
 
 | Action | Default | Vim | Emacs | Description |
@@ -23,12 +29,63 @@ English | **[Japanese](keybinds.ja.md)**
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
+| Swap Panes | `Ctrl+Shift+P` then `Arrow` | `Ctrl+Shift+P` then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
-| Close Tab | `Ctrl+Shift+Q` | same | same | Close active tab |
-| Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab |
-| Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab |
+| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab |
+| Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab. Hold to stop at the last tab, press again to wrap |
+| Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab. Hold to stop at the first tab, press again to wrap |
+
+## Jump from a notification
+
+`Ctrl+Shift+N` lists notifications across tabs, newest first. The number
+after `P` identifies the source pane. Use the arrows or wheel to scroll
+and press `Enter` on the first entry marked `>`, or click any visible
+entry. If the destination tab is zoomed, the source pane takes the zoom.
+Press `Esc` to dismiss the panel or `c` to clear the active pane's history.
+In service mode, other panes appear only for the same login user.
+
+## Search and history
+
+Open search with `Ctrl+Shift+F`, type a query and press `Enter`. Each new
+search starts with case-sensitive literal matching.
+
+- `Ctrl+W` toggles `Whole word` in search. Matches cannot touch a Unicode word character on either side, including across soft wraps. History remembers this option. Outside search the key stays available to applications.
+- `Ctrl+I` toggles case sensitivity. The bar shows `Ignore case` when enabled.
+- `Ctrl+R` toggles regular expressions. For example, `Build[0-9]+` matches `Build42`.
+- `Up` and `Down` recall queries and their options. Move past the newest query to restore the draft. Each pane keeps up to 50 entries in memory.
+- After a match, use `n` and `Shift+N` for the next and previous results. Press `Esc` to exit.
+
+Regular expressions run on logical lines joined across soft wraps.
+They skip trailing spaces and zero-length matches. Regex and case-insensitive
+searches report an error if a logical line exceeds 1 MiB of UTF-8.
+
+## Swap panes
+
+Press `Ctrl+Shift+P` and choose a neighbor with an arrow within four
+seconds. Hold or release `Ctrl+Shift` between the two keys. Press `Esc`
+to cancel. The pane navigation keys also choose a direction, so the Vim
+preset accepts `H/J/K/L`. Focus follows the moved pane and the split ratios stay fixed.
+With a single pane or while zoomed, the prefix goes to the application.
+The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
+
+Focus and swap commands choose a pane sharing the requested edge. When
+several panes touch it, the longest shared segment wins. Equal edges favor the most recently
+focused pane, including even splits that differ by one pixel due to rounding.
+Resize commands leave the split ratio unchanged while zoomed. At the outer edge
+of the layout the command leaves the panes and focus in place.
+
+Set `swap_pane` under `[keybinds]` to change the prefix or use `[]` to
+disable it. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
+and `swap_down` are unbound by default. Remove any explicit bindings
+such as `alt+shift+left` from older settings to release those keys.
+
+```toml
+[keybinds]
+swap_pane = "alt+shift+s"
+swap_right = "alt+shift+l"
+```
 
 ## Virtual consoles
 
@@ -68,15 +125,26 @@ select_left = []
 
 ## Mouse controls
 
-- Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse.
-- Tilt the wheel or slide two fingers sideways on a touchpad to scroll horizontally.
-- Swipe left or right with three fingers to switch bcon tabs.
+- Drag the gap between panes with the left mouse button. The blue guide previews the new divider. Release to resize or press `Esc` to cancel. Double-click to make that split even. These operations preserve keyboard focus and respect the minimum pane size.
+- During a drag, three-finger swipes and pinch gestures cannot switch tabs or change the font size.
+- Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
+- Drag a tab to a second underlined slot to move it there. Release outside the tab bar or press `Esc` to cancel the move. The tab you pressed stays focused.
+- Set `mouse.hide_after_ms = 2000` to hide the pointer after two seconds without pointer input. A drag keeps it visible. Movement, a click or scrolling reveals it. The default is zero (disabled).
+- With `mouse.hide_when_typing = true`, printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it.
+- On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
+- `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
+- Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
+- Slide two fingers vertically to move through bcon's history pixel by pixel. Lifting your fingers aligns the nearest row. Selection, search and copy mode keep whole-row steps.
+- Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
+- Swipe left or right with three fingers to switch bcon tabs. A swipe that starts vertically does not switch tabs if it turns sideways.
 - Side buttons depend on the application. For example, a browser can use them for Back and Forward.
 
 ## Numeric keypad
 
 Turn NumLock on to type digits or off to use the navigation keys. For example, `Ctrl+PageDown` on the keypad switches to the next tab with NumLock off.
 On some keyboard layouts, holding Shift temporarily reverses NumLock.
+
+Applications that request disambiguation or all-key reporting through the Kitty keyboard protocol receive distinct keypad codes and the Super modifier.
 
 ## Custom Keybinds
 
@@ -94,8 +162,9 @@ Enter copy mode with `Ctrl+Shift+Space` (default) to navigate and select text us
 
 | Key | Action |
 |-----|--------|
-| `h/j/k/l` | Move cursor |
-| `w/b` | Word forward/backward |
+| `h/j/k/l` | Move cursor. Left and right step over whole glyphs and across soft wraps. |
+| `%` | Jump from a bracket to its matching partner across lines and scrollback (including Japanese brackets). |
+| `w/b` | Move between whitespace-delimited words, including across lines and history. |
 | `0/$` | Line start/end |
 | `g/G` | Top/bottom of buffer |
 | `v` | Start/toggle selection |

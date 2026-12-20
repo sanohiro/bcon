@@ -7,6 +7,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support FbTerm indexed foreground, background and palette settings alongside standard SGR. Parse fixed-length Linux console palette changes and resets without consuming subsequent text.
+
+- Support VTE progress properties over OSC 666 and conditional newlines before shell prompts with OSC 133 L.
+- Answer DEC display extent, terminal state and device status requests without scheduling a frame.
+
+- Support backward horizontal and vertical positioning, VT terminal parameter reports, rxvt private mode toggles, foreground and background color aliases, and cell metrics queries.
+- Support UTF-8 mouse coordinates and DEC application keypad input. Applications can control scrollback following within the user's input preferences.
+
+- Report common text attributes in a rectangle, and support DEC rectangular fill, copy, erase, selective erase and attribute changes.
+- Report and restore cursor position, pending wrap, DEC attributes and supported character sets. Answer status requests for attribute extent, screen height and modifyOtherKeys.
+- Insert and delete columns within scrolling margins, shift text horizontally, and support DEC back and forward index controls.
+
+- Save and restore text attributes and palettes with xterm controls, including selected attributes, numbered palettes and palette and title stack reports.
+- Report and restore tab stops, save more DEC private modes individually, and answer DEC printer and locator status requests.
+- Support legacy Backspace mode (DECBKM) and querying, disabling and resetting modifyOtherKeys.
+
+- Support X10 press-only mouse tracking (DECSET 9) and XTGETTCAP queries for 70 modified navigation key combinations.
+- Accept OSC 777 desktop notifications and Kitty shell working directory reports through OSC 7.
+
+- Jump between matching brackets with `%` in copy mode, including nested pairs in scrollback and Japanese brackets.
+- Accept literal absolute paths in OSC 7 and quoted or unquoted OSC 9;9 working directory reports for the copy-path fallback.
+- Support application control of key repeat (DECARM) and legacy Delete reporting (private mode 1037), including mode queries and save/restore.
+- Reorder tabs by dragging or with the optional `move_tab_left` and `move_tab_right` bindings.
+- Detach a running pane into a new tab or join a single-pane tab to the left neighbor with the optional `detach_pane`, `join_tab_right` and `join_tab_down` bindings.
+- Switch the focused split between horizontal and vertical layouts with the optional `toggle_split_orientation` binding.
+- Hide the pointer after a configurable idle interval with `mouse.hide_after_ms` (disabled by default).
+- Render joined emoji in tab titles with the configured emoji font. Mark clipped tab titles with an ellipsis and keep grapheme clusters intact when shortening labels and notifications.
+- Drag a pane divider to preview a new split, release to apply, press Escape to cancel or double-click to restore equal sizes.
+- Show directional resize cursors on pane dividers and support OSC 22 `ew-resize` and `ns-resize` pointers.
+- Switch between recently focused panes in the current tab with the optional `toggle_last_pane` binding.
+- Scroll horizontally or vertically over the tab bar to switch tabs, stopping at the first and last tabs.
+- Navigate OSC 1337 SetMark cursor-line bookmarks using the existing previous and next prompt bindings.
+- Set and clear horizontal tab stops with CTC and restore eight-column spacing with DECST8C.
+- Recognize legacy synchronized output delimiters `DCS = 1 s ST` and `DCS = 2 s ST` alongside DEC mode 2026.
+- Toggle Unicode whole-word matching with Ctrl+W in search. Optional actions can copy the working directory (including OSC 7 and OSC 1337 CurrentDir reports), paste as a single line, or switch to the last tab.
+- Configure multiline paste confirmation, middle-click paste and automatic scrolling on input. Existing defaults are unchanged.
+- Copy visible links with the optional `copy_url` shortcut. Configure double-click selection with `mouse.word_delimiters` and `mouse.select_quoted`, and hide the pointer with `mouse.hide_when_typing`.
+- Report pane visibility with CSI ? 998 n and DEC mode 2033. Support selection colors (OSC 17, 19, 117 and 119) and one- or two-cell widths for a single grapheme (OSC 66).
+- Translate vertical wheel steps into cursor keys when an alternate-screen application enables DEC mode 1007 without mouse reporting.
+
+- Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
+
+### Changed
+
+- Skip background scans for compact foreground-only text in the grid and scrollback. Start underline rendering at the first underline or hyperlink found in the background pass.
+- Avoid redrawing text and indexed images for equivalent palette overrides while preserving them across configuration reloads.
+
+- Mark a background tab with an amber underline on a visual bell until selected. Bells on the current tab still flash the screen.
+- Replace pasted control characters other than tabs and line breaks with spaces in plain and bracketed paste.
+- Read OSC titles, links and other text payloads without allocating a parameter for every embedded semicolon.
+- Stop preliminary DRM device checks at the first suitable monitor and defer EDID reads to display setup.
+- Reuse the retained framebuffer when reconnecting a display at the same size. Share the screen copy shader across size changes.
+- Skip separate blink wakeups for hidden or steady cursors and panes without blinking text.
+- Wake the main loop when IME setup or screenshot saving completes. Skip idle IME socket reads and share one wakeup across queued events while preserving input order.
+- Avoid repaints for Kitty frame edits outside all visible crops, transparent blends, identical pixel writes and repeated placement of the same numbered overlay at the end of the placement list.
+- Keep direct video scanout and early texture uploads available when other image placements are entirely in scrollback.
+- Reduce glyph texture transfers when new text or emoji wraps from the end of one atlas row to the start of the next.
+- Scroll overflowing tab bars only far enough to show the active tab. Skip hidden titles when the visible range is independent of title widths.
+
+- Filter reduced images independently on each axis in GLES, up to an 8×8 texel footprint.
+- Combine queued DRM change notifications for the active card and ignore changes known to come from a different device.
+- Holding a tab navigation shortcut stops at the first or last tab. Press it again to wrap.
+- Reverse direction in a tab bar, notification list or URL picker without losing the first wheel step to a previous partial step.
+- Closing the active tab returns to the most recently used open tab, including when its last shell exits.
+- Reuse split rectangles and dividers across redraws. Prefer the most recently focused neighbor when shared edges are equal.
+- Reuse multiple matching image textures within a frame under the existing cache limits. Batch background clears across disjoint rows.
+- Avoid redundant frames at scrollback and selection boundaries. Compute a copy-mode half-page move in one step.
+
+- Reuse LCD text shader uniforms until the viewport, rotation or rendering settings change.
+
+- Restore software pointer damage per back buffer on stable text screens. Skip empty image passes and off-pane quads before normal texture uploads.
+
+- Skip pane redraws when navigation has no target, resizing cannot change the split, or zoom has only one pane.
+
+- Skip redraws for hidden text cursor movement, stationary Kitty animations and completed searches in hidden panes. Defer GPU work while the only visible pane holds a synchronized update.
+- Reuse hardware pointer shapes across OSC 22 changes and skip exporting input fences that KMS cannot use.
+- Transfer only the changed region of a Kitty image when the GL texture or retired KMS buffer is one or two edits behind. On OpenGL ES 3 and retired KMS buffers, transfer distant edits separately when that saves at least 512 KiB.
+- Reuse retired KMS buffers for alternating images and skip repeated attempts to display unchanged transparent pixels on opaque planes.
+- Wake the event loop when a Kitty file transfer finishes, preserving command order and the existing timeout.
+- Skip cursor updates within the same display pixel, including motion against the screen edge.
+
+### Fixed
+
+- Keep the service username prompt alive on `Ctrl+C` and `Ctrl+\`. Honor `LOGIN_PLAIN_PROMPT` and offer a manual retry when login is unavailable.
+- Select one main login banner, merge same-named issue fragments by directory priority and expand os-release fields independently in each file.
+
+- Leave the launching shell's terminal settings untouched when libseat and evdev handle input, even if bcon is killed.
+- Let systemd recover from repeated rapid login child failures while keeping normal logouts in the same process.
+- Keep draining terminal output between EGL recovery attempts so applications can continue writing while the display is unavailable.
+
+- Start the console after systemd's VT setup and recover through getty when the automatic VT provider is missing. Respect masked providers.
+- Retry system XKB settings when a configured keyboard layout fails to compile.
+- Retry the first busy frame after one refresh interval when available, keeping the longer backoff for repeated failures.
+- Skip non-desktop DRM outputs such as VR headsets during monitor selection and hotplug.
+
+- Keep mouse clicks on scrollback local and adjust cell and pixel reports for the visible portion of the live screen. A drag released over history ends at its last live position.
+- Show static segments for indeterminate progress instead of a percentage.
+- Recognize mixed-case links, FTP, FTPS, SFTP and local file paths with a file scheme. Exclude unmatched brackets and avoid listing embedded URLs twice.
+
+- Wait for a complete string terminator before answering OSC and DCS queries. Cancelled queries no longer send stray replies or apply partial changes.
+- Keep selective erase protection independent of saved SGR styles. Ignore multi-parameter mouse sequences that previously scrolled the screen or deleted lines.
+
+- Keep copy-mode movement on whole characters and follow words across wrapped lines and scrollback.
+- Preserve narrow characters when an emoji selector cannot fit, and resize trailing erase backgrounds without wrapping blank padding into new lines.
+- Keep Sixel images visible during Kitty graphics deletion and round Sixel RGB percentages and grayscale lightness to the nearest channel value.
+- Parse file URI paths without query strings or fragments and keep ConEmu commands from generating spurious notifications.
+
+- Keep Sixel and anonymous Kitty graphics visible when a Kitty transmission claims the same image ID.
+- Send CRLF for legacy Return and keypad Enter when an application enables newline mode (CSI 20 h).
+- Reject configuration FIFOs without waiting for a writer, preserving the current settings on reload.
+- Keep NOTIFY_SOCKET out of terminal sessions and send STOPPING=1 on orderly shutdown after readiness, including for abstract Unix sockets.
+- Recompute the rollback mode and rotation when a second monitor makes the original display profile ambiguous.
+- Keep duplicate DRM timings with different driver labels from crowding out recovery options.
+- Wait for a direct config write to close before reloading and recheck settings after a file watcher queue overflow.
+- Prevent small scheduling delays from accumulating during Kitty animation playback.
+- Reject incomplete CTA data when reporting HDR support and decode the display's desired luminance range.
+- Prevent swipe and pinch gestures during a drag from changing tabs or font size.
+- Keep fully transparent pixels from tinting adjacent colors during image scaling.
+- Pause animations placed beyond the right edge until a placement comes back into view.
+- Keep extra mouse buttons and wheel reports in the original pane during a drag across a split.
+- Start a fresh selection after a triple click, another button press or dragging out of a cell and back.
+- Keep the original pane's pointer shape during a drag and use the default pointer over modal controls.
+- Ignore three-finger swipes that start vertically before turning sideways.
+- Keep mouse reports out of the application while the URL picker is open. Scroll through pages and keep the picker open at either end.
+- Setting `keyboard.repeat_rate = 0` disables repeat. Navigation and Ctrl, Alt or Super shortcuts keep the pointer visible with `mouse.hide_when_typing`.
+- Keep search, IME composition, copy status and notification controls above the tab strip. Match notification clicks and page steps to the visible rows.
+- Keep the selected IME candidate visible when a large font leaves too little room for the entire page.
+- Hide the pointer when the last pointing device disconnects and show it again on reconnect.
+- Deliver hover reports to the pane under the pointer, ignore divider clicks and keep drags with their original application.
+- Reveal the pointer on scroll after typing and preserve split ratios during zoom.
+- Restore focus to the most recently used pane in the expanding split when closing a pane.
+- Keep tabs visible and clickable when long titles overflow the screen, and account for wide characters in tab widths.
+- Keep pointer activity on the tab bar out of terminal applications while preserving drag releases.
+- Preserve Super-modified application keys when a shorter terminal binding exists. A held key no longer triggers a different configured shortcut when modifiers change.
+- Report the first mouse position after tracking or encoding changes and avoid duplicate SGR pixel motion reports.
+
+- Keep directional pane focus and swaps on adjacent edges, including asymmetric splits.
+- Discard stale high-resolution wheel fractions after more than 500 ms of wheel inactivity.
+
+- Preserve overlapping named Kitty images at the same z-index and draw lower IDs first so transparent pixels and layer deletion reveal the image underneath.
+
+- Keep held shortcuts from repeatedly taking screenshots, resetting terminal modes, toggling mute or zoom, copying, or reopening copy and search modes.
+- Start relative mouse motion at the visible cursor position after an absolute device reports a point outside the display.
+
+- Keep scaled Kitty crops free of neighboring pixels and preserve offset image strips when scrolling.
+- Preserve translucent emoji edges during scaling and use high precision for image, emoji and UI coordinates.
+- Include keyboard modifiers in application mouse reports and forward Ctrl+click outside links when tracking is active.
+
+- Preserve following characters in insert mode and clear covered Sixel pixels when a presentation selector widens a glyph.
+- Ignore REP before the first printed character at startup or after a full reset.
+- Move scrolling Sixel pixels with inserted and deleted characters. Preserve the erase background when edits split a wide character.
+- Delete only the requested Kitty animation frame, preserving the other frames and their timing.
+- Ask again if the clipboard, foreground process group or bracketed paste mode changes during paste confirmation.
+- Avoid redrawing for tab navigation that stays on the same tab and for keyboard paste with no local visual change.
+- Preserve the unaffected parts of scrolling Sixel images when writing or erasing text.
+
+- Preserve Kitty images during text edits and partial erases. Clip scrolling images at vertical margins and keep separate negative-z images on the same row.
+- Keep Sixel images outside a partial line erase intact.
+- Preserve the aspect ratio of non-square emoji bitmaps.
+- Avoid unnecessary display recovery when logind revokes DRM master during a VT switch. Permission errors while the seat remains active still trigger a retry.
+- Selecting from the second cell of a wide character now highlights and copies the whole character, including in scrollback.
+
 ## [1.10.0] - 2026-12-18
 
 bcon 1.10.0 improves console login, input and display recovery. Two defaults change in this release. Text uses grayscale antialiasing, and manual launches keep the current resolution. See the settings below to keep the previous behavior.

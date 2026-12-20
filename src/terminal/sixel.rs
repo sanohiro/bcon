@@ -56,6 +56,37 @@ pub struct SixelImage {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct Registers(Vec<[u8; 4]>);
+
+impl Default for Registers {
+    fn default() -> Self {
+        // Default palette (VT340 compatible 16 colors + rest filled with black)
+        let mut palette = vec![[0, 0, 0, 255]; COLOR_REGISTERS + 1];
+        palette[HOLE as usize] = [0; 4];
+
+        // VT340 default 16 colors
+        palette[0] = [0, 0, 0, 255]; // black
+        palette[1] = [51, 51, 204, 255]; // blue
+        palette[2] = [204, 33, 33, 255]; // red
+        palette[3] = [51, 204, 51, 255]; // green
+        palette[4] = [204, 51, 204, 255]; // magenta
+        palette[5] = [51, 204, 204, 255]; // cyan
+        palette[6] = [204, 204, 51, 255]; // yellow
+        palette[7] = [135, 135, 135, 255]; // gray 50%
+        palette[8] = [68, 68, 68, 255]; // gray 25%
+        palette[9] = [84, 84, 255, 255]; // light blue
+        palette[10] = [255, 84, 84, 255]; // light red
+        palette[11] = [84, 255, 84, 255]; // light green
+        palette[12] = [255, 84, 255, 255]; // light magenta
+        palette[13] = [84, 255, 255, 255]; // light cyan
+        palette[14] = [255, 255, 84, 255]; // light yellow
+        palette[15] = [204, 204, 204, 255]; // gray 75%
+
+        Self(palette)
+    }
+}
+
 /// Decoder internal state
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
@@ -129,28 +160,12 @@ impl SixelDecoder {
     /// and P3 (grid size) are ignored, as in most modern terminals; raster
     /// attributes give the aspect ratio. P2 selects the background mode.
     pub fn with_params(params: &[u16]) -> Self {
-        // Default palette (VT340 compatible 16 colors + rest filled with black)
-        let mut palette = vec![[0, 0, 0, 255]; COLOR_REGISTERS + 1];
-        palette[HOLE as usize] = [0; 4];
+        Self::with_registers(params, None)
+    }
 
-        // VT340 default 16 colors
-        palette[0] = [0, 0, 0, 255]; // black
-        palette[1] = [51, 51, 204, 255]; // blue
-        palette[2] = [204, 33, 33, 255]; // red
-        palette[3] = [51, 204, 51, 255]; // green
-        palette[4] = [204, 51, 204, 255]; // magenta
-        palette[5] = [51, 204, 204, 255]; // cyan
-        palette[6] = [204, 204, 51, 255]; // yellow
-        palette[7] = [135, 135, 135, 255]; // gray 50%
-        palette[8] = [68, 68, 68, 255]; // gray 25%
-        palette[9] = [84, 84, 255, 255]; // light blue
-        palette[10] = [255, 84, 84, 255]; // light red
-        palette[11] = [84, 255, 84, 255]; // light green
-        palette[12] = [255, 84, 255, 255]; // light magenta
-        palette[13] = [84, 255, 255, 255]; // light cyan
-        palette[14] = [255, 255, 84, 255]; // light yellow
-        palette[15] = [204, 204, 204, 255]; // gray 75%
-
+    pub(super) fn with_registers(params: &[u16], shared: Option<&Registers>) -> Self {
+        // Stage changes locally so CAN/SUB never publish a partial palette.
+        let palette = shared.map_or_else(|| Registers::default().0, |r| r.0.clone());
         Self {
             palette,
             current_color: 0,
@@ -309,10 +324,11 @@ impl SixelDecoder {
             // Color definition: #Pc;Pu;Px;Py;Pz (1 = HLS, 2 = RGB 0-100)
             let rgb = match pu {
                 1 => hls_to_rgb(px.min(360), py.min(100), pz.min(100)),
-                2 => {
-                    let channel = |v: u32| (v.min(100) * 255 / 100) as u8;
-                    (channel(px), channel(py), channel(pz))
-                }
+                2 => (
+                    percent_channel(px),
+                    percent_channel(py),
+                    percent_channel(pz),
+                ),
                 _ => return,
             };
             self.palette[color_idx as usize] = [rgb.0, rgb.1, rgb.2, 255];
@@ -468,10 +484,27 @@ impl SixelDecoder {
         }
     }
 
+    #[cfg(test)]
+    pub fn finish(self, id: u32) -> Option<SixelImage> {
+        self.finish_with_registers(id, None)
+    }
+
+    pub(super) fn finish_with_registers(mut self, id: u32, shared: Option<&mut Registers>) -> Option<SixelImage> {
+        // ST can terminate a register definition without any pixel data.
+        if self.state == State::Color {
+            self.parse_color_command();
+        }
+        let image = self.render(id);
+        if let Some(registers) = shared {
+            registers.0 = self.palette;
+        }
+        image
+    }
+
     /// Decode complete, generate RGBA image. The image is the declared
     /// raster size grown to cover every painted pixel, scaled by the pixel
     /// aspect ratio.
-    pub fn finish(self, id: u32) -> Option<SixelImage> {
+    fn render(&self, id: u32) -> Option<SixelImage> {
         let (src_w, src_h) = (
             self.declared.0.max(self.painted_w).min(self.width),
             self.declared.1.max(self.painted_h).min(self.height),
@@ -552,13 +585,17 @@ impl Default for SixelDecoder {
     }
 }
 
+fn percent_channel(value: u32) -> u8 {
+    ((value.min(100) * 255 + 50) / 100) as u8
+}
+
 /// Convert HLS (0-360, 0-100, 0-100) to RGB (0-255)
 /// DEC's hue wheel starts at blue (0 = blue, 120 = red, 240 = green), so it is
 /// rotated onto the usual red-based wheel first, as xterm does.
 fn hls_to_rgb(h: u32, l: u32, s: u32) -> (u8, u8, u8) {
     if s == 0 {
         // Achromatic
-        let v = (l * 255 / 100).min(255) as u8;
+        let v = percent_channel(l);
         return (v, v, v);
     }
 
@@ -792,6 +829,15 @@ mod tests {
         // ...and painted pixels beyond it still count.
         let img = decode(&[0, 1], b"\"1;1;2;2#1~~~");
         assert_eq!((img.width, img.height), (3, 6));
+    }
+
+    #[test]
+    fn palette_percentages_round_to_the_nearest_channel() {
+        let img = decode(&[], b"#1;2;3;50;99@#2;1;0;50;0@#3;2;0;100;101@");
+        assert_eq!(
+            img.data,
+            [8, 128, 252, 255, 128, 128, 128, 255, 0, 255, 255, 255]
+        );
     }
 
     #[test]

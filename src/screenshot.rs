@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::JoinHandle;
+use crate::utils::background::Background;
 
 fn pixel_bytes(width: u32, height: u32) -> Result<usize> {
     let size = u64::from(width) * u64::from(height);
@@ -24,7 +24,7 @@ pub fn capture(
     rotation: u32,
     directory: &str,
     login_uid: Option<u32>,
-) -> Result<JoinHandle<Result<()>>> {
+) -> Result<Background<Result<()>>> {
     let uid = Uid::effective();
     let uid = if uid.is_root() {
         Uid::from_raw(
@@ -48,53 +48,51 @@ pub fn capture(
         );
     }
     let directory = directory.to_owned();
-    Ok(std::thread::Builder::new()
-        .name("bcon-screenshot".into())
-        .spawn(move || {
-            // Primary scanout ignores alpha. LCD glyphs store coverage there,
-            // but their RGB already contains the composited background.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel[3] = 255;
+    Ok(Background::spawn("bcon-screenshot", move || {
+        // Primary scanout ignores alpha. LCD glyphs store coverage there,
+        // but their RGB already contains the composited background.
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let user = User::from_uid(uid)?.context("unknown screenshot user")?;
+        let path = match Path::new(&directory).strip_prefix("~") {
+            Ok(rest) => user.dir.join(rest),
+            Err(_) => PathBuf::from(directory),
+        };
+        let (out_w, out_h) = if matches!(rotation, 90 | 270) { (height, width) } else { (width, height) };
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("--write-screenshot")
+            .arg(&path)
+            .arg(out_w.to_string())
+            .arg(out_h.to_string())
+            .env_clear()
+            .env("HOME", &user.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
+        if Uid::effective().is_root() {
+            crate::utils::isolate_child_fds(&mut cmd)?;
+            use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
+            let groups = getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
+            // Resolve groups before spawning. Failed credential changes abort exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    setgroups(&groups)?;
+                    setgid(user.gid)?;
+                    setuid(uid)?;
+                    Ok(())
+                });
             }
-            let user = User::from_uid(uid)?.context("unknown screenshot user")?;
-            let path = match Path::new(&directory).strip_prefix("~") {
-                Ok(rest) => user.dir.join(rest),
-                Err(_) => PathBuf::from(directory),
-            };
-            let (out_w, out_h) = if matches!(rotation, 90 | 270) { (height, width) } else { (width, height) };
-            let mut cmd = Command::new("/proc/self/exe");
-            cmd.arg("--write-screenshot")
-                .arg(&path)
-                .arg(out_w.to_string())
-                .arg(out_h.to_string())
-                .env_clear()
-                .env("HOME", &user.dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null());
-            unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
-            if Uid::effective().is_root() {
-                crate::utils::isolate_child_fds(&mut cmd)?;
-                use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
-                let groups = getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
-                // Resolve groups before spawning. Failed credential changes abort exec.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        setgroups(&groups)?;
-                        setgid(user.gid)?;
-                        setuid(uid)?;
-                        Ok(())
-                    });
-                }
-            }
-            let mut child = cmd.spawn()?;
-            let mut stdin = child.stdin.take().context("missing screenshot pipe")?;
-            let sent = write_logical_rows(&mut stdin, &pixels, width, height, rotation);
-            drop(stdin);
-            let status = child.wait()?;
-            ensure!(status.success(), "screenshot writer exited with {status}");
-            sent?;
-            Ok(())
-        })?)
+        }
+        let mut child = cmd.spawn()?;
+        let mut stdin = child.stdin.take().context("missing screenshot pipe")?;
+        let sent = write_logical_rows(&mut stdin, &pixels, width, height, rotation);
+        drop(stdin);
+        let status = child.wait()?;
+        ensure!(status.success(), "screenshot writer exited with {status}");
+        sent?;
+        Ok(())
+    })?)
 }
 
 // Convert bottom-up physical GL pixels to top-down logical rows without

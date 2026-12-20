@@ -548,7 +548,7 @@ pub fn is_regional_indicator(c: char) -> bool {
     (0x1F1E6..=0x1F1FF).contains(&cp)
 }
 
-/// Color emoji bitmap
+/// Premultiplied RGBA for filtering, including both COLR rasterizers.
 #[derive(Debug)]
 pub struct EmojiGlyph {
     pub width: u32,
@@ -1025,7 +1025,7 @@ impl EmojiLoader {
         (data.get(start..end)?.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(start..end)
     }
 
-    fn decode_png_auto_size(&self, png_data: &[u8]) -> Option<EmojiGlyph> {
+    fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
         use image::io::Reader as ImageReader;
         use std::io::Cursor;
 
@@ -1044,7 +1044,17 @@ impl EmojiLoader {
             }
         };
 
-        let rgba = img.to_rgba8();
+        // PNG stores straight color. A transparent texel must contribute
+        // neither black nor its hidden RGB to a Lanczos filter footprint.
+        let mut rgba = img.into_rgba8();
+        for pixel in rgba.chunks_exact_mut(4) {
+            let a = u16::from(pixel[3]);
+            if a != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
+                }
+            }
+        }
         let width = rgba.width();
         let height = rgba.height();
 
@@ -1256,7 +1266,7 @@ impl EmojiLoader {
     }
 
     fn bitmap(&self, glyph_id: u16) -> Option<EmojiGlyph> {
-        self.decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
+        Self::decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
     }
 
     fn has_v1_paint(&self, id: u16) -> bool {
@@ -1270,18 +1280,9 @@ impl EmojiLoader {
     // Share the original bytes with rustybuzz and render only on atlas misses.
     fn render_colrv1(&self, id: u16, size: f32) -> Option<EmojiGlyph> {
         let face = sigilbuzz::Face::parse_bytes(&self.data, self.face_index).ok()?;
-        let mut pix = sigilbuzz_render::Rasterizer::new()
+        let pix = sigilbuzz_render::Rasterizer::new()
             .rasterize_colrv1_glyph(&face, id, 0, size, &[])
             .ok()?;
-        // The emoji shader expects straight RGBA, like the PNG decoder.
-        for pixel in pix.data.chunks_exact_mut(4) {
-            let a = u16::from(pixel[3]);
-            if a != 0 && a != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
         Some(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data })
     }
 
@@ -1509,14 +1510,17 @@ impl EmojiAtlas {
 
         // 2x supersampling: rasterize at 2x logical size
         const EMOJI_RENDER_SCALE: u32 = 2;
-        let render_h = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
-        if render_h == 0 || render_h > self.width.min(self.height)
+        let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
+        if side == 0 || side > self.width.min(self.height)
             || glyph.width == 0 || glyph.height == 0 {
             return None;
         }
-        let render_w = render_h; // Keep square aspect ratio
-
-        let (w, h) = (render_w, render_h);
+        // Keep a square slot for all renderers, with transparent padding
+        // around non-square bitmap strikes. New atlas space is zero-filled.
+        let (w, h) = (side, side);
+        let longest = glyph.width.max(glyph.height) as u64;
+        let fit = |n: u32| ((n as u64 * side as u64 + longest / 2) / longest).max(1) as u32;
+        let (render_w, render_h) = (fit(glyph.width), fit(glyph.height));
         // Check if atlas has space
         if self.cursor_x + w > self.width {
             // Move to next row
@@ -1552,9 +1556,22 @@ impl EmojiAtlas {
         if required > self.data.len() {
             self.data.resize(required, 0);
         }
-        let scaled_data = resized.into_raw();
-        for (row, pixels) in scaled_data.chunks_exact(w as usize * 4).enumerate() {
-            let dst = ((y as usize + row) * self.width as usize + x as usize) * 4;
+        let mut scaled_data = resized.into_raw();
+        // The emoji shader expects straight RGBA, so undo premultiplication after filtering.
+        for pixel in scaled_data.chunks_exact_mut(4) {
+            let a = u16::from(pixel[3]);
+            if a == 0 {
+                pixel[..3].fill(0);
+            } else if a != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        let left = x + (w - render_w) / 2;
+        let top = y + (h - render_h) / 2;
+        for (row, pixels) in scaled_data.chunks_exact(render_w as usize * 4).enumerate() {
+            let dst = ((top as usize + row) * self.width as usize + left as usize) * 4;
             self.data[dst..dst + pixels.len()].copy_from_slice(pixels);
         }
         self.damage.add(x..x + w, y..end);
@@ -1633,10 +1650,9 @@ impl EmojiAtlas {
 
                 // SRGB8_ALPHA8: GPU automatically converts sRGB -> linear
                 // (no need for manual conversion in shader)
-                if new_texture || self.damage.rows.end > self.texture_rows {
-                    self.texture_rows = super::texture_rows(self.damage.rows.end, self.height);
-                    self.damage.rows.start = 0;
-                    self.damage.cols = 0..self.width;
+                if new_texture || self.damage.end() > self.texture_rows {
+                    self.texture_rows = super::texture_rows(self.damage.end(), self.height);
+                    self.damage = super::AtlasDamage::full(self.width, self.damage.end());
                     gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::SRGB8_ALPHA8 as i32, self.width as i32,
                         self.texture_rows as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
                 }
@@ -1679,10 +1695,7 @@ impl EmojiAtlas {
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
     pub fn invalidate(&mut self) {
-        self.damage = super::AtlasDamage {
-            cols: 0..self.width,
-            rows: 0..(self.data.len() / (self.width as usize * 4)) as u32,
-        };
+        self.damage = super::AtlasDamage::full(self.width, (self.data.len() / (self.width as usize * 4)) as u32);
         self.dirty = !self.data.is_empty();
     }
 
@@ -1741,6 +1754,48 @@ mod tests {
     }
 
     #[test]
+    fn invisible_png_colors_cannot_tint_resized_emoji() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let image = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 0]).unwrap();
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let glyph = EmojiLoader::decode_png_auto_size(bytes.get_ref()).unwrap();
+        let mut atlas = EmojiAtlas::new(None);
+        atlas.add_glyph(1, glyph, 8).unwrap();
+        let mut edges = 0;
+        for pixel in atlas.data.chunks_exact(4) {
+            if (1..255).contains(&pixel[3]) {
+                assert_eq!(&pixel[..3], &[255, 0, 0]);
+                edges += 1;
+            }
+        }
+        assert!(edges > 0);
+    }
+
+    #[test]
+    fn translucent_palette_edges_do_not_apply_coverage_twice() {
+        let mut atlas = EmojiAtlas::new(None);
+        let glyph = EmojiGlyph { width: 1, height: 1, data: vec![128, 0, 0, 128] };
+        atlas.add_glyph(1, glyph, 8).unwrap();
+        assert_eq!(&atlas.data[..4], &[255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn non_square_bitmaps_keep_their_aspect_inside_the_emoji_slot() {
+        for (width, height, left, top) in [(2, 1, 0, 4), (1, 2, 4, 0)] {
+            let mut atlas = EmojiAtlas::new(None);
+            let glyph = EmojiGlyph { width, height, data: vec![255; 8] };
+            atlas.add_glyph(1, glyph, 8).unwrap();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let alpha = atlas.data[((y * atlas.width + x) * 4 + 3) as usize];
+                    let inside = (left..16 - left).contains(&x) && (top..16 - top).contains(&y);
+                    assert_eq!(alpha, if inside { 255 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_emoji_dimensions_do_not_consume_a_shelf() {
         let mut atlas = EmojiAtlas::new(None);
         for size in [0, 1025, u32::MAX] {
@@ -1758,11 +1813,11 @@ mod tests {
         atlas.add_glyph(1, pixel, 18).unwrap();
         assert_eq!(atlas.data.len(), 37 * atlas.width as usize * 4);
         assert_eq!(&atlas.data[..4], &[255, 0, 0, 255]);
-        assert_eq!(atlas.damage.cols, 0..36);
-        assert_eq!(atlas.damage.rows, 0..37);
+        assert_eq!(atlas.damage.first.cols, 0..36);
+        assert_eq!(atlas.damage.first.rows, 0..37);
         atlas.invalidate();
-        assert_eq!(atlas.damage.cols, 0..atlas.width);
-        assert_eq!(atlas.damage.rows, 0..37);
+        assert_eq!(atlas.damage.first.cols, 0..atlas.width);
+        assert_eq!(atlas.damage.first.rows, 0..37);
         atlas.resize(16);
         assert!(atlas.data.is_empty() && atlas.glyphs.is_empty());
         assert!(!atlas.dirty);

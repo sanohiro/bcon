@@ -77,13 +77,54 @@ TOML
             if [[ -f $icd ]]; then export VK_DRIVER_FILES="$icd"; break; fi
         done
         exec rio -e "$cmd" ;;
+    tabby)
+        mkdir -p .config/tabby
+        cat >.config/tabby/config.yaml <<YAML
+version: 8
+enableWelcomeTab: false
+enableAnalytics: false
+recoverTabs: false
+appearance:
+  tabsLocation: bottom
+terminal:
+  profile: local:probe
+  font: "$font"
+  fontSize: 16.61
+  linePadding: 0.5
+  frontend: xterm
+  minimumContrastRatio: 1
+  background: colorScheme
+  colorScheme:
+    name: Probe
+    background: '#000000'
+    foreground: '#ffffff'
+profiles:
+  - id: local:probe
+    type: local
+    name: Probe
+    options:
+      command: "$cmd"
+      cwd: "$HOME"
+YAML
+        exec ./opt/Tabby/tabby --ozone-platform=wayland ;;
     foot)
+        if [[ -x "$HOME/foot-build/foot" ]]; then
+            export TERMINFO="$HOME/foot-build"
+            exec "$HOME/foot-build/foot" -o pad=8x8 -o line-height=20px -f "$font:size=12" \
+                -o colors-dark.background=000000 -o colors-dark.foreground=ffffff "$cmd"
+        fi
         exec foot -o pad=8x8 -o line-height=20px -f "$font:size=12" -o colors.background=000000 -o colors.foreground=ffffff "$cmd" ;;
     alacritty)
         exec alacritty -o window.padding.x=8 -o window.padding.y=8 -o font.offset.y=1 -o "font.normal.family='$font'" -o 'font.size=12.0' \
             -o "colors.primary.background='#000000'" -o "colors.primary.foreground='#ffffff'" -e "$cmd" ;;
     kitty)
-        exec kitty --config NONE -o linux_display_server=wayland -o "font_family=$font" -o font_size=12 -o hide_window_decorations=yes -o background=#000000 -o foreground=#ffffff "$cmd" ;;
+        if [[ -x "$HOME/kitty-build/bin/kitty" ]]; then
+            export PATH="$HOME/kitty-build/bin:$PATH"
+        fi
+        extra=()
+        # The VT audit sends Ctrl+Shift+/ which opens scrollback search.
+        if [[ -e audit-kitty ]]; then extra=(-o clear_all_shortcuts=yes); fi
+        exec kitty --config NONE "${extra[@]}" -o linux_display_server=wayland -o "font_family=$font" -o font_size=12 -o hide_window_decorations=yes -o background=#000000 -o foreground=#ffffff "$cmd" ;;
     ghostty)
         export GTK_IM_MODULE=fcitx
         exec ghostty --gtk-single-instance=false --window-decoration=false --font-family="$font" --font-size=12 --background=000000 --foreground=ffffff --shell-integration=none -e "$cmd" ;;

@@ -6,6 +6,7 @@
 pub mod layout;
 pub mod split_tree;
 pub mod tab;
+pub mod tab_bar;
 
 use crate::terminal::Terminal;
 
@@ -60,10 +61,11 @@ pub struct Pane {
     pub id: PaneId,
     pub terminal: Terminal,
     pub rect: PaneRect,
+    last_focus: u64,
 }
 
 impl Pane {
     pub fn new(id: PaneId, terminal: Terminal, rect: PaneRect) -> Self {
-        Self { id, terminal, rect }
+        Self { id, terminal, rect, last_focus: 0 }
     }
 }

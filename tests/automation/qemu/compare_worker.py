@@ -45,6 +45,122 @@ def cpr():
     raise TimeoutError("cursor position report")
 
 
+def query_frames(kind):
+    """Exercise serialized terminal replies without changing any cells."""
+    cols, rows = os.get_terminal_size()
+    requests = [
+        ("\033[18t", rb"\x1b\[8;%d;%dt" % (rows, cols)),
+        ("\033[?u", rb"\x1b\[\?\d+u"),
+        ("\033]11;?\007", rb"\x1b\]11;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x07"),
+        ("\033]4;1;?\033\\", rb"\x1b\]4;1;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x1b\\"),
+        ("\033[31m\033[0m\033[5n", rb"\x1b\[0n"),
+    ]
+    if kind == "state":
+        # A status reply after each group confirms that the parser reached it.
+        requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
+            "\033[?25l\r\033[1G\033[1d",  # unchanged cursor
+            "\033[?1000;1006;2004h\033[?1000;1006;2004l",  # input modes
+            "\033[>1u\033[<u\033(B",  # keyboard and charset
+            "\033]8;;https://example.org\007\033]8;;\007",  # empty hyperlink
+            "\033]9;4;0\007\033[?2026l",  # already stopped
+        )]
+    elif kind == "xterm":
+        requests = [
+            ("\033[1;196}\033[2;25}\033[39;49m\033[5n", rb"\x1b\[0n"),
+            ("\033[3;196;255;0;0}\033]4;196;?\007", rb"\x1b\]4;196;rgb:ffff/0000/0000\x07"),
+            ("\033]R\033[5n", rb"\x1b\[0n"),
+            ('\033["v', rb'\x1b\[%d;%d;1;1;1"w' % (rows, cols)),
+            ("\033[1$u", rb"\x1bP0\$s\x1b\\"),
+            ("\033[?25n", rb"\x1b\[\?21n"),
+            ("\033[?26n", rb"\x1b\[\?27;0;0;5n"),
+            ("\033[?62n", rb"\x1b\[0\*\{"),
+            ("\033[?63;42n", rb"\x1bP42!~0000\x1b\\"),
+            ("\033[?75n", rb"\x1b\[\?70n"),
+            ("\033[?85n", rb"\x1b\[\?83n"),
+            ("\033]666;vte.progress.hint?;vte.progress.value?\033\\", rb"\x1b\]666\x1b\\"),
+            ("\033]133;L\033\\\033]666;vte.progress.hint=1;vte.progress.value=21;vte.progress.\033\\\033[5n", rb"\x1b\[0n"),
+            ("\033]776;?\007", rb"\x1b\]776;[1-9]\d*;[1-9]\d*;[1-9]\d*\x07"),
+            ("\033[x", rb"\x1b\[2;1;1;128;128;1;0x"),
+            ("\033]39;?\007", rb"\x1b\]39;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x07"),
+            ("\033]49;?\033\\", rb"\x1b\]49;rgb:[0-9a-f]{4}/[0-9a-f]{4}/[0-9a-f]{4}\x1b\\"),
+            ("\033[?1010$p", rb"\x1b\[\?1010;1\$y"),
+            ("\033[?4m", rb"\x1b\[>4;[012]m"),
+            ("\033P$q>4m\033\\", rb"\x1bP1\$r>4;[012]m\x1b\\"),
+            ("\033P$q*|\033\\", rb"\x1bP1\$r%d\*\|\x1b\\" % rows),
+            ("\033P$q*x\033\\", rb"\x1bP1\$r[012]\*x\x1b\\"),
+            ("\033P$qm\030\033P+q544e\032\033]4;1;?\033[?15n", rb"\x1b\[\?13n"),
+            ("\033[1$w", rb"\x1bP1\$u1;1;1;.;.;.;[01];2;L;[B0][B0]AA\x1b\\"),
+            ("\033[1;1;2;4#|", rb"\x1b\[0[0-9;:]*m"),
+            ("\033[#P\033[#Q\033[?55n", rb"\x1b\[\?53n"),
+            ("\033P2$t4/7\033\\\033[2$w\033[?5W", rb"\x1bP2\$u4/7\x1b\\"),
+            ("\033[#{\033[0;31m\033P$qm\033\\\033[#}", rb"\x1bP1\$r0;31m\x1b\\"),
+        ]
+    elif kind == "hidden":
+        # Move between replies, including a synchronized update. No scroll.
+        requests = [(seq + "\033[5n", rb"\x1b\[0n") for seq in (
+            "\033[2;4H", "\r", "\n", "\033M", "\033[?2026h\033[H\033[?2026l",
+        )]
+    elif kind in ("sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
+        # Reuse an unplaced image and delete a different, absent ID.
+        seq = {
+            "replace": "\033_Ga=p,i=739,p=1,C=1,w=1,h=1,q=2;\033\\",
+            "crop": "\033_Ga=f,i=739,q=2,r=1,x=1,f=24,s=1,v=1;AQID\033\\"
+                    "\033_Ga=f,i=739,q=2,r=1,x=1,f=24,s=1,v=1;BAUG\033\\",
+            "unchanged": "\033_Ga=f,i=739,q=2,r=1,f=32,s=1,v=1;AAAAAA==\033\\"
+                         "\033_Ga=f,i=739,q=2,r=1,f=24,s=1,v=1;AQID\033\\",
+            "registry": "",
+            "erase": "\033[2K\033[K\033[12X",
+            "repeat": "\rstatus: ready\r",
+            "sync": "\033[?2026h\033[?2026l",
+            "transmit": "\033_Ga=t,i=731,q=2,f=24,s=1,v=1;AQID\033\\",
+            "missing": "\033_Ga=p,i=732,q=2;\033\\",
+            "animation": "\033_Ga=f,i=731,r=2,q=2,f=24,s=1,v=1;BAUG\033\\"
+                         "\033_Ga=c,i=731,r=1,c=2,C=1,q=2;\033\\",
+            "delete": "\033_Ga=d,d=I,i=732,q=2;\033\\",
+        }[kind]
+        requests = [(seq + "\033[5n", rb"\x1b\[0n")] * 5
+    with raw():
+        display("\033[?25l\033[H")
+        try:
+            if kind in ("crop", "unchanged", "replace"):
+                # Only the first pixel of this two-pixel canvas is displayed.
+                display("\033_Ga=T,i=739,p=1,q=2,C=1,f=24,s=2,v=1,w=1,h=1;AQIDBAUG\033\\")
+            if kind == "stationary":
+                # A gapless root plus one timed frame loops on the same pixels.
+                display("\033_Ga=T,i=738,q=2,C=1,f=24,s=1,v=1;AQID\033\\"
+                        "\033_Ga=f,i=738,q=2,z=10,f=24,s=1,v=1;BAUG\033\\"
+                        "\033_Ga=a,i=738,q=2,s=3,c=2\033\\")
+            if kind in ("erase", "repeat"):
+                display("\033[2K" + ("status: ready\r" if kind == "repeat" else ""))
+            if kind == "registry":
+                # Virtual placements occupy the registry without covering text.
+                display("".join(f"\033_Ga=T,i={i},U=1,c=1,r=1,q=2,f=24,s=1,v=1;AQID\033\\"
+                                for i in range(800, 928)))
+            time.sleep(0.15)  # Retire the previous probe and hide the cursor.
+            start = time.monotonic_ns() // 1000
+            for request, pattern in requests * 20:
+                display(request)
+                reply = bytearray()
+                while not re.fullmatch(pattern, reply):
+                    if len(reply) > 100 or not select.select([0], [], [], 1)[0]:
+                        raise RuntimeError(f"unexpected reply to {request!r}: {reply!r}")
+                    chunk = os.read(0, 128)
+                    if not chunk:
+                        raise EOFError(f"PTY closed during {request!r}")
+                    reply.extend(chunk)
+            elapsed = time.monotonic_ns() // 1000 - start
+            time.sleep(0.1)  # Include a delayed flip for the final reply.
+            return start, time.monotonic_ns() // 1000, elapsed
+        finally:
+            if kind in ("crop", "unchanged", "replace"):
+                display("\033_Ga=d,d=I,i=739,q=2;\033\\")
+            if kind == "stationary":
+                display("\033_Ga=d,d=I,i=738,q=2;\033\\")
+            if kind == "registry":
+                display("\033_Ga=d,d=R,x=800,y=927,q=2;\033\\")
+            display("\033[?25h")
+
+
 def probe():
     results = {}
     with raw():
@@ -190,7 +306,33 @@ def unmute_hda():
 
 
 def workload(name):
+    if name == "vt-audit":
+        import vt_audit
+        with raw():
+            return vt_audit.worker()
     display("\033[0m\033[2J\033[H")
+    if name == "touchpad":
+        # Record completed SGR wheel reports in the same clock as uinput.
+        with raw():
+            display("\033[?1000h\033[?1006h")
+            events = []
+            partial = b""
+            try:
+                Path("touchpad.ready").touch()
+                while select.select([0], [], [], 30)[0]:
+                    partial += os.read(0, 4096)
+                    now = time.monotonic_ns()
+                    while b"M" in partial:
+                        report, partial = partial.split(b"M", 1)
+                        match = re.fullmatch(rb"\x1b\[<(64|65);\d+;\d+", report)
+                        if not match:
+                            raise ValueError(report)
+                        events.append((now, int(match[1])))
+                    if partial == b"\r":
+                        return events
+                raise TimeoutError("touchpad stream")
+            finally:
+                display("\033[?1006l\033[?1000l")
     if name in RATES:
         clip(Path("motion.y4m"), RATES[name], *HD.get(name, (640, 360)))
         player = "./mpv-test" if Path("mpv-test").is_file() else "mpv"
@@ -276,15 +418,34 @@ def workload(name):
         with raw():
             display("\033[?1000h\033[?1006h")
             try:
+                timed = Path("frame-timing").exists()
+                if timed:
+                    display("\033[?12h\033[?25l")
                 Path("keys.ready").touch()
+                if timed:
+                    # The first key resets blink phase. No PTY echo or
+                    # visible cursor can justify a frame for the second.
+                    for key in (b"j", b"k"):
+                        if not select.select([0], [], [], 4)[0] or os.read(0, 1) != key:
+                            raise RuntimeError("missing hidden cursor key")
+                        time.sleep(.15)
+                        if key == b"j":
+                            start = time.monotonic_ns() // 1000
+                    end = time.monotonic_ns() // 1000
+                    display("\033[?12l\033[?25h")
                 buf = bytearray()
                 while not buf.endswith(b"\r") and select.select([0], [], [], 4)[0]:
                     buf.extend(os.read(0, 256))
-                return buf.removesuffix(b"\r").decode()
+                data = buf.removesuffix(b"\r").decode()
+                return [data, start, end] if timed else data
             finally:
                 display("\033[?1006l\033[?1000l")
     if name == "probe":
-        return probe()
+        result = probe()
+        if Path("frame-timing").exists():
+            for kind in ("query", "state", "xterm", "hidden", "stationary", "sync", "transmit", "delete", "missing", "animation", "registry", "erase", "repeat", "crop", "unchanged", "replace"):
+                result[kind + "_frames"] = query_frames(kind)
+        return result
     if name == "idle":
         pid = int(Path("terminal.pid").read_text())
 

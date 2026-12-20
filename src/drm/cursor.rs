@@ -102,13 +102,18 @@ const DEFAULT_CURSOR_SIZE: u32 = 64;
 /// The display controller composites this over the framebuffer at scanout,
 /// so cursor movement is independent of the GPU rendering pipeline.
 pub struct HardwareCursor {
-    handle: u32,
+    pub shape: PointerShape,
+    // Immutable cursor images belong to this DRM file and mode. Only
+    // allocate a shape when an application first requests it.
+    handles: [Option<u32>; PointerShape::ALL.len()],
     size: u32,
     device_fd: std::fs::File,
     crtc_id: u32,
     /// Hotspot offset (center of crosshair cursor)
     hotspot: i32,
 }
+
+use crate::terminal::pointer_shape::PointerShape;
 
 impl HardwareCursor {
     /// Create a hardware cursor with a crosshair image.
@@ -122,9 +127,34 @@ impl HardwareCursor {
             .min().unwrap_or(DEFAULT_CURSOR_SIZE).min(256);
 
         let device_fd = device.dup_fd().ok()?;
-        let fd = device_fd.as_raw_fd();
-        let crtc_id: u32 = From::from(crtc_handle);
+        let mut cursor = Self {
+            shape: PointerShape::default(),
+            handles: [None; PointerShape::ALL.len()],
+            size,
+            device_fd,
+            crtc_id: crtc_handle.into(),
+            hotspot: (size / 2) as i32,
+        };
+        if !cursor.set_shape(cursor.shape) { return None; }
+        info!("Hardware cursor enabled ({}x{}, hotspot={})", size, size, cursor.hotspot);
+        Some(cursor)
+    }
 
+    /// Replacing just the BO preserves the hotspot and current position.
+    pub fn set_shape(&mut self, shape: PointerShape) -> bool {
+        if self.handles[shape as usize].is_none() {
+            let Some(handle) = self.allocate(shape) else { return false };
+            self.handles[shape as usize] = Some(handle);
+        }
+        self.shape = shape;
+        if self.show() { return true; }
+        warn!("Failed to set hardware cursor: {}", std::io::Error::last_os_error());
+        false
+    }
+
+    fn allocate(&self, shape: PointerShape) -> Option<u32> {
+        let fd = self.device_fd.as_raw_fd();
+        let size = self.size;
         // Create dumb buffer for cursor (ARGB8888)
         let mut create = DrmModeCreateDumb {
             height: size,
@@ -197,48 +227,15 @@ impl HardwareCursor {
         // mapping size checked above cover all rows, including padding.
         let pixels =
             unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
-        render_crosshair(pixels, size, stride);
+        render_shape(pixels, size, stride, shape);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
             libc::munmap(ptr, create.size as usize);
         }
 
-        // Set cursor on CRTC via raw ioctl
-        let hotspot = (size / 2) as i32;
-        let mut cursor2 = DrmModeCursor2 {
-            flags: DRM_MODE_CURSOR_BO,
-            crtc_id,
-            x: 0,
-            y: 0,
-            width: size,
-            height: size,
-            handle: create.handle,
-            hot_x: hotspot,
-            hot_y: hotspot,
-        };
-
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_CURSOR2, &mut cursor2 as *mut _) } < 0 {
-            warn!(
-                "Failed to set hardware cursor: {}",
-                std::io::Error::last_os_error()
-            );
-            destroy_dumb(fd, create.handle);
-            return None;
-        }
-
-        info!(
-            "Hardware cursor enabled ({}x{}, hotspot={})",
-            size, size, hotspot
-        );
-
-        Some(Self {
-            handle: create.handle,
-            size,
-            device_fd,
-            crtc_id,
-            hotspot,
-        })
+        log::debug!("Allocated cursor shape {shape:?}");
+        Some(create.handle)
     }
 
     /// A driver can lose its cursor plane after a successful installation.
@@ -299,7 +296,7 @@ impl HardwareCursor {
 
     /// Show the cursor (re-enable with the stored buffer)
     fn show(&self) -> bool {
-        let hotspot = (self.size / 2) as i32;
+        let Some(handle) = self.handles[self.shape as usize] else { return false };
         let mut cursor2 = DrmModeCursor2 {
             flags: DRM_MODE_CURSOR_BO,
             crtc_id: self.crtc_id,
@@ -307,9 +304,9 @@ impl HardwareCursor {
             y: 0,
             width: self.size,
             height: self.size,
-            handle: self.handle,
-            hot_x: hotspot,
-            hot_y: hotspot,
+            handle,
+            hot_x: self.hotspot,
+            hot_y: self.hotspot,
         };
         unsafe {
             libc::ioctl(
@@ -323,9 +320,10 @@ impl HardwareCursor {
 
 impl Drop for HardwareCursor {
     fn drop(&mut self) {
-        // Hide cursor before destroying the buffer
-        self.hide();
-        destroy_dumb(self.device_fd.as_raw_fd(), self.handle);
+        if self.handles[self.shape as usize].is_some() { self.hide(); }
+        for handle in self.handles.into_iter().flatten() {
+            destroy_dumb(self.device_fd.as_raw_fd(), handle);
+        }
     }
 }
 
@@ -338,74 +336,34 @@ fn destroy_dumb(fd: i32, handle: u32) {
 }
 
 // ============================================================================
-// Crosshair rendering
+// Cursor rendering
 // ============================================================================
 
-/// Render a crosshair cursor into an ARGB8888 pixel buffer.
-///
-/// The crosshair has:
-/// - Black outline (1px border) for visibility on light backgrounds
-/// - White fill for visibility on dark backgrounds
-fn render_crosshair(pixels: &mut [u32], size: u32, stride: usize) {
-    let s = size as i32;
-    let center = s / 2;
-    let arm_len = 5; // pixels from center
-    let thickness = 1; // half-thickness of the arms
-
-    // Clear to fully transparent
-    for p in pixels.iter_mut() {
-        *p = 0x00000000;
-    }
-
-    let set = |pixels: &mut [u32], x: i32, y: i32, argb: u32| {
-        if x >= 0 && x < s && y >= 0 && y < s {
-            pixels[y as usize * stride + x as usize] = argb;
+fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape) {
+    let size = size as i32;
+    pixels.fill(0);
+    shape.draw(|x, y, w, h, white| {
+        let x = size / 2 + x;
+        let y = size / 2 + y;
+        for row in y.max(0)..(y + h).min(size) {
+            for col in x.max(0)..(x + w).min(size) {
+                pixels[row as usize * stride + col as usize] = if white { 0xffffffff } else { 0xff000000 };
+            }
         }
-    };
-
-    let white: u32 = 0xFFFFFFFF; // ARGB: fully opaque white
-    let black: u32 = 0xE0000000; // ARGB: mostly opaque black
-
-    // Draw horizontal arm with outline
-    for dx in -arm_len..=arm_len {
-        let x = center + dx;
-        // Black outline (top and bottom of arm)
-        set(pixels, x, center - thickness - 1, black);
-        set(pixels, x, center + thickness + 1, black);
-        // White fill
-        for dy in -thickness..=thickness {
-            set(pixels, x, center + dy, white);
-        }
-    }
-
-    // Draw vertical arm with outline
-    for dy in -arm_len..=arm_len {
-        let y = center + dy;
-        // Black outline (left and right of arm)
-        set(pixels, center - thickness - 1, y, black);
-        set(pixels, center + thickness + 1, y, black);
-        // White fill
-        for dx in -thickness..=thickness {
-            set(pixels, center + dx, y, white);
-        }
-    }
-
-    // Outline at arm tips
-    set(pixels, center - arm_len - 1, center, black);
-    set(pixels, center + arm_len + 1, center, black);
-    set(pixels, center, center - arm_len - 1, black);
-    set(pixels, center, center + arm_len + 1, black);
+    });
 }
 
 #[test]
 fn cursor_respects_padded_scanlines() {
-    let mut tight = [0; 16 * 16];
-    let mut padded = [0; 24 * 16];
-    render_crosshair(&mut tight, 16, 16);
-    render_crosshair(&mut padded, 16, 24);
-    assert_eq!(padded[8 * 24 + 8], 0xFFFFFFFF);
-    for (row, reference) in padded.chunks_exact(24).zip(tight.chunks_exact(16)) {
-        assert_eq!(&row[..16], reference);
-        assert_eq!(&row[16..], &[0; 8]);
+    for shape in PointerShape::ALL {
+        let mut tight = [0; 64 * 64];
+        let mut padded = [0; 72 * 64];
+        render_shape(&mut tight, 64, 64, shape);
+        render_shape(&mut padded, 64, 72, shape);
+        assert_eq!(padded[32 * 72 + 32], 0xffffffff);
+        for (row, reference) in padded.chunks_exact(72).zip(tight.chunks_exact(64)) {
+            assert_eq!(&row[..64], reference);
+            assert_eq!(&row[64..], &[0; 8]);
+        }
     }
 }

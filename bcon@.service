@@ -20,6 +20,8 @@
 Description=bcon terminal emulator on %I
 Documentation=https://github.com/sanohiro/bcon
 After=systemd-user-sessions.service plymouth-quit-wait.service
+# Let vconsole finish configuring the text VT before switching to graphics.
+After=systemd-vconsole-setup.service
 After=rc-local.service getty-pre.target
 # logind's autovt can point to kmsconvt instead of getty. Never let two
 # login prompts read the same keyboard on this VT.
