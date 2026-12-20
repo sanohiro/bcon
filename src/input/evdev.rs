@@ -149,6 +149,7 @@ pub enum InputEvent {
 pub struct RawKeyEvent {
     /// Original keypad symbol, before normalizing for local shortcuts and IME.
     pub keypad: Option<u32>,
+    pub num_lock: bool,
     pub mods_super: bool,
     pub repeat_chord_changed: bool,
     pub alternate: Option<AlternateKeys>,
@@ -326,6 +327,7 @@ impl AlternateKeys {
 fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     let (shift, ctrl, alt) = mods.current();
     event.alternate = AlternateKeys::from_layout(mods, event.keycode, shift);
+    event.num_lock = event.keypad.is_some() && mods.state.led_name_is_active(xkb::LED_NAME_NUM);
     event.mods_super = mods.state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
     event.mods_shift = shift;
     event.mods_ctrl = ctrl;
@@ -832,6 +834,7 @@ impl EvdevKeyboard {
                         let mut raw_event = RawKeyEvent {
                             alternate: None,
                             keypad: kitty_keypad(sym.raw()).map(|_| sym.raw()),
+                            num_lock: false,
                             mods_super: false, repeat_chord_changed: false,
                             time_usec: key_event.time_usec(),
                             keysym: normalize_keypad_navigation(sym.raw()),
@@ -2374,7 +2377,7 @@ mod modifier_state_tests {
     #[test]
     fn only_printable_presses_hide_the_pointer() {
         let mut key = RawKeyEvent {
-            alternate: None, keypad: None, mods_super: false, repeat_chord_changed: false,
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode: 30, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "A".into(), is_press: true,
             mods_ctrl: false, mods_shift: true, mods_alt: false,
@@ -2400,7 +2403,7 @@ mod modifier_state_tests {
     fn stale_f12_cannot_confirm_but_releases_and_vt_keys_survive() {
         let mut key = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false, repeat_chord_changed: false,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
             xkb_state: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
@@ -2422,7 +2425,7 @@ mod modifier_state_tests {
         press(&mut mods, 30); // KEY_A
         let mut event = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false, repeat_chord_changed: false,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30, // KEY_A
@@ -2527,11 +2530,28 @@ mod modifier_state_tests {
     }
 
     #[test]
+    fn keypad_repeat_follows_num_lock() {
+        let mut mods = ModifierState::new(test_keymap(false));
+        let mut event = RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            time_usec: 0, keysym: 0, keycode: 72, // KEY_KP8
+            xkb_state: 0, utf8: Default::default(), is_press: true, action: KeyAction::Repeat,
+            mods_shift: false, mods_ctrl: false, mods_alt: false,
+        };
+        for (flags, sym) in [(0, keysyms::KEY_KP_Up), (2, keysyms::KEY_KP_8), (0, keysyms::KEY_KP_Up)] {
+            mods.import_locks(flags);
+            refresh_repeat(&mut event, &mods);
+            assert_eq!(event.keypad, Some(sym));
+            assert_eq!(event.num_lock, flags != 0);
+        }
+    }
+
+    #[test]
     fn applying_mods_refreshes_alt_on_repeats() {
         let mut mods = ModifierState::new(test_keymap(true));
         let mut event = RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false, repeat_chord_changed: false,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,

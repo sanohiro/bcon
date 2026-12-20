@@ -1190,7 +1190,7 @@ mod launcher_tests {
         // A root session without a logged-in owner cannot accept generated text.
         event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false, repeat_chord_changed: false,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keysym: b'a' as u32, keycode: 30, xkb_state: 0, utf8: "a".into(),
             is_press: true, action: KeyAction::Press, time_usec: 0,
             mods_shift: false, mods_ctrl: false, mods_alt: false,

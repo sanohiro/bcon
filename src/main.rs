@@ -1234,7 +1234,7 @@ fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent)
     }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
         raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
-        raw.xkb_state & constants::XKB_MOD_NUM != 0);
+        raw.num_lock);
 }
 
 fn write_key(

@@ -83,7 +83,7 @@ mod tests {
     fn key(keycode: u32, action: KeyAction) -> RawKeyEvent {
         RawKeyEvent {
             alternate: None,
-            keypad: None, mods_super: false, repeat_chord_changed: false,
+            keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode,
             action,
             time_usec: 0,
