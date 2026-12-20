@@ -24,6 +24,7 @@ from screen import Font, bars, video
 PASTES = {"clipboard": "bcon-52", "tmux": "tmux52", "nvim52": "nvim52"}
 DEFAULT_TERMS = ("bcon", "kitty", "wezterm", "ghostty", *EXTRA_TERMS)
 TERMS = (*DEFAULT_TERMS, "rio", "tabby")
+BURSTS = ("burst", "cjkburst", "emojiburst", "regionburst")
 CASES = (
     "probe",
     "idle",
@@ -33,9 +34,7 @@ CASES = (
     "touchpad",
     "scroll",
     "flood",
-    "burst",
-    "cjkburst",
-    "emojiburst",
+    *BURSTS,
     "listing",
     "syncls",
     "buffered",
@@ -386,12 +385,12 @@ def latency(g, name, profile=None, *, captures=None):
         offset = int(g.shell("stat -c %s bcon.log"))
     if name == "click":
         g.pointer(380, 280)
-    elif name in ("burst", "cjkburst", "emojiburst"):
+    elif name in BURSTS:
         # A Wayland pointer left over from a wheel test can obscure digits.
         g.pointer(1000, 747)
     samples = []
     previews = set()
-    for i in range(11 if name in ("burst", "cjkburst", "emojiburst") else 100):
+    for i in range(11 if name in BURSTS else 100):
         target = (17, 153, 221) if i % 2 == 0 else (237, 91, 63)
         start = time.perf_counter()
         if name == "click":
@@ -447,8 +446,10 @@ def latency(g, name, profile=None, *, captures=None):
 def burst_rows(image, font, name, rows):
     # Skip the first row (marker) and the last (cursor). Check that
     # ASCII digits and wide clusters occupy their expected columns.
+    if name == "regionburst" and font.find(image, "HEADER", [0]) != (25, 0):
+        return False
     for y in range(1, rows - 1):
-        if name == "burst":
+        if name in ("burst", "regionburst"):
             if font.find(image, "0123456789" * 7, [y]) != (0, y):
                 return False
         elif name == "cjkburst":
@@ -742,12 +743,10 @@ def exercise(g, name, layout, result):
                     raise RuntimeError("scroll test did not allocate the second framebuffer")
             if 120 not in seen:
                 ok = False
-        elif name in ("burst", "cjkburst", "emojiburst"):
+        elif name in BURSTS:
             samples = measure_io(g, name, result, lambda: latency(g, name))
             result[name + "_samples_ms"] = samples
             result[name + "_ms"] = statistics.median(samples)
-            with Image.open(g.artifacts / f"{name}.png") as frame:
-                ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
         elif name in ("latency", "typing", "click", "preview", "kittyload"):
             profile = result if name in ("latency", "kittyload", "preview") and result.get("key_timing") else None
             # One more screen capture can move a sample across the p95 boundary.
@@ -814,6 +813,10 @@ def exercise(g, name, layout, result):
     info = finish(g, name)
     value = info["value"]
     result["grid"] = info["grid"]
+    if name in BURSTS:
+        # Use this workload's dimensions even when it ran first.
+        with Image.open(g.artifacts / f"{name}.png") as frame:
+            ok = burst_rows(normalized(frame, layout), g.font, name, result["grid"][1])
     if name == "scroll" and result.get("frame_timing"):
         start, end = value
         log = g.shell("grep -E '^BCON_(FRAME_US|DRM_FLIP) ' bcon.log || true")
@@ -925,7 +928,7 @@ def exercise(g, name, layout, result):
                 result["ucs_margins_clear"] = margins_clear(cleared, layout, result["grid"][0])
             ok = ok and result["ucs_margins_clear"]
     if ok is None:
-        return "measured" if name in ("latency", "typing", "click", "preview", "kittyload", "flood", "mixed", "burst", "cjkburst", "emojiburst", "idle", "scroll") else "review"
+        return "measured" if name in ("latency", "typing", "click", "preview", "kittyload", "flood", "mixed", *BURSTS, "idle", "scroll") else "review"
     return "pass" if ok else "difference"
 
 
@@ -1221,6 +1224,7 @@ def report(directory, results, cases, jobs):
         ("rss_after_mixed_kib", "RSS after mixed output (KiB)"),
         ("cjkburst_ms", "Key to marker after 10,000 Japanese lines (ms)"),
         ("emojiburst_ms", "Key to marker after 10,000 emoji lines (ms)"),
+        ("regionburst_ms", "Key to marker after 10,000 lines below a fixed header (ms)"),
         ("burst_ms", "Key to displayed marker after 10,000 lines (ms)"),
         ("width", "Wide differences, tested"),
         ("ime", "Mozc commit"),
@@ -1240,7 +1244,7 @@ def report(directory, results, cases, jobs):
         if any(mappings):
             row(f"{group} mappings · RSS / PSS / private (KiB)",
                 [f"{m['rss']} / {m['pss']} / {m['private']}" if m else "—" for m in mappings])
-    for case in ("listing", "syncls", "buffered", "bdir", "burst", "cjkburst", "emojiburst"):
+    for case in ("listing", "syncls", "buffered", "bdir", *BURSTS):
         samples = [r.get(case + "_child_usage", []) for r in results.values()]
         if any(samples):
             for key in ("user_ms", "system_ms", "voluntary", "involuntary"):
@@ -1375,14 +1379,15 @@ def main():
     parser.add_argument("--reverse-even", action="store_true", help="reverse the terminal order in even rounds")
     parser.add_argument("--term", nargs="+", choices=TERMS, default=DEFAULT_TERMS)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "touchpad", "av60", "hda60", *SHARED, "opostoff60", "preview", "kittyload")])
+    optional_timing = ("preview", "kittyload", "touchpad", "regionburst")
+    group.add_argument("--only", nargs="+", choices=CASES, default=[c for c in CASES if c not in (*HD, "av60", "hda60", *SHARED, "opostoff60", *optional_timing)])
     timing = ("idle", "latency", "typing", "click", "scroll", "listing", "syncls", "buffered", "bdir", "flood", "burst", "mixed", "cjkburst", "emojiburst")
     group.add_argument("--playback", action="store_const", const=("play30", "play60", "small60"), dest="only")
     group.add_argument("--bench", action="store_const", const=timing, dest="only")
     group.add_argument(
         "--functional",
         action="store_const",
-        const=[c for c in CASES if c not in timing and c not in RATES and c not in ("preview", "kittyload", "touchpad")],
+        const=[c for c in CASES if c not in timing and c not in RATES and c not in optional_timing],
         dest="only",
     )
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
@@ -1412,11 +1417,11 @@ def main():
         parser.error("run HD playback separately on the larger display")
     if args.warm and args.term != ["bcon"]:
         parser.error("--warm requires --term bcon")
-    if args.jobs > 1 and any(c in timing or c in RATES or c in ("preview", "kittyload", "touchpad") for c in args.only):
+    if args.jobs > 1 and any(c in timing or c in RATES or c in optional_timing for c in args.only):
         parser.error("use --functional for parallel runs, or --jobs 1 for timing")
     if args.cycles < 1:
         parser.error("cycles must be positive")
-    if args.cycles > 1 and set(args.only) - {*timing, *RATES, "preview", "kittyload", "touchpad"}:
+    if args.cycles > 1 and set(args.only) - {*timing, *RATES, *optional_timing}:
         parser.error("use --cycles with --bench, --playback or individual timing cases")
     if args.repeat < 1:
         parser.error("repeat must be positive")

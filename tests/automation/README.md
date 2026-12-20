@@ -1116,6 +1116,11 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   virtual display update and QMP polling. There is no cursor query.
   Check the final capture for all 70 digits of each interior row. A failed
   output check suppresses the time advantage label for that workload.
+- Run `tests/automation/qemu/compare --term bcon foot --only regionburst`
+  separately to time the same ASCII burst inside a scrolling region
+  starting on row two. The final capture must retain the header on
+  row one and all 70 digits on each interior row. This exercises
+  scrolling that does not add lines to the main history.
 - `cjkburst` and `emojiburst` use the Japanese and emoji lines from `mixed`
   with the same 11 key-to-marker samples. After timing, the last capture
   is checked across all interior rows. Japanese rows must show the calibrated

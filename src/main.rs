@@ -2752,7 +2752,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Set when input will likely be echoed: render once the echo is in, or
     // at this deadline, rather than present a frame without it first.
     let mut echo_wait_until: Option<Instant> = None;
-    let mut scroll_batch_until: Option<Instant> = None;
+    let mut scroll_batch: Option<(Instant, u8)> = None;
     let mut key_owners = std::collections::HashMap::new();
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
@@ -5648,6 +5648,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // Process PTY output for all panes in all tabs (prevents buffer overflow)
         let previous_scroll = tab_mgr.active_terminal().grid.scrollback_total();
+        let previous_region = tab_mgr.active_terminal().grid.scroll_region();
+        let previous_region_scroll = tab_mgr.active_terminal().grid.region_scrolled;
         let display_paused = output_retry.is_some() || trial_until.is_some();
         tab_mgr.update_visibility(restore.master && !display_paused);
         // A hidden terminal cursor can still anchor IME overlays.
@@ -5865,7 +5867,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         {
             tab_mgr.active_terminal_mut().grid.defer_sync_redraw();
             needs_redraw = false;
-            scroll_batch_until = None;
+            scroll_batch = None;
         }
         let focused = tab_mgr.active_terminal_mut();
         let paste_poll = if needs_redraw && !focused.grid.image_placements.is_empty() {
@@ -5881,26 +5883,35 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut scroll_poll = None;
         let mut prefetch_scroll = false;
         if visible_changed && (!had_input || (cursor_only && hw_cursor.is_some()))
-            && !awaiting_echo && scrolled > 0
+            && !awaiting_echo && (scrolled > 0 || focused.grid.region_scrolled > previous_region_scroll)
             && !focused.grid.frame_complete && !focused.is_synchronized_update()
             && focused.grid.image_placements.is_empty()
         {
-            let burst = scrolled >= 3 || scroll_batch_until.is_some();
+            // Leave isolated region edits immediate. A sustained backlog can
+            // briefly drain mid-write, including when a header is fixed.
+            let filled = focused.grid.region_scrolled.saturating_sub(previous_region_scroll) >= focused.grid.rows();
+            let burst = scrolled >= 3 || (scrolled > 0 && scroll_batch.is_some()) || filled
+                || scroll_batch.is_some_and(|(_, backlog)| backlog >= 4);
             let queued = focused.has_buffered_output()
                 || terminal::pty::fd_has_unread_bytes(focused.output_fd());
-            prefetch_scroll = tab_mgr.active_tab().pane_count() == 1;
+            prefetch_scroll = (scrolled > 0 || queued || burst) && tab_mgr.active_tab().pane_count() == 1;
             if (queued || burst) && prefetch_scroll {
                 tab_mgr.active_terminal_mut().start_scroll_reader();
                 let now = Instant::now();
-                let until = *scroll_batch_until.get_or_insert_with(|| {
+                let (until, backlog) = scroll_batch.get_or_insert_with(|| {
                     let hz = display_config.mode.vrefresh().max(1) as u64;
-                    now + Duration::from_micros((1_000_000 / hz).min(12_000))
+                    (now + Duration::from_micros((1_000_000 / hz).min(12_000)), 0)
                 });
-                if now < until {
-                    scroll_poll = Some(if queued { now } else {
-                        // Allow the next buffered write to join a scrolling burst.
-                        // The fixed deadline above still bounds the entire batch.
-                        until.min(now + Duration::from_millis(2))
+                if now < *until {
+                    scroll_poll = Some(if queued {
+                        *backlog = backlog.saturating_add(1);
+                        now
+                    } else {
+                        // Allow spaced buffered writes to join the batch. Once
+                        // four PTY passes have left more data waiting, favor
+                        // presenting the tail of the continuous stream sooner.
+                        let grace = if filled || *backlog >= 4 { 1 } else { 2 };
+                        (*until).min(now + Duration::from_millis(grace))
                     });
                 }
             }
@@ -6011,7 +6022,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // A full PTY can stall the writer while the driver is busy. Drain
         // between rendering stages without changing this frame's grid.
         if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
-        scroll_batch_until = None;
+        scroll_batch = None;
         needs_redraw = false;
         startup.mark("frame_start");
         latency::frame_start();
@@ -6142,6 +6153,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 || (term.scroll_offset == 0 && grid.image_placements.is_empty()
                     && (previous_layout.is_empty()
                         || (grid.is_all_dirty() && (scrolled == 0 || scrolled > grid.rows() as u64 / 4))
+                        // A scrolling region can replace nearly every row without
+                        // advancing history. Avoid building a retained target just
+                        // to draw it in full and copy it to the scanout buffer.
+                        || grid.large_region_update()
+                        // Resetting margins can move the cursor without changing
+                        // text. Avoid creating a target just for that transition.
+                        || (previous_background.is_none() && previous_region != grid.scroll_region()
+                            && !grid.has_dirty_rows())
                         || (hw_cursor.is_some() && grid.is_sparse_screen()))
                     && !grid.has_color_symbols()));
         // Reuse the actual back buffer only while a contiguous edit band

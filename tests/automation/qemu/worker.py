@@ -368,7 +368,8 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         Path("repaint.done").touch()
         # Transition from the dense retained target to sparse direct drawing.
         # Keep ink in both guard rows and erase a longer prompt on the last edit.
-        scene = "\033[2J\033[Hheader\033[2;1H日本語 above\033[4;1Hbelow e\u0301"
+        # Non-black margins expose incomplete clears after switching targets.
+        scene = "\033]11;#142337\007\033[2J\033[Hheader\033[2;1H日本語 above\033[4;1Hbelow e\u0301"
         for n in range(8):
             while not Path(f"prompt-{n}").exists():
                 time.sleep(.02)
@@ -379,6 +380,7 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         display("\033[?2026h" + scene + line + "\033[?2026l")
         Path("prompt-repaint.done").touch()
         input()
+        display("\033]111\007")
         return
     elif case == "wide-cursor":
         display("\033[4;1H界after\033[4;1H\033[4h❤")

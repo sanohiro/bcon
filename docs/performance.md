@@ -6,6 +6,143 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 20, 2026 direct rendering below a fixed header
+
+A program can replace nearly every row without adding anything to
+scrollback. Count the rows scrolled outside history since the last
+draw. A partial scrolling region qualifies for a direct redraw once
+a screenful has scrolled and more than three quarters of the rows are
+dirty. The existing single-pane and content checks still apply.
+A margin change that only moves the cursor can also stay direct.
+A screenful in one PTY pass allows up to 1 ms for trailing writes,
+within the existing frame deadline. Isolated region edits stay immediate.
+
+We compared `fda977e` and this change on x86-64 KVM at 1024×768 with
+llvmpipe. Each build ran `compare --term bcon --only regionburst latency`
+with `BCON_LATENCY=1` on three fresh overlays. We also ran foot and
+Alacritty under Weston. The first column of times takes the median
+of the three first bursts. The second pools all 33 bursts. Each burst
+measures a key through the visible completion marker for 10,000 lines.
+The fixture checks the header and the body.
+
+| Terminal | First burst ms | All bursts ms | Worst ms |
+| --- | ---: | ---: | ---: |
+| bcon `fda977e` | 115.40 | 24.43 | 125.67 |
+| bcon direct | 18.15 | 17.68 | 23.60 |
+| foot | 30.62 | 24.49 | 30.84 |
+| Alacritty | 42.16 | 41.54 | 42.77 |
+
+The bcon logs showed one intermediate framebuffer allocation per guest
+before the change and none afterwards in this test. All three new
+first bursts finished in 17.12–18.29 ms. Some first-use costs remain.
+On the third key after the scrolling test, the old build took 17–19 ms
+and the new build took 28–30 ms. The same spike occurred on both builds
+when typing started on a fresh terminal. Replacing clipped clears with
+solid text rectangles moved the cost into loaded input. Extending that
+experiment to partial framebuffer updates raised the loaded key median
+to 19.23 ms over two runs. We dropped both experiments.
+
+| Terminal | Key ms | Loaded key ms | Loaded click ms | ASCII ms | Japanese ms | Launch ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bcon `fda977e` | 12.03 / 12.99 | 13.51 / 19.25 | 13.48 / 14.22 | 17.74 | 17.97 | 486.51 | 121.14 |
+| bcon direct | 12.02 / 12.67 | 13.49 / 19.18 | 13.46 / 14.02 | 17.68 | 17.75 | 476.50 | 121.36 |
+| foot | 17.61 / 18.80 | 19.41 / 24.47 | 19.60 / 25.65 | 24.52 | 40.86 | 237.36 | 12.62 |
+| Alacritty | 18.25 / 19.10 | 20.65 / 33.09 | 20.70 / 33.32 | 42.07 | 36.72 | 327.45 | 129.82 |
+
+We ran `compare --term bcon --bench --repeat 3` separately without
+tracing. Desktop clients ran the same input, scroll, listing and burst
+cases in three fresh guests each, omitting the intervening sync, buffered
+and sustained output tests. Launch measures time to a visible marker.
+Weston was already running and its memory is excluded. Input
+columns show median / p95 across 300 events per case.
+Other columns show medians. QMP capture includes polling delay and
+cannot measure physical scanout. Alacritty displayed separate letters
+for the flag in the emoji fixture on all three runs. We omit emoji
+timings from this comparison.
+
+Loaded key p99 rose from 19.66 to 21.01 ms and the slowest first loaded
+key rose from 19.89 to 25.70 ms. Both builds showed all 120 scroll
+markers on each run and matched a full redraw. Median idle RSS went
+from 121.14 to 121.36 MiB and RSS after mixed output from 170.05 to
+170.70 MiB. Release size grew by 1,120 bytes.
+
+A separate startup test alternated binaries for eight pairs per cache
+state with no delay before the first input. Cold launch medians were
+455.31 and 451.46 ms, warm launch medians 106.23 and 103.04 ms.
+First echo took 14.63–14.94 ms across these groups. The small differences
+do not establish a startup improvement.
+
+Three additional virgl guests per build ran the fixed-header test,
+then input and scrolling. Fixed-header median improved from 42.83
+to 26.68 ms. Loaded click median fell from 30.49 to 29.45 ms while
+p99 rose from 55.63 to 60.23 ms and the maximum from 64.08 to
+111.97 ms. Both builds captured 115–116 of 120 scroll markers per
+guest and matched the final redraw. These virtual GPU runs do not
+establish physical display latency.
+
+## December 20, 2026 scroll bursts
+
+The first comparison used v1.10.0 (`94b5077`), the integrated tree
+(`76c84b9`) and the revised batching policy on x86-64 KVM with llvmpipe
+at 1024×768. The five desktop terminals ran under Weston. We ran
+`compare --bench` sequentially on fresh overlays, three times per bcon
+build and once per desktop client. Input medians and p95 pool 100
+events per case per run. Listing and output medians pool 11 key-to-marker
+samples per run. Times include QMP polling. Memory covers the terminal
+process alone. On a shared desktop a compositor can serve other clients.
+
+| Terminal | Key ms | Loaded key ms | Loaded click ms | Listing ms | Japanese ms | Idle RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1.10.0 | 11.84 / 12.71 | 13.27 / 19.60 | 13.16 / 18.50 | 51.77 | 19.72 | 122.70 |
+| Integrated | 11.84 / 12.74 | 13.14 / 18.96 | 13.17 / 13.88 | 52.57 | 22.53 | 121.27 |
+| Revised | 11.99 / 12.85 | 13.30 / 19.22 | 13.25 / 14.00 | 51.71 | 17.59 | 121.23 |
+| foot | 17.13 / 18.87 | 18.96 / 25.16 | 19.20 / 30.35 | 66.40 | 39.40 | 12.49 |
+| Alacritty | 17.41 / 18.91 | 20.15 / 31.55 | 20.04 / 31.67 | 65.25 | 35.94 | 130.02 |
+| kitty | 33.53 / 34.37 | 41.54 / 51.90 | 41.52 / 56.55 | 82.08 | 39.55 | 170.42 |
+| WezTerm | 35.41 / 36.13 | 37.30 / 47.69 | 37.39 / 43.10 | 70.12 | 69.22 | 159.82 |
+| Ghostty | 46.36 / 47.39 | 67.26 / 80.59 | 62.18 / 80.43 | 89.25 | 82.42 | 253.57 |
+
+Median input times rose by 0.08–0.16 ms from the integrated build.
+Idle key p99 measured 13.74, 19.16 and 19.22 ms across the three bcon
+builds. Respectively 3, 4 and 6 of 300 events exceeded 15 ms. Each
+build captured all 120 scroll markers on every run and matched a full
+redraw. Buffered listings showed partial output 30, 9 and 12 times
+out of 33. Synchronized listings showed none. The revised build took
+475.51 ms to the first launch marker versus 317.35 ms for foot.
+Weston was already running for foot.
+
+The single-pane path still stops batching at one refresh interval or
+12 ms, whichever is shorter. After four passes with output still queued,
+it waits at most 1 ms for the next write when the queue drains. Spaced
+writes retain the 2 ms allowance. User actions, synchronized frame
+boundaries and image placements keep their existing handling.
+
+To check the tail of sustained output separately, we ran
+`compare --term bcon --only flood mixed cjkburst emojiburst --cycles 8`.
+Each guest kept its PTY and history. Across 88 samples the integrated
+build and revised policy took 22.65 and 17.79 ms for Japanese, 22.97
+and 18.22 ms for emoji. The original release measured 17.76 and
+23.31 ms. RSS after the eighth cycle was 149.6 MiB for v1.10.0,
+148.7 MiB for the integrated build and 148.8 MiB with both changes.
+Fresh runs varied more than this, especially after mixed output.
+
+Scrolling below a fixed header advances no main history. Track that
+scrolling for the current read pass and coalesce only while more data
+is ready. A separate experiment moving just one deque entry instead
+of rotating the region changed the 10,000-line cursor reply from
+62.39 and 61.40 ms to 60.33 and 61.01 ms. We dropped that experiment.
+Coalescing brought it to 17.03 and 18.95 ms. Each number is a median
+of 100 bursts after one warmup, with rows 2–37 scrolling.
+
+The [regionburst test](../tests/automation/README.md) measures visible
+completion and checks both the header and the interior rows. In order,
+the guest medians were 53.97 ms (integrated), 24.40 ms (revised),
+24.36 ms (foot), 24.26 ms (revised) and 24.08 ms (integrated).
+Pooling each pair of 11-sample bcon runs, 9 of 22 integrated and 4 of
+22 revised samples exceeded 35 ms. The first burst still took 97–99 ms
+on the revised build versus 31 ms on foot. This is a small sample with
+large run-to-run variation.
+
 ## December 19, 2026 input response across six terminals
 
 We ran bcon `dc2a95d`, kitty 0.41.1, WezTerm 20240203, Ghostty 1.4.0,
