@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support FbTerm indexed foreground, background and palette settings alongside standard SGR. Parse fixed-length Linux console palette changes and resets without consuming subsequent text.
+
 - Support VTE progress properties over OSC 666 and conditional newlines before shell prompts with OSC 133 L.
 - Answer DEC display extent, terminal state and device status requests without scheduling a frame.
 
@@ -50,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel applications can share color registers across images in the same terminal with `CSI ? 1070 l`. Use `CSI ? 1070 h` to restore the default private palette.
 
 ### Changed
+
+- Skip background scans for compact foreground-only text in the grid and scrollback. Start underline rendering at the first underline or hyperlink found in the background pass.
+- Avoid redrawing text and indexed images for equivalent palette overrides while preserving them across configuration reloads.
 
 - Mark a background tab with an amber underline on a visual bell until selected. Bells on the current tab still flash the screen.
 - Replace pasted control characters other than tabs and line breaks with spaces in plain and bracketed paste.

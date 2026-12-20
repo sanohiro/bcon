@@ -392,6 +392,7 @@ or layout changes intentionally, review the frames before adjusting a check.
 | `word-search`, `path-paste` | Check whole-word highlighting, matching nested brackets and selecting a Japanese word in copy mode, single-line paste, and copying a reported directory containing delimiters. |
 | `input`, `alternate`, `clipboard` | Compare a true-color strip on the display and in bcon's screenshot, type through QMP, restore the primary screen and paste OSC 52 data into search and then the application. Only the latter paste may reach the PTY. |
 | `geometry`, `unicode` | Check box strokes, intersections and blank interiors, block quadrants, Japanese text and color emoji. Compare precomposed and decomposed voiced kana against the plain base. Check the color and width of a joined emoji. |
+| `sized-text` | Check OSC 66 cell widths, selection colors, and exact foreground and background pixels after Linux console and FbTerm palette sequences. |
 | `wide-cursor` | Check both halves of the middle kanji under a block cursor and read the Japanese text again after moving the cursor. Check the background of blank cells left by wide character insertion and deletion. Check a late emoji selector before a wide character in insert mode and restore horizontal tab stops. |
 | `history` | Print 12,000 numbered lines, scroll up and back, and match all 37 displayed row numbers, Japanese text and the final bold word. Enable tracking while scrolled back, check a local click and a drag release from live text into history, then verify the reported row. Jump to an OSC 1337 bookmark at row label 11920 and return to the live view. |
 | `mouse`, `wheel`, `touchpad` | Hold and release a single-cell selection without PTY output, select by dragging, paste with the middle button, scroll into history and back with the wheel and with two simulated fingers. |
@@ -814,7 +815,8 @@ tests with `python3 -m unittest discover -s tests/automation/qemu`.
   A second pass sends 100 groups of controls that leave the display
   unchanged, each followed by a status request. The same timing and
   zero-frame checks apply to `state_us` and `state_frames`. The `xterm`
-  pass checks 500 exchanges covering DEC display extent and device status,
+  pass checks 560 exchanges covering FbTerm colors, Linux palette reset,
+  DEC display extent and device status,
   VTE termprops, conditional prompt newlines, cell metrics, rxvt color aliases,
   terminal parameters, scroll mode, key modifiers, printer and locator
   status, palette and rendition stacks, tab stops, cursor reports,
