@@ -297,11 +297,10 @@ void main() {
     float phase = ((v_pos.x - v_rect.x) / wavelength) * 6.28318530718; // 2*PI
     float wave_y = base_y - amplitude * sin(phase);
 
-    float dist = abs(v_pos.y - wave_y);
-
-    // Treat thickness as line width, reduce AA for less width variation
+    float slope = amplitude * (6.28318530718 / wavelength) * cos(phase);
+    float dist = abs(v_pos.y - wave_y) * inversesqrt(1.0 + slope * slope);
     float halfThick = thickness * 0.5;
-    float aa = max(fwidth(dist), 0.35);
+    float aa = 0.5;
     float alpha = 1.0 - smoothstep(halfThick - aa, halfThick + aa, dist);
 
     frag_color = vec4(v_color.rgb, v_color.a * alpha);
@@ -404,8 +403,8 @@ float roundedRectSDF(vec2 p, vec2 halfSize, float radius) {
 }
 
 void main() {
-    float dist = roundedRectSDF(v_pos - v_center, v_half_size, v_radius);
-    float aa = 1.0 - smoothstep(-1.0, 0.5, dist);
+    float dist = roundedRectSDF(v_pos - v_center, v_half_size, min(v_radius, min(v_half_size.x, v_half_size.y)));
+    float aa = 1.0 - smoothstep(-0.5, 0.5, dist);
     frag_color = vec4(v_color.rgb, v_color.a * aa);
 }
 "#;

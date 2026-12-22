@@ -1103,6 +1103,28 @@ fn emoji_edges_do_not_darken() {
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn translucent_rectangles_blend_in_submission_order() {
+    with_gl(|gl| {
+        let mut atlas = test_atlas(gl, 16);
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        text.set_contrast(0.5);
+        text.begin();
+        text.push_rect(0., 0., 32., 32., [0., 1., 0., 1.], &atlas);
+        text.push_rect(0., 0., 16., 32., [1., 0., 0., 0.5], &atlas);
+        text.push_rect(0., 0., 8., 32., [0., 0., 1., 1.], &atlas);
+        atlas.upload_if_dirty(gl);
+        text.flush(gl, &atlas, 256, 256);
+        let pixels = read(gl);
+        assert_eq!(pixels[..4], [0, 0, 255, 255]);
+        let middle = &pixels[48..52];
+        assert!(middle[0].abs_diff(128) <= 1 && middle[1].abs_diff(128) <= 1, "{middle:?}");
+        assert_eq!(middle[2..], [0, 255]);
+        assert_eq!(pixels[96..100], [0, 255, 0, 255]);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
 fn undercurl_survives_cell_backgrounds_and_stays_in_its_row() {
     with_gl(|gl| for size in [10, 12, 14, 16, 20, 28, 48] {
         let mut atlas = test_atlas(gl, size);

@@ -41,12 +41,20 @@ pub const INDICES_PER_QUAD: usize = 6;
 /// Maximum quads for text renderers (supports 4K: ~240x135 cells)
 pub const MAX_TEXT_QUADS: usize = 32768;
 
-/// Cast a slice of any type to a byte slice (for OpenGL buffer uploads).
-pub fn bytemuck_cast_slice<T>(slice: &[T]) -> &[u8] {
+/// # Safety
+/// Every byte must be initialized, including any padding, and immutable while borrowed.
+unsafe trait GpuBytes: Copy {}
+// SAFETY: scalar numbers and byte arrays contain no padding or interior mutability.
+unsafe impl GpuBytes for f32 {}
+unsafe impl GpuBytes for u16 {}
+unsafe impl GpuBytes for u32 {}
+unsafe impl GpuBytes for [u8; 4] {}
+
+fn bytemuck_cast_slice<T: GpuBytes>(slice: &[T]) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(
             slice.as_ptr() as *const u8,
-            slice.len() * std::mem::size_of::<T>(),
+            std::mem::size_of_val(slice),
         )
     }
 }
@@ -137,14 +145,22 @@ impl Renderers {
         log::info!("Compiling GPU shaders...");
         startup_mark("lcd_start");
         let text = LcdTextRendererInstanced::new(gl, mode).context("Failed to initialize LCD text renderer")?;
+        let clean_text = Cleanup::new(|| text.destroy(gl));
         startup_mark("ui_start");
         let ui = UiRenderer::new(gl).context("Failed to initialize UI renderer")?;
+        let clean_ui = Cleanup::new(|| ui.destroy(gl));
         startup_mark("image_start");
-        let image = ImageRenderer::new(gl).context("Failed to initialize image renderer")?;
+        let mut image = ImageRenderer::new(gl).context("Failed to initialize image renderer")?;
+        let clean_image = Cleanup::new(|| image.destroy(gl));
         startup_mark("emoji_start");
         let emoji = EmojiRenderer::new(gl).context("Failed to initialize emoji renderer")?;
+        let clean_emoji = Cleanup::new(|| emoji.destroy(gl));
         startup_mark("curly_start");
         let curly = CurlyRenderer::new(gl).context("Failed to initialize curly renderer")?;
+        clean_emoji.disarm();
+        clean_image.disarm();
+        clean_ui.disarm();
+        clean_text.disarm();
         startup_mark("renderers_ready");
         Ok(Self { text, ui, image, emoji, curly })
     }

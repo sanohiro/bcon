@@ -84,11 +84,21 @@ fn set_scissor(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
         _ => (x0, fh - y1, w, h),
     };
     unsafe {
-        gl.scissor(sx, sy, sw, sh);
+        gl.scissor(sx, sy, sw.max(0), sh.max(0));
     }
 }
 
 impl Blitter {
+    pub fn destroy(self: Rc<Self>, gl: &glow::Context) {
+        if let Ok(blit) = Rc::try_unwrap(self) {
+            // SAFETY: the last owner releases both names on their current context.
+            unsafe {
+                gl.delete_program(blit.blit_program);
+                gl.delete_vertex_array(blit.blit_vao);
+            }
+        }
+    }
+
     pub fn new(gl: &glow::Context) -> Result<Rc<Self>> {
         // SAFETY: the caller owns the current GL context.
         unsafe {
@@ -105,6 +115,7 @@ impl Blitter {
 }
 
 impl Fbo {
+    #[cfg(test)]
     /// Create FBO with specified size
     pub fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
         Self::allocate(gl, width, height, None)
@@ -352,11 +363,8 @@ impl Fbo {
         unsafe {
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.texture);
-            if let Ok(blit) = Rc::try_unwrap(self.blit) {
-                gl.delete_program(blit.blit_program);
-                gl.delete_vertex_array(blit.blit_vao);
-            }
         }
+        self.blit.destroy(gl);
     }
 }
 

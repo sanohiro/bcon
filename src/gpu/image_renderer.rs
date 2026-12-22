@@ -112,6 +112,19 @@ struct CachedTexture {
     bytes: usize,
 }
 
+fn valid_rgba(width: u32, height: u32, bytes: usize) -> bool {
+    width > 0 && height > 0 && (width as usize).checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4)) == Some(bytes)
+}
+
+#[test]
+fn texture_storage_matches_the_upload() {
+    assert!(valid_rgba(2, 3, 24));
+    assert!(!valid_rgba(2, 3, 23));
+    assert!(!valid_rgba(0, 3, 0));
+    assert!(!valid_rgba(u32::MAX, u32::MAX, 4));
+}
+
 impl CachedTexture {
     fn bind(&mut self, gl: &glow::Context, image: &TerminalImage) {
         unsafe {
@@ -121,7 +134,13 @@ impl CachedTexture {
                     // ES 2 has no core row-length unpack state.
                     let strided = gl.version().major >= 3;
                     let (first, second) = image.upload_patches(self.uploaded, strided)
-                        .filter(|(rect, _)| strided || rect[2] == image.width)
+                        .filter(|&(rect, second)| {
+                            (strided || (rect[2] == image.width && second.is_none()))
+                                && std::iter::once(rect).chain(second).all(|[x, y, w, h]| {
+                                    w > 0 && h > 0 && w <= image.width && h <= image.height
+                                        && x <= image.width - w && y <= image.height - h
+                                })
+                        })
                         .unwrap_or(([0, 0, image.width, image.height], None));
                     let set_stride = first[2] != image.width || second.is_some();
                     if set_stride {
@@ -467,7 +486,7 @@ impl ImageRenderer {
         }
         let Some(image) = term.images.get(id) else { return };
         let bytes = image.current_frame_data().len();
-        if bytes < 1024 * 1024 { return; }
+        if bytes < 1024 * 1024 || !valid_rgba(image.width, image.height, bytes) { return; }
         // PTY processing prunes removed IDs from dirty_image_ids. The GPU
         // cache still owns the old texture until the next sync_textures.
         let Some((&previous, _)) = self.textures.iter().find(|&(&old, t)| {
@@ -479,6 +498,8 @@ impl ImageRenderer {
         let mut entry = self.textures.remove(&previous).unwrap();
         entry.uploaded = None;
         entry.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+        entry.generation = self.generation;
         crate::latency::video(crate::latency::VideoStage::Preupload, || entry.bind(gl, image));
         unsafe { gl.bind_texture(glow::TEXTURE_2D, None); }
         self.textures.insert(key, entry);
@@ -550,6 +571,7 @@ impl ImageRenderer {
                 let batch = index..index + count;
                 index += count;
                 let Some(image) = images.get(key as u32) else { continue };
+                if !valid_rgba(image.width, image.height, image.current_frame_data().len()) { continue; }
                 if self.textures.get(&key).is_some_and(|entry| entry.size != (image.width, image.height)) {
                     let entry = self.textures.remove(&key).unwrap();
                     self.texture_bytes -= entry.bytes;
@@ -562,7 +584,6 @@ impl ImageRenderer {
                 entry.bind(gl, image);
                 // CLAMP_TO_EDGE applies to the entire texture. For a crop the
                 // first and last texel centers are the safe bilinear limits.
-                if image.width == 0 || image.height == 0 { continue; }
                 let (x, y, w, h) = source.unwrap_or((0, 0, image.width, image.height));
                 let x0 = x.min(image.width - 1);
                 let y0 = y.min(image.height - 1);

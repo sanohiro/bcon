@@ -337,7 +337,7 @@ impl CurlyWave {
         let desc = (cell_h - ascent).max(2.0);
         let amplitude = (desc * 0.3).clamp(1.0, 3.0);
         let thickness = (desc * 0.12).clamp(1.0, 1.5);
-        let half = amplitude + thickness * 0.5 + 0.35;
+        let half = amplitude + thickness * 0.5 + 0.5;
         Self { top: cell_h - 2.0 * half, center: cell_h - half, amplitude, thickness,
                wavelength: (cell_w * 1.3).max(6.0) }
     }
@@ -560,43 +560,43 @@ fn draw_box_drawing(
             true
         }
         '┌' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '┐' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '└' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '┘' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '├' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
             tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
             true
         }
         '┤' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
             tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
             true
         }
         '┬' => {
             tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '┴' => {
             tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '┼' => {
@@ -9488,6 +9488,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     if !egl_context.context_lost() {
         if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
         if let Some(buffer) = fbo { buffer.destroy(gl); }
+        if let Some(blit) = blitter { blit.destroy(gl); }
         emoji_renderer.destroy(gl);
         image_renderer.destroy(gl);
         ui_renderer.destroy(gl);
