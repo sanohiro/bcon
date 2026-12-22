@@ -706,9 +706,9 @@ class Guest:
             if ImageChops.difference(prompt, self.frame("prompt-repaint")).getbbox():
                 raise AssertionError("sparse prompt update differs from full redraw")
         elif name == "wide-cursor":
-            def block(im):
+            def block(im, left=28):
                 # Both halves must show the gray block and white glyph ink.
-                for x in (28, 38):
+                for x in (left, left + 10):
                     pixels = im.crop((x, 8, x + 10, 28)).convert("L").histogram()
                     if sum(pixels[120:137]) < 70 or sum(pixels[220:]) < 10:
                         return False
@@ -724,8 +724,13 @@ class Guest:
                         and self.font.find(im, "after", [3]) == (4, 3)
                         and self.font.find(im, "tabs", [4]) == (8, 4))
             self.shell("touch move-cursor")
-            self.expect(name + "-restored", lambda im: not block(im) and wide_edits(im)
-                        and self.font.find(im, "日本語", [0]) == (0, 0))
+            wait_for("terminal width", lambda: self.shell("cat wide-columns 2>/dev/null || true"))
+            margin = 8 + (int(self.shell("cat wide-columns")) - 2) * 10
+            self.expect(name + "-pending", lambda im: block(im, margin) and not block(im))
+            self.shell("touch leave-margin")
+            self.expect(name + "-restored", lambda im: not block(im) and not block(im, margin)
+                        and wide_edits(im) and self.font.find(im, "日本語", [0]) == (0, 0)
+                        and im.crop((28, 8, 48, 28)) == im.crop((margin, 8, margin + 20, 28)))
         elif name == "history":
             def live(im):
                 return (self.font.numbered_rows(im, 11963)

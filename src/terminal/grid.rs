@@ -340,16 +340,14 @@ impl PlaceholderCell {
     /// at the next column; a row alone continues the column when the rows
     /// match; row and column take the id byte when they follow on directly.
     pub fn decode(cell: &Cell, left: Option<PlaceholderCell>) -> Self {
-        let marks: Vec<u32> = cell
-            .grapheme
-            .chars()
-            .skip(1)
-            .filter_map(diacritical_to_index)
-            .map(|i| i as u32)
-            .take(3)
-            .collect();
+        let mut marks = [0; 3];
+        let mut count = 0;
+        for i in cell.grapheme.chars().skip(1).filter_map(diacritical_to_index).take(3) {
+            marks[count] = i as u32;
+            count += 1;
+        }
         let left = left.filter(|l| l.fg == cell.fg && l.underline == cell.underline_color);
-        let (row, col, msb) = match (marks.as_slice(), left) {
+        let (row, col, msb) = match (&marks[..count], left) {
             ([], Some(l)) => (l.row, l.col + 1, l.msb),
             ([], None) => (0, 0, 0),
             (&[row], Some(l)) if l.row == row => (row, l.col + 1, l.msb),
@@ -639,11 +637,34 @@ impl Default for Cell {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DisplayRow<'a>(&'a Row);
+pub(crate) struct DisplayRow<'a>(&'a Row, usize);
 
 impl<'a> DisplayRow<'a> {
+    pub(super) fn blinking(self) -> bool {
+        match self.0.cells.get() {
+            Some(cells) => cells.iter().any(|cell| cell.attrs.contains(CellAttrs::BLINK)),
+            None => self.0.spans.iter().any(|span|
+                span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::BLINK))),
+        }
+    }
+
+    // Off-screen scans must not populate the viewport's persistent cell cache.
+    pub(super) fn temporary_cells(self) -> Option<Vec<Cell>> {
+        (self.0.cells.get().is_none() && self.0.rich_end() != 0).then(|| self.0.expand())
+    }
+
+    fn new(row: &'a Row) -> Self {
+        Self(row, row.cells.get().map_or(row.ascii.len(), Vec::len))
+    }
+
+    /// During an alternate-screen resize history still has its old width.
+    /// Clip before shaping so ligatures cannot span the right pane edge.
+    pub fn clipped(self, cols: usize) -> Self {
+        Self(self.0, self.1.min(cols))
+    }
+
     pub fn ascii(self) -> Option<&'a [u8]> {
-        self.0.plain()
+        self.0.plain().map(|bytes| &bytes[..self.1])
     }
 
     /// The pane clear covers these runs. Compact ASCII cannot contain
@@ -655,8 +676,8 @@ impl<'a> DisplayRow<'a> {
                 && pen.underline_style == UnderlineStyle::None))
     }
 
-    pub fn cells(self) -> &'a [Cell] { self.0.as_slice() }
-    pub fn len(self) -> usize { self.0.cells.get().map_or(self.0.ascii.len(), Vec::len) }
+    pub fn cells(self) -> &'a [Cell] { &self.0.as_slice()[..self.1] }
+    pub fn len(self) -> usize { self.1 }
 }
 
 /// Most lines in a fast text stream reach history before they are displayed.
@@ -1812,7 +1833,8 @@ impl Grid {
 
     /// Create grid with specified size and scrollback limit
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
-        let cols = cols.min(MAX_COLUMNS);
+        let cols = cols.clamp(1, MAX_COLUMNS);
+        let rows = rows.max(1);
         // Initialize default tab stops at every 8th column
         let mut tab_stops = vec![false; cols];
         Self::default_tab_stops(&mut tab_stops);
@@ -1932,9 +1954,20 @@ impl Grid {
     /// Row, column and visibility of the cursor to draw. Another pane can
     /// request a frame in the middle of a synchronized update.
     pub fn shown_cursor(&self) -> (usize, usize, bool) {
-        self.sync_cursor.filter(|_| self.modes.synchronized_update)
-            .map(|(row, col, visible)| (row.min(self.rows - 1), col.min(self.cols), visible))
-            .unwrap_or((self.cursor_row, self.cursor_col, self.modes.cursor_visible))
+        let (row, col, visible) = self.sync_cursor.filter(|_| self.modes.synchronized_update)
+            .unwrap_or((self.cursor_row, self.cursor_col, self.modes.cursor_visible));
+        // Pending wrap stores the insertion point one past the last cell.
+        (row.min(self.rows.saturating_sub(1)), col.min(self.cols.saturating_sub(1)), visible)
+    }
+
+    /// A block drawn on a continuation must repaint the entire wide glyph.
+    /// Keep the logical cursor and the IME caret at their actual positions.
+    pub fn block_cursor_col(&self, row: usize, col: usize) -> usize {
+        if col > 0 && self.cell(row, col).width == 0 && self.cell(row, col - 1).width == 2 {
+            col - 1
+        } else {
+            col
+        }
     }
 
     pub fn expire_synchronized_update(&mut self) -> bool {
@@ -1951,14 +1984,7 @@ impl Grid {
     pub fn mark_blinking_rows(&mut self) -> bool {
         let mut found = false;
         for row in 0..self.rows {
-            let line = &self.cells[row];
-            let blinking = match line.cells.get() {
-                Some(cells) => cells.iter().any(|cell| cell.attrs.contains(CellAttrs::BLINK)),
-                None => line.spans.iter().any(|span|
-                    span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::BLINK))),
-            };
-            if blinking
-            {
+            if DisplayRow::new(&self.cells[row]).blinking() {
                 self.mark_dirty(row);
                 found = true;
             }
@@ -2249,6 +2275,7 @@ impl Grid {
     fn break_history_wrap(&mut self) {
         if self.alternate_screen.is_none() {
             if let Some(wrapped) = self.scrollback_wrapped.back_mut() {
+                if *wrapped { self.edited_from = self.edited_from.min(self.scrollback_total.saturating_sub(1)); }
                 *wrapped = false;
             }
         }
@@ -3661,9 +3688,9 @@ impl Grid {
 
     pub(crate) fn display_row(&self, row: usize, offset: usize) -> Option<DisplayRow<'_>> {
         if row < offset {
-            self.scrollback.get(self.scrollback.len().checked_sub(offset - row)?).map(DisplayRow)
+            self.scrollback.get(self.scrollback.len().checked_sub(offset - row)?).map(DisplayRow::new)
         } else {
-            self.cells.get(row - offset).map(DisplayRow)
+            self.cells.get(row - offset).map(DisplayRow::new)
         }
     }
 
@@ -5377,7 +5404,8 @@ impl Grid {
     pub(super) fn resize_tracking(&mut self, new_cols: usize, new_rows: usize,
         positions: &mut [Option<(usize, usize)>; 4],
     ) {
-        let new_cols = new_cols.min(MAX_COLUMNS);
+        let new_cols = new_cols.clamp(1, MAX_COLUMNS);
+        let new_rows = new_rows.max(1);
         let oldest = self.scrollback_total - self.scrollback.len() as u64;
         // Inline images consume whole rows. Keep their previous heights until
         // reflow has accounted for the space the producer originally left.
@@ -6599,6 +6627,16 @@ mod tests {
         grid.scroll_down(1);
         assert_eq!(rows_text(&grid), ["     ", "i    ", "     "]);
         assert_eq!(grid.cell(9, 0).ch(), ' ');
+    }
+
+    #[test]
+    fn zero_dimensions_keep_one_addressable_cell() {
+        let mut grid = Grid::new(0, 0);
+        assert_eq!((grid.cols(), grid.rows()), (1, 1));
+        grid.resize(4, 3);
+        grid.resize(0, 0);
+        assert_eq!((grid.cols(), grid.rows()), (1, 1));
+        assert_eq!(grid.shown_cursor(), (0, 0, true));
     }
 
     #[test]

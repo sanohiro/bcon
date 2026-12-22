@@ -6893,8 +6893,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Keep shaping the complete line for ligatures, but skip trailing
             // spaces in the glyph loop and skip blank lines entirely.
             let Some(source) = grid.display_row(row, term.scroll_offset) else { continue };
+            let source = source.clipped(max_cols);
             let plain = source.ascii();
-            let glyph_cols = plain.map_or(max_cols, |bytes| bytes.trim_ascii_end().len());
+            let glyph_cols = plain.map_or(source.len(), |bytes| bytes.trim_ascii_end().len());
             if glyph_cols == 0 { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
@@ -8996,7 +8997,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
 
                 if should_draw {
-                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((shown_col, false));
+                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or_else(|| {
+                        let col = if grid.cursor.style == terminal::grid::CursorStyle::Block {
+                            grid.block_cursor_col(shown_row, shown_col)
+                        } else {
+                            shown_col
+                        };
+                        (col, false)
+                    });
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
                     let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
