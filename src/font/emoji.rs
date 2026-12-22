@@ -589,6 +589,26 @@ pub struct EmojiLoader {
     fontdue_font: Option<fontdue::Font>,
 }
 
+fn font_data(mut file: &File, path: &Path) -> std::io::Result<Mmap> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = file.metadata()?;
+    if path.starts_with("/usr/share/fonts") && meta.uid() == 0 && meta.mode() & 0o022 == 0 {
+        // SAFETY: package-managed fonts are replaced atomically and users
+        // cannot modify the mapped inode.
+        return unsafe { Mmap::map(file) };
+    }
+
+    // A user font can be overwritten in place. Keep a stable snapshot so
+    // truncating it cannot cause SIGBUS during a later glyph lookup.
+    let len = usize::try_from(meta.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
+    let mut data = memmap2::MmapMut::map_anon(len)?;
+    file.read_exact(&mut data)?;
+    data.make_read_only()
+}
+
 impl EmojiLoader {
     /// Load emoji from font file
     pub fn load<P: AsRef<Path>>(path: P, face_index: u32, target_size: u32) -> Option<Self> {
@@ -600,9 +620,7 @@ impl EmojiLoader {
                 return None;
             }
         };
-        // SAFETY: the map is private and read-only. As with the faces that
-        // FreeType maps, installed font files are replaced, not truncated.
-        let data = match unsafe { Mmap::map(&file) } {
+        let data = match font_data(&file, path.as_ref()) {
             Ok(data) => data,
             Err(e) => {
                 warn!("EmojiLoader: failed to map file: {}", e);
@@ -1747,6 +1765,16 @@ impl EmojiAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_font_data_survives_in_place_updates() -> std::io::Result<()> {
+        let font = tempfile::NamedTempFile::new()?;
+        std::fs::write(font.path(), b"original")?;
+        let data = font_data(font.as_file(), font.path())?;
+        std::fs::write(font.path(), b"modified")?;
+        assert_eq!(&data[..], b"original");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
