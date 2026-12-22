@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
+use std::rc::Rc;
 
 use log::{info, trace, warn};
+use memmap2::Mmap;
 
 /// Emoji_Presentation=Yes: characters that default to emoji (color)
 /// presentation. These get width=2 in the terminal grid without needing
@@ -563,11 +564,16 @@ struct ColrLayer {
     palette_index: u16,
 }
 
+/// Offset and image format of a strike entry in CBDT. The entry itself is
+/// checked when it is drawn, so indexing does not read every image.
+type BitmapEntry = (usize, u16);
+
 /// Loader for color emoji from CBDT/CBLC and COLR/CPAL tables
 pub struct EmojiLoader {
     /// Glyph ID -> bitmap map (CBDT)
-    glyphs: HashMap<u16, std::ops::Range<usize>>,
-    data: Vec<u8>,
+    glyphs: HashMap<u16, BitmapEntry>,
+    /// Color fonts take about 10 MB. Only pages of drawn glyphs are read.
+    data: Rc<Mmap>,
     /// cmap table (codepoint -> glyph ID)
     cmap: HashMap<u32, u16>,
     /// Font size (for strike index selection)
@@ -587,19 +593,23 @@ impl EmojiLoader {
     /// Load emoji from font file
     pub fn load<P: AsRef<Path>>(path: P, face_index: u32, target_size: u32) -> Option<Self> {
         info!("EmojiLoader: loading from {:?}", path.as_ref());
-        let mut file = match File::open(path.as_ref()) {
+        let file = match File::open(path.as_ref()) {
             Ok(f) => f,
             Err(e) => {
                 warn!("EmojiLoader: cannot open file: {}", e);
                 return None;
             }
         };
-        let mut data = Vec::new();
-        if let Err(e) = file.read_to_end(&mut data) {
-            warn!("EmojiLoader: failed to read file: {}", e);
-            return None;
-        }
-        info!("EmojiLoader: {} bytes read", data.len());
+        // SAFETY: the map is private and read-only. As with the faces that
+        // FreeType maps, installed font files are replaced, not truncated.
+        let data = match unsafe { Mmap::map(&file) } {
+            Ok(data) => data,
+            Err(e) => {
+                warn!("EmojiLoader: failed to map file: {}", e);
+                return None;
+            }
+        };
+        info!("EmojiLoader: {} bytes mapped", data.len());
 
         // Parse OpenType header
         if data.len() < 12 {
@@ -637,11 +647,12 @@ impl EmojiLoader {
         Self::parse_font_at_offset(data, 0, 0, target_size)
     }
 
-    fn parse_font_at_offset(bytes: Vec<u8>, font_offset: usize, face_index: u32, target_size: u32) -> Option<Self> {
-        let data = bytes.as_slice();
+    fn parse_font_at_offset(bytes: Mmap, font_offset: usize, face_index: u32, target_size: u32) -> Option<Self> {
+        let bytes = Rc::new(bytes);
+        let data = &bytes[..];
         let mut loader = Self {
             glyphs: HashMap::new(),
-            data: Vec::new(),
+            data: Rc::clone(&bytes),
             face_index,
             cmap: HashMap::new(),
             target_size,
@@ -760,7 +771,6 @@ impl EmojiLoader {
             loader.cmap.len()
         );
 
-        loader.data = bytes;
         Some(loader)
     }
 
@@ -954,6 +964,8 @@ impl EmojiLoader {
     ) {
         let num_glyphs = (usize::from(last_glyph) + 1).saturating_sub(usize::from(first_glyph));
         let mut parsed_count = 0usize;
+        // Only the PNG formats are supported.
+        if !matches!(image_format, 17..=19) { return; }
 
         match index_format {
             1 => {
@@ -968,8 +980,8 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + rel_offset;
                     let glyph_id = first_glyph + i as u16;
 
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
+                    if sbit_offset < data.len() {
+                        self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                         parsed_count += 1;
                     }
                 }
@@ -988,8 +1000,8 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + i * image_size;
                     let glyph_id = first_glyph + i as u16;
 
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
+                    if sbit_offset < data.len() {
+                        self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                     }
                 }
             }
@@ -1005,8 +1017,8 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + read_u16(data, offset_entry) as usize;
                     let glyph_id = first_glyph + i as u16;
 
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
+                    if sbit_offset < data.len() {
+                        self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                     }
                 }
             }
@@ -1016,13 +1028,16 @@ impl EmojiLoader {
         }
     }
 
-    fn parse_glyph(&self, data: &[u8], offset: usize, format: u16) -> Option<std::ops::Range<usize>> {
+    /// The PNG of a glyph if its entry is complete.
+    fn png(&self, glyph_id: u16) -> Option<&[u8]> {
+        let data = &self.data[..];
+        let &(offset, format) = self.glyphs.get(&glyph_id)?;
         let metrics = match format { 17 => 5, 18 => 8, 19 => 0, _ => return None };
         let length = offset.checked_add(metrics)?;
         let start = length.checked_add(4)?;
         let size = u32::from_be_bytes(data.get(length..start)?.try_into().ok()?) as usize;
         let end = start.checked_add(size)?;
-        (data.get(start..end)?.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(start..end)
+        data.get(start..end).filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
     }
 
     fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
@@ -1266,7 +1281,7 @@ impl EmojiLoader {
     }
 
     fn bitmap(&self, glyph_id: u16) -> Option<EmojiGlyph> {
-        Self::decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
+        Self::decode_png_auto_size(self.png(glyph_id)?)
     }
 
     fn has_v1_paint(&self, id: u16) -> bool {
@@ -1317,7 +1332,7 @@ impl EmojiLoader {
         // When ligature is applied, it becomes one glyph
         if infos.len() == 1 {
             let glyph_id = infos[0].glyph_id as u16;
-            let in_cbdt = self.glyphs.contains_key(&glyph_id);
+            let in_cbdt = self.png(glyph_id).is_some();
             let in_colr = self.colr_layers.contains_key(&glyph_id) || self.has_v1_paint(glyph_id);
             trace!(
                 "  glyph_id={}, in_cbdt={}, in_colr={}",

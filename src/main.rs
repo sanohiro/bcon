@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::cell::RefCell;
-#[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1059,6 +1058,15 @@ fn load_test_font() -> Result<Vec<u8>> {
     // Fallback: system font
     eprintln!("Ligature font not found - falling back to system font");
     font::atlas::load_system_font().map(|data| data.bytes.to_vec())
+}
+
+/// Return freed heap pages to the system without holding up input.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
+        // SAFETY: glibc owns the allocator and synchronizes its arenas.
+        unsafe { libc::malloc_trim(0); }
+    });
 }
 
 /// Print help message
@@ -2932,6 +2940,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // SAFETY: the renderer's GL context is current on this thread.
     let mut reclaim_compiler_heap = unsafe { gl.get_parameter_string(glow::RENDERER) }
         .starts_with("llvmpipe");
+    // Release the shader compiler once the first screens are up. The copy
+    // pipeline is otherwise compiled at the first partial repaint.
+    let mut compiler_release = Some(Instant::now() + Duration::from_secs(2));
+    let mut blitter = None;
     let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     #[derive(Clone, Copy)]
@@ -3570,6 +3582,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             } = configure_renderers(programs, &cfg, display_config.rotation);
             emoji_atlas.forget_texture();
             fbo = None;
+            blitter = None;
+            compiler_release = Some(Instant::now() + Duration::from_secs(2));
             spare_fbo = None;
             spare_expiry = None;
             spare_margins_valid = false;
@@ -6055,6 +6069,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 spare_margins_valid = false;
                 spare_expiry = None;
             }
+            if !needs_redraw && !display_paused && restore.master && scanout.deadline().is_none()
+                && present_retry.is_none() && compiler_release.is_some_and(|at| Instant::now() >= at)
+            {
+                compiler_release = None;
+                blitter = fbo.as_ref().map(|buffer| Rc::clone(buffer.blitter()))
+                    .or_else(|| gpu::Blitter::new(gl).inspect_err(|e| warn!("Screen copy unavailable: {e:#}")).ok());
+                egl_context.release_shader_compiler();
+                trim_heap();
+            }
             idle_fds.clear();
             if scanout.deadline().is_some() {
                 idle_fds.push(read_pollfd(drm_device.as_raw_fd()));
@@ -6317,7 +6340,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             let buffer = match &mut fbo {
                 Some(buffer) => buffer,
-                None => match gpu::Fbo::new(gl, display_config.width, display_config.height) {
+                None => match gpu::Fbo::new_with(gl, display_config.width, display_config.height, blitter.as_ref()) {
                     Ok(buffer) => fbo.insert(buffer),
                     Err(e) => {
                         warn!("Display buffer unavailable, retrying with a tested surface: {e:#}");
@@ -9347,12 +9370,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     startup.mark("submitted");
                     if scanout.deadline().is_none() { startup.finish(); }
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    if std::mem::take(&mut reclaim_compiler_heap) {
-                        let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
-                            // SAFETY: glibc owns the allocator and synchronizes its arenas.
-                            unsafe { libc::malloc_trim(0); }
-                        });
-                    }
+                    if std::mem::take(&mut reclaim_compiler_heap) { trim_heap(); }
                     latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;

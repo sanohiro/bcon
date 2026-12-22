@@ -19,7 +19,7 @@ pub mod ui_renderer;
 
 pub use context::{EglContext, GbmDevice, GbmSurface, GlRenderer};
 pub use emoji_renderer::EmojiRenderer;
-pub use fbo::Fbo;
+pub use fbo::{Blitter, Fbo};
 pub use image_renderer::{image_key, ImageRenderer};
 #[allow(unused_imports)]
 pub use lcd_renderer::LcdTextRenderer;
