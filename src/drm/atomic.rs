@@ -140,6 +140,35 @@ pub(super) fn saved_vrr(device: &Device, crtc: crtc::Handle) -> Option<(Prop, u6
     lookup(&properties(device, crtc).ok()?, "VRR_ENABLED")
 }
 
+/// Color state is not part of a modeset. A compositor on another VT leaves
+/// its night light, ICC or HDR setup on the output, so find what to clear.
+fn stale_color(props: &[(String, Prop, u64)]) -> Vec<Prop> {
+    ["DEGAMMA_LUT", "CTM", "GAMMA_LUT", "HDR_OUTPUT_METADATA", "Colorspace"].into_iter()
+        .filter_map(|name| lookup(props, name))
+        .filter(|&(_, value)| value != 0)
+        .map(|(prop, _)| prop)
+        .collect()
+}
+
+fn reset_color(device: &Device, object: drm::control::RawResourceHandle, props: &[(String, Prop, u64)]) {
+    let stale = stale_color(props);
+    if stale.is_empty() { return; }
+    let mut req = AtomicModeReq::new();
+    for prop in stale { req.add_raw_property(object, prop, 0); }
+    if let Err(e) = device.atomic_commit(Flags::ALLOW_MODESET, req) {
+        log::warn!("Could not reset display colors: {e}");
+    }
+}
+
+#[test]
+fn only_color_state_left_by_another_client_is_cleared() {
+    let id = |n| property::Handle::from(std::num::NonZeroU32::new(n).unwrap());
+    let props: Vec<_> = [("ACTIVE", 1), ("GAMMA_LUT", 91), ("GAMMA_LUT_SIZE", 256), ("CTM", 0),
+        ("DEGAMMA_LUT", 0), ("Colorspace", 9), ("HDR_OUTPUT_METADATA", 92), ("max bpc", 10)]
+        .into_iter().zip(1..).map(|((name, value), n)| (name.to_string(), id(n), value)).collect();
+    assert_eq!(stale_color(&props), [id(2), id(7), id(6)]);
+}
+
 pub fn bad_link(device: &Device, config: &DisplayConfig) -> bool {
     properties(device, config.connector_handle)
         .ok()
@@ -339,6 +368,8 @@ impl Atomic {
         let overlay = overlay.filter(|p| p.z.zip(primary.z).is_none_or(|(a, b)| a > b));
         let props = properties(device, crtc).ok()?;
         let connector = properties(device, config.connector_handle).ok()?;
+        reset_color(device, crtc.into(), &props);
+        reset_color(device, config.connector_handle.into(), &connector);
         let vrr = if lookup(&connector, "vrr_capable").is_some_and(|p| p.1 == 1) {
             lookup(&props, "VRR_ENABLED")
         } else {

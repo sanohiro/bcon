@@ -30,6 +30,7 @@
 //! - Sixel format: <https://en.wikipedia.org/wiki/Sixel>
 
 use log::{trace, warn};
+use std::collections::HashMap;
 
 /// Maximum image dimension (16384 pixels - supports 8K and beyond)
 const MAX_IMAGE_DIMENSION: u32 = 16384;
@@ -104,11 +105,21 @@ enum State {
 ///
 /// Receives data in streaming fashion, generates SixelImage via finish() at the end.
 pub struct SixelDecoder {
-    /// Opaque RGBA registers followed by one transparent entry
+    /// Opaque RGBA registers, one transparent entry, then the colors of
+    /// registers redefined after painting
     palette: Vec<[u8; 4]>,
-    /// Currently selected color register
+    /// Palette entry each register paints with
+    entries: Vec<u16>,
+    /// Registers that have painted a pixel
+    used: Vec<bool>,
+    /// Entries added past HOLE, by color
+    added: HashMap<[u8; 4], u16>,
+    /// Currently selected color register and its palette entry
+    register: u16,
     current_color: u16,
-    /// Pixel buffer (color registers; HOLE = unpainted)
+    /// Whether the selected register painted since it was selected
+    drew: bool,
+    /// Pixel buffer (palette entries; HOLE = unpainted)
     pixels: Vec<u16>,
     /// Allocated buffer width
     width: u32,
@@ -170,7 +181,12 @@ impl SixelDecoder {
         let palette = shared.map_or_else(|| Registers::default().0, |r| r.0.clone());
         Self {
             palette,
+            entries: (0..HOLE).collect(),
+            used: vec![false; COLOR_REGISTERS],
+            added: HashMap::new(),
+            register: 0,
             current_color: 0,
+            drew: false,
             pixels: Vec::new(),
             width: 0,
             height: 0,
@@ -318,7 +334,9 @@ impl SixelDecoder {
         let register = decimal(register);
         // DEC terminals wrap register indices.
         let color_idx = (register as usize % COLOR_REGISTERS) as u16;
-        self.current_color = color_idx;
+        self.used[self.register as usize] |= std::mem::take(&mut self.drew);
+        self.register = color_idx;
+        self.current_color = self.entries[color_idx as usize];
         let Some(params) = params else { return };
         let mut values = params.split(';').map(decimal);
         if let (Some(pu), Some(px), Some(py), Some(pz)) =
@@ -334,9 +352,32 @@ impl SixelDecoder {
                 ),
                 _ => return,
             };
-            self.palette[color_idx as usize] = [rgb.0, rgb.1, rgb.2, 255];
+            self.define(color_idx, [rgb.0, rgb.1, rgb.2, 255]);
             trace!("Sixel: color definition #{} = {:?}", color_idx, rgb);
         }
+    }
+
+    /// Set a register. Pixels it already painted keep their color: high
+    /// color encoders (img2sixel -I) reuse the registers in every band.
+    fn define(&mut self, register: u16, color: [u8; 4]) {
+        let entry = &mut self.entries[register as usize];
+        if self.palette[*entry as usize] == color {
+            return;
+        }
+        if *entry != register || self.used[register as usize] {
+            let next = self.palette.len();
+            if let Some(&shared) = self.added.get(&color) {
+                *entry = shared;
+            } else if next <= u16::MAX as usize {
+                self.palette.push(color);
+                self.added.insert(color, next as u16);
+                *entry = next as u16;
+            }
+            // More than 64511 added colors: keep the previous one.
+        } else {
+            self.palette[register as usize] = color;
+        }
+        self.current_color = *entry;
     }
 
     /// Parse raster attributes; omitted or zero aspect values count as 1.
@@ -386,6 +427,7 @@ impl SixelDecoder {
             self.x += count;
             return;
         }
+        self.drew = true;
         let max_x = self.x + count;
         // Single ensure_size for the entire run
         self.ensure_size(max_x, py_base + 6);
@@ -499,7 +541,9 @@ impl SixelDecoder {
         }
         let image = self.render(id);
         if let Some(registers) = shared {
-            registers.0 = self.palette;
+            for (color, &entry) in registers.0.iter_mut().zip(&self.entries) {
+                *color = self.palette[entry as usize];
+            }
         }
         image
     }
@@ -534,8 +578,7 @@ impl SixelDecoder {
             }
         };
 
-        // Register indices wrap below HOLE. Its extra transparent entry
-        // lets us expand a row directly into packed RGBA pixels.
+        // The transparent entry at HOLE lets us expand a row directly into packed RGBA pixels.
         let rgba = |idx: u16| self.palette[idx as usize];
         let mut data = Vec::with_capacity(rgba_size / 4);
         for row in 0..src_h {
@@ -668,8 +711,7 @@ mod tests {
 
     #[test]
     fn last_register_and_wrapped_zero_leave_holes_transparent() {
-        // Redefining the last register must recolor earlier pixels too.
-        let img = decode(&[0, 1], b"#1023@?#1024;2;0;100;0@#1023;2;100;0;0@");
+        let img = decode(&[0, 1], b"#1023;2;100;0;0@?#1024;2;0;100;0@#1023@");
         assert_eq!(img.data, [
             255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255,
         ]);
@@ -690,6 +732,45 @@ mod tests {
                 assert_eq!((a.width, a.height), (b.width, b.height));
                 assert_eq!(a.data, b.data, "pattern={pattern} count={count}");
             }
+        }
+    }
+
+    #[test]
+    fn redefined_registers_keep_painted_pixels() {
+        // img2sixel -I: every pass defines and paints the same registers.
+        let mut shared = Registers::default();
+        let mut decoder = SixelDecoder::with_registers(&[0, 1], Some(&shared));
+        for &b in b"#0;2;100;0;0@#1;2;0;100;0@#0;2;0;0;100@#1;2;100;0;0@#0;2;0;100;0@#1@" {
+            decoder.push(b);
+        }
+        let image = decoder.finish_with_registers(1, Some(&mut shared)).unwrap();
+        let (r, g, b) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(image.data, [r, g, b, r, g, r].concat());
+        assert_eq!(shared.0.len(), COLOR_REGISTERS + 1);
+        assert_eq!((shared.0[0], shared.0[1], shared.0[HOLE as usize]), (g, r, [0; 4]));
+        // A background register defined after the first sixel still applies.
+        let img = decode(&[], b"\"1;1;2;1#1;2;100;0;0@#0;2;0;0;100");
+        assert_eq!(img.data, [r, b].concat());
+    }
+
+    #[test]
+    fn high_color_bands_match_the_source_pixels() {
+        // More distinct colors than registers, 255 at a time.
+        let mut data = Vec::new();
+        let mut expected = Vec::new();
+        for band in 0..20u32 {
+            for reg in 0..255u32 {
+                let (r, g, b) = (reg % 101, band * 5, reg / 101 * 30);
+                data.extend_from_slice(format!("#{reg};2;{r};{g};{b}@").as_bytes());
+                expected.extend([percent_channel(r), percent_channel(g), percent_channel(b), 255]);
+            }
+            data.push(b'-');
+        }
+        let image = decode(&[0, 1], &data);
+        assert_eq!((image.width, image.height), (255, 115));
+        for (band, row) in expected.chunks_exact(255 * 4).enumerate() {
+            let start = band * 6 * 255 * 4;
+            assert_eq!(&image.data[start..start + row.len()], row, "band {band}");
         }
     }
 
