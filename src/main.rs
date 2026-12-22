@@ -330,15 +330,15 @@ fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontSty
     }
 }
 
-/// Undercurl geometry relative to the cell top. The wave, including its
-/// antialiased edge, stays inside the cell so partial repaints erase it.
+/// Undercurl geometry relative to the cell top. The quad ends at the cell
+/// bottom, so no ink leaves the row and partial repaints erase the wave.
 struct CurlyWave { top: f32, center: f32, amplitude: f32, wavelength: f32, thickness: f32 }
 
 impl CurlyWave {
     fn new(cell_w: f32, cell_h: f32, ascent: f32) -> Self {
         let desc = (cell_h - ascent).max(2.0);
         let amplitude = (desc * 0.3).clamp(1.0, 3.0);
-        let thickness = (desc * 0.12).clamp(0.6, 1.5);
+        let thickness = (desc * 0.12).clamp(1.0, 1.5);
         let half = amplitude + thickness * 0.5 + 0.35;
         Self { top: cell_h - 2.0 * half, center: cell_h - half, amplitude, thickness,
                wavelength: (cell_w * 1.3).max(6.0) }
@@ -6985,7 +6985,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             text_renderer.push_rect(
                                 dx,
                                 underline_y,
-                                dot_size,
+                                dot_size.min(run_x + run_w - dx),
                                 line_h,
                                 run_color,
                                 &glyph_atlas,
@@ -8051,7 +8051,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             for cluster in text.graphemes(true) {
                 let span = cluster.width() as f32 * cell_w;
                 if !push_ui_emoji(emoji, emoji_atlas, cluster, x, top, span) {
-                    for ch in cluster.nfc() {
+                    for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                         glyphs.ensure_glyph(ch);
                         renderer.push_char_with_bg(ch, x, (top + ascent).round(), fg, bg, 0.0, glyphs);
                     }
@@ -8215,7 +8215,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     (default_fg, [bg_color.0, bg_color.1, bg_color.2], 0.0)
                 };
-                for ch in glyph.text.nfc() {
+                for ch in glyph.text.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                     glyph_atlas.ensure_glyph(ch);
                     text_renderer.push_char_with_bg(
                         ch, x, (pe_y + ascent).round(), fg, bg, lcd_off, &glyph_atlas,
@@ -8345,7 +8345,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let span = cluster.width() as f32 * cell_w;
                         if x + span > win_x + win_w - padding { break; }
                         if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
-                            for ch in cluster.nfc() {
+                            for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                                 glyph_atlas.ensure_glyph(ch);
                                 text_renderer.push_char_with_bg(
                                     ch, x, baseline_y, text_color, item_bg, 0.0, &glyph_atlas,
@@ -8683,7 +8683,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for cluster in display_title.graphemes(true) {
                     let span = cluster.width() as f32 * cell_w;
                     if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, tab_bar_y + 3., span) {
-                        for ch in cluster.nfc() {
+                        for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                             glyph_atlas.ensure_glyph(ch);
                             text_renderer.push_char_with_bg(ch, x, text_baseline_y.round(), fg, char_bg, 0., &glyph_atlas);
                         }

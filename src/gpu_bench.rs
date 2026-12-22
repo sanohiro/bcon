@@ -1127,7 +1127,7 @@ fn undercurl_survives_cell_backgrounds_and_stays_in_its_row() {
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
 fn font_box_lines_join_between_cells() {
-    with_gl(|gl| for size in [12, 14, 16, 20, 24, 28] {
+    with_gl(|gl| for size in [12, 13, 14, 16, 20, 24, 28] {
         let mut atlas = test_atlas(gl, size);
         let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
         let (w, h, a) = (atlas.cell_width, atlas.cell_height, atlas.ascent);

@@ -128,23 +128,43 @@ fn fill_box_cell(glyph: FtGlyph, w: i32, h: i32, ascent: f32) -> FtGlyph {
     let (left, top) = (glyph.bearing_x, ascent.round() as i32 - glyph.bearing_y);
     if gw < 1 || gh < 1 { return glyph; }
     let channels = glyph.bitmap.len() / (gw * gh) as usize;
-    let map = |at: i32, start: i32, len: i32, near: bool, far: bool| {
-        let mut i = at - start;
-        if near && len > 4 { i = i.max(2); }
-        if far && len > 4 { i = i.min(len - 3); }
-        (0..len).contains(&i).then_some(i as usize)
+    let at = |x: i32, y: i32| ((0..gw).contains(&x) && (0..gh).contains(&y))
+        .then(|| &glyph.bitmap[(y * gw + x) as usize * channels..][..channels]);
+    // Source position for an edge pixel and the direction to the center.
+    let arm = |i: i32, len: i32, near: bool, far: bool| {
+        if near && len > 4 && i < 2 { (2, 1) }
+        else if far && len > 4 && i > len - 3 { (len - 3, -1) }
+        else { (i, 0) }
     };
+    let same = |a: Option<&[u8]>, b: Option<&[u8]>| a.zip(b)
+        .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 16));
     let mut bitmap = vec![0; (w * h) as usize * channels];
-    for (y, row) in bitmap.chunks_exact_mut(w as usize * channels).enumerate() {
-        let Some(sy) = map(y as i32, top, gh, top <= 0, top + gh >= h - 1) else { continue };
-        for (x, px) in row.chunks_exact_mut(channels).enumerate() {
-            let Some(sx) = map(x as i32, left, gw, left <= 0, left + gw >= w) else { continue };
-            let i = (sy * gw as usize + sx) * channels;
-            px.copy_from_slice(&glyph.bitmap[i..i + channels]);
-        }
+    for (i, px) in bitmap.chunks_exact_mut(channels).enumerate() {
+        let (x, y) = (i as i32 % w - left, i as i32 / w - top);
+        let (mut sx, dx) = arm(x, gw, left <= 0, left + gw >= w);
+        let (mut sy, dy) = arm(y, gh, top <= 1, top + gh >= h - 1);
+        // Only an arm is uniform along its direction. Leave a stroke that
+        // runs parallel to a nearby edge where the font put it.
+        if dx != 0 && !same(at(sx, sy), at(sx + dx, sy)) { sx = x; }
+        if dy != 0 && !same(at(sx, sy), at(sx, sy + dy)) { sy = y; }
+        if let Some(source) = at(sx, sy) { px.copy_from_slice(source); }
     }
     FtGlyph { bitmap, width: w as u32, height: h as u32, bearing_x: 0,
         bearing_y: ascent.round() as i32, advance: glyph.advance }
+}
+
+#[test]
+fn box_fill_extends_arms_without_smearing_parallel_strokes() {
+    // An antialiased vertical stroke in columns 0..3 of an 8x10 bitmap.
+    let row = [90, 255, 40, 0, 0, 0, 0, 0];
+    let glyph = |bitmap| FtGlyph { bitmap, width: 8, height: 10, bearing_x: 0, bearing_y: 9, advance: 8. };
+    let filled = fill_box_cell(glyph(row.repeat(10)), 8, 12, 10.);
+    assert_eq!(filled.bitmap, row.repeat(12));
+    // A horizontal arm with a faded end reaches the edge at full strength.
+    let mut arm = vec![0; 80];
+    arm[40..48].copy_from_slice(&[60, 255, 255, 255, 255, 255, 255, 60]);
+    let filled = fill_box_cell(glyph(arm), 8, 12, 10.);
+    assert_eq!(filled.bitmap[48..56], [255; 8]);
 }
 
 /// LCD subpixel rendering glyph atlas

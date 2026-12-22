@@ -501,7 +501,9 @@ impl CurlyRenderer {
 
         unsafe {
             gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // Keep the alpha of transparent KMS foregrounds premultiplied.
+            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA,
+                                   glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 
             self.shader.bind(gl);
 
