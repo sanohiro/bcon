@@ -792,12 +792,13 @@ impl Pty {
         }
         let Some(group) = self.foreground_group() else { return false };
         // A pipeline can have different credentials in each process.
-        // The group leader alone does not identify the terminal reader.
-        let mut leader = false;
+        // The group leader alone does not identify the terminal reader, and
+        // it may already have exited (`history | fzf`). Require any member.
+        let mut found = false;
         for_group_member(group, |pid| {
-            leader |= pid == group;
+            found = true;
             Self::process_uids(pid) == Some((owner, owner))
-        }) && leader && self.foreground_group() == Some(group)
+        }) && found && self.foreground_group() == Some(group)
     }
 
     /// Read fresh credentials for each check. Linux puts Uid near the
@@ -1136,6 +1137,33 @@ mod tests {
         assert!(matches!(waitpid(child.child_pid, None)?,
             nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)));
         child.state.set(ChildState::Exited);
+        Ok(())
+    }
+
+    /// `history | fzf` and `cmd | vim -` keep reading the terminal after the
+    /// first command, which names the process group, has exited.
+    #[test]
+    fn ime_stays_available_after_the_pipeline_leader_exits() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--norc", "-c", "set -m; stty raw -echo; true | sleep 5"]);
+        unsafe { cmd.pre_exec(prepare_child_tty); }
+        let pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let group = loop {
+            assert!(std::time::Instant::now() < deadline, "pipeline did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let Some(group) = pty.foreground_group() else { continue };
+            if group == pty.child_pid.as_raw() || std::path::Path::new(&format!("/proc/{group}")).exists() { continue; }
+            let mut members = 0;
+            for_group_member(group, |_| { members += 1; true });
+            if members == 1 { break group; }
+        };
+        let uid = Uid::effective().as_raw();
+        assert!(!pty.ime_foreground_allowed(uid + 1));
+        assert!(pty.ime_foreground_allowed(uid), "IME refused for group {group}");
         Ok(())
     }
 
