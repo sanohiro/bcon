@@ -6899,25 +6899,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     effective_fg(&cell.fg)
                 }
             };
-            let dim = |cell: &terminal::grid::Cell, fg: [f32; 4]| {
-                if !cell.attrs.contains(terminal::grid::CellAttrs::DIM) { return fg; }
-                let bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
-                    effective_fg(&cell.fg)
-                } else {
-                    effective_bg(&cell.bg)
-                };
-                faint(fg, bg)
-            };
-            let underline_rgba = |cell: &terminal::grid::Cell, col: usize| -> Option<[f32; 4]> {
-                use terminal::grid::CellAttrs;
-                if cell.attrs.contains(CellAttrs::HIDDEN) {
-                    return None;
-                }
-                let color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
-                    foreground_at(cell, col)
-                });
-                Some(dim(cell, color))
-            };
             // Match the selection and search colors already painted behind the text.
             let highlighted_bg = |col: usize, mut bg_rgba: [f32; 4]| {
                 // Selection highlight - LCD compositing uses same blend as Pass 1
@@ -6949,6 +6930,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
                 [bg_rgba[0], bg_rgba[1], bg_rgba[2]]
+            };
+            let dim = |cell: &terminal::grid::Cell, col: usize, fg: [f32; 4]| {
+                if !cell.attrs.contains(terminal::grid::CellAttrs::DIM) { return fg; }
+                let bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                    effective_fg(&cell.fg)
+                } else {
+                    effective_bg(&cell.bg)
+                };
+                let [r, g, b] = highlighted_bg(col, bg);
+                faint(fg, [r, g, b, 1.0])
+            };
+            let underline_rgba = |cell: &terminal::grid::Cell, col: usize| -> Option<[f32; 4]> {
+                use terminal::grid::CellAttrs;
+                if cell.attrs.contains(CellAttrs::HIDDEN) {
+                    return None;
+                }
+                let color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
+                    foreground_at(cell, col)
+                });
+                Some(dim(cell, col, color))
             };
 
             // Combined into single loop to reduce grid traversals
@@ -6987,7 +6988,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Overline rendering (CSI 53 m) — skip if HIDDEN
                 if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
-                    let fg = dim(cell, foreground_at(cell, col));
+                    let fg = dim(cell, col, foreground_at(cell, col));
                     text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
                 }
 
@@ -7031,7 +7032,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 if !grapheme.is_empty() && grapheme != " " && !in_ligature_continuation {
                     // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
-                    let fg = dim(cell, foreground_at(cell, col));
+                    let fg = dim(cell, col, foreground_at(cell, col));
 
                     let bg_rgba = if is_inverse {
                         effective_fg(&cell.fg)
@@ -7609,7 +7610,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         }
                     }
-                    if !emoji_drawn {
+                    if !emoji_drawn { 'glyph: {
                         let font_style = cell_font_style(cell.attrs);
                         let baseline_y = (y + ascent).round();
 
@@ -7630,7 +7631,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     text_renderer.push_glyph_with_info(
                                         &icon, x, baseline_y, fg, bg, lcd_mix,
                                     );
-                                    continue;
+                                    break 'glyph;
                                 }
                             }
                         }
@@ -7714,12 +7715,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 },
                             );
                         }
-                    }
+                    } }
                 }
 
                 // Strikethrough rendering (CSI 9 m) — drawn after glyphs so line is visible on top
                 if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE) {
-                    let strike_fg = dim(cell, foreground_at(cell, col));
+                    let strike_fg = dim(cell, col, foreground_at(cell, col));
                     let strike_y = y + ((cell_h - line_h) / 2.0).ceil();
                     text_renderer.push_rect(
                         x,

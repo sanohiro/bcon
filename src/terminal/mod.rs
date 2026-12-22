@@ -10010,6 +10010,32 @@ mod application_output_tests {
         assert_eq!(t.grid.scrollback_len(), 2);
     }
 
+    #[test]
+    fn images_on_fixed_rows_stay_when_the_region_above_scrolls() {
+        for (row, h, stays) in [(9, 1, true), (9, 2, true), (10, 3, true), (7, 4, true), (2, 2, false)] {
+            let mut t = Terminal::with_scrollback(20, 10, 100, "xterm").unwrap();
+            t.set_cell_size(10, 20);
+            feed(&mut t, format!("\x1b[{row};3H\x1b_Ga=T,C=1,f=24,s=1,v=1,c=2,r={h},i=7,p=1,q=2;AAAA\x1b\\\x1b[1;8r\x1b[8;1H").as_bytes());
+            let at = |t: &Terminal| t.grid.image_placements[0].row as i64 - t.grid.scrollback_total() as i64;
+            let before = at(&t);
+            feed(&mut t, b"\n\n\n");
+            assert_eq!(at(&t), if stays { before } else { before - 3 }, "row {row} height {h}");
+        }
+    }
+
+    #[test]
+    fn invalid_bytes_inside_control_strings_print_nothing() {
+        for s in [&b"\x1bP1;2zab\xa9\x80c\x1b\\Z"[..], b"\x1bXab\xa9\xffc\x1b\\Z", b"\x1b^\xe3\x81\x82\xff\x1b\\Z",
+                  b"\x1b]0;\xff\xa9\x1b\\Z", b"\x1b_x\xff\x1b\\Z", b"\x1bPxx\xff\x18Z", b"\x1b]0;\xff\x18Z", b"\x1b[1;\xffmZ",
+                  b"\x1bP$q\xff\x1b\\Z", b"\x1b(\xffBZ", b"\x1b]8;;http://a/\xff\x07Z"] {
+            for step in [1, 3, s.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in s.chunks(step) { feed(&mut t, part); }
+                assert_eq!(all(&t).1[0], "Z", "{s:x?} step {step}");
+            }
+        }
+    }
+
     // `cat` of EUC-JP, Shift_JIS or Latin-1 text.
     #[test]
     fn bytes_that_cannot_start_a_character_are_visible() {

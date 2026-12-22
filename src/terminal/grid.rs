@@ -3198,10 +3198,18 @@ impl Grid {
             // then open the gap above the fixed rows again.
             let bottom = self.scroll_bottom;
             let n = n.min(bottom + 1);
+            // Images on the fixed rows, and Kitty images crossing into them,
+            // keep their place on screen. The others follow the text.
+            let fixed = self.scrollback_total + bottom as u64 + 1;
+            for p in self.image_placements.iter_mut().filter(|p| !p.screen_fixed && !p.is_virtual) {
+                if p.row >= fixed || (!p.is_sixel && p.row + p.height_cells as u64 > fixed) { p.row += n as u64; }
+            }
             self.scroll_bottom = self.rows - 1;
             self.scroll_up(n);
             self.scroll_top = bottom + 1 - n;
+            let images = std::mem::take(&mut self.image_placements);
             self.scroll_down(n);
+            self.image_placements = images;
             (self.scroll_top, self.scroll_bottom) = (0, bottom);
             return;
         }
