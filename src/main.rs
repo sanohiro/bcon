@@ -4463,9 +4463,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if previous || raw.matches_binding(&bindings.next_prompt) {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
-                            term.scroll_offset = offset;
+                            term.move_view(offset);
                             term.clear_selection();
-                            term.mark_all_dirty();
                             needs_redraw = true;
                         }
                         continue;
@@ -4473,11 +4472,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Scroll up (configurable)
                     if raw.matches_binding(&bindings.scroll_up) {
                         needs_redraw |= term.scroll_back((term.grid.rows() / 2).max(1));
+                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         continue;
                     }
                     // Scroll down (configurable)
                     if raw.matches_binding(&bindings.scroll_down) {
                         needs_redraw |= term.scroll_forward((term.grid.rows() / 2).max(1));
+                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         continue;
                     }
 
@@ -5494,8 +5495,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if top != term.scroll_offset || (clipped * cell_h as f64).round()
                                 != (next * cell_h as f64).round()
                             {
-                                term.scroll_offset = top;
-                                term.mark_all_dirty();
+                                term.move_view(top);
                                 needs_redraw = true;
                             }
                             history_slide = (next > 0.0).then_some(HistorySlide {
@@ -5535,6 +5535,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         } else if steps != 0 {
                             needs_redraw |= if steps > 0 { term.scroll_forward(steps as usize) }
                                 else { term.scroll_back(steps.unsigned_abs() as usize) };
+                            // A drag keeps its anchor even after it leaves the view.
+                            if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         }
                         term = tab_mgr.active_terminal_mut();
                     }

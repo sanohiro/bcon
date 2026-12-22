@@ -3183,10 +3183,28 @@ impl Terminal {
     /// repeated shortcuts at either end of the scrollback.
     fn set_scroll_offset(&mut self, offset: usize) -> bool {
         if offset == self.scroll_offset { return false; }
-        self.scroll_offset = offset;
+        let old = self.scroll_offset;
+        self.move_view(offset);
         self.drag_anchor = None;
-        self.grid.mark_all_dirty();
+        // Selections use display rows. Keep them on their text.
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
+            self.selection = cm.get_selection(&self.grid, offset);
+        } else {
+            let rows = self.grid.rows();
+            let shift = |row: usize| (row + offset).checked_sub(old).filter(|&row| row < rows);
+            self.selection = self.selection.and_then(|s| Some(Selection {
+                anchor_row: shift(s.anchor_row)?, end_row: shift(s.end_row)?, ..s
+            }));
+        }
         true
+    }
+
+    /// Show the history row at `offset` first. The caller updates the
+    /// selection, whose coordinates are display rows.
+    pub fn move_view(&mut self, offset: usize) {
+        let old = std::mem::replace(&mut self.scroll_offset, offset);
+        self.grid.compact_history(old, offset);
+        self.grid.mark_all_dirty();
     }
 
     pub fn scroll_back(&mut self, n: usize) -> bool {
@@ -3312,7 +3330,9 @@ impl Terminal {
                 .filter(|_| col_start < col_end)
             {
                 if let Some(bytes) = line.ascii() {
-                    result.push_str(std::str::from_utf8(&bytes[col_start..col_end]).unwrap());
+                    // History keeps its old width while the alternate screen is resized.
+                    let end = col_end.min(bytes.len());
+                    result.push_str(std::str::from_utf8(&bytes[col_start.min(end)..end]).unwrap());
                 } else {
                     // Select every grapheme intersecting the range, even when
                     // only its continuation was selected. Never expand history.
@@ -4147,7 +4167,7 @@ impl Terminal {
         if s.matches.is_empty() { return; }
         while row > 0 && self.grid.line_wrapped(row - 1) { row -= 1; }
         let limit = oldest + row as u64;
-        let keep = s.matches.partition_point(|&(r, ..)| s.first_line + (r as u64) < limit);
+        let keep = s.matches.partition_point(|&(_, _, last, _)| s.first_line + (last as u64) < limit);
         if keep < s.matches.len() {
             s.matches.truncate(keep);
             s.current_match = s.current_match.min(keep.saturating_sub(1));
@@ -4361,15 +4381,13 @@ impl Terminal {
         // Calculate scroll_offset to display match_row
         if match_row < scrollback_len {
             // In scrollback
-            self.scroll_offset = scrollback_len - match_row;
-            self.grid.mark_all_dirty();
+            self.move_view(scrollback_len - match_row);
         } else {
             // In grid
             let grid_row = match_row - scrollback_len;
             if grid_row < grid_rows {
                 if self.scroll_offset != 0 {
-                    self.scroll_offset = 0; // Visible in live view
-                    self.grid.mark_all_dirty();
+                    self.move_view(0); // Visible in live view
                 }
             }
         }
@@ -4451,6 +4469,7 @@ impl Terminal {
                 self.scroll_offset.saturating_sub(excess)
             };
             if self.scroll_offset != offset {
+                self.grid.compact_history(self.scroll_offset, offset);
                 self.scroll_offset = offset;
                 self.grid.mark_all_dirty();
             }
@@ -4483,6 +4502,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             let new_offset = self.grid.scrollback_len();
             if self.scroll_offset != new_offset {
+                self.grid.compact_history(self.scroll_offset, new_offset);
                 self.scroll_offset = new_offset;
                 self.grid.mark_all_dirty();
             }
@@ -4498,6 +4518,7 @@ impl Terminal {
     pub fn copy_mode_goto_bottom(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
             if self.scroll_offset != 0 {
+                self.grid.compact_history(self.scroll_offset, 0);
                 self.scroll_offset = 0;
                 self.grid.mark_all_dirty();
             }
@@ -9521,4 +9542,278 @@ fn shaping_follows_display_rows_through_history() {
     assert_eq!(shaper.shape_row(source, None, None, &[]), expected);
     assert!(source.ascii().is_some());
     assert_eq!(shaper.shape_row(grid.display_row(1, 1).unwrap(), None, None, &[]), vec![None; 20]);
+}
+
+#[cfg(test)]
+mod view_model_tests {
+    use super::*;
+    use super::grid::{Cell, CellAttrs};
+
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+    fn feed(t: &mut Terminal, bytes: &[u8]) {
+        t.read_buf[..bytes.len()].copy_from_slice(bytes);
+        t.pending_output = 0..bytes.len();
+        while t.has_buffered_output() { t.process_pty_output(bytes.len()).unwrap(); }
+    }
+    fn snap(t: &Terminal) -> Vec<Vec<Cell>> {
+        // Reading through a clone of the text path keeps compact rows compact.
+        (0..t.grid.rows()).map(|r| t.grid.test_row(r)).collect()
+    }
+    fn op(r: &mut Rng, cols: usize, rows: usize) -> String {
+        let text = ["a", "ab a", "hello world", "漢字", "あ", "😀", "❤\u{fe0f}", "e\u{301}", "か\u{3099}",
+            "👩\u{200d}💻", "🇯🇵", "1\u{fe0f}\u{20e3}", "\u{fe0f}", "\u{200d}", "\u{301}", "🇯", "é", "✌🏽",
+            "aaaaaaaaaaaaaaaaaaaaaa", "漢字漢字漢字漢字漢字漢字漢", " ", "        ", "❤\u{fe0e}", "\u{20e3}"];
+        let (a, b) = (r.n(rows + 2), r.n(cols + 2));
+        let k = r.n(5);
+        match r.n(44) {
+            0..=11 => text[r.n(text.len())].into(),
+            12 | 13 => "\r\n".into(),
+            14 => "\n\n\n".into(),
+            15 => "\r".into(),
+            16 => "\x08".into(),
+            17 => "\t".into(),
+            18..=20 => format!("\x1b[{a};{b}H"),
+            21 => format!("\x1b[{k}J"),
+            22 => format!("\x1b[{k}K"),
+            23 => format!("\x1b[{k}P"),
+            24 => format!("\x1b[{k}@"),
+            25 => format!("\x1b[{k}X"),
+            26 => format!("\x1b[{k}L"),
+            27 => format!("\x1b[{k}M"),
+            28 => format!("\x1b[{k}S"),
+            29 => format!("\x1b[{k}T"),
+            30 => "\x1bM".into(),
+            31 => format!("\x1b[{};{}r", a, a + 1 + r.n(4)),
+            32 => "\x1b[r".into(),
+            33 => ["\x1b[31m", "\x1b[44m", "\x1b[m", "\x1b[m", "\x1b[m", "\x1b[5m", "\x1b[7m", "\x1b[4:3m", "\x1b[1\"q", "\x1b[0\"q"][r.n(10)].into(),
+            34 => ["\x1b[4h", "\x1b[4l", "\x1b[4l", "\x1b[?7l", "\x1b[?7h", "\x1b[?6h", "\x1b[?6l"][r.n(7)].into(),
+            35 => ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l"][r.n(5)].into(),
+            36 => format!("\x1b[{k}b"),
+            37 => ["\x1b[?J", "\x1b[?K", "\x1b[?1K", "\x1b[?2J"][r.n(4)].into(),
+            38 => format!("\x1b[{a};{b};{};{}$z", a + 2, b + 4),
+            39 => format!("\x1b[42;{a};{b};{};{}$x", a + 2, b + 3),
+            40 => format!("\x1b[{a};{b};{};{};1;{};{}$v", a + 2, b + 4, 1 + r.n(rows), 1 + r.n(cols)),
+            41 => format!("\x1b[{a};{b};{};{};{}$t", a + 2, b + 4, [1, 4, 5, 7][r.n(4)]),
+            42 => ["\x1b7", "\x1b8", "\x1b[s", "\x1b[u", "\x1b#8"][r.n(5)].into(),
+            _ => ["\x1b]8;;http://x.y/z\x1b\\", "\x1b]8;;\x1b\\", "\x1b]8;;\x1b\\", "\x1b[' }", "\x1b[2'}", "\x1b[2'~"][r.n(6)].into(),
+        }
+    }
+    fn check_wide(t: &Terminal, rows: &[Vec<Cell>], log: &[String]) {
+        for (r, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), t.grid.cols(), "row len {log:?}");
+            for (c, cell) in row.iter().enumerate() {
+                match cell.width {
+                    2 => assert!(row.get(c + 1).is_some_and(|n| n.width == 0), "head {r},{c} {log:?}"),
+                    0 => assert!(c > 0 && row[c - 1].width == 2, "orphan tail {r},{c} {log:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_edits_mark_every_changed_row() {
+        let mut fails = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let mut copies = 0;
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            for round in 0..1500 {
+                if r.n(40) == 0 {
+                    let (c, w) = (2 + r.n(28), 2 + r.n(14));
+                    t.resize(c, w);
+                    check_wide(&t, &snap(&t), &[format!("resize {c}x{w} seed {seed} round {round}")]);
+                }
+                let track = r.n(2) == 0;
+                t.clear_dirty();
+                if track { t.grid.track_scroll(); }
+                let before = snap(&t);
+                let blink = |rows: &[Vec<Cell>]| rows.iter().flatten().any(|c| c.attrs.contains(CellAttrs::BLINK));
+                t.grid.no_blink_at = (!blink(&before)).then_some(0);
+                t.grid.output_changed = false;
+                let mut log = vec![format!("{}x{} cur {},{}", t.grid.cols(), t.grid.rows(), t.grid.cursor_row, t.grid.cursor_col)];
+                for _ in 0..1 + r.n(4) {
+                    let s = op(&mut r, t.grid.cols(), t.grid.rows());
+                    log.push(s.clone());
+                    feed(&mut t, s.as_bytes());
+                }
+                let after = snap(&t);
+                check_wide(&t, &after, &log);
+                if before != after && !t.grid.output_changed {
+                    fails.entry("output_changed".into()).or_default().push(format!("{log:?}"));
+                }
+                if blink(&after) && t.grid.no_blink_at.is_some() {
+                    fails.entry("blink".into()).or_default().push(format!("{log:?}"));
+                }
+                let shift = if track { t.grid.plan_scroll_copy() } else { 0 };
+                if shift > 0 { copies += 1; t.grid.scroll_copied(); }
+                for row in 0..t.grid.rows() {
+                    if !t.grid.is_row_dirty(row) && before.get(row + shift) != Some(&after[row]) {
+                        fails.entry("damage".into()).or_default().push(format!("row {row} shift {shift} {log:?}"));
+                    }
+                }
+            }
+        }
+        for (k, v) in &fails {
+            println!("{k}: {}", v.len());
+            for line in v.iter().take(8) { println!("   {line}"); }
+        }
+        println!("copies {copies}");
+        assert!(fails.is_empty());
+    }
+
+    #[test]
+    fn kept_search_matches_equal_a_fresh_search() {
+        let mut bad = Vec::new();
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0xD1342543DE82EF95) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            for _ in 0..400 {
+                for _ in 0..6 { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); }
+                t.start_search();
+                t.append_search_text(["a", "漢字", "aa"][r.n(3)]);
+                t.execute_search();
+                let mut log = vec![format!("{}x{} alt {}", t.grid.cols(), t.grid.rows(), t.grid.is_alternate_screen())];
+                for _ in 0..1 + r.n(5) {
+                    if r.n(8) == 0 {
+                        let (c, w) = (2 + r.n(28), 2 + r.n(14));
+                        log.push(format!("resize {c}x{w}"));
+                        t.resize(c, w);
+                        while t.advance_search() || t.search_pending() {}
+                    } else {
+                        let s = op(&mut r, t.grid.cols(), t.grid.rows());
+                        log.push(s.clone());
+                        feed(&mut t, s.as_bytes());
+                    }
+                }
+                let oldest = t.oldest_history_line();
+                let get = |t: &Terminal| {
+                    let s = t.search.as_ref().unwrap();
+                    s.matches.range(0..s.matches.len()).map(|(a, b, c, d)| (s.first_line + a as u64 - oldest, b, s.first_line + c as u64 - oldest, d)).collect::<Vec<_>>()
+                };
+                let kept = get(&t);
+                t.execute_search();
+                let fresh = get(&t);
+                if !fresh.starts_with(&kept) { bad.push(format!("{log:?}\n      kept {kept:?}\n      fresh {fresh:?}")); }
+                t.end_search();
+            }
+        }
+        println!("search bad {}", bad.len());
+        for line in bad.iter().take(8) { println!("   {line}"); }
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn view_operations_never_panic() {
+        // Nothing the user can do to a view may panic, on either screen.
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0xA24BAED4963EE407) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            let mut log = Vec::new();
+            for _ in 0..600 {
+                let what = match r.n(9) {
+                    0 => { let (c, w) = (2 + r.n(28), 2 + r.n(14)); t.resize(c, w); format!("resize {c}x{w}") }
+                    1 => { let n = r.n(9); t.scroll_back(n); format!("back {n}") }
+                    2 => { let n = r.n(9); t.scroll_forward(n); format!("fwd {n}") }
+                    _ => { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); s }
+                };
+                log.push(what);
+                if log.len() > 12 { log.remove(0); }
+                let (row, col) = (r.n(t.grid.rows()), r.n(t.grid.cols()));
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    t.select_line(row);
+                    t.select_word(row, col, "\"", true);
+                    t.detect_url_at(row, col);
+                    t.visible_urls();
+                    t.enter_copy_mode();
+                    t.copy_mode_toggle_selection();
+                    t.copy_mode_goto_top();
+                    t.copy_mode_word(true);
+                    t.copy_mode_matching_bracket();
+                    t.copy_mode_yank();
+                    t.clear_selection();
+                    t.scroll_to_bottom();
+                }));
+                assert!(res.is_ok(), "panic seed {seed} {}x{} {log:?}", t.grid.cols(), t.grid.rows());
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_history_after_an_alternate_screen_grew_keeps_running() {
+        let mut t = Terminal::with_scrollback(10, 3, 20, "xterm").unwrap();
+        feed(&mut t, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1049h");
+        t.resize(20, 3);
+        assert!(t.scroll_back(2));
+        t.select_line(0);
+        assert_eq!(t.get_selection_text(), "one");
+    }
+
+    #[test]
+    fn selection_follows_its_text_while_history_scrolls() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        t.select_line(1);
+        let text = t.get_selection_text();
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), text);
+        t.scroll_forward(1);
+        assert_eq!(t.get_selection_text(), text);
+    }
+
+    #[test]
+    fn erasing_the_screen_from_home_breaks_history_continuation() {
+        // Shells use EL to redraw a wrapped prompt, which keeps the line.
+        for (erase, joined) in [("\x1b[2J", false), ("\x1b[J", false), ("\x1b[2K", true)] {
+            let mut t = Terminal::with_scrollback(4, 3, 20, "xterm").unwrap();
+            feed(&mut t, b"abcdefghijklmnop");
+            assert!(t.grid.line_wrapped(t.grid.scrollback_len() - 1));
+            feed(&mut t, format!("\x1b[H{erase}").as_bytes());
+            assert_eq!(t.grid.line_wrapped(t.grid.scrollback_len() - 1), joined, "{erase:?}");
+        }
+    }
+
+    #[test]
+    fn paging_through_history_releases_expanded_rows() {
+        let mut t = Terminal::with_scrollback(20, 4, 100, "xterm").unwrap();
+        for _ in 0..50 { feed(&mut t, "\x1b[32mcolor\x1b[m 日本語\r\n".as_bytes()); }
+        while t.scroll_back(2) {
+            for row in 0..4 { std::hint::black_box(t.grid.display_row(row, t.scroll_offset).unwrap().cells()); }
+            assert!(t.grid.expanded_history() <= 5);
+        }
+        t.scroll_to_bottom();
+        assert_eq!(t.grid.expanded_history(), 0);
+    }
+
+    #[test]
+    fn wrapped_wide_text_keeps_its_background_at_the_margin() {
+        let mut t = Terminal::with_scrollback(5, 3, 20, "xterm").unwrap();
+        feed(&mut t, "\x1b[44m漢字漢字".as_bytes());
+        assert_eq!(t.grid.cell(0, 4).bg, grid::Color::Indexed(4));
+    }
+
+    #[test]
+    fn leaving_a_history_view_releases_its_cells_without_changing_text() {
+        for seed in 1..=10u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9FB21C651E98DF25) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 40, "xterm").unwrap();
+            for _ in 0..200 {
+                for _ in 0..8 { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); }
+                let before = t.grid.test_history();
+                for _ in 0..4 {
+                    let n = r.n(30);
+                    if r.n(2) == 0 { t.scroll_back(n); } else { t.scroll_forward(n); }
+                    for row in 0..t.grid.rows() { for col in 0..t.grid.cols() { t.display_cell(row, col); } }
+                }
+                t.scroll_to_bottom();
+                assert_eq!(t.grid.test_history(), before);
+            }
+        }
+    }
 }

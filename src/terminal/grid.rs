@@ -583,8 +583,8 @@ impl Cell {
     }
 
     /// Padding left at the right edge when a wide character wraps
-    pub fn wide_spacer() -> Cell {
-        Cell { attrs: CellAttrs::WIDE_SPACER, ..Cell::empty() }
+    fn wide_spacer(fg: Color, bg: Color, attrs: CellAttrs) -> Cell {
+        Cell { fg, bg, attrs: CellAttrs::WIDE_SPACER | (attrs & CellAttrs::INVERSE), ..Cell::empty() }
     }
 
     /// Static reference to empty cell
@@ -787,6 +787,12 @@ impl Row {
         }
     }
 
+    /// Drop cells that were only expanded for reading. Any mutable access
+    /// empties `ascii`, which marks the cells as the only copy.
+    fn compact(&mut self) {
+        if !self.ascii.is_empty() { self.cells.take(); }
+    }
+
     // Reading a default character must not expand an entire history row.
     #[inline]
     fn read_cell(&self, col: usize) -> Option<&Cell> {
@@ -887,6 +893,7 @@ impl Row {
             self.ascii.clear();
             self.ascii.resize(cols, b' ');
         } else {
+            self.ascii.clear();
             self.cells.get_or_init(Vec::new);
             let cells = self.cells.get_mut().unwrap();
             cells.clear();
@@ -1069,6 +1076,8 @@ impl std::ops::DerefMut for Row {
         if self.cells.get().is_none() {
             self.cells = self.expand().into();
         }
+        // The cells may now differ. Keep the buffer, but not as a source.
+        self.ascii.clear();
         self.cells.get_mut().unwrap()
     }
 }
@@ -2292,7 +2301,7 @@ impl Grid {
                 {
                     return true;
                 }
-                *self.cell_mut(row, col) = Cell::wide_spacer();
+                *self.cell_mut(row, col) = Cell::wide_spacer(head.fg, head.bg, head.attrs);
                 self.mark_edited(row);
                 self.soft_wrap();
                 let dest = self.cursor_row;
@@ -2674,7 +2683,8 @@ impl Grid {
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
-            *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
+            *self.cell_mut(self.cursor_row, self.cursor_col) =
+                Cell::wide_spacer(self.pen.fg, self.pen.bg, self.pen.attrs);
             self.mark_edited(self.cursor_row);
             self.soft_wrap();
         }
@@ -2886,7 +2896,9 @@ impl Grid {
                 let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
                 self.already_blank(row, start, end)
             }) {
-                if mode == 2 { self.break_history_wrap(); }
+                if mode == 2 || (mode == 0 && (self.cursor_row, self.cursor_col) == (0, 0)) {
+                    self.break_history_wrap();
+                }
                 return;
             }
         }
@@ -2894,6 +2906,7 @@ impl Grid {
         match mode {
             0 => {
                 // Erase from cursor to end
+                if (self.cursor_row, self.cursor_col) == (0, 0) { self.break_history_wrap(); }
                 self.erase_in_line(0);
                 self.wrapped_lines[self.cursor_row] = false;
                 for row in (self.cursor_row + 1)..self.rows {
@@ -3257,6 +3270,14 @@ impl Grid {
         self.scrollback_wrapped.push_back(wrapped);
     }
 
+    /// Release the cell cache of history rows that left the viewport.
+    pub(super) fn compact_history(&mut self, old: usize, new: usize) {
+        let len = self.scrollback.len();
+        let view = |offset: usize| len.saturating_sub(offset)..(len.saturating_sub(offset) + self.rows + 1).min(len);
+        let shown = view(new);
+        for i in view(old).filter(|i| !shown.contains(i)) { self.scrollback[i].compact(); }
+    }
+
     pub(crate) fn display_row(&self, row: usize, offset: usize) -> Option<DisplayRow<'_>> {
         if row < offset {
             self.scrollback.get(self.scrollback.len().checked_sub(offset - row)?).map(DisplayRow)
@@ -3325,6 +3346,20 @@ impl Grid {
 
     pub(super) fn history_cell(&self, row: usize, col: usize) -> Option<&Cell> {
         self.scrollback.get(row)?.read_cell(col)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_history(&self) -> Vec<Vec<Cell>> {
+        self.scrollback.iter().map(|r| r.cells.get().cloned().unwrap_or_else(|| r.expand())).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn expanded_history(&self) -> usize {
+        self.scrollback.iter().filter(|r| r.cells.get().is_some()).count()
+    }
+    #[cfg(test)]
+    pub(super) fn test_row(&self, row: usize) -> Vec<Cell> {
+        let r = &self.cells[row];
+        r.cells.get().cloned().unwrap_or_else(|| r.expand())
     }
 
     pub fn screen_row(&self, row: usize) -> &[Cell] {
@@ -4420,8 +4455,10 @@ impl Grid {
             (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
             // Restore DECSC cursor (per xterm ?1049 spec)
             self.restore_dec_cursor();
-            // Mark all rows dirty for FBO cache invalidation
+            // History is reflowed only now, so every search hit may move.
+            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
             self.resize(cols, rows);
+            // Mark all rows dirty for FBO cache invalidation
             self.mark_all_dirty();
         } else {
             // xterm restores the cursor even when already on the main screen.
@@ -4495,6 +4532,8 @@ impl Grid {
             self.active_charset = saved.active_charset;
             self.restore_screen_placements(saved.image_placements);
             (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
+            // History is reflowed only now, so every search hit may move.
+            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
             self.resize(cols, rows);
             self.mark_all_dirty();
         }
@@ -5438,7 +5477,7 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
             }
             // Fill remaining with space and wrap
             if col < new_cols {
-                current_row[col] = Cell::wide_spacer();
+                current_row[col] = Cell::wide_spacer(cell.fg, cell.bg, cell.attrs);
             }
             rows.push(current_row);
             starts.push(i);
