@@ -6,6 +6,33 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 22, 2026 history search
+
+On x86-64 Linux, the median time to search 20,000 history rows for
+`開発中` fell from 4.84 to 3.78 ms. The median increase in process RSS
+during the search fell from 1,172 to 764 KiB. Both builds found 20,036
+matches. These are 16 alternating runs per build of `bench_history_memory`
+in release mode against `03c058e`. RSS includes allocator effects.
+
+A search now uses the grid's 16-bit column range for both ends of a
+grapheme and keeps full row indices. Literal searches reuse a matcher
+within each time slice and can skip the column map on plain ASCII rows.
+Editing a query with no painted highlights leaves the pane contents intact.
+
+For bulk output, the median time in ms for the third 10,000-line batch
+of `bench_terminal_scroll` across 120 alternating runs per build was:
+
+| Output | Before | After |
+|---|---:|---:|
+| ANSI | 1.352 | 1.322 |
+| Blank lines | 0.458 | 0.456 |
+| ASCII | 0.464 | 0.455 |
+| Japanese | 0.875 | 0.758 |
+| Emoji | 1.989 | 1.872 |
+
+These timings cover terminal processing only. Small differences can
+vary between runs. The tests do not measure key-to-display latency.
+
 ## December 22, 2026 memory of history, fonts and shaders
 
 A colored wide or box character, a hyperlink, an erase with a background

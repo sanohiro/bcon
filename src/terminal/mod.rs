@@ -161,7 +161,7 @@ struct SearchWork {
     moves: isize,
     next: usize,
     line: String,
-    columns: Vec<(usize, usize)>,
+    columns: Vec<(u16, u16)>,
     rows: Vec<(usize, usize)>,
 }
 
@@ -1465,11 +1465,19 @@ impl Terminal {
         let position = |(row, col): (u64, usize)| {
             row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
         };
+        // A partial scan's first hit isn't the user's navigation target.
+        let target = self.search.as_ref().and_then(|s| match s.work.as_deref().map(|w| &w.action) {
+            Some(SearchAction::Navigate { resume, .. }) => resume.map(position),
+            Some(SearchAction::Reflow { target }) =>
+                target.map(|(row, col)| position((s.first_line + row as u64, col))),
+            Some(SearchAction::Submit) => None,
+            None => self.current_match_line(),
+        });
         let mut points = [
             (self.scroll_offset > 0).then_some((top, 0)),
             bounds.map(|b| position(b[0])),
             bounds.map(|b| position(b[1])),
-            self.current_match_line(),
+            target,
         ];
         if let Some(cm) = &self.copy_mode {
             points[1] = cm.anchor_row.checked_sub(self.oldest_history_line()).map(|r| (r as usize, cm.anchor_col));
@@ -1510,14 +1518,25 @@ impl Terminal {
             let absolute = |(r, c): (usize, usize)| (oldest + r as u64, c);
             self.project_selection(points[1].zip(points[2]).map(|(a, b)| [absolute(a), absolute(b)]));
         }
-        if searched {
-            // Keep a pending submission alive across a font or pane resize.
-            let action = if self.search_pending() {
-                SearchAction::Submit
-            } else {
-                SearchAction::Reflow { target: points[3] }
-            };
-            self.begin_search(action);
+        if let Some(s) = self.search.as_mut().filter(|s| s.pending()) {
+            // Restart on the new rows, preserving the compiled pattern and
+            // queued moves. Let advance_search finish the jump as usual.
+            let work = s.work.as_mut().unwrap();
+            match &mut work.action {
+                SearchAction::Submit => {}
+                SearchAction::Navigate { resume, .. } => *resume = points[3].map(|(r, c)| (oldest + r as u64, c)),
+                SearchAction::Reflow { target } => *target = points[3],
+            }
+            work.next = 0;
+            work.line.clear();
+            work.columns.clear();
+            work.rows.clear();
+            s.matches.clear();
+            s.removed_matches = 0;
+            s.current_match = 0;
+            s.first_line = oldest;
+        } else if searched {
+            self.begin_search(SearchAction::Reflow { target: points[3] });
             self.search_slice();
         }
 
@@ -3440,8 +3459,8 @@ impl Terminal {
                     text.clear();
                     columns.clear();
                     self.grid.search_line(index, &mut text, &mut columns);
-                    let start = columns.partition_point(|&(_, end)| end <= col_start);
-                    let end = columns.partition_point(|&(start, _)| start < col_end);
+                    let start = columns.partition_point(|&(_, end)| usize::from(end) <= col_start);
+                    let end = columns.partition_point(|&(start, _)| usize::from(start) < col_end);
                     result.push_str(&text[start..end]);
                 }
             }
@@ -4016,7 +4035,6 @@ impl Terminal {
         search.whole_word = entry.whole_word;
         search.ignore_case = entry.ignore_case;
         search.clear_matches();
-        self.grid.mark_all_dirty();
     }
 
     /// Only explicit, valid submissions enter this pane's in-memory history.
@@ -4035,8 +4053,16 @@ impl Terminal {
         if search.matches.is_empty() && !search.query.is_empty() {
             search.error = Some("No matches");
         }
-        self.scroll_to_current_match();
+        self.finish_search_jump();
         true
+    }
+
+    fn finish_search_jump(&mut self) {
+        self.scroll_to_current_match();
+        if self.copy_mode.is_some() && self.current_search_match().is_some() {
+            self.copy_mode_goto_current_match();
+            self.end_search();
+        }
     }
 
     pub fn search_generation(&self) -> Option<u64> {
@@ -4061,7 +4087,6 @@ impl Terminal {
                 cr = c == '\r';
             }
             search.clear_matches();
-            self.grid.mark_all_dirty();
         }
     }
 
@@ -4090,6 +4115,8 @@ impl Terminal {
             }
             self.rendered_selection = self.selection;
         }
+        // The search bar is a separate overlay. Editing its text only
+        // invalidates the pane when it removes a painted highlight.
         let current = if active { self.current_search_match() } else { None };
         if current != self.rendered_match {
             self.grid.mark_all_dirty();
@@ -4334,11 +4361,7 @@ impl Terminal {
         let s = self.search.as_mut().unwrap();
         if s.error.is_none() && !keep_view {
             if s.matches.is_empty() { s.error = Some("No matches"); }
-            self.scroll_to_current_match();
-            if self.copy_mode.is_some() {
-                self.copy_mode_goto_current_match();
-                self.end_search();
-            }
+            self.finish_search_jump();
         }
         // A hidden pane keeps the completed results for its next reveal.
         self.grid.visible
@@ -4386,6 +4409,8 @@ impl Terminal {
         let evicted = oldest.saturating_sub(s.first_line) as usize;
         let total = self.grid.scrollback_len() + self.grid.rows() + evicted;
         let step = query.chars().next().unwrap().len_utf8();
+        // Reuse the literal search plan across all rows in this slice.
+        let literal = work.pattern.is_none().then(|| memchr::memmem::Finder::new(query.as_bytes()));
         if work.rows.first().is_some_and(|&(_, row)| row < evicted) {
             work.line.clear();
             work.rows.clear();
@@ -4403,19 +4428,28 @@ impl Terminal {
                 return;
             }
             let index = row - evicted;
-            // A single ASCII byte cannot span a wrap. Compact rows need no
-            // UTF-8 byte-to-cell map, even in long logical lines.
-            if pattern.is_none() && query.len() == 1 && line.is_empty() {
+            // A complete plain row needs no byte-to-cell map. Only a
+            // single byte is safe to match independently across soft wraps.
+            let continues = row + 1 < total && self.grid.line_wrapped(index);
+            if pattern.is_none() && line.is_empty() && (query.len() == 1 || !continues) {
                 if let Some(bytes) = self.grid.display_row(index, self.grid.scrollback_len())
                     .and_then(|r| r.ascii())
                 {
-                    s.matches.ascii_hits(row, bytes, query.as_bytes()[0]);
+                    if query.len() == 1 {
+                        s.matches.ascii_hits(row, bytes, query.as_bytes()[0]);
+                    } else if let Some(finder) = &literal {
+                        let mut offset = 0;
+                        while let Some(i) = finder.find(&bytes[offset..]) {
+                            let col = offset + i;
+                            s.matches.push_back((row, col, row, col + query.len()));
+                            offset = col + 1;
+                        }
+                    }
                     continue;
                 }
             }
             rows.push((line.len(), row));
             self.grid.search_line(index, line, columns);
-            let continues = row + 1 < total && self.grid.line_wrapped(index);
             // Anchors and variable-length patterns need a complete logical line.
             if pattern.is_some() && line.len() > 1024 * 1024 {
                 s.clear_matches();
@@ -4426,7 +4460,7 @@ impl Terminal {
             let mut record = |start: usize, last: usize| {
                 let first = rows.partition_point(|&(pos, _)| pos <= start) - 1;
                 let end = rows.partition_point(|&(pos, _)| pos <= last) - 1;
-                s.matches.push_back((rows[first].1, columns[start].0, rows[end].1, columns[last].1));
+                s.matches.push_back((rows[first].1, columns[start].0.into(), rows[end].1, columns[last].1.into()));
             };
             if let Some(re) = pattern.as_ref() {
                 // A regex end anchor refers to visible text, not right-side padding.
@@ -4434,9 +4468,9 @@ impl Terminal {
                 for m in re.find_iter(text).filter(|m| !m.is_empty()) {
                     record(m.start(), m.end() - 1);
                 }
-            } else {
+            } else if let Some(finder) = &literal {
                 let mut offset = 0;
-                while let Some(index) = line[offset..].find(query) {
+                while let Some(index) = finder.find(&line.as_bytes()[offset..]) {
                     let start = offset + index;
                     record(start, start + query.len() - 1);
                     offset = start + step;
@@ -4793,7 +4827,7 @@ impl Terminal {
                 self.grid.search_line(line, &mut text, &mut columns);
                 &text
             };
-            let column = |i: usize| columns.get(i).map_or(i, |c| c.0);
+            let column = |i: usize| columns.get(i).map_or(i, |c| c.0.into());
             let mut matches = |&(i, ch): &(usize, char)| {
                 if ch != start && ch != target { return false; }
                 if line == first {
@@ -6672,6 +6706,22 @@ mod animation_tests {
     }
 
     #[test]
+    fn plain_search_keeps_overlaps_and_wraps_but_stops_at_newlines() {
+        let mut t = Terminal::new(4, 4).unwrap();
+        t.process_output(b"aaaa\r\naaaabbbb\r\naaaa");
+        t.start_search();
+        t.append_search_text("aaa");
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [
+            (0, 0, 0, 3), (0, 1, 0, 4), (1, 0, 1, 3),
+            (1, 1, 1, 4), (3, 0, 3, 3), (3, 1, 3, 4),
+        ]);
+        t.search.as_mut().unwrap().query = "aab".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(1, 2, 2, 1)]);
+    }
+
+    #[test]
     fn search_crosses_chunk_boundaries_and_prioritizes_the_active_match() {
         let mut t = Terminal::new(80, 5).unwrap();
         t.process_output("界".repeat(4000).as_bytes());
@@ -7907,6 +7957,28 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn copy_search_keeps_a_failed_query_visible_for_correction() {
+        for deferred in [false, true] {
+            let mut t = term(10, 3, b"abc");
+            t.enter_copy_mode();
+            t.start_search();
+            t.append_search_text("abcd");
+            if deferred {
+                t.begin_search(SearchAction::Submit);
+                while t.search_pending() { t.advance_search(); }
+            } else {
+                crate::search_key(&mut t, xkbcommon::xkb::keysyms::KEY_Return, "", false, false);
+            }
+            assert_eq!(t.search.as_ref().and_then(|s| s.error), Some("No matches"));
+            crate::search_key(&mut t, xkbcommon::xkb::keysyms::KEY_BackSpace, "", false, false);
+            crate::search_key(&mut t, xkbcommon::xkb::keysyms::KEY_Return, "", false, false);
+            while t.search_pending() { t.advance_search(); }
+            assert!(t.search.is_none());
+            assert_eq!(t.copy_mode.as_ref().unwrap().cursor_col, 0);
+        }
+    }
+
+    #[test]
     fn copy_mode_search_moves_the_cursor_to_a_history_match() {
         let mut t = term(10, 3, b"abc\r\nfind me\r\nx\r\ny\r\nz");
         t.enter_copy_mode();
@@ -7984,6 +8056,40 @@ mod review_regression_tests {
         let cm = t.copy_mode.as_ref().unwrap();
         assert!(cm.selecting);
         assert_eq!(cm.cursor_row, 1);
+    }
+
+    #[test]
+    fn resize_keeps_queued_search_input_and_finishes_the_copy_jump() {
+        let mut t = term(10, 3, b"hit hit");
+        t.enter_copy_mode();
+        t.start_search();
+        t.append_search_text("hit");
+        t.begin_search(SearchAction::Submit);
+        t.navigate_search(false);
+        t.resize(9, 3);
+        while t.search_pending() { t.advance_search(); }
+        assert!(t.search.is_none());
+        assert_eq!(t.copy_mode.as_ref().unwrap().cursor_col, 4);
+    }
+
+    #[test]
+    fn search_edits_redraw_content_only_when_removing_highlights() {
+        let mut t = term(10, 3, b"hit");
+        t.start_search();
+        t.grid.clear_dirty();
+        t.append_search_text("hit");
+        t.invalidate_highlights(true);
+        assert!(!t.grid.has_dirty_rows());
+        t.execute_search();
+        t.invalidate_highlights(true);
+        t.grid.clear_dirty();
+        crate::search_key(&mut t, xkbcommon::xkb::keysyms::KEY_BackSpace, "", false, false);
+        t.invalidate_highlights(true);
+        assert!(t.grid.has_dirty_rows());
+        t.grid.clear_dirty();
+        crate::search_key(&mut t, xkbcommon::xkb::keysyms::KEY_BackSpace, "", false, false);
+        t.invalidate_highlights(true);
+        assert!(!t.grid.has_dirty_rows());
     }
 
     #[test]

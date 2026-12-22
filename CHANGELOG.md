@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
 - The color emoji font is no longer copied into memory, and shader compiler data is released after startup. Together this saves about 18 MB with Mesa and Noto Color Emoji.
 - Punctuation shortcuts follow the symbol printed on the key. `Ctrl+Plus`, `Ctrl+Minus` and the vim preset's split now work on JIS, German, UK and other layouts, and `Ctrl+^` on JIS reaches the application.
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Output and history
 
+- Copy mode keeps the search bar open when there are no matches, so you can correct the query. Resizing a pane during a search preserves pending jumps and navigation keys.
 - History lines return to compact storage after checking links, navigating in copy mode, following new output or shrinking a pane.
 - Long selections keep both ends when scrolling through the middle or resizing the pane.
 - Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.

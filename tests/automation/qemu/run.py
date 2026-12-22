@@ -871,6 +871,11 @@ class Guest:
             self.expect("one-word", one_word)
             self.key("n")
             self.expect("one-word-cycle", one_word)
+            self.keys("esc ctrl+shift+spc slash c a t s x ret")
+            self.expect("copy-search-miss", lambda im: self.font.find(
+                im.crop((0, im.height - 32, im.width, im.height)), "catsx", [0]) == (1, 0))
+            self.keys("backspace ret")
+            self.expect("copy-search-hit", lambda im: im.getpixel((48, 8))[0] > 100)
             self.keys("esc ctrl+shift+spc v shift+5 y ctrl+shift+v shift+5")
             self.keys("ctrl+shift+spc j 0 w w b v l l y ctrl+shift+v")
             expected = "(a(b)c)%日本語"
