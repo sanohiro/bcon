@@ -4123,7 +4123,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     && (!is_root || state.uid.is_some()))
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
-            let local_composition = pane_ime.is_none() && (search || term.grid.keyboard.kitty_flags == 0);
+            let local_composition = pane_ime.is_none();
             if compose_target != Some(ime_target) || !local_composition || trial_until.is_some() || blind {
                 compose.reset();
             }
