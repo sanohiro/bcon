@@ -76,6 +76,27 @@ struct Banner {
     release: Option<BTreeMap<String, String>>,
 }
 
+/// The address for `\4` or `\6`, preferring a global one. Without a name,
+/// any interface except loopback qualifies.
+fn address(name: Option<&str>, v4: bool) -> Option<std::net::IpAddr> {
+    use nix::net::if_::InterfaceFlags as F;
+    nix::ifaddrs::getifaddrs().ok()?
+        .filter(|i| i.flags.contains(F::IFF_UP)
+            && name.map_or(!i.flags.contains(F::IFF_LOOPBACK), |name| i.interface_name == name))
+        .filter_map(|i| {
+            let a = i.address?;
+            if v4 {
+                let ip = std::net::Ipv4Addr::from(a.as_sockaddr_in()?.ip());
+                Some((ip.is_link_local(), ip.into()))
+            } else {
+                let ip = a.as_sockaddr_in6()?.ip();
+                Some((ip.segments()[0] & 0xffc0 == 0xfe80, ip.into()))
+            }
+        })
+        .min_by_key(|&(link_local, _)| link_local)
+        .map(|(_, ip)| ip)
+}
+
 fn release_fields(text: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
@@ -170,6 +191,16 @@ impl Banner {
                 'r' => out.push_str(&self.uname.get_or_insert_with(get_uname).release),
                 's' => out.push_str(&self.uname.get_or_insert_with(get_uname).sysname),
                 'v' => out.push_str(&self.uname.get_or_insert_with(get_uname).version),
+                '4' | '6' => {
+                    let mut name = None;
+                    if let Some((arg, rest)) = chars.as_str().strip_prefix('{').and_then(|s| s.split_once('}')) {
+                        name = Some(arg);
+                        chars = rest.chars();
+                    }
+                    if let Some(ip) = address(name, code == '4') {
+                        out.push_str(&ip.to_string());
+                    }
+                }
                 '\\' => out.push('\\'),
                 other => {
                     out.push('\\');
@@ -192,6 +223,16 @@ impl Banner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_codes_are_expanded() {
+        let mut banner = Banner::default();
+        banner.append(r"lo: \4{lo} none: \4{nonexistent0} \6{nonexistent0}|", "tty2", true);
+        assert_eq!(banner.output, "lo: 127.0.0.1 none:  |");
+        banner.output.clear();
+        banner.append(r"\4 \6", "tty2", false);
+        assert!(!banner.output.contains('\\'), "{}", banner.output);
+    }
 
     #[test]
     fn distribution_fields_are_literal_and_local_to_one_banner() {

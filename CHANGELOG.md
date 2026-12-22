@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Punctuation shortcuts follow the symbol printed on the key. `Ctrl+Plus`, `Ctrl+Minus` and the vim preset's split now work on JIS, German, UK and other layouts, and `Ctrl+^` on JIS reaches the application.
+- One-cell symbols that a Japanese font draws two cells wide, such as `①` and `※`, shrink to their cell unless a blank follows.
+- Dim text blends toward its background, so it stays fainter than normal text on light themes.
+- A Sixel color register that is redefined no longer recolors pixels already painted. Images from `img2sixel -I` show the right colors.
+- Triple-click selects the whole wrapped line. Double-click stops at a full-width space.
+- `bcon@.service` no longer limits capabilities. Login shells inherited the limit, so even `sudo` could not run `ping`, `ip`, `nft` or `chroot`. Install the new unit and restart the service or reboot to apply it.
+
+### Fixed
+
+#### Stability
+
+- Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.
+- Logging out with several tabs open could abort the login console.
+
+#### Output and history
+
+- Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
+- Widening a pane no longer erases zsh output that had no trailing newline.
+- Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
+- Selections, search matches and copied text stay on their text while the view or output scrolls.
+
+#### Rendering
+
+- Cell backgrounds no longer hide undercurls, and underlines are no longer cut by descenders or kanji.
+- Heavy and double box lines join between cells without gaps. Shade blocks blend with the cell background.
+- The character under a block cursor keeps its shape for box drawing, icons and emoji.
+- Accents on capital letters no longer leave specks in the row above or get clipped by edits there.
+- Emoji edges no longer darken, and small emoji are smoother.
+- Night light, ICC and HDR settings of a desktop on another virtual terminal no longer tint bcon.
+- In split panes, the cursor and input method popup no longer jump while an application is halfway through a synchronized update.
+- The cursor and selection use the new colors in tabs opened after a configuration reload.
+- The login banner shows IP addresses for the `\4` and `\6` codes that openSUSE writes.
+
+#### Input
+
+- Text committed by the input method arrives in the order it was typed.
+- Japanese input returns after fcitx5 exits, with any number of panes, and works in pipelines such as `history | fzf` whose first process has ended.
+- A Shift held for a local shortcut or the mouse no longer toggles the input method. The `Ctrl+Shift+J` toggle resets at logout.
+- Dead keys and Compose sequences work in applications that use the Kitty keyboard protocol. Several modified keys, including `Ctrl+Shift+Tab`, `Ctrl+Alt` combinations and JIS and ISO keys, send their expected codes.
+- Uncommenting `[terminal]` in a configuration generated with the `japanese` preset no longer breaks the file.
+
+#### Images
+
+- Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
+- Deleting visible Kitty images keeps those in scrollback.
+
+### Performance
+
+- Text output stays on the fast path while images remain in history.
+- Large Kitty images sent directly are decoded without blocking input.
+- History rows release temporary memory after they are viewed, searched or copied.
+- Glyph lookups take less time per frame.
+
 ## [1.11.0] - 2026-12-20
 
 bcon 1.11.0 lets you rearrange running shells without restarting them. Drag tabs to reorder them, drag a divider to resize a split, or double-click it to restore equal sizes. Optional shortcuts let you move a pane into its own tab or join it to a neighboring tab.

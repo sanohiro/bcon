@@ -5849,6 +5849,22 @@ mod animation_tests {
     }
 
     #[test]
+    fn unfinished_sync_keeps_the_cursor_of_the_displayed_frame() {
+        let mut t = Terminal::new(20, 8).unwrap();
+        feed_output(&mut t, b"\x1b[6;5H\x1b[?2026h\x1b[2;9Habc\x1b[?25l");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 11));
+        assert_eq!(t.grid.shown_cursor(), (5, 4, true));
+        feed_output(&mut t, b"\x1b[?2026h\x1b[3;3H");
+        assert_eq!(t.grid.shown_cursor(), (5, 4, true));
+        feed_output(&mut t, b"\x1b[4;4H\x1b[?25h\x1b[?2026l");
+        assert_eq!(t.grid.shown_cursor(), (3, 3, true));
+        feed_output(&mut t, b"\x1b[?2026h\x1b[1;1H");
+        t.grid.sync_deadline = Some(std::time::Instant::now());
+        t.grid.expire_synchronized_update();
+        assert_eq!(t.grid.shown_cursor(), (0, 0, true));
+    }
+
+    #[test]
     fn empty_sync_skips_frames_but_keeps_prior_writes() {
         let mut t = Terminal::new(8, 4).unwrap();
         for bytes in [b"\x1b[?2026h".as_slice(), b"\x1b[31m", b"\x1b[?2026l"] {

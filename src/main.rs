@@ -8218,12 +8218,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
-        let ime_column = search_column.unwrap_or(grid.cursor_col);
+        let (shown_row, shown_col, shown_visible) = grid.shown_cursor();
+        let ime_column = search_column.unwrap_or(shown_col);
         let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
         let ime_top = if search_column.is_some() {
             content_bottom - cell_h - 4.0
         } else {
-            margin_y + grid.cursor_row as f32 * cell_h
+            margin_y + shown_row as f32 * cell_h
         };
         let mut preedit_start = ime_column;
         let mut preedit_caret = None;
@@ -8933,9 +8934,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     [1.0, 0.8, 0.0, 0.9],
                     &glyph_atlas,
                 );
-            } else if term.scroll_offset == 0 && grid.modes.cursor_visible
+            } else if term.scroll_offset == 0 && shown_visible
                 // The search bar has its own caret and covers the last row.
-                && (term.search.is_none() || margin_y + (grid.cursor_row + 1) as f32 * cell_h
+                && (term.search.is_none() || margin_y + (shown_row + 1) as f32 * cell_h
                     <= content_bottom - cell_h - 8.0)
             {
                 // Normal cursor (hidden during scrollback display)
@@ -8943,15 +8944,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
 
                 if should_draw {
-                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((grid.cursor_col, false));
+                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((shown_col, false));
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
-                    let cursor_y = margin_y + grid.cursor_row as f32 * cell_h;
+                    let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
                         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
                     } else {
                         rgb_f32(grid.default_colors.cursor)
                     };
-                    let cursor_row = grid.cursor_row;
+                    let cursor_row = shown_row;
 
                     // Draw according to cursor style
                     // Compute actual background under cursor (selection/search/inverse)

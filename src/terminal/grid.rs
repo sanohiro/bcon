@@ -1448,6 +1448,8 @@ pub struct Grid {
     pub(crate) frame_complete: bool,
     // Changes held back when a synchronized update spans PTY batches.
     sync_pending: bool,
+    // Cursor of the last complete frame while a synchronized update runs.
+    sync_cursor: Option<(usize, usize, bool)>,
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
@@ -1598,6 +1600,7 @@ impl Grid {
             vt_ground: true,
             frame_complete: false,
             sync_pending: false,
+            sync_cursor: None,
             output_changed: true,
             region_scrolled: 0,
             sync_deadline: None,
@@ -1650,12 +1653,23 @@ impl Grid {
         }
         self.modes.synchronized_update = enable;
         if enable {
+            let cursor = self.shown_cursor();
+            self.sync_cursor = Some(cursor);
             self.sync_deadline.get_or_insert_with(|| {
                 std::time::Instant::now() + std::time::Duration::from_millis(500)
             });
         } else {
+            self.sync_cursor = None;
             self.sync_deadline = None;
         }
+    }
+
+    /// Row, column and visibility of the cursor to draw. Another pane can
+    /// request a frame in the middle of a synchronized update.
+    pub fn shown_cursor(&self) -> (usize, usize, bool) {
+        self.sync_cursor.filter(|_| self.modes.synchronized_update)
+            .map(|(row, col, visible)| (row.min(self.rows - 1), col.min(self.cols), visible))
+            .unwrap_or((self.cursor_row, self.cursor_col, self.modes.cursor_visible))
     }
 
     pub fn expire_synchronized_update(&mut self) -> bool {
