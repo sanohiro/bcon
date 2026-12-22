@@ -1232,6 +1232,8 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     );
     let (r, g, b) = cfg.appearance.selection_rgb();
     term.grid.default_colors.selection_bg = [r, g, b].map(|c| (c * 255.0).round() as u8).into();
+    // A pane can stay idle indefinitely after a live palette change.
+    term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
     term.notifications_enabled = cfg.notifications.enabled;
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
@@ -2743,12 +2745,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     startup.mark("emoji_atlas");
+    let configure_text = |text: &mut gpu::LcdTextRendererInstanced, cfg: &config::Config| {
+        text.set_subpixel_bgr(subpixel_bgr);
+        text.set_gamma(cfg.font.lcd_gamma);
+        text.set_stem_darkening(cfg.font.lcd_stem_darkening);
+        text.set_contrast(cfg.font.lcd_contrast);
+        text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+    };
     let configure_renderers = |mut r: gpu::Renderers, cfg: &config::Config, rot| {
-        r.text.set_subpixel_bgr(subpixel_bgr);
-        r.text.set_gamma(cfg.font.lcd_gamma);
-        r.text.set_stem_darkening(cfg.font.lcd_stem_darkening);
-        r.text.set_contrast(cfg.font.lcd_contrast);
-        r.text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+        configure_text(&mut r.text, cfg);
         r.text.set_rotation(rot);
         r.ui.set_rotation(rot);
         r.image.set_rotation(rot);
@@ -3004,9 +3009,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut failed_modes = drm::output::FailedModes::default();
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
-    let config_bg = cfg.appearance.background_rgb();
+    let mut config_bg = cfg.appearance.background_rgb();
     let mut ime_enabled = cfg.terminal.ime;
-    let config_cursor_opacity = cfg.appearance.cursor_opacity;
+    let cursor_opacity = |value: f32| if value.is_finite() { value.clamp(0., 1.) } else { 1. };
 
     let mut resume_detector = session::ResumeDetector::default();
     let mut close_login = false;
@@ -3429,6 +3434,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
                 show_issue(&mut login);
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
+                available_rect.height = (screen_h as f32 - margin_y * 2.0).max(0.);
+                prev_tab_bar_visible = false;
+                if let Some(buffer) = spare_fbo.take() {
+                    if !egl_context.context_lost() { buffer.destroy(gl); }
+                }
+                spare_expiry = None;
+                spare_margins_valid = false;
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
                 confirmed_outputs.clear();
@@ -3704,13 +3716,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
+                    kb.reload(&new_cfg.keyboard, &new_cfg.mouse);
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
-                        pane.terminal.grid.scroll_on_input = new_cfg.terminal.scroll_on_input;
-                        pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
-                        pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
-                        pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
+                        configure_terminal(&mut pane.terminal, &new_cfg, cell_w, cell_h);
+                        pane.terminal.grid.mark_all_dirty();
                     }
                 }
 
@@ -3722,6 +3733,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     warn!("Display profiles changed. Restart bcon to apply.");
                 }
                 profiles.settings.prefer_external = new_cfg.display.prefer_external;
+                configure_text(&mut text_renderer, &new_cfg);
+                config_bg = new_cfg.appearance.background_rgb();
+                previous_background = None;
+                spare_margins_valid = false;
                 cfg = new_cfg;
                 ime_enabled = cfg.terminal.ime;
 
@@ -9053,7 +9068,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         cursor_rgb[0],
                         cursor_rgb[1],
                         cursor_rgb[2],
-                        config_cursor_opacity,
+                        cursor_opacity(cfg.appearance.cursor_opacity),
                     ];
 
                     // A block cursor covers both cells of a wide character.

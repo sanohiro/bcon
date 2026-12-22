@@ -1599,9 +1599,7 @@ impl Terminal {
         self.pending_output.start = consumed;
         self.finish_reset();
         self.finish_output_batch(initial_cursor, previous_total, colors);
-        if std::mem::take(&mut self.grid.palette_changed) {
-            self.refresh_indexed_images();
-        }
+        self.refresh_indexed_images();
         // Text edits and scrolling can remove placements. A put can also
         // replace one without changing the count, including at the cap.
         if self.grid.placement_added || self.grid.image_placements.len() != placements
@@ -2804,7 +2802,8 @@ impl Terminal {
 
     /// Recolor indexed (f=8/16) images whose palette changed, so they follow
     /// OSC 4/10/11/12 color changes as the spec requires.
-    fn refresh_indexed_images(&mut self) {
+    pub(crate) fn refresh_indexed_images(&mut self) {
+        if !std::mem::take(&mut self.grid.palette_changed) { return; }
         if !self.images.images.values().any(|i| i.indexed.is_some()) {
             return;
         }
@@ -8395,6 +8394,18 @@ mod review_regression_tests {
         assert_eq!(replies(&t), ["\x1b_Gi=31;OK\x1b\\"]);
         // It stores nothing.
         assert!(t.images.get(31).is_none());
+    }
+
+    #[test]
+    fn reloading_colors_refreshes_indexed_images_without_pty_output() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=8,f=8,s=2,v=1,q=2;Afg=\x1b\\");
+        t.dirty_image_ids.clear();
+        let mut cfg = crate::config::Config::default();
+        cfg.colors.red = "#00ff00".into();
+        cfg.appearance.background = "#010203".into();
+        crate::configure_terminal(&mut t, &cfg, 10., 20.);
+        assert_eq!(t.images.get(8).unwrap().data, [0, 255, 0, 255, 1, 2, 3, 255]);
+        assert!(t.dirty_image_ids.contains(&8));
     }
 
     #[test]
