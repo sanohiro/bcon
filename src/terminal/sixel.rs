@@ -121,6 +121,8 @@ pub struct SixelDecoder {
     /// Widest width requested from `ensure_size`. The buffer may be padded
     /// beyond it, but never narrowed below it.
     used_w: u32,
+    /// An oversized image has been reported
+    warned: bool,
     /// Buffer reallocations that copied existing pixels
     #[cfg(test)]
     reallocs: u32,
@@ -175,6 +177,7 @@ impl SixelDecoder {
             painted_w: 0,
             painted_h: 0,
             used_w: 0,
+            warned: false,
             #[cfg(test)]
             reallocs: 0,
             x: 0,
@@ -444,10 +447,10 @@ impl SixelDecoder {
         let max_w = (max_pixels / target_h.max(1) as usize)
             .min(MAX_IMAGE_DIMENSION as usize) as u32;
         if needed_w > max_w {
-            warn!(
-                "Sixel: image size {}x{} exceeds buffer limit, ignoring",
-                needed_w, target_h
-            );
+            // Every further sixel column of the image ends up here.
+            if !std::mem::replace(&mut self.warned, true) {
+                warn!("Sixel: image size {needed_w}x{target_h} exceeds buffer limit, ignoring");
+            }
             return;
         }
         let padded = if new_w > self.width { self.width.saturating_mul(2) } else { self.width };

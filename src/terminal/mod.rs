@@ -8,6 +8,8 @@
 mod clipboard;
 mod search_matches;
 mod file_job;
+#[cfg(test)]
+mod image_transfer_tests;
 use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
@@ -737,7 +739,7 @@ impl ImageRegistry {
         while self.images.len() >= MAX_IMAGE_COUNT
             || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES
         {
-            if !self.evict_one() {
+            if !self.evict_one(None) {
                 break;
             }
         }
@@ -818,7 +820,7 @@ impl ImageRegistry {
     pub fn enforce_limits(&mut self) {
         self.total_bytes = self.images.values().map(image_byte_size).sum();
         while self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES {
-            if !self.evict_one() {
+            if !self.evict_one(None) {
                 break;
             }
         }
@@ -826,10 +828,11 @@ impl ImageRegistry {
 
     /// Prefer unplaced transient images. Keep insertion order for I= lookup
     /// and do not demote a visible image based on a usage hint.
-    fn evict_one(&mut self) -> bool {
+    fn evict_one(&mut self, keep: Option<u32>) -> bool {
         let victim = self
             .images
             .values()
+            .filter(|i| Some(i.id) != keep)
             .min_by_key(|i| {
                 let placed = self.placed.contains(&i.id);
                 (placed, placed || !i.transient, i.seq)
@@ -858,10 +861,7 @@ impl ImageRegistry {
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
         use image::{Pixel, Rgba};
-        let image = self
-            .images
-            .get_mut(&frame.image_id)
-            .ok_or("ENOENT:image not found")?;
+        let image = self.images.get(&frame.image_id).ok_or("ENOENT:image not found")?;
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
         }
@@ -875,14 +875,23 @@ impl ImageRegistry {
         if number > total + 1 || number > 4096 {
             return Err("EINVAL:invalid animation frame number");
         }
-        if append && image.data.len() > MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_bytes) {
-            return Err("ENOMEM:animation exceeds memory budget");
-        }
         let width = frame.width.min(image.width.saturating_sub(frame.x)) as usize;
         let height = frame.height.min(image.height.saturating_sub(frame.y)) as usize;
         if width == 0 || height == 0 {
             return Err("EINVAL:frame outside image");
         }
+        if append {
+            if frame.base_frame > total {
+                return Err("ENOENT:base frame not found");
+            }
+            let added = image.data.len();
+            if image_byte_size(image) + added > MAX_TOTAL_IMAGE_BYTES {
+                return Err("ENOMEM:animation exceeds memory budget");
+            }
+            // Older images make room for a frame as they do for a new image.
+            while self.total_bytes + added > MAX_TOTAL_IMAGE_BYTES && self.evict_one(Some(frame.image_id)) {}
+        }
+        let image = self.images.get_mut(&frame.image_id).ok_or("ENOENT:image not found")?;
         // All validation precedes taking an existing canvas. Only appended
         // frames need an independent copy of the base.
         let mut canvas = if !append {
@@ -2152,6 +2161,8 @@ impl Terminal {
                 let img_id = self.images.insert_unnamed(term_img);
                 self.images.prune_evicted(&mut self.grid);
                 self.dirty_image_ids.insert(img_id);
+                // The next image in this batch must not evict this one.
+                self.images.placed.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_sixel(
                         img_id,
@@ -2201,6 +2212,9 @@ impl Terminal {
         }
 
         let payload = &self.apc_buffer[1..];
+        if self.kitty_decoder.as_ref().is_some_and(|d| d.interrupted_by(payload)) {
+            self.kitty_decoder = None;
+        }
         log::trace!("Kitty APC received: {} bytes payload", payload.len());
 
         // A delete, put, animation, compose or feature query that arrives
@@ -2342,7 +2356,12 @@ impl Terminal {
                 }
                 match target {
                     'a' | 'A' => {
-                        self.grid.image_placements.retain(|p| p.is_sixel || p.is_virtual);
+                        // Only what is on screen: images in scrollback stay.
+                        let top = self.grid.scrollback_total();
+                        self.grid.image_placements.retain(|p| {
+                            p.is_sixel || p.is_virtual
+                                || (!p.screen_fixed && p.row + p.covered_rows() as u64 <= top)
+                        });
                     }
                     'i' | 'I' | 'n' | 'N' => {
                         self.grid.image_placements.retain(|p| {
@@ -2468,6 +2487,7 @@ impl Terminal {
                 };
                 let file = matches!(params.transmission,
                     kitty::KittyTransmission::File | kitty::KittyTransmission::TempFile);
+                let heavy = decoder.slow_to_decode();
                 let uid = if params.transmission != kitty::KittyTransmission::Direct
                     && nix::unistd::Uid::effective().is_root() {
                     self.pty.logged_in_uid()
@@ -2479,9 +2499,10 @@ impl Terminal {
                             .map_err(|e| e.to_string())
                     })
                 };
-                if file {
+                // A large PNG or zlib payload can take 100 ms to decode.
+                if file || (heavy && file_job::available()) {
                     let mut slot = self.image_opener.take();
-                    self.start_file(command, move || {
+                    self.start_file(command, if file { 5 } else { 60 }, move || {
                         let result = decode(&mut slot);
                         (slot, result)
                     });
@@ -2840,6 +2861,8 @@ impl Terminal {
                         // A client can still place a named image again.
                         Ok(superseded) => {
                             self.grid.output_changed = true;
+                            // The next image in this batch must not evict this one.
+                            self.images.placed.insert(img_id);
                             for old_id in superseded {
                                 if !self.images.unnamed.contains(&old_id) { continue; }
                                 if let Some(old) = self.images.remove(old_id) {
@@ -9166,9 +9189,9 @@ mod review_regression_tests {
             feed(&mut t, format!("\x1b_Ga=t,i={id},N=1,f=24,s=1,v=1;AAAA\x1b\\").as_bytes());
         }
         t.images.placed.insert(2);
-        for _ in 3..100 { assert!(t.images.evict_one()); }
+        for _ in 3..100 { assert!(t.images.evict_one(None)); }
         assert!(t.images.contains(1) && t.images.contains(2));
-        assert!(t.images.evict_one());
+        assert!(t.images.evict_one(None));
         assert!(t.images.contains(2));
     }
 

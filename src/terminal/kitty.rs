@@ -413,6 +413,8 @@ pub struct KittyDecoder {
     first_chunk: bool,
     last_chunk: std::time::Instant,
     discard: bool,
+    /// The transfer was dropped because no chunk arrived for a minute.
+    expired: bool,
 }
 
 impl KittyDecoder {
@@ -424,6 +426,7 @@ impl KittyDecoder {
             first_chunk: true,
             last_chunk: std::time::Instant::now(),
             discard: false,
+            expired: false,
         }
     }
 
@@ -434,6 +437,7 @@ impl KittyDecoder {
             && now.duration_since(self.last_chunk) >= std::time::Duration::from_secs(60)
         {
             self.discard = true;
+            self.expired = true;
             self.params.feature_keys = String::new();
             self.payload_buffer = Vec::new();
             self.rgb = None;
@@ -891,6 +895,38 @@ impl KittyDecoder {
                 _ => None,
             },
         }))
+    }
+
+    /// Direct PNG or zlib data large enough to delay a frame.
+    pub fn slow_to_decode(&self) -> bool {
+        self.params.transmission == KittyTransmission::Direct
+            && (self.params.format == KittyFormat::Png || self.params.compression.is_some())
+            && self.payload_buffer.len() >= 256 * 1024
+    }
+
+    /// Whether an APC starts a command of its own because the client of this
+    /// transfer is gone (killed, or its connection dropped). Clients may
+    /// repeat the whole header on every chunk, so look for keys that cannot
+    /// belong to this transfer.
+    pub fn interrupted_by(&self, data: &[u8]) -> bool {
+        if data.starts_with(b"m=") {
+            return false;
+        }
+        let end = memchr::memchr(b';', data).unwrap_or(data.len());
+        let Ok(control) = std::str::from_utf8(&data[..end]) else { return false };
+        let (mut query, mut transmit, mut feature, mut named, mut other_medium) = (false, false, false, false, false);
+        for (key, value) in control.split(',').filter_map(|part| part.split_once('=')) {
+            match key {
+                "a" => (query, transmit) = (value == "q", matches!(value, "t" | "T")),
+                "e" => feature = true,
+                "i" => named = value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.id),
+                "t" => other_medium = matches!(value, "f" | "t" | "s"),
+                _ => {}
+            }
+        }
+        (query && !feature && self.params.action != KittyAction::Query)
+            || (transmit && (named || self.expired))
+            || (other_medium && self.params.transmission == KittyTransmission::Direct)
     }
 
     /// Direct, uncompressed RGB data decoded across multiple APCs.

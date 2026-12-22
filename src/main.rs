@@ -7732,10 +7732,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
-                        if matches!(cp, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
-                            && cell.width == 1 && grapheme.len() == first_char.len_utf8()
-                            && matches!(font_style, font::lcd_atlas::FontStyle::Regular)
-                        {
+                        if is_narrow_icon(cell, font_style) {
                             let boundary = |start: usize, end: usize| {
                                 start == col + 1 || end == col + 1
                             };
