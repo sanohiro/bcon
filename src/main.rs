@@ -1462,7 +1462,6 @@ fn write_key(
 }
 
 fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
-    let mut query_edited = false;
     if let Some(ref mut search) = term.search {
         let submitted = search.submitted;
 
@@ -1475,36 +1474,27 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             // Enter: Execute search
             xkbcommon::xkb::keysyms::KEY_Return
             | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                if !term.submit_search() { return; }
-                // If in copy mode, end search and move cursor to match position
-                if term.copy_mode.is_some() {
-                    term.copy_mode_goto_current_match();
-                    term.end_search();
-                }
+                term.submit_search();
             }
             xkbcommon::xkb::keysyms::KEY_Up => term.recall_search(true),
             xkbcommon::xkb::keysyms::KEY_Down => term.recall_search(false),
             xkbcommon::xkb::keysyms::KEY_i | xkbcommon::xkb::keysyms::KEY_I if ctrl => {
                 search.ignore_case = !search.ignore_case;
                 search.clear_matches();
-                query_edited = true;
             }
             xkbcommon::xkb::keysyms::KEY_r | xkbcommon::xkb::keysyms::KEY_R if ctrl => {
                 search.regex = !search.regex;
                 search.clear_matches();
-                query_edited = true;
             }
             xkbcommon::xkb::keysyms::KEY_w | xkbcommon::xkb::keysyms::KEY_W if ctrl => {
                 search.whole_word = !search.whole_word;
                 search.clear_matches();
-                query_edited = true;
             }
             // Backspace: Delete one character
             xkbcommon::xkb::keysyms::KEY_BackSpace => {
                 search.query.pop();
                 // Clear matches when query changes
                 search.clear_matches();
-                query_edited = true;
             }
             // n / N: Move between matches (only after search executed)
             xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
@@ -1516,13 +1506,9 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             _ => {
                 if !utf8.is_empty() && !ctrl {
                     term.append_search_text(utf8);
-                    query_edited = true;
                 }
             }
         }
-    }
-    if query_edited {
-        term.grid.mark_all_dirty();
     }
 }
 
@@ -8230,8 +8216,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 status.push(format!("{}/{}", search.current_match + 1, search.matches.len()));
             }
             let count = (!status.is_empty()).then(|| status.join("  "))
-                .filter(|label| label.len() + preedit.text().width() + 3 <= cols);
-            let reserved = count.as_ref().map_or(0, |text| text.len() + 1)
+                .filter(|label| label.width() + preedit.text().width() + 3 <= cols);
+            let reserved = count.as_ref().map_or(0, |text| text.width() + 1)
                 + preedit.text().width();
             let budget = cols.saturating_sub(reserved + 2);
             let mut query_cols = 0;
@@ -8259,10 +8245,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for ch in match_info.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
-                let info_cols: usize = match_info
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
+                let info_cols = match_info.width();
                 let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
                 text_renderer.push_text_with_bg(
                     &match_info,

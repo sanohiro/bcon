@@ -2854,8 +2854,14 @@ impl Grid {
         let end = start + (self.cols - self.cursor_col).min(bytes.len());
         let target = &mut self.cells[row];
         let mut written = 0;
-        let fill = target.open_fill(start);
-        if target.can_append(start) {
+        // The common append case has no trailing background to reopen.
+        // A successful open_fill removes the only span past start and
+        // already checks that no link extends beyond it.
+        let mut fill = None;
+        if target.can_append(start) || {
+            fill = target.open_fill(start);
+            fill.is_some()
+        } {
             let run = &bytes[..end - start];
             written = printable_prefix(run);
             target.write_ascii(start, &run[..written], &self.pen);
@@ -3701,7 +3707,12 @@ impl Grid {
 
     /// Read compact history without permanently expanding thousands of
     /// rows into cells. Only wide and symbol spans change the stored text.
-    pub(super) fn search_line(&self, index: usize, line: &mut String, columns: &mut Vec<(usize, usize)>) {
+    pub(super) fn search_line(&self, index: usize, line: &mut String, columns: &mut Vec<(u16, u16)>) {
+        // Grid widths (including pre-resize history) are bounded by MAX_COLUMNS.
+        let bounds = |start: usize, end: usize| {
+            debug_assert!(start <= end && end <= MAX_COLUMNS);
+            (start as u16, end as u16)
+        };
         let row = if index < self.scrollback.len() { &self.scrollback[index] }
                   else { &self.cells[index - self.scrollback.len()] };
         // Append so a query can span several physical rows.
@@ -3710,7 +3721,7 @@ impl Grid {
                 cell.width != 0 && !cell.attrs.contains(CellAttrs::WIDE_SPACER)
             }) {
                 line.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
-                columns.resize(line.len(), (col, col + usize::from(cell.width)));
+                columns.resize(line.len(), bounds(col, col + usize::from(cell.width)));
             }
             return;
         }
@@ -3720,7 +3731,7 @@ impl Grid {
             if matches!(span, Span::Styled { .. }) && !spacer { continue; }
             while col < span.start() {
                 line.push(row.ascii[col] as char);
-                columns.push((col, col + 1));
+                columns.push(bounds(col, col + 1));
                 col += 1;
             }
             match span {
@@ -3730,29 +3741,29 @@ impl Grid {
                 Span::Wide { .. } => while col < span.end() {
                     let cp = u16::from_le_bytes([row.ascii[col], row.ascii[col + 1]]);
                     line.push(char::from_u32(cp.into()).unwrap());
-                    columns.resize(line.len(), (col, col + 2));
+                    columns.resize(line.len(), bounds(col, col + 2));
                     col += 2;
                 },
                 Span::Glyph { ch, shape, .. } => while col < span.end() {
                     line.push(*ch);
-                    columns.resize(line.len(), (col, col + shape.width()));
+                    columns.resize(line.len(), bounds(col, col + shape.width()));
                     col += shape.width();
                 },
                 Span::Cluster { text, .. } => {
                     line.push_str(text);
-                    columns.resize(line.len(), (col, span.end()));
+                    columns.resize(line.len(), bounds(col, span.end()));
                     col = span.end();
                 }
                 Span::Rich { data, .. } => {
                     line.push_str(&data.0);
-                    columns.resize(line.len(), (col, span.end()));
+                    columns.resize(line.len(), bounds(col, span.end()));
                     col = span.end();
                 }
             }
         }
         for &byte in &row.ascii[col..] {
             line.push(byte as char);
-            columns.push((col, col + 1));
+            columns.push(bounds(col, col + 1));
             col += 1;
         }
     }
