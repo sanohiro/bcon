@@ -260,6 +260,7 @@ impl Output<'_> {
         old: Option<&DisplayConfig>,
         next: &DisplayConfig,
         safe: bool,
+        blitter: Option<&std::rc::Rc<gpu::Blitter>>,
         draw: impl FnOnce(),
     ) -> Result<()> {
         self.egl.check_window()?;
@@ -275,7 +276,7 @@ impl Output<'_> {
         let trial = match self.retained.as_ref() {
             Some(old) if old.size() == (next.width, next.height) => None,
             Some(old) => Some(old.with_size(gl, next.width, next.height)?),
-            None => Some(gpu::Fbo::new(gl, next.width, next.height)?),
+            None => Some(gpu::Fbo::new_with(gl, next.width, next.height, blitter)?),
         };
         let result = self.egl.try_window(surface, |egl, surface| {
             gpu::Fbo::unbind(gl);
@@ -287,6 +288,10 @@ impl Output<'_> {
             let frame = Frame::new(self.device, surface.lock_front_buffer()?)?;
             self.scanout.switch(self.device, old, next, frame, safe)
         });
+        if self.egl.context_lost() || self.egl.check_window().is_err() {
+            // The old GL names belong to the lost context.
+            return result.map(|_| ());
+        }
         gpu::Fbo::unbind(gl);
         if let Some(mut buffer) = trial {
             // Direct rendering may not need a retained frame at all. Keep

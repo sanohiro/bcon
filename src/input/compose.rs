@@ -39,7 +39,7 @@ impl Compose {
         if !self.active
             && !matches!(sym, keysyms::KEY_Multi_key |
             keysyms::KEY_dead_grave..=keysyms::KEY_dead_currency |
-            0xfe80..=0xfe8c | 0xfe90..=0xfe93)
+            0xfe80..=0xfe8d | 0xfe90..=0xfe93)
         {
             return None;
         }
@@ -52,7 +52,10 @@ impl Compose {
             return None;
         }
         match state.status() {
-            compose::Status::Nothing => None,
+            compose::Status::Nothing => {
+                self.active = false;
+                None
+            }
             compose::Status::Composing => {
                 self.active = true;
                 Some(String::new())

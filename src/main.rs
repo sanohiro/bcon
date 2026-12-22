@@ -109,9 +109,8 @@ fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
     wait_for_activity_or_exit(fds, deadline, |_| false);
 }
 
-/// Like `wait_for_activity`, but a hangup on a descriptor for which
-/// `child_exited` returns true ends the wait so the pane can be reaped.
-fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_exited: impl Fn(i32) -> bool) {
+/// Only suppress repeated hangups from a PTY whose child is still running.
+fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -132,7 +131,7 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_
         {
             return;
         }
-        if fds.iter().any(|p| p.revents & libc::POLLHUP != 0 && child_exited(p.fd)) {
+        if fds.iter().any(|p| p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && !live_pty(p.fd)) {
             return;
         }
         // A background PTY with no slave can report HUP on every poll. Ignore
@@ -338,7 +337,7 @@ impl CurlyWave {
         let desc = (cell_h - ascent).max(2.0);
         let amplitude = (desc * 0.3).clamp(1.0, 3.0);
         let thickness = (desc * 0.12).clamp(1.0, 1.5);
-        let half = amplitude + thickness * 0.5 + 0.35;
+        let half = amplitude + thickness * 0.5 + 0.5;
         Self { top: cell_h - 2.0 * half, center: cell_h - half, amplitude, thickness,
                wavelength: (cell_w * 1.3).max(6.0) }
     }
@@ -561,43 +560,43 @@ fn draw_box_drawing(
             true
         }
         '┌' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '┐' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '└' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '┘' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '├' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
+            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
             tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
             true
         }
         '┤' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
+            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
             tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
             true
         }
         '┬' => {
             tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
+            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
             true
         }
         '┴' => {
             tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
+            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
             true
         }
         '┼' => {
@@ -1233,6 +1232,8 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     );
     let (r, g, b) = cfg.appearance.selection_rgb();
     term.grid.default_colors.selection_bg = [r, g, b].map(|c| (c * 255.0).round() as u8).into();
+    // A pane can stay idle indefinitely after a live palette change.
+    term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
     term.notifications_enabled = cfg.notifications.enabled;
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
@@ -1574,10 +1575,23 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
         (!is_root || state.uid.is_some() && state.uid == term.logged_in_uid())
             && term.ime_foreground_allowed(owner)
     };
-    let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
-    if checked && !allowed(term) {
-        reset_pane_ime(term, state, search);
-        return (true, false);
+    let mut checked = false;
+    if !state.preedit.is_empty() || state.candidates.is_some() {
+        // Detect password prompts and foreground switches on every tick.
+        // Only idle repaint checks may skip a fresh process enumeration.
+        let group = term.ime_group();
+        if !state.overlay_checked.is_some_and(|(previous, at)|
+            Some(previous) == group && at.elapsed() < Duration::from_millis(100))
+        {
+            if !allowed(term) {
+                reset_pane_ime(term, state, search);
+                return (true, false);
+            }
+            checked = true;
+            state.overlay_checked = group.map(|id| (id, Instant::now()));
+        }
+    } else {
+        state.overlay_checked = None;
     }
     let mut redraw = false;
     let mut wrote = false;
@@ -2238,6 +2252,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             } else {
+                // Opening an unowned DRM device can grant master implicitly.
+                let _ = drm_device.drop_master();
                 info!("VT is not active, deferring DRM master acquisition");
             }
         }
@@ -2473,7 +2489,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Create emoji atlas (resolve font name to path if needed)
         let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
             let p = std::path::Path::new(&cfg.font.emoji);
-            if p.exists() {
+            if p.is_file() {
                 Some((cfg.font.emoji.clone(), 0))
             } else {
                 // Try resolving as font family name via fontconfig
@@ -2488,7 +2504,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         } else {
             None
-        };
+        }.or_else(|| {
+            font::fontconfig::FontFinder::new().ok()?.find_emoji()
+                .map(|m| (m.path.to_string_lossy().into_owned(), m.index))
+        });
         latency::startup_mark("emoji_lookup");
         // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
         let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
@@ -2677,7 +2696,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let candidates = drm::output::candidates(&drm_device, &display_config, None,
                     drm::output::Request::Recover, &profiles, &Default::default());
                 let selected = candidates.into_iter()
-                    .find(|next| output.activate(None, next, true, || {}).is_ok());
+                    .find(|next| output.activate(None, next, true, None, || {}).is_ok());
                 egl_context.check_window()?;
                 display_config = selected.ok_or(error)?;
             }
@@ -2731,12 +2750,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     startup.mark("emoji_atlas");
+    let configure_text = |text: &mut gpu::LcdTextRendererInstanced, cfg: &config::Config| {
+        text.set_subpixel_bgr(subpixel_bgr);
+        text.set_gamma(cfg.font.lcd_gamma);
+        text.set_stem_darkening(cfg.font.lcd_stem_darkening);
+        text.set_contrast(cfg.font.lcd_contrast);
+        text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+    };
     let configure_renderers = |mut r: gpu::Renderers, cfg: &config::Config, rot| {
-        r.text.set_subpixel_bgr(subpixel_bgr);
-        r.text.set_gamma(cfg.font.lcd_gamma);
-        r.text.set_stem_darkening(cfg.font.lcd_stem_darkening);
-        r.text.set_contrast(cfg.font.lcd_contrast);
-        r.text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+        configure_text(&mut r.text, cfg);
         r.text.set_rotation(rot);
         r.ui.set_rotation(rot);
         r.image.set_rotation(rot);
@@ -2861,7 +2883,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     // A modeset can disable the cursor plane. Install it after the commit.
     let create_cursor = |config: &drm::DisplayConfig| {
-        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle);
+        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle, config.rotation);
         if cursor.is_none() {
             warn!("Hardware cursor unavailable, falling back to software cursor");
         }
@@ -2992,9 +3014,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut failed_modes = drm::output::FailedModes::default();
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
-    let config_bg = cfg.appearance.background_rgb();
+    let mut config_bg = cfg.appearance.background_rgb();
     let mut ime_enabled = cfg.terminal.ime;
-    let config_cursor_opacity = cfg.appearance.cursor_opacity;
+    let cursor_opacity = |value: f32| if value.is_finite() { value.clamp(0., 1.) } else { 1. };
 
     let mut resume_detector = session::ResumeDetector::default();
     let mut close_login = false;
@@ -3417,6 +3439,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
                 show_issue(&mut login);
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
+                available_rect.height = (screen_h as f32 - margin_y * 2.0).max(0.);
+                prev_tab_bar_visible = false;
+                if let Some(buffer) = spare_fbo.take() {
+                    if !egl_context.context_lost() { buffer.destroy(gl); }
+                }
+                spare_expiry = None;
+                spare_margins_valid = false;
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
                 confirmed_outputs.clear();
@@ -3619,7 +3648,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mouse_hidden = !pointer_present;
             idle_hidden = false;
             last_pointer_activity = Instant::now();
-            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
+            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation); }
             if pointer_present {
                 let pos = display_config.cursor_position(mouse_x, mouse_y);
                 if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -3692,13 +3721,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
+                    kb.reload(&new_cfg.keyboard, &new_cfg.mouse);
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
-                        pane.terminal.grid.scroll_on_input = new_cfg.terminal.scroll_on_input;
-                        pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
-                        pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
-                        pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
+                        configure_terminal(&mut pane.terminal, &new_cfg, cell_w, cell_h);
+                        pane.terminal.grid.mark_all_dirty();
                     }
                 }
 
@@ -3710,6 +3738,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     warn!("Display profiles changed. Restart bcon to apply.");
                 }
                 profiles.settings.prefer_external = new_cfg.display.prefer_external;
+                configure_text(&mut text_renderer, &new_cfg);
+                config_bg = new_cfg.appearance.background_rgb();
+                previous_background = None;
+                spare_margins_valid = false;
                 cfg = new_cfg;
                 ime_enabled = cfg.terminal.ime;
 
@@ -3740,12 +3772,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             || probe_retry.is_some_and(|when| Instant::now() >= when)
             || output_retry.is_some_and(|when| Instant::now() >= when)
         {
-            let probe = || drm::hotplug::probe(&drm_device, &last_connector_snapshot);
-            if let Ok((mut snapshot, mut unreadable)) = probe().or_else(|_| probe()) {
+            // A change notification already reflects the kernel probe. Keep
+            // explicit requests and recovery retries able to refresh stale modes.
+            let probe = |force| drm::hotplug::probe(&drm_device, &last_connector_snapshot, force);
+            if let Ok((mut snapshot, mut unreadable)) = probe(!hotplug).or_else(|_| probe(true)) {
                 if snapshot.iter().any(|s| s.connected && !s.has_edid()
                     && last_connector_snapshot.iter().any(|old| old.handle == s.handle && old.has_edid()))
                 {
-                    if let Ok(fresh) = probe() { (snapshot, unreadable) = fresh; }
+                    if let Ok(fresh) = probe(true) { (snapshot, unreadable) = fresh; }
                 }
                 verified = true;
                 uncertain = unreadable;
@@ -3889,7 +3923,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             h == next.connector_handle && drm::hotplug::same_timing(&mode, &next.mode)
                                 && rotation == next.rotation && features == safe
                         });
-                    output.activate(old, next, safe, || {
+                    output.activate(old, next, safe, blitter.as_ref(), || {
                         if preview {
                             draw_trial(next, 15);
                         }
@@ -4001,7 +4035,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = !pointer_present;
                     idle_hidden = false;
                     last_pointer_activity = Instant::now();
-                    hw_cursor = drm::HardwareCursor::new(&drm_device,display_config.crtc_handle);
+                    hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation);
                     if pointer_present {
                         let pos = display_config.cursor_position(mouse_x, mouse_y);
                         drm::HardwareCursor::position(&mut hw_cursor, pos, false);
@@ -5723,9 +5757,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         let ime_target = (current_active_pid, term.search_generation());
-        let state = ime_states.entry(ime_target).or_default();
-        if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
-            && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
+        if let Some(state) = cfg.terminal.ime.then(|| ime_states.entry(ime_target).or_default()).filter(|state|
+            state.client.is_none() && pending_ime.is_none()
+            && state.next_attempt.is_none_or(|t| Instant::now() >= t)) {
             let uid = if is_root { term.logged_in_uid() } else { None };
             let retry = state.next_attempt.is_some();
             state.next_attempt = Some(Instant::now() + Duration::from_secs(if is_root && uid.is_none() { 1 } else { 5 }));
@@ -5764,7 +5798,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter_map(|p| p.terminal.logged_in_uid()).collect();
             ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
         }
-        let overlay = ime_states.entry((current_active_pid, tab_mgr.active_terminal().search_generation())).or_default();
+        let empty_overlay = input::ime::PaneIme::default();
+        let overlay = ime_states.get(&(current_active_pid, tab_mgr.active_terminal().search_generation()))
+            .unwrap_or(&empty_overlay);
         let preedit = &overlay.preedit;
         let candidate_state = &overlay.candidates;
 
@@ -5931,8 +5967,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 None => owner.and_then(|id| tab.panes.get(&id))
                     .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default(),
             };
-            let physical_shape = shape.for_cursor_plane(display_config.rotation);
-            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != physical_shape && !cursor.set_shape(physical_shape)) {
+            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
                 hw_cursor = None;
                 needs_redraw = true;
             }
@@ -5963,8 +5998,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             present_retry = None;
             needs_redraw = true;
         }
+        scanout.release_idle_video();
         if scanout.deadline().is_some() {
-            scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+            scanout.dispatch(&drm_device, &display_config, || {
+                #[cfg(all(target_os = "linux", feature = "seatd"))]
+                if let Some(seat) = &seat_session { return seat.borrow().is_active(); }
+                vt_switcher.as_ref().is_none_or(|vt| vt.is_focused())
+            });
             if scanout.deadline().is_none() {
                 needs_redraw |= scanout.recovering();
                 if !display_paused && scanout.normal_route()
@@ -6145,7 +6185,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
                 tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
-                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && pane.terminal.finished()
+                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
                 })
             });
             continue;
@@ -6864,8 +6904,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Keep shaping the complete line for ligatures, but skip trailing
             // spaces in the glyph loop and skip blank lines entirely.
             let Some(source) = grid.display_row(row, term.scroll_offset) else { continue };
+            let source = source.clipped(max_cols);
             let plain = source.ascii();
-            let glyph_cols = plain.map_or(max_cols, |bytes| bytes.trim_ascii_end().len());
+            let glyph_cols = plain.map_or(source.len(), |bytes| bytes.trim_ascii_end().len());
             if glyph_cols == 0 { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
@@ -8967,7 +9008,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
 
                 if should_draw {
-                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((shown_col, false));
+                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or_else(|| {
+                        let col = if grid.cursor.style == terminal::grid::CursorStyle::Block {
+                            grid.block_cursor_col(shown_row, shown_col)
+                        } else {
+                            shown_col
+                        };
+                        (col, false)
+                    });
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
                     let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
@@ -9039,7 +9087,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         cursor_rgb[0],
                         cursor_rgb[1],
                         cursor_rgb[2],
-                        config_cursor_opacity,
+                        cursor_opacity(cfg.appearance.cursor_opacity),
                     ];
 
                     // A block cursor covers both cells of a wide character.
@@ -9078,11 +9126,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
                             // Hidden text stays hidden under the cursor too.
-                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
+                                || (!text_blink_visible && cell.attrs.contains(terminal::grid::CellAttrs::BLINK));
                             let emoji_info = (preedit_caret.is_none() && !hidden
                                 && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
+                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32)
+                                .or_else(|| cell.grapheme.chars().find(|c| font::emoji::is_emoji(*c))
+                                    .and_then(|ch| emoji_atlas.ensure_glyph(ch, cell_h as u32))))
                             .flatten();
                             if let Some(info) = emoji_info {
                                 // Color emoji keep their colors on top of the block.
@@ -9094,6 +9145,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     emoji_size, emoji_size,
                                     info.uv_x, info.uv_y, info.uv_w, info.uv_h,
                                 );
+                                emoji_atlas.upload_if_dirty(gl);
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
                             } else if preedit_caret.is_none() && !hidden {
                                 let neighbor_italic = |col| grid.cell(cursor_row, col).attrs
@@ -9444,6 +9496,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     if !egl_context.context_lost() {
         if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
         if let Some(buffer) = fbo { buffer.destroy(gl); }
+        if let Some(blit) = blitter { blit.destroy(gl); }
         emoji_renderer.destroy(gl);
         image_renderer.destroy(gl);
         ui_renderer.destroy(gl);

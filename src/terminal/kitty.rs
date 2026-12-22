@@ -195,6 +195,7 @@ pub enum KittyDecodeResult {
 /// Kitty command action
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KittyAction {
+    Unsupported,
     /// Transmit only (a=t)
     Transmit,
     /// Transmit and display (a=T, default)
@@ -385,9 +386,11 @@ impl StreamingRgb {
         let complete = bytes.len() / 3 * 3;
         let start = self.written();
         let end = (start + complete / 3 * 4).min(self.limit);
-        // Wait for actual data before trusting dimensions. Reserve at most
-        // 4 MiB ahead so a tiny first chunk cannot pin a huge allocation.
-        if start >= 64 * 1024 && end > self.rgba.capacity() && self.limit <= 4 * 1024 * 1024 {
+        // Wait for actual data before trusting dimensions. Once enough of
+        // a 1080p frame has arrived, avoid growing past the recycle limit.
+        if start >= 64 * 1024 && end > self.rgba.capacity()
+            && self.limit <= 8 * 1024 * 1024 && self.limit - start <= 4 * 1024 * 1024
+        {
             self.rgba.reserve_exact(self.limit - start);
         }
         if end > self.rgba.len() {
@@ -611,7 +614,7 @@ impl KittyDecoder {
                             "f" => KittyAction::Frame,
                             "c" => KittyAction::Compose,
                             "a" => KittyAction::Animation,
-                            _ => KittyAction::TransmitAndDisplay,
+                            _ => KittyAction::Unsupported,
                         };
                     }
                     "f" => {
@@ -763,6 +766,9 @@ impl KittyDecoder {
             return Err("image transfer expired or exceeds memory limit".into());
         }
         let mut params = self.params;
+        if params.action == KittyAction::Unsupported {
+            return Err("EINVAL:unsupported action".into());
+        }
         if params.transmission == KittyTransmission::Unsupported {
             return Err("EINVAL:unsupported transmission medium".into());
         }
@@ -899,9 +905,21 @@ impl KittyDecoder {
 
     /// Direct PNG or zlib data large enough to delay a frame.
     pub fn slow_to_decode(&self) -> bool {
-        self.params.transmission == KittyTransmission::Direct
-            && (self.params.format == KittyFormat::Png || self.params.compression.is_some())
-            && self.payload_buffer.len() >= 256 * 1024
+        if self.params.transmission != KittyTransmission::Direct
+            || (self.params.format != KittyFormat::Png && self.params.compression.is_none())
+        {
+            return false;
+        }
+        if self.payload_buffer.len() >= 256 * 1024 { return true; }
+        // Highly compressible images can be expensive despite a tiny payload.
+        let mut size = (self.params.width, self.params.height);
+        if self.params.format == KittyFormat::Png && self.payload_buffer.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Some(header) = self.payload_buffer.get(16..24) {
+                size = (u32::from_be_bytes(header[..4].try_into().unwrap()),
+                        u32::from_be_bytes(header[4..].try_into().unwrap()));
+            }
+        }
+        u64::from(size.0) * u64::from(size.1) >= 512 * 512
     }
 
     /// Whether an APC starts a command of its own because the client of this
@@ -919,7 +937,8 @@ impl KittyDecoder {
             match key {
                 "a" => (query, transmit) = (value == "q", matches!(value, "t" | "T")),
                 "e" => feature = true,
-                "i" => named = value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.id),
+                "i" => named |= value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.id),
+                "I" => named |= value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.number),
                 "t" => other_medium = matches!(value, "f" | "t" | "s"),
                 _ => {}
             }
@@ -1038,11 +1057,7 @@ fn select_range(len: usize, offset: u32, size: u32) -> Result<std::ops::Range<us
 // and compressed data cannot be validated from the file length alone.
 pub(super) fn decode_payload(params: &KittyParams, mut data: Vec<u8>) -> Result<DecodedImage, String> {
     if params.compression == Some('z') {
-        let limit = if params.format == KittyFormat::Rgba {
-            rgba_size(params.width, params.height)?
-        } else {
-            MAX_IMAGE_DATA_SIZE
-        };
+        let limit = pixel_bytes(params)?.unwrap_or(MAX_IMAGE_DATA_SIZE);
         data = decompress_zlib(&data, limit)?;
     }
     // Do not acknowledge a truncated probe just because the regular video
@@ -1180,6 +1195,10 @@ fn decode_png(mut data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
 
     fix_png_checksums(&mut data);
 
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_pixels(&data);
+    }
+    // Keep accepting other image formats supported by the legacy path.
     let reader = ImageReader::new(Cursor::new(&data))
         .with_guessed_format()
         .map_err(|e| format!("PNG format error: {}", e))?;
@@ -1216,6 +1235,45 @@ fn decode_png(mut data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
     }
 
     Ok((width, height, raw))
+}
+
+/// Decode into one allocation. Narrow 16-bit channels from the front and
+/// expand shorter pixels backwards, so unread source bytes stay intact.
+fn decode_png_pixels(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use image::ImageDecoder;
+    let mut limits = image::io::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_DATA_SIZE as u64);
+    let decoder = image::codecs::png::PngDecoder::with_limits(data, limits)
+        .map_err(|e| format!("PNG decode error: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    let len = rgba_size(width, height)?;
+    let color = decoder.color_type();
+    let channels = color.channel_count() as usize;
+    let bytes = usize::try_from(decoder.total_bytes()).ok()
+        .filter(|&n| n <= MAX_IMAGE_DATA_SIZE).ok_or("PNG exceeds pixel limit")?;
+    let mut pixels = vec![0; bytes.max(len)];
+    decoder.read_image(&mut pixels[..bytes]).map_err(|e| format!("PNG decode error: {e}"))?;
+    if color.bytes_per_pixel() as usize == channels * 2 {
+        for i in 0..bytes / 2 {
+            let sample = u16::from_ne_bytes([pixels[2*i], pixels[2*i+1]]);
+            pixels[i] = ((u32::from(sample) + 128) / 257) as u8;
+        }
+    }
+    if channels < 4 {
+        for i in (0..len / 4).rev() {
+            let offset = channels * i;
+            let c = pixels[offset];
+            let rgba = match channels {
+                1 => [c, c, c, 255],
+                2 => [c, c, c, pixels[offset + 1]],
+                _ => [c, pixels[offset + 1], pixels[offset + 2], 255],
+            };
+            pixels[i*4..i*4+4].copy_from_slice(&rgba);
+        }
+    }
+    pixels.truncate(len);
+    if bytes > len { pixels.shrink_to_fit(); }
+    Ok((width, height, pixels))
 }
 
 /// Only expand complete pixels, leaving any truncated image tail transparent.
@@ -1348,7 +1406,7 @@ fn open_shared_memory(name: &std::ffi::CStr) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
 
     // SAFETY: name is NUL-terminated and the flags never create an object.
-    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK, 0) };
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1571,6 +1629,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_frame_cost_accounts_for_dimensions() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=t,f=24,s=1920,v=1080,o=z;");
+        assert!(decoder.slow_to_decode());
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=t,f=100;");
+        decoder.payload_buffer = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x04\0\0\0\x03\0".to_vec();
+        assert!(decoder.slow_to_decode());
+    }
+
+    #[test]
+    fn in_place_png_conversion_matches_image() {
+        use image::{ColorType::*, ImageEncoder};
+        for color in [L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16] {
+            let mut png = Vec::new();
+            let pixels: Vec<_> = (0..35 * color.bytes_per_pixel() as usize).map(|i| (i * 77) as u8).collect();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(&pixels, 7, 5, color).unwrap();
+            let expected = image::load_from_memory(&png).unwrap().into_rgba8().into_raw();
+            assert_eq!(decode_png(png).unwrap(), (7, 5, expected), "{color:?}");
+        }
+    }
+
+    #[test]
     fn png_crc_repair_keeps_the_input_allocation_and_pixels() {
         use image::ImageEncoder;
         let mut png = Vec::new();
@@ -1783,6 +1864,17 @@ mod tests {
     }
 
     #[test]
+    fn full_hd_stream_stays_within_the_recycle_budget() {
+        let mut rgb = StreamingRgb { rgba: Vec::new(), limit: 1920 * 1080 * 4, consumed: 0 };
+        let mut bytes = Vec::new();
+        while rgb.written() < rgb.limit {
+            bytes.resize(3072, 0);
+            rgb.absorb(&mut bytes);
+        }
+        assert!(rgb.rgba.capacity() <= 8 * 1024 * 1024);
+    }
+
+    #[test]
     fn streamed_video_reserves_only_after_receiving_data() {
         let mut d = KittyDecoder::new();
         assert!(!d.process(b"a=T,f=24,s=640,v=360,m=1;").0);
@@ -1823,16 +1915,24 @@ mod tests {
     }
 
     #[test]
-    fn compressed_rgba_respects_the_declared_layout() {
+    fn reject_unknown_action_before_requesting_an_image() {
+        let mut decoder = KittyDecoder::new();
+        decoder.process(b"a=X,t=t,f=32,s=1,v=1;YWJj");
+        let result = decoder.finish(1, true, Vec::new(), |_, _, _, _| panic!("unexpected read"));
+        assert!(matches!(result, Err(e) if e.starts_with("EINVAL")));
+    }
+
+    #[test]
+    fn compressed_pixels_respect_the_declared_layout() {
         use std::io::Write;
-        for size in [4, 5] {
+        for (format, size) in [(32, 4), (32, 5), (24, 4), (16, 3), (8, 2)] {
             let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
             z.write_all(&vec![0; size]).unwrap();
             let data = b64_encode(&z.finish().unwrap());
             let mut decoder = KittyDecoder::new();
-            decoder.process(format!("a=t,f=32,s=1,v=1,o=z;{data}").as_bytes());
+            decoder.process(format!("a=t,f={format},s=1,v=1,o=z;{data}").as_bytes());
             let result = decoder.finish(1, false, Vec::new(), |_, _, _, _| unreachable!());
-            assert_eq!(result.is_ok(), size == 4);
+            assert_eq!(result.is_ok(), size == format / 8);
         }
     }
 

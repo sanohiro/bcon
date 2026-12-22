@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Output and history
 
+- History lines return to compact storage after checking links, navigating in copy mode, following new output or shrinking a pane.
+- Long selections keep both ends when scrolling through the middle or resizing the pane.
+- Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.
 - Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
 - Widening a pane no longer erases zsh output that had no trailing newline.
 - Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
@@ -34,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Rendering
 
+- The cursor stays inside the pane while waiting for text to wrap. A block cursor covers the entire wide character at the right edge.
+- Translucent highlights blend with images underneath them. Box corners no longer miss their outermost pixel.
+- The hardware mouse pointer turns with the display.
 - Cell backgrounds no longer hide undercurls, and underlines are no longer cut by descenders or kanji.
 - Heavy and double box lines join between cells without gaps. Shade blocks blend with the cell background.
 - The character under a block cursor keeps its shape for box drawing, icons and emoji.
@@ -41,11 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Emoji edges no longer darken, and small emoji are smoother.
 - Night light, ICC and HDR settings of a desktop on another virtual terminal no longer tint bcon.
 - In split panes, the cursor and input method popup no longer jump while an application is halfway through a synchronized update.
-- The cursor and selection use the new colors in tabs opened after a configuration reload.
+- Reloading the configuration updates colors in existing panes and applies new repeat and pointer settings to connected devices.
 - The login banner shows IP addresses for the `\4` and `\6` codes that openSUSE writes.
 
 #### Input
 
+- With `modifyOtherKeys` set to 2, typing shifted letters and punctuation once again sends the printed character.
 - Text committed by the input method arrives in the order it was typed.
 - Japanese input returns after fcitx5 exits, with any number of panes, and works in pipelines such as `history | fzf` whose first process has ended.
 - A Shift held for a local shortcut or the mouse no longer toggles the input method. The `Ctrl+Shift+J` toggle resets at logout.
@@ -54,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Images
 
+- Composing translucent Kitty animation frames no longer turns bright pixels dark. Repeated faint layers now accumulate equally on upload and frame copy.
+- Sixel images keep their declared background even when the raster contains no painted pixels.
 - Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
 - Deleting visible Kitty images keeps those in scrollback.
 

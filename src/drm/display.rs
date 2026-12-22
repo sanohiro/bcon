@@ -311,11 +311,9 @@ impl DrmFramebuffer {
         let raw_handle = bo
             .handle()
             .map_err(|e| anyhow!("Failed to get BO handle: {:?}", e))?;
-        let raw_s32 = unsafe { raw_handle.s32 };
-        if raw_s32 < 0 {
-            return Err(anyhow!("Invalid GBM buffer handle: {}", raw_s32));
-        }
-        let handle = raw_s32 as u32;
+        // SAFETY: GBM exposes DRM GEM handles in the unsigned 32-bit union field.
+        let handle = unsafe { raw_handle.u32_ };
+        anyhow::ensure!(handle != 0, "Invalid GBM buffer handle");
         let width = bo.width().map_err(|e| anyhow!("{:?}", e))?;
         let height = bo.height().map_err(|e| anyhow!("{:?}", e))?;
         let stride = bo.stride().map_err(|e| anyhow!("{:?}", e))?;

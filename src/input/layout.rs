@@ -106,7 +106,8 @@ fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
     // Discard overrides together. A variant for the rejected layout can
     // also invalidate the system layout. Keep kernel input as the last resort.
     log::warn!("Cannot compile configured XKB settings, trying system layout");
-    system_map(&KeyboardInputConfig::default()).ok_or_else(|| {
+    let defaults = KeyboardInputConfig::default();
+    system_map(&defaults).or_else(|| build(&defaults)).ok_or_else(|| {
         anyhow!(
             "Failed to create XKB keymap for layout {:?}",
             cfg.xkb_layout

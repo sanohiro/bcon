@@ -265,6 +265,7 @@ impl Prepared {
             let _ = instance.release_thread();
             return Err(error).context("Failed to release surfaceless EGL context");
         }
+        let _ = instance.release_thread();
         result.map(Some)
     }
 

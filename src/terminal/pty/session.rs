@@ -195,6 +195,20 @@ struct Shell {
     lifetime: UnixStream,
 }
 
+impl Shell {
+    fn reap(mut self) -> Result<()> {
+        let pid = Pid::from_raw(self.child.id() as i32);
+        if reaper()
+            .as_ref()
+            .is_none_or(|tx| tx.send(Reap::Child(pid)).is_err())
+        {
+            let _ = self.child.kill();
+            self.child.wait()?;
+        }
+        Ok(())
+    }
+}
+
 fn request(socket: &UnixStream, shell: &std::path::Path, children: &mut Vec<Shell>) -> Result<bool> {
     let mut byte = [0u8];
     let mut iov = [IoSliceMut::new(&mut byte)];
@@ -321,23 +335,25 @@ pub fn run() -> Result<()> {
             } else if fds[i + 2].revents != 0 {
                 // The master has already sent HUP. Give the shell the same
                 // grace period as a directly spawned shell, under its own UID.
-                let mut closed = children.swap_remove(i);
-                let pid = Pid::from_raw(closed.child.id() as i32);
-                if reaper()
-                    .as_ref()
-                    .is_none_or(|tx| tx.send(Reap::Child(pid)).is_err())
-                {
-                    let _ = closed.child.kill();
-                    closed.child.wait()?;
-                }
+                children.swap_remove(i).reap()?;
             }
         }
-        if fds[0].revents != 0 && !request(&socket, &shell, &mut children)? {
-            break;
+        if fds[0].revents != 0 {
+            let result = request(&socket, &shell, &mut children);
+            if matches!(result, Ok(true)) {
+                continue;
+            }
+            // Losing the control socket can precede the individual PTY
+            // closures. Give every remaining shell the same grace period.
+            for shell in children {
+                let pid = Pid::from_raw(shell.child.id() as i32);
+                let _ = nix::sys::signal::kill(pid, Signal::SIGHUP);
+                shell.reap()?;
+            }
+            finish_reaping();
+            return result.map(|_| ());
         }
     }
-    finish_reaping();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -388,9 +404,11 @@ mod tests {
             lifetime: second,
         };
         assert!(left.alive() && right.alive());
-        drop(a);
+        // A concurrent fork can hold a copy until exec. Explicit shutdown
+        // signals the peer even while another test is spawning a process.
+        a.shutdown(std::net::Shutdown::Both)?;
         assert!(!left.alive() && right.alive());
-        drop(b);
+        b.shutdown(std::net::Shutdown::Both)?;
         assert!(!right.alive());
         Ok(())
     }

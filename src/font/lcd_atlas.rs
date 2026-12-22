@@ -453,14 +453,13 @@ impl LcdGlyphAtlas {
                 super::braille::rasterize(
                     ch as u8, self.cell_width as u32, self.cell_height as u32, self.ascent, self.lcd_mode,
                 )
-            } else if let Some(g) = self.rasterize_from_static_fonts(ch) {
+            } else if let Some(g) = self.rasterize_from_static_fonts(ch)
+                .or_else(|| self.rasterize_from_fallbacks(ch))
+                .or_else(|| self.load_fontconfig_fallback(ch))
+            {
                 if is_box_glyph(ch) {
                     fill_box_cell(g, self.cell_width as i32, self.cell_height as i32, self.ascent)
                 } else { g }
-            } else if let Some(g) = self.rasterize_from_fallbacks(ch) {
-                g
-            } else if let Some(g) = self.load_fontconfig_fallback(ch) {
-                g
             } else {
                 // All fallbacks exhausted - use tofu
                 if ch != TOFU {
@@ -484,13 +483,18 @@ impl LcdGlyphAtlas {
         if let Some(&info) = self.fitted_icons.get(&ch) {
             return info;
         }
+        let result = self.fit_icon(ch);
+        if !self.full { self.fitted_icons.insert(ch, result); }
+        result
+    }
+
+    fn fit_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         self.ensure_glyph(ch);
         let original = *self.get_glyph(ch)?;
         // Leave normal mono icons and their filter padding alone.
         if original.width as f32 <= self.cell_width + 1.0
             || original.bearing_x + original.width as f32 <= self.cell_width + 2.0
         {
-            self.fitted_icons.insert(ch, None);
             return None;
         }
         if self.full { return None; }
@@ -509,9 +513,7 @@ impl LcdGlyphAtlas {
         let delta = (glyph.height as f32 - original.height as f32) / 2.0;
         glyph.bearing_y = (original.bearing_y + delta).round() as i32;
         glyph.advance = self.cell_width;
-        let info = self.pack_glyph(&glyph, "narrow icon")?;
-        self.fitted_icons.insert(ch, Some(info));
-        Some(info)
+        self.pack_glyph(&glyph, "narrow icon")
     }
 
     fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
@@ -955,6 +957,7 @@ impl LcdGlyphAtlas {
         if run.is_empty() || run.glyph_infos().iter().any(|g| g.glyph_id == 0) {
             return None;
         }
+        if face.units_per_em() == 0 { return None; }
         let scale = self.font_size as f32 / face.units_per_em() as f32;
         let mut x = 0.;
         let mut y = 0.;

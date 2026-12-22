@@ -333,7 +333,7 @@ impl AlternateKeys {
             // JIS Ro and Yen, ABNT and others have no US position.
             _ => None,
         }.map(u32::from);
-        let key = xkb::Keycode::new(code + 8);
+        let key = xkb::Keycode::new(code.checked_add(8)?);
         let group = mods.state.key_get_layout(key);
         let symbol = |level| {
             let [sym] = mods.keymap.key_get_syms_by_level(key, group, level) else { return None };
@@ -370,7 +370,7 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 /// computed at the initial press.
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     let pressed = event.chord();
-    let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
+    let xkb_keycode = xkb::Keycode::new(event.keycode.saturating_add(8));
     let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
     event.keypad = kitty_keypad(raw).map(|_| raw);
     event.keysym = normalize_keypad_navigation(raw);
@@ -591,6 +591,7 @@ pub struct EvdevKeyboard {
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
+    pointing_devices: Vec<LibinputDevice>,
     /// Display rotation in clockwise degrees (0/90/180/270).
     /// `mouse_x`/`mouse_y` are kept in *physical* framebuffer coordinates
     /// (libinput delivers events that way), and are transformed to *logical*
@@ -686,6 +687,7 @@ impl EvdevKeyboard {
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             mouse_config: mouse_config.clone(),
+            pointing_devices: Vec::new(),
             stream: 0,
             source: None,
             last_wheel_us: None,
@@ -701,8 +703,11 @@ impl EvdevKeyboard {
     }
 
     pub fn resize_display(&mut self, w: u32, h: u32, speed: f64) -> (f64, f64) {
-        self.mouse_x = (self.mouse_x * w as f64 / self.screen_width).clamp(0., (w - 1) as f64);
-        self.mouse_y = (self.mouse_y * h as f64 / self.screen_height).clamp(0., (h - 1) as f64);
+        let (w, h) = (w.max(1), h.max(1));
+        let speed = if speed.is_finite() { speed } else { 1. };
+        (self.mouse_x, self.mouse_y) = panel_position(
+            self.mouse_x * w as f64 / self.screen_width.max(1.),
+            self.mouse_y * h as f64 / self.screen_height.max(1.), w as f64, h as f64);
         self.screen_width = w as f64;
         self.screen_height = h as f64;
         self.mouse_speed = if (speed - 1.).abs() <= f64::EPSILON {
@@ -716,6 +721,17 @@ impl EvdevKeyboard {
             speed.max(0.1)
         };
         self.logical_mouse()
+    }
+
+    pub fn reload(&mut self, keyboard: &KeyboardInputConfig, mouse: &MouseConfig) {
+        if self.repeat_delay_ms != keyboard.repeat_delay || self.repeat_rate_ms != keyboard.repeat_rate {
+            self.cancel_repeat();
+            self.repeat_delay_ms = keyboard.repeat_delay;
+            self.repeat_rate_ms = keyboard.repeat_rate;
+        }
+        self.mouse_config = mouse.clone();
+        self.resize_display(self.screen_width as u32, self.screen_height as u32, mouse.speed);
+        for device in &mut self.pointing_devices { configure_touchpad(device, mouse); }
     }
 
     pub fn has_pointer(&self) -> bool {
@@ -773,7 +789,7 @@ impl EvdevKeyboard {
                 if let input::event::KeyboardEvent::Key(key_event) = kb_event {
                     let evdev_code = key_event.key();
                     // evdev keycode -> xkb keycode (evdev + 8)
-                    let xkb_keycode = xkb::Keycode::new(evdev_code + 8);
+                    let xkb_keycode = xkb::Keycode::new(evdev_code.saturating_add(8));
                     let key_state = key_event.key_state();
 
                     // Get keysym and UTF-8 (before state update)
@@ -830,7 +846,7 @@ impl EvdevKeyboard {
                 Event::Keyboard(kb_event) => {
                     if let input::event::KeyboardEvent::Key(key_event) = kb_event {
                         let evdev_code = key_event.key();
-                        let xkb_keycode = xkb::Keycode::new(evdev_code + 8);
+                        let xkb_keycode = xkb::Keycode::new(evdev_code.saturating_add(8));
                         let key_state = key_event.key_state();
 
                         // Only the first press and final release on this seat
@@ -894,9 +910,8 @@ impl EvdevKeyboard {
                         if key_state == KeyState::Pressed {
                             if self.repeat_rate_ms != 0 && self.mods.keymap.key_repeats(xkb_keycode) {
                                 let now = Instant::now();
-                                let first_repeat =
-                                    now + Duration::from_millis(self.repeat_delay_ms);
-                                self.repeating = Some((first_repeat, raw_event.clone()));
+                                self.repeating = now.checked_add(Duration::from_millis(self.repeat_delay_ms))
+                                    .map(|first| (first, raw_event.clone()));
                             }
                         } else if self.repeating.as_ref().is_some_and(|(_, e)| e.keycode == evdev_code) {
                             self.repeating = None;
@@ -1043,6 +1058,7 @@ impl EvdevKeyboard {
                         debug!("Input device added: {:?}", device.name());
                         if device.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers += 1;
+                            self.pointing_devices.push(device.clone());
                         }
                         if device.has_capability(input::DeviceCapability::Keyboard)
                             && device.keyboard_has_key(88) == Ok(true) {
@@ -1063,6 +1079,7 @@ impl EvdevKeyboard {
                         let removed = ev.device();
                         if removed.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers = self.pointers.saturating_sub(1);
+                            self.pointing_devices.retain(|device| device != &removed);
                         }
                         // Some backends emit a normal gesture end immediately
                         // before removal, even with fingers still down.
@@ -1129,7 +1146,11 @@ impl EvdevKeyboard {
                 let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
                 // Update next repeat time
                 let late = now.duration_since(*next_repeat).as_nanos() % repeat_interval.as_nanos();
-                *next_repeat = now + repeat_interval - Duration::from_nanos(late as u64);
+                if let Some(next) = now.checked_add(repeat_interval - Duration::from_nanos(late as u64)) {
+                    *next_repeat = next;
+                } else {
+                    self.repeating = None;
+                }
             }
         }
 
@@ -1168,7 +1189,10 @@ impl EvdevKeyboard {
         self.confirm_keyboards = 0;
         info!("Suspending libinput");
         self.keyboards.clear();
+        self.pointing_devices.clear();
         self.input.suspend();
+        // Discard synthesized releases and removals before accepting a new seat.
+        self.input.by_ref().for_each(drop);
         self.reset_transient_input();
     }
 
@@ -1233,7 +1257,8 @@ impl EvdevKeyboard {
 // Store a bounded position even for absolute devices. Otherwise the next
 // relative motion must cross the off-screen distance before the cursor moves.
 fn panel_position(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
-    (x.clamp(0., (width - 1.).max(0.)), y.clamp(0., (height - 1.).max(0.)))
+    let bound = |v: f64, size: f64| if v.is_nan() { 0. } else { v.clamp(0., (size - 1.).max(0.)) };
+    (bound(x, width), bound(y, height))
 }
 
 pub(crate) fn physical_to_logical_point(
@@ -1263,6 +1288,11 @@ fn logical_to_physical_delta(dx: f64, dy: f64, rotation: u32) -> (f64, f64) {
         270 => (dy, -dx),
         _ => (dx, dy),
     }
+}
+
+#[test]
+fn bad_pointer_samples_cannot_poison_later_motion() {
+    assert_eq!(panel_position(f64::NAN, f64::INFINITY, 0., 100.), (0., 99.));
 }
 
 #[test]
@@ -1627,7 +1657,7 @@ pub fn keysym_to_bytes_with_mods(
         // Level one leaves chords with a standard control code alone.
         let control = utf8.starts_with(|c: char| c.is_control())
             || char::from_u32(code).is_some_and(|c| ctrl_byte(c).is_some() || matches!(c, '3'..='8'));
-        if (config.modify_other_keys >= 2 && (code >= 32 || special))
+        if (config.modify_other_keys >= 2 && (special || code == 32 || (code > 32 && (ctrl || alt))))
             || (raw == keysyms::KEY_Return && (ctrl || shift)) || (raw == keysyms::KEY_Tab && ctrl)
             || (ctrl && code >= 32 && raw < 0x100 && ((shift && code != 32) || !control))
         {
@@ -2720,6 +2750,16 @@ mod layout_encoding_tests {
             ("M-a", chord("us", &[A], 30, d), "\x1ba"),
             ("C-S-TAB", chord("us", &[C, S], 15, d), "\x1b[Z"),
             ("AltGr-e", chord("de", &[KEY_RIGHTALT], 18, d), "€"),
+        ]);
+    }
+
+    #[test]
+    fn modify_other_keys_keeps_shifted_text() {
+        let cfg = KeyboardConfig { modify_other_keys: 2, ..Default::default() };
+        check(&[
+            ("capital", chord("us", &[S], 30, cfg), "A"),
+            ("colon", chord("us", &[S], 39, cfg), ":"),
+            ("space", chord("us", &[S], 57, cfg), "\x1b[27;2;32~"),
         ]);
     }
 

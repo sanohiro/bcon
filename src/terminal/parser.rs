@@ -927,6 +927,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// DCS sequence end
     fn unhook(&mut self) {
+        self.grid.vt_ground = true;
         if let Some(handler) = self.dcs_handler.take() {
             match handler {
                 DcsHandler::XtGetTcap(buffer) => {

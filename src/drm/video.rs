@@ -50,7 +50,7 @@ impl Video {
             (config.width, config.height)
         };
         ensure!(
-            u64::from(w) * u64::from(h) <= 4096 * 2160,
+            w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 4096 * 2160,
             "image plane exceeds cache limit"
         );
         let bo = Allocation {
@@ -66,7 +66,7 @@ impl Video {
         let dma =
             device.buffer_to_prime_fd(buffer.handle(), (libc::O_CLOEXEC | libc::O_RDWR) as u32)?;
         let file = std::fs::File::from(dma);
-        let len = stride * h as usize;
+        let len = stride.checked_mul(h as usize).ok_or_else(|| anyhow::anyhow!("invalid DMA-BUF size"))?;
         ensure!(file.metadata()?.len() >= len as u64, "short DMA-BUF");
         // SAFETY: the exclusively owned BO is linear, fixed size and cannot
         // be resized by a terminal client. Writes happen only off scanout.
@@ -90,6 +90,11 @@ impl Video {
         } else {
             (r.x, r.y)
         };
+        let cols = self.stride / 4;
+        let rows = self.pixels.len() / self.stride;
+        ensure!(x as usize <= cols && y as usize <= rows
+            && r.width as usize <= cols - x as usize && r.height as usize <= rows - y as usize,
+            "image outside DMA-BUF");
         let start = y as usize * self.stride + x as usize * 4;
         let bytes = r.width as usize * 4;
         ensure!(
@@ -113,7 +118,12 @@ impl Video {
         if fresh {
             // Direct scanout is limited to a black canvas. Clear the
             // letterbox area once, including potentially uninitialized pitch.
-            self.pixels.fill(0);
+            self.pixels[..start].fill(0);
+            for row in 0..r.height as usize - 1 {
+                let left = start + row * self.stride;
+                self.pixels[left + bytes..left + self.stride].fill(0);
+            }
+            self.pixels[start + (r.height as usize - 1) * self.stride + bytes..].fill(0);
         }
         let opaque = crate::latency::video(crate::latency::VideoStage::Upload, || {
             rects.all(|[left, top, width, height]| {

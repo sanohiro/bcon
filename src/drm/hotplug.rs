@@ -121,12 +121,12 @@ impl ConnectorSnapshot {
 
 /// Take a snapshot of all connector states
 pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<ConnectorSnapshot>> {
-    Ok(probe(device, &[])?.0)
+    Ok(probe(device, &[], true)?.0)
 }
 
 // Preserve the last observation on read errors, but exclude those ports from
 // modesets until a fresh probe confirms their identity and modes.
-pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
+pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot], force: bool)
     -> Result<(Vec<ConnectorSnapshot>, Vec<connector::Handle>)>
 {
     let resources = device
@@ -134,7 +134,7 @@ pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
         .context("Failed to get DRM resources")?;
 
     Ok(collect_probe(resources.connectors(), previous, |handle| {
-        let info = device.get_connector(handle, true).ok()?;
+        let info = device.get_connector(handle, force).ok()?;
         if info.state() == connector::State::Unknown { return None; }
         let mut snapshot = ConnectorSnapshot::from_info(handle, &info);
         if snapshot.connected {

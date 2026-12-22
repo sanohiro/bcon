@@ -109,8 +109,8 @@ impl Tab {
             self.focus(new_focus);
         }
 
-        // Clear zoom if the zoomed pane was closed
-        if self.zoomed_pane == Some(closing) {
+        // A hidden pane may exit while the survivor is zoomed.
+        if self.zoomed_pane == Some(closing) || self.panes.len() == 1 {
             self.zoomed_pane = None;
         }
 
@@ -894,6 +894,17 @@ mod navigation_tests {
         assert!(!tab.resize_divider(drag, area, 20., 16.));
         assert!(tab.toggle_zoom());
         assert!(tab.grab_divider(tab.layout.dividers[0].x, 100., 20., 16.).is_none());
+    }
+
+    #[test]
+    fn closing_the_hidden_pane_clears_zoom() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.toggle_zoom();
+        assert_eq!(tab.zoomed_pane, Some(PaneId(1)));
+        tab.close_pane(PaneId(0), area).unwrap();
+        assert_eq!(tab.zoomed_pane, None);
     }
 
     #[test]

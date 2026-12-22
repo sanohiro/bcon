@@ -30,7 +30,7 @@ uniform sampler2D u_atlas;
 out vec2 v_uv;
 flat out vec4 v_fg_linear;
 flat out vec3 v_bg_linear;
-out float v_lcd_disable;
+flat out float v_lcd_disable;
 
 float srgb_to_linear_channel(float c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
@@ -69,7 +69,7 @@ precision highp float;
 in vec2 v_uv;
 flat in vec4 v_fg_linear;
 flat in vec3 v_bg_linear;
-in float v_lcd_disable;
+flat in float v_lcd_disable;
 
 uniform sampler2D u_atlas;
 uniform float u_gamma;
@@ -93,10 +93,17 @@ vec3 linear_to_srgb(vec3 linear) {
 }
 
 void main() {
+    // A translucent rectangle is composited against the framebuffer.
+    if (v_lcd_disable < 0.0) {
+        frag_color = vec4(linear_to_srgb(v_fg_linear.rgb), v_fg_linear.a);
+        return;
+    }
 #ifdef GRAYSCALE
     // R8 has one coverage value. No channel reordering or fringe mixing.
-    float gray = pow(texture(u_atlas, v_uv).r, u_gamma);
-    if (u_contrast != 1.0) {
+    float gray = texture(u_atlas, v_uv).r;
+    if (gray == 0.0) discard;
+    gray = pow(gray, u_gamma);
+    if (u_contrast != 1.0 && gray < 1.0) {
         gray = clamp((gray - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     }
     if (u_stem_darkening > 0.0) {
@@ -106,6 +113,7 @@ void main() {
     vec3 coverage = vec3(gray);
 #else
     vec3 coverage = texture(u_atlas, v_uv).rgb;
+    if (all(equal(coverage, vec3(0.0)))) discard;
 
     if (u_subpixel_bgr == 1) {
         coverage = coverage.bgr;
@@ -118,7 +126,7 @@ void main() {
 
     coverage = pow(coverage, vec3(u_gamma));
 
-    if (u_contrast != 1.0) {
+    if (u_contrast != 1.0 && any(lessThan(coverage, vec3(1.0)))) {
         coverage = clamp((coverage - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     }
 
@@ -296,6 +304,9 @@ struct Instance {
 }
 const _: () = assert!(std::mem::size_of::<Instance>() == 56);
 
+// SAFETY: repr(C) and the size check above account for all 56 bytes of numeric fields.
+unsafe impl super::GpuBytes for Instance {}
+
 type InstanceBuffer = (glow::VertexArray, glow::Buffer);
 
 // Uniforms belong to the linked program, including across context handoff.
@@ -314,6 +325,7 @@ pub struct LcdTextRendererInstanced {
     buffers: Vec<InstanceBuffer>,
     next_buffer: Cell<usize>,
     instances: Vec<Instance>,
+    has_translucent_rect: bool,
     background_pixels: Vec<[u8; 4]>,
     background_copy: Option<(glow::Texture, glow::Framebuffer)>,
     copy_disabled: bool,
@@ -351,6 +363,7 @@ impl LcdTextRendererInstanced {
             buffers,
             next_buffer: Cell::new(0),
             instances: Vec::new(),
+            has_translucent_rect: false,
             background_pixels: Vec::new(),
             background_copy: None,
             // Only llvmpipe showed a consistent win over instancing.
@@ -419,7 +432,7 @@ impl LcdTextRendererInstanced {
     }
 
     pub fn set_gamma(&mut self, gamma: f32) {
-        self.gamma = gamma;
+        self.gamma = if gamma.is_finite() && gamma > 0. { gamma } else { 1. };
     }
 
     pub fn set_stem_darkening(&mut self, strength: f32) {
@@ -427,7 +440,7 @@ impl LcdTextRendererInstanced {
     }
 
     pub fn set_contrast(&mut self, contrast: f32) {
-        self.contrast = contrast;
+        self.contrast = if contrast.is_finite() { contrast } else { 1. };
     }
 
     pub fn set_fringe_reduction(&mut self, reduction: f32) {
@@ -436,6 +449,7 @@ impl LcdTextRendererInstanced {
 
     pub fn begin(&mut self) {
         self.instances.clear();
+        self.has_translucent_rect = false;
     }
 
     /// Whether anything added since `start` lies outside these pixel rows.
@@ -778,7 +792,14 @@ impl LcdTextRendererInstanced {
         color: [f32; 4],
         atlas: &LcdGlyphAtlas,
     ) {
+        if color[3] <= 0. { return; }
         self.push_rect_with_bg(x, y, w, h, color, self.default_bg, atlas);
+        if color[3] < 1. {
+            // Explicit push_rect_with_bg calls use analytic coverage over
+            // a known background and must stay on the normal LCD path.
+            self.has_translucent_rect = true;
+            self.instances.last_mut().unwrap().lcd_disable = -1.;
+        }
     }
 
     /// Add rectangle with specific background
@@ -967,15 +988,28 @@ impl LcdTextRendererInstanced {
                 self.uniforms.set(Some(uniforms));
             }
 
-            for batch in self.instances.chunks(MAX_TEXT_QUADS) {
-                let slot = self.next_buffer.get();
-                let (vao, vbo) = self.buffers[slot];
-                self.next_buffer.set((slot + 1) % self.buffers.len());
-                gl.bind_vertex_array(Some(vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-                // Fresh storage each upload: the previous draw may still read the old one.
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
+            let draw = |instances: &[Instance]| {
+                for batch in instances.chunks(MAX_TEXT_QUADS) {
+                    let slot = self.next_buffer.get();
+                    let (vao, vbo) = self.buffers[slot];
+                    self.next_buffer.set((slot + 1) % self.buffers.len());
+                    gl.bind_vertex_array(Some(vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                    // Fresh storage each upload: the previous draw may still read the old one.
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
+                    gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
+                }
+            };
+            if self.has_translucent_rect {
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                for run in self.instances.chunk_by(|a, b| (a.lcd_disable < 0.) == (b.lcd_disable < 0.)) {
+                    if run[0].lcd_disable < 0. { gl.enable(glow::BLEND); }
+                    else { gl.disable(glow::BLEND); }
+                    draw(run);
+                }
+            } else {
+                draw(&self.instances);
             }
 
             gl.bind_vertex_array(None);

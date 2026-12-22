@@ -390,6 +390,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         Path(case + ".ready").touch()
         while not Path("move-cursor").exists():
             time.sleep(.05)
+        cols = os.get_terminal_size().columns
+        Path("wide-columns").write_text(str(cols))
+        display(f"\033[1;{cols-1}H本")
+        while not Path("leave-margin").exists():
+            time.sleep(.05)
         display("\033[1;9H")
         input()
         # Keep the steady block for later captures. DECSCUSR 0 would
