@@ -1779,10 +1779,7 @@ impl Terminal {
 
         drop(performer);
 
-        if !self.pty_response.is_empty() {
-            log::trace!("PTY response: {} bytes", self.pty_response.len());
-            self.write_response(&self.pty_response);
-        }
+        self.flush_pty_response();
 
         next
     }
@@ -2121,10 +2118,7 @@ impl Terminal {
         );
         advance_vte(&mut self.vt_parser, &mut performer, byte);
 
-        if !self.pty_response.is_empty() {
-            log::trace!("PTY response: {} bytes", self.pty_response.len());
-            self.write_response(&self.pty_response);
-        }
+        self.flush_pty_response();
     }
 
     fn finish_string(&mut self, command: StringCommand, bell: bool) {
@@ -2155,7 +2149,7 @@ impl Terminal {
             StringCommand::Tabs => self.grid.restore_tab_stops(&self.apc_buffer),
             StringCommand::Sync(enable) => self.grid.set_synchronized_update(enable),
         }
-        if !self.pty_response.is_empty() { self.write_response(&self.pty_response); }
+        self.flush_pty_response();
         self.clear_control_buffer();
     }
 
@@ -3180,6 +3174,13 @@ impl Terminal {
                 self.write_response(self.grid.visibility_report());
             }
         }
+    }
+
+    fn flush_pty_response(&mut self) {
+        if self.pty_response.is_empty() { return; }
+        log::trace!("PTY response: {} bytes", self.pty_response.len());
+        self.write_response(&self.pty_response);
+        if self.pty_response.capacity() > 4096 { self.pty_response = Vec::new(); }
     }
 
     /// Write terminal response to PTY (DSR, device attributes, etc.)
@@ -4815,6 +4816,7 @@ impl Terminal {
         // The expanded banner can end mid-command at its byte limit.
         // Never let an unfinished control string consume the login prompt.
         self.vt_parser = vte::Parser::new();
+        self.grid.vt_ground = true;
         self.dcs_handler = None;
         self.process_output(b"\r\n");
     }
@@ -7571,8 +7573,8 @@ mod review_regression_tests {
         for tail in ["\x1b]0;ti", "\x1bPq#1", "\x1b[3"] {
             let mut t = term(20, 4, b"");
             t.show_issue(&format!("Welcome{tail}"));
-            feed(&mut t, b"host login: ");
-            assert!(row_text(&t, 1).starts_with("host login: "), "{tail:?}");
+            feed(&mut t, b"\xffhost login: ");
+            assert!(row_text(&t, 1).starts_with("�host login: "), "{tail:?}");
             assert!(t.dcs_handler.is_none());
         }
     }

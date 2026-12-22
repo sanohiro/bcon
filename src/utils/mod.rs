@@ -40,8 +40,6 @@ pub fn unblock_vt_signals() -> std::io::Result<()> {
 pub fn isolate_child_fds(cmd: &mut std::process::Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
 
-    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    anyhow::ensure!(max_fd > 0, "cannot determine descriptor limit");
     unsafe {
         cmd.pre_exec(move || {
             if libc::syscall(
@@ -51,17 +49,30 @@ pub fn isolate_child_fds(cmd: &mut std::process::Command) -> anyhow::Result<()> 
                 libc::CLOSE_RANGE_CLOEXEC,
             ) < 0
             {
-                for fd in 3..max_fd as i32 {
-                    if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                        let error = std::io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::EBADF) {
-                            return Err(error);
-                        }
-                    }
-                }
+                mark_child_fds_cloexec()?;
             }
             Ok(())
         });
+    }
+    Ok(())
+}
+
+// Old kernels lack close_range. Enumerate the actual descriptors, including
+// ones above a lowered soft limit. No heap allocation or libc directory locks
+// are permitted in this child between fork and exec.
+fn mark_child_fds_cloexec() -> std::io::Result<()> {
+    use rustix::fs::{open, Mode, OFlags, RawDir};
+    let directory = open(c"/proc/self/fd", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+    let mut entries = RawDir::new(directory, &mut buf);
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else { continue };
+        let Ok(fd) = name.parse::<i32>() else { continue };
+        // SAFETY: F_SETFD takes an integer flag. Leave the exec error pipe open.
+        if fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -87,6 +98,16 @@ mod tests {
         }
         isolate_child_fds(&mut cmd).unwrap();
         assert!(cmd.status().unwrap().success());
+
+        let mut fallback = Command::new("/bin/sh");
+        fallback.args(["-c", "test ! -e /proc/self/fd/42"]);
+        unsafe {
+            fallback.pre_exec(|| {
+                if libc::dup2(1, 42) < 0 { return Err(std::io::Error::last_os_error()); }
+                mark_child_fds_cloexec()
+            });
+        }
+        assert!(fallback.status().unwrap().success());
 
         let mut missing = Command::new("/dev/null/no-such-command");
         isolate_child_fds(&mut missing).unwrap();

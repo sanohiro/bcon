@@ -109,9 +109,8 @@ fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
     wait_for_activity_or_exit(fds, deadline, |_| false);
 }
 
-/// Like `wait_for_activity`, but a hangup on a descriptor for which
-/// `child_exited` returns true ends the wait so the pane can be reaped.
-fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_exited: impl Fn(i32) -> bool) {
+/// Only suppress repeated hangups from a PTY whose child is still running.
+fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -132,7 +131,7 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_
         {
             return;
         }
-        if fds.iter().any(|p| p.revents & libc::POLLHUP != 0 && child_exited(p.fd)) {
+        if fds.iter().any(|p| p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && !live_pty(p.fd)) {
             return;
         }
         // A background PTY with no slave can report HUP on every poll. Ignore
@@ -6145,7 +6144,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
                 tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
-                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && pane.terminal.finished()
+                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
                 })
             });
             continue;
