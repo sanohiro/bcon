@@ -2639,6 +2639,8 @@ impl Terminal {
             return Err("ENOENT:image not found");
         };
         let (width, height) = (image.width, image.height);
+        // The next image in this batch must not evict this one.
+        self.images.placed.insert(id);
         if spec.unicode_placement {
             // Spec: a virtual placement cannot also be relative.
             if spec.parent_id != 0 {
@@ -2874,8 +2876,6 @@ impl Terminal {
                         // A client can still place a named image again.
                         Ok(superseded) => {
                             self.grid.output_changed = true;
-                            // The next image in this batch must not evict this one.
-                            self.images.placed.insert(img_id);
                             for old_id in superseded {
                                 if !self.images.unnamed.contains(&old_id) { continue; }
                                 if let Some(old) = self.images.remove(old_id) {
@@ -3219,18 +3219,26 @@ impl Terminal {
     /// repeated shortcuts at either end of the scrollback.
     fn set_scroll_offset(&mut self, offset: usize) -> bool {
         if offset == self.scroll_offset { return false; }
-        let old = self.scroll_offset;
+        let old_top = copy_view_top(&self.grid, self.scroll_offset);
         self.move_view(offset);
-        self.drag_anchor = None;
-        // Selections use display rows. Keep them on their text.
+        // Selections use display rows. Keep them on their text, with one end
+        // anchored in history while the other is still visible.
         if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
             self.selection = cm.get_selection(&self.grid, offset);
-        } else {
-            let rows = self.grid.rows();
-            let shift = |row: usize| (row + offset).checked_sub(old).filter(|&row| row < rows);
-            self.selection = self.selection.and_then(|s| Some(Selection {
-                anchor_row: shift(s.anchor_row)?, end_row: shift(s.end_row)?, ..s
-            }));
+            self.drag_anchor = None;
+        } else if let Some(s) = self.selection.take() {
+            let anchor = self.drag_anchor.take().unwrap_or((old_top + s.anchor_row as u64, s.anchor_col));
+            let end = (old_top + s.end_row as u64, s.end_col);
+            let top = copy_view_top(&self.grid, offset);
+            let view = top..top + self.grid.rows() as u64;
+            let ends = if view.contains(&end.0) { Some((anchor, end)) }
+                else { view.contains(&anchor.0).then_some((end, anchor)) };
+            if let Some((anchor, end)) = ends {
+                let mut drag = CopyModeState::new((end.0 - top) as usize, end.1);
+                (drag.selecting, drag.anchor_row, drag.anchor_col) = (true, anchor.0, anchor.1);
+                self.project_drag(&drag);
+                if view.contains(&anchor.0) { self.drag_anchor = None; }
+            }
         }
         true
     }
@@ -4187,7 +4195,7 @@ impl Terminal {
             work.line.clear();
             work.columns.clear();
             work.rows.clear();
-            let keep = s.matches.partition_point(|&(r, ..)| r < work.next);
+            let keep = s.matches.partition_point(|&(_, _, last, _)| last < work.next);
             s.matches.truncate(keep);
             return;
         }
@@ -4417,14 +4425,13 @@ impl Terminal {
         // Calculate scroll_offset to display match_row
         if match_row < scrollback_len {
             // In scrollback
-            self.move_view(scrollback_len - match_row);
+            self.set_scroll_offset(scrollback_len - match_row);
+            self.grid.mark_all_dirty();
         } else {
             // In grid
             let grid_row = match_row - scrollback_len;
             if grid_row < grid_rows {
-                if self.scroll_offset != 0 {
-                    self.move_view(0); // Visible in live view
-                }
+                self.set_scroll_offset(0); // Visible in live view
             }
         }
     }
@@ -9873,5 +9880,73 @@ mod view_model_tests {
                 assert_eq!(t.grid.test_history(), before);
             }
         }
+    }
+
+    /// a=t then a=p is as common as a=T.
+    #[test]
+    fn transmit_then_put_batch_evicts_the_oldest() {
+        let mut t = Terminal::new(40, 10).unwrap();
+        t.set_cell_size(8, 16);
+        for id in 1..=MAX_IMAGE_COUNT {
+            feed(&mut t, format!("\x1b_Ga=T,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\\r\n").as_bytes());
+        }
+        let batch: String = (1001..1004)
+            .map(|id| format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i={id},q=2\x1b\\\r\n")).collect();
+        feed(&mut t, batch.as_bytes());
+        let kept: Vec<u32> = (1001..1004).filter(|&id| t.images.contains(id) && t.grid.references_image(id)).collect();
+        assert_eq!(kept, [1001, 1002, 1003]);
+    }
+
+    /// A match across a soft wrap that breaks while the scan is still running.
+    #[test]
+    fn running_search_drops_a_match_that_lost_its_second_row() {
+        let mut t = Terminal::with_scrollback(4, 3, 20, "xterm").unwrap();
+        feed(&mut t, b"abcdefghijklmnop");
+        t.start_search();
+        t.append_search_text("de");
+        t.begin_search(SearchAction::Submit);
+        t.scan_search(None);
+        // Pretend the 2 ms slice ended just before the last row.
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 1);
+        let rows = t.grid.scrollback_len() + t.grid.rows();
+        t.search.as_mut().unwrap().work = Some(Box::new(SearchWork { next: rows - 1, ..Default::default() }));
+        feed(&mut t, b"\x1b[H\x1b[JZZZZ");
+        t.scan_search(None);
+        let s = t.search.as_ref().unwrap();
+        assert_eq!(s.matches.len(), 0, "stale match kept");
+    }
+
+    /// Highlight and copy after releasing a drag whose anchor left the view.
+    #[test]
+    fn released_drag_keeps_its_text_after_scrolling() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9");
+        t.start_selection(3, 2);
+        let mut drag = CopyModeState::new(3, 2);
+        drag.toggle_selection(t.grid.scrollback_total());
+        t.scroll_back(3);
+        drag.cursor_row = 1; drag.cursor_col = 0;
+        t.project_drag(&drag);
+        let text = t.get_selection_text();
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), text);
+        for step in [1, -1, 1, -1, -1] {
+            if step > 0 { t.scroll_back(1); } else { t.scroll_forward(-step as usize); }
+            assert_eq!(t.get_selection_text(), text, "offset {}", t.scroll_offset);
+        }
+    }
+
+    /// Search opened with a live selection: does the highlight stay on its text?
+    #[test]
+    fn search_jump_keeps_selection_on_its_text() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9");
+        t.select_line(1);
+        let text = t.get_selection_text();
+        t.start_search();
+        t.append_search_text("l2");
+        t.execute_search();
+        t.scroll_to_current_match();
+        assert!(t.selection.is_none() || t.get_selection_text() == text);
     }
 }
