@@ -298,12 +298,10 @@ impl SixelDecoder {
                 let count: u32 = decimal(&self.param_buf);
                 self.rle_count = Some(count.clamp(1, MAX_IMAGE_DIMENSION));
                 self.state = State::Normal;
-                // Draw immediately if terminator is Sixel data
-                if (0x3F..=0x7E).contains(&byte) {
-                    self.handle_normal(byte);
-                } else {
+                if !(0x3F..=0x7E).contains(&byte) {
                     self.rle_count = None;
                 }
+                self.handle_normal(byte);
             }
         }
     }
@@ -539,6 +537,8 @@ impl SixelDecoder {
         if self.state == State::Color {
             self.parse_color_command();
         }
+        if self.state == State::RasterAttr { self.parse_raster_attr(); }
+        if !self.started { self.start(); }
         let image = self.render(id);
         if let Some(registers) = shared {
             for (color, &entry) in registers.0.iter_mut().zip(&self.entries) {
@@ -608,21 +608,26 @@ impl SixelDecoder {
     }
 }
 
-/// Reduce a pixel aspect ratio (vertical:horizontal) the way xterm does:
-/// by their gcd, limited to 10:1 either way, and to single digits.
+/// Reduce a pixel aspect ratio (vertical:horizontal) to factors of at most ten.
 fn reduce_aspect(vertical: u32, horizontal: u32) -> (u32, u32) {
     fn gcd(a: u32, b: u32) -> u32 {
         if b == 0 { a } else { gcd(b, a % b) }
     }
     let g = gcd(vertical, horizontal).max(1);
     let (mut v, mut h) = (vertical / g, horizontal / g);
-    v = v.min(h.saturating_mul(10));
-    h = h.min(v.saturating_mul(10));
-    while v >= 10 && h >= 10 {
-        v /= 10;
-        h /= 10;
+    if v.max(h) <= 10 { return (v.max(1), h.max(1)); }
+    // Scale both axes together. Choose the closest representable ratio.
+    let target = v as f64 / h.max(1) as f64;
+    let mut error = f64::INFINITY;
+    for den in 1..=10 {
+        let num = (target * den as f64).round().clamp(1., 10.) as u32;
+        let delta = (target - num as f64 / den as f64).abs();
+        if delta < error {
+            (v, h) = (num, den);
+            error = delta;
+        }
     }
-    (v.clamp(1, 10), h.clamp(1, 10))
+    (v, h)
 }
 
 impl Default for SixelDecoder {
@@ -680,6 +685,23 @@ mod tests {
         assert_eq!(hls_to_rgb(120, 50, 100), (255, 0, 0));
         assert_eq!(hls_to_rgb(240, 50, 100), (0, 255, 0));
         assert_eq!(hls_to_rgb(360, 50, 100), (0, 0, 255));
+    }
+
+    #[test]
+    fn incomplete_repeat_preserves_the_next_command() {
+        assert_eq!(decode(&[], b"!5-@").height, 7);
+        assert_eq!(decode(&[], b"!5#1@").data, decode(&[], b"#1@").data);
+        assert_eq!(reduce_aspect(100, 9), (10, 1));
+        assert_eq!(reduce_aspect(9, 100), (1, 10));
+    }
+
+    #[test]
+    fn declared_empty_raster_obeys_background_mode() {
+        for (mode, alpha) in [(0, 255), (1, 0), (2, 255)] {
+            let image = decode(&[0, mode], b"\"1;1;2;3");
+            assert_eq!((image.width, image.height), (2, 3));
+            assert!(image.data.chunks_exact(4).all(|p| p[3] == alpha));
+        }
     }
 
     #[test]

@@ -860,7 +860,6 @@ impl ImageRegistry {
     }
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
-        use image::{Pixel, Rgba};
         let image = self.images.get(&frame.image_id).ok_or("ENOENT:image not found")?;
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
@@ -913,13 +912,7 @@ impl ImageRegistry {
             let source = &frame.data[src..src + width * 4];
             if !changed && unchanged_image_row(source, dest, frame.compose_mode) { continue; }
             changed = true;
-            if frame.compose_mode == 1 {
-                dest.copy_from_slice(source);
-            } else {
-                for (d, s) in dest.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
-                    Rgba::from_slice_mut(d).blend(Rgba::from_slice(s));
-                }
-            }
+            compose_row(source, dest, frame.compose_mode);
         }
         // z=0 (or none) keeps an edited frame's gap and gives a new frame
         // the default 40ms; a negative z makes the frame gapless.
@@ -2300,6 +2293,10 @@ impl Terminal {
             },
         };
 
+        if action == KittyAction::Unsupported {
+            self.maybe_send_kitty_response(client_requested_response, quiet, reply, Err("EINVAL:unsupported action"));
+            return;
+        }
         if params.id != 0 && number != 0 {
             self.maybe_send_kitty_response(
                 true,
@@ -2370,6 +2367,7 @@ impl Terminal {
         }
 
         match action {
+            KittyAction::Unsupported => unreachable!("validated above"),
             KittyAction::Delete => {
                 let before = self.grid.image_placements.len();
                 self.images.video_spare = Vec::new();
@@ -2631,7 +2629,7 @@ impl Terminal {
         } else {
             removed.data
         };
-        self.images.total_bytes -= released.capacity();
+        self.images.total_bytes = self.images.total_bytes.saturating_sub(released.capacity());
         for (i, frame) in image.frames.iter_mut().enumerate().skip(index.saturating_sub(1) as usize) {
             frame.number = i as u32 + 2;
         }
@@ -3087,6 +3085,32 @@ fn unchanged_image_row(source: &[u8], target: &[u8], mode: u8) -> bool {
         .all(|(s, d)| s[3] == 0 || (s[3] == 255 && s == d))
 }
 
+/// Frame uploads and frame-to-frame copies use the same straight-alpha
+/// arithmetic, including rounding at each 8-bit compositing step.
+fn compose_row(source: &[u8], target: &mut [u8], compose_mode: u8) {
+    if compose_mode == 1 {
+        target.copy_from_slice(source);
+        return;
+    }
+    for (src, dst) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+        let alpha = src[3] as u32;
+        if alpha == 255 {
+            dst.copy_from_slice(src);
+        } else if alpha > 0 {
+            let dst_alpha = dst[3] as u32;
+            // Keep full precision until the straight RGB channels are normalized.
+            let src_weight = alpha * 255;
+            let dst_weight = dst_alpha * (255 - alpha);
+            let out = src_weight + dst_weight;
+            for c in 0..3 {
+                dst[c] = ((src[c] as u32 * src_weight
+                    + dst[c] as u32 * dst_weight + out / 2) / out) as u8;
+            }
+            dst[3] = ((out + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Compose (copy) rectangle from one frame to another
 fn compose_frames(
     image: &mut TerminalImage,
@@ -3143,24 +3167,7 @@ fn compose_frames(
         };
         if !changed && unchanged_image_row(source, target, compose_mode) { continue; }
         changed = true;
-        if compose_mode == 1 {
-            target.copy_from_slice(source);
-            continue;
-        }
-        for (src, dst) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
-            let alpha = src[3] as u32;
-            if alpha == 255 {
-                dst.copy_from_slice(src);
-            } else if alpha > 0 {
-                let dst_alpha = dst[3] as u32;
-                let out = alpha + dst_alpha * (255 - alpha) / 255;
-                for c in 0..3 {
-                    dst[c] = ((src[c] as u32 * alpha
-                        + dst[c] as u32 * dst_alpha * (255 - alpha) / 255) / out) as u8;
-                }
-                dst[3] = out as u8;
-            }
-        }
+        compose_row(source, target, compose_mode);
     }
     Ok(changed)
 }
@@ -6720,6 +6727,37 @@ mod animation_tests {
         compose_frames(&mut image, 2, 3, 0, 0, 0, 0, 1, 1, 0).unwrap();
         assert_eq!(image.frames[1].data, [128, 0, 127, 255]);
         assert_eq!(image.frames[0].data, [255, 0, 0, 128]);
+        for frame in &mut image.frames { frame.data = vec![255, 255, 255, 128]; }
+        compose_frames(&mut image, 2, 3, 0, 0, 0, 0, 1, 1, 0).unwrap();
+        assert_eq!(image.frames[1].data, [255, 255, 255, 192]);
+    }
+
+    // Paint the left pixel via a frame upload and the right one via a copy
+    // from the middle pixel. Both paths should round each layer identically.
+    fn compare_frame_blends(background: [u8; 4], layer: [u8; 4], count: usize, expected: [u8; 4]) {
+        let mut images = ImageRegistry::new();
+        images.insert(TerminalImage::new(7, 3, 1, [background, layer, background].concat()));
+        for _ in 0..count {
+            images.store_frame(kitty::KittyFrameData {
+                transient: false, image_id: 7, frame_number: 1, width: 1, height: 1,
+                x: 0, y: 0, gap: 40, data: layer.to_vec(), base_frame: 0, compose_mode: 0, bgcolor: 0,
+            }).unwrap();
+            let image = images.get_mut(7).unwrap();
+            compose_frames(image, 1, 1, 1, 0, 2, 0, 1, 1, 0).unwrap();
+            assert_eq!(image.data[..4], image.data[8..]);
+        }
+        assert_eq!(images.get(7).unwrap().data[..4], expected);
+    }
+
+    #[test]
+    fn uploaded_and_composed_frames_round_alpha_identically() {
+        compare_frame_blends([255, 255, 255, 128], [255, 255, 255, 128], 1, [255, 255, 255, 192]);
+        compare_frame_blends([0, 0, 255, 255], [255, 0, 0, 128], 1, [128, 0, 127, 255]);
+    }
+
+    #[test]
+    fn repeated_faint_layers_accumulate_coverage() {
+        compare_frame_blends([0; 4], [255, 255, 255, 1], 100, [255, 255, 255, 100]);
     }
 
     #[test]
