@@ -2487,7 +2487,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Create emoji atlas (resolve font name to path if needed)
         let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
             let p = std::path::Path::new(&cfg.font.emoji);
-            if p.exists() {
+            if p.is_file() {
                 Some((cfg.font.emoji.clone(), 0))
             } else {
                 // Try resolving as font family name via fontconfig
@@ -2502,7 +2502,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         } else {
             None
-        };
+        }.or_else(|| {
+            font::fontconfig::FontFinder::new().ok()?.find_emoji()
+                .map(|m| (m.path.to_string_lossy().into_owned(), m.index))
+        });
         latency::startup_mark("emoji_lookup");
         // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
         let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
@@ -9115,11 +9118,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
                             // Hidden text stays hidden under the cursor too.
-                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
+                                || (!text_blink_visible && cell.attrs.contains(terminal::grid::CellAttrs::BLINK));
                             let emoji_info = (preedit_caret.is_none() && !hidden
                                 && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
+                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32)
+                                .or_else(|| cell.grapheme.chars().find(|c| font::emoji::is_emoji(*c))
+                                    .and_then(|ch| emoji_atlas.ensure_glyph(ch, cell_h as u32))))
                             .flatten();
                             if let Some(info) = emoji_info {
                                 // Color emoji keep their colors on top of the block.
@@ -9131,6 +9137,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     emoji_size, emoji_size,
                                     info.uv_x, info.uv_y, info.uv_w, info.uv_h,
                                 );
+                                emoji_atlas.upload_if_dirty(gl);
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
                             } else if preedit_caret.is_none() && !hidden {
                                 let neighbor_italic = |col| grid.cell(cursor_row, col).attrs

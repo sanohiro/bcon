@@ -53,7 +53,7 @@ impl SubpixelPhase {
     pub fn from_frac(frac: f32) -> Self {
         // 0.0-0.166.. -> Phase0, 0.166..-0.5 -> Phase1, 0.5-0.833.. -> Phase2, 0.833..-1.0 -> Phase0
         // Using 1/6 as boundary selects the nearest phase
-        let phase = ((frac + 1.0 / 6.0) * 3.0) as u32 % 3;
+        let phase = ((frac.rem_euclid(1.0) + 1.0 / 6.0) * 3.0) as u32 % 3;
         match phase {
             0 => Self::Phase0,
             1 => Self::Phase1,

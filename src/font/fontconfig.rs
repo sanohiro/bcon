@@ -187,7 +187,7 @@ pub fn resolve_font(specifier: &str) -> Result<FontData> {
 
 pub fn resolve_face(specifier: &str) -> Result<FontMatch> {
     let path = std::path::Path::new(specifier);
-    if path.is_absolute() && path.exists() {
+    if path.is_absolute() && path.is_file() {
         info!("Font loaded from path: {}", specifier);
         return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
@@ -205,7 +205,7 @@ pub fn resolve_face(specifier: &str) -> Result<FontMatch> {
     }
 
     // Last resort: try as relative path
-    if path.exists() {
+    if path.is_file() {
         info!("Font loaded from relative path: {}", specifier);
         return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
@@ -318,7 +318,7 @@ pub fn find_font_for_char(ch: char) -> Option<FontMatch> {
         unsafe { fontconfig_sys::FcCharSetHasChar(set.0.as_ptr(), ch as u32) == 0 }
     })) { return None; }
     let _fc = Fontconfig::new()?;
-    let query = std::ffi::CString::new(format!(":charset={:X}", ch as u32)).ok()?;
+    let query = std::ffi::CString::new(format!(":charset={:X}:scalable=true:color=false", ch as u32)).ok()?;
     unsafe { match_pattern(fontconfig_sys::FcNameParse(query.as_ptr().cast()), None) }
 }
 
@@ -341,6 +341,16 @@ unsafe fn match_pattern(pattern: *mut fontconfig_sys::FcPattern, requested: Opti
             .then(|| CStr::from_ptr(ptr.cast()).to_bytes())
     };
     let result = (|| {
+        // FcFontMatch treats the requested properties as preferences. The
+        // monochrome fallback path cannot load a bitmap-only color strike.
+        if requested.is_none() {
+            let mut color = 0;
+            let mut outline = 0;
+            if fc::FcPatternGetBool(matched, c"color".as_ptr(), 0, &mut color) == fc::FcResultMatch
+                && color != 0
+                && fc::FcPatternGetBool(matched, c"outline".as_ptr(), 0, &mut outline) == fc::FcResultMatch
+                && outline == 0 { return None; }
+        }
         let mut index = 0;
         fc::FcPatternGetInteger(matched, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
         if let Some(name) = requested {

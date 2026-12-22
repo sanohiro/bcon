@@ -451,10 +451,13 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         gl.read_pixels(80, H as i32 - 16, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(&mut pixel));
         assert_eq!(pixel[..3], [0, 255, 0]);
-        for id in 3..=64 {
+        // Derive the shelf capacity from the measured stride including padding.
+        let per_shelf = ((1.0 - red.uv_w) / (green.uv_x - red.uv_x)).floor() as u16 + 1;
+        assert!(green.uv_x > red.uv_x + red.uv_w);
+        for id in 3..=per_shelf {
             emoji.add_glyph(id, solid(vec![0, 255, 0, 255]), 16).unwrap();
         }
-        let blue = emoji.add_glyph(65, solid(vec![0, 0, 255, 255]), 16).unwrap();
+        let blue = emoji.add_glyph(per_shelf + 1, solid(vec![0, 0, 255, 255]), 16).unwrap();
         assert!(blue.uv_y > 0.);
         icons.push_emoji(32., 0., 32., 32., blue.uv_x, blue.uv_y, blue.uv_w, blue.uv_h);
         emoji.upload_if_dirty(&gl);
@@ -468,12 +471,12 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         }
         // Cross another shelf without growing the texture. Both ends of
         // the split upload must reach the GPU, including the nonzero x offset.
-        for id in 66..128 {
+        for id in per_shelf + 2..2 * per_shelf {
             emoji.add_glyph(id, solid(vec![0, 255, 0, 255]), 16).unwrap();
         }
         emoji.upload_if_dirty(&gl);
-        let tail = emoji.add_glyph(128, solid(vec![255, 0, 0, 255]), 16).unwrap();
-        let head = emoji.add_glyph(129, solid(vec![0, 0, 255, 255]), 16).unwrap();
+        let tail = emoji.add_glyph(2 * per_shelf, solid(vec![255, 0, 0, 255]), 16).unwrap();
+        let head = emoji.add_glyph(2 * per_shelf + 1, solid(vec![0, 0, 255, 255]), 16).unwrap();
         assert!(tail.uv_x > head.uv_x && tail.uv_y < head.uv_y);
         emoji.upload_if_dirty(&gl);
         assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);

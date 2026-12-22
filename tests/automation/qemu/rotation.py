@@ -9,7 +9,7 @@ from run import CACHE, ROOT, machine
 
 
 def compare_frames(reference, candidate):
-    for name in ("alphabet", "geometry", "unicode", "wide-cursor", "wide-cursor-restored",
+    for name in ("alphabet", "geometry", "unicode", "wide-cursor", "wide-cursor-pending", "wide-cursor-restored",
                  "sixel", "kitty", "ime-preedit", "ime-conversion", "ime-segment-first",
                  "ime-segment-next", "ime-segment-back", "ime-cancel", "ime-emoji",
                  "ime-flag-page", "ime-flag-selected", "video", "video-next", "video-return",
@@ -26,9 +26,10 @@ def compare_pixels(name, diff, degrees):
     # A scaled color bitmap may round a channel up or down by one.
     # Restrict this to the individual scaled glyphs, never candidate labels.
     boxes = {
-        # Japanese flag and heart on line two, joined emoji on line four.
-        "unicode": [(38, 28, 58, 48), (68, 28, 88, 48), (8, 68, 28, 88)],
+        # Grinning face, Japanese flag and heart on line two, joined emoji on line four.
+        "unicode": [(8, 28, 28, 48), (38, 28, 58, 48), (68, 28, 88, 48), (8, 68, 28, 88)],
         "wide-cursor": [(8, 68, 28, 88)],
+        "wide-cursor-pending": [(8, 68, 28, 88)],
         "wide-cursor-restored": [(8, 68, 28, 88)],
         "ime-emoji": [(78, 8, 98, 28), (126, 132, 146, 152), (126, 156, 146, 176)],
     }

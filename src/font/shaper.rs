@@ -102,7 +102,8 @@ impl<'a> TextShaper<'a> {
     ///
     /// Returns one slot per column, ready for the renderer.
     pub fn shape_line(&mut self, grid: &Grid, row: usize) -> &[Option<ShapedGlyph>] {
-        self.shape_row(grid.display_row(row, 0).unwrap(), None, None, &[])
+        let Some(source) = grid.display_row(row, 0) else { return &[] };
+        self.shape_row(source, None, None, &[])
     }
 
     pub(crate) fn shape_row(
@@ -294,14 +295,17 @@ impl<'a> TextShaper<'a> {
             .zip(infos.last())
             .is_some_and(|(a, b)| a.cluster > b.cluster);
         let mut next = end as u32;
+        let mut cell_span = 1;
         for index in 0..infos.len() {
             // Visit clusters in descending column order in either writing direction.
             let i = if rtl { index } else { infos.len() - 1 - index };
             let info = &infos[i];
             let glyph_id = info.glyph_id as u16;
             let cluster = info.cluster;
-            let cell_span = next.saturating_sub(cluster).clamp(1, u8::MAX as u32) as u8;
-            next = cluster;
+            if cluster != next {
+                cell_span = next.saturating_sub(cluster).clamp(1, u8::MAX as u32) as u8;
+                next = cluster;
+            }
             // For a shared cluster the renderer uses the last glyph in
             // rustybuzz output order. LTR output is visited backwards here.
             let slot = &mut self.result_buf[cluster as usize];
