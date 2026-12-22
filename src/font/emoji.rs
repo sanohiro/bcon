@@ -566,7 +566,7 @@ struct ColrLayer {
 
 /// Offset and image format of a strike entry in CBDT. The entry itself is
 /// checked when it is drawn, so indexing does not read every image.
-type BitmapEntry = (usize, u16);
+type BitmapEntry = (u32, u16);
 
 /// Loader for color emoji from CBDT/CBLC and COLR/CPAL tables
 pub struct EmojiLoader {
@@ -980,7 +980,7 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + rel_offset;
                     let glyph_id = first_glyph + i as u16;
 
-                    if sbit_offset < data.len() {
+                    if let Some(sbit_offset) = u32::try_from(sbit_offset).ok().filter(|&at| (at as usize) < data.len()) {
                         self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                         parsed_count += 1;
                     }
@@ -1000,7 +1000,7 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + i * image_size;
                     let glyph_id = first_glyph + i as u16;
 
-                    if sbit_offset < data.len() {
+                    if let Some(sbit_offset) = u32::try_from(sbit_offset).ok().filter(|&at| (at as usize) < data.len()) {
                         self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                     }
                 }
@@ -1017,7 +1017,7 @@ impl EmojiLoader {
                     let sbit_offset = image_data_offset + read_u16(data, offset_entry) as usize;
                     let glyph_id = first_glyph + i as u16;
 
-                    if sbit_offset < data.len() {
+                    if let Some(sbit_offset) = u32::try_from(sbit_offset).ok().filter(|&at| (at as usize) < data.len()) {
                         self.glyphs.insert(glyph_id, (sbit_offset, image_format));
                     }
                 }
@@ -1032,6 +1032,7 @@ impl EmojiLoader {
     fn png(&self, glyph_id: u16) -> Option<&[u8]> {
         let data = &self.data[..];
         let &(offset, format) = self.glyphs.get(&glyph_id)?;
+        let offset = offset as usize;
         let metrics = match format { 17 => 5, 18 => 8, 19 => 0, _ => return None };
         let length = offset.checked_add(metrics)?;
         let start = length.checked_add(4)?;

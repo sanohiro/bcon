@@ -1023,6 +1023,7 @@ impl Row {
             }
             if let Some(link) = &c.hyperlink { row.link(start, col, link); }
         }
+        row.spans.shrink_to_fit();
         Some(row)
     }
 
@@ -1041,17 +1042,28 @@ impl Row {
             self.spans.clear();
         }
         if self.links.is_some() { self.links = None; }
-        if bg == Color::Default {
-            self.cells.take();
-            self.ascii.clear();
-            self.ascii.resize(cols, b' ');
-        } else {
-            self.ascii.clear();
-            self.cells.get_or_init(Vec::new);
-            let cells = self.cells.get_mut().unwrap();
-            cells.clear();
-            cells.resize_with(cols, || Cell { bg, ..Cell::empty() });
-        }
+        self.cells.take();
+        self.ascii.clear();
+        self.ascii.resize(cols, b' ');
+        self.style(0, cols, &Pen { bg, ..Pen::default() });
+    }
+
+    /// Open the plain background fill at the end of the row for a write at `col`.
+    #[inline]
+    fn open_fill(&mut self, col: usize) -> Option<Color> {
+        if self.cells.get().is_some() { return None; }
+        let Some(Span::Styled { start, end, pen }) = self.spans.last_mut() else { return None };
+        let bg = pen.bg;
+        if usize::from(*end) != self.ascii.len() || usize::from(*end) <= col || usize::from(*start) > col
+            || *pen != (Pen { bg, ..Pen::default() }) || self.links.as_ref().is_some_and(|l| l.last().is_some_and(|l| usize::from(l.1) > col))
+            || self.ascii[col..].iter().any(|&b| b != b' ') { return None; }
+        if usize::from(*start) == col { self.spans.pop(); } else { *end = col as u16; }
+        Some(bg)
+    }
+
+    #[inline]
+    fn close_fill(&mut self, col: usize, fill: Option<Color>) {
+        if let Some(bg) = fill { self.style(col, self.ascii.len(), &Pen { bg, ..Pen::default() }); }
     }
 
     #[inline]
@@ -2763,6 +2775,7 @@ impl Grid {
         let start = col;
         let styled = self.pen != Pen::default();
         let Some(line) = self.cells.get_mut(self.cursor_row) else { return 0 };
+        let fill = line.open_fill(col);
         if !line.can_append(col) { return 0; }
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         let mut used = 0;
@@ -2792,6 +2805,7 @@ impl Grid {
                 _ => break,
             }
         }
+        line.close_fill(col, fill);
         if used > 0 {
             if let Some(link) = &self.current_hyperlink { line.link(start, col, link); }
             self.cursor_col = col;
@@ -2813,6 +2827,7 @@ impl Grid {
         let end = start + (self.cols - self.cursor_col).min(bytes.len());
         let target = &mut self.cells[row];
         let mut written = 0;
+        let fill = target.open_fill(start);
         if target.can_append(start) {
             let run = &bytes[..end - start];
             written = printable_prefix(run);
@@ -2820,6 +2835,7 @@ impl Grid {
             if let Some(link) = self.current_hyperlink.as_ref().filter(|_| written != 0) {
                 target.link(start, start + written, link);
             }
+            target.close_fill(start + written, fill);
         } else {
             for (cell, &byte) in target[start..end].iter_mut().zip(bytes) {
                 if !matches!(byte, b' '..=b'~') || cell.width != 1 { break; }
@@ -3059,6 +3075,7 @@ impl Grid {
             return;
         };
         let line = &mut self.cells[row];
+        let fill = if forced.is_none() { line.open_fill(col) } else { None };
         let compact = forced.is_none() && line.can_append(col);
         if compact && ch.is_ascii() {
             line.write_ascii(col, &[ch as u8], &self.pen);
@@ -3083,6 +3100,7 @@ impl Grid {
         if compact {
             // Spans cover both halves of a wide character.
             if let Some(link) = &self.current_hyperlink { self.cells[row].link(col, col + char_width, link); }
+            self.cells[row].close_fill(col + char_width, fill);
         } else if char_width == 2 {
             let next_col = self.cursor_col + 1;
             if next_col < self.cols {
@@ -3164,15 +3182,18 @@ impl Grid {
 
     fn already_blank(&self, row: usize, start: usize, end: usize) -> bool {
         let line = &self.cells[row];
-        if line.prompt || self.wrapped_lines[row] || !self.image_placements.is_empty() {
+        if line.prompt || line.bookmark || self.wrapped_lines[row] || !self.image_placements.is_empty() {
             return false;
         }
         if let Some(cells) = line.cells.get() {
             let blank = self.blank_cell();
             return cells[start..end].iter().all(|cell| cell == &blank);
         }
-        self.pen.bg == Color::Default && line.can_append(start)
-            && line.ascii[start..end].iter().all(|&b| b == b' ')
+        let bg = self.pen.bg;
+        let same = line.rich_end() <= start && bg == Color::Default
+            || line.links.is_none() && matches!(line.spans.last(), Some(Span::Styled { start: first, end: last, pen })
+                if usize::from(*first) <= start && usize::from(*last) >= end && *pen == (Pen { bg, ..Pen::default() }));
+        same && line.ascii[start..end].iter().all(|&b| b == b' ')
     }
 
     pub fn protected(&self) -> bool {
@@ -6214,9 +6235,9 @@ mod tests {
     #[test]
     fn compact_rows_match_dense_cells_under_random_edits() {
         let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
-            "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ"];
+            "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}"];
         let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
-        for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 1500 } {
+        for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut rand = |n: usize| {
                 state ^= state << 13;
@@ -6228,11 +6249,13 @@ mod tests {
             // Compact, dense before each operation, and read before some.
             let mut grids = [0; 3].map(|_| Grid::with_scrollback(cols, 4, 6));
             for step in 0..150 {
-                let (op, a, b, c) = (rand(24), rand(30), rand(6), rand(256));
+                let (op, a, b, c) = (rand(48), rand(45), rand(6), rand(256));
                 let read = rand(3) == 0;
                 for (i, g) in grids.iter_mut().enumerate() {
                     if i == 1 { for row in g.cells.iter_mut() { let _ = row.as_mut_slice(); } }
                     if i == 2 && read { for row in 0..g.rows { let _ = g.screen_row(row); } }
+                    let left = a % g.cols;
+                    let area = ((b % 3).min(g.rows - 1)..3.min(g.rows), left..(left + 1 + c % g.cols).min(g.cols));
                     match op {
                         0..=8 => {
                             let bytes = text[a % text.len()].repeat(1 + b % 4);
@@ -6262,14 +6285,54 @@ mod tests {
                         20 => g.move_cursor_backward(1 + b),
                         21 => if b < 2 { g.erase_in_display(b as u16) },
                         22 => if b == 0 { g.resize(5 + a, 4) },
-                        _ => { g.modes.insert_mode = b == 0; }
+                        23 => { g.modes.insert_mode = b == 0; }
+                        24 => g.repeat_char(1 + b),
+                        25 => if b < 3 { g.set_attr(CellAttrs::PROTECTED) } else { g.clear_attr(CellAttrs::PROTECTED) },
+                        26 => g.selective_erase(b as u16 % 3, c % 2 == 0),
+                        27 => g.set_scroll_region(b % 3, if c % 2 == 0 { 0 } else { 3 + b % 2 }),
+                        28 => g.insert_lines(1 + b % 3),
+                        29 => g.delete_lines(1 + b % 3),
+                        30 => if b % 2 == 0 { g.scroll_up(1 + b % 3) } else { g.scroll_down(1 + b % 3) },
+                        31 => if b < 2 { g.enter_alternate_screen() } else { g.leave_alternate_screen() },
+                        32 => if b < 3 { g.save_dec_cursor() } else { g.restore_dec_cursor() },
+                        33 => g.put_sized_text(["a", "日", "e\u{301}", "✅", "†", " "][b], 1 + c % 2),
+                        34 => g.edit_rectangle(area.0, area.1, [None, Some('z'), Some('é')][c % 3], b == 5),
+                        35 => { let to = 1 + b * 2 % g.cols; g.copy_rectangle(area.0, area.1, 1 + c % 3, to); }
+                        36 => g.change_rectangle_attrs(area.0, area.1, CellAttrs::BOLD, CellAttrs::empty(), CellAttrs::INVERSE),
+                        37 => g.move_cursor_to(1 + b % 4, g.cols - c % 3),
+                        38 => g.reverse_index(),
+                        39 => { if c % 2 == 0 { g.mark_prompt() } else { g.mark_cursor_line() } }
+                        40 => g.set_underline_style([UnderlineStyle::None, UnderlineStyle::Curly][b % 2]),
+                        41 => if b == 0 { g.modes.auto_wrap = c % 3 != 0 },
+                        42 => if b == 0 { g.resize(3 + a, 2 + c % 5) },
+                        43 => g.backspace(),
+                        44 => g.column_index(b % 2 == 0),
+                        45 => if b == 0 { g.charset_g0 = if c % 3 == 0 { Charset::DecSpecial } else { Charset::Ascii } },
+                        46 => {
+                            let n = g.scrollback.len();
+                            if n > 0 && i != 0 {
+                                let _ = g.scrollback_row(a % n);
+                                g.compact_history(n.min(b), 0);
+                            }
+                        }
+                        _ => g.erase_in_line(0),
                     }
                 }
                 let dump = |g: &Grid| {
+                    let flags = g.scrollback.iter().chain(&g.cells).map(|r| r.prompt).collect::<Vec<_>>();
+                    let color = g.cells.iter().map(|r| r.has_color_symbols()).collect::<Vec<_>>();
+                    for row in g.scrollback.iter().chain(&g.cells).filter(|row| row.cells.get().is_none()) {
+                        let spans = row.spans.iter().map(|s| (s.start(), s.end())).collect::<Vec<_>>();
+                        let links = row.links.iter().flat_map(|l| l.iter()).map(|l| (l.0.into(), l.1.into())).collect::<Vec<_>>();
+                        for ranges in [spans, links] {
+                            assert!(ranges.iter().all(|r| r.0 < r.1 && r.1 <= row.ascii.len()));
+                            assert!(ranges.windows(2).all(|r| r[0].1 <= r[1].0));
+                        }
+                    }
                     let rows = g.scrollback.iter().chain(&g.cells).map(|row| row.expand_or_cells()).collect::<Vec<_>>();
                     let mut found = (String::new(), Vec::new());
                     for i in 0..rows.len() { g.search_line(i, &mut found.0, &mut found.1); }
-                    (rows, found, g.cursor_row, g.cursor_col, g.wrapped_lines.clone(), g.scrollback_wrapped.clone())
+                    (rows, found, g.cursor_row, g.cursor_col, g.wrapped_lines.clone(), g.scrollback_wrapped.clone(), flags, color)
                 };
                 let expected = dump(&grids[1]);
                 for i in [0, 2] {
@@ -6282,7 +6345,7 @@ mod tests {
                     assert_eq!(actual.1, expected.1, "seed {seed} step {step} op {op} grid {i}");
                     assert!(actual == expected, "seed {seed} step {step} op {op} grid {i}");
                 }
-                for row in &grids[0].scrollback { assert!(row.cells.get().is_none(), "seed {seed} step {step}: dense history {row:?}", row = row.cells.get()); }
+                assert!(grids[0].scrollback.iter().all(|row| row.cells.get().is_none()), "seed {seed} step {step}: dense history");
             }
         }
     }

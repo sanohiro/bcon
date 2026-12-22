@@ -2,6 +2,14 @@
 
 ## No active task
 
+## Memory use after 1.11.0
+
+Branch `perf/history-memory`, stacked on `fix/source-audit-1.11` (PR #89).
+See [measurements](docs/performance.md#december-22-2026-memory-of-history-fonts-and-shaders).
+Not run: the KVM suite including issue58, llvmpipe or Intel/AMD displays with
+the idle shader compiler release, and recovery from a lost GL context.
+Release builds of the extended random row test passed 20,000 seeds.
+
 ## Source audit after 1.11.0
 
 Branch `fix/source-audit-1.11` from 86e5d95. Five rounds of audit, fix and
@@ -22,9 +30,6 @@ checked with systemd-run and the unit's old and new settings.
 
 Left as is:
 
-- Colored lines with Japanese or box characters stay expanded in history, up
-  to about 96 MB per pane at 200 columns and 10,000 lines. Compacting them
-  needs a style on `Span::Symbol`.
 - Strikethrough and underlines are missing on box and Powerline cells.
 - Selection and search tints are opaque over images with z < 0.
 - U+FFFD for a truncated character before ESC ESC or ESC CAN depends on how

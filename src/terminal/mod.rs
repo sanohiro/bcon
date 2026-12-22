@@ -6490,6 +6490,7 @@ mod animation_tests {
             ("color box", format!("\x1b[38;2;80;80;80m│\x1b[m {:<60} \x1b[38;2;80;80;80m│ {} │\x1b[m", "table cell", "─".repeat(40))),
             ("links", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[34mmain.rs\x1b[m\x1b]8;;\x1b\\  12 KiB".into()),
             ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),
+            ("open background", "\x1b[44mstatus: 28 columns of text ok".into()),
             ("emoji", "✅ done ❤️ 👩‍💻 🇯🇵 finished 🎉".into()),
         ];
         for (name, line) in cases {

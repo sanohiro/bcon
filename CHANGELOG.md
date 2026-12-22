@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
+- The color emoji font is no longer copied into memory, and shader compiler data is released after startup. Together this saves about 18 MB with Mesa and Noto Color Emoji.
 - Punctuation shortcuts follow the symbol printed on the key. `Ctrl+Plus`, `Ctrl+Minus` and the vim preset's split now work on JIS, German, UK and other layouts, and `Ctrl+^` on JIS reaches the application.
 - One-cell symbols that a Japanese font draws two cells wide, such as `①` and `※`, shrink to their cell unless a blank follows.
 - Dim text blends toward its background, so it stays fainter than normal text on light themes.
