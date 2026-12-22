@@ -560,6 +560,8 @@ pub struct PaneIme {
     pub client: Option<ImeClient>,
     pub uid: Option<u32>,
     pub next_attempt: Option<std::time::Instant>,
+    /// Idle overlay maintenance only. Never authorizes a key or an IME reply.
+    pub overlay_checked: Option<(i32, std::time::Instant)>,
     pub preedit: PreeditState,
     pub candidates: Option<CandidateState>,
 }
@@ -582,6 +584,25 @@ impl EventSender {
     }
 }
 
+#[test]
+fn repeat_after_preedit_is_exhausted_reaches_the_terminal() {
+    let mut keys = std::collections::HashSet::new();
+    let mut key = RawKeyEvent {
+        alternate: None, keypad: None, num_lock: false, mods_super: false,
+        repeat_chord_changed: false, keysym: 0xff08, keycode: 14, xkb_state: 0,
+        utf8: "".into(), is_press: true, action: KeyAction::Press, time_usec: 0,
+        mods_shift: false, mods_ctrl: false, mods_alt: false,
+    };
+    assert!(!forward_unhandled(&mut keys, &key, true));
+    key.action = KeyAction::Repeat;
+    assert!(!forward_unhandled(&mut keys, &key, true));
+    assert!(forward_unhandled(&mut keys, &key, false));
+    key.action = KeyAction::Release;
+    key.is_press = false;
+    assert!(forward_unhandled(&mut keys, &key, false));
+    assert!(!forward_unhandled(&mut keys, &key, false));
+}
+
 fn forward_unhandled(
     keys: &mut std::collections::HashSet<u32>,
     key: &RawKeyEvent,
@@ -596,7 +617,12 @@ fn forward_unhandled(
             keys.insert(key.keycode);
             true
         }
-        KeyAction::Repeat => !handled && keys.contains(&key.keycode),
+        KeyAction::Repeat if handled => false,
+        KeyAction::Repeat => {
+            // A held key can outlive the composition that consumed its press.
+            keys.insert(key.keycode);
+            true
+        }
         KeyAction::Release => keys.remove(&key.keycode) && !handled,
     }
 }
@@ -785,10 +811,12 @@ fn ime_thread(
         }
     };
 
-    rt.block_on(async move {
+    // Keep the wake socket open through runtime teardown, so EOF cannot
+    // repeatedly wake the main loop while background tasks are stopping.
+    rt.block_on(async {
         tokio::select! {
             _ = cancelled => {}
-            result = ime_async_main(event_tx, key_rx, ready_tx, endpoint, focused) => {
+            result = ime_async_main(&event_tx, key_rx, ready_tx, endpoint, focused) => {
                 if let Err(e) = result {
                     warn!("IME thread error: {e}");
                 }
@@ -837,7 +865,7 @@ fn forward_signal(events: &EventSender, signal: &zbus::Message) {
 
 /// IME thread async main
 async fn ime_async_main(
-    event_tx: EventSender,
+    event_tx: &EventSender,
     mut key_rx: tokio::sync::mpsc::Receiver<RawKeyEvent>,
     ready_tx: mpsc::Sender<Result<()>>,
     endpoint: Endpoint,
@@ -952,6 +980,7 @@ async fn ime_async_main(
             break;
         }
         tokio::select! {
+            biased;
             changed = focused.changed() => {
                 if changed.is_err() { break; }
                 let active = *focused.borrow_and_update();
@@ -966,7 +995,7 @@ async fn ime_async_main(
                     Err(_) => { warn!("IME focus update timed out"); break; }
                 }
             }
-            Some(signal) = signals.next() => forward_signal(&event_tx, &signal),
+            Some(signal) = signals.next() => forward_signal(event_tx, &signal),
             _ = owner.next() => {
                 info!("fcitx5 left the bus");
                 break;
@@ -984,7 +1013,7 @@ async fn ime_async_main(
                 let reply = tokio::time::timeout(IME_REPLY_TIMEOUT, ic.process_key_event(
                     key_event.keysym,
                     // The D-Bus frontend expects an XKB hardware keycode.
-                    key_event.keycode + 8,
+                    key_event.keycode.saturating_add(8),
                     key_event.xkb_state,
                     !key_event.is_press,
                     0, // time
@@ -992,7 +1021,7 @@ async fn ime_async_main(
                 // Fcitx sends the text a key committed before its reply. The
                 // stream already holds those signals. Deliver them first.
                 while let Some(Some(signal)) = signals.next().now_or_never() {
-                    forward_signal(&event_tx, &signal);
+                    forward_signal(event_tx, &signal);
                 }
                 match reply {
                     Ok(handled) => {

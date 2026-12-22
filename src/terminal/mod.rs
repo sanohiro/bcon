@@ -1397,6 +1397,10 @@ impl Terminal {
         if let Some(session) = self.pty.session() { session.activity(); }
     }
 
+    pub fn ime_group(&self) -> Option<i32> {
+        self.pty.ime_group()
+    }
+
     pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
         self.pty.ime_foreground_allowed(owner)
     }

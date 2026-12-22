@@ -581,11 +581,15 @@ impl Pty {
 
     pub fn flush_input(&self) -> Result<()> {
         let mut queue = self.pending_input.borrow_mut();
-        if !queue.is_empty() {
+        let mut budget = 65536;
+        while !queue.is_empty() && budget > 0 {
             let bytes = queue.as_slices().0;
-            let n = self.try_write(&bytes[..bytes.len().min(65536)])?;
+            let n = self.try_write(&bytes[..bytes.len().min(budget)])?;
+            if n == 0 { break; }
             queue.drain(..n);
+            budget -= n;
         }
+        if queue.is_empty() && queue.capacity() > 4096 { queue.shrink_to(4096); }
         Ok(())
     }
 
@@ -781,16 +785,20 @@ impl Pty {
     /// Line-oriented password prompts suppress echo. Full-screen TUIs also
     /// disable echo but normally select noncanonical input. A privileged
     /// foreground job must never receive keys through a user's input method.
-    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+    pub fn ime_group(&self) -> Option<i32> {
         let mut settings = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(self.master_fd(), settings.as_mut_ptr()) } != 0 {
-            return false;
+            return None;
         }
         let flags = unsafe { settings.assume_init() }.c_lflag;
         if flags & (libc::ICANON | libc::ECHO) == libc::ICANON {
-            return false;
+            return None;
         }
-        let Some(group) = self.foreground_group() else { return false };
+        self.foreground_group()
+    }
+
+    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+        let Some(group) = self.ime_group() else { return false };
         // A pipeline can have different credentials in each process.
         // The group leader alone does not identify the terminal reader, and
         // it may already have exited (`history | fzf`). Require any member.

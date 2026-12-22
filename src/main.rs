@@ -1573,10 +1573,23 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
         (!is_root || state.uid.is_some() && state.uid == term.logged_in_uid())
             && term.ime_foreground_allowed(owner)
     };
-    let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
-    if checked && !allowed(term) {
-        reset_pane_ime(term, state, search);
-        return (true, false);
+    let mut checked = false;
+    if !state.preedit.is_empty() || state.candidates.is_some() {
+        // Detect password prompts and foreground switches on every tick.
+        // Only idle repaint checks may skip a fresh process enumeration.
+        let group = term.ime_group();
+        if !state.overlay_checked.is_some_and(|(previous, at)|
+            Some(previous) == group && at.elapsed() < Duration::from_millis(100))
+        {
+            if !allowed(term) {
+                reset_pane_ime(term, state, search);
+                return (true, false);
+            }
+            checked = true;
+            state.overlay_checked = group.map(|id| (id, Instant::now()));
+        }
+    } else {
+        state.overlay_checked = None;
     }
     let mut redraw = false;
     let mut wrote = false;
@@ -5722,9 +5735,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         let ime_target = (current_active_pid, term.search_generation());
-        let state = ime_states.entry(ime_target).or_default();
-        if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
-            && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
+        if let Some(state) = cfg.terminal.ime.then(|| ime_states.entry(ime_target).or_default()).filter(|state|
+            state.client.is_none() && pending_ime.is_none()
+            && state.next_attempt.is_none_or(|t| Instant::now() >= t)) {
             let uid = if is_root { term.logged_in_uid() } else { None };
             let retry = state.next_attempt.is_some();
             state.next_attempt = Some(Instant::now() + Duration::from_secs(if is_root && uid.is_none() { 1 } else { 5 }));
@@ -5763,7 +5776,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter_map(|p| p.terminal.logged_in_uid()).collect();
             ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
         }
-        let overlay = ime_states.entry((current_active_pid, tab_mgr.active_terminal().search_generation())).or_default();
+        let empty_overlay = input::ime::PaneIme::default();
+        let overlay = ime_states.get(&(current_active_pid, tab_mgr.active_terminal().search_generation()))
+            .unwrap_or(&empty_overlay);
         let preedit = &overlay.preedit;
         let candidate_state = &overlay.candidates;
 
