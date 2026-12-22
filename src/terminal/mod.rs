@@ -6474,6 +6474,59 @@ mod animation_tests {
         assert_eq!(term.grid.scrollback_len(), 0);
     }
 
+    /// Heap per history row and output speed for common kinds of lines.
+    /// `drawn` expands the visible rows between reads as the renderer does.
+    #[test]
+    #[ignore = "local history memory and throughput benchmark"]
+    fn bench_history_rows() {
+        #[cfg(target_env = "gnu")]
+        fn heap() -> usize {
+            // SAFETY: mallinfo2 only reads allocator statistics.
+            let info = unsafe { libc::mallinfo2() };
+            info.uordblks + info.hblkhd
+        }
+        #[cfg(not(target_env = "gnu"))]
+        fn heap() -> usize { 0 }
+        let cases = [
+            ("ascii", "the quick brown fox jumps over the lazy dog 0123456789".to_string()),
+            ("color ascii", "\x1b[32mfn\x1b[m main() { \x1b[1;34mlet\x1b[m x = \x1b[33m42\x1b[m; } // comment".into()),
+            ("japanese", "日本語の文章をたくさん出力して速度を測ります。abc 漢字かな交じり".into()),
+            ("color japanese", "\x1b[32m✔ 成功\x1b[m 日本語の出力 \x1b[1;31mエラー\x1b[m: ファイルが見つかりません".into()),
+            ("color box", format!("\x1b[38;2;80;80;80m│\x1b[m {:<60} \x1b[38;2;80;80;80m│ {} │\x1b[m", "table cell", "─".repeat(40))),
+            ("links", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[34mmain.rs\x1b[m\x1b]8;;\x1b\\  12 KiB".into()),
+            ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),
+            ("open background", "\x1b[44mstatus: 28 columns of text ok".into()),
+            ("emoji", "✅ done ❤️ 👩‍💻 🇯🇵 finished 🎉".into()),
+        ];
+        for (name, line) in cases {
+            let line = line + "\r\n";
+            let mut report = format!("{name:15}");
+            for drawn in [false, true] {
+                let before = heap();
+                let mut t = Terminal::with_scrollback(200, 50, 10000, "xterm").unwrap();
+                let chunk = line.repeat((4096 / line.len()).max(1));
+                let mut feed = |rows: usize| {
+                    for _ in 0..rows / 50 + 1 {
+                        feed_output(&mut t, line.repeat(50).as_bytes());
+                        if drawn { for row in 0..50 { let _ = t.grid.screen_row(row); } }
+                    }
+                };
+                feed(10000);
+                let used = heap() - before;
+                // Steady state with full history.
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..200 { feed_output(&mut t, chunk.as_bytes()); }
+                    best = best.min(start.elapsed().as_secs_f64());
+                }
+                report += &format!("  {}: {:5} B/row {:6.1} MB/s", if drawn { "drawn" } else { "flood" },
+                    used / 10050, (chunk.len() * 200) as f64 / best / 1e6);
+            }
+            println!("{report}");
+        }
+    }
+
     #[test]
     #[ignore = "local history allocation and search benchmark"]
     fn bench_history_memory() {

@@ -466,6 +466,16 @@ impl EglContext {
         ).ok_or_else(|| anyhow!("No EGL window config for GBM ARGB8888"))
     }
 
+    /// Let the driver free its shader compiler. Mesa keeps about 9 MB of
+    /// built-in declarations and rebuilds them if another shader follows.
+    pub fn release_shader_compiler(&self) {
+        let release = self.get_proc_address("glReleaseShaderCompiler");
+        if release.is_null() { return; }
+        // SAFETY: OpenGL ES 2.0 and later define this symbol without
+        // parameters or a result, and the context is current here.
+        unsafe { std::mem::transmute::<*const c_void, extern "system" fn()>(release)() }
+    }
+
     /// Load GL function pointers
     pub fn get_proc_address(&self, name: &str) -> *const c_void {
         self.instance

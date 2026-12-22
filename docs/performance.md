@@ -6,6 +6,51 @@ during work and preserve the contents of every frame that the protocol
 requires us to present. The [automation guide](../tests/automation/README.md)
 describes the fixtures and measurement boundaries.
 
+## December 22, 2026 memory of history, fonts and shaders
+
+A colored wide or box character, a hyperlink, an erase with a background
+or drawing a row left 48 bytes per column in history. Spans now carry
+the style, links are stored by range and rows return to the compact form
+when they enter history. `bench_history_rows` reports heap per row at
+200 columns and output speed with 10,000 lines of history. Medians of
+five alternating release runs on ARM64:
+
+| Line | Before, B/row | After | Before, MB/s | After |
+|---|---:|---:|---:|---:|
+| ASCII, not drawn | 297 | 305 | 548 | 597 |
+| ASCII, drawn | 9912 | 352 | | |
+| Japanese, not drawn | 472 | 448 | 521 | 540 |
+| Colored Japanese | 9911 | 576 | 29 | 305 |
+| Colored box and table | 9911 | 576 | 51 | 83 |
+| Hyperlinks | 10039 | 688 | 28 | 121 |
+| Colored background to line end | 10087 | 448 | 9 | 139 |
+| Background left on while scrolling | 9659 | 448 | 55 | 144 |
+| Emoji, not drawn | 632 | 576 | 273 | 274 |
+
+Mesa keeps about 9 MB of compiler tables after the last program links.
+`glReleaseShaderCompiler` and a trim on a helper thread take 1 to 2 ms
+once, in the first idle period two seconds after startup. The screen copy
+program is compiled just before, so the first partial repaint does not
+rebuild the tables. The color emoji font is mapped instead of read, and a
+bitmap entry is checked when it is drawn.
+
+RSS on the Parallels ARM64 guest (virgl, 1024x768) in one instance:
+
+| State | Before | After |
+|---|---:|---:|
+| Idle after 7 s | 90.2 MB | 81.9 MB |
+| After 12,000 colored Japanese lines | 141.8 MB | 90.0 MB |
+| After the first emoji | 153.1 MB | 91.2 MB |
+
+Three alternating PTY runs stayed within noise at about 105 MB/s, and
+full-screen redraws at 11.8 ms p50 and 13.0 ms p95. Screenshots of styled
+text, links, emoji and partial overwrites were identical.
+
+The main font is still read into memory. It is small, used for every
+shaped cluster, and a mapped file that is overwritten in place would end
+the terminal. Trimming after `CSI 3 J` was dropped: it holds the allocator
+for several milliseconds, and compact history leaves little to return.
+
 ## December 20, 2026 direct rendering below a fixed header
 
 A program can replace nearly every row without adding anything to

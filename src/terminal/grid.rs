@@ -80,6 +80,9 @@ pub struct Hyperlink {
     pub url: String,
 }
 
+/// Column indexes in compact rows take 16 bits.
+const MAX_COLUMNS: usize = u16::MAX as usize;
+
 /// Maximum scrollback lines
 const MAX_SCROLLBACK: usize = 10000;
 const MAX_GRAPHEME_BYTES: usize = 256;
@@ -592,6 +595,28 @@ impl Cell {
         EMPTY_CELL.get_or_init(|| Cell::empty())
     }
 
+    /// The style of the cell. The emoji flag belongs to its text.
+    #[inline]
+    fn pen(&self) -> Pen {
+        Pen { fg: self.fg, bg: self.bg, attrs: self.attrs - CellAttrs::IS_EMOJI,
+            underline_style: self.underline_style, underline_color: self.underline_color }
+    }
+
+    #[inline]
+    fn has_pen(&self, pen: &Pen) -> bool {
+        self.fg == pen.fg && self.bg == pen.bg && self.attrs - CellAttrs::IS_EMOJI == pen.attrs
+            && self.underline_style == pen.underline_style && self.underline_color == pen.underline_color
+    }
+
+    #[inline]
+    fn set_pen(&mut self, pen: &Pen) {
+        self.fg = pen.fg;
+        self.bg = pen.bg;
+        self.attrs = pen.attrs;
+        self.underline_style = pen.underline_style;
+        self.underline_color = pen.underline_color;
+    }
+
     /// Backward compatible: returns first character
     pub fn ch(&self) -> char {
         self.grapheme.chars().next().unwrap_or(' ')
@@ -618,13 +643,13 @@ pub(crate) struct DisplayRow<'a>(&'a Row);
 
 impl<'a> DisplayRow<'a> {
     pub fn ascii(self) -> Option<&'a [u8]> {
-        (self.0.cells.get().is_none() && self.0.spans.is_empty()).then_some(&self.0.ascii)
+        self.0.plain()
     }
 
     /// The pane clear covers these runs. Compact ASCII cannot contain
     /// hyperlinks or transition glyphs. Dense rows need the cell scan.
     pub fn foreground_only(self) -> bool {
-        self.0.cells.get().is_none() && self.0.spans.iter().all(|span| matches!(span,
+        self.0.cells.get().is_none() && self.0.links.is_none() && self.0.spans.iter().all(|span| matches!(span,
             Span::Styled { pen, .. } if pen.bg == Color::Default
                 && !pen.attrs.contains(CellAttrs::INVERSE)
                 && pen.underline_style == UnderlineStyle::None))
@@ -646,23 +671,78 @@ struct Row {
     // Ordered non-overlapping exceptions on a compact line. Destructive
     // edits materialize the line first, including both halves of wide cells.
     spans: Vec<Span>,
+    /// Hyperlinks (OSC 8) by column range, in order. Rare enough to box.
+    links: Option<Box<Links>>,
     cells: std::cell::OnceCell<Vec<Cell>>,
 }
 
+type Links = Vec<(u16, u16, Arc<Hyperlink>)>;
+
 #[derive(Clone)]
 enum Span {
-    // A default-style double-width BMP scalar fits exactly in its two
-    // column bytes. Only span-free columns may be read directly as ASCII.
-    Wide { start: usize, end: usize },
-    Styled { start: usize, end: usize, pen: Pen },
-    Symbol { start: usize, text: SmolStr, width: u8, emoji: bool, tail_emoji: bool },
+    // A double-width BMP scalar fits exactly in its two column bytes.
+    // Only span-free columns may be read directly as ASCII.
+    Wide { start: u16, end: u16, pen: Pen },
+    Styled { start: u16, end: u16, pen: Pen },
+    /// One scalar, repeated to `end`. Rules and bars are long runs.
+    Glyph { start: u16, end: u16, pen: Pen, ch: char, shape: Shape },
+    /// Several scalars in the default style.
+    Cluster { start: u16, shape: Shape, text: SmolStr },
+    Rich { start: u16, shape: Shape, data: Box<(SmolStr, Pen)> },
+}
+// History keeps one entry per change of style or script.
+const _: () = assert!(std::mem::size_of::<Span>() == 32);
+
+bitflags! {
+    #[derive(Clone, Copy, PartialEq)]
+    struct Shape: u8 {
+        const WIDE = 1;
+        const EMOJI = 2;
+        /// The continuation cell carries the emoji flag as well.
+        const TAIL_EMOJI = 4;
+    }
+}
+
+impl Shape {
+    fn new(width: u8, emoji: bool, tail_emoji: bool) -> Self {
+        let mut shape = Self::empty();
+        shape.set(Self::WIDE, width == 2);
+        shape.set(Self::EMOJI, emoji);
+        shape.set(Self::TAIL_EMOJI, tail_emoji);
+        shape
+    }
+
+    fn width(self) -> usize { 1 + usize::from(self.contains(Self::WIDE)) }
+}
+
+/// A grapheme outside the ASCII and plain double-width runs.
+struct Symbol {
+    start: usize,
+    text: SmolStr,
+    pen: Pen,
+    shape: Shape,
 }
 
 impl Span {
+    fn start(&self) -> usize {
+        usize::from(match self {
+            Self::Styled { start, .. } | Self::Wide { start, .. } | Self::Glyph { start, .. }
+                | Self::Cluster { start, .. } | Self::Rich { start, .. } => *start,
+        })
+    }
+
     fn end(&self) -> usize {
         match self {
-            Self::Styled { end, .. } | Self::Wide { end, .. } => *end,
-            Self::Symbol { start, width, .. } => start + *width as usize,
+            Self::Styled { end, .. } | Self::Wide { end, .. } | Self::Glyph { end, .. } => usize::from(*end),
+            Self::Cluster { start, shape, .. } | Self::Rich { start, shape, .. } => usize::from(*start) + shape.width(),
+        }
+    }
+
+    fn pen(&self) -> Option<&Pen> {
+        match self {
+            Self::Styled { pen, .. } | Self::Wide { pen, .. } | Self::Glyph { pen, .. } => Some(pen),
+            Self::Cluster { .. } => None,
+            Self::Rich { data, .. } => Some(&data.1),
         }
     }
 }
@@ -783,14 +863,71 @@ impl Row {
         match self.cells.get() {
             Some(cells) => cells.iter().any(|c| c.attrs.contains(CellAttrs::IS_EMOJI)
                 || c.ch() as u32 >= 0x1f000),
-            None => self.spans.iter().any(|s| matches!(s, Span::Symbol { .. })),
+            None => self.spans.iter().any(|s| match s {
+                Span::Styled { .. } | Span::Wide { .. } => false,
+                Span::Glyph { shape, ch, .. } => shape.contains(Shape::EMOJI) || *ch as u32 >= 0x1f000,
+                Span::Cluster { shape, text, .. } => shape.contains(Shape::EMOJI)
+                    || text.chars().next().is_some_and(|ch| ch as u32 >= 0x1f000),
+                Span::Rich { shape, data, .. } => shape.contains(Shape::EMOJI)
+                    || data.0.chars().next().is_some_and(|ch| ch as u32 >= 0x1f000),
+            }),
         }
+    }
+
+    /// The text of a row without styles, links or other scripts.
+    fn plain(&self) -> Option<&[u8]> {
+        (self.cells.get().is_none() && self.spans.is_empty() && self.links.is_none()).then_some(self.ascii.as_slice())
+    }
+
+    /// First column after the last span or link.
+    #[inline]
+    fn rich_end(&self) -> usize {
+        let end = self.spans.last().map_or(0, Span::end);
+        match &self.links {
+            None => end,
+            Some(links) => links.last().map_or(end, |l| end.max(usize::from(l.1))),
+        }
+    }
+
+    /// Blank a compact row from `col` on. Return false if the row needs
+    /// its cells, or if `col` would split a wide character.
+    fn erase_tail(&mut self, col: usize, bg: Color) -> bool {
+        // An expanded copy is disposable while the bytes are present.
+        if self.ascii.is_empty() || col > self.ascii.len() { return false; }
+        let at = col as u16;
+        if self.rich_end() > col {
+            let keep = self.spans.partition_point(|span| span.start() < col);
+            let split = self.spans[..keep].last().is_some_and(|span| span.end() > col && match span {
+                Span::Styled { .. } => false,
+                Span::Wide { start, .. } => (at - start) % 2 != 0,
+                Span::Glyph { start, shape, .. } => usize::from(at - start) % shape.width() != 0,
+                Span::Cluster { .. } | Span::Rich { .. } => true,
+            });
+            if split { return false; }
+            self.spans.truncate(keep);
+            if let Some(Span::Styled { end, .. } | Span::Wide { end, .. } | Span::Glyph { end, .. }) = self.spans.last_mut() {
+                *end = at.min(*end);
+            }
+            if let Some(links) = &mut self.links {
+                links.retain(|l| l.0 < at);
+                if let Some(last) = links.last_mut() { last.1 = at.min(last.1); }
+                if links.is_empty() { self.links = None; }
+            }
+        }
+        self.cells.take();
+        self.ascii[col..].fill(b' ');
+        self.style(col, self.ascii.len(), &Pen { bg, ..Pen::default() });
+        true
     }
 
     /// Drop cells that were only expanded for reading. Any mutable access
     /// empties `ascii`, which marks the cells as the only copy.
     fn compact(&mut self) {
-        if !self.ascii.is_empty() { self.cells.take(); }
+        if !self.ascii.is_empty() {
+            self.cells.take();
+        } else if let Some(row) = self.cells.get().and_then(|cells| Self::from_cells(cells)) {
+            *self = Self { prompt: self.prompt, bookmark: self.bookmark, ..row };
+        }
     }
 
     // Reading a default character must not expand an entire history row.
@@ -799,7 +936,7 @@ impl Row {
         if let Some(cells) = self.cells.get() {
             return cells.get(col);
         }
-        if self.spans.last().is_some_and(|span| col < span.end()) {
+        if col < self.rich_end() {
             return self.as_slice().get(col);
         }
         static ASCII: OnceLock<[Cell; 128]> = OnceLock::new();
@@ -813,12 +950,12 @@ impl Row {
     /// Resize without reflow. Extend only plain background padding, never
     /// the attributes or link of the last printed character.
     fn resize_columns(&mut self, cols: usize) {
-        if self.cells.get().is_none() && self.spans.last().is_none_or(|s| s.end() <= cols) {
+        if self.can_append(cols) {
             if let Some(Span::Styled { end, pen, .. }) = self.spans.last_mut() {
-                if *end == self.ascii.len() && self.ascii.last() == Some(&b' ')
+                if usize::from(*end) == self.ascii.len() && self.ascii.last() == Some(&b' ')
                     && *pen == (Pen { bg: pen.bg, ..Pen::default() })
                 {
-                    *end = cols;
+                    *end = cols as u16;
                 }
             }
             self.ascii.resize(cols, b' ');
@@ -839,43 +976,59 @@ impl Row {
     // Reflow works in cells, but keeping that representation in history
     // would permanently expand every line after a single width change.
     fn from_reflow(cells: Vec<Cell>) -> Self {
+        Self::from_cells(&cells).unwrap_or_else(|| Self::dense(cells))
+    }
+
+    /// The compact form of `cells`, or None if it cannot represent them.
+    fn from_cells(cells: &[Cell]) -> Option<Self> {
+        let ascii = |c: &Cell| c.width == 1 && c.grapheme.len() == 1 && !c.attrs.contains(CellAttrs::IS_EMOJI);
         let mut row = Self::blank(cells.len());
         let mut col = 0;
         while col < cells.len() {
             let c = &cells[col];
-            if c.hyperlink.is_some() || !matches!(c.width, 1 | 2) {
-                return Self::dense(cells);
-            }
-            if c.width == 1 && c.grapheme.len() == 1 && c.grapheme.is_ascii() {
-                let pen = Pen { fg: c.fg, bg: c.bg, attrs: c.attrs,
-                    underline_style: c.underline_style, underline_color: c.underline_color };
-                row.write_ascii(col, c.grapheme.as_bytes(), &pen);
+            let pen = c.pen();
+            let start = col;
+            if ascii(c) {
+                loop {
+                    row.ascii[col] = cells[col].grapheme.as_bytes()[0];
+                    col += 1;
+                    if !cells.get(col).is_some_and(|next| ascii(next) && next.hyperlink == c.hyperlink && next.has_pen(&pen)) { break; }
+                }
+                row.style(start, col, &pen);
             } else {
-                let plain = |cell: &Cell| cell.fg == Color::Default && cell.bg == Color::Default
-                    && cell.underline_style == UnderlineStyle::None && cell.underline_color.is_none()
-                    && cell.hyperlink.is_none() && (cell.attrs - CellAttrs::IS_EMOJI).is_empty();
-                let tail = cells.get(col + 1).filter(|_| c.width == 2);
-                if !plain(c) || (c.width == 2 && !tail.is_some_and(|t|
-                    t.width == 0 && t.grapheme.is_empty() && plain(t))) {
-                    return Self::dense(cells);
+                let emoji = c.attrs.contains(CellAttrs::IS_EMOJI);
+                let mut tail_emoji = false;
+                match c.width {
+                    1 => {}
+                    2 => {
+                        let tail = cells.get(col + 1)?;
+                        if tail.width != 0 || !tail.grapheme.is_empty() || tail.hyperlink != c.hyperlink || !tail.has_pen(&pen) {
+                            return None;
+                        }
+                        tail_emoji = tail.attrs.contains(CellAttrs::IS_EMOJI);
+                    }
+                    _ => return None,
                 }
-                if c.width == 2 && c.attrs.is_empty() && tail.is_some_and(|t| t.attrs.is_empty())
-                    && c.grapheme.chars().count() == 1 && (c.ch() as u32) <= 0xffff {
-                    row.ascii[col..col+2].copy_from_slice(&(c.ch() as u16).to_le_bytes());
-                    row.mark_wide(col, col+2);
+                let mut chars = c.grapheme.chars();
+                let ch = chars.next()?;
+                let single = chars.next().is_none();
+                if single && c.width == 2 && !emoji && !tail_emoji && ch.len_utf16() == 1 {
+                    row.push_wide(col, ch as u16, &pen);
                 } else {
-                    row.spans.push(Span::Symbol { start: col, text: c.grapheme.clone(), width: c.width,
-                        emoji: c.attrs.contains(CellAttrs::IS_EMOJI),
-                        tail_emoji: tail.is_some_and(|t| t.attrs.contains(CellAttrs::IS_EMOJI)) });
+                    let shape = Shape::new(c.width, emoji, tail_emoji);
+                    if single { row.push_glyph(col, ch, shape, &pen); }
+                    else { row.push_symbol(Symbol { start: col, text: c.grapheme.clone(), pen, shape }); }
                 }
+                col += usize::from(c.width);
             }
-            col += c.width as usize;
+            if let Some(link) = &c.hyperlink { row.link(start, col, link); }
         }
-        row
+        row.spans.shrink_to_fit();
+        Some(row)
     }
 
     fn dense(cells: Vec<Cell>) -> Self {
-        Self { prompt: false, bookmark: false, ascii: Vec::new(), spans: Vec::new(), cells: cells.into() }
+        Self { cells: cells.into(), ..Self::default() }
     }
 
     fn reset(&mut self, cols: usize, bg: Color) {
@@ -888,35 +1041,136 @@ impl Row {
         } else {
             self.spans.clear();
         }
-        if bg == Color::Default {
-            self.cells.take();
-            self.ascii.clear();
-            self.ascii.resize(cols, b' ');
-        } else {
-            self.ascii.clear();
-            self.cells.get_or_init(Vec::new);
-            let cells = self.cells.get_mut().unwrap();
-            cells.clear();
-            cells.resize_with(cols, || Cell { bg, ..Cell::empty() });
-        }
+        if self.links.is_some() { self.links = None; }
+        self.cells.take();
+        self.ascii.clear();
+        self.ascii.resize(cols, b' ');
+        self.style(0, cols, &Pen { bg, ..Pen::default() });
+    }
+
+    /// Open the plain background fill at the end of the row for a write at `col`.
+    #[inline]
+    fn open_fill(&mut self, col: usize) -> Option<Color> {
+        if self.cells.get().is_some() { return None; }
+        let Some(Span::Styled { start, end, pen }) = self.spans.last_mut() else { return None };
+        let bg = pen.bg;
+        if usize::from(*end) != self.ascii.len() || usize::from(*end) <= col || usize::from(*start) > col
+            || *pen != (Pen { bg, ..Pen::default() }) || self.links.as_ref().is_some_and(|l| l.last().is_some_and(|l| usize::from(l.1) > col))
+            || self.ascii[col..].iter().any(|&b| b != b' ') { return None; }
+        if usize::from(*start) == col { self.spans.pop(); } else { *end = col as u16; }
+        Some(bg)
+    }
+
+    #[inline]
+    fn close_fill(&mut self, col: usize, fill: Option<Color>) {
+        if let Some(bg) = fill { self.style(col, self.ascii.len(), &Pen { bg, ..Pen::default() }); }
     }
 
     #[inline]
     fn can_append(&self, col: usize) -> bool {
-        self.cells.get().is_none() && self.spans.last().is_none_or(|span| span.end() <= col)
+        self.cells.get().is_none() && self.rich_end() <= col
     }
 
-    fn trailing_symbol(&mut self, col: usize) -> Option<&mut Span> {
-        if self.cells.get().is_some() { return None; }
-        self.spans.last_mut().filter(|span| span.end() == col + 1)
+    /// The grapheme ending at `col` if nothing on a compact row follows it.
+    fn last_symbol(&self, col: usize) -> Option<Symbol> {
+        if self.cells.get().is_some() || self.links.is_some() || !self.can_append(col + 1) { return None; }
+        let one = |ch| char_to_smolstr(ch);
+        let ascii = |pen: &Pen| Symbol { start: col, text: one(self.ascii[col] as char), pen: pen.clone(), shape: Shape::empty() };
+        Some(match self.spans.last().filter(|s| s.end() == col + 1) {
+            None => ascii(&Pen::default()),
+            Some(Span::Styled { pen, .. }) => ascii(pen),
+            Some(Span::Wide { pen, .. }) => {
+                let cp = u16::from_le_bytes([self.ascii[col - 1], self.ascii[col]]);
+                Symbol { start: col - 1, text: one(char::from_u32(cp.into())?), pen: pen.clone(), shape: Shape::WIDE }
+            }
+            Some(Span::Glyph { pen, ch, shape, .. }) =>
+                Symbol { start: col + 1 - shape.width(), text: one(*ch), pen: pen.clone(), shape: *shape },
+            Some(Span::Cluster { start, shape, text }) =>
+                Symbol { start: usize::from(*start), text: text.clone(), pen: Pen::default(), shape: *shape },
+            Some(Span::Rich { start, shape, data }) =>
+                Symbol { start: usize::from(*start), text: data.0.clone(), pen: data.1.clone(), shape: *shape },
+        })
+    }
+
+    /// Replace the grapheme returned by `last_symbol`.
+    fn replace_last_symbol(&mut self, symbol: Symbol) {
+        let at = symbol.start as u16;
+        if let Some(span) = self.spans.last_mut().filter(|s| s.end() > symbol.start) {
+            match span {
+                Span::Styled { start, end, .. } | Span::Wide { start, end, .. }
+                    | Span::Glyph { start, end, .. } if *start < at => *end = at,
+                _ => { self.spans.pop(); }
+            }
+        }
+        self.ascii[symbol.start..symbol.start + symbol.shape.width()].fill(b' ');
+        self.push_symbol(symbol);
+    }
+
+    fn push_symbol(&mut self, symbol: Symbol) {
+        let Symbol { start, text, pen, shape } = symbol;
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if shape == Shape::WIDE && ch.len_utf16() == 1 {
+                self.push_wide(start, ch as u16, &pen);
+            } else {
+                self.push_glyph(start, ch, shape, &pen);
+            }
+        } else {
+            self.push_cluster(start, text, shape, &pen);
+        }
+    }
+
+    #[inline]
+    fn push_cluster(&mut self, start: usize, text: SmolStr, shape: Shape, pen: &Pen) {
+        let start = start as u16;
+        self.spans.push(if *pen == Pen::default() {
+            Span::Cluster { start, shape, text }
+        } else {
+            Span::Rich { start, shape, data: Box::new((text, pen.clone())) }
+        });
+    }
+
+    #[inline]
+    fn push_glyph(&mut self, at: usize, ch: char, shape: Shape, pen: &Pen) {
+        let (start, end) = (at as u16, (at + shape.width()) as u16);
+        if let Some(Span::Glyph { end: last, pen: prev, ch: same, shape: prev_shape, .. }) = self.spans.last_mut() {
+            if *last == start && *same == ch && *prev_shape == shape && prev == pen {
+                *last = end;
+                return;
+            }
+        }
+        self.spans.push(Span::Glyph { start, end, pen: pen.clone(), ch, shape });
+    }
+
+    #[inline]
+    fn push_wide(&mut self, col: usize, cp: u16, pen: &Pen) {
+        self.ascii[col..col + 2].copy_from_slice(&cp.to_le_bytes());
+        self.mark_wide(col, col + 2, pen);
+    }
+
+    fn link(&mut self, start: usize, end: usize, link: &Arc<Hyperlink>) {
+        let links = self.links.get_or_insert_with(Default::default);
+        if let Some((_, last, prev)) = links.last_mut() {
+            if usize::from(*last) == start && (Arc::ptr_eq(prev, link) || prev == link) {
+                *last = end as u16;
+                return;
+            }
+        }
+        links.push((start as u16, end as u16, link.clone()));
     }
 
     fn write_ascii(&mut self, start: usize, bytes: &[u8], pen: &Pen) {
         let end = start + bytes.len();
         self.ascii[start..end].copy_from_slice(bytes);
-        if *pen == Pen::default() || bytes.is_empty() {
+        self.style(start, end, pen);
+    }
+
+    #[inline]
+    fn style(&mut self, start: usize, end: usize, pen: &Pen) {
+        if *pen == Pen::default() || start == end {
             return;
         }
+        let (start, end) = (start as u16, end as u16);
         if let Some(Span::Styled { end: last, pen: prev, .. }) = self.spans.last_mut() {
             if *last == start && prev == pen {
                 *last = end;
@@ -928,7 +1182,7 @@ impl Row {
 
     /// Combine short emoji sequences directly from their UTF-8 bytes. Leave
     /// partial sequences, modifiers and ambiguous boundaries to put_char.
-    fn append_emoji(&mut self, start: usize, bytes: &[u8], last: &mut char) -> usize {
+    fn append_emoji(&mut self, start: usize, bytes: &[u8], pen: &Pen, last: &mut char) -> usize {
         // Bound lookahead even for a continuous stream of non-ASCII text.
         let bytes = &bytes[..bytes.len().min(14)];
         let len = if let Some(word) = bytes.first_chunk::<8>() {
@@ -957,16 +1211,18 @@ impl Row {
                 && chars.next().is_none() => {}
             _ => return 0,
         }
-        self.spans.push(Span::Symbol {
-            start, text: SmolStr::new_inline(text), width: 2, emoji: true, tail_emoji: true,
-        });
+        if text.len() == base.len_utf8() {
+            self.push_glyph(start, base, Shape::all(), pen);
+        } else {
+            self.push_cluster(start, SmolStr::new_inline(text), Shape::all(), pen);
+        }
         *last = base;
         len
     }
 
     /// Append complete UTF-8 triples of ordinary double-width characters.
     /// Other scalars (including combining marks) go through put_char.
-    fn append_wide(&mut self, start: usize, bytes: &[u8], last_char: &mut char) -> usize {
+    fn append_wide(&mut self, start: usize, bytes: &[u8], pen: &Pen, last_char: &mut char) -> usize {
         let mut end = start;
         let mut last = 0;
         #[cfg(target_arch = "x86_64")]
@@ -1001,20 +1257,21 @@ impl Row {
             last = cp;
         }
         if end > start {
-            self.mark_wide(start, end);
+            self.mark_wide(start, end, pen);
             *last_char = char::from_u32(last.into()).unwrap();
         }
         (end - start) / 2 * 3
     }
 
-    fn mark_wide(&mut self, start: usize, end: usize) {
-        if let Some(Span::Wide { end: prev, .. }) = self.spans.last_mut() {
-            if *prev == start {
-                *prev = end;
+    fn mark_wide(&mut self, start: usize, end: usize, pen: &Pen) {
+        let (start, end) = (start as u16, end as u16);
+        if let Some(Span::Wide { end: last, pen: prev, .. }) = self.spans.last_mut() {
+            if *last == start && prev == pen {
+                *last = end;
                 return;
             }
         }
-        self.spans.push(Span::Wide { start, end });
+        self.spans.push(Span::Wide { start, end, pen: pen.clone() });
     }
 
     fn expand(&self) -> Vec<Cell> {
@@ -1026,40 +1283,47 @@ impl Row {
             cell
         }).collect();
         for span in &self.spans {
+            let range = span.start()..span.end();
+            if let Some(pen) = span.pen().filter(|pen| **pen != Pen::default()) {
+                for cell in &mut cells[range.clone()] { cell.set_pen(pen); }
+            }
+            let mut put = |col: usize, text: SmolStr, shape: Shape| {
+                let head = &mut cells[col];
+                head.grapheme = text;
+                head.width = shape.width() as u8;
+                head.attrs.set(CellAttrs::IS_EMOJI, shape.contains(Shape::EMOJI));
+                if shape.contains(Shape::WIDE) {
+                    let tail = &mut cells[col + 1];
+                    tail.grapheme = SmolStr::new_inline("");
+                    tail.width = 0;
+                    tail.attrs.set(CellAttrs::IS_EMOJI, shape.contains(Shape::TAIL_EMOJI));
+                }
+            };
             match span {
-                Span::Wide { start, end } => {
-                    for col in (*start..*end).step_by(2) {
-                        let cp = u16::from_le_bytes([self.ascii[col], self.ascii[col + 1]]);
-                        cells[col].grapheme = char_to_smolstr(char::from_u32(cp.into()).unwrap());
-                        cells[col].width = 2;
-                        cells[col + 1].grapheme = SmolStr::new_inline("");
-                        cells[col + 1].width = 0;
-                    }
-                }
-                Span::Styled { start, end, pen } => {
-                    for cell in &mut cells[*start..*end] {
-                        cell.fg = pen.fg;
-                        cell.bg = pen.bg;
-                        cell.attrs = pen.attrs;
-                        cell.underline_style = pen.underline_style;
-                        cell.underline_color = pen.underline_color;
-                    }
-                }
-                Span::Symbol { start, text, width, emoji, tail_emoji } => {
-                    let head = &mut cells[*start];
-                    head.grapheme = text.clone();
-                    head.width = *width;
-                    head.attrs.set(CellAttrs::IS_EMOJI, *emoji);
-                    if *width == 2 {
-                        let tail = &mut cells[start + 1];
-                        tail.grapheme = SmolStr::new_inline("");
-                        tail.width = 0;
-                        tail.attrs.set(CellAttrs::IS_EMOJI, *tail_emoji);
-                    }
-                }
+                Span::Styled { .. } => {}
+                Span::Wide { .. } => for col in range.step_by(2) {
+                    let cp = u16::from_le_bytes([self.ascii[col], self.ascii[col + 1]]);
+                    put(col, char_to_smolstr(char::from_u32(cp.into()).unwrap()), Shape::WIDE);
+                },
+                Span::Glyph { ch, shape, .. } => for col in range.step_by(shape.width()) {
+                    put(col, char_to_smolstr(*ch), *shape);
+                },
+                Span::Cluster { shape, text, .. } => put(range.start, text.clone(), *shape),
+                Span::Rich { shape, data, .. } => put(range.start, data.0.clone(), *shape),
             }
         }
+        for (start, end, link) in self.links.iter().flat_map(|links| links.iter()) {
+            for cell in &mut cells[usize::from(*start)..usize::from(*end)] { cell.hyperlink = Some(link.clone()); }
+        }
         cells
+    }
+}
+
+#[cfg(test)]
+impl Row {
+    /// The cells without filling the cache.
+    fn expand_or_cells(&self) -> Vec<Cell> {
+        self.cells.get().cloned().unwrap_or_else(|| self.expand())
     }
 }
 
@@ -1548,6 +1812,7 @@ impl Grid {
 
     /// Create grid with specified size and scrollback limit
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        let cols = cols.min(MAX_COLUMNS);
         // Initialize default tab stops at every 8th column
         let mut tab_stops = vec![false; cols];
         Self::default_tab_stops(&mut tab_stops);
@@ -1689,8 +1954,8 @@ impl Grid {
             let line = &self.cells[row];
             let blinking = match line.cells.get() {
                 Some(cells) => cells.iter().any(|cell| cell.attrs.contains(CellAttrs::BLINK)),
-                None => line.spans.iter().any(|span| matches!(span,
-                    Span::Styled { pen, .. } if pen.attrs.contains(CellAttrs::BLINK))),
+                None => line.spans.iter().any(|span|
+                    span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::BLINK))),
             };
             if blinking
             {
@@ -2298,6 +2563,19 @@ impl Grid {
             return;
         };
 
+        let normalize = |base: &str| {
+            // Add combining character to grapheme, then NFC normalization
+            (!base.is_empty() && base.len() + combining.len_utf8() <= MAX_GRAPHEME_BYTES)
+                .then(|| SmolStr::new(base.chars().chain([combining]).nfc().collect::<String>()))
+        };
+        if let Some(mut symbol) = self.cells[row].last_symbol(col) {
+            let Some(text) = normalize(&symbol.text) else { return };
+            symbol.text = text;
+            self.cells[row].replace_last_symbol(symbol);
+            self.mark_edited(row);
+            return;
+        }
+
         // Go back to head cell if continuation cell
         let col = if self.cell(row, col).width == 0 && col > 0 {
             col - 1
@@ -2305,20 +2583,8 @@ impl Grid {
             col
         };
 
-        let base_grapheme = &self.cell(row, col).grapheme;
-        if base_grapheme.is_empty()
-            || base_grapheme.len() + combining.len_utf8() > MAX_GRAPHEME_BYTES
-        {
-            return;
-        }
-
-        // Add combining character to grapheme
-        let mut combined = base_grapheme.to_string();
-        combined.push(combining);
-
-        // NFC normalization
-        let normalized: String = combined.nfc().collect();
-        self.cell_mut(row, col).grapheme = SmolStr::new(&normalized);
+        let Some(text) = normalize(&self.cell(row, col).grapheme) else { return };
+        self.cell_mut(row, col).grapheme = text;
         self.mark_edited(row);
     }
 
@@ -2379,17 +2645,16 @@ impl Grid {
         }
 
         // Only the last span can grow without disturbing another rich cell.
-        if let Some(Span::Symbol { start, text, width, emoji, tail_emoji }) =
-            self.cells[row].trailing_symbol(col)
-        {
-            let Some((mark, widen)) = extend(text, ch) else { return false };
-            *emoji |= mark;
-            if widen && *width == 1 && *start + 1 < self.cols {
-                *width = 2;
-                *tail_emoji = *emoji;
-                self.cursor_col = *start + 2;
+        if let Some(mut symbol) = self.cells[row].last_symbol(col).filter(|_| !self.modes.insert_mode) {
+            let Some((mark, widen)) = extend(&mut symbol.text, ch) else { return false };
+            if mark { symbol.shape.insert(Shape::EMOJI); }
+            if widen && symbol.shape.width() == 1 && symbol.start + 1 < self.cols {
+                symbol.shape.insert(Shape::WIDE);
+                symbol.shape.set(Shape::TAIL_EMOJI, symbol.shape.contains(Shape::EMOJI));
+                self.cursor_col = symbol.start + 2;
                 self.remove_images_at_cell(row, col + 1, 1);
             }
+            self.cells[row].replace_last_symbol(symbol);
             self.mark_edited(row);
             return true;
         }
@@ -2461,8 +2726,10 @@ impl Grid {
             append_scalar(text, ch);
             true
         }
-        let merged = if let Some(Span::Symbol { text, .. }) = self.cells[row].trailing_symbol(col) {
-            merge(text, ch)
+        let merged = if let Some(mut symbol) = self.cells[row].last_symbol(col) {
+            let merged = merge(&mut symbol.text, ch);
+            if merged { self.cells[row].replace_last_symbol(symbol); }
+            merged
         } else {
             let col = self.find_wide_char_head(row, col);
             is_regional_indicator(self.cell(row, col).ch())
@@ -2501,12 +2768,14 @@ impl Grid {
     pub(super) fn put_mixed_prefix(&mut self, bytes: &[u8]) -> usize {
         let mut col = self.cursor_col;
         if col + 1 >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
-            || self.pen != Pen::default()
+            || self.sixel_on_cursor_row()
         {
             return 0;
         }
+        let start = col;
+        let styled = self.pen != Pen::default();
         let Some(line) = self.cells.get_mut(self.cursor_row) else { return 0 };
+        let fill = line.open_fill(col);
         if !line.can_append(col) { return 0; }
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         let mut used = 0;
@@ -2514,13 +2783,13 @@ impl Grid {
             let rest = &bytes[used..];
             match rest[0] {
                 0xe3..=0xe9 => {
-                    let n = line.append_wide(col, rest, &mut self.last_char);
+                    let n = line.append_wide(col, rest, &self.pen, &mut self.last_char);
                     if n == 0 { break; }
                     used += n;
                     col += n / 3 * 2;
                 }
                 0xe2 | 0xf0 if col + 1 < self.cols => {
-                    let n = line.append_emoji(col, rest, &mut self.last_char);
+                    let n = line.append_emoji(col, rest, &self.pen, &mut self.last_char);
                     if n == 0 { break; }
                     used += n;
                     col += 2;
@@ -2528,6 +2797,7 @@ impl Grid {
                 b' '..=b'~' if matches!(charset, Charset::Ascii) => {
                     let n = printable_prefix(&rest[..rest.len().min(self.cols - col)]);
                     line.ascii[col..col + n].copy_from_slice(&rest[..n]);
+                    if styled { line.style(col, col + n, &self.pen); }
                     self.last_char = rest[n - 1] as char;
                     used += n;
                     col += n;
@@ -2535,7 +2805,9 @@ impl Grid {
                 _ => break,
             }
         }
+        line.close_fill(col, fill);
         if used > 0 {
+            if let Some(link) = &self.current_hyperlink { line.link(start, col, link); }
             self.cursor_col = col;
             self.mark_edited(self.cursor_row);
         }
@@ -2547,8 +2819,7 @@ impl Grid {
     pub(super) fn put_ascii_prefix(&mut self, bytes: &[u8]) -> usize {
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         if self.cursor_col >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
-            || !matches!(charset, Charset::Ascii)
+            || self.sixel_on_cursor_row() || !matches!(charset, Charset::Ascii)
         {
             return 0;
         }
@@ -2556,10 +2827,15 @@ impl Grid {
         let end = start + (self.cols - self.cursor_col).min(bytes.len());
         let target = &mut self.cells[row];
         let mut written = 0;
+        let fill = target.open_fill(start);
         if target.can_append(start) {
             let run = &bytes[..end - start];
             written = printable_prefix(run);
             target.write_ascii(start, &run[..written], &self.pen);
+            if let Some(link) = self.current_hyperlink.as_ref().filter(|_| written != 0) {
+                target.link(start, start + written, link);
+            }
+            target.close_fill(start + written, fill);
         } else {
             for (cell, &byte) in target[start..end].iter_mut().zip(bytes) {
                 if !matches!(byte, b' '..=b'~') || cell.width != 1 { break; }
@@ -2569,7 +2845,7 @@ impl Grid {
                     bg: self.pen.bg,
                     attrs: self.pen.attrs,
                     width: 1,
-                    hyperlink: None,
+                    hyperlink: self.current_hyperlink.clone(),
                     underline_style: self.pen.underline_style,
                     underline_color: self.pen.underline_color,
                 };
@@ -2749,8 +3025,13 @@ impl Grid {
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
-            *self.cell_mut(self.cursor_row, self.cursor_col) =
-                Cell::wide_spacer(self.pen.fg, self.pen.bg, self.pen.attrs);
+            let spacer = Cell::wide_spacer(self.pen.fg, self.pen.bg, self.pen.attrs);
+            let (col, line) = (self.cursor_col, &mut self.cells[self.cursor_row]);
+            if line.can_append(col) {
+                line.write_ascii(col, b" ", &spacer.pen());
+            } else {
+                line[col] = spacer;
+            }
             self.mark_edited(self.cursor_row);
             self.soft_wrap();
         }
@@ -2794,18 +3075,14 @@ impl Grid {
             return;
         };
         let line = &mut self.cells[row];
-        let compact = forced.is_none() && self.current_hyperlink.is_none() && line.can_append(col);
-        let symbol = compact && !ch.is_ascii() && self.pen == Pen::default();
+        let fill = if forced.is_none() { line.open_fill(col) } else { None };
+        let compact = forced.is_none() && line.can_append(col);
         if compact && ch.is_ascii() {
             line.write_ascii(col, &[ch as u8], &self.pen);
-        } else if symbol && char_width == 2 && !emoji && ch.len_utf16() == 1 {
-            line.ascii[col..col + 2].copy_from_slice(&(ch as u16).to_le_bytes());
-            line.mark_wide(col, col + 2);
-        } else if symbol {
-            line.spans.push(Span::Symbol {
-                start: col, text: char_to_smolstr(ch), width: char_width as u8,
-                emoji, tail_emoji: emoji,
-            });
+        } else if compact && char_width == 2 && !emoji && ch.len_utf16() == 1 {
+            line.push_wide(col, ch as u16, &self.pen);
+        } else if compact {
+            line.push_glyph(col, ch, Shape::new(char_width as u8, emoji, emoji), &self.pen);
         } else {
             self.clear_wide_char_at(row, col);
             self.cells[row][col] = Cell {
@@ -2820,8 +3097,11 @@ impl Grid {
             };
         }
 
-        // Compact wide spans materialize both cells together.
-        if char_width == 2 && !symbol {
+        if compact {
+            // Spans cover both halves of a wide character.
+            if let Some(link) = &self.current_hyperlink { self.cells[row].link(col, col + char_width, link); }
+            self.cells[row].close_fill(col + char_width, fill);
+        } else if char_width == 2 {
             let next_col = self.cursor_col + 1;
             if next_col < self.cols {
                 // Also clear existing wide character at continuation cell
@@ -2902,15 +3182,18 @@ impl Grid {
 
     fn already_blank(&self, row: usize, start: usize, end: usize) -> bool {
         let line = &self.cells[row];
-        if line.prompt || self.wrapped_lines[row] || !self.image_placements.is_empty() {
+        if line.prompt || line.bookmark || self.wrapped_lines[row] || !self.image_placements.is_empty() {
             return false;
         }
         if let Some(cells) = line.cells.get() {
             let blank = self.blank_cell();
             return cells[start..end].iter().all(|cell| cell == &blank);
         }
-        self.pen.bg == Color::Default && line.can_append(start)
-            && line.ascii[start..end].iter().all(|&b| b == b' ')
+        let bg = self.pen.bg;
+        let same = line.rich_end() <= start && bg == Color::Default
+            || line.links.is_none() && matches!(line.spans.last(), Some(Span::Styled { start: first, end: last, pen })
+                if usize::from(*first) <= start && usize::from(*last) >= end && *pen == (Pen { bg, ..Pen::default() }));
+        same && line.ascii[start..end].iter().all(|&b| b == b' ')
     }
 
     pub fn protected(&self) -> bool {
@@ -3055,6 +3338,10 @@ impl Grid {
         self.output_changed = true;
         let blank = self.blank_cell();
         match mode {
+            0 if self.cells[row].erase_tail(start, self.pen.bg) => {
+                self.wrapped_lines[row] = false;
+                self.remove_images_at_cell(row, start, self.cols.saturating_sub(start));
+            }
             0 => {
                 // Also clear left neighbor head cell if start position is continuation cell (width=0)
                 if self.cursor_col < self.cols && self.cell(row, self.cursor_col).width == 0 {
@@ -3349,6 +3636,7 @@ impl Grid {
     }
 
     fn push_history(&mut self, row: Row, wrapped: bool) {
+        let expanded = row.cells.get().is_some();
         // Grow geometrically without allocating a final power-of-two
         // block beyond the configured limit. Full history reuses the
         // evicted row and already has a free slot.
@@ -3359,6 +3647,8 @@ impl Grid {
         }
         self.scrollback.push_back(row);
         self.scrollback_wrapped.push_back(wrapped);
+        // Drawing expands visible rows, and edits leave only cells.
+        if expanded { self.scrollback.back_mut().unwrap().compact(); }
     }
 
     /// Release the cell cache of history rows that left the viewport.
@@ -3379,7 +3669,7 @@ impl Grid {
 
     pub(crate) fn plain_row(&self, row: usize) -> Option<&[u8]> {
         let row = &self.cells[row];
-        (row.cells.get().is_none() && row.spans.is_empty()).then_some(&row.ascii)
+        row.plain()
     }
 
     /// Read compact history without permanently expanding thousands of
@@ -3399,31 +3689,41 @@ impl Grid {
         }
         let mut col = 0;
         for span in &row.spans {
-            let start = match span {
-                Span::Styled { .. } => continue,
-                Span::Wide { start, .. } | Span::Symbol { start, .. } => *start,
-            };
-            while col < start {
+            let spacer = span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::WIDE_SPACER));
+            if matches!(span, Span::Styled { .. }) && !spacer { continue; }
+            while col < span.start() {
                 line.push(row.ascii[col] as char);
                 columns.push((col, col + 1));
                 col += 1;
             }
-            if let Span::Symbol { text, .. } = span {
-                line.push_str(text);
-                columns.resize(line.len(), (col, span.end()));
-                col = span.end();
-            } else {
-                while col < span.end() {
+            match span {
+                // Wrap padding is not text.
+                _ if spacer => col = span.end(),
+                Span::Styled { .. } => {}
+                Span::Wide { .. } => while col < span.end() {
                     let cp = u16::from_le_bytes([row.ascii[col], row.ascii[col + 1]]);
                     line.push(char::from_u32(cp.into()).unwrap());
                     columns.resize(line.len(), (col, col + 2));
                     col += 2;
+                },
+                Span::Glyph { ch, shape, .. } => while col < span.end() {
+                    line.push(*ch);
+                    columns.resize(line.len(), (col, col + shape.width()));
+                    col += shape.width();
+                },
+                Span::Cluster { text, .. } => {
+                    line.push_str(text);
+                    columns.resize(line.len(), (col, span.end()));
+                    col = span.end();
+                }
+                Span::Rich { data, .. } => {
+                    line.push_str(&data.0);
+                    columns.resize(line.len(), (col, span.end()));
+                    col = span.end();
                 }
             }
         }
-        let spacer = matches!(row.spans.last(), Some(Span::Styled { pen, .. })
-            if pen.attrs.contains(CellAttrs::WIDE_SPACER));
-        for &byte in &row.ascii[col..row.ascii.len() - usize::from(spacer)] {
+        for &byte in &row.ascii[col..] {
             line.push(byte as char);
             columns.push((col, col + 1));
             col += 1;
@@ -5077,6 +5377,7 @@ impl Grid {
     pub(super) fn resize_tracking(&mut self, new_cols: usize, new_rows: usize,
         positions: &mut [Option<(usize, usize)>; 4],
     ) {
+        let new_cols = new_cols.min(MAX_COLUMNS);
         let oldest = self.scrollback_total - self.scrollback.len() as u64;
         // Inline images consume whole rows. Keep their previous heights until
         // reflow has accounted for the space the producer originally left.
@@ -5203,7 +5504,7 @@ impl Grid {
                     return cells.get(new_cols..).is_none_or(|tail| row_content_len(tail) == 0)
                         && cells.get(new_cols - 1).is_none_or(|cell| cell.width != 2);
                 }
-                row.spans.last().is_none_or(|span| span.end() <= new_cols)
+                row.rich_end() <= new_cols
                     && row.ascii.get(new_cols..).is_none_or(|tail| tail.iter().all(|&b| b == b' '))
             })
         {
@@ -5876,7 +6177,7 @@ mod tests {
             assert_eq!(g.put_mixed_prefix(&bytes), 3);
         }
         assert_eq!(g.put_mixed_prefix("一二三".as_bytes()), 6);
-        assert!(matches!(g.cells[0].spans.as_slice(), [Span::Wide { start: 0, end: 14 }]));
+        assert!(matches!(g.cells[0].spans.as_slice(), [Span::Wide { start: 0, end: 14, .. }]));
         assert!(g.plain_row(0).is_none());
         assert_eq!(g.cell(0, 12).ch(), '二');
         assert_eq!(g.cell(0, 13).width, 0);
@@ -5925,6 +6226,126 @@ mod tests {
             for i in 0..compact.rows() {
                 assert_eq!(format!("{:?}", compact.screen_row(i)),
                     format!("{:?}", dense.screen_row(i)), "screen at column {col}");
+            }
+        }
+    }
+
+    /// Every operation gives the same cells whether the rows were compact,
+    /// expanded for drawing or already edited as cells.
+    #[test]
+    fn compact_rows_match_dense_cells_under_random_edits() {
+        let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
+            "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}"];
+        let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
+        for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rand = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as usize % n
+            };
+            let cols = 7 + rand(20);
+            // Compact, dense before each operation, and read before some.
+            let mut grids = [0; 3].map(|_| Grid::with_scrollback(cols, 4, 6));
+            for step in 0..150 {
+                let (op, a, b, c) = (rand(48), rand(45), rand(6), rand(256));
+                let read = rand(3) == 0;
+                for (i, g) in grids.iter_mut().enumerate() {
+                    if i == 1 { for row in g.cells.iter_mut() { let _ = row.as_mut_slice(); } }
+                    if i == 2 && read { for row in 0..g.rows { let _ = g.screen_row(row); } }
+                    let left = a % g.cols;
+                    let area = ((b % 3).min(g.rows - 1)..3.min(g.rows), left..(left + 1 + c % g.cols).min(g.cols));
+                    match op {
+                        0..=8 => {
+                            let bytes = text[a % text.len()].repeat(1 + b % 4);
+                            let mut rest = bytes.as_str();
+                            // Mix the batched writers with single characters.
+                            while let Some(ch) = rest.chars().next() {
+                                let n = match rest.as_bytes()[0] {
+                                    _ if c % 4 == 0 => 0,
+                                    b' '..=b'~' => g.put_ascii_prefix(rest.as_bytes()),
+                                    0xe2..=0xe9 | 0xf0 => g.put_mixed_prefix(rest.as_bytes()),
+                                    _ => 0,
+                                };
+                                if n == 0 { g.put_char(ch); }
+                                rest = &rest[if n == 0 { ch.len_utf8() } else { n }..];
+                            }
+                        }
+                        9 => g.reset_attrs(),
+                        10 => g.set_fg(Color::Indexed(c as u8 % 3)),
+                        11 => g.set_bg(if b == 0 { Color::Default } else { Color::Rgb(1, 2, b as u8) }),
+                        12 => g.set_attr([CellAttrs::BOLD, CellAttrs::INVERSE, CellAttrs::BLINK][b % 3]),
+                        13 => g.current_hyperlink = link(b % 3),
+                        14 | 15 => { g.carriage_return(); g.linefeed(); }
+                        16 => g.erase_in_line(b as u16 % 3),
+                        17 => g.erase_chars(1 + b),
+                        18 => g.move_cursor_to(1 + b, 1 + a),
+                        19 => if b % 2 == 0 { g.insert_chars(1 + b) } else { g.delete_chars(1 + b) },
+                        20 => g.move_cursor_backward(1 + b),
+                        21 => if b < 2 { g.erase_in_display(b as u16) },
+                        22 => if b == 0 { g.resize(5 + a, 4) },
+                        23 => { g.modes.insert_mode = b == 0; }
+                        24 => g.repeat_char(1 + b),
+                        25 => if b < 3 { g.set_attr(CellAttrs::PROTECTED) } else { g.clear_attr(CellAttrs::PROTECTED) },
+                        26 => g.selective_erase(b as u16 % 3, c % 2 == 0),
+                        27 => g.set_scroll_region(b % 3, if c % 2 == 0 { 0 } else { 3 + b % 2 }),
+                        28 => g.insert_lines(1 + b % 3),
+                        29 => g.delete_lines(1 + b % 3),
+                        30 => if b % 2 == 0 { g.scroll_up(1 + b % 3) } else { g.scroll_down(1 + b % 3) },
+                        31 => if b < 2 { g.enter_alternate_screen() } else { g.leave_alternate_screen() },
+                        32 => if b < 3 { g.save_dec_cursor() } else { g.restore_dec_cursor() },
+                        33 => g.put_sized_text(["a", "日", "e\u{301}", "✅", "†", " "][b], 1 + c % 2),
+                        34 => g.edit_rectangle(area.0, area.1, [None, Some('z'), Some('é')][c % 3], b == 5),
+                        35 => { let to = 1 + b * 2 % g.cols; g.copy_rectangle(area.0, area.1, 1 + c % 3, to); }
+                        36 => g.change_rectangle_attrs(area.0, area.1, CellAttrs::BOLD, CellAttrs::empty(), CellAttrs::INVERSE),
+                        37 => g.move_cursor_to(1 + b % 4, g.cols - c % 3),
+                        38 => g.reverse_index(),
+                        39 => { if c % 2 == 0 { g.mark_prompt() } else { g.mark_cursor_line() } }
+                        40 => g.set_underline_style([UnderlineStyle::None, UnderlineStyle::Curly][b % 2]),
+                        41 => if b == 0 { g.modes.auto_wrap = c % 3 != 0 },
+                        42 => if b == 0 { g.resize(3 + a, 2 + c % 5) },
+                        43 => g.backspace(),
+                        44 => g.column_index(b % 2 == 0),
+                        45 => if b == 0 { g.charset_g0 = if c % 3 == 0 { Charset::DecSpecial } else { Charset::Ascii } },
+                        46 => {
+                            let n = g.scrollback.len();
+                            if n > 0 && i != 0 {
+                                let _ = g.scrollback_row(a % n);
+                                g.compact_history(n.min(b), 0);
+                            }
+                        }
+                        _ => g.erase_in_line(0),
+                    }
+                }
+                let dump = |g: &Grid| {
+                    let flags = g.scrollback.iter().chain(&g.cells).map(|r| r.prompt).collect::<Vec<_>>();
+                    let color = g.cells.iter().map(|r| r.has_color_symbols()).collect::<Vec<_>>();
+                    for row in g.scrollback.iter().chain(&g.cells).filter(|row| row.cells.get().is_none()) {
+                        let spans = row.spans.iter().map(|s| (s.start(), s.end())).collect::<Vec<_>>();
+                        let links = row.links.iter().flat_map(|l| l.iter()).map(|l| (l.0.into(), l.1.into())).collect::<Vec<_>>();
+                        for ranges in [spans, links] {
+                            assert!(ranges.iter().all(|r| r.0 < r.1 && r.1 <= row.ascii.len()));
+                            assert!(ranges.windows(2).all(|r| r[0].1 <= r[1].0));
+                        }
+                    }
+                    let rows = g.scrollback.iter().chain(&g.cells).map(|row| row.expand_or_cells()).collect::<Vec<_>>();
+                    let mut found = (String::new(), Vec::new());
+                    for i in 0..rows.len() { g.search_line(i, &mut found.0, &mut found.1); }
+                    (rows, found, g.cursor_row, g.cursor_col, g.wrapped_lines.clone(), g.scrollback_wrapped.clone(), flags, color)
+                };
+                let expected = dump(&grids[1]);
+                for i in [0, 2] {
+                    let actual = dump(&grids[i]);
+                    for (row, (x, y)) in actual.0.iter().zip(&expected.0).enumerate() {
+                        for (col, (x, y)) in x.iter().zip(y).enumerate() {
+                            assert_eq!(x, y, "seed {seed} step {step} op {op} grid {i} row {row} col {col}");
+                        }
+                    }
+                    assert_eq!(actual.1, expected.1, "seed {seed} step {step} op {op} grid {i}");
+                    assert!(actual == expected, "seed {seed} step {step} op {op} grid {i}");
+                }
+                assert!(grids[0].scrollback.iter().all(|row| row.cells.get().is_none()), "seed {seed} step {step}: dense history");
             }
         }
     }

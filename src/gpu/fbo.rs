@@ -57,7 +57,7 @@ pub struct Fbo {
 }
 
 // Both scroll targets use the same immutable screen-copy pipeline.
-struct Blitter {
+pub struct Blitter {
     blit_program: glow::Program,
     blit_vao: glow::VertexArray,
     u_texture: glow::UniformLocation,
@@ -88,11 +88,34 @@ fn set_scissor(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
     }
 }
 
+impl Blitter {
+    pub fn new(gl: &glow::Context) -> Result<Rc<Self>> {
+        // SAFETY: the caller owns the current GL context.
+        unsafe {
+            let blit_program = super::shader::compile_program(gl, ["blit_vs", "blit_fs", "blit_link"], BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+            let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
+            let u_texture = gl.get_uniform_location(blit_program, "u_texture")
+                .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
+            let blit_vao = gl.create_vertex_array()
+                .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
+            cleanup.disarm();
+            Ok(Rc::new(Self { blit_program, blit_vao, u_texture }))
+        }
+    }
+}
+
 impl Fbo {
     /// Create FBO with specified size
     pub fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
         Self::allocate(gl, width, height, None)
     }
+
+    /// Create with a pipeline compiled earlier, if there is one.
+    pub fn new_with(gl: &glow::Context, width: u32, height: u32, blit: Option<&Rc<Blitter>>) -> Result<Self> {
+        Self::allocate(gl, width, height, blit.cloned())
+    }
+
+    pub fn blitter(&self) -> &Rc<Blitter> { &self.blit }
 
     pub fn spare(&self, gl: &glow::Context) -> Result<Self> {
         self.with_size(gl, self.width, self.height)
@@ -159,14 +182,7 @@ impl Fbo {
             let blit = if let Some(blit) = shared {
                 blit
             } else {
-                let blit_program = super::shader::compile_program(gl, ["blit_vs", "blit_fs", "blit_link"], BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
-                let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
-                let u_texture = gl.get_uniform_location(blit_program, "u_texture")
-                    .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
-                let blit_vao = gl.create_vertex_array()
-                    .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
-                cleanup.disarm();
-                Rc::new(Blitter { blit_program, blit_vao, u_texture })
+                Blitter::new(gl)?
             };
 
             cleanup_fbo.disarm();
