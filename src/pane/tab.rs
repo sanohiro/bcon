@@ -455,6 +455,12 @@ impl TabManager {
         }
     }
 
+    /// The next login reuses this manager. Leave no index into closed tabs.
+    pub fn close_all(&mut self) {
+        self.tabs.clear();
+        self.active_tab = 0;
+    }
+
     /// Add a new tab with a single pane
     pub fn new_tab(&mut self, terminal: Terminal, rect: PaneRect) -> PaneId {
         let pane_id = self.next_pane_id();
@@ -752,6 +758,19 @@ mod navigation_tests {
 
     fn terminal() -> Terminal {
         Terminal::new(40, 12).unwrap()
+    }
+
+    #[test]
+    fn a_login_after_the_whole_session_closed_starts_from_the_first_tab() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        // The service drops every tab when the shared login process is gone.
+        tabs.close_all();
+        assert!(!tabs.reap_finished(area).changed);
+        let id = tabs.new_tab(terminal(), area);
+        assert_eq!(tabs.active_tab, 0);
+        assert_eq!(tabs.active_pane_id(), id);
     }
 
     #[test]

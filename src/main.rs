@@ -334,6 +334,7 @@ struct BlockText {
     row: usize,
     cursor: usize,
     x: f32,
+    y: f32,
     baseline: f32,
     width: f32,
     fg: [f32; 4],
@@ -343,12 +344,12 @@ struct BlockText {
 
 fn draw_block_text(
     renderer: &mut gpu::LcdTextRendererInstanced,
-    atlas: &font::LcdGlyphAtlas,
+    atlas: &mut font::LcdGlyphAtlas,
     grid: &terminal::grid::Grid,
     shaped: Option<&[Option<font::shaper::ShapedGlyph>]>,
     block: BlockText,
 ) {
-    let BlockText { row, cursor, x, baseline, width, fg, bg, blink_visible } = block;
+    let BlockText { row, cursor, x, y, baseline, width, fg, bg, blink_visible } = block;
     use terminal::grid::CellAttrs;
     // Shaping stops at spaces. Include immediate neighbors for italic
     // overhangs even when the cursor itself is on a space.
@@ -372,11 +373,27 @@ fn draw_block_text(
         }
         let origin = x + (col as f32 - cursor as f32) * atlas.cell_width;
         let start = renderer.instance_count();
+        let cell_w = atlas.cell_width;
         let fit = |renderer: &mut gpu::LcdTextRendererInstanced| {
             if cell.attrs.contains(CellAttrs::SIZED_TEXT) {
-                renderer.fit_text_width(start, origin, atlas.cell_width * cell.width as f32);
+                renderer.fit_text_width(start, origin, cell_w * cell.width as f32);
             }
         };
+        let style = cell_font_style(cell.attrs);
+        // The text pass draws these without a font glyph.
+        if col == cursor && ('─'..='╿').contains(&cell.ch())
+            && draw_box_drawing(cell.ch(), x, y, cell_w, atlas.cell_height, fg, bg, atlas, renderer)
+        {
+            continue;
+        }
+        if is_narrow_icon(cell, style)
+            && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1)))
+        {
+            if let Some(icon) = atlas.fitted_icon(cell.ch()) {
+                renderer.push_glyph_with_info(&icon, origin, baseline, fg, bg, 1.0);
+                continue;
+            }
+        }
         if cell.grapheme.len() > cell.ch().len_utf8()
             && cell_font_style(cell.attrs) == font::lcd_atlas::FontStyle::Regular
         {
@@ -400,12 +417,30 @@ fn draw_block_text(
             }
         }
         if col.abs_diff(cursor) <= 1 {
+            // Block elements and Powerline symbols have no cached glyph yet.
+            for ch in cell.grapheme.chars().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
+                atlas.ensure_glyph_styled(ch, style, origin.fract());
+            }
             renderer.push_text_with_bg_lcd_styled(
-                &cell.grapheme, origin, baseline, fg, bg, 1.0, cell_font_style(cell.attrs), atlas,
+                &cell.grapheme, origin, baseline, fg, bg, 1.0, style, atlas,
             );
             fit(renderer);
         }
     }
+}
+
+fn is_narrow_icon(cell: &terminal::grid::Cell, style: font::lcd_atlas::FontStyle) -> bool {
+    matches!(cell.ch() as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
+        && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
+        && style == font::lcd_atlas::FontStyle::Regular
+        && !is_transition_char(cell.ch())
+}
+
+/// Text-default pictographs outside the BMP are one cell wide and rarely in
+/// text fonts, so they also try the emoji font, fitted into their cell.
+fn uses_emoji_font(cell: &terminal::grid::Cell) -> bool {
+    cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+        || (cell.ch() as u32 >= 0x1F000 && font::emoji::is_emoji(cell.ch()))
 }
 
 // Private-use icons can have a one-cell advance and a two-cell outline.
@@ -3298,7 +3333,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if std::mem::take(&mut close_login) {
             // Explicit close of the last service pane has the same lifetime
             // as logout. Release its PTY and let login close PAM before reuse.
-            tab_mgr.tabs.clear();
+            tab_mgr.close_all();
             drop(login_anchor.take());
             terminal::pty::finish_reaping();
         }
@@ -7660,11 +7695,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Text-default pictographs outside the BMP (U+1F5A5, ...)
                     // are one cell wide and rarely in text fonts, so they
                     // also try the emoji font, fitted into their cell.
-                    let is_emoji_grapheme =
-                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
-                            || grapheme.chars().next().is_some_and(|c| {
-                                c as u32 >= 0x1F000 && font::emoji::is_emoji(c)
-                            });
+                    let is_emoji_grapheme = uses_emoji_font(cell);
                     let mut emoji_drawn = false;
                     if is_emoji_grapheme && emoji_atlas.is_available() {
                         // Search by entire grapheme (supports flags and ZWJ sequences)
@@ -8025,6 +8056,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 size, size, info.uv_x, info.uv_y, info.uv_w, info.uv_h,
             );
             true
+        };
+
+        // One line of UI text, laid out by grapheme like the tab labels.
+        let push_ui_text = |renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
+                            emoji: &mut gpu::EmojiRenderer, emoji_atlas: &mut font::emoji::EmojiAtlas,
+                            text: &str, mut x: f32, top: f32, fg: [f32; 4], bg: [f32; 3]| {
+            use unicode_normalization::UnicodeNormalization;
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+            for cluster in text.graphemes(true) {
+                let span = cluster.width() as f32 * cell_w;
+                if !push_ui_emoji(emoji, emoji_atlas, cluster, x, top, span) {
+                    for ch in cluster.nfc() {
+                        glyphs.ensure_glyph(ch);
+                        renderer.push_char_with_bg(ch, x, (top + ascent).round(), fg, bg, 0.0, glyphs);
+                    }
+                }
+                x += span;
+            }
         };
 
         // === Search bar (screen bottom) ===
@@ -8466,6 +8516,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let panel_bg = rgb(UI_PANEL_BG);
             let header_bg = rgb(UI_HEADER_BG);
 
+            emoji_renderer.begin();
             // Header: "Notifications"
             let header_text = "Notifications";
             for ch in header_text.chars() {
@@ -8547,42 +8598,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let max_title_cols = ((panel_w - padding * 2.0 - (time_cols as f32 + 1.0) * cell_w)
                     / cell_w) as usize;
                 let title = truncate_to_width(&notif.title, max_title_cols);
-                for ch in title.chars() {
-                    if !font::emoji::is_emoji(ch) {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                }
                 let title_color = match notif.urgency {
                     2 => [1.0, 0.4, 0.4, 1.0],
                     _ => [0.95, 0.95, 1.0, 1.0],
                 };
-                text_renderer.push_text_with_bg(
-                    &title,
-                    title_x,
-                    (item_y + ascent).round(),
-                    title_color,
-                    panel_bg,
-                    &glyph_atlas,
-                );
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    &title, title_x, item_y, title_color, panel_bg);
 
                 // Body (second line, indented)
                 if !notif.body.is_empty() {
                     let body_y = item_y + cell_h;
                     let max_body_cols = ((panel_w - padding * 3.0) / cell_w) as usize;
                     let body = truncate_to_width(&notif.body, max_body_cols);
-                    for ch in body.chars() {
-                        if !font::emoji::is_emoji(ch) {
-                            glyph_atlas.ensure_glyph(ch);
-                        }
-                    }
-                    text_renderer.push_text_with_bg(
-                        &body,
-                        panel_x + padding * 2.0,
-                        (body_y + ascent).round(),
-                        [0.65, 0.65, 0.7, 1.0],
-                        panel_bg,
-                        &glyph_atlas,
-                    );
+                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                        &body, panel_x + padding * 2.0, body_y, [0.65, 0.65, 0.7, 1.0], panel_bg);
                 }
 
                 y += item_h;
@@ -8603,6 +8632,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Tab bar (drawn directly to screen, outside FBO) ===
@@ -8744,6 +8775,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Pass 2: Text
             text_renderer.begin();
+            emoji_renderer.begin();
             let toast_bg = rgb(UI_TOAST_BG);
 
             // Reset toast_y for text pass
@@ -8812,97 +8844,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let body_color = [0.7, 0.7, 0.75, 1.0];
 
                 let title_x = toast_x + 8.0;
-                let title_baseline = (toast_y + 4.0 + ascent).round();
                 let title = truncate_to_width(&toast.title, max_chars);
-                for ch in title.chars() {
-                    if !font::emoji::is_emoji(ch) {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                }
-                text_renderer.push_text_with_bg(
-                    &title,
-                    title_x,
-                    title_baseline,
-                    title_color,
-                    item_bg,
-                    &glyph_atlas,
-                );
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    &title, title_x, toast_y + 4.0, title_color, item_bg);
 
                 if !toast.body.is_empty() {
-                    let body_baseline = (toast_y + 4.0 + cell_h + ascent).round();
                     let body = truncate_to_width(&toast.body, max_chars);
-                    for ch in body.chars() {
-                        if !font::emoji::is_emoji(ch) {
-                            glyph_atlas.ensure_glyph(ch);
-                        }
-                    }
-                    text_renderer.push_text_with_bg(
-                        &body,
-                        title_x,
-                        body_baseline,
-                        body_color,
-                        item_bg,
-                        &glyph_atlas,
-                    );
+                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                        &body, title_x, toast_y + 4.0 + cell_h, body_color, item_bg);
                 }
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
 
-            // Pass 3: Emoji overlay (render color emoji on top of tofu placeholders)
-            if emoji_atlas.is_available() {
-                emoji_renderer.begin();
-
-                // Reset toast_y for emoji pass
-                let mut emoji_toast_y = toast_bottom;
-                if term.progress.visible().is_some() {
-                    emoji_toast_y -= progress_bar_h + 6.0;
-                }
-
-                for toast in &visible_toasts {
-                    emoji_toast_y -= toast_h + 6.0;
-                    let title = truncate_to_width(&toast.title, max_chars);
-                    let title_y = emoji_toast_y + 4.0;
-
-                    // Scan title for emoji
-                    let mut cx = toast_x + 8.0;
-                    for ch in title.chars() {
-                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-                        if font::emoji::is_emoji(ch) {
-                            if let Some(info) = emoji_atlas.ensure_glyph(ch, cell_h as u32) {
-                                let emoji_size = cell_h;
-                                emoji_renderer.push_emoji(
-                                    cx, title_y, emoji_size, emoji_size,
-                                    info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-                                );
-                            }
-                        }
-                        cx += cell_w * cw as f32;
-                    }
-
-                    // Scan body for emoji
-                    if !toast.body.is_empty() {
-                        let body = truncate_to_width(&toast.body, max_chars);
-                        let body_y = emoji_toast_y + 4.0 + cell_h;
-                        let mut cx = toast_x + 8.0;
-                        for ch in body.chars() {
-                            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-                            if font::emoji::is_emoji(ch) {
-                                if let Some(info) = emoji_atlas.ensure_glyph(ch, cell_h as u32) {
-                                    let emoji_size = cell_h;
-                                    emoji_renderer.push_emoji(
-                                        cx, body_y, emoji_size, emoji_size,
-                                        info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-                                    );
-                                }
-                            }
-                            cx += cell_w * cw as f32;
-                        }
-                    }
-                }
-                emoji_atlas.upload_if_dirty(gl);
-                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-            }
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // Draw text cursor directly to screen (outside FBO cache)
@@ -8951,7 +8907,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     [1.0, 0.8, 0.0, 0.9],
                     &glyph_atlas,
                 );
-            } else if term.scroll_offset == 0 && grid.modes.cursor_visible {
+            } else if term.scroll_offset == 0 && grid.modes.cursor_visible
+                // The search bar has its own caret and covers the last row.
+                && (term.search.is_none() || margin_y + (grid.cursor_row + 1) as f32 * cell_h
+                    <= content_bottom - cell_h - 8.0)
+            {
                 // Normal cursor (hidden during scrollback display)
                 // In blink mode, toggle visibility with cursor_blink_visible
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
@@ -9070,7 +9030,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // Hidden text stays hidden under the cursor too.
                             let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
                             let emoji_info = (preedit_caret.is_none() && !hidden
-                                && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                                && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
                             .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
                             .flatten();
@@ -9127,13 +9087,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                             &term.get_search_matches_for_display_row(cursor_row),
                                         ));
                                     draw_block_text(
-                                        &mut text_renderer, &glyph_atlas, grid, shaped,
+                                        &mut text_renderer, &mut glyph_atlas, grid, shaped,
                                         BlockText {
-                                            row: cursor_row, cursor: cursor_col, x: cursor_x,
+                                            row: cursor_row, cursor: cursor_col, x: cursor_x, y: cursor_y,
                                             baseline: baseline_y, width: block_w, fg: text_color,
                                             bg: cursor_bg, blink_visible: text_blink_visible,
                                         },
                                     );
+
+                                    glyph_atlas.upload_if_dirty(gl);
 
                                     // Clip glyph to cursor cell to avoid bleeding outside the block
                                     unsafe {
@@ -9177,7 +9139,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             text_renderer.push_rect(
                                 cursor_x,
                                 cursor_y + cell_h - underline_h,
-                                cell_w,
+                                block_w,
                                 underline_h,
                                 cursor_color,
                                 &glyph_atlas,

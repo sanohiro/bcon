@@ -169,6 +169,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         gray.destroy(&gl);
         gray_renderer.destroy(&gl);
         let (mut atlas, mut tr) = check_upload(LcdMode::LcdHorizontal)?;
+        check_block_cursor(&mut tr, &mut atlas);
 
         // Include run construction and packing in both measurements.
         // Force the candidate on other drivers to recheck the default.
@@ -997,4 +998,35 @@ fn check_pointer_restore(gl: &glow::Context, buffer: &crate::gpu::Fbo, w: u32, h
         times.sort_unstable();
         eprintln!("pointer restore {label} p50 {:?} p95 {:?}", times[times.len()/2], times[times.len()*95/100]);
     }
+}
+
+/// Lines and blocks are drawn without a font glyph, so nothing else has put
+/// them in the atlas. They must still show under a block cursor.
+fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut LcdGlyphAtlas) {
+    let mut term = crate::terminal::Terminal::new(12, 2).unwrap();
+    term.process_output("a─│╭█▌░\u{e0b0}".as_bytes());
+    let mut missing = Vec::new();
+    for cursor in 0..8 {
+        tr.begin();
+        crate::draw_block_text(tr, atlas, &term.grid, None, crate::BlockText {
+            row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
+            baseline: atlas.ascent.round(), width: atlas.cell_width,
+            fg: [1.; 4], bg: [0.; 3], blink_visible: true,
+        });
+        // Neighbors are replayed too. Isolate the glyph of the cursor cell.
+        let all = tr.instance_count();
+        let mut blank = crate::terminal::Terminal::new(12, 2).unwrap();
+        let text: String = (0..8).map(|c| if c == cursor { ' ' } else {
+            term.grid.cell(0, c).ch() }).collect();
+        blank.process_output(text.as_bytes());
+        tr.begin();
+        crate::draw_block_text(tr, atlas, &blank.grid, None, crate::BlockText {
+            row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
+            baseline: atlas.ascent.round(), width: atlas.cell_width,
+            fg: [1.; 4], bg: [0.; 3], blink_visible: true,
+        });
+        if all <= tr.instance_count() { missing.push(term.grid.cell(0, cursor).ch()); }
+    }
+    tr.begin();
+    assert!(missing.is_empty(), "invisible under the cursor: {missing:?}");
 }
