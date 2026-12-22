@@ -1247,7 +1247,8 @@ fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
     }
     performer.printed = false;
     parser.advance(performer, byte);
-    if performer.printed && byte & 0xc0 != 0x80 && performer.grid.last_printed() == '\u{fffd}' {
+    // Printing DEL leaves the last character alone, so it must not replay.
+    if performer.printed && byte & 0xc0 != 0x80 && byte != 0x7f && performer.grid.last_printed() == '\u{fffd}' {
         // The replay may leave the ground state.
         advance_vte(parser, performer, byte);
     }
@@ -9979,6 +9980,60 @@ mod view_model_tests {
         t.execute_search();
         t.scroll_to_current_match();
         assert!(t.selection.is_none() || t.get_selection_text() == text);
+    }
+
+    // `cat` of a binary file: a truncated character, or U+FFFD itself, before DEL.
+    #[test]
+    fn delete_after_a_replacement_character_is_ignored() {
+        for s in [&b"\xc3\x7fz"[..], b"\xe3\x81\x7fz", b"\xf0\x9f\x7fz", b"\xef\xbf\xbd\x7fz", b"\xff\x7fz"] {
+            for step in [1, 2, s.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in s.chunks(step) { feed(&mut t, part); }
+                assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{fffd}", "{s:x?}");
+                assert_eq!(t.grid.cell(0, 1).grapheme.as_str(), "z", "{s:x?}");
+            }
+        }
+    }
+
+    // A Sixel image crossing the bottom margin leaves within one frame.
+    #[test]
+    fn sixel_leaving_a_region_redraws_the_row_below_it() {
+        let mut t = Terminal::new(20, 8).unwrap();
+        t.set_cell_size(8, 16);
+        feed(&mut t, b"\x1b[5;1H\x1bPq---~\x1b\\");
+        assert_eq!(t.grid.image_placements[0].height_cells, 2);
+        t.clear_dirty();
+        feed(&mut t, b"\x1b[3;5r\x1b[5;1H\n\n\n");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.grid.is_row_dirty(5));
+    }
+
+    // Descenders of a line scrolled off the top reach into the new first row.
+    #[test]
+    fn scroll_copy_repaints_under_the_ink_of_the_row_that_left() {
+        let mut t = Terminal::new(20, 24).unwrap();
+        t.clear_dirty();
+        t.grid.spread_overhang();
+        t.grid.note_overhang(0, true);
+        t.grid.track_scroll();
+        feed(&mut t, b"\x1b[24;1H\n");
+        let shift = t.grid.plan_scroll_copy();
+        assert_eq!(shift, 1);
+        t.grid.scroll_copied(shift);
+        t.grid.spread_overhang();
+        assert_eq!(t.grid.dirty_row_indices().collect::<Vec<_>>(), [0, 23]);
+    }
+
+    // Text erases one Sixel image and splits another in the same read.
+    #[test]
+    fn erased_sixel_is_freed_when_another_splits() {
+        let mut t = Terminal::new(20, 5).unwrap();
+        t.set_cell_size(8, 16);
+        feed(&mut t, b"\x1bPq~\x1b\\\x1b[3;1H\x1bPq!24~\x1b\\");
+        assert_eq!(t.images.images.len(), 2);
+        feed(&mut t, b"\x1b[1;1Hx\x1b[3;2Hx");
+        assert_eq!(t.grid.image_placements.len(), 2);
+        assert_eq!(t.images.images.len(), 1);
     }
 }
 

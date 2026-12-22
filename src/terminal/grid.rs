@@ -1911,6 +1911,8 @@ impl Grid {
     pub fn scroll_copied(&mut self, shift: usize) {
         self.pending_scroll = None;
         self.overhang.resize_with(self.rows, Default::default);
+        // The last row that left may have drawn into the new first row.
+        if shift > 0 && self.overhang.get(shift - 1).is_some_and(|o| o.get()) { self.dirty_rows[0] = true; }
         self.overhang.drain(..shift.min(self.rows));
         self.overhang.resize_with(self.rows, Default::default);
     }
@@ -3185,6 +3187,8 @@ impl Grid {
             count += fragments.len() - before;
         }
         self.image_placements.extend(fragments);
+        // One image can vanish while another splits, keeping the count.
+        self.placement_added = true;
         self.mark_image_rows_dirty(&removed);
     }
 
@@ -3300,8 +3304,8 @@ impl Grid {
                     return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
+                    removed.push((p.row, p.covered_rows()));
                     if p.row < abs_top + n as u64 {
-                        removed.push((p.row, p.covered_rows()));
                         return false; // scrolled out of region
                     }
                     p.row -= n as u64;
@@ -4458,6 +4462,7 @@ impl Grid {
 
     /// Drop the alternate screen's placements and bring back the main ones.
     fn restore_screen_placements(&mut self, main: Vec<ImagePlacement>) {
+        self.placement_added = true;
         self.image_placements.retain(|p| p.is_virtual);
         // Virtual definitions created on the alternate screen share the
         // placement budget with the restored main screen.
