@@ -46,7 +46,12 @@ float linear_to_srgb(float c) {
 
 void main() {
     // SRGB8_ALPHA8 texture: automatically linearized when sampled
-    vec4 texel = texture(u_texture, v_uv);
+    // Glyphs are stored at twice the cell height. One bilinear sample skips
+    // texels in emoji fitted to the cell width, so average four.
+    vec2 dx = dFdx(v_uv) * 0.25;
+    vec2 dy = dFdy(v_uv) * 0.25;
+    vec4 texel = 0.25 * (texture(u_texture, v_uv + dx + dy) + texture(u_texture, v_uv + dx - dy)
+                       + texture(u_texture, v_uv - dx + dy) + texture(u_texture, v_uv - dx - dy));
     // Premultiplied in linear light, see EmojiAtlas::add_glyph.
     if (texel.a == 0.0) discard;
     vec3 linear_color = min(texel.rgb / texel.a, 1.0);

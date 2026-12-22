@@ -356,6 +356,19 @@ fn decorations_scale_with_large_cells() {
     assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
 }
 
+/// Faint text (SGR 2) moves halfway to its background, so it stays weaker
+/// than normal text on light themes too.
+fn faint(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
+    [(fg[0] + bg[0]) * 0.5, (fg[1] + bg[1]) * 0.5, (fg[2] + bg[2]) * 0.5, fg[3]]
+}
+
+#[test]
+fn faint_text_loses_contrast_on_dark_and_light_backgrounds() {
+    let (black, white) = ([0., 0., 0., 1.], [1.; 4]);
+    assert_eq!(faint(white, black), [0.5, 0.5, 0.5, 1.]);
+    assert_eq!(faint(black, white), [0.5, 0.5, 0.5, 1.]);
+}
+
 struct BlockText {
     row: usize,
     cursor: usize,
@@ -413,7 +426,8 @@ fn draw_block_text(
             continue;
         }
         if is_narrow_icon(cell, style)
-            && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1)))
+            && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
+                && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style)))
         {
             if let Some(icon) = atlas.fitted_icon(cell.ch()) {
                 renderer.push_glyph_with_info(&icon, origin, baseline, fg, bg, 1.0);
@@ -456,9 +470,14 @@ fn draw_block_text(
 }
 
 fn is_narrow_icon(cell: &terminal::grid::Cell, style: font::lcd_atlas::FontStyle) -> bool {
-    matches!(cell.ch() as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
-        && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
-        && style == font::lcd_atlas::FontStyle::Regular
+    // Japanese fonts draw one-cell symbols such as ① and ※ two cells wide.
+    let symbol = match cell.ch() as u32 {
+        0x2500..=0x259f | 0x2800..=0x28ff => false,
+        0x2000..=0x2bff => true,
+        0xe000..=0xf8ff | 0xf0000..=0xffffd => style == font::lcd_atlas::FontStyle::Regular,
+        _ => false,
+    };
+    symbol && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
         && !is_transition_char(cell.ch())
 }
 
@@ -6381,10 +6400,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
                                  shift as i32 * cell_h as i32);
                 std::mem::swap(dst, cached);
-                term.grid.scroll_copied();
+                term.grid.scroll_copied(shift);
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
             }
         }
+
+        if !direct_frame {
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.grid.spread_overhang(); }
+        }
+        let term = tab_mgr.active_terminal();
 
         // Restrict the final retained texture copy only on a stable text
         // surface. Scroll copies move the whole grid, not just the new rows.
@@ -6809,6 +6833,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !repaint_row(row) {
                 continue;
             }
+            grid.note_overhang(row, false);
+            let row_start = text_renderer.instance_count();
 
             // A plain row has no decorations or image placeholders. Background,
             // selection and search highlights were drawn in earlier passes.
@@ -6873,171 +6899,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     effective_fg(&cell.fg)
                 }
             };
+            let dim = |cell: &terminal::grid::Cell, fg: [f32; 4]| {
+                if !cell.attrs.contains(terminal::grid::CellAttrs::DIM) { return fg; }
+                let bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                    effective_fg(&cell.fg)
+                } else {
+                    effective_bg(&cell.bg)
+                };
+                faint(fg, bg)
+            };
             let underline_rgba = |cell: &terminal::grid::Cell, col: usize| -> Option<[f32; 4]> {
                 use terminal::grid::CellAttrs;
                 if cell.attrs.contains(CellAttrs::HIDDEN) {
                     return None;
                 }
-                let mut color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
+                let color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
                     foreground_at(cell, col)
                 });
-                if cell.attrs.contains(CellAttrs::DIM) {
-                    color = [color[0] * 0.5, color[1] * 0.5, color[2] * 0.5, color[3]];
-                }
-                Some(color)
+                Some(dim(cell, color))
             };
-            // The background pass already located the first decorated cell.
-            let mut col = row_paint[row].first_underline;
-            while col < grid.cols() {
-                let cell = if term.scroll_offset > 0 {
-                    term.display_cell(row, col)
-                } else {
-                    grid.cell(row, col)
-                };
-
-                // Skip width=0 (continuation cells)
-                if cell.width == 0 {
-                    col += 1;
-                    continue;
-                }
-
-                // Skip if no underline
-                let has_underline = cell.underline_style != terminal::grid::UnderlineStyle::None
-                    || cell.hyperlink.is_some();
-                if !has_underline {
-                    col += 1;
-                    continue;
-                }
-                let Some(run_color) = underline_rgba(cell, col) else {
-                    col += 1;
-                    continue;
-                };
-
-                // Run start: group consecutive cells with same style and color
-                let run_start = col;
-                let run_style = cell.underline_style;
-                let run_has_hyperlink = cell.hyperlink.is_some();
-
-                // Find run end
-                col += 1;
-                while col < grid.cols() {
-                    let next_cell = if term.scroll_offset > 0 {
-                        term.display_cell(row, col)
-                    } else {
-                        grid.cell(row, col)
-                    };
-                    if next_cell.width == 0 {
-                        col += 1;
-                        continue;
-                    }
-                    let next_style = next_cell.underline_style;
-                    let next_color = underline_rgba(next_cell, col);
-                    let next_has_hyperlink = next_cell.hyperlink.is_some();
-
-                    // Continue run while style, color, and hyperlink match
-                    if next_style == run_style
-                        && next_color == Some(run_color)
-                        && next_has_hyperlink == run_has_hyperlink
-                    {
-                        col += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let run_end = col;
-                let run_len = run_end - run_start;
-
-                // Run coordinates (including margins)
-                let run_x = margin_x + run_start as f32 * cell_w;
-                let run_w = run_len as f32 * cell_w;
-                let run_y = margin_y + row as f32 * cell_h;
-                let underline_y = run_y + cell_h - 1.0 - line_h;
-
-                // Draw according to underline style
-                match run_style {
-                    terminal::grid::UnderlineStyle::None => {
-                        // Single line for hyperlinks
-                        if run_has_hyperlink {
-                            text_renderer.push_rect(
-                                run_x,
-                                underline_y,
-                                run_w,
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
-                            );
-                        }
-                    }
-                    terminal::grid::UnderlineStyle::Single => {
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
-                    }
-                    terminal::grid::UnderlineStyle::Double => {
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y - 2.0 * line_h,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
-                    }
-                    terminal::grid::UnderlineStyle::Curly => {
-                        let wave = CurlyWave::new(cell_w, cell_h, ascent);
-                        curly_renderer.push_curly(
-                            run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
-                            wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center,
-                        );
-                    }
-                    terminal::grid::UnderlineStyle::Dotted => {
-                        let dot_size = line_h;
-                        let gap = 2.0 * line_h;
-                        let mut dx = run_x;
-                        while dx < run_x + run_w {
-                            text_renderer.push_rect(
-                                dx,
-                                underline_y,
-                                dot_size.min(run_x + run_w - dx),
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
-                            );
-                            dx += dot_size + gap;
-                        }
-                    }
-                    terminal::grid::UnderlineStyle::Dashed => {
-                        let dash_len = 4.0 * line_h;
-                        let gap = 2.0 * line_h;
-                        let mut dx = run_x;
-                        while dx < run_x + run_w {
-                            text_renderer.push_rect(
-                                dx,
-                                underline_y,
-                                dash_len.min(run_x + run_w - dx),
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
-                            );
-                            dx += dash_len + gap;
-                        }
-                    }
-                }
-            }
-
             // Match the selection and search colors already painted behind the text.
             let highlighted_bg = |col: usize, mut bg_rgba: [f32; 4]| {
                 // Selection highlight - LCD compositing uses same blend as Pass 1
@@ -7107,10 +6987,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Overline rendering (CSI 53 m) — skip if HIDDEN
                 if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
-                    let mut fg = foreground_at(cell, col);
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
-                    }
+                    let fg = dim(cell, foreground_at(cell, col));
                     text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
                 }
 
@@ -7154,12 +7031,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 if !grapheme.is_empty() && grapheme != " " && !in_ligature_continuation {
                     // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
-                    let mut fg = foreground_at(cell, col);
-
-                    // DIM (SGR 2): reduce foreground brightness by 50%
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
-                    }
+                    let fg = dim(cell, foreground_at(cell, col));
 
                     let bg_rgba = if is_inverse {
                         effective_fg(&cell.fg)
@@ -7747,7 +7619,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let boundary = |start: usize, end: usize| {
                                 start == col + 1 || end == col + 1
                             };
+                            // Keep a run of symbols such as ①②③ at one size.
                             let spare = col + 1 < max_cols
+                                && !(col > 0 && is_narrow_icon(term.display_cell(row, col - 1), font_style))
                                 && icon_has_space(cell, term.display_cell(row, col + 1))
                                 && !row_selection.is_some_and(|(s, e)| boundary(s, e))
                                 && !row_search_matches.iter().any(|&(s, e, _)| boundary(s, e));
@@ -7845,15 +7719,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Strikethrough rendering (CSI 9 m) — drawn after glyphs so line is visible on top
                 if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE) {
-                    let mut strike_fg = foreground_at(cell, col);
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        strike_fg = [
-                            strike_fg[0] * 0.5,
-                            strike_fg[1] * 0.5,
-                            strike_fg[2] * 0.5,
-                            strike_fg[3],
-                        ];
-                    }
+                    let strike_fg = dim(cell, foreground_at(cell, col));
                     let strike_y = y + ((cell_h - line_h) / 2.0).ceil();
                     text_renderer.push_rect(
                         x,
@@ -7865,6 +7731,162 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
             }
+
+            // Glyph quads are opaque. Lines drawn first lost the pixels where
+            // descenders and kanji touch them. The background pass already
+            // located the first decorated cell.
+            let mut col = row_paint[row].first_underline;
+            while col < grid.cols() {
+                let cell = if term.scroll_offset > 0 {
+                    term.display_cell(row, col)
+                } else {
+                    grid.cell(row, col)
+                };
+
+                // Skip width=0 (continuation cells)
+                if cell.width == 0 {
+                    col += 1;
+                    continue;
+                }
+
+                // Skip if no underline
+                let has_underline = cell.underline_style != terminal::grid::UnderlineStyle::None
+                    || cell.hyperlink.is_some();
+                if !has_underline {
+                    col += 1;
+                    continue;
+                }
+                let Some(run_color) = underline_rgba(cell, col) else {
+                    col += 1;
+                    continue;
+                };
+
+                // Run start: group consecutive cells with same style and color
+                let run_start = col;
+                let run_style = cell.underline_style;
+                let run_has_hyperlink = cell.hyperlink.is_some();
+
+                // Find run end
+                col += 1;
+                while col < grid.cols() {
+                    let next_cell = if term.scroll_offset > 0 {
+                        term.display_cell(row, col)
+                    } else {
+                        grid.cell(row, col)
+                    };
+                    if next_cell.width == 0 {
+                        col += 1;
+                        continue;
+                    }
+                    let next_style = next_cell.underline_style;
+                    let next_color = underline_rgba(next_cell, col);
+                    let next_has_hyperlink = next_cell.hyperlink.is_some();
+
+                    // Continue run while style, color, and hyperlink match
+                    if next_style == run_style
+                        && next_color == Some(run_color)
+                        && next_has_hyperlink == run_has_hyperlink
+                    {
+                        col += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let run_end = col;
+                let run_len = run_end - run_start;
+
+                // Run coordinates (including margins)
+                let run_x = margin_x + run_start as f32 * cell_w;
+                let run_w = run_len as f32 * cell_w;
+                let run_y = margin_y + row as f32 * cell_h;
+                let underline_y = run_y + cell_h - 1.0 - line_h;
+
+                // Draw according to underline style
+                match run_style {
+                    terminal::grid::UnderlineStyle::None => {
+                        // Single line for hyperlinks
+                        if run_has_hyperlink {
+                            text_renderer.push_rect(
+                                run_x,
+                                underline_y,
+                                run_w,
+                                line_h,
+                                run_color,
+                                &glyph_atlas,
+                            );
+                        }
+                    }
+                    terminal::grid::UnderlineStyle::Single => {
+                        text_renderer.push_rect(
+                            run_x,
+                            underline_y,
+                            run_w,
+                            line_h,
+                            run_color,
+                            &glyph_atlas,
+                        );
+                    }
+                    terminal::grid::UnderlineStyle::Double => {
+                        text_renderer.push_rect(
+                            run_x,
+                            underline_y - 2.0 * line_h,
+                            run_w,
+                            line_h,
+                            run_color,
+                            &glyph_atlas,
+                        );
+                        text_renderer.push_rect(
+                            run_x,
+                            underline_y,
+                            run_w,
+                            line_h,
+                            run_color,
+                            &glyph_atlas,
+                        );
+                    }
+                    terminal::grid::UnderlineStyle::Curly => {
+                        let wave = CurlyWave::new(cell_w, cell_h, ascent);
+                        curly_renderer.push_curly(
+                            run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
+                            wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center,
+                        );
+                    }
+                    terminal::grid::UnderlineStyle::Dotted => {
+                        let dot_size = line_h;
+                        let gap = 2.0 * line_h;
+                        let mut dx = run_x;
+                        while dx < run_x + run_w {
+                            text_renderer.push_rect(
+                                dx,
+                                underline_y,
+                                dot_size.min(run_x + run_w - dx),
+                                line_h,
+                                run_color,
+                                &glyph_atlas,
+                            );
+                            dx += dot_size + gap;
+                        }
+                    }
+                    terminal::grid::UnderlineStyle::Dashed => {
+                        let dash_len = 4.0 * line_h;
+                        let gap = 2.0 * line_h;
+                        let mut dx = run_x;
+                        while dx < run_x + run_w {
+                            text_renderer.push_rect(
+                                dx,
+                                underline_y,
+                                dash_len.min(run_x + run_w - dx),
+                                line_h,
+                                run_color,
+                                &glyph_atlas,
+                            );
+                            dx += dash_len + gap;
+                        }
+                    }
+                }
+            }
+            let row_y = (margin_y + row as f32 * cell_h).floor();
+            grid.note_overhang(row, text_renderer.leaves_row(row_start, row_y, row_y + cell_h.ceil()));
         }
 
         startup.mark("grid_built");

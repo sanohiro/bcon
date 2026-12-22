@@ -9732,7 +9732,7 @@ mod view_model_tests {
                     fails.entry("blink".into()).or_default().push(format!("{log:?}"));
                 }
                 let shift = if track { t.grid.plan_scroll_copy() } else { 0 };
-                if shift > 0 { copies += 1; t.grid.scroll_copied(); }
+                if shift > 0 { copies += 1; t.grid.scroll_copied(shift); }
                 for row in 0..t.grid.rows() {
                     if !t.grid.is_row_dirty(row) && before.get(row + shift) != Some(&after[row]) {
                         fails.entry("damage".into()).or_default().push(format!("row {row} shift {shift} {log:?}"));

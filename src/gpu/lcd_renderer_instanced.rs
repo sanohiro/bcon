@@ -438,6 +438,11 @@ impl LcdTextRendererInstanced {
         self.instances.clear();
     }
 
+    /// Whether anything added since `start` lies outside these pixel rows.
+    pub(crate) fn leaves_row(&self, start: usize, top: f32, bottom: f32) -> bool {
+        self.instances[start..].iter().any(|i| i.rect[1] < top || i.rect[1] + i.rect[3] > bottom)
+    }
+
     pub(crate) fn instance_count(&self) -> usize {
         self.instances.len()
     }

@@ -1469,6 +1469,8 @@ pub struct Grid {
     row_pool: Vec<Row>,
     /// Dirty row flags (true = row needs redraw)
     dirty_rows: Vec<bool>,
+    /// Rows whose drawn ink reached into a neighbor, by screen position.
+    overhang: Vec<std::cell::Cell<bool>>,
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
@@ -1608,6 +1610,7 @@ impl Grid {
             row_pool: Vec::new(),
             pending_scroll: None,
             dirty_rows: vec![true; rows], // All rows dirty initially
+            overhang: Vec::new(),
             all_dirty: true,
             text_dirty: true,
             scroll_on_input: true,
@@ -1890,8 +1893,32 @@ impl Grid {
         shift
     }
 
-    pub fn scroll_copied(&mut self) {
+    /// The renderer moved the drawn rows up by `shift`.
+    pub fn scroll_copied(&mut self, shift: usize) {
         self.pending_scroll = None;
+        self.overhang.resize_with(self.rows, Default::default);
+        self.overhang.drain(..shift.min(self.rows));
+        self.overhang.resize_with(self.rows, Default::default);
+    }
+
+    /// Record whether the ink of a repainted row left its cells.
+    pub fn note_overhang(&self, row: usize, overhangs: bool) {
+        if let Some(cell) = self.overhang.get(row) { cell.set(overhangs); }
+    }
+
+    /// Repaint neighbors that share ink with a dirty row. Accents on capitals
+    /// can reach into the row above in fonts with tight line spacing.
+    pub fn spread_overhang(&mut self) {
+        self.overhang.resize_with(self.rows, Default::default);
+        if self.all_dirty || self.pending_scroll.unwrap_or(0) > 0
+            || !self.overhang.iter().any(|o| o.get()) { return; }
+        for row in (1..self.rows).chain((1..self.rows).rev()) {
+            if (self.dirty_rows[row - 1] || self.dirty_rows[row])
+                && (self.overhang[row - 1].get() || self.overhang[row].get())
+            {
+                self.dirty_rows[row - 1..=row].fill(true);
+            }
+        }
     }
 
     /// One scissor can cover the edit only if there are no holes. In
@@ -5594,6 +5621,27 @@ mod tests {
     }
 
     #[test]
+    fn overhanging_ink_repaints_its_neighbors() {
+        let mut g = Grid::with_scrollback(4, 6, 10);
+        let dirty = |g: &Grid| g.dirty_row_indices().collect::<Vec<_>>();
+        g.clear_dirty();
+        g.spread_overhang();
+        for row in [2, 3] { g.note_overhang(row, true); }
+        g.mark_dirty(5);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [5]);
+        g.mark_dirty(4);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [1, 2, 3, 4, 5]);
+        // The flags follow the pixels when the frame is scrolled by a copy.
+        g.clear_dirty();
+        g.scroll_copied(2);
+        g.mark_dirty(1);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [0, 1, 2]);
+    }
+
+    #[test]
     fn split_graphemes_redraw_after_each_presentation() {
         for dense in [false, true] {
             for (base, suffix, expected) in [
@@ -5694,7 +5742,7 @@ mod tests {
             g.track_scroll();
             g.scroll_up(1);
             assert_eq!(g.plan_scroll_copy(), 1);
-            g.scroll_copied();
+            g.scroll_copied(1);
             assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 11]);
         }
     }
@@ -5710,7 +5758,7 @@ mod tests {
         g.scroll_up(1);
         assert_eq!(g.plan_scroll_copy(), 3);
         assert_eq!(g.dirty_row_indices().count(), 24);
-        g.scroll_copied();
+        g.scroll_copied(3);
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [2, 9, 21, 22, 23]);
         g.clear_dirty();
         g.track_scroll();

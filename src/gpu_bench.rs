@@ -1152,3 +1152,45 @@ fn font_box_lines_join_between_cells() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
+fn narrow_emoji_average_their_texels() {
+    use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
+    with_gl(|gl| {
+        // Stripes at the atlas resolution must blend to an even gray.
+        let data = (0..44 * 44).flat_map(|i| { let c = if i % 44 / 2 % 2 == 0 { 255 } else { 0 }; [c, c, c, 255] }).collect();
+        let mut emoji = EmojiAtlas::new(None);
+        let info = emoji.add_glyph(1, EmojiGlyph { width: 44, height: 44, data }, 22).unwrap();
+        emoji.upload_if_dirty(gl);
+        let mut r = crate::gpu::EmojiRenderer::new(gl).unwrap();
+        r.begin();
+        r.push_emoji(10., 10., 10., 10., info.uv_x, info.uv_y, info.uv_w, info.uv_h);
+        unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
+        r.flush(gl, &emoji, 256, 256);
+        let p = read(gl);
+        let row: Vec<u8> = (11..19).map(|x| p[(15 * 256 + x) * 4]).collect();
+        let (min, max) = (row.iter().min().unwrap(), row.iter().max().unwrap());
+        assert!(max - min < 60, "aliased: {row:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans and DejaVu Sans Mono"]
+fn wide_fallback_symbols_fit_one_cell() {
+    with_gl(|gl| for size in [12, 16, 20, 28] {
+        let load = |family| {
+            let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font(family).unwrap();
+            crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), size,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap()
+        };
+        let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), size, None, Some(load("DejaVu Sans")),
+            LcdMode::Grayscale, LcdFilterMode::Default, None, false, HintingMode::Light).unwrap();
+        atlas.ensure_glyph('①');
+        assert!(atlas.get_glyph('①').unwrap().width as f32 > atlas.cell_width + 1.);
+        let fitted = atlas.fitted_icon('①').expect("not fitted");
+        // One antialiased pixel may touch each neighbor.
+        assert!(fitted.bearing_x >= -1. && fitted.bearing_x + fitted.width as f32 <= atlas.cell_width + 1., "{size}px {fitted:?}");
+        assert!(atlas.fitted_icon('→').is_none());
+    });
+}

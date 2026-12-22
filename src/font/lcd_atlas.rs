@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Result};
 use glow::HasContext;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, SubpixelPhase};
 
@@ -175,7 +175,8 @@ pub struct LcdGlyphAtlas {
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
     ascii: [Option<GlyphInfo>; 128],
-    fitted_icons: HashMap<char, GlyphInfo>,
+    /// None marks a symbol that already fits its cell.
+    fitted_icons: HashMap<char, Option<GlyphInfo>>,
     clusters: HashMap<String, Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
@@ -267,7 +268,7 @@ impl LcdGlyphAtlas {
         let mut atlas_data = format.empty(atlas_width);
         let solid_uv = (0.5 / atlas_width as f32, 0.5 / atlas_height as f32);
 
-        let mut glyphs = HashMap::new();
+        let mut glyphs = HashMap::default();
 
         // Shelf packing initial position
         let pad = 4u32;
@@ -337,17 +338,17 @@ impl LcdGlyphAtlas {
             texture,
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
-            fitted_icons: HashMap::new(),
-            clusters: HashMap::new(),
+            fitted_icons: HashMap::default(),
+            clusters: HashMap::default(),
             full: false,
-            phased_glyphs: HashMap::new(),
-            glyph_id_map: HashMap::new(),
-            bold_glyphs: HashMap::new(),
-            bold_phased_glyphs: HashMap::new(),
-            italic_glyphs: HashMap::new(),
-            italic_phased_glyphs: HashMap::new(),
-            bold_italic_glyphs: HashMap::new(),
-            bold_italic_phased_glyphs: HashMap::new(),
+            phased_glyphs: HashMap::default(),
+            glyph_id_map: HashMap::default(),
+            bold_glyphs: HashMap::default(),
+            bold_phased_glyphs: HashMap::default(),
+            italic_glyphs: HashMap::default(),
+            italic_phased_glyphs: HashMap::default(),
+            bold_italic_glyphs: HashMap::default(),
+            bold_italic_phased_glyphs: HashMap::default(),
             atlas_width,
             atlas_height,
             cell_width,
@@ -481,7 +482,7 @@ impl LcdGlyphAtlas {
     /// Single-cell variant of an oversized symbol next to occupied text.
     pub fn fitted_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         if let Some(&info) = self.fitted_icons.get(&ch) {
-            return Some(info);
+            return info;
         }
         self.ensure_glyph(ch);
         let original = *self.get_glyph(ch)?;
@@ -489,14 +490,16 @@ impl LcdGlyphAtlas {
         if original.width as f32 <= self.cell_width + 1.0
             || original.bearing_x + original.width as f32 <= self.cell_width + 2.0
         {
+            self.fitted_icons.insert(ch, None);
             return None;
         }
         if self.full { return None; }
-        let face = if self.font_main.get_glyph_index(ch).is_some_and(|id| id != 0) {
-            &mut self.font_main
-        } else {
-            self.font_symbols.as_mut()?
-        };
+        // Same order as ensure_glyph. The fallback just used is at the back.
+        let face = std::iter::once(&mut self.font_main)
+            .chain(self.font_symbols.as_mut())
+            .chain(self.font_cjk.as_mut())
+            .chain(self.font_fallbacks.iter_mut().rev().map(|(_, font)| font))
+            .find(|face| face.get_glyph_index(ch).is_some_and(|id| id != 0))?;
         let scale = self.cell_width / (original.width as f32 - 1.0);
         let mut glyph = face.fit_icon(ch, scale)?;
         glyph.bearing_x = ((self.cell_width - glyph.width as f32) / 2.0).round() as i32;
@@ -507,7 +510,7 @@ impl LcdGlyphAtlas {
         glyph.bearing_y = (original.bearing_y + delta).round() as i32;
         glyph.advance = self.cell_width;
         let info = self.pack_glyph(&glyph, "narrow icon")?;
-        self.fitted_icons.insert(ch, info);
+        self.fitted_icons.insert(ch, Some(info));
         Some(info)
     }
 
