@@ -29,6 +29,13 @@ pub(super) struct Job {
 // workers even after a pane has closed, until the syscall actually returns.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
+
+/// Whether a decode can run in the background now. Only the display thread
+/// starts workers, so a free slot cannot be taken in between.
+pub(super) fn available() -> bool {
+    ACTIVE.load(Ordering::Relaxed) < 8
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         ACTIVE.fetch_sub(1, Ordering::Relaxed);
@@ -54,6 +61,7 @@ impl Terminal {
     pub(super) fn start_file(
         &mut self,
         command: Command,
+        timeout_secs: u64,
         decode: impl FnOnce() -> Output + Send + 'static,
     ) {
         if ACTIVE
@@ -70,7 +78,7 @@ impl Terminal {
                 self.file_job = Some(Job {
                     command,
                     worker,
-                    deadline: Instant::now() + Duration::from_secs(5),
+                    deadline: Instant::now() + Duration::from_secs(timeout_secs),
                 });
                 return;
             }
@@ -125,7 +133,7 @@ mod tests {
     fn completion_wakes_the_display_and_preserves_following_bytes() {
         let mut pane = Terminal::new(10, 3).unwrap();
         let (release, blocked) = std::sync::mpsc::channel();
-        pane.start_file(request(kitty::KittyAction::Query), move || {
+        pane.start_file(request(kitty::KittyAction::Query), 5, move || {
             blocked.recv_timeout(Duration::from_secs(2)).unwrap();
             (None, Err(kitty::FILE_READ_ERROR.into()))
         });
@@ -156,7 +164,7 @@ mod tests {
     fn check_stalled_read(action: kitty::KittyAction) {
         let mut pane = Terminal::new(10, 3).unwrap();
         let (release, blocked) = std::sync::mpsc::channel();
-        pane.start_file(request(action), move || {
+        pane.start_file(request(action), 5, move || {
             let _ = blocked.recv_timeout(Duration::from_secs(10));
             (None, Err(kitty::FILE_READ_ERROR.into()))
         });

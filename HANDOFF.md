@@ -2,6 +2,35 @@
 
 ## No active task
 
+## Source audit after 1.11.0
+
+Branch `fix/source-audit-1.11` from 86e5d95. Five rounds of audit, fix and
+review ended with a review and random tests without new defects. See the
+changelog and commit messages. The user rejects restricting features for
+security: appearance, speed and convenience come first.
+
+Docker ARM64: 672 passed, 25 ignored, plus six llvmpipe tests. Clippy, no-default
+features and the x86-64 check pass. On the Parallels guest the release build
+was compared with 1.11.0 for text, box drawing, dim text, accents, Sixel,
+mpv, Vim and Japanese input with real fcitx5. PTY throughput and full-screen
+redraw times match 1.11.0 (about 110 MB/s, limited by the guest PTY).
+
+Not run: the KVM suite including the issue58 release gate, physical displays,
+the display color reset after a real compositor, a login through the changed
+`bcon@.service` unit, and a real fcitx5 crash. The capability change was
+checked with systemd-run and the unit's old and new settings.
+
+Left as is:
+
+- Colored lines with Japanese or box characters stay expanded in history, up
+  to about 96 MB per pane at 200 columns and 10,000 lines. Compacting them
+  needs a style on `Span::Symbol`.
+- Strikethrough and underlines are missing on box and Powerline cells.
+- Selection and search tints are opaque over images with z < 0.
+- `terminal.ime_disabled_apps` is parsed but has no effect. CLAUDE.md still
+  lists automatic IME disabling as a feature.
+- Safe mode does not clear display colors left by another compositor.
+
 ## Parallels display recovery
 
 Branch `fix/parallels-display-recovery` from c4ed1b2. On 2026-12-18
@@ -297,8 +326,7 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
   ForwardKey path has no keycode, so the base keysym must be remembered.
 - Key repeat filter: decide modifiers by keysym (`ctrl:nocaps` Control
   repeats today).
-- fcitx5: Shift-tap drops the pending preedit (also in released bcon); a
-  Shift held during a mouse drag toggles the IME like a Shift tap.
+- fcitx5: Shift-tap drops the pending preedit (also in released bcon).
 - AltGr no longer counts as Alt (VT switch, alt keybinds); intended, revisit
   if users complain.
 - Testing on Parallels: tests/automation/prl_checks.py drives the VM from

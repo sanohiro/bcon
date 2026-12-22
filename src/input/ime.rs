@@ -797,6 +797,44 @@ fn ime_thread(
     });
 }
 
+/// Pass one input context signal to the main thread.
+fn forward_signal(events: &EventSender, signal: &zbus::Message) {
+    let event = if let Some(signal) = CommitString::from_message(signal.clone()) {
+        signal.args().map(|args| ImeEvent::Commit(args.text().to_string()))
+    } else if let Some(signal) = UpdateFormattedPreedit::from_message(signal.clone()) {
+        signal.args().map(|args| {
+            if args.preedit().is_empty() { return ImeEvent::PreeditClear; }
+            let segments = args.preedit().iter()
+                .map(|(text, format)| PreeditSegment { text: text.clone(), format: *format })
+                .collect();
+            ImeEvent::Preedit { segments, cursor: *args.cursor_pos() }
+        })
+    } else if let Some(signal) = ForwardKey::from_message(signal.clone()) {
+        signal.args().map(|args| ImeEvent::ForwardKey {
+            keysym: *args.keysym(),
+            state: *args.state(),
+            is_release: *args.is_release(),
+        })
+    } else if let Some(signal) = UpdateClientSideUI::from_message(signal.clone()) {
+        signal.args().map(|args| {
+            if args.candidates().is_empty() { return ImeEvent::ClearCandidates; }
+            ImeEvent::UpdateCandidates(CandidateState {
+                candidates: args.candidates().clone(),
+                selected_index: *args.candidate_index(),
+                layout_hint: *args.layout_hint(),
+                has_prev: *args.has_prev(),
+                has_next: *args.has_next(),
+            })
+        })
+    } else {
+        return;
+    };
+    match event {
+        Ok(event) => { let _ = events.send(event); }
+        Err(e) => warn!("IME signal parse error: {e}"),
+    }
+}
+
 /// IME thread async main
 async fn ime_async_main(
     event_tx: EventSender,
@@ -882,10 +920,12 @@ async fn ime_async_main(
     }
 
     // Get signal streams
-    let mut commit_stream = ic.receive_commit_string().await?;
-    let mut preedit_stream = ic.receive_update_formatted_preedit().await?;
-    let mut forward_stream = ic.receive_forward_key().await?;
-    let mut candidate_stream = ic.receive_update_client_side_ui().await?;
+    // One stream keeps the wire order. A preedit that follows a commit must
+    // not be processed first, or the commit would erase it.
+    let mut signals = ic.inner().receive_all_signals().await?;
+    // The private bus outlives the daemon, so an idle connection stays open.
+    // Input contexts die with their owner, even if fcitx5 was replaced.
+    let mut owner = ic.inner().receive_owner_changed().await?;
 
     // Notify connection success
     if ready_tx.send(Ok(())).is_err() {
@@ -926,90 +966,10 @@ async fn ime_async_main(
                     Err(_) => { warn!("IME focus update timed out"); break; }
                 }
             }
-            // CommitString signal
-            Some(signal) = async { commit_stream.next().await } => {
-                match signal.args() {
-                    Ok(args) => {
-                        let text = args.text().to_string();
-                        let _ = event_tx.send(ImeEvent::Commit(text));
-                    }
-                    Err(e) => warn!("CommitString parse error: {}", e),
-                }
-            }
-
-            // UpdateFormattedPreedit signal
-            Some(signal) = async { preedit_stream.next().await } => {
-                match signal.args() {
-                    Ok(args) => {
-                        let preedit_data = args.preedit();
-                        let cursor = *args.cursor_pos();
-
-                        if preedit_data.is_empty() {
-                            debug!("IME PreeditClear");
-                            let _ = event_tx.send(ImeEvent::PreeditClear);
-                        } else {
-                            let segments: Vec<PreeditSegment> = preedit_data
-                                .iter()
-                                .map(|(text, format)| PreeditSegment {
-                                    text: text.clone(),
-                                    format: *format,
-                                })
-                                .collect();
-                            let _ = event_tx.send(ImeEvent::Preedit { segments, cursor });
-                        }
-                    }
-                    Err(e) => warn!("UpdateFormattedPreedit parse error: {}", e),
-                }
-            }
-
-            // ForwardKey signal
-            Some(signal) = async { forward_stream.next().await } => {
-                match signal.args() {
-                    Ok(args) => {
-                        let keysym = *args.keysym();
-                        let state = *args.state();
-                        let is_release = *args.is_release();
-                        let _ = event_tx.send(ImeEvent::ForwardKey {
-                            keysym,
-                            state,
-                            is_release,
-                        });
-                    }
-                    Err(e) => warn!("ForwardKey parse error: {}", e),
-                }
-            }
-
-            // UpdateClientSideUI signal (candidates)
-            Some(signal) = async { candidate_stream.next().await } => {
-                match signal.args() {
-                    Ok(args) => {
-                        let candidates = args.candidates();
-                        let candidate_index = *args.candidate_index();
-                        let layout_hint = *args.layout_hint();
-                        let has_prev = *args.has_prev();
-                        let has_next = *args.has_next();
-
-                        if candidates.is_empty() {
-                            debug!("IME ClearCandidates");
-                            let _ = event_tx.send(ImeEvent::ClearCandidates);
-                        } else {
-                            let cands: Vec<(String, String)> = candidates
-                                .iter()
-                                .map(|(label, text)| (label.clone(), text.clone()))
-                                .collect();
-                            debug!("IME UpdateCandidates: {} items, selected={}",
-                                cands.len(), candidate_index);
-                            let _ = event_tx.send(ImeEvent::UpdateCandidates(CandidateState {
-                                candidates: cands,
-                                selected_index: candidate_index,
-                                layout_hint,
-                                has_prev,
-                                has_next,
-                            }));
-                        }
-                    }
-                    Err(e) => warn!("UpdateClientSideUI parse error: {}", e),
-                }
+            Some(signal) = signals.next() => forward_signal(&event_tx, &signal),
+            _ = owner.next() => {
+                info!("fcitx5 left the bus");
+                break;
             }
 
             // Key event from main thread
@@ -1029,6 +989,11 @@ async fn ime_async_main(
                     !key_event.is_press,
                     0, // time
                 )).await.unwrap_or_else(|_| Err(zbus::Error::Failure("fcitx5 did not answer".into())));
+                // Fcitx sends the text a key committed before its reply. The
+                // stream already holds those signals. Deliver them first.
+                while let Some(Some(signal)) = signals.next().now_or_never() {
+                    forward_signal(&event_tx, &signal);
+                }
                 match reply {
                     Ok(handled) => {
                         let elapsed = start.map(|at| at.elapsed());
@@ -1071,7 +1036,7 @@ async fn ime_async_main(
 const IME_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Required to use next() on zbus SignalStream
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 
 #[cfg(test)]
 mod launcher_tests {
@@ -1117,6 +1082,162 @@ mod launcher_tests {
             let pid = std::fs::read_to_string(dir.join(format!("{name}.pid")))?;
             assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
         }
+        Ok(())
+    }
+
+    struct OrderedFcitx;
+
+    #[zbus::interface(name = "org.fcitx.Fcitx.InputMethod1")]
+    impl OrderedFcitx {
+        fn create_input_context(&self, _args: Vec<(String, String)>) -> (zbus::zvariant::OwnedObjectPath, Vec<u8>) {
+            (zbus::zvariant::ObjectPath::try_from("/ic").unwrap().into(), vec![])
+        }
+    }
+
+    struct OrderedContext;
+
+    #[zbus::interface(name = "org.fcitx.Fcitx.InputContext1")]
+    impl OrderedContext {
+        fn set_capability(&self, _cap: u64) {}
+        fn focus_in(&self) {}
+        fn focus_out(&self) {}
+
+        /// Space ends the composition and reaches the application. Other keys
+        /// commit the conversion and start the next composition.
+        async fn process_key_event(
+            &self, keysym: u32, _keycode: u32, _state: u32, _release: bool, _time: u32,
+            #[zbus(signal_context)] ctx: zbus::SignalContext<'_>,
+        ) -> bool {
+            Self::commit_string(&ctx, "done").await.unwrap();
+            if keysym == 0x20 { return false; }
+            Self::update_formatted_preedit(&ctx, vec![("next".into(), 0)], 4).await.unwrap();
+            true
+        }
+
+        #[zbus(signal)]
+        async fn commit_string(ctx: &zbus::SignalContext<'_>, text: &str) -> zbus::Result<()>;
+        #[zbus(signal)]
+        async fn update_formatted_preedit(ctx: &zbus::SignalContext<'_>, preedit: Vec<(String, i32)>, cursor: i32) -> zbus::Result<()>;
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestBus(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    type FakeFcitx = (TestBus, String, tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<()>);
+
+    /// Serve the mock input method on a private bus until `stop` is sent.
+    /// None without dbus-daemon, as in bare build containers.
+    #[cfg(target_os = "linux")]
+    fn fake_fcitx() -> Result<Option<FakeFcitx>> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        // Keep the session bus from activating the host's real fcitx5
+        // when the mock exits and a client attempts to reconnect.
+        let config = tempfile::NamedTempFile::new()?;
+        std::fs::write(config.path(), r#"<busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=/tmp</listen>
+            <policy context="default">
+                <allow own="*"/>
+                <allow send_destination="*"/>
+                <allow receive_sender="*"/>
+            </policy>
+        </busconfig>"#)?;
+        let daemon = Command::new("dbus-daemon")
+            .arg("--config-file").arg(config.path())
+            .args(["--nofork", "--print-address"])
+            .stdout(Stdio::piped()).spawn();
+        if daemon.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) { return Ok(None); }
+        let mut daemon = TestBus(daemon?);
+        let mut address = String::new();
+        std::io::BufReader::new(daemon.0.stdout.take().unwrap()).read_line(&mut address)?;
+        let address = address.trim().to_owned();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ready, started) = mpsc::channel();
+        let server_address = address.clone();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                let _server = zbus::connection::Builder::address(server_address.as_str()).unwrap()
+                    .serve_at("/org/freedesktop/portal/inputmethod", OrderedFcitx).unwrap()
+                    .serve_at("/ic", OrderedContext).unwrap()
+                    .name("org.fcitx.Fcitx5").unwrap()
+                    .build().await.unwrap();
+                ready.send(()).unwrap();
+                let _ = stopped.await;
+            });
+        });
+        started.recv_timeout(Duration::from_secs(5))?;
+        Ok(Some((daemon, address, stop, server)))
+    }
+
+    /// Fcitx sends the signals caused by a key before its reply. A new preedit
+    /// must not be erased by the preceding commit, and an unhandled key must
+    /// not overtake the text it committed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn events_keep_the_order_sent_by_the_input_method() -> Result<()> {
+        let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let client = ImeClient::try_new(Endpoint { address, launching: false })?;
+        let mut misordered = [0, 0];
+        for round in 0..100 {
+            let space = round % 2 == 1;
+            assert!(client.send_key(&RawKeyEvent {
+                alternate: None,
+                keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+                keysym: if space { 0x20 } else { b'k' as u32 }, keycode: 57, xkb_state: 0, utf8: " ".into(),
+                is_press: true, action: KeyAction::Press, time_usec: 0,
+                mods_shift: false, mods_ctrl: false, mods_alt: false,
+            }));
+            let mut order = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while order.len() < 2 {
+                assert!(std::time::Instant::now() < deadline, "missing IME events: {order:?}");
+                let mut poll = [crate::read_pollfd(client.wake_fd())];
+                crate::wait_for_activity(&mut poll, deadline);
+                order.extend(client.poll_events().map(|event| match event {
+                    ImeEvent::Commit(_) => "commit",
+                    ImeEvent::Preedit { .. } => "preedit",
+                    ImeEvent::UnhandledKey(_) => "key",
+                    _ => "other",
+                }));
+            }
+            if order != ["commit", if space { "key" } else { "preedit" }] { misordered[space as usize] += 1; }
+        }
+        drop(client);
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert_eq!(misordered, [0, 0], "misordered [preedit, unhandled key] out of 50 each");
+        Ok(())
+    }
+
+    /// A private bus outlives fcitx5. Every idle pane must notice the exit,
+    /// or its open connection keeps bcon from restarting the input method.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_clients_disconnect_when_fcitx_exits() -> Result<()> {
+        let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let connect = || ImeClient::try_new(Endpoint { address: address.clone(), launching: false });
+        let clients = [connect()?, connect()?];
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(clients.iter().all(|c| !c.disconnected()));
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert!(connect().is_err());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !clients.iter().all(|c| c.disconnected()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = clients.each_ref().map(|c| c.disconnected());
+        assert_eq!(gone, [true, true]);
         Ok(())
     }
 

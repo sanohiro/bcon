@@ -8,6 +8,8 @@
 mod clipboard;
 mod search_matches;
 mod file_job;
+#[cfg(test)]
+mod image_transfer_tests;
 use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
@@ -737,7 +739,7 @@ impl ImageRegistry {
         while self.images.len() >= MAX_IMAGE_COUNT
             || self.total_bytes + new_size > MAX_TOTAL_IMAGE_BYTES
         {
-            if !self.evict_one() {
+            if !self.evict_one(None) {
                 break;
             }
         }
@@ -818,7 +820,7 @@ impl ImageRegistry {
     pub fn enforce_limits(&mut self) {
         self.total_bytes = self.images.values().map(image_byte_size).sum();
         while self.images.len() > MAX_IMAGE_COUNT || self.total_bytes > MAX_TOTAL_IMAGE_BYTES {
-            if !self.evict_one() {
+            if !self.evict_one(None) {
                 break;
             }
         }
@@ -826,10 +828,11 @@ impl ImageRegistry {
 
     /// Prefer unplaced transient images. Keep insertion order for I= lookup
     /// and do not demote a visible image based on a usage hint.
-    fn evict_one(&mut self) -> bool {
+    fn evict_one(&mut self, keep: Option<u32>) -> bool {
         let victim = self
             .images
             .values()
+            .filter(|i| Some(i.id) != keep)
             .min_by_key(|i| {
                 let placed = self.placed.contains(&i.id);
                 (placed, placed || !i.transient, i.seq)
@@ -858,10 +861,7 @@ impl ImageRegistry {
 
     fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
         use image::{Pixel, Rgba};
-        let image = self
-            .images
-            .get_mut(&frame.image_id)
-            .ok_or("ENOENT:image not found")?;
+        let image = self.images.get(&frame.image_id).ok_or("ENOENT:image not found")?;
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
         }
@@ -875,14 +875,23 @@ impl ImageRegistry {
         if number > total + 1 || number > 4096 {
             return Err("EINVAL:invalid animation frame number");
         }
-        if append && image.data.len() > MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_bytes) {
-            return Err("ENOMEM:animation exceeds memory budget");
-        }
         let width = frame.width.min(image.width.saturating_sub(frame.x)) as usize;
         let height = frame.height.min(image.height.saturating_sub(frame.y)) as usize;
         if width == 0 || height == 0 {
             return Err("EINVAL:frame outside image");
         }
+        if append {
+            if frame.base_frame > total {
+                return Err("ENOENT:base frame not found");
+            }
+            let added = image.data.len();
+            if image_byte_size(image) + added > MAX_TOTAL_IMAGE_BYTES {
+                return Err("ENOMEM:animation exceeds memory budget");
+            }
+            // Older images make room for a frame as they do for a new image.
+            while self.total_bytes + added > MAX_TOTAL_IMAGE_BYTES && self.evict_one(Some(frame.image_id)) {}
+        }
+        let image = self.images.get_mut(&frame.image_id).ok_or("ENOENT:image not found")?;
         // All validation precedes taking an existing canvas. Only appended
         // frames need an independent copy of the base.
         let mut canvas = if !append {
@@ -1221,6 +1230,28 @@ fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
     }
     if bracketed { paste.push_str("\x1b[201~"); }
     paste.into()
+}
+
+/// vte reports a truncated UTF-8 character but swallows the byte that ended
+/// it. Parse that byte again unless it was a continuation byte.
+fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
+    // vte drops bytes that cannot start a character. Show them as xterm does.
+    if performer.grid.vt_ground && matches!(byte, 0x80..=0xc1 | 0xf5..) {
+        vte::Perform::print(performer, '\u{fffd}');
+        return;
+    }
+    match byte {
+        0x1b | 0xc2..=0xf4 => performer.grid.vt_ground = false,
+        0x18 | 0x1a => performer.grid.vt_ground = true,
+        _ => {}
+    }
+    performer.printed = false;
+    parser.advance(performer, byte);
+    // Printing DEL leaves the last character alone, so it must not replay.
+    if performer.printed && byte & 0xc0 != 0x80 && byte != 0x7f && performer.grid.last_printed() == '\u{fffd}' {
+        // The replay may leave the ground state.
+        advance_vte(parser, performer, byte);
+    }
 }
 
 impl Terminal {
@@ -1722,10 +1753,9 @@ impl Terminal {
         let mut next = range.start;
         while next < range.end {
             let byte = self.read_buf[next];
-            performer.printed = false;
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
-            self.vt_parser.advance(&mut performer, byte);
+            advance_vte(&mut self.vt_parser, &mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
             // VTE returns to ground after print, including a complete UTF-8
@@ -1853,8 +1883,13 @@ impl Terminal {
                 if matches!(self.apc_state, ApcState::InApc | ApcState::ApcEscape) {
                     self.abort_kitty_chunk();
                 }
+                if matches!(self.apc_state, ApcState::Escape) {
+                    // Flush a partial UTF-8 character before dropping the pending ESC.
+                    self.process_byte_with_vte(byte);
+                }
                 self.clear_control_buffer();
                 self.vt_parser = vte::Parser::new();
+                self.grid.vt_ground = true;
                 self.dcs_handler = None;
                 self.apc_state = ApcState::Normal;
                 continue;
@@ -1871,8 +1906,10 @@ impl Terminal {
                     // These introducers bypass vte. Cancel any partial CSI,
                     // UTF-8 or DCS it was parsing before the intercepted ESC.
                     if matches!(byte, b']' | b'_' | b'P') {
-                        self.vt_parser = vte::Parser::new();
                         self.dcs_handler = None;
+                        // CAN shows a truncated character before the reset.
+                        self.process_byte_with_vte(0x18);
+                        self.vt_parser = vte::Parser::new();
                     }
                     if byte == b']' {
                         self.apc_buffer.clear();
@@ -2089,7 +2126,7 @@ impl Terminal {
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
-        self.vt_parser.advance(&mut performer, byte);
+        advance_vte(&mut self.vt_parser, &mut performer, byte);
 
         if !self.pty_response.is_empty() {
             log::trace!("PTY response: {} bytes", self.pty_response.len());
@@ -2152,6 +2189,8 @@ impl Terminal {
                 let img_id = self.images.insert_unnamed(term_img);
                 self.images.prune_evicted(&mut self.grid);
                 self.dirty_image_ids.insert(img_id);
+                // The next image in this batch must not evict this one.
+                self.images.placed.insert(img_id);
                 if let Some(image) = self.images.get(img_id) {
                     let superseded = self.grid.place_sixel(
                         img_id,
@@ -2201,6 +2240,9 @@ impl Terminal {
         }
 
         let payload = &self.apc_buffer[1..];
+        if self.kitty_decoder.as_ref().is_some_and(|d| d.interrupted_by(payload)) {
+            self.kitty_decoder = None;
+        }
         log::trace!("Kitty APC received: {} bytes payload", payload.len());
 
         // A delete, put, animation, compose or feature query that arrives
@@ -2342,7 +2384,12 @@ impl Terminal {
                 }
                 match target {
                     'a' | 'A' => {
-                        self.grid.image_placements.retain(|p| p.is_sixel || p.is_virtual);
+                        // Only what is on screen: images in scrollback stay.
+                        let top = self.grid.scrollback_total();
+                        self.grid.image_placements.retain(|p| {
+                            p.is_sixel || p.is_virtual
+                                || (!p.screen_fixed && p.row + p.covered_rows() as u64 <= top)
+                        });
                     }
                     'i' | 'I' | 'n' | 'N' => {
                         self.grid.image_placements.retain(|p| {
@@ -2468,6 +2515,7 @@ impl Terminal {
                 };
                 let file = matches!(params.transmission,
                     kitty::KittyTransmission::File | kitty::KittyTransmission::TempFile);
+                let heavy = decoder.slow_to_decode();
                 let uid = if params.transmission != kitty::KittyTransmission::Direct
                     && nix::unistd::Uid::effective().is_root() {
                     self.pty.logged_in_uid()
@@ -2479,9 +2527,10 @@ impl Terminal {
                             .map_err(|e| e.to_string())
                     })
                 };
-                if file {
+                // A large PNG or zlib payload can take 100 ms to decode.
+                if file || (heavy && file_job::available()) {
                     let mut slot = self.image_opener.take();
-                    self.start_file(command, move || {
+                    self.start_file(command, if file { 5 } else { 60 }, move || {
                         let result = decode(&mut slot);
                         (slot, result)
                     });
@@ -2605,6 +2654,8 @@ impl Terminal {
             return Err("ENOENT:image not found");
         };
         let (width, height) = (image.width, image.height);
+        // The next image in this batch must not evict this one.
+        self.images.placed.insert(id);
         if spec.unicode_placement {
             // Spec: a virtual placement cannot also be relative.
             if spec.parent_id != 0 {
@@ -3183,10 +3234,36 @@ impl Terminal {
     /// repeated shortcuts at either end of the scrollback.
     fn set_scroll_offset(&mut self, offset: usize) -> bool {
         if offset == self.scroll_offset { return false; }
-        self.scroll_offset = offset;
-        self.drag_anchor = None;
-        self.grid.mark_all_dirty();
+        let old_top = copy_view_top(&self.grid, self.scroll_offset);
+        self.move_view(offset);
+        // Selections use display rows. Keep them on their text, with one end
+        // anchored in history while the other is still visible.
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
+            self.selection = cm.get_selection(&self.grid, offset);
+            self.drag_anchor = None;
+        } else if let Some(s) = self.selection.take() {
+            let anchor = self.drag_anchor.take().unwrap_or((old_top + s.anchor_row as u64, s.anchor_col));
+            let end = (old_top + s.end_row as u64, s.end_col);
+            let top = copy_view_top(&self.grid, offset);
+            let view = top..top + self.grid.rows() as u64;
+            let ends = if view.contains(&end.0) { Some((anchor, end)) }
+                else { view.contains(&anchor.0).then_some((end, anchor)) };
+            if let Some((anchor, end)) = ends {
+                let mut drag = CopyModeState::new((end.0 - top) as usize, end.1);
+                (drag.selecting, drag.anchor_row, drag.anchor_col) = (true, anchor.0, anchor.1);
+                self.project_drag(&drag);
+                if view.contains(&anchor.0) { self.drag_anchor = None; }
+            }
+        }
         true
+    }
+
+    /// Show the history row at `offset` first. The caller updates the
+    /// selection, whose coordinates are display rows.
+    pub fn move_view(&mut self, offset: usize) {
+        let old = std::mem::replace(&mut self.scroll_offset, offset);
+        self.grid.compact_history(old, offset);
+        self.grid.mark_all_dirty();
     }
 
     pub fn scroll_back(&mut self, n: usize) -> bool {
@@ -3312,7 +3389,9 @@ impl Terminal {
                 .filter(|_| col_start < col_end)
             {
                 if let Some(bytes) = line.ascii() {
-                    result.push_str(std::str::from_utf8(&bytes[col_start..col_end]).unwrap());
+                    // History keeps its old width while the alternate screen is resized.
+                    let end = col_end.min(bytes.len());
+                    result.push_str(std::str::from_utf8(&bytes[col_start.min(end)..end]).unwrap());
                 } else {
                     // Select every grapheme intersecting the range, even when
                     // only its continuation was selected. Never expand history.
@@ -3402,7 +3481,7 @@ impl Terminal {
                 }
             }
         }
-        let is_word_boundary = |g: &str| g.is_empty() || g == " " || g == "\t"
+        let is_word_boundary = |g: &str| g.is_empty() || g == " " || g == "\u{3000}"
             || g.chars().next().is_some_and(|ch| delimiters.contains(ch));
         if is_word_boundary(&base_cell.grapheme) {
             self.clear_selection();
@@ -3410,9 +3489,10 @@ impl Terminal {
         }
 
         let in_word = |r, c| {
-            let cell = self.display_cell(r, c);
-            cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)
-                || !is_word_boundary(&cell.grapheme)
+            // The second half of a wide character follows the first.
+            let head = c - usize::from(c > 0 && self.display_cell(r, c).width == 0);
+            let cell = self.display_cell(r, head);
+            cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) || !is_word_boundary(&cell.grapheme)
         };
         let (mut start, mut end) = (row * cols + click_col, row * cols + click_col);
         while start > 0 && (start % cols != 0 || self.grid.line_wrapped(first + start / cols - 1))
@@ -3439,11 +3519,16 @@ impl Terminal {
     /// Triple click: line selection
     pub fn select_line(&mut self, row: usize) {
         let cols = self.grid.cols();
+        // Follow soft wraps like word selection, within the visible rows.
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        let (mut start, mut end) = (row, row);
+        while start > 0 && self.grid.line_wrapped(first + start - 1) { start -= 1; }
+        while end + 1 < self.grid.rows() && self.grid.line_wrapped(first + end) { end += 1; }
         self.drag_anchor = None;
         self.selection = Some(Selection {
-            anchor_row: row,
+            anchor_row: start,
             anchor_col: 0,
-            end_row: row,
+            end_row: end,
             end_col: cols - 1,
         });
         self.copy_selection();
@@ -4131,7 +4216,7 @@ impl Terminal {
             work.line.clear();
             work.columns.clear();
             work.rows.clear();
-            let keep = s.matches.partition_point(|&(r, ..)| r < work.next);
+            let keep = s.matches.partition_point(|&(_, _, last, _)| last < work.next);
             s.matches.truncate(keep);
             return;
         }
@@ -4147,7 +4232,7 @@ impl Terminal {
         if s.matches.is_empty() { return; }
         while row > 0 && self.grid.line_wrapped(row - 1) { row -= 1; }
         let limit = oldest + row as u64;
-        let keep = s.matches.partition_point(|&(r, ..)| s.first_line + (r as u64) < limit);
+        let keep = s.matches.partition_point(|&(_, _, last, _)| s.first_line + (last as u64) < limit);
         if keep < s.matches.len() {
             s.matches.truncate(keep);
             s.current_match = s.current_match.min(keep.saturating_sub(1));
@@ -4361,16 +4446,13 @@ impl Terminal {
         // Calculate scroll_offset to display match_row
         if match_row < scrollback_len {
             // In scrollback
-            self.scroll_offset = scrollback_len - match_row;
+            self.set_scroll_offset(scrollback_len - match_row);
             self.grid.mark_all_dirty();
         } else {
             // In grid
             let grid_row = match_row - scrollback_len;
             if grid_row < grid_rows {
-                if self.scroll_offset != 0 {
-                    self.scroll_offset = 0; // Visible in live view
-                    self.grid.mark_all_dirty();
-                }
+                self.set_scroll_offset(0); // Visible in live view
             }
         }
     }
@@ -4451,6 +4533,7 @@ impl Terminal {
                 self.scroll_offset.saturating_sub(excess)
             };
             if self.scroll_offset != offset {
+                self.grid.compact_history(self.scroll_offset, offset);
                 self.scroll_offset = offset;
                 self.grid.mark_all_dirty();
             }
@@ -4483,6 +4566,7 @@ impl Terminal {
         if let Some(ref mut cm) = self.copy_mode {
             let new_offset = self.grid.scrollback_len();
             if self.scroll_offset != new_offset {
+                self.grid.compact_history(self.scroll_offset, new_offset);
                 self.scroll_offset = new_offset;
                 self.grid.mark_all_dirty();
             }
@@ -4498,6 +4582,7 @@ impl Terminal {
     pub fn copy_mode_goto_bottom(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
             if self.scroll_offset != 0 {
+                self.grid.compact_history(self.scroll_offset, 0);
                 self.scroll_offset = 0;
                 self.grid.mark_all_dirty();
             }
@@ -4760,7 +4845,7 @@ impl Terminal {
         for &byte in data {
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
-            self.vt_parser.advance(&mut performer, byte);
+            advance_vte(&mut self.vt_parser, &mut performer, byte);
         }
         self.grid.output_changed |= self.grid.cursor_visible()
             && initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
@@ -5770,6 +5855,22 @@ mod animation_tests {
     }
 
     #[test]
+    fn unfinished_sync_keeps_the_cursor_of_the_displayed_frame() {
+        let mut t = Terminal::new(20, 8).unwrap();
+        feed_output(&mut t, b"\x1b[6;5H\x1b[?2026h\x1b[2;9Habc\x1b[?25l");
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (1, 11));
+        assert_eq!(t.grid.shown_cursor(), (5, 4, true));
+        feed_output(&mut t, b"\x1b[?2026h\x1b[3;3H");
+        assert_eq!(t.grid.shown_cursor(), (5, 4, true));
+        feed_output(&mut t, b"\x1b[4;4H\x1b[?25h\x1b[?2026l");
+        assert_eq!(t.grid.shown_cursor(), (3, 3, true));
+        feed_output(&mut t, b"\x1b[?2026h\x1b[1;1H");
+        t.grid.sync_deadline = Some(std::time::Instant::now());
+        t.grid.expire_synchronized_update();
+        assert_eq!(t.grid.shown_cursor(), (0, 0, true));
+    }
+
+    #[test]
     fn empty_sync_skips_frames_but_keeps_prior_writes() {
         let mut t = Terminal::new(8, 4).unwrap();
         for bytes in [b"\x1b[?2026h".as_slice(), b"\x1b[31m", b"\x1b[?2026l"] {
@@ -6620,6 +6721,31 @@ mod review_regression_tests {
         term.pending_output = 0..bytes.len();
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_utf8_keeps_the_following_control_and_text() {
+        for (bytes, rows, sgr) in [
+            (&b"a\xe6\x97\r\nb"[..], ["a\u{fffd}", "b", ""], "0"),
+            (b"a\xe6\x97\nb", ["a\u{fffd}", "  b", ""], "0"),
+            (b"a\xe6\x97\x1b[31mb", ["a\u{fffd}b", "", ""], "0;31"),
+            (b"a\xe6\x1b\x18b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x1b\x1ab", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x1b\x1b[31mb", ["a\u{fffd}b", "", ""], "0;31"),
+            (b"a\xe6b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x97\xe6\x97\xa5b", ["a\u{fffd}\u{65e5} b", "", ""], "0"),
+            (b"a\xf0\x9f\x98\x1b]2;t\x07b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xef\xbf\xbdb", ["a\u{fffd}b", "", ""], "0"),
+        ] {
+            for step in [1, 2, 3, bytes.len()] {
+                let mut t = Terminal::new(10, 3).unwrap();
+                for part in bytes.chunks(step) { feed(&mut t, part); }
+                let text = [0, 1, 2].map(|r| (0..10).map(|c| t.grid.cell(r, c).ch())
+                    .collect::<String>().trim_end().to_owned());
+                assert_eq!((text, t.grid.pen_sgr().as_str()), (rows.map(str::to_owned), sgr),
+                    "{bytes:?} step {step}");
+            }
         }
     }
 
@@ -9145,9 +9271,9 @@ mod review_regression_tests {
             feed(&mut t, format!("\x1b_Ga=t,i={id},N=1,f=24,s=1,v=1;AAAA\x1b\\").as_bytes());
         }
         t.images.placed.insert(2);
-        for _ in 3..100 { assert!(t.images.evict_one()); }
+        for _ in 3..100 { assert!(t.images.evict_one(None)); }
         assert!(t.images.contains(1) && t.images.contains(2));
-        assert!(t.images.evict_one());
+        assert!(t.images.evict_one(None));
         assert!(t.images.contains(2));
     }
 
@@ -9521,4 +9647,541 @@ fn shaping_follows_display_rows_through_history() {
     assert_eq!(shaper.shape_row(source, None, None, &[]), expected);
     assert!(source.ascii().is_some());
     assert_eq!(shaper.shape_row(grid.display_row(1, 1).unwrap(), None, None, &[]), vec![None; 20]);
+}
+
+#[cfg(test)]
+mod view_model_tests {
+    use super::*;
+    use super::grid::{Cell, CellAttrs};
+
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+    fn feed(t: &mut Terminal, bytes: &[u8]) {
+        t.read_buf[..bytes.len()].copy_from_slice(bytes);
+        t.pending_output = 0..bytes.len();
+        while t.has_buffered_output() { t.process_pty_output(bytes.len()).unwrap(); }
+    }
+    fn snap(t: &Terminal) -> Vec<Vec<Cell>> {
+        // Reading through a clone of the text path keeps compact rows compact.
+        (0..t.grid.rows()).map(|r| t.grid.test_row(r)).collect()
+    }
+    fn op(r: &mut Rng, cols: usize, rows: usize) -> String {
+        let text = ["a", "ab a", "hello world", "漢字", "あ", "😀", "❤\u{fe0f}", "e\u{301}", "か\u{3099}",
+            "👩\u{200d}💻", "🇯🇵", "1\u{fe0f}\u{20e3}", "\u{fe0f}", "\u{200d}", "\u{301}", "🇯", "é", "✌🏽",
+            "aaaaaaaaaaaaaaaaaaaaaa", "漢字漢字漢字漢字漢字漢字漢", " ", "        ", "❤\u{fe0e}", "\u{20e3}"];
+        let (a, b) = (r.n(rows + 2), r.n(cols + 2));
+        let k = r.n(5);
+        match r.n(44) {
+            0..=11 => text[r.n(text.len())].into(),
+            12 | 13 => "\r\n".into(),
+            14 => "\n\n\n".into(),
+            15 => "\r".into(),
+            16 => "\x08".into(),
+            17 => "\t".into(),
+            18..=20 => format!("\x1b[{a};{b}H"),
+            21 => format!("\x1b[{k}J"),
+            22 => format!("\x1b[{k}K"),
+            23 => format!("\x1b[{k}P"),
+            24 => format!("\x1b[{k}@"),
+            25 => format!("\x1b[{k}X"),
+            26 => format!("\x1b[{k}L"),
+            27 => format!("\x1b[{k}M"),
+            28 => format!("\x1b[{k}S"),
+            29 => format!("\x1b[{k}T"),
+            30 => "\x1bM".into(),
+            31 => format!("\x1b[{};{}r", a, a + 1 + r.n(4)),
+            32 => "\x1b[r".into(),
+            33 => ["\x1b[31m", "\x1b[44m", "\x1b[m", "\x1b[m", "\x1b[m", "\x1b[5m", "\x1b[7m", "\x1b[4:3m", "\x1b[1\"q", "\x1b[0\"q"][r.n(10)].into(),
+            34 => ["\x1b[4h", "\x1b[4l", "\x1b[4l", "\x1b[?7l", "\x1b[?7h", "\x1b[?6h", "\x1b[?6l"][r.n(7)].into(),
+            35 => ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l"][r.n(5)].into(),
+            36 => format!("\x1b[{k}b"),
+            37 => ["\x1b[?J", "\x1b[?K", "\x1b[?1K", "\x1b[?2J"][r.n(4)].into(),
+            38 => format!("\x1b[{a};{b};{};{}$z", a + 2, b + 4),
+            39 => format!("\x1b[42;{a};{b};{};{}$x", a + 2, b + 3),
+            40 => format!("\x1b[{a};{b};{};{};1;{};{}$v", a + 2, b + 4, 1 + r.n(rows), 1 + r.n(cols)),
+            41 => format!("\x1b[{a};{b};{};{};{}$t", a + 2, b + 4, [1, 4, 5, 7][r.n(4)]),
+            42 => ["\x1b7", "\x1b8", "\x1b[s", "\x1b[u", "\x1b#8"][r.n(5)].into(),
+            _ => ["\x1b]8;;http://x.y/z\x1b\\", "\x1b]8;;\x1b\\", "\x1b]8;;\x1b\\", "\x1b[' }", "\x1b[2'}", "\x1b[2'~"][r.n(6)].into(),
+        }
+    }
+    fn check_wide(t: &Terminal, rows: &[Vec<Cell>], log: &[String]) {
+        for (r, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), t.grid.cols(), "row len {log:?}");
+            for (c, cell) in row.iter().enumerate() {
+                match cell.width {
+                    2 => assert!(row.get(c + 1).is_some_and(|n| n.width == 0), "head {r},{c} {log:?}"),
+                    0 => assert!(c > 0 && row[c - 1].width == 2, "orphan tail {r},{c} {log:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_edits_mark_every_changed_row() {
+        let mut fails = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let mut copies = 0;
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            for round in 0..1500 {
+                if r.n(40) == 0 {
+                    let (c, w) = (2 + r.n(28), 2 + r.n(14));
+                    t.resize(c, w);
+                    check_wide(&t, &snap(&t), &[format!("resize {c}x{w} seed {seed} round {round}")]);
+                }
+                let track = r.n(2) == 0;
+                t.clear_dirty();
+                if track { t.grid.track_scroll(); }
+                let before = snap(&t);
+                let blink = |rows: &[Vec<Cell>]| rows.iter().flatten().any(|c| c.attrs.contains(CellAttrs::BLINK));
+                t.grid.no_blink_at = (!blink(&before)).then_some(0);
+                t.grid.output_changed = false;
+                let mut log = vec![format!("{}x{} cur {},{}", t.grid.cols(), t.grid.rows(), t.grid.cursor_row, t.grid.cursor_col)];
+                for _ in 0..1 + r.n(4) {
+                    let s = op(&mut r, t.grid.cols(), t.grid.rows());
+                    log.push(s.clone());
+                    feed(&mut t, s.as_bytes());
+                }
+                let after = snap(&t);
+                check_wide(&t, &after, &log);
+                if before != after && !t.grid.output_changed {
+                    fails.entry("output_changed".into()).or_default().push(format!("{log:?}"));
+                }
+                if blink(&after) && t.grid.no_blink_at.is_some() {
+                    fails.entry("blink".into()).or_default().push(format!("{log:?}"));
+                }
+                let shift = if track { t.grid.plan_scroll_copy() } else { 0 };
+                if shift > 0 { copies += 1; t.grid.scroll_copied(shift); }
+                for row in 0..t.grid.rows() {
+                    if !t.grid.is_row_dirty(row) && before.get(row + shift) != Some(&after[row]) {
+                        fails.entry("damage".into()).or_default().push(format!("row {row} shift {shift} {log:?}"));
+                    }
+                }
+            }
+        }
+        for (k, v) in &fails {
+            println!("{k}: {}", v.len());
+            for line in v.iter().take(8) { println!("   {line}"); }
+        }
+        println!("copies {copies}");
+        assert!(fails.is_empty());
+    }
+
+    #[test]
+    fn kept_search_matches_equal_a_fresh_search() {
+        let mut bad = Vec::new();
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0xD1342543DE82EF95) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            for _ in 0..400 {
+                for _ in 0..6 { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); }
+                t.start_search();
+                t.append_search_text(["a", "漢字", "aa"][r.n(3)]);
+                t.execute_search();
+                let mut log = vec![format!("{}x{} alt {}", t.grid.cols(), t.grid.rows(), t.grid.is_alternate_screen())];
+                for _ in 0..1 + r.n(5) {
+                    if r.n(8) == 0 {
+                        let (c, w) = (2 + r.n(28), 2 + r.n(14));
+                        log.push(format!("resize {c}x{w}"));
+                        t.resize(c, w);
+                        while t.advance_search() || t.search_pending() {}
+                    } else {
+                        let s = op(&mut r, t.grid.cols(), t.grid.rows());
+                        log.push(s.clone());
+                        feed(&mut t, s.as_bytes());
+                    }
+                }
+                let oldest = t.oldest_history_line();
+                let get = |t: &Terminal| {
+                    let s = t.search.as_ref().unwrap();
+                    s.matches.range(0..s.matches.len()).map(|(a, b, c, d)| (s.first_line + a as u64 - oldest, b, s.first_line + c as u64 - oldest, d)).collect::<Vec<_>>()
+                };
+                let kept = get(&t);
+                t.execute_search();
+                let fresh = get(&t);
+                if !fresh.starts_with(&kept) { bad.push(format!("{log:?}\n      kept {kept:?}\n      fresh {fresh:?}")); }
+                t.end_search();
+            }
+        }
+        println!("search bad {}", bad.len());
+        for line in bad.iter().take(8) { println!("   {line}"); }
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn view_operations_never_panic() {
+        // Nothing the user can do to a view may panic, on either screen.
+        for seed in 1..=12u64 {
+            let mut r = Rng(seed.wrapping_mul(0xA24BAED4963EE407) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 20, "xterm").unwrap();
+            let mut log = Vec::new();
+            for _ in 0..600 {
+                let what = match r.n(9) {
+                    0 => { let (c, w) = (2 + r.n(28), 2 + r.n(14)); t.resize(c, w); format!("resize {c}x{w}") }
+                    1 => { let n = r.n(9); t.scroll_back(n); format!("back {n}") }
+                    2 => { let n = r.n(9); t.scroll_forward(n); format!("fwd {n}") }
+                    _ => { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); s }
+                };
+                log.push(what);
+                if log.len() > 12 { log.remove(0); }
+                let (row, col) = (r.n(t.grid.rows()), r.n(t.grid.cols()));
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    t.select_line(row);
+                    t.select_word(row, col, "\"", true);
+                    t.detect_url_at(row, col);
+                    t.visible_urls();
+                    t.enter_copy_mode();
+                    t.copy_mode_toggle_selection();
+                    t.copy_mode_goto_top();
+                    t.copy_mode_word(true);
+                    t.copy_mode_matching_bracket();
+                    t.copy_mode_yank();
+                    t.clear_selection();
+                    t.scroll_to_bottom();
+                }));
+                assert!(res.is_ok(), "panic seed {seed} {}x{} {log:?}", t.grid.cols(), t.grid.rows());
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_history_after_an_alternate_screen_grew_keeps_running() {
+        let mut t = Terminal::with_scrollback(10, 3, 20, "xterm").unwrap();
+        feed(&mut t, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1049h");
+        t.resize(20, 3);
+        assert!(t.scroll_back(2));
+        t.select_line(0);
+        assert_eq!(t.get_selection_text(), "one");
+    }
+
+    #[test]
+    fn selection_follows_its_text_while_history_scrolls() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        t.select_line(1);
+        let text = t.get_selection_text();
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), text);
+        t.scroll_forward(1);
+        assert_eq!(t.get_selection_text(), text);
+    }
+
+    #[test]
+    fn erasing_the_screen_from_home_breaks_history_continuation() {
+        // Shells use EL to redraw a wrapped prompt, which keeps the line.
+        for (erase, joined) in [("\x1b[2J", false), ("\x1b[J", false), ("\x1b[2K", true)] {
+            let mut t = Terminal::with_scrollback(4, 3, 20, "xterm").unwrap();
+            feed(&mut t, b"abcdefghijklmnop");
+            assert!(t.grid.line_wrapped(t.grid.scrollback_len() - 1));
+            feed(&mut t, format!("\x1b[H{erase}").as_bytes());
+            assert_eq!(t.grid.line_wrapped(t.grid.scrollback_len() - 1), joined, "{erase:?}");
+        }
+    }
+
+    #[test]
+    fn paging_through_history_releases_expanded_rows() {
+        let mut t = Terminal::with_scrollback(20, 4, 100, "xterm").unwrap();
+        for _ in 0..50 { feed(&mut t, "\x1b[32mcolor\x1b[m 日本語\r\n".as_bytes()); }
+        while t.scroll_back(2) {
+            for row in 0..4 { std::hint::black_box(t.grid.display_row(row, t.scroll_offset).unwrap().cells()); }
+            assert!(t.grid.expanded_history() <= 5);
+        }
+        t.scroll_to_bottom();
+        assert_eq!(t.grid.expanded_history(), 0);
+    }
+
+    #[test]
+    fn wrapped_wide_text_keeps_its_background_at_the_margin() {
+        let mut t = Terminal::with_scrollback(5, 3, 20, "xterm").unwrap();
+        feed(&mut t, "\x1b[44m漢字漢字".as_bytes());
+        assert_eq!(t.grid.cell(0, 4).bg, grid::Color::Indexed(4));
+    }
+
+    #[test]
+    fn leaving_a_history_view_releases_its_cells_without_changing_text() {
+        for seed in 1..=10u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9FB21C651E98DF25) | 1);
+            let mut t = Terminal::with_scrollback(6 + r.n(20), 3 + r.n(12), 40, "xterm").unwrap();
+            for _ in 0..200 {
+                for _ in 0..8 { let s = op(&mut r, t.grid.cols(), t.grid.rows()); feed(&mut t, s.as_bytes()); }
+                let before = t.grid.test_history();
+                for _ in 0..4 {
+                    let n = r.n(30);
+                    if r.n(2) == 0 { t.scroll_back(n); } else { t.scroll_forward(n); }
+                    for row in 0..t.grid.rows() { for col in 0..t.grid.cols() { t.display_cell(row, col); } }
+                }
+                t.scroll_to_bottom();
+                assert_eq!(t.grid.test_history(), before);
+            }
+        }
+    }
+
+    /// a=t then a=p is as common as a=T.
+    #[test]
+    fn transmit_then_put_batch_evicts_the_oldest() {
+        let mut t = Terminal::new(40, 10).unwrap();
+        t.set_cell_size(8, 16);
+        for id in 1..=MAX_IMAGE_COUNT {
+            feed(&mut t, format!("\x1b_Ga=T,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\\r\n").as_bytes());
+        }
+        let batch: String = (1001..1004)
+            .map(|id| format!("\x1b_Ga=t,i={id},f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i={id},q=2\x1b\\\r\n")).collect();
+        feed(&mut t, batch.as_bytes());
+        let kept: Vec<u32> = (1001..1004).filter(|&id| t.images.contains(id) && t.grid.references_image(id)).collect();
+        assert_eq!(kept, [1001, 1002, 1003]);
+    }
+
+    /// A match across a soft wrap that breaks while the scan is still running.
+    #[test]
+    fn running_search_drops_a_match_that_lost_its_second_row() {
+        let mut t = Terminal::with_scrollback(4, 3, 20, "xterm").unwrap();
+        feed(&mut t, b"abcdefghijklmnop");
+        t.start_search();
+        t.append_search_text("de");
+        t.begin_search(SearchAction::Submit);
+        t.scan_search(None);
+        // Pretend the 2 ms slice ended just before the last row.
+        assert_eq!(t.search.as_ref().unwrap().matches.len(), 1);
+        let rows = t.grid.scrollback_len() + t.grid.rows();
+        t.search.as_mut().unwrap().work = Some(Box::new(SearchWork { next: rows - 1, ..Default::default() }));
+        feed(&mut t, b"\x1b[H\x1b[JZZZZ");
+        t.scan_search(None);
+        let s = t.search.as_ref().unwrap();
+        assert_eq!(s.matches.len(), 0, "stale match kept");
+    }
+
+    /// Highlight and copy after releasing a drag whose anchor left the view.
+    #[test]
+    fn released_drag_keeps_its_text_after_scrolling() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9");
+        t.start_selection(3, 2);
+        let mut drag = CopyModeState::new(3, 2);
+        drag.toggle_selection(t.grid.scrollback_total());
+        t.scroll_back(3);
+        drag.cursor_row = 1; drag.cursor_col = 0;
+        t.project_drag(&drag);
+        let text = t.get_selection_text();
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), text);
+        for step in [1, -1, 1, -1, -1] {
+            if step > 0 { t.scroll_back(1); } else { t.scroll_forward(-step as usize); }
+            assert_eq!(t.get_selection_text(), text, "offset {}", t.scroll_offset);
+        }
+    }
+
+    /// Search opened with a live selection: does the highlight stay on its text?
+    #[test]
+    fn search_jump_keeps_selection_on_its_text() {
+        let mut t = Terminal::with_scrollback(10, 4, 20, "xterm").unwrap();
+        feed(&mut t, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9");
+        t.select_line(1);
+        let text = t.get_selection_text();
+        t.start_search();
+        t.append_search_text("l2");
+        t.execute_search();
+        t.scroll_to_current_match();
+        assert!(t.selection.is_none() || t.get_selection_text() == text);
+    }
+
+    // `cat` of a binary file: a truncated character, or U+FFFD itself, before DEL.
+    #[test]
+    fn delete_after_a_replacement_character_is_ignored() {
+        for s in [&b"\xc3\x7fz"[..], b"\xe3\x81\x7fz", b"\xf0\x9f\x7fz", b"\xef\xbf\xbd\x7fz", b"\xff\x7fz"] {
+            for step in [1, 2, s.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in s.chunks(step) { feed(&mut t, part); }
+                assert_eq!(t.grid.cell(0, 0).grapheme.as_str(), "\u{fffd}", "{s:x?}");
+                assert_eq!(t.grid.cell(0, 1).grapheme.as_str(), "z", "{s:x?}");
+            }
+        }
+    }
+
+    // A Sixel image crossing the bottom margin leaves within one frame.
+    #[test]
+    fn sixel_leaving_a_region_redraws_the_row_below_it() {
+        let mut t = Terminal::new(20, 8).unwrap();
+        t.set_cell_size(8, 16);
+        feed(&mut t, b"\x1b[5;1H\x1bPq---~\x1b\\");
+        assert_eq!(t.grid.image_placements[0].height_cells, 2);
+        t.clear_dirty();
+        feed(&mut t, b"\x1b[3;5r\x1b[5;1H\n\n\n");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.grid.is_row_dirty(5));
+    }
+
+    // Descenders of a line scrolled off the top reach into the new first row.
+    #[test]
+    fn scroll_copy_repaints_under_the_ink_of_the_row_that_left() {
+        let mut t = Terminal::new(20, 24).unwrap();
+        t.clear_dirty();
+        t.grid.spread_overhang();
+        t.grid.note_overhang(0, true);
+        t.grid.track_scroll();
+        feed(&mut t, b"\x1b[24;1H\n");
+        let shift = t.grid.plan_scroll_copy();
+        assert_eq!(shift, 1);
+        t.grid.scroll_copied(shift);
+        t.grid.spread_overhang();
+        assert_eq!(t.grid.dirty_row_indices().collect::<Vec<_>>(), [0, 23]);
+    }
+
+    // Text erases one Sixel image and splits another in the same read.
+    #[test]
+    fn erased_sixel_is_freed_when_another_splits() {
+        let mut t = Terminal::new(20, 5).unwrap();
+        t.set_cell_size(8, 16);
+        feed(&mut t, b"\x1bPq~\x1b\\\x1b[3;1H\x1bPq!24~\x1b\\");
+        assert_eq!(t.images.images.len(), 2);
+        feed(&mut t, b"\x1b[1;1Hx\x1b[3;2Hx");
+        assert_eq!(t.grid.image_placements.len(), 2);
+        assert_eq!(t.images.images.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod application_output_tests {
+    use super::*;
+    fn feed(term: &mut Terminal, bytes: &[u8]) {
+        term.read_buf[..bytes.len()].copy_from_slice(bytes);
+        term.pending_output = 0..bytes.len();
+        while term.has_buffered_output() { term.process_pty_output(bytes.len()).unwrap(); }
+    }
+    fn text(cells: &[Cell]) -> String {
+        cells.iter().map(|c| c.grapheme.as_str()).collect::<String>().trim_end().to_owned()
+    }
+    fn all(t: &Terminal) -> (Vec<String>, Vec<String>) {
+        (t.grid.test_history().iter().map(|r| text(r)).collect(),
+         (0..t.grid.rows()).map(|r| text(&t.grid.test_row(r))).collect())
+    }
+
+    // apt's progress line, Codex and Ratatui's insert_before.
+    #[test]
+    fn rows_leaving_a_top_region_enter_history_above_the_fixed_rows() {
+        for step in [1, 4096] {
+            let mut t = Terminal::with_scrollback(20, 5, 100, "xterm").unwrap();
+            t.set_cell_size(10, 20);
+            feed(&mut t, b"\x1b[5;1Hstatus\x1b[4;3H\x1b_Ga=T,C=1,f=24,s=1,v=1,i=7,p=1,q=2;AAAA\x1b\\\x1b[1;3r\x1b[3;1H");
+            let mut out = Vec::new();
+            for i in 0..6 { out.extend_from_slice(format!("\r\nline {i}").as_bytes()); }
+            for part in out.chunks(step) { feed(&mut t, part); }
+            assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 6));
+            feed(&mut t, b"\x1b[r");
+            let (history, screen) = all(&t);
+            assert_eq!(history, ["", "", "", "line 0", "line 1", "line 2"]);
+            assert_eq!(screen, ["line 3", "line 4", "line 5", "", "status"]);
+            let p = &t.grid.image_placements[0];
+            assert_eq!(p.row - t.grid.scrollback_total(), 3);
+        }
+        let mut t = Terminal::new(20, 4).unwrap();
+        feed(&mut t, b"a\r\nb\r\nc\r\nview\x1b[1;3r\x1b[2S\x1b[r");
+        let (history, screen) = all(&t);
+        assert_eq!(history, ["a", "b"]);
+        assert_eq!(screen, ["c", "", "", "view"]);
+        // A region below the top and the alternate screen keep no history.
+        feed(&mut t, b"\x1b[2;3r\x1b[S\x1b[r\x1b[?1049h\x1b[1;3r\x1b[2S\x1b[?1049l");
+        assert_eq!(t.grid.scrollback_len(), 2);
+    }
+
+    #[test]
+    fn images_on_fixed_rows_stay_when_the_region_above_scrolls() {
+        for (row, h, stays) in [(9, 1, true), (9, 2, true), (10, 3, true), (7, 4, true), (2, 2, false)] {
+            let mut t = Terminal::with_scrollback(20, 10, 100, "xterm").unwrap();
+            t.set_cell_size(10, 20);
+            feed(&mut t, format!("\x1b[{row};3H\x1b_Ga=T,C=1,f=24,s=1,v=1,c=2,r={h},i=7,p=1,q=2;AAAA\x1b\\\x1b[1;8r\x1b[8;1H").as_bytes());
+            let at = |t: &Terminal| t.grid.image_placements[0].row as i64 - t.grid.scrollback_total() as i64;
+            let before = at(&t);
+            feed(&mut t, b"\n\n\n");
+            assert_eq!(at(&t), if stays { before } else { before - 3 }, "row {row} height {h}");
+        }
+    }
+
+    #[test]
+    fn invalid_bytes_inside_control_strings_print_nothing() {
+        for s in [&b"\x1bP1;2zab\xa9\x80c\x1b\\Z"[..], b"\x1bXab\xa9\xffc\x1b\\Z", b"\x1b^\xe3\x81\x82\xff\x1b\\Z",
+                  b"\x1b]0;\xff\xa9\x1b\\Z", b"\x1b_x\xff\x1b\\Z", b"\x1bPxx\xff\x18Z", b"\x1b]0;\xff\x18Z", b"\x1b[1;\xffmZ",
+                  b"\x1bP$q\xff\x1b\\Z", b"\x1b(\xffBZ", b"\x1b]8;;http://a/\xff\x07Z"] {
+            for step in [1, 3, s.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in s.chunks(step) { feed(&mut t, part); }
+                assert_eq!(all(&t).1[0], "Z", "{s:x?} step {step}");
+            }
+        }
+    }
+
+    // `cat` of EUC-JP, Shift_JIS or Latin-1 text.
+    #[test]
+    fn bytes_that_cannot_start_a_character_are_visible() {
+        for (bytes, expected) in [
+            (&b"a\xa4\xa2b"[..], "a\u{fffd}\u{fffd}b"),
+            (b"\xc0z", "\u{fffd}z"),
+            (b"\x1b[31m\xb1z", "\u{fffd}z"),
+            (b"\r\n\x1b[H\xff\x82z", "\u{fffd}\u{fffd}z"),
+            (b"\xe3\xffz", "\u{fffd}\u{fffd}z"),
+            (b"\xe3\x81\x82\xa0z", "\u{3042}\u{fffd}z"),
+            (b"\x1b]2;t\x07\xa9z", "\u{fffd}z"),
+            (b"\x1b[3\xb11mz", "z"),
+        ] {
+            for step in [1, 2, bytes.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in bytes.chunks(step) { feed(&mut t, part); }
+                assert_eq!(all(&t).1[0], expected, "{bytes:x?} step {step}");
+            }
+        }
+    }
+
+    // Three columns wide in unicode-width. Search and copy sliced past the row.
+    #[test]
+    fn a_triple_width_character_never_leaves_its_row() {
+        for col in 17..=20 {
+            let mut t = Terminal::new(20, 3).unwrap();
+            feed(&mut t, format!("{}\u{17d8}", " ".repeat(col - 1)).as_bytes());
+            assert!(t.grid.cursor_col <= 20);
+            t.start_search();
+            t.append_search_text("\u{17d8}");
+            t.execute_search();
+            assert_eq!(t.search.as_ref().unwrap().matches.len(), 1);
+            t.search = None;
+            t.select_line(0);
+            assert!(t.get_selection_text().ends_with('\u{17d8}'));
+        }
+    }
+
+    // The bytes zsh prints after output without a newline, and on SIGWINCH.
+    #[test]
+    fn widening_keeps_unfinished_output_apart_from_the_prompt() {
+        for mark in ["", "\x1b]133;A\x07"] {
+            let mut t = Terminal::new(20, 5).unwrap();
+            feed(&mut t, format!("foo%{}\r \r\r\x1b[0m\x1b[J{mark}host$ \x1b[K", " ".repeat(19)).as_bytes());
+            t.resize(30, 5);
+            feed(&mut t, b"\r\r\x1b[0m\x1b[Jhost$ ");
+            assert_eq!(all(&t).1[..2], ["foo%", "host$"]);
+        }
+    }
+
+    #[test]
+    fn clicks_select_japanese_words_and_whole_wrapped_lines() {
+        let mut t = Terminal::new(20, 3).unwrap();
+        feed(&mut t, "日本語\u{3000}テキスト".as_bytes());
+        t.select_word(0, 0, "", false);
+        assert_eq!(t.get_selection_text(), "日本語");
+        t.select_word(0, 9, "", false);
+        assert_eq!(t.get_selection_text(), "テキスト");
+        t.select_word(0, 9, "ス", false);
+        assert_eq!(t.get_selection_text(), "テキ");
+        let mut t = Terminal::new(10, 4).unwrap();
+        feed(&mut t, b"0123456789abcdef\r\nx");
+        for row in 0..2 {
+            t.select_line(row);
+            assert_eq!(t.get_selection_text(), "0123456789abcdef");
+        }
+        t.select_line(2);
+        assert_eq!(t.get_selection_text(), "x");
+    }
 }

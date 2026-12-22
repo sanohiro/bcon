@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Result};
 use glow::HasContext;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, SubpixelPhase};
 
@@ -115,6 +115,58 @@ fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode) {
     }
 }
 
+/// Straight box drawing arms that come from the font. Dashes, light arcs
+/// and diagonals do not have a uniform profile at the cell edge.
+pub(crate) fn is_box_glyph(ch: char) -> bool {
+    matches!(ch as u32, 0x2500..=0x2503 | 0x250c..=0x254b | 0x2550..=0x256c | 0x2574..=0x257f)
+}
+
+// The cell is a pixel taller than the font's line, which leaves a gap
+// between rows. Repeat the solid part of each arm that reaches an edge.
+fn fill_box_cell(glyph: FtGlyph, w: i32, h: i32, ascent: f32) -> FtGlyph {
+    let (gw, gh) = (glyph.width as i32, glyph.height as i32);
+    let (left, top) = (glyph.bearing_x, ascent.round() as i32 - glyph.bearing_y);
+    if gw < 1 || gh < 1 { return glyph; }
+    let channels = glyph.bitmap.len() / (gw * gh) as usize;
+    let at = |x: i32, y: i32| ((0..gw).contains(&x) && (0..gh).contains(&y))
+        .then(|| &glyph.bitmap[(y * gw + x) as usize * channels..][..channels]);
+    // Source position for an edge pixel and the direction to the center.
+    let arm = |i: i32, len: i32, near: bool, far: bool| {
+        if near && len > 4 && i < 2 { (2, 1) }
+        else if far && len > 4 && i > len - 3 { (len - 3, -1) }
+        else { (i, 0) }
+    };
+    let same = |a: Option<&[u8]>, b: Option<&[u8]>| a.zip(b)
+        .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 16));
+    let mut bitmap = vec![0; (w * h) as usize * channels];
+    for (i, px) in bitmap.chunks_exact_mut(channels).enumerate() {
+        let (x, y) = (i as i32 % w - left, i as i32 / w - top);
+        let (mut sx, dx) = arm(x, gw, left <= 0, left + gw >= w);
+        let (mut sy, dy) = arm(y, gh, top <= 1, top + gh >= h - 1);
+        // Only an arm is uniform along its direction. Leave a stroke that
+        // runs parallel to a nearby edge where the font put it.
+        if dx != 0 && !same(at(sx, sy), at(sx + dx, sy)) { sx = x; }
+        if dy != 0 && !same(at(sx, sy), at(sx, sy + dy)) { sy = y; }
+        if let Some(source) = at(sx, sy) { px.copy_from_slice(source); }
+    }
+    FtGlyph { bitmap, width: w as u32, height: h as u32, bearing_x: 0,
+        bearing_y: ascent.round() as i32, advance: glyph.advance }
+}
+
+#[test]
+fn box_fill_extends_arms_without_smearing_parallel_strokes() {
+    // An antialiased vertical stroke in columns 0..3 of an 8x10 bitmap.
+    let row = [90, 255, 40, 0, 0, 0, 0, 0];
+    let glyph = |bitmap| FtGlyph { bitmap, width: 8, height: 10, bearing_x: 0, bearing_y: 9, advance: 8. };
+    let filled = fill_box_cell(glyph(row.repeat(10)), 8, 12, 10.);
+    assert_eq!(filled.bitmap, row.repeat(12));
+    // A horizontal arm with a faded end reaches the edge at full strength.
+    let mut arm = vec![0; 80];
+    arm[40..48].copy_from_slice(&[60, 255, 255, 255, 255, 255, 255, 60]);
+    let filled = fill_box_cell(glyph(arm), 8, 12, 10.);
+    assert_eq!(filled.bitmap[48..56], [255; 8]);
+}
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -123,7 +175,8 @@ pub struct LcdGlyphAtlas {
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
     ascii: [Option<GlyphInfo>; 128],
-    fitted_icons: HashMap<char, GlyphInfo>,
+    /// None marks a symbol that already fits its cell.
+    fitted_icons: HashMap<char, Option<GlyphInfo>>,
     clusters: HashMap<String, Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
@@ -215,7 +268,7 @@ impl LcdGlyphAtlas {
         let mut atlas_data = format.empty(atlas_width);
         let solid_uv = (0.5 / atlas_width as f32, 0.5 / atlas_height as f32);
 
-        let mut glyphs = HashMap::new();
+        let mut glyphs = HashMap::default();
 
         // Shelf packing initial position
         let pad = 4u32;
@@ -285,17 +338,17 @@ impl LcdGlyphAtlas {
             texture,
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
-            fitted_icons: HashMap::new(),
-            clusters: HashMap::new(),
+            fitted_icons: HashMap::default(),
+            clusters: HashMap::default(),
             full: false,
-            phased_glyphs: HashMap::new(),
-            glyph_id_map: HashMap::new(),
-            bold_glyphs: HashMap::new(),
-            bold_phased_glyphs: HashMap::new(),
-            italic_glyphs: HashMap::new(),
-            italic_phased_glyphs: HashMap::new(),
-            bold_italic_glyphs: HashMap::new(),
-            bold_italic_phased_glyphs: HashMap::new(),
+            phased_glyphs: HashMap::default(),
+            glyph_id_map: HashMap::default(),
+            bold_glyphs: HashMap::default(),
+            bold_phased_glyphs: HashMap::default(),
+            italic_glyphs: HashMap::default(),
+            italic_phased_glyphs: HashMap::default(),
+            bold_italic_glyphs: HashMap::default(),
+            bold_italic_phased_glyphs: HashMap::default(),
             atlas_width,
             atlas_height,
             cell_width,
@@ -401,7 +454,9 @@ impl LcdGlyphAtlas {
                     ch as u8, self.cell_width as u32, self.cell_height as u32, self.ascent, self.lcd_mode,
                 )
             } else if let Some(g) = self.rasterize_from_static_fonts(ch) {
-                g
+                if is_box_glyph(ch) {
+                    fill_box_cell(g, self.cell_width as i32, self.cell_height as i32, self.ascent)
+                } else { g }
             } else if let Some(g) = self.rasterize_from_fallbacks(ch) {
                 g
             } else if let Some(g) = self.load_fontconfig_fallback(ch) {
@@ -427,7 +482,7 @@ impl LcdGlyphAtlas {
     /// Single-cell variant of an oversized symbol next to occupied text.
     pub fn fitted_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         if let Some(&info) = self.fitted_icons.get(&ch) {
-            return Some(info);
+            return info;
         }
         self.ensure_glyph(ch);
         let original = *self.get_glyph(ch)?;
@@ -435,14 +490,16 @@ impl LcdGlyphAtlas {
         if original.width as f32 <= self.cell_width + 1.0
             || original.bearing_x + original.width as f32 <= self.cell_width + 2.0
         {
+            self.fitted_icons.insert(ch, None);
             return None;
         }
         if self.full { return None; }
-        let face = if self.font_main.get_glyph_index(ch).is_some_and(|id| id != 0) {
-            &mut self.font_main
-        } else {
-            self.font_symbols.as_mut()?
-        };
+        // Same order as ensure_glyph. The fallback just used is at the back.
+        let face = std::iter::once(&mut self.font_main)
+            .chain(self.font_symbols.as_mut())
+            .chain(self.font_cjk.as_mut())
+            .chain(self.font_fallbacks.iter_mut().rev().map(|(_, font)| font))
+            .find(|face| face.get_glyph_index(ch).is_some_and(|id| id != 0))?;
         let scale = self.cell_width / (original.width as f32 - 1.0);
         let mut glyph = face.fit_icon(ch, scale)?;
         glyph.bearing_x = ((self.cell_width - glyph.width as f32) / 2.0).round() as i32;
@@ -453,7 +510,7 @@ impl LcdGlyphAtlas {
         glyph.bearing_y = (original.bearing_y + delta).round() as i32;
         glyph.advance = self.cell_width;
         let info = self.pack_glyph(&glyph, "narrow icon")?;
-        self.fitted_icons.insert(ch, info);
+        self.fitted_icons.insert(ch, Some(info));
         Some(info)
     }
 
@@ -630,7 +687,7 @@ impl LcdGlyphAtlas {
     /// Ensure styled glyph (bold/italic/bold_italic) is cached
     /// Falls back to regular glyph if styled rasterization fails
     pub fn ensure_glyph_styled(&mut self, ch: char, style: FontStyle, x_frac: f32) {
-        if super::braille::is_pattern(ch) {
+        if super::braille::is_pattern(ch) || is_box_glyph(ch) {
             self.ensure_glyph(ch);
             return;
         }

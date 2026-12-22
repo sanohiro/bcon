@@ -29,9 +29,6 @@ It supports Kitty graphics, Sixel, panes and Japanese input.
 %setup -q -c
 sed -i 's|/usr/local/bin/|/usr/bin/|g' bcon-session bcon@.service bcon.desktop
 
-# Fedora's PAM password helper needs read/search in the bounding set.
-sed -i '/^CapabilityBoundingSet=/s/$/ CAP_DAC_READ_SEARCH/' bcon@.service
-
 # Keep the renderer's cache outside the login user's home.
 sed -i '/^Environment=BCON_LOGIN_CONSOLE=1/a CacheDirectory=bcon\nCacheDirectoryMode=0700\nEnvironment=MESA_SHADER_CACHE_DIR=/var/cache/bcon' bcon@.service
 

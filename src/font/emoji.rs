@@ -1557,14 +1557,17 @@ impl EmojiAtlas {
             self.data.resize(required, 0);
         }
         let mut scaled_data = resized.into_raw();
-        // The emoji shader expects straight RGBA, so undo premultiplication after filtering.
+        // Filtering must weight color by alpha. Store linear premultiplied
+        // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
         for pixel in scaled_data.chunks_exact_mut(4) {
-            let a = u16::from(pixel[3]);
-            if a == 0 {
+            let a = f32::from(pixel[3]) / 255.0;
+            if a == 0.0 {
                 pixel[..3].fill(0);
-            } else if a != 255 {
+            } else if a != 1.0 {
                 for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                    let straight = (f32::from(*channel) / 255.0 / a).min(1.0);
+                    let linear = crate::srgb_to_linear(straight) * a;
+                    *channel = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
                 }
             }
         }
@@ -1764,7 +1767,9 @@ mod tests {
         let mut edges = 0;
         for pixel in atlas.data.chunks_exact(4) {
             if (1..255).contains(&pixel[3]) {
-                assert_eq!(&pixel[..3], &[255, 0, 0]);
+                let a = f32::from(pixel[3]) / 255.0;
+                let red = (crate::linear_to_srgb(a) * 255.0).round() as u8;
+                assert_eq!(&pixel[..3], &[red, 0, 0]);
                 edges += 1;
             }
         }
@@ -1776,7 +1781,8 @@ mod tests {
         let mut atlas = EmojiAtlas::new(None);
         let glyph = EmojiGlyph { width: 1, height: 1, data: vec![128, 0, 0, 128] };
         atlas.add_glyph(1, glyph, 8).unwrap();
-        assert_eq!(&atlas.data[..4], &[255, 0, 0, 128]);
+        // Linear red weighted by alpha once, then sRGB encoded.
+        assert_eq!(&atlas.data[..4], &[188, 0, 0, 128]);
     }
 
     #[test]

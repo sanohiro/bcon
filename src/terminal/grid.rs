@@ -583,8 +583,8 @@ impl Cell {
     }
 
     /// Padding left at the right edge when a wide character wraps
-    pub fn wide_spacer() -> Cell {
-        Cell { attrs: CellAttrs::WIDE_SPACER, ..Cell::empty() }
+    fn wide_spacer(fg: Color, bg: Color, attrs: CellAttrs) -> Cell {
+        Cell { fg, bg, attrs: CellAttrs::WIDE_SPACER | (attrs & CellAttrs::INVERSE), ..Cell::empty() }
     }
 
     /// Static reference to empty cell
@@ -787,6 +787,12 @@ impl Row {
         }
     }
 
+    /// Drop cells that were only expanded for reading. Any mutable access
+    /// empties `ascii`, which marks the cells as the only copy.
+    fn compact(&mut self) {
+        if !self.ascii.is_empty() { self.cells.take(); }
+    }
+
     // Reading a default character must not expand an entire history row.
     #[inline]
     fn read_cell(&self, col: usize) -> Option<&Cell> {
@@ -887,6 +893,7 @@ impl Row {
             self.ascii.clear();
             self.ascii.resize(cols, b' ');
         } else {
+            self.ascii.clear();
             self.cells.get_or_init(Vec::new);
             let cells = self.cells.get_mut().unwrap();
             cells.clear();
@@ -1069,6 +1076,8 @@ impl std::ops::DerefMut for Row {
         if self.cells.get().is_none() {
             self.cells = self.expand().into();
         }
+        // The cells may now differ. Keep the buffer, but not as a source.
+        self.ascii.clear();
         self.cells.get_mut().unwrap()
     }
 }
@@ -1434,9 +1443,13 @@ pub struct Grid {
     /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
     pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
+    /// The parser is between characters and control sequences.
+    pub(super) vt_ground: bool,
     pub(crate) frame_complete: bool,
     // Changes held back when a synchronized update spans PTY batches.
     sync_pending: bool,
+    // Cursor of the last complete frame while a synchronized update runs.
+    sync_cursor: Option<(usize, usize, bool)>,
     pub(crate) sync_deadline: Option<std::time::Instant>,
     /// PTY commands since the start of this read batch could change visible content or UI.
     pub(crate) output_changed: bool,
@@ -1458,6 +1471,8 @@ pub struct Grid {
     row_pool: Vec<Row>,
     /// Dirty row flags (true = row needs redraw)
     dirty_rows: Vec<bool>,
+    /// Rows whose drawn ink reached into a neighbor, by screen position.
+    overhang: Vec<std::cell::Cell<bool>>,
     // Image damage still invalidates the GL grid, but need not invalidate
     // the separate terminal plane. Text damage wins until frame completion.
     text_dirty: bool,
@@ -1582,8 +1597,10 @@ impl Grid {
             saved_modes: Vec::new(),
             sixel_registers: None,
             just_reset: false,
+            vt_ground: true,
             frame_complete: false,
             sync_pending: false,
+            sync_cursor: None,
             output_changed: true,
             region_scrolled: 0,
             sync_deadline: None,
@@ -1596,6 +1613,7 @@ impl Grid {
             row_pool: Vec::new(),
             pending_scroll: None,
             dirty_rows: vec![true; rows], // All rows dirty initially
+            overhang: Vec::new(),
             all_dirty: true,
             text_dirty: true,
             scroll_on_input: true,
@@ -1635,12 +1653,23 @@ impl Grid {
         }
         self.modes.synchronized_update = enable;
         if enable {
+            let cursor = self.shown_cursor();
+            self.sync_cursor = Some(cursor);
             self.sync_deadline.get_or_insert_with(|| {
                 std::time::Instant::now() + std::time::Duration::from_millis(500)
             });
         } else {
+            self.sync_cursor = None;
             self.sync_deadline = None;
         }
+    }
+
+    /// Row, column and visibility of the cursor to draw. Another pane can
+    /// request a frame in the middle of a synchronized update.
+    pub fn shown_cursor(&self) -> (usize, usize, bool) {
+        self.sync_cursor.filter(|_| self.modes.synchronized_update)
+            .map(|(row, col, visible)| (row.min(self.rows - 1), col.min(self.cols), visible))
+            .unwrap_or((self.cursor_row, self.cursor_col, self.modes.cursor_visible))
     }
 
     pub fn expire_synchronized_update(&mut self) -> bool {
@@ -1878,8 +1907,34 @@ impl Grid {
         shift
     }
 
-    pub fn scroll_copied(&mut self) {
+    /// The renderer moved the drawn rows up by `shift`.
+    pub fn scroll_copied(&mut self, shift: usize) {
         self.pending_scroll = None;
+        self.overhang.resize_with(self.rows, Default::default);
+        // The last row that left may have drawn into the new first row.
+        if shift > 0 && self.overhang.get(shift - 1).is_some_and(|o| o.get()) { self.dirty_rows[0] = true; }
+        self.overhang.drain(..shift.min(self.rows));
+        self.overhang.resize_with(self.rows, Default::default);
+    }
+
+    /// Record whether the ink of a repainted row left its cells.
+    pub fn note_overhang(&self, row: usize, overhangs: bool) {
+        if let Some(cell) = self.overhang.get(row) { cell.set(overhangs); }
+    }
+
+    /// Repaint neighbors that share ink with a dirty row. Accents on capitals
+    /// can reach into the row above in fonts with tight line spacing.
+    pub fn spread_overhang(&mut self) {
+        self.overhang.resize_with(self.rows, Default::default);
+        if self.all_dirty || self.pending_scroll.unwrap_or(0) > 0
+            || !self.overhang.iter().any(|o| o.get()) { return; }
+        for row in (1..self.rows).chain((1..self.rows).rev()) {
+            if (self.dirty_rows[row - 1] || self.dirty_rows[row])
+                && (self.overhang[row - 1].get() || self.overhang[row].get())
+            {
+                self.dirty_rows[row - 1..=row].fill(true);
+            }
+        }
     }
 
     /// One scissor can cover the edit only if there are no holes. In
@@ -1932,6 +1987,12 @@ impl Grid {
                 *wrapped = false;
             }
         }
+    }
+
+    /// The cursor row no longer continues the line above it.
+    fn break_wrap_above(&mut self) {
+        let Some(above) = self.cursor_row.checked_sub(1) else { return self.break_history_wrap() };
+        if std::mem::take(&mut self.wrapped_lines[above]) { self.note_edit(above); }
     }
 
     /// Whether `line`, counted from the oldest history row through the
@@ -2020,6 +2081,11 @@ impl Grid {
     pub fn mark_prompt(&mut self) {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
+            // Zsh pads an unfinished line until it wraps. The prompt below
+            // it is a new line and must not join it on resize.
+            if self.cursor_col == 0 {
+                self.break_wrap_above();
+            }
             self.cells[self.cursor_row].prompt = true;
             self.shell.pending_prompt = Some((self.scrollback_total + self.cursor_row as u64, 0));
         }
@@ -2292,7 +2358,7 @@ impl Grid {
                 {
                     return true;
                 }
-                *self.cell_mut(row, col) = Cell::wide_spacer();
+                *self.cell_mut(row, col) = Cell::wide_spacer(head.fg, head.bg, head.attrs);
                 self.mark_edited(row);
                 self.soft_wrap();
                 let dest = self.cursor_row;
@@ -2435,7 +2501,7 @@ impl Grid {
     pub(super) fn put_mixed_prefix(&mut self, bytes: &[u8]) -> usize {
         let mut col = self.cursor_col;
         if col + 1 >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || !self.image_placements.is_empty()
+            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
             || self.pen != Pen::default()
         {
             return 0;
@@ -2481,7 +2547,7 @@ impl Grid {
     pub(super) fn put_ascii_prefix(&mut self, bytes: &[u8]) -> usize {
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         if self.cursor_col >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || !self.image_placements.is_empty()
+            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
             || !matches!(charset, Charset::Ascii)
         {
             return 0;
@@ -2516,6 +2582,14 @@ impl Grid {
             self.mark_edited(self.cursor_row);
         }
         written
+    }
+
+    /// Text erases only scrolling Sixel images on its own row. Images in
+    /// history and Kitty placements must not slow down every character.
+    fn sixel_on_cursor_row(&self) -> bool {
+        let row = self.scrollback_total + self.cursor_row as u64;
+        self.image_placements.iter().any(|p| p.is_sixel && !p.screen_fixed
+            && row >= p.row && row < p.row + p.height_cells as u64)
     }
 
     /// Skip a literal overwrite only while the batch is otherwise clean.
@@ -2633,7 +2707,8 @@ impl Grid {
                     self.combine_with_previous(ch);
                     return;
                 }
-                Some(w) => w,
+                // U+17D8 is three columns wide, but a cell spans two at most.
+                Some(w) => w.min(2),
             }
         };
 
@@ -2674,7 +2749,8 @@ impl Grid {
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
             if !self.modes.auto_wrap || self.cols < 2 { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
-            *self.cell_mut(self.cursor_row, self.cursor_col) = Cell::wide_spacer();
+            *self.cell_mut(self.cursor_row, self.cursor_col) =
+                Cell::wide_spacer(self.pen.fg, self.pen.bg, self.pen.attrs);
             self.mark_edited(self.cursor_row);
             self.soft_wrap();
         }
@@ -2881,12 +2957,16 @@ impl Grid {
             self.cancel_pending_wrap();
             let first = if mode == 0 { self.cursor_row } else { 0 };
             let last = if mode == 1 { self.cursor_row } else { self.rows - 1 };
+            // Erasing a continuation row from its first cell ends the line above.
+            if mode == 0 && self.cursor_col == 0 && self.cursor_row > 0 { self.break_wrap_above(); }
             if (first..=last).all(|row| {
                 let start = if mode == 0 && row == first { self.cursor_col } else { 0 };
                 let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
                 self.already_blank(row, start, end)
             }) {
-                if mode == 2 { self.break_history_wrap(); }
+                if mode == 2 || (mode == 0 && (self.cursor_row, self.cursor_col) == (0, 0)) {
+                    self.break_history_wrap();
+                }
                 return;
             }
         }
@@ -2894,6 +2974,7 @@ impl Grid {
         match mode {
             0 => {
                 // Erase from cursor to end
+                if (self.cursor_row, self.cursor_col) == (0, 0) { self.break_history_wrap(); }
                 self.erase_in_line(0);
                 self.wrapped_lines[self.cursor_row] = false;
                 for row in (self.cursor_row + 1)..self.rows {
@@ -3106,6 +3187,8 @@ impl Grid {
             count += fragments.len() - before;
         }
         self.image_placements.extend(fragments);
+        // One image can vanish while another splits, keeping the count.
+        self.placement_added = true;
         self.mark_image_rows_dirty(&removed);
     }
 
@@ -3127,6 +3210,27 @@ impl Grid {
     /// Scroll up (n lines)
     /// Scrolls within scroll region if set
     pub fn scroll_up(&mut self, n: usize) {
+        if self.scroll_top == 0 && self.scroll_bottom + 1 < self.rows && self.alternate_screen.is_none() {
+            // Rows leaving the top of the main screen enter history even when
+            // rows below the region stay (xterm). Scroll the whole screen,
+            // then open the gap above the fixed rows again.
+            let bottom = self.scroll_bottom;
+            let n = n.min(bottom + 1);
+            // Images on the fixed rows, and Kitty images crossing into them,
+            // keep their place on screen. The others follow the text.
+            let fixed = self.scrollback_total + bottom as u64 + 1;
+            for p in self.image_placements.iter_mut().filter(|p| !p.screen_fixed && !p.is_virtual) {
+                if p.row >= fixed || (!p.is_sixel && p.row + p.height_cells as u64 > fixed) { p.row += n as u64; }
+            }
+            self.scroll_bottom = self.rows - 1;
+            self.scroll_up(n);
+            self.scroll_top = bottom + 1 - n;
+            let images = std::mem::take(&mut self.image_placements);
+            self.scroll_down(n);
+            self.image_placements = images;
+            (self.scroll_top, self.scroll_bottom) = (0, bottom);
+            return;
+        }
         self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
@@ -3200,8 +3304,8 @@ impl Grid {
                     return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
                 if p.row >= abs_top && p.row <= abs_bottom {
+                    removed.push((p.row, p.covered_rows()));
                     if p.row < abs_top + n as u64 {
-                        removed.push((p.row, p.covered_rows()));
                         return false; // scrolled out of region
                     }
                     p.row -= n as u64;
@@ -3255,6 +3359,14 @@ impl Grid {
         }
         self.scrollback.push_back(row);
         self.scrollback_wrapped.push_back(wrapped);
+    }
+
+    /// Release the cell cache of history rows that left the viewport.
+    pub(super) fn compact_history(&mut self, old: usize, new: usize) {
+        let len = self.scrollback.len();
+        let view = |offset: usize| len.saturating_sub(offset)..(len.saturating_sub(offset) + self.rows + 1).min(len);
+        let shown = view(new);
+        for i in view(old).filter(|i| !shown.contains(i)) { self.scrollback[i].compact(); }
     }
 
     pub(crate) fn display_row(&self, row: usize, offset: usize) -> Option<DisplayRow<'_>> {
@@ -3325,6 +3437,20 @@ impl Grid {
 
     pub(super) fn history_cell(&self, row: usize, col: usize) -> Option<&Cell> {
         self.scrollback.get(row)?.read_cell(col)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_history(&self) -> Vec<Vec<Cell>> {
+        self.scrollback.iter().map(|r| r.cells.get().cloned().unwrap_or_else(|| r.expand())).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn expanded_history(&self) -> usize {
+        self.scrollback.iter().filter(|r| r.cells.get().is_some()).count()
+    }
+    #[cfg(test)]
+    pub(super) fn test_row(&self, row: usize) -> Vec<Cell> {
+        let r = &self.cells[row];
+        r.cells.get().cloned().unwrap_or_else(|| r.expand())
     }
 
     pub fn screen_row(&self, row: usize) -> &[Cell] {
@@ -4332,8 +4458,11 @@ impl Grid {
         screen
     }
 
+    pub(super) fn last_printed(&self) -> char { self.last_char }
+
     /// Drop the alternate screen's placements and bring back the main ones.
     fn restore_screen_placements(&mut self, main: Vec<ImagePlacement>) {
+        self.placement_added = true;
         self.image_placements.retain(|p| p.is_virtual);
         // Virtual definitions created on the alternate screen share the
         // placement budget with the restored main screen.
@@ -4420,8 +4549,10 @@ impl Grid {
             (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
             // Restore DECSC cursor (per xterm ?1049 spec)
             self.restore_dec_cursor();
-            // Mark all rows dirty for FBO cache invalidation
+            // History is reflowed only now, so every search hit may move.
+            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
             self.resize(cols, rows);
+            // Mark all rows dirty for FBO cache invalidation
             self.mark_all_dirty();
         } else {
             // xterm restores the cursor even when already on the main screen.
@@ -4495,6 +4626,8 @@ impl Grid {
             self.active_charset = saved.active_charset;
             self.restore_screen_placements(saved.image_placements);
             (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
+            // History is reflowed only now, so every search hit may move.
+            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
             self.resize(cols, rows);
             self.mark_all_dirty();
         }
@@ -5438,7 +5571,7 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
             }
             // Fill remaining with space and wrap
             if col < new_cols {
-                current_row[col] = Cell::wide_spacer();
+                current_row[col] = Cell::wide_spacer(cell.fg, cell.bg, cell.attrs);
             }
             rows.push(current_row);
             starts.push(i);
@@ -5512,6 +5645,27 @@ mod tests {
 
     fn rows_text(grid: &Grid) -> Vec<String> {
         (0..grid.rows()).map(|r| grid.screen_row(r).iter().map(|c| c.ch()).collect()).collect()
+    }
+
+    #[test]
+    fn overhanging_ink_repaints_its_neighbors() {
+        let mut g = Grid::with_scrollback(4, 6, 10);
+        let dirty = |g: &Grid| g.dirty_row_indices().collect::<Vec<_>>();
+        g.clear_dirty();
+        g.spread_overhang();
+        for row in [2, 3] { g.note_overhang(row, true); }
+        g.mark_dirty(5);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [5]);
+        g.mark_dirty(4);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [1, 2, 3, 4, 5]);
+        // The flags follow the pixels when the frame is scrolled by a copy.
+        g.clear_dirty();
+        g.scroll_copied(2);
+        g.mark_dirty(1);
+        g.spread_overhang();
+        assert_eq!(dirty(&g), [0, 1, 2]);
     }
 
     #[test]
@@ -5615,7 +5769,7 @@ mod tests {
             g.track_scroll();
             g.scroll_up(1);
             assert_eq!(g.plan_scroll_copy(), 1);
-            g.scroll_copied();
+            g.scroll_copied(1);
             assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [3, 11]);
         }
     }
@@ -5631,7 +5785,7 @@ mod tests {
         g.scroll_up(1);
         assert_eq!(g.plan_scroll_copy(), 3);
         assert_eq!(g.dirty_row_indices().count(), 24);
-        g.scroll_copied();
+        g.scroll_copied(3);
         assert_eq!(g.dirty_row_indices().collect::<Vec<_>>(), [2, 9, 21, 22, 23]);
         g.clear_dirty();
         g.track_scroll();
@@ -5802,7 +5956,8 @@ mod tests {
                 grid.screen_alignment();
             } else {
                 grid.scroll_bottom = 1;
-                grid.scroll_up(1);
+                grid.cursor_row = 0;
+                grid.delete_lines(1);
             }
             assert!(!grid.line_wrapped(0));
         }
