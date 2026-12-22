@@ -143,6 +143,7 @@ impl<'a> Performer<'a> {
 impl<'a> Perform for Performer<'a> {
     /// Handle printable character
     fn print(&mut self, c: char) {
+        self.grid.vt_ground = true;
         if self.grid.repeat_unchanged(c) { return; }
         self.grid.output_changed = true;
         self.printed = true;
@@ -178,6 +179,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle CSI sequence
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.grid.vt_ground = true;
         let param0 = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
         // Multi-parameter T and M are also used for mouse reports. Never
         // interpret their first coordinate as a scroll or line deletion.
@@ -786,6 +788,7 @@ impl<'a> Perform for Performer<'a> {
 
     /// Handle escape sequence
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.grid.vt_ground = true;
         // Saving state, changing the charset and terminating a control
         // string leave the displayed cells alone.
         let cursor = (self.grid.cursor_row, self.grid.cursor_col);

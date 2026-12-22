@@ -1235,12 +1235,21 @@ fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
 /// vte reports a truncated UTF-8 character but swallows the byte that ended
 /// it. Parse that byte again unless it was a continuation byte.
 fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
+    // vte drops bytes that cannot start a character. Show them as xterm does.
+    if performer.grid.vt_ground && matches!(byte, 0x80..=0xc1 | 0xf5..) {
+        vte::Perform::print(performer, '\u{fffd}');
+        return;
+    }
+    match byte {
+        0x1b | 0xc2..=0xf4 => performer.grid.vt_ground = false,
+        0x18 | 0x1a => performer.grid.vt_ground = true,
+        _ => {}
+    }
     performer.printed = false;
     parser.advance(performer, byte);
     if performer.printed && byte & 0xc0 != 0x80 && performer.grid.last_printed() == '\u{fffd}' {
         // The replay may leave the ground state.
-        performer.printed = false;
-        parser.advance(performer, byte);
+        advance_vte(parser, performer, byte);
     }
 }
 
@@ -3466,7 +3475,7 @@ impl Terminal {
                 }
             }
         }
-        let is_word_boundary = |g: &str| g.is_empty() || g == " " || g == "\t"
+        let is_word_boundary = |g: &str| g.is_empty() || g == " " || g == "\u{3000}"
             || g.chars().next().is_some_and(|ch| delimiters.contains(ch));
         if is_word_boundary(&base_cell.grapheme) {
             self.clear_selection();
@@ -3474,9 +3483,10 @@ impl Terminal {
         }
 
         let in_word = |r, c| {
-            let cell = self.display_cell(r, c);
-            cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)
-                || !is_word_boundary(&cell.grapheme)
+            // The second half of a wide character follows the first.
+            let head = c - usize::from(c > 0 && self.display_cell(r, c).width == 0);
+            let cell = self.display_cell(r, head);
+            cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) || !is_word_boundary(&cell.grapheme)
         };
         let (mut start, mut end) = (row * cols + click_col, row * cols + click_col);
         while start > 0 && (start % cols != 0 || self.grid.line_wrapped(first + start / cols - 1))
@@ -3503,11 +3513,16 @@ impl Terminal {
     /// Triple click: line selection
     pub fn select_line(&mut self, row: usize) {
         let cols = self.grid.cols();
+        // Follow soft wraps like word selection, within the visible rows.
+        let first = self.grid.scrollback_len() - self.scroll_offset;
+        let (mut start, mut end) = (row, row);
+        while start > 0 && self.grid.line_wrapped(first + start - 1) { start -= 1; }
+        while end + 1 < self.grid.rows() && self.grid.line_wrapped(first + end) { end += 1; }
         self.drag_anchor = None;
         self.selection = Some(Selection {
-            anchor_row: row,
+            anchor_row: start,
             anchor_col: 0,
-            end_row: row,
+            end_row: end,
             end_col: cols - 1,
         });
         self.copy_selection();
@@ -9948,5 +9963,120 @@ mod view_model_tests {
         t.execute_search();
         t.scroll_to_current_match();
         assert!(t.selection.is_none() || t.get_selection_text() == text);
+    }
+}
+
+#[cfg(test)]
+mod application_output_tests {
+    use super::*;
+    fn feed(term: &mut Terminal, bytes: &[u8]) {
+        term.read_buf[..bytes.len()].copy_from_slice(bytes);
+        term.pending_output = 0..bytes.len();
+        while term.has_buffered_output() { term.process_pty_output(bytes.len()).unwrap(); }
+    }
+    fn text(cells: &[Cell]) -> String {
+        cells.iter().map(|c| c.grapheme.as_str()).collect::<String>().trim_end().to_owned()
+    }
+    fn all(t: &Terminal) -> (Vec<String>, Vec<String>) {
+        (t.grid.test_history().iter().map(|r| text(r)).collect(),
+         (0..t.grid.rows()).map(|r| text(&t.grid.test_row(r))).collect())
+    }
+
+    // apt's progress line, Codex and Ratatui's insert_before.
+    #[test]
+    fn rows_leaving_a_top_region_enter_history_above_the_fixed_rows() {
+        for step in [1, 4096] {
+            let mut t = Terminal::with_scrollback(20, 5, 100, "xterm").unwrap();
+            t.set_cell_size(10, 20);
+            feed(&mut t, b"\x1b[5;1Hstatus\x1b[4;3H\x1b_Ga=T,C=1,f=24,s=1,v=1,i=7,p=1,q=2;AAAA\x1b\\\x1b[1;3r\x1b[3;1H");
+            let mut out = Vec::new();
+            for i in 0..6 { out.extend_from_slice(format!("\r\nline {i}").as_bytes()); }
+            for part in out.chunks(step) { feed(&mut t, part); }
+            assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (2, 6));
+            feed(&mut t, b"\x1b[r");
+            let (history, screen) = all(&t);
+            assert_eq!(history, ["", "", "", "line 0", "line 1", "line 2"]);
+            assert_eq!(screen, ["line 3", "line 4", "line 5", "", "status"]);
+            let p = &t.grid.image_placements[0];
+            assert_eq!(p.row - t.grid.scrollback_total(), 3);
+        }
+        let mut t = Terminal::new(20, 4).unwrap();
+        feed(&mut t, b"a\r\nb\r\nc\r\nview\x1b[1;3r\x1b[2S\x1b[r");
+        let (history, screen) = all(&t);
+        assert_eq!(history, ["a", "b"]);
+        assert_eq!(screen, ["c", "", "", "view"]);
+        // A region below the top and the alternate screen keep no history.
+        feed(&mut t, b"\x1b[2;3r\x1b[S\x1b[r\x1b[?1049h\x1b[1;3r\x1b[2S\x1b[?1049l");
+        assert_eq!(t.grid.scrollback_len(), 2);
+    }
+
+    // `cat` of EUC-JP, Shift_JIS or Latin-1 text.
+    #[test]
+    fn bytes_that_cannot_start_a_character_are_visible() {
+        for (bytes, expected) in [
+            (&b"a\xa4\xa2b"[..], "a\u{fffd}\u{fffd}b"),
+            (b"\xc0z", "\u{fffd}z"),
+            (b"\x1b[31m\xb1z", "\u{fffd}z"),
+            (b"\r\n\x1b[H\xff\x82z", "\u{fffd}\u{fffd}z"),
+            (b"\xe3\xffz", "\u{fffd}\u{fffd}z"),
+            (b"\xe3\x81\x82\xa0z", "\u{3042}\u{fffd}z"),
+            (b"\x1b]2;t\x07\xa9z", "\u{fffd}z"),
+            (b"\x1b[3\xb11mz", "z"),
+        ] {
+            for step in [1, 2, bytes.len()] {
+                let mut t = Terminal::new(20, 3).unwrap();
+                for part in bytes.chunks(step) { feed(&mut t, part); }
+                assert_eq!(all(&t).1[0], expected, "{bytes:x?} step {step}");
+            }
+        }
+    }
+
+    // Three columns wide in unicode-width. Search and copy sliced past the row.
+    #[test]
+    fn a_triple_width_character_never_leaves_its_row() {
+        for col in 17..=20 {
+            let mut t = Terminal::new(20, 3).unwrap();
+            feed(&mut t, format!("{}\u{17d8}", " ".repeat(col - 1)).as_bytes());
+            assert!(t.grid.cursor_col <= 20);
+            t.start_search();
+            t.append_search_text("\u{17d8}");
+            t.execute_search();
+            assert_eq!(t.search.as_ref().unwrap().matches.len(), 1);
+            t.search = None;
+            t.select_line(0);
+            assert!(t.get_selection_text().ends_with('\u{17d8}'));
+        }
+    }
+
+    // The bytes zsh prints after output without a newline, and on SIGWINCH.
+    #[test]
+    fn widening_keeps_unfinished_output_apart_from_the_prompt() {
+        for mark in ["", "\x1b]133;A\x07"] {
+            let mut t = Terminal::new(20, 5).unwrap();
+            feed(&mut t, format!("foo%{}\r \r\r\x1b[0m\x1b[J{mark}host$ \x1b[K", " ".repeat(19)).as_bytes());
+            t.resize(30, 5);
+            feed(&mut t, b"\r\r\x1b[0m\x1b[Jhost$ ");
+            assert_eq!(all(&t).1[..2], ["foo%", "host$"]);
+        }
+    }
+
+    #[test]
+    fn clicks_select_japanese_words_and_whole_wrapped_lines() {
+        let mut t = Terminal::new(20, 3).unwrap();
+        feed(&mut t, "日本語\u{3000}テキスト".as_bytes());
+        t.select_word(0, 0, "", false);
+        assert_eq!(t.get_selection_text(), "日本語");
+        t.select_word(0, 9, "", false);
+        assert_eq!(t.get_selection_text(), "テキスト");
+        t.select_word(0, 9, "ス", false);
+        assert_eq!(t.get_selection_text(), "テキ");
+        let mut t = Terminal::new(10, 4).unwrap();
+        feed(&mut t, b"0123456789abcdef\r\nx");
+        for row in 0..2 {
+            t.select_line(row);
+            assert_eq!(t.get_selection_text(), "0123456789abcdef");
+        }
+        t.select_line(2);
+        assert_eq!(t.get_selection_text(), "x");
     }
 }

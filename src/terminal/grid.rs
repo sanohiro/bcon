@@ -1443,6 +1443,8 @@ pub struct Grid {
     /// DECSET 1070 defaults to private registers. Only shared mode needs storage.
     pub(super) sixel_registers: Option<super::sixel::Registers>,
     pub(super) just_reset: bool,
+    /// The parser is between characters and control sequences.
+    pub(super) vt_ground: bool,
     pub(crate) frame_complete: bool,
     // Changes held back when a synchronized update spans PTY batches.
     sync_pending: bool,
@@ -1591,6 +1593,7 @@ impl Grid {
             saved_modes: Vec::new(),
             sixel_registers: None,
             just_reset: false,
+            vt_ground: true,
             frame_complete: false,
             sync_pending: false,
             output_changed: true,
@@ -1943,6 +1946,12 @@ impl Grid {
         }
     }
 
+    /// The cursor row no longer continues the line above it.
+    fn break_wrap_above(&mut self) {
+        let Some(above) = self.cursor_row.checked_sub(1) else { return self.break_history_wrap() };
+        if std::mem::take(&mut self.wrapped_lines[above]) { self.note_edit(above); }
+    }
+
     /// Whether `line`, counted from the oldest history row through the
     /// screen, soft-wraps into the next one. The alternate screen never
     /// continues the history.
@@ -2029,6 +2038,11 @@ impl Grid {
     pub fn mark_prompt(&mut self) {
         self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
+            // Zsh pads an unfinished line until it wraps. The prompt below
+            // it is a new line and must not join it on resize.
+            if self.cursor_col == 0 {
+                self.break_wrap_above();
+            }
             self.cells[self.cursor_row].prompt = true;
             self.shell.pending_prompt = Some((self.scrollback_total + self.cursor_row as u64, 0));
         }
@@ -2444,7 +2458,7 @@ impl Grid {
     pub(super) fn put_mixed_prefix(&mut self, bytes: &[u8]) -> usize {
         let mut col = self.cursor_col;
         if col + 1 >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || !self.image_placements.is_empty()
+            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
             || self.pen != Pen::default()
         {
             return 0;
@@ -2490,7 +2504,7 @@ impl Grid {
     pub(super) fn put_ascii_prefix(&mut self, bytes: &[u8]) -> usize {
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         if self.cursor_col >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
-            || self.current_hyperlink.is_some() || !self.image_placements.is_empty()
+            || self.current_hyperlink.is_some() || self.sixel_on_cursor_row()
             || !matches!(charset, Charset::Ascii)
         {
             return 0;
@@ -2525,6 +2539,14 @@ impl Grid {
             self.mark_edited(self.cursor_row);
         }
         written
+    }
+
+    /// Text erases only scrolling Sixel images on its own row. Images in
+    /// history and Kitty placements must not slow down every character.
+    fn sixel_on_cursor_row(&self) -> bool {
+        let row = self.scrollback_total + self.cursor_row as u64;
+        self.image_placements.iter().any(|p| p.is_sixel && !p.screen_fixed
+            && row >= p.row && row < p.row + p.height_cells as u64)
     }
 
     /// Skip a literal overwrite only while the batch is otherwise clean.
@@ -2642,7 +2664,8 @@ impl Grid {
                     self.combine_with_previous(ch);
                     return;
                 }
-                Some(w) => w,
+                // U+17D8 is three columns wide, but a cell spans two at most.
+                Some(w) => w.min(2),
             }
         };
 
@@ -2891,6 +2914,8 @@ impl Grid {
             self.cancel_pending_wrap();
             let first = if mode == 0 { self.cursor_row } else { 0 };
             let last = if mode == 1 { self.cursor_row } else { self.rows - 1 };
+            // Erasing a continuation row from its first cell ends the line above.
+            if mode == 0 && self.cursor_col == 0 && self.cursor_row > 0 { self.break_wrap_above(); }
             if (first..=last).all(|row| {
                 let start = if mode == 0 && row == first { self.cursor_col } else { 0 };
                 let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
@@ -3140,6 +3165,19 @@ impl Grid {
     /// Scroll up (n lines)
     /// Scrolls within scroll region if set
     pub fn scroll_up(&mut self, n: usize) {
+        if self.scroll_top == 0 && self.scroll_bottom + 1 < self.rows && self.alternate_screen.is_none() {
+            // Rows leaving the top of the main screen enter history even when
+            // rows below the region stay (xterm). Scroll the whole screen,
+            // then open the gap above the fixed rows again.
+            let bottom = self.scroll_bottom;
+            let n = n.min(bottom + 1);
+            self.scroll_bottom = self.rows - 1;
+            self.scroll_up(n);
+            self.scroll_top = bottom + 1 - n;
+            self.scroll_down(n);
+            (self.scroll_top, self.scroll_bottom) = (0, bottom);
+            return;
+        }
         self.invalidate_text();
         let top = self.scroll_top;
         let bottom = self.scroll_bottom;
@@ -5843,7 +5881,8 @@ mod tests {
                 grid.screen_alignment();
             } else {
                 grid.scroll_bottom = 1;
-                grid.scroll_up(1);
+                grid.cursor_row = 0;
+                grid.delete_lines(1);
             }
             assert!(!grid.line_wrapped(0));
         }
