@@ -330,6 +330,32 @@ fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontSty
     }
 }
 
+/// Undercurl geometry relative to the cell top. The wave, including its
+/// antialiased edge, stays inside the cell so partial repaints erase it.
+struct CurlyWave { top: f32, center: f32, amplitude: f32, wavelength: f32, thickness: f32 }
+
+impl CurlyWave {
+    fn new(cell_w: f32, cell_h: f32, ascent: f32) -> Self {
+        let desc = (cell_h - ascent).max(2.0);
+        let amplitude = (desc * 0.3).clamp(1.0, 3.0);
+        let thickness = (desc * 0.12).clamp(0.6, 1.5);
+        let half = amplitude + thickness * 0.5 + 0.35;
+        Self { top: cell_h - 2.0 * half, center: cell_h - half, amplitude, thickness,
+               wavelength: (cell_w * 1.3).max(6.0) }
+    }
+}
+
+/// Thickness of underlines and strikethrough. One pixel at common sizes,
+/// growing with large and high density text.
+fn decoration_height(cell_h: f32) -> f32 {
+    (cell_h * 0.05).round().max(1.0)
+}
+
+#[test]
+fn decorations_scale_with_large_cells() {
+    assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
+}
+
 struct BlockText {
     row: usize,
     cursor: usize,
@@ -6452,6 +6478,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         text_renderer.set_bg_color(bg_color.0, bg_color.1, bg_color.2);
         emoji_renderer.begin();
         curly_renderer.begin();
+        let line_h = decoration_height(cell_h);
 
         // Effective foreground color: OSC 10 > config > hardcoded white
         let default_fg = [fg_color.0, fg_color.1, fg_color.2, 1.0];
@@ -6898,7 +6925,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let run_x = margin_x + run_start as f32 * cell_w;
                 let run_w = run_len as f32 * cell_w;
                 let run_y = margin_y + row as f32 * cell_h;
-                let underline_y = run_y + cell_h - 2.0;
+                let underline_y = run_y + cell_h - 1.0 - line_h;
 
                 // Draw according to underline style
                 match run_style {
@@ -6909,7 +6936,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 run_x,
                                 underline_y,
                                 run_w,
-                                1.0,
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -6920,7 +6947,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             run_x,
                             underline_y,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
@@ -6928,9 +6955,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     terminal::grid::UnderlineStyle::Double => {
                         text_renderer.push_rect(
                             run_x,
-                            underline_y - 2.0,
+                            underline_y - 2.0 * line_h,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
@@ -6938,73 +6965,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             run_x,
                             underline_y,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
                     }
                     terminal::grid::UnderlineStyle::Curly => {
-                        // Curly line: draw with SDF shader (anti-aliased)
-                        let baseline_y = (run_y + ascent).round();
-                        let desc = (cell_h - ascent).max(2.0);
-
-                        // Allowed line: below the upper half of descender
-                        let allowed_top = baseline_y + desc * 0.5;
-
-                        let mut amplitude = (desc * 0.40).clamp(1.2, 2.0);
-                        let mut thickness = (desc * 0.12).clamp(0.6, 0.9);
-                        if thickness > amplitude * 0.5 {
-                            thickness = amplitude * 0.5;
-                        }
-
-                        let wavelength = (cell_w * 1.3).clamp(6.0, 9.0);
-
-                        // Place base position near cell bottom
-                        let mut base_y = run_y + cell_h - 1.0;
-                        let mut wave_top = base_y - amplitude - thickness;
-
-                        // If wave top is above allowed line, push down base_y
-                        if wave_top < allowed_top {
-                            let delta = allowed_top - wave_top;
-                            base_y += delta;
-                            wave_top += delta;
-                        }
-
-                        // Reduce amplitude if overflowing bottom
-                        let max_base = run_y + cell_h - 1.0;
-                        if base_y > max_base {
-                            let overshoot = base_y - max_base;
-                            amplitude = (amplitude - overshoot).max(1.0);
-                            base_y = max_base;
-                            wave_top = base_y - amplitude - thickness;
-                        }
-
-                        base_y = base_y.floor() + 0.5;
-
-                        let wave_height = (amplitude + thickness) * 2.0 + 2.0;
-
+                        let wave = CurlyWave::new(cell_w, cell_h, ascent);
                         curly_renderer.push_curly(
-                            run_x,
-                            wave_top,
-                            run_w,
-                            wave_height,
-                            run_color,
-                            amplitude,
-                            wavelength,
-                            thickness,
-                            base_y,
+                            run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
+                            wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center,
                         );
                     }
                     terminal::grid::UnderlineStyle::Dotted => {
-                        let dot_size = 1.0;
-                        let gap = 2.0;
+                        let dot_size = line_h;
+                        let gap = 2.0 * line_h;
                         let mut dx = run_x;
                         while dx < run_x + run_w {
                             text_renderer.push_rect(
                                 dx,
                                 underline_y,
                                 dot_size,
-                                1.0,
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -7012,15 +6994,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     terminal::grid::UnderlineStyle::Dashed => {
-                        let dash_len = 4.0_f32;
-                        let gap = 2.0_f32;
+                        let dash_len = 4.0 * line_h;
+                        let gap = 2.0 * line_h;
                         let mut dx = run_x;
                         while dx < run_x + run_w {
                             text_renderer.push_rect(
                                 dx,
                                 underline_y,
                                 dash_len.min(run_x + run_w - dx),
-                                1.0,
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -7103,7 +7085,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
                         fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
                     }
-                    text_renderer.push_rect(x, y, cell_pixel_w, 1.0, fg, &glyph_atlas);
+                    text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
                 }
 
                 // Strikethrough: deferred to after glyph rendering (drawn on top of text)
@@ -7251,7 +7233,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                             0x2584 => {
                                 // ▄ Lower half block (4/8)
-                                let h = (4.0 * eighth_h).ceil();
+                                let h = cell_h - (4.0 * eighth_h).ceil();
                                 text_renderer.push_rect(
                                     x,
                                     y + cell_h - h,
@@ -7362,36 +7344,39 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             0x2591 => {
                                 // ░ Light shade (25%) - draw with reduced alpha
                                 let shade_fg = [fg[0], fg[1], fg[2], 0.25];
-                                text_renderer.push_rect(
+                                text_renderer.push_rect_with_bg(
                                     x,
                                     y,
                                     cell_pixel_w,
                                     cell_h,
                                     shade_fg,
+                                    bg,
                                     &glyph_atlas,
                                 );
                             }
                             0x2592 => {
                                 // ▒ Medium shade (50%)
                                 let shade_fg = [fg[0], fg[1], fg[2], 0.50];
-                                text_renderer.push_rect(
+                                text_renderer.push_rect_with_bg(
                                     x,
                                     y,
                                     cell_pixel_w,
                                     cell_h,
                                     shade_fg,
+                                    bg,
                                     &glyph_atlas,
                                 );
                             }
                             0x2593 => {
                                 // ▓ Dark shade (75%)
                                 let shade_fg = [fg[0], fg[1], fg[2], 0.75];
-                                text_renderer.push_rect(
+                                text_renderer.push_rect_with_bg(
                                     x,
                                     y,
                                     cell_pixel_w,
                                     cell_h,
                                     shade_fg,
+                                    bg,
                                     &glyph_atlas,
                                 );
                             }
@@ -7422,9 +7407,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let hh = (cell_h / 2.0).ceil();
                                 text_renderer.push_rect(
                                     x,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     hw,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7435,9 +7420,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 let hh = (cell_h / 2.0).ceil();
                                 text_renderer.push_rect(
                                     x + cell_pixel_w - hw,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     hw,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7457,9 +7442,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower half
                                 text_renderer.push_rect(
                                     x,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     cell_pixel_w,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7473,9 +7458,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower right
                                 text_renderer.push_rect(
                                     x + cell_pixel_w - (cell_pixel_w / 2.0).floor(),
-                                    y + cell_h - hh,
+                                    y + hh,
                                     (cell_pixel_w / 2.0).floor(),
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7489,9 +7474,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower left
                                 text_renderer.push_rect(
                                     x,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     hw,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7505,9 +7490,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower right
                                 text_renderer.push_rect(
                                     x + cell_pixel_w - hw,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     hw,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7542,9 +7527,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower left
                                 text_renderer.push_rect(
                                     x,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     hw_ceil,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7565,9 +7550,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 // Lower half
                                 text_renderer.push_rect(
                                     x,
-                                    y + cell_h - hh,
+                                    y + hh,
                                     cell_pixel_w,
-                                    hh,
+                                    cell_h - hh,
                                     fg,
                                     &glyph_atlas,
                                 );
@@ -7843,12 +7828,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             strike_fg[3],
                         ];
                     }
-                    let strike_y = y + cell_h / 2.0;
+                    let strike_y = y + ((cell_h - line_h) / 2.0).ceil();
                     text_renderer.push_rect(
                         x,
                         strike_y,
                         cell_pixel_w,
-                        1.0,
+                        line_h,
                         strike_fg,
                         &glyph_atlas,
                     );
@@ -7857,7 +7842,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         startup.mark("grid_built");
-        // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
         // Include both partially visible rows but keep their ink inside
         // the terminal grid, even for a rotated or split display.
         let r = pane.rect;
@@ -7868,7 +7852,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 display_config.width, display_config.height);
         };
         if shift > 0.0 { clip_view(); }
-        curly_renderer.flush(gl, screen_w, screen_h);
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
         // to avoid cursor trails in cached content
@@ -7923,6 +7906,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
+
+        // Text quads carry opaque cell backgrounds, so waves go on top.
+        curly_renderer.flush(gl, screen_w, screen_h);
 
         startup.mark("text_drawn");
         // === Emoji rendering (after text) ===
@@ -8143,17 +8129,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 query_cols += cluster.width();
             }
             let query = &search.query[start..];
-            for ch in query.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            text_renderer.push_text_with_bg(
-                query,
-                query_x,
-                bar_y + 4.0 + ascent,
-                [1.0, 1.0, 1.0, 1.0],
-                search_bar_bg,
-                &glyph_atlas,
-            );
+            emoji_renderer.begin();
+            push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                query, query_x, bar_y + 4.0, [1.0, 1.0, 1.0, 1.0], search_bar_bg);
 
             search_column = Some(query_cols + 1);
             if preedit.is_empty() {
@@ -8185,6 +8163,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Preedit rendering (IME composition text) ===

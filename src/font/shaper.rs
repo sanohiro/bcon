@@ -20,7 +20,8 @@ fn regular_char(cell: &Cell) -> char {
         let ch = cell.ch();
         // A multi-scalar cell needs its own glyphs and offsets. Keep it out
         // of both ligature runs and their single-scalar cache keys.
-        if cell.grapheme.len() != ch.len_utf8() || super::braille::is_pattern(ch) {
+        if cell.grapheme.len() != ch.len_utf8() || super::braille::is_pattern(ch)
+            || super::lcd_atlas::is_box_glyph(ch) {
             ' '
         } else {
             ch

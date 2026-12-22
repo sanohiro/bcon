@@ -115,6 +115,38 @@ fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode) {
     }
 }
 
+/// Straight box drawing arms that come from the font. Dashes, light arcs
+/// and diagonals do not have a uniform profile at the cell edge.
+pub(crate) fn is_box_glyph(ch: char) -> bool {
+    matches!(ch as u32, 0x2500..=0x2503 | 0x250c..=0x254b | 0x2550..=0x256c | 0x2574..=0x257f)
+}
+
+// The cell is a pixel taller than the font's line, which leaves a gap
+// between rows. Repeat the solid part of each arm that reaches an edge.
+fn fill_box_cell(glyph: FtGlyph, w: i32, h: i32, ascent: f32) -> FtGlyph {
+    let (gw, gh) = (glyph.width as i32, glyph.height as i32);
+    let (left, top) = (glyph.bearing_x, ascent.round() as i32 - glyph.bearing_y);
+    if gw < 1 || gh < 1 { return glyph; }
+    let channels = glyph.bitmap.len() / (gw * gh) as usize;
+    let map = |at: i32, start: i32, len: i32, near: bool, far: bool| {
+        let mut i = at - start;
+        if near && len > 4 { i = i.max(2); }
+        if far && len > 4 { i = i.min(len - 3); }
+        (0..len).contains(&i).then_some(i as usize)
+    };
+    let mut bitmap = vec![0; (w * h) as usize * channels];
+    for (y, row) in bitmap.chunks_exact_mut(w as usize * channels).enumerate() {
+        let Some(sy) = map(y as i32, top, gh, top <= 0, top + gh >= h - 1) else { continue };
+        for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+            let Some(sx) = map(x as i32, left, gw, left <= 0, left + gw >= w) else { continue };
+            let i = (sy * gw as usize + sx) * channels;
+            px.copy_from_slice(&glyph.bitmap[i..i + channels]);
+        }
+    }
+    FtGlyph { bitmap, width: w as u32, height: h as u32, bearing_x: 0,
+        bearing_y: ascent.round() as i32, advance: glyph.advance }
+}
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -401,7 +433,9 @@ impl LcdGlyphAtlas {
                     ch as u8, self.cell_width as u32, self.cell_height as u32, self.ascent, self.lcd_mode,
                 )
             } else if let Some(g) = self.rasterize_from_static_fonts(ch) {
-                g
+                if is_box_glyph(ch) {
+                    fill_box_cell(g, self.cell_width as i32, self.cell_height as i32, self.ascent)
+                } else { g }
             } else if let Some(g) = self.rasterize_from_fallbacks(ch) {
                 g
             } else if let Some(g) = self.load_fontconfig_fallback(ch) {
@@ -630,7 +664,7 @@ impl LcdGlyphAtlas {
     /// Ensure styled glyph (bold/italic/bold_italic) is cached
     /// Falls back to regular glyph if styled rasterization fails
     pub fn ensure_glyph_styled(&mut self, ch: char, style: FontStyle, x_frac: f32) {
-        if super::braille::is_pattern(ch) {
+        if super::braille::is_pattern(ch) || is_box_glyph(ch) {
             self.ensure_glyph(ch);
             return;
         }
