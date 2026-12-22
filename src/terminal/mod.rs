@@ -1232,6 +1232,18 @@ fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
     paste.into()
 }
 
+/// vte reports a truncated UTF-8 character but swallows the byte that ended
+/// it. Parse that byte again unless it was a continuation byte.
+fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
+    performer.printed = false;
+    parser.advance(performer, byte);
+    if performer.printed && byte & 0xc0 != 0x80 && performer.grid.last_printed() == '\u{fffd}' {
+        // The replay may leave the ground state.
+        performer.printed = false;
+        parser.advance(performer, byte);
+    }
+}
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     pub fn new(cols: usize, rows: usize) -> Result<Self> {
@@ -1731,10 +1743,9 @@ impl Terminal {
         let mut next = range.start;
         while next < range.end {
             let byte = self.read_buf[next];
-            performer.printed = false;
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
-            self.vt_parser.advance(&mut performer, byte);
+            advance_vte(&mut self.vt_parser, &mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
             // VTE returns to ground after print, including a complete UTF-8
@@ -1880,8 +1891,10 @@ impl Terminal {
                     // These introducers bypass vte. Cancel any partial CSI,
                     // UTF-8 or DCS it was parsing before the intercepted ESC.
                     if matches!(byte, b']' | b'_' | b'P') {
-                        self.vt_parser = vte::Parser::new();
                         self.dcs_handler = None;
+                        // CAN shows a truncated character before the reset.
+                        self.process_byte_with_vte(0x18);
+                        self.vt_parser = vte::Parser::new();
                     }
                     if byte == b']' {
                         self.apc_buffer.clear();
@@ -2098,7 +2111,7 @@ impl Terminal {
             &mut self.pending_notifications,
             &self.notifications_enabled,
         );
-        self.vt_parser.advance(&mut performer, byte);
+        advance_vte(&mut self.vt_parser, &mut performer, byte);
 
         if !self.pty_response.is_empty() {
             log::trace!("PTY response: {} bytes", self.pty_response.len());
@@ -4804,7 +4817,7 @@ impl Terminal {
         for &byte in data {
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
-            self.vt_parser.advance(&mut performer, byte);
+            advance_vte(&mut self.vt_parser, &mut performer, byte);
         }
         self.grid.output_changed |= self.grid.cursor_visible()
             && initial_cursor != (self.grid.cursor_row, self.grid.cursor_col);
@@ -6664,6 +6677,28 @@ mod review_regression_tests {
         term.pending_output = 0..bytes.len();
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_utf8_keeps_the_following_control_and_text() {
+        for (bytes, rows, sgr) in [
+            (&b"a\xe6\x97\r\nb"[..], ["a\u{fffd}", "b", ""], "0"),
+            (b"a\xe6\x97\nb", ["a\u{fffd}", "  b", ""], "0"),
+            (b"a\xe6\x97\x1b[31mb", ["a\u{fffd}b", "", ""], "0;31"),
+            (b"a\xe6b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x97\xe6\x97\xa5b", ["a\u{fffd}\u{65e5} b", "", ""], "0"),
+            (b"a\xf0\x9f\x98\x1b]2;t\x07b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xef\xbf\xbdb", ["a\u{fffd}b", "", ""], "0"),
+        ] {
+            for step in [1, 2, 3, bytes.len()] {
+                let mut t = Terminal::new(10, 3).unwrap();
+                for part in bytes.chunks(step) { feed(&mut t, part); }
+                let text = [0, 1, 2].map(|r| (0..10).map(|c| t.grid.cell(r, c).ch())
+                    .collect::<String>().trim_end().to_owned());
+                assert_eq!((text, t.grid.pen_sgr().as_str()), (rows.map(str::to_owned), sgr),
+                    "{bytes:?} step {step}");
+            }
         }
     }
 

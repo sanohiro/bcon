@@ -4367,6 +4367,8 @@ impl Grid {
         screen
     }
 
+    pub(super) fn last_printed(&self) -> char { self.last_char }
+
     /// Drop the alternate screen's placements and bring back the main ones.
     fn restore_screen_placements(&mut self, main: Vec<ImagePlacement>) {
         self.image_placements.retain(|p| p.is_virtual);
