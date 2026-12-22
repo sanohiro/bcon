@@ -57,9 +57,8 @@ RestartSec=5
 # Resource limits
 LimitNOFILE=65535
 
-# Security (allow DRM/input access and login to work)
-# login switches credentials; KILL lets the PTY reaper terminate user-owned children.
-CapabilityBoundingSet=CAP_SYS_TTY_CONFIG CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_DAC_OVERRIDE CAP_AUDIT_WRITE CAP_KILL CAP_CHOWN CAP_FOWNER
+# Login shells inherit the capability bounding set, and even sudo cannot regain
+# what it drops. Leave it full, as getty does, so ping, ip, chroot and the like work.
 AmbientCapabilities=CAP_SYS_TTY_CONFIG
 
 [Install]
