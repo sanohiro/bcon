@@ -21,6 +21,7 @@ start a different configured shortcut.
 | Font + | `Ctrl+Plus` | same | same | Increase font size |
 | Font - | `Ctrl+Minus` | same | same | Decrease font size |
 | Font Reset | `Ctrl+0` | same | same | Reset font size |
+| Reset Terminal | `Ctrl+Shift+Escape` | same | same | Reset the active terminal and its modes |
 | Scroll Up | `Shift+PageUp` | `Ctrl+Shift+U` | `Alt+Shift+V` | Scroll back |
 | Scroll Down | `Shift+PageDown` | `Ctrl+Shift+D` | `Alt+Shift+N` | Scroll forward |
 | Notifications | `Ctrl+Shift+N` | same | same | Toggle notification panel |
@@ -165,8 +166,9 @@ Enter copy mode with `Ctrl+Shift+Space` (default) to navigate and select text us
 | `h/j/k/l` | Move cursor. Left and right step over whole glyphs and across soft wraps. |
 | `%` | Jump from a bracket to its matching partner across lines and scrollback (including Japanese brackets). |
 | `w/b` | Move between whitespace-delimited words, including across lines and history. |
-| `0/$` | Line start/end |
+| `0/$` or `Home/End` | Line start/end |
 | `g/G` | Top/bottom of buffer |
+| `Ctrl+U/D` | Half a page up/down |
 | `v` | Start/toggle selection |
 | `y` | Yank (copy) and exit |
 | `/` | Search |

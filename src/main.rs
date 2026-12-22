@@ -1193,6 +1193,10 @@ fn test_shaper_mode() -> Result<()> {
     Ok(())
 }
 
+fn rgb_f32((r, g, b): (u8, u8, u8)) -> [f32; 3] {
+    [r, g, b].map(|c| f32::from(c) / 255.0)
+}
+
 fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_w: f32, cell_h: f32) {
     term.set_cell_size(cell_w as u32, cell_h as u32);
     term.set_clipboard_path(&cfg.paths.clipboard_file);
@@ -1292,7 +1296,7 @@ impl Bindings {
                      (Up, &self.pane_up), (Down, &self.pane_down)];
         panes.iter().find(|(_, keys)| key.matches_binding(keys))
             .or_else(|| (!key.mods_alt && !key.mods_super).then(|| {
-                panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym))
+                panes.iter().find(|(_, keys)| key.binding_codes().any(|code| keys.matches_key(code, key.keysym)))
             }).flatten())
             .map(|(direction, _)| *direction)
     }
@@ -2925,6 +2929,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut compose = input::compose::Compose::default();
     let mut compose_target = None;
     let mut search_keys = std::collections::HashMap::<u32, ImeTarget>::new();
+    // Held modifiers were used by a local shortcut or the pointer.
+    let mut modifier_used = false;
     let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
     let mut next_ime_cleanup = Instant::now();
@@ -2956,8 +2962,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
     let config_bg = cfg.appearance.background_rgb();
-    let config_cursor = cfg.appearance.cursor_rgb();
-    let config_selection = cfg.appearance.selection_rgb();
+    let mut ime_enabled = cfg.terminal.ime;
     let config_cursor_opacity = cfg.appearance.cursor_opacity;
 
     let mut resume_detector = session::ResumeDetector::default();
@@ -3409,6 +3414,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     kb.discard_input();
                 }
                 notification_muted = false;
+                cfg.terminal.ime = ime_enabled;
                 notification_panel_scroll = 0;
                 panel_targets.clear();
                 notification_panel_open = false;
@@ -3672,6 +3678,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 profiles.settings.prefer_external = new_cfg.display.prefer_external;
                 cfg = new_cfg;
+                ime_enabled = cfg.terminal.ime;
 
                 let title = if warnings > 0 { "Config reloaded with warnings" } else { "Config reloaded" };
                 let body = if restart_display { "Restart for display changes" }
@@ -4292,7 +4299,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if k.keycode == close.key { close.released = true; }
                         }
                         InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
-                            || bindings.close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                            || k.matches_binding(&bindings.close_tab) => {}
                         InputEvent::Mouse(input::MouseEvent::Move { .. }
                             | input::MouseEvent::ButtonRelease { .. }) => {}
                         _ => {
@@ -4305,6 +4312,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         }
                     }
+                }
+                match &event {
+                    input::evdev::InputEvent::Key(raw) if !input::is_modifier_keysym(raw.keysym) =>
+                        modifier_used |= raw.is_press,
+                    input::evdev::InputEvent::Key(raw) if raw.action == input::KeyAction::Press =>
+                        modifier_used = false,
+                    // Fcitx takes a modifier press and release with nothing in
+                    // between for a tap, and Shift alone toggles the input method.
+                    input::evdev::InputEvent::Key(raw) if modifier_used && !raw.is_press => {
+                        if pane_ime.is_some_and(|ic| !ic.send_key(&raw.other_release())) {
+                            pending_input.push_front(event);
+                            break;
+                        }
+                        modifier_used = false;
+                    }
+                    input::evdev::InputEvent::Mouse(input::MouseEvent::ButtonPress { .. }
+                        | input::MouseEvent::Scroll { .. }) => modifier_used = true,
+                    _ => {}
                 }
                 if let input::evdev::InputEvent::Key(ref raw) = event {
                     if raw.action == input::KeyAction::Press {
@@ -5125,6 +5150,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
                     key_owners.insert(raw.keycode, current_active_pid);
+                    modifier_used = false;
                     continue;
                 }
 
@@ -6529,7 +6555,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Selection is blended into background here (not in separate pass)
         // This ensures LCD compositing uses exact same color as rendered background
         let (selection_color, selection_alpha) = grid.colors.selection_bg.map_or(
-            ([config_selection.0, config_selection.1, config_selection.2], 0.35_f32),
+            (rgb_f32(grid.default_colors.selection_bg), 0.35_f32),
             |(r, g, b)| ([r, g, b].map(|c| c as f32 / 255.0), 1.0),
         );
 
@@ -7986,7 +8012,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         };
         let (selection_color, selection_alpha) = grid.colors.selection_bg.map_or(
-            ([config_selection.0, config_selection.1, config_selection.2], 0.35_f32),
+            (rgb_f32(grid.default_colors.selection_bg), 0.35_f32),
             |(r, g, b)| ([r, g, b].map(|c| c as f32 / 255.0), 1.0),
         );
 
@@ -8900,7 +8926,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
                         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
                     } else {
-                        [config_cursor.0, config_cursor.1, config_cursor.2]
+                        rgb_f32(grid.default_colors.cursor)
                     };
                     let cursor_row = grid.cursor_row;
 

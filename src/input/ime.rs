@@ -923,6 +923,9 @@ async fn ime_async_main(
     // One stream keeps the wire order. A preedit that follows a commit must
     // not be processed first, or the commit would erase it.
     let mut signals = ic.inner().receive_all_signals().await?;
+    // The private bus outlives the daemon, so an idle connection stays open.
+    // Input contexts die with their owner, even if fcitx5 was replaced.
+    let mut owner = ic.inner().receive_owner_changed().await?;
 
     // Notify connection success
     if ready_tx.send(Ok(())).is_err() {
@@ -964,6 +967,10 @@ async fn ime_async_main(
                 }
             }
             Some(signal) = signals.next() => forward_signal(&event_tx, &signal),
+            _ = owner.next() => {
+                info!("fcitx5 left the bus");
+                break;
+            }
 
             // Key event from main thread
             key = key_rx.recv() => {
@@ -1113,19 +1120,19 @@ mod launcher_tests {
         async fn update_formatted_preedit(ctx: &zbus::SignalContext<'_>, preedit: Vec<(String, i32)>, cursor: i32) -> zbus::Result<()>;
     }
 
-    /// Fcitx sends the signals caused by a key before its reply. A new preedit
-    /// must not be erased by the preceding commit, and an unhandled key must
-    /// not overtake the text it committed.
-    #[test]
     #[cfg(target_os = "linux")]
-    fn events_keep_the_order_sent_by_the_input_method() -> Result<()> {
+    type FakeFcitx = (std::process::Child, String, tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<()>);
+
+    /// Serve the mock input method on a private bus until `stop` is sent.
+    /// None without dbus-daemon, as in bare build containers.
+    #[cfg(target_os = "linux")]
+    fn fake_fcitx() -> Result<Option<FakeFcitx>> {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         let daemon = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address"])
             .stdout(Stdio::piped()).spawn();
-        // Bare build containers have no message bus.
-        if daemon.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) { return Ok(()); }
+        if daemon.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) { return Ok(None); }
         let mut daemon = daemon?;
         let mut address = String::new();
         std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address)?;
@@ -1145,6 +1152,16 @@ mod launcher_tests {
             });
         });
         started.recv_timeout(Duration::from_secs(5))?;
+        Ok(Some((daemon, address, stop, server)))
+    }
+
+    /// Fcitx sends the signals caused by a key before its reply. A new preedit
+    /// must not be erased by the preceding commit, and an unhandled key must
+    /// not overtake the text it committed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn events_keep_the_order_sent_by_the_input_method() -> Result<()> {
+        let Some((mut daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
         let client = ImeClient::try_new(Endpoint { address, launching: false })?;
         let mut misordered = [0, 0];
         for round in 0..100 {
@@ -1177,6 +1194,30 @@ mod launcher_tests {
         daemon.kill()?;
         daemon.wait()?;
         assert_eq!(misordered, [0, 0], "misordered [preedit, unhandled key] out of 50 each");
+        Ok(())
+    }
+
+    /// A private bus outlives fcitx5. Every idle pane must notice the exit,
+    /// or its open connection keeps bcon from restarting the input method.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_clients_disconnect_when_fcitx_exits() -> Result<()> {
+        let Some((mut daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let connect = || ImeClient::try_new(Endpoint { address: address.clone(), launching: false });
+        let clients = [connect()?, connect()?];
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(clients.iter().all(|c| !c.disconnected()));
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert!(connect().is_err());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !clients.iter().all(|c| c.disconnected()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = clients.each_ref().map(|c| c.disconnected());
+        daemon.kill()?;
+        daemon.wait()?;
+        assert_eq!(gone, [true, true]);
         Ok(())
     }
 

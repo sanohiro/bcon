@@ -175,11 +175,38 @@ pub struct RawKeyEvent {
 }
 
 impl RawKeyEvent {
+    /// Release of no particular key, sent with this event's modifier state.
+    pub fn other_release(&self) -> Self {
+        Self { keysym: 0, keycode: 0, utf8: Default::default(), alternate: None, keypad: None,
+            is_press: false, action: KeyAction::Release, ..self.clone() }
+    }
+
     /// Configured bindings use Ctrl, Shift and Alt only. A repeat must
     /// still match the original press, even though PTY text follows XKB.
     pub fn matches_binding(&self, keys: &crate::config::ParsedKeybinds) -> bool {
-        !self.mods_super && !self.repeat_chord_changed
-            && keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, self.keycode, self.keysym)
+        !self.mods_super && !self.repeat_chord_changed && self.binding_codes().any(|code|
+            keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, code, self.keysym))
+    }
+
+    /// US positions this key stands for in a binding. Punctuation moves
+    /// between layouts, so follow the symbol on the key. Keep the US position
+    /// too unless the key is labelled with other bindable punctuation or, as
+    /// on JIS, with @ or ^, which have control codes of their own.
+    pub fn binding_codes(&self) -> impl Iterator<Item = u32> {
+        let label = self.alternate.filter(|_| self.keypad.is_none())
+            .and_then(|keys| char::from_u32(keys.unshifted));
+        let named = match label {
+            Some('[') => Some(26),
+            Some(']') => Some(27),
+            Some('\\') => Some(43),
+            Some('-') => Some(12),
+            Some('=' | '+') => Some(13),
+            Some(_) if self.keysym == u32::from(b'+') => Some(13),
+            _ => None,
+        };
+        let moved = matches!(self.keycode, 12 | 13 | 26 | 27 | 43)
+            && matches!(label, Some('[' | ']' | '\\' | '-' | '=' | '@' | '^'));
+        named.into_iter().chain((!moved && named != Some(self.keycode)).then_some(self.keycode))
     }
 
     /// Hide on printable input, including shifted text, while leaving
@@ -2713,5 +2740,57 @@ mod layout_encoding_tests {
             ("C-BS", chord("us", &[C], 14, m), "\x7f"),
             ("ru C-a", chord("us,ru", &[C], 30, m), "\x01"),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod binding_layout_tests {
+    use super::*;
+    use crate::config::{ParsedKeybinds, KeybindConfig};
+
+    #[test]
+    fn punctuation_bindings_follow_the_key_labels() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let hit = |layout: &str, held: &[u32], code: u32, keys: &[String]| {
+            let map = xkb::Keymap::new_from_names(&context, "", "", layout, "", None, xkb::COMPILE_NO_FLAGS).unwrap();
+            let mut mods = ModifierState::new(map);
+            for k in held { mods.update_key(xkb::Keycode::new(k + 8), xkb::KeyDirection::Down); }
+            let (mods_shift, mods_ctrl, mods_alt) = mods.current();
+            let raw = RawKeyEvent {
+                keycode: code, keysym: mods.state.key_get_one_sym(xkb::Keycode::new(code + 8)).raw(),
+                xkb_state: 0, is_press: true, utf8: Default::default(), action: KeyAction::Press,
+                alternate: AlternateKeys::from_layout(&mods, code, mods_shift), keypad: None, num_lock: false,
+                mods_super: false, repeat_chord_changed: false, mods_shift, mods_ctrl, mods_alt, time_usec: 0,
+            };
+            raw.matches_binding(&ParsedKeybinds::parse(keys))
+        };
+        let (vim, base) = (KeybindConfig::vim_preset(), KeybindConfig::default_preset());
+        let c = &[KEY_LEFTCTRL][..];
+        let cs = &[KEY_LEFTCTRL, KEY_LEFTSHIFT][..];
+        let k = |s: &str| vec![s.to_string()];
+        let cases = [
+            ("us ctrl+=", hit("us", c, 13, &base.font_increase), true),
+            ("us ctrl+shift+=", hit("us", cs, 13, &base.font_increase), true),
+            ("us ctrl+shift+backslash", hit("us", cs, 43, &vim.split_down), true),
+            ("us ctrl+shift+[", hit("us", cs, 26, &k("ctrl+shift+[")), true),
+            ("jp Ctrl+Plus", hit("jp", cs, 39, &base.font_increase), true),
+            ("jp Ctrl+^ stays with the app", hit("jp", c, 13, &base.font_increase), false),
+            ("jp ctrl+minus", hit("jp", c, 12, &base.font_decrease), true),
+            ("jp ctrl+shift+minus", hit("jp", cs, 12, &base.font_decrease), true),
+            ("jp ctrl+shift+minus is not plus", hit("jp", cs, 12, &base.font_increase), false),
+            ("jp yen splits", hit("jp", cs, 124, &vim.split_down), true),
+            ("jp ro splits", hit("jp", cs, 89, &vim.split_down), true),
+            ("jp ] does not split", hit("jp", cs, 43, &vim.split_down), false),
+            ("jp [", hit("jp", c, 27, &k("ctrl+[")), true),
+            ("jp @ is not [", hit("jp", c, 26, &k("ctrl+[")), false),
+            ("jp ]", hit("jp", c, 43, &k("ctrl+]")), true),
+            ("de Ctrl+Plus", hit("de", c, 27, &base.font_increase), true),
+            ("de Ctrl+Minus", hit("de", c, 53, &base.font_decrease), true),
+            ("de position of ] kept", hit("de", c, 27, &k("ctrl+]")), true),
+            ("de position of backslash kept", hit("de", cs, 43, &vim.split_down), true),
+            ("gb backslash key", hit("gb", cs, 86, &vim.split_down), true),
+        ];
+        let bad: Vec<_> = cases.iter().filter(|(_, got, want)| got != want).map(|c| c.0).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

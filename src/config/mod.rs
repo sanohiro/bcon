@@ -190,8 +190,7 @@ pub struct TerminalConfig {
     /// Enable fcitx5 IME (Japanese input)
     /// When true, bcon will auto-start D-Bus session and fcitx5 if needed
     pub ime: bool,
-    /// List of apps that auto-disable IME
-    /// When foreground process name is in this list, IME is automatically disabled
+    /// Accepted for older config files. It has no effect.
     pub ime_disabled_apps: Vec<String>,
 }
 
@@ -1403,14 +1402,9 @@ impl Config {
 
         // Japanese/CJK terminal settings
         let terminal_section = if include_japanese {
-            r#"
-[terminal]
-ime = true
-ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "man", "htop", "top"]
-"#
-            .to_string()
+            "[terminal]\nime = true"
         } else {
-            String::new()
+            "# [terminal]"
         };
 
         let config_path_display = config_path_display.replace(['\n', '\r'], " ");
@@ -1469,7 +1463,6 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 #   Blurry text          -> lcd_gamma = 1.2
 #   Text too thick       -> lcd_gamma = 1.15
 #   Vertical monitor in LCD mode -> lcd_subpixel = "vrgb" or "vbgr"
-{terminal_section}
 
 # =============================================================================
 # Appearance (Optional)
@@ -1478,7 +1471,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # background = "000000"
 # foreground = "ffffff"
 # cursor = "ffffff"
-# selection = "44475a"
+# selection = "4d7aa8"
 # scale = 1.0               # Display scale (1.0, 1.25, 1.5, 1.75, 2.0 for HiDPI)
 
 # =============================================================================
@@ -1530,7 +1523,7 @@ ime_disabled_apps = ["vim", "nvim", "vi", "vimdiff", "emacs", "nano", "less", "m
 # =============================================================================
 # Terminal Settings (Optional)
 # =============================================================================
-# [terminal]
+{terminal_section}
 # scrollback_lines = 10000
 # inherit_cwd = false
 # confirm_close_tab = false
@@ -2492,6 +2485,13 @@ resolution = "auto"
             assert_eq!(cfg.font.size, 19.0);
             assert_eq!(cfg.font.lcd_gamma, 1.15);
             assert!(cfg.terminal.ime || presets.is_empty());
+            // Every offered table must survive being uncommented.
+            let table = if text.contains("\n# [terminal]") { "# [terminal]" } else { "[terminal]" };
+            let edited = text.replace(table, "[terminal]")
+                .replace("# scrollback_lines = 10000", "scrollback_lines = 5000");
+            let parsed = toml::from_str::<Config>(&edited);
+            assert!(parsed.is_ok(), "{presets:?}: {}", parsed.err().unwrap());
+            assert_eq!(parsed.unwrap().terminal.scrollback_lines, 5000);
         }
         assert_eq!(AppearanceConfig::parse_hex_color("#fff"), (1.0, 1.0, 1.0));
         assert_eq!(ColorsConfig::parse_color("#abc"), ColorsConfig::parse_color("aabbcc"));
