@@ -1883,8 +1883,13 @@ impl Terminal {
                 if matches!(self.apc_state, ApcState::InApc | ApcState::ApcEscape) {
                     self.abort_kitty_chunk();
                 }
+                if matches!(self.apc_state, ApcState::Escape) {
+                    // Flush a partial UTF-8 character before dropping the pending ESC.
+                    self.process_byte_with_vte(byte);
+                }
                 self.clear_control_buffer();
                 self.vt_parser = vte::Parser::new();
+                self.grid.vt_ground = true;
                 self.dcs_handler = None;
                 self.apc_state = ApcState::Normal;
                 continue;
@@ -6725,6 +6730,9 @@ mod review_regression_tests {
             (&b"a\xe6\x97\r\nb"[..], ["a\u{fffd}", "b", ""], "0"),
             (b"a\xe6\x97\nb", ["a\u{fffd}", "  b", ""], "0"),
             (b"a\xe6\x97\x1b[31mb", ["a\u{fffd}b", "", ""], "0;31"),
+            (b"a\xe6\x1b\x18b", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x1b\x1ab", ["a\u{fffd}b", "", ""], "0"),
+            (b"a\xe6\x1b\x1b[31mb", ["a\u{fffd}b", "", ""], "0;31"),
             (b"a\xe6b", ["a\u{fffd}b", "", ""], "0"),
             (b"a\xe6\x97\xe6\x97\xa5b", ["a\u{fffd}\u{65e5} b", "", ""], "0"),
             (b"a\xf0\x9f\x98\x1b]2;t\x07b", ["a\u{fffd}b", "", ""], "0"),
