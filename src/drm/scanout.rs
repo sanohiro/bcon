@@ -111,6 +111,7 @@ pub struct Scanout {
     current: Option<Frame>,
     atomic: Option<Atomic>,
     spare: Option<Video>,
+    spare_since: Option<Instant>,
     // Transparency is a property of these exact pixels, independent of
     // their placement. Never remember an allocation or driver failure here.
     transparent: Option<(u64, u32)>,
@@ -138,6 +139,7 @@ impl Scanout {
             current: None,
             atomic: None,
             spare: None,
+            spare_since: None,
             transparent: None,
             #[cfg(test)]
             upload_attempts: 0,
@@ -267,6 +269,7 @@ impl Scanout {
         {
             return None;
         }
+        self.spare_since = None;
         let spare = self.spare.take().filter(|v| v.region == region);
         let fresh = spare.is_none();
         let result = (|| -> Result<_> {
@@ -286,6 +289,7 @@ impl Scanout {
             if !video.upload(pixels, fresh, patch)? {
                 self.transparent = source;
                 self.spare = Some(video);
+                self.spare_since = Some(Instant::now());
                 return Ok(None);
             }
             video.source = source;
@@ -315,13 +319,25 @@ impl Scanout {
         // Only after completion may the CPU overwrite a displayed image.
         // A terminal-only update already transferred its video to next.
         let retired = self.current.take().and_then(|f| f.video);
-        self.spare = retired.or_else(|| self.spare.take()).filter(|v| {
-            next.frame
-                .video
-                .as_ref()
-                .is_some_and(|n| n.region == v.region)
-        });
+        // A transparent frame falls back to the terminal plane. Keep its
+        // rejected allocation across that flip for the next animation frame.
+        if let Some(video) = next.frame.video.as_ref() {
+            self.spare = retired.or_else(|| self.spare.take())
+                .filter(|v| v.region == video.region);
+        }
+        if self.spare.is_some() {
+            self.spare_since.get_or_insert_with(Instant::now);
+        } else {
+            self.spare_since = None;
+        }
         self.current = Some(next.frame);
+    }
+
+    pub fn release_idle_video(&mut self) {
+        if self.spare_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            self.spare = None;
+            self.spare_since = None;
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -539,6 +555,7 @@ impl Scanout {
             // Events queued before the VT or connector change cannot retire
             // a new buffer, even when the same CRTC is reused.
             discard_events(device);
+            super::atomic::reset_output_color(device, config);
             if !self.safe {
                 self.atomic = Atomic::discover(device, config);
             }
@@ -567,7 +584,8 @@ impl Scanout {
             revents: 0,
         };
         // SAFETY: `pfd` is a valid pollfd for the duration of the call, nfds is 1.
-        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
+        for _ in 0..16 {
+            if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 || pfd.revents & libc::POLLIN == 0 { break; }
             if let Ok(mut events) = device.receive_events() {
                 if let Some(flip) = events.find_map(|event| match event {
                     Event::PageFlip(ev) if ev.crtc == pending.crtc => Some(ev),
@@ -921,7 +939,15 @@ fn vkms_video_reuse() -> Result<()> {
             let label = if second.is_some() { "corners" } else { "patch" };
             eprintln!("KMS {layout:?} {label} median us: full {}, partial {}", median[0], median[1]);
         }
+        let handle = next.fb.handle();
+        next.source = None;
         scanout.spare = Some(next);
+        scanout.present(&device, &config, surface(None)?)?;
+        finish(&mut scanout);
+        assert_eq!(scanout.spare.as_ref().unwrap().fb.handle(), handle);
+        scanout.spare_since = Some(Instant::now() - Duration::from_secs(3));
+        scanout.release_idle_video();
+        assert!(scanout.spare.is_none());
         scanout.reject(region);
         assert!(!scanout.can_reuse_video(owner, region, key));
     }

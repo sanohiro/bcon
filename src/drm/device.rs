@@ -145,6 +145,7 @@ fn take_pending_vt_event() -> Option<VtEvent> {
 pub struct Device {
     file: File,
     resources: ResourceHandles,
+    seat_managed: bool,
 }
 
 // Trait implementations required by drm crate
@@ -212,9 +213,8 @@ impl Device {
 
         let temp = TempDevice(&file);
 
-        // NOTE: DRM master is NOT acquired here.
-        // Caller should acquire master only when VT is active using set_master().
-        // This allows proper VT switching without "stealing" the display.
+        // The first opener can become master implicitly. The VT owner
+        // relinquishes that grant if it must wait in the background.
 
         // Get resources
         let resources = temp
@@ -229,7 +229,7 @@ impl Device {
             resources.framebuffers().len()
         );
 
-        Ok(Self { file, resources })
+        Ok(Self { file, resources, seat_managed: false })
     }
 
     /// Create Device from a pre-opened file descriptor
@@ -274,7 +274,7 @@ impl Device {
             resources.framebuffers().len()
         );
 
-        Ok(Self { file, resources })
+        Ok(Self { file, resources, seat_managed: true })
     }
 
     /// Get resource handles
@@ -652,14 +652,14 @@ impl VtSwitcher {
 
         // Save original keyboard mode and set KD_GRAPHICS
         // This prevents the kernel from rendering to the framebuffer
-        let mut original_kd_mode: libc::c_long = KD_TEXT;
+        let mut original_kd_mode: libc::c_int = KD_TEXT as libc::c_int;
         unsafe {
             // KDGETMODE = 0x4B3B
             libc::ioctl(tty_fd, 0x4B3B as libc::c_ulong, &mut original_kd_mode);
         }
 
         // A killed graphics session cannot restore its VT before restart.
-        if original_kd_mode == KD_GRAPHICS { original_kd_mode = KD_TEXT; }
+        let original_kd_mode = if original_kd_mode as libc::c_long == KD_GRAPHICS { KD_TEXT } else { original_kd_mode as libc::c_long };
         let ret = unsafe { libc::ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
@@ -957,7 +957,8 @@ impl Drop for VtSwitcher {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // Release DRM master privileges
+        // A duplicated libseat descriptor shares the daemon's file description.
+        if self.seat_managed { return; }
         unsafe {
             libc::ioctl(self.file.as_raw_fd(), drm_ioctl::DRM_IOCTL_DROP_MASTER);
         }

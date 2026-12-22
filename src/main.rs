@@ -2252,6 +2252,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             } else {
+                // Opening an unowned DRM device can grant master implicitly.
+                let _ = drm_device.drop_master();
                 info!("VT is not active, deferring DRM master acquisition");
             }
         }
@@ -2694,7 +2696,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let candidates = drm::output::candidates(&drm_device, &display_config, None,
                     drm::output::Request::Recover, &profiles, &Default::default());
                 let selected = candidates.into_iter()
-                    .find(|next| output.activate(None, next, true, || {}).is_ok());
+                    .find(|next| output.activate(None, next, true, None, || {}).is_ok());
                 egl_context.check_window()?;
                 display_config = selected.ok_or(error)?;
             }
@@ -2881,7 +2883,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     // A modeset can disable the cursor plane. Install it after the commit.
     let create_cursor = |config: &drm::DisplayConfig| {
-        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle);
+        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle, config.rotation);
         if cursor.is_none() {
             warn!("Hardware cursor unavailable, falling back to software cursor");
         }
@@ -3646,7 +3648,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mouse_hidden = !pointer_present;
             idle_hidden = false;
             last_pointer_activity = Instant::now();
-            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
+            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation); }
             if pointer_present {
                 let pos = display_config.cursor_position(mouse_x, mouse_y);
                 if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -3770,12 +3772,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             || probe_retry.is_some_and(|when| Instant::now() >= when)
             || output_retry.is_some_and(|when| Instant::now() >= when)
         {
-            let probe = || drm::hotplug::probe(&drm_device, &last_connector_snapshot);
-            if let Ok((mut snapshot, mut unreadable)) = probe().or_else(|_| probe()) {
+            // A change notification already reflects the kernel probe. Keep
+            // explicit requests and recovery retries able to refresh stale modes.
+            let probe = |force| drm::hotplug::probe(&drm_device, &last_connector_snapshot, force);
+            if let Ok((mut snapshot, mut unreadable)) = probe(!hotplug).or_else(|_| probe(true)) {
                 if snapshot.iter().any(|s| s.connected && !s.has_edid()
                     && last_connector_snapshot.iter().any(|old| old.handle == s.handle && old.has_edid()))
                 {
-                    if let Ok(fresh) = probe() { (snapshot, unreadable) = fresh; }
+                    if let Ok(fresh) = probe(true) { (snapshot, unreadable) = fresh; }
                 }
                 verified = true;
                 uncertain = unreadable;
@@ -3919,7 +3923,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             h == next.connector_handle && drm::hotplug::same_timing(&mode, &next.mode)
                                 && rotation == next.rotation && features == safe
                         });
-                    output.activate(old, next, safe, || {
+                    output.activate(old, next, safe, blitter.as_ref(), || {
                         if preview {
                             draw_trial(next, 15);
                         }
@@ -4031,7 +4035,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = !pointer_present;
                     idle_hidden = false;
                     last_pointer_activity = Instant::now();
-                    hw_cursor = drm::HardwareCursor::new(&drm_device,display_config.crtc_handle);
+                    hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation);
                     if pointer_present {
                         let pos = display_config.cursor_position(mouse_x, mouse_y);
                         drm::HardwareCursor::position(&mut hw_cursor, pos, false);
@@ -5963,8 +5967,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 None => owner.and_then(|id| tab.panes.get(&id))
                     .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default(),
             };
-            let physical_shape = shape.for_cursor_plane(display_config.rotation);
-            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != physical_shape && !cursor.set_shape(physical_shape)) {
+            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
                 hw_cursor = None;
                 needs_redraw = true;
             }
@@ -5995,8 +5998,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             present_retry = None;
             needs_redraw = true;
         }
+        scanout.release_idle_video();
         if scanout.deadline().is_some() {
-            scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+            scanout.dispatch(&drm_device, &display_config, || {
+                #[cfg(all(target_os = "linux", feature = "seatd"))]
+                if let Some(seat) = &seat_session { return seat.borrow().is_active(); }
+                vt_switcher.as_ref().is_none_or(|vt| vt.is_focused())
+            });
             if scanout.deadline().is_none() {
                 needs_redraw |= scanout.recovering();
                 if !display_paused && scanout.normal_route()

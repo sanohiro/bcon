@@ -7,7 +7,6 @@ pub mod display;
 pub mod hdr;
 #[cfg(target_os = "linux")]
 pub mod hotplug;
-pub mod ioctl_helpers;
 pub mod output;
 pub mod profiles;
 pub mod scanout;

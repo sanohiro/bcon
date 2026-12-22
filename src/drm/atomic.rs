@@ -150,6 +150,17 @@ fn stale_color(props: &[(String, Prop, u64)]) -> Vec<Prop> {
         .collect()
 }
 
+// A VT return can use the legacy set_crtc path, even on an atomic device.
+pub(super) fn reset_output_color(device: &Device, config: &DisplayConfig) {
+    if device.set_client_capability(ClientCapability::Atomic, true).is_err() { return; }
+    if let Ok(props) = properties(device, config.crtc_handle) {
+        reset_color(device, config.crtc_handle.into(), &props);
+    }
+    if let Ok(props) = properties(device, config.connector_handle) {
+        reset_color(device, config.connector_handle.into(), &props);
+    }
+}
+
 fn reset_color(device: &Device, object: drm::control::RawResourceHandle, props: &[(String, Prop, u64)]) {
     let stale = stale_color(props);
     if stale.is_empty() { return; }
@@ -211,6 +222,7 @@ pub fn modeset(
     let resources = device.resource_handles()?;
     let mut req = AtomicModeReq::new();
     let mut primary = None;
+    let mut primary_properties = Vec::new();
     for id in device.plane_handles()? {
         let info = device.get_plane(id)?;
         let props = properties(device, id)?;
@@ -226,9 +238,12 @@ pub fn modeset(
             && resources
                 .filter_crtcs(info.possible_crtcs())
                 .contains(&crtc)
-            && (info.crtc() == Some(crtc) || (info.crtc().is_none() && primary.is_none()))
+            && info.formats().contains(&(gbm::Format::Xrgb8888 as u32))
+            && (info.crtc() == Some(crtc) || (primary.is_none() &&
+                info.crtc().is_none_or(|c| retiring.is_some_and(|r| r.crtc_handle == c))))
         {
             primary = Plane::new(&info, &props);
+            primary_properties = props;
         }
     }
     let plane = primary.ok_or_else(|| anyhow::anyhow!("No primary plane"))?;
@@ -292,9 +307,32 @@ pub fn modeset(
     let mode_result = set(crtc.into(), &props, "MODE_ID", blob);
     let result = (|| -> anyhow::Result<bool> {
         mode_result?;
-        let test = req.clone();
+        // Reset inherited color state even when safe mode skips plane discovery.
+        // Preserve a working display if the driver rejects the optional reset.
+        let mut neutral = req.clone();
+        let mut changed = false;
+        for (object, properties) in [(crtc.into(), &props), (next.connector_handle.into(), &conn)] {
+            for prop in stale_color(properties) {
+                neutral.add_raw_property(object, prop, 0);
+                changed = true;
+            }
+        }
+        for (name, default) in [("rotation", 1), ("alpha", 65535), ("pixel blend mode", 0)] {
+            if let Some((prop, value)) = lookup(&primary_properties, name) {
+                if value != default {
+                    neutral.add_raw_property(plane.id.into(), prop, default);
+                    changed = true;
+                }
+            }
+        }
+        let test = Flags::ALLOW_MODESET | Flags::TEST_ONLY;
         crate::latency::startup_mark("modeset_test_start");
-        device.atomic_commit(Flags::ALLOW_MODESET | Flags::TEST_ONLY, test)?;
+        if changed && device.atomic_commit(test, neutral.clone()).is_ok() {
+            req = neutral;
+        } else {
+            if changed { log::warn!("Driver rejected neutral color or plane properties"); }
+            device.atomic_commit(test, req.clone())?;
+        }
         crate::latency::startup_mark("modeset_commit_start");
         let commit = device.atomic_commit(Flags::ALLOW_MODESET, req);
         crate::latency::startup_mark("modeset_commit_return");
@@ -340,11 +378,10 @@ impl Atomic {
         let crtc = config.crtc_handle;
         let mut primary = None;
         let mut overlay = None;
+        let resources = device.resource_handles().ok()?;
         for handle in device.plane_handles().ok()? {
             let info = device.get_plane(handle).ok()?;
-            if !device
-                .resources()
-                .filter_crtcs(info.possible_crtcs())
+            if !resources.filter_crtcs(info.possible_crtcs())
                 .contains(&crtc)
                 || !info.formats().contains(&(gbm::Format::Xrgb8888 as u32))
             {
@@ -368,8 +405,6 @@ impl Atomic {
         let overlay = overlay.filter(|p| p.z.zip(primary.z).is_none_or(|(a, b)| a > b));
         let props = properties(device, crtc).ok()?;
         let connector = properties(device, config.connector_handle).ok()?;
-        reset_color(device, crtc.into(), &props);
-        reset_color(device, config.connector_handle.into(), &connector);
         let vrr = if lookup(&connector, "vrr_capable").is_some_and(|p| p.1 == 1) {
             lookup(&props, "VRR_ENABLED")
         } else {

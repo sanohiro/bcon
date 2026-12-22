@@ -131,14 +131,19 @@ impl SeatSession {
     /// Returns true if events were processed
     pub fn dispatch(&mut self) -> Result<bool> {
         self.drain_closes();
-        loop {
+        let mut processed = false;
+        // Drain queued logind messages before classifying a failed presentation.
+        // Bound each batch so continuous device activity cannot starve input.
+        for _ in 0..64 {
             match self.seat.dispatch(0) {
-                Ok(count) => return Ok(count > 0),
+                Ok(0) => break,
+                Ok(_) => processed = true,
                 Err(err) if err.0 == libc::EINTR => continue,
-                Err(err) if err.0 == libc::EAGAIN => return Ok(false),
+                Err(err) if err.0 == libc::EAGAIN => break,
                 Err(err) => return Err(err).context("Failed to dispatch seat events"),
             }
         }
+        Ok(processed)
     }
 
     /// Try to receive a session event (non-blocking)
@@ -149,6 +154,8 @@ impl SeatSession {
     /// Open a device (DRM or evdev)
     ///
     pub fn open_device<P: AsRef<Path>>(&mut self, path: P) -> Result<OwnedFd> {
+        // libseat converts the path to a UTF-8 CString internally.
+        anyhow::ensure!(path.as_ref().to_str().is_some_and(|s| !s.contains('\0')), "Invalid seat device path");
         let device = self
             .seat
             .open_device(&path)

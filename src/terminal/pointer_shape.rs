@@ -16,16 +16,6 @@ impl PointerShape {
         Self::Crosshair, Self::Text, Self::Pointer, Self::Wait, Self::Arrow, Self::EwResize, Self::NsResize,
     ];
 
-    /// The software overlay rotates with the framebuffer. KMS cursor
-    /// planes use physical axes even on portrait displays.
-    pub fn for_cursor_plane(self, rotation: u32) -> Self {
-        match (self, rotation) {
-            (Self::EwResize, 90 | 270) => Self::NsResize,
-            (Self::NsResize, 90 | 270) => Self::EwResize,
-            _ => self,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Crosshair => "crosshair",
@@ -87,13 +77,10 @@ impl PointerShape {
 }
 
 #[test]
-fn resize_cursor_axes_follow_the_physical_plane() {
+fn resize_cursor_names_and_bounds() {
     use PointerShape::{EwResize, NsResize};
     for shape in [EwResize, NsResize] {
         assert_eq!(PointerShape::parse(shape.name().as_bytes()), Some(shape));
-        assert_eq!(shape.for_cursor_plane(180), shape);
-        assert_ne!(shape.for_cursor_plane(90), shape);
-        assert_eq!(shape.for_cursor_plane(90).for_cursor_plane(270), shape);
     }
     assert_eq!(EwResize.bounds(0, 0), [-8, -4, 17, 9]);
     assert_eq!(NsResize.bounds(0, 0), [-4, -8, 9, 17]);

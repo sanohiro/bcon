@@ -111,6 +111,7 @@ pub struct HardwareCursor {
     crtc_id: u32,
     /// Hotspot offset (center of crosshair cursor)
     hotspot: i32,
+    rotation: u32,
 }
 
 use crate::terminal::pointer_shape::PointerShape;
@@ -119,7 +120,7 @@ impl HardwareCursor {
     /// Create a hardware cursor with a crosshair image.
     ///
     /// Returns `None` if the driver doesn't support hardware cursors.
-    pub fn new(device: &Device, crtc_handle: crtc::Handle) -> Option<Self> {
+    pub fn new(device: &Device, crtc_handle: crtc::Handle, rotation: u32) -> Option<Self> {
         // Query cursor size from driver (fallback to 64x64)
         let size = [drm::DriverCapability::CursorWidth, drm::DriverCapability::CursorHeight]
             .into_iter().map(|cap| device.get_driver_capability(cap).ok()
@@ -134,6 +135,7 @@ impl HardwareCursor {
             device_fd,
             crtc_id: crtc_handle.into(),
             hotspot: (size / 2) as i32,
+            rotation,
         };
         if !cursor.set_shape(cursor.shape) { return None; }
         info!("Hardware cursor enabled ({}x{}, hotspot={})", size, size, cursor.hotspot);
@@ -202,6 +204,10 @@ impl HardwareCursor {
             return None;
         }
 
+        let Ok(offset) = libc::off_t::try_from(map.offset) else {
+            destroy_dumb(fd, create.handle);
+            return None;
+        };
         // mmap the buffer
         let ptr = unsafe {
             libc::mmap(
@@ -210,7 +216,7 @@ impl HardwareCursor {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 fd,
-                map.offset as libc::off_t,
+                offset,
             )
         };
 
@@ -227,7 +233,7 @@ impl HardwareCursor {
         // mapping size checked above cover all rows, including padding.
         let pixels =
             unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
-        render_shape(pixels, size, stride, shape);
+        render_shape(pixels, size, stride, shape, self.rotation);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
@@ -339,10 +345,17 @@ fn destroy_dumb(fd: i32, handle: u32) {
 // Cursor rendering
 // ============================================================================
 
-fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape) {
+fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape, rotation: u32) {
     let size = size as i32;
     pixels.fill(0);
     shape.draw(|x, y, w, h, white| {
+        // Rotate inclusive pixel bounds around the hotspot, including the outline.
+        let (x, y, w, h) = match rotation {
+            90 => (1 - y - h, x, h, w),
+            180 => (1 - x - w, 1 - y - h, w, h),
+            270 => (y, 1 - x - w, h, w),
+            _ => (x, y, w, h),
+        };
         let x = size / 2 + x;
         let y = size / 2 + y;
         for row in y.max(0)..(y + h).min(size) {
@@ -358,8 +371,19 @@ fn cursor_respects_padded_scanlines() {
     for shape in PointerShape::ALL {
         let mut tight = [0; 64 * 64];
         let mut padded = [0; 72 * 64];
-        render_shape(&mut tight, 64, 64, shape);
-        render_shape(&mut padded, 64, 72, shape);
+        render_shape(&mut tight, 64, 64, shape, 0);
+        render_shape(&mut padded, 64, 72, shape, 0);
+        for rotation in [90, 180, 270] {
+            let mut rotated = [0; 72 * 64];
+            render_shape(&mut rotated, 64, 72, shape, rotation);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let (px, py) = super::display::logical_to_physical_cursor(
+                        x as f64, y as f64, 65, 65, rotation);
+                    assert_eq!(rotated[(py as usize % 64) * 72 + px as usize % 64], tight[y * 64 + x]);
+                }
+            }
+        }
         assert_eq!(padded[32 * 72 + 32], 0xffffffff);
         for (row, reference) in padded.chunks_exact(72).zip(tight.chunks_exact(64)) {
             assert_eq!(&row[..64], reference);
