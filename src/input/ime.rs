@@ -1121,7 +1121,18 @@ mod launcher_tests {
     }
 
     #[cfg(target_os = "linux")]
-    type FakeFcitx = (std::process::Child, String, tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<()>);
+    struct TestBus(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    type FakeFcitx = (TestBus, String, tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<()>);
 
     /// Serve the mock input method on a private bus until `stop` is sent.
     /// None without dbus-daemon, as in bare build containers.
@@ -1129,13 +1140,26 @@ mod launcher_tests {
     fn fake_fcitx() -> Result<Option<FakeFcitx>> {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
+        // Keep the session bus from activating the host's real fcitx5
+        // when the mock exits and a client attempts to reconnect.
+        let config = tempfile::NamedTempFile::new()?;
+        std::fs::write(config.path(), r#"<busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=/tmp</listen>
+            <policy context="default">
+                <allow own="*"/>
+                <allow send_destination="*"/>
+                <allow receive_sender="*"/>
+            </policy>
+        </busconfig>"#)?;
         let daemon = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
+            .arg("--config-file").arg(config.path())
+            .args(["--nofork", "--print-address"])
             .stdout(Stdio::piped()).spawn();
         if daemon.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) { return Ok(None); }
-        let mut daemon = daemon?;
+        let mut daemon = TestBus(daemon?);
         let mut address = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address)?;
+        std::io::BufReader::new(daemon.0.stdout.take().unwrap()).read_line(&mut address)?;
         let address = address.trim().to_owned();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, started) = mpsc::channel();
@@ -1161,7 +1185,7 @@ mod launcher_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn events_keep_the_order_sent_by_the_input_method() -> Result<()> {
-        let Some((mut daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
         let client = ImeClient::try_new(Endpoint { address, launching: false })?;
         let mut misordered = [0, 0];
         for round in 0..100 {
@@ -1191,8 +1215,6 @@ mod launcher_tests {
         drop(client);
         let _ = stop.send(());
         server.join().unwrap();
-        daemon.kill()?;
-        daemon.wait()?;
         assert_eq!(misordered, [0, 0], "misordered [preedit, unhandled key] out of 50 each");
         Ok(())
     }
@@ -1202,7 +1224,7 @@ mod launcher_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn idle_clients_disconnect_when_fcitx_exits() -> Result<()> {
-        let Some((mut daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
         let connect = || ImeClient::try_new(Endpoint { address: address.clone(), launching: false });
         let clients = [connect()?, connect()?];
         std::thread::sleep(Duration::from_millis(200));
@@ -1215,8 +1237,6 @@ mod launcher_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let gone = clients.each_ref().map(|c| c.disconnected());
-        daemon.kill()?;
-        daemon.wait()?;
         assert_eq!(gone, [true, true]);
         Ok(())
     }
