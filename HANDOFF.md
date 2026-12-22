@@ -32,8 +32,6 @@ Left as is:
 
 - Strikethrough and underlines are missing on box and Powerline cells.
 - Selection and search tints are opaque over images with z < 0.
-- U+FFFD for a truncated character before ESC ESC or ESC CAN depends on how
-  the read splits.
 - `terminal.ime_disabled_apps` is parsed but has no effect. CLAUDE.md still
   lists automatic IME disabling as a feature.
 - Safe mode does not clear display colors left by another compositor.
