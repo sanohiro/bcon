@@ -165,7 +165,8 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             assert!(partial == read_text(&atlas), "strided upload differs from full atlas");
             Ok((atlas, tr))
         };
-        let (gray, gray_renderer) = check_upload(LcdMode::Grayscale)?;
+        let (mut gray, mut gray_renderer) = check_upload(LcdMode::Grayscale)?;
+        check_tone(&gl, &mut gray, &mut gray_renderer, LcdMode::Grayscale);
         gray.destroy(&gl);
         gray_renderer.destroy(&gl);
         let (mut atlas, mut tr) = check_upload(LcdMode::LcdHorizontal)?;
@@ -643,50 +644,18 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         assert_ne!(strips[0], strips[1]);
         assert_eq!(strips[2][..8], strips[0][..8]);
         assert_eq!(strips[2][8..], strips[1][8..]);
-        // A thin horizontal stroke split across two rows can leave each
-        // texel at ~37% coverage (e.g. 警). Check actual sRGB output and
-        // keep the same transfer function across zoom levels.
-        let ramp = crate::font::lcd_atlas::GlyphInfo {
-            atlas: [8, 0, 512, 2], width: 256, height: 1, ..Default::default()
-        };
-        let mask: Vec<u8> = (0..=255).flat_map(|a| [a; 3]).collect();
-        let mut reference = None;
-        gl.disable(glow::DITHER);
-        for size in [16., 12., 14., 15., 20., 16.] {
-            atlas.resize(size);
-            atlas.upload_if_dirty(&gl);
-            atlas.bind(&gl, 0);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 256, 1, glow::RGB,
-                glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            tr.begin();
-            tr.push_glyph_scaled(&ramp, 0., 0., 256., 1., [0., 0., 0., 1.], [1.; 3], 0.75, &atlas);
-            tr.flush(&gl, &atlas, W, H);
-            let mut strip = [0; 256 * 4];
-            gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(&mut strip));
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
-            let levels: Vec<_> = strip.chunks_exact(4).map(|pixel| pixel[0]).collect();
-            assert_eq!((levels[0], levels[255]), (255, 0));
-            assert!(levels.windows(2).all(|pair| pair[0] >= pair[1]));
-            assert!((130..=175).contains(&levels[96]), "thin stroke at {size}px: {}", levels[96]);
-            assert_eq!(&levels, reference.get_or_insert_with(|| levels.clone()));
+        check_tone(&gl, &mut atlas, &mut tr, LcdMode::LcdHorizontal);
+        if let Some(dir) = std::env::var_os("BCON_TEST_TEXT_DIR") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir)?;
+            for (mode, name) in [(LcdMode::Grayscale, "r8"), (LcdMode::LcdHorizontal, "lcd")] {
+                for size in [12, 14, 16, 20] {
+                    capture_text(&gl, &dir.join(format!("{name}-{size}.png")), mode, Some(size))?;
+                }
+            }
         }
-        // Reuse a linked program, change tone, then restore it. The final
-        // frame must match the original ramp byte for byte.
-        for changed in [true, true, false] {
-            tr.set_gamma(if changed { 2.0 } else { crate::constants::LCD_DEFAULT_GAMMA });
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            tr.flush(&gl, &atlas, W, H);
-            let mut strip = [0; 256 * 4];
-            gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(&mut strip));
-            let levels = strip.chunks_exact(4).map(|p| p[0]);
-            assert_eq!(levels.eq(reference.as_ref().unwrap().iter().copied()), !changed);
-        }
-        gl.enable(glow::DITHER);
         if let Some(path) = std::env::var_os("BCON_TEST_TEXT_PNG") {
-            capture_text(&gl, std::path::Path::new(&path))?;
+            capture_text(&gl, std::path::Path::new(&path), LcdMode::LcdHorizontal, None)?;
         }
         tr.destroy(&gl);
         atlas.destroy(&gl);
@@ -745,31 +714,255 @@ fn check_streamed_rows(
     }
 }
 
+fn check_tone(
+    gl: &glow::Context,
+    atlas: &mut LcdGlyphAtlas,
+    tr: &mut crate::gpu::LcdTextRendererInstanced,
+    mode: LcdMode,
+) {
+    const W: u32 = 256;
+    const H: u32 = 4;
+    // SAFETY: the current pbuffer covers the viewport. The disposable atlas
+    // has room for the masks and all rows have four-byte aligned lengths.
+    unsafe {
+        // A thin horizontal stroke split across two rows can leave each
+        // texel at ~37% coverage (e.g. 警). Check actual sRGB output and
+        // keep the same transfer function across zoom levels.
+        let ramp = crate::font::lcd_atlas::GlyphInfo {
+            atlas: [8, 0, 512, 2],
+            width: 256,
+            height: 1,
+            ..Default::default()
+        };
+        let (format, channels) = match mode {
+            LcdMode::Grayscale => (glow::RED, 1),
+            LcdMode::LcdHorizontal => (glow::RGB, 3),
+            _ => unreachable!(),
+        };
+        let mask: Vec<u8> = (0..=255)
+            .flat_map(|a| std::iter::repeat_n(a, channels))
+            .collect();
+        gl.viewport(0, 0, W as i32, H as i32);
+        gl.clear_color(1., 1., 1., 1.);
+        let mut reference = None;
+        gl.disable(glow::DITHER);
+        for size in [16., 12., 14., 15., 20., 16.] {
+            atlas.resize(size);
+            atlas.upload_if_dirty(gl);
+            atlas.bind(gl, 0);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                4,
+                0,
+                256,
+                1,
+                format,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&mask),
+            );
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.begin();
+            tr.push_glyph_scaled(
+                &ramp,
+                0.,
+                0.,
+                256.,
+                1.,
+                [0., 0., 0., 1.],
+                [1.; 3],
+                0.75,
+                atlas,
+            );
+            tr.flush(gl, atlas, W, H);
+            let mut strip = [0; 256 * 4];
+            gl.read_pixels(
+                0,
+                H as i32 - 1,
+                256,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            let levels: Vec<_> = strip.chunks_exact(4).map(|pixel| pixel[0]).collect();
+            assert_eq!((levels[0], levels[255]), (255, 0));
+            assert!(levels.windows(2).all(|pair| pair[0] >= pair[1]));
+            assert!(
+                (130..=175).contains(&levels[96]),
+                "thin stroke at {size}px: {}",
+                levels[96]
+            );
+            assert_eq!(&levels, reference.get_or_insert_with(|| levels.clone()));
+        }
+        // Reuse a linked program, change tone, then restore it. The final
+        // frame must match the original ramp byte for byte.
+        for changed in [true, true, false] {
+            tr.set_gamma(if changed {
+                2.0
+            } else {
+                crate::constants::LCD_DEFAULT_GAMMA
+            });
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.flush(gl, atlas, W, H);
+            let mut strip = [0; 256 * 4];
+            gl.read_pixels(
+                0,
+                H as i32 - 1,
+                256,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut strip),
+            );
+            let levels = strip.chunks_exact(4).map(|p| p[0]);
+            assert_eq!(
+                levels.eq(reference.as_ref().unwrap().iter().copied()),
+                !changed
+            );
+        }
+        if mode == LcdMode::Grayscale {
+            let levels = reference.unwrap();
+            let error = levels
+                .iter()
+                .enumerate()
+                .map(|(i, &value)| {
+                    let c = (1.15 * (i as f64 / 255.).powf(1.15) - 0.075).clamp(0., 1.);
+                    let l = 1. - (c + c * (1. - c) * (2.4 - 1.65 * c));
+                    let srgb = if l <= 0.0031308 {
+                        12.92 * l
+                    } else {
+                        1.055 * l.powf(1. / 2.4) - 0.055
+                    };
+                    value.abs_diff((255. * srgb).round() as u8)
+                })
+                .max()
+                .unwrap();
+            eprintln!(
+                "R8 95={} 96={} 128={} max reference error={error}",
+                levels[95], levels[96], levels[128]
+            );
+            assert!(error <= 2);
+
+            // Zero borders isolate a single sample and a two-row stroke.
+            let mask = [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 95, 95, 95, 0, 0, 0, 0, 0, 95, 95, 95, 0, 0,
+                0, 0, 0, 0, 0, 0, 0,
+            ];
+            atlas.bind(gl, 0);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                4,
+                0,
+                8,
+                4,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&mask),
+            );
+            let glyph = crate::font::lcd_atlas::GlyphInfo {
+                atlas: [8, 0, 16, 8],
+                width: 8,
+                height: 4,
+                ..Default::default()
+            };
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            tr.begin();
+            tr.push_glyph_scaled(&glyph, 0., 0., 8., 4., [0., 0., 0., 1.], [1.; 3], 0., atlas);
+            tr.flush(gl, atlas, W, H);
+            let mut pixels = [0; 8 * 4 * 4];
+            gl.read_pixels(
+                0,
+                H as i32 - 4,
+                8,
+                4,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut pixels),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                let a = mask[(3 - i / 8) * 8 + i % 8];
+                assert_eq!(pixel[..3], [levels[a as usize]; 3]);
+            }
+        }
+        gl.enable(glow::DITHER);
+    }
+}
+
 // Save the actual GLES framebuffer at native resolution, outside timed frames.
-fn capture_text(gl: &glow::Context, path: &std::path::Path) -> anyhow::Result<()> {
-    use crate::font::{fontconfig::FontMatch, freetype::{FaceSource, FtFont}};
-    const W: u32 = 720;
-    const H: u32 = 360;
-    let mut tr = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::LcdHorizontal)?;
+fn capture_text(
+    gl: &glow::Context,
+    path: &std::path::Path,
+    mode: LcdMode,
+    review: Option<u32>,
+) -> anyhow::Result<()> {
+    use crate::font::{
+        fontconfig::FontMatch,
+        freetype::{FaceSource, FtFont},
+    };
+    let lines: &[&str] = if review.is_some() {
+        &[
+            "編集 警告 認識 機能 構築 漢字 読書 資料 繊細 ぬ め 目 日 量 鬱",
+            "東京駅の乗換案内を検索。設定を確認してから、次へ進みます。",
+            "let file_01 = (width + 1) / 2;   // 境界と余白を確認",
+            "Il1| 0O8B rn m w i @# {} [] () -> => !== === gypqj .,:; /",
+        ]
+    } else {
+        &["Rust 1Il|  abc 日本語の細い線 永国書警鬱 「東京」。"]
+    };
+    let sizes: &[u32] = if let Some(size) = review.as_ref() {
+        std::slice::from_ref(size)
+    } else {
+        &[12, 16, 20]
+    };
+    let w = if review.is_some() { 800 } else { 720 };
+    let h = (sizes.len() * lines.len() * 120) as u32;
+    let mut tr = crate::gpu::LcdTextRendererInstanced::new(gl, mode)?;
     // SAFETY: the current bench pbuffer covers this viewport and readback.
     unsafe {
-        gl.viewport(0, 0, W as i32, H as i32);
+        gl.viewport(0, 0, w as i32, h as i32);
         gl.clear_color(1., 1., 1., 1.);
         gl.clear(glow::COLOR_BUFFER_BIT);
     }
-    for (i, size) in [12, 16, 20].into_iter().enumerate() {
-        let load = |file: &str| FtFont::load(
-            FaceSource::File(FontMatch { path: file.into(), family: String::new(), index: 0 }),
-            size, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
-        );
+    for (i, size) in sizes.iter().copied().enumerate() {
+        let load = |file: &str| {
+            FtFont::load(
+                FaceSource::File(FontMatch {
+                    path: file.into(),
+                    family: String::new(),
+                    index: 0,
+                }),
+                size,
+                mode,
+                LcdFilterMode::Default,
+                None,
+                HintingMode::Light,
+            )
+        };
         let main = load("work/qemu/mono.ttf")?;
         let cjk = load("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")?;
         let mut atlas = LcdGlyphAtlas::new(
-            gl, main, size, None, Some(cjk), LcdMode::LcdHorizontal,
-            LcdFilterMode::Default, None, true, HintingMode::Light,
+            gl,
+            main,
+            size,
+            None,
+            Some(cjk),
+            mode,
+            LcdFilterMode::Default,
+            None,
+            true,
+            HintingMode::Light,
         )?;
-        let sample = "Rust 1Il|  abc 日本語の細い線 永国書警鬱 「東京」。";
-        for ch in sample.chars() {
+        eprintln!(
+            "{} {mode:?} {size}px cell={}x{}",
+            path.display(),
+            atlas.cell_width,
+            atlas.cell_height
+        );
+        for ch in lines.iter().flat_map(|line| line.chars()) {
             atlas.ensure_glyph(ch);
         }
         atlas.upload_if_dirty(gl);
@@ -779,31 +972,54 @@ fn capture_text(gl: &glow::Context, path: &std::path::Path) -> anyhow::Result<()
             ([0.12, 0.16, 0.24], [0.94, 0.96, 0.98], 0.75),
             ([1.; 3], [0.; 3], 0.),
             ([0.93, 0.95, 1.], [0.16, 0.18, 0.24], 0.),
-        ].into_iter().enumerate() {
-            let y = (i * 120 + row * 30) as f32;
-            tr.set_bg_color(bg[0], bg[1], bg[2]);
-            tr.push_rect(0., y, W as f32, 30., [bg[0], bg[1], bg[2], 1.], &atlas);
-            tr.push_rect(5., y + 7., 4., 16., [fg[0], fg[1], fg[2], 1.], &atlas);
-            let mut x = 16.;
-            for ch in sample.chars() {
-                tr.push_char_with_bg(ch, x, y + 21., [fg[0], fg[1], fg[2], 1.], bg, mix, &atlas);
-                x += atlas.cell_width * if ch.is_ascii() { 1. } else { 2. };
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, sample) in lines.iter().enumerate() {
+                let y = (((i * 4 + row) * lines.len() + j) * 30) as f32;
+                tr.set_bg_color(bg[0], bg[1], bg[2]);
+                tr.push_rect(0., y, w as f32, 30., [bg[0], bg[1], bg[2], 1.], &atlas);
+                tr.push_rect(5., y + 7., 4., 16., [fg[0], fg[1], fg[2], 1.], &atlas);
+                let mut x = 16.;
+                for ch in sample.chars() {
+                    tr.push_char_with_bg(
+                        ch,
+                        x,
+                        y + 21.,
+                        [fg[0], fg[1], fg[2], 1.],
+                        bg,
+                        mix,
+                        &atlas,
+                    );
+                    x += atlas.cell_width * if ch.is_ascii() { 1. } else { 2. };
+                }
+                assert!(x <= w as f32);
             }
         }
-        tr.flush(gl, &atlas, W, H);
+        tr.flush(gl, &atlas, w, h);
         atlas.destroy(gl);
     }
-    let mut pixels = vec![0; (W * H * 4) as usize];
+    let mut pixels = vec![0; (w * h * 4) as usize];
     // SAFETY: RGBA8 storage matches the viewport and pack alignment.
     unsafe {
-        gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(&mut pixels));
+        gl.read_pixels(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut pixels),
+        );
         assert_eq!(gl.get_error(), glow::NO_ERROR);
     }
     tr.destroy(gl);
-    let mut image = image::RgbaImage::from_raw(W, H, pixels).unwrap();
+    let mut image = image::RgbaImage::from_raw(w, h, pixels).unwrap();
     image::imageops::flip_vertical_in_place(&mut image);
-    image::DynamicImage::ImageRgba8(image).to_rgb8().save(path)?;
+    image::DynamicImage::ImageRgba8(image)
+        .to_rgb8()
+        .save(path)?;
     Ok(())
 }
 

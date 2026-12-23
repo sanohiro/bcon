@@ -1545,6 +1545,16 @@ BCON_EXPECT_RENDERER=virgl tests/automation/gpu-bench auto
 BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
 ```
 
+For visual review, install Noto Sans CJK and prepare the pinned
+`work/qemu/mono.ttf` with the QEMU runner. Set `BCON_TEST_TEXT_DIR` to a
+fresh directory when running the benchmark. It writes `r8-{12,14,16,20}.png`
+and `lcd-{12,14,16,20}.png` after timing. The four bands use white, pale
+gray, black and navy backgrounds. These are regular, unshaped glyphs with
+Light hinting and the Default LCD filter. The fixed LCD suppression values
+are 0.75 on light and 0 on dark backgrounds. Compare with a guest capture
+for shaping, styles and per-cell suppression. `BCON_TEST_TEXT_PNG` still
+writes the original three-size horizontal LCD sample to a single file.
+
 For another driver, use `tests/automation/gpu-bench auto` and check the
 printed GL renderer. Set `BCON_EXPECT_RENDERER` to require a substring.
 The WSL launcher preloads the D3D12 libraries for driver cleanup at exit.
