@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
 - The color emoji font is no longer copied into memory, and shader compiler data is released after startup. Together this saves about 18 MB with Mesa and Noto Color Emoji.

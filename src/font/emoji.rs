@@ -1316,9 +1316,9 @@ pub struct EmojiAtlas {
     /// OpenGL texture
     texture: Option<glow::Texture>,
     texture_rows: u32,
-    /// Codepoint -> glyph info map
-    glyphs: HashMap<u16, EmojiGlyphInfo>,
-    sequences: HashMap<smol_str::SmolStr, Option<u16>>,
+    /// Glyph IDs are local to one face. Loader indices stay stable across resizes.
+    glyphs: HashMap<(usize, u16), EmojiGlyphInfo>,
+    sequences: HashMap<smol_str::SmolStr, Option<(usize, u16)>>,
     full: bool,
     damage: super::AtlasDamage,
     /// Texture width
@@ -1333,9 +1333,11 @@ pub struct EmojiAtlas {
     cursor_y: u32,
     /// Shelf packing: max height of current row
     row_height: u32,
-    /// Emoji loader
-    loader: Option<EmojiLoader>,
+    /// Faces are opened in order, only as needed.
+    loaders: Vec<EmojiLoader>,
     candidates: Vec<(String, u32)>,
+    next_candidate: usize,
+    searched_system: bool,
     /// GPU re-upload flag
     dirty: bool,
 }
@@ -1361,7 +1363,8 @@ impl EmojiAtlas {
         for path in emoji_font_paths {
             if !path.is_empty() && Path::new(path).is_file() {
                 let index = emoji_font.filter(|(name, _)| *name == path).map_or(0, |(_, index)| index);
-                candidates.push((path.to_owned(), index));
+                let key = (path.to_owned(), index);
+                if !candidates.contains(&key) { candidates.push(key); }
             }
         }
 
@@ -1378,60 +1381,97 @@ impl EmojiAtlas {
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
-            loader: None,
+            loaders: Vec::new(),
             candidates,
+            next_candidate: 0,
+            searched_system: false,
             dirty: false,
         }
     }
 
-    // Drain all candidates on first use, including after a failed load.
-    fn load_if_needed(&mut self, cell_height: u32) {
-        if self.candidates.is_empty() { return; }
-        self.loader = self.candidates.drain(..)
-            .find_map(|(path, index)| EmojiLoader::load(&path, index, cell_height));
-        if self.loader.is_none() {
-            warn!("EmojiAtlas: no usable emoji font found");
+    fn face(&mut self, index: usize, height: u32) -> Option<&EmojiLoader> {
+        while index >= self.loaders.len() {
+            // Defer extra fontconfig queries until the configured and standard
+            // paths have all missed. Retain attempted paths, including failures.
+            if self.next_candidate == self.candidates.len() && !self.searched_system {
+                self.searched_system = true;
+                if let Ok(finder) = super::fontconfig::FontFinder::new() {
+                    for font in finder.emoji_fonts() {
+                        let key = (font.path.to_string_lossy().into_owned(), font.index);
+                        if !self.candidates.contains(&key) { self.candidates.push(key); }
+                    }
+                }
+            }
+            let (path, face) = self.candidates.get(self.next_candidate)?;
+            self.next_candidate += 1;
+            if let Some(loader) = EmojiLoader::load(path, *face, height) {
+                self.loaders.push(loader);
+            }
         }
+        self.loaders.get(index)
     }
 
-    /// Get emoji glyph info for a character (rasterize and add to atlas if not present)
-    pub fn ensure_glyph(&mut self, c: char, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        self.load_if_needed(cell_height);
-        let id = self.loader.as_ref()?.codepoint_to_glyph_id(c as u32)?;
-        self.ensure_id(id, cell_height)
+    fn lookup(
+        &mut self,
+        height: u32,
+        find: impl Fn(&EmojiLoader) -> Option<u16>,
+    ) -> Option<((usize, u16), EmojiGlyphInfo)> {
+        for face in 0.. {
+            let loader = self.face(face, height)?;
+            let Some(id) = find(loader).filter(|&id| id != 0) else { continue };
+            let key = (face, id);
+            if let Some(info) = self.ensure_id(key, height) { return Some((key, info)); }
+            // A full atlas is transient. Do not switch fonts or cache a miss.
+            if self.full { return None; }
+        }
+        None
     }
 
-    pub fn ensure_grapheme(&mut self, _gl: &glow::Context, grapheme: &str, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        let mut chars = grapheme.chars();
+    pub fn ensure_glyph(&mut self, c: char, height: u32) -> Option<EmojiGlyphInfo> {
+        self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32)).map(|(_, info)| info)
+    }
+
+    pub fn ensure_grapheme(&mut self, text: &str, height: u32) -> Option<EmojiGlyphInfo> {
+        let mut chars = text.chars();
         let first = chars.next()?;
-        if chars.next().is_none() { return self.ensure_glyph(first, cell_height); }
-        self.load_if_needed(cell_height);
-        let id = if let Some(id) = self.sequences.get(grapheme) {
-            *id
-        } else {
-            let loader = self.loader.as_ref()?;
-            let id = loader.shape_grapheme(grapheme).or_else(|| {
-                grapheme.chars().filter(|c| is_emoji(*c)).find_map(|c| loader.codepoint_to_glyph_id(c as u32))
-            });
+        if chars.next().is_none() { return self.ensure_glyph(first, height); }
+        if let Some(&key) = self.sequences.get(text) {
+            return self.ensure_id(key?, height);
+        }
+
+        // Prefer a complete sequence in any face over its first component.
+        let mut result = self.lookup(height, |loader| loader.shape_grapheme(text));
+        if result.is_none() && !self.full {
+            for c in text.chars().filter(|&c| is_emoji(c)) {
+                result = self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32));
+                if result.is_some() || self.full { break; }
+            }
+        }
+        if !self.full {
             if self.sequences.len() >= 4096 { self.sequences.clear(); }
-            self.sequences.insert(grapheme.into(), id);
-            id
-        }?;
-        self.ensure_id(id, cell_height)
+            self.sequences.insert(text.into(), result.map(|(key, _)| key));
+        }
+        result.map(|(_, info)| info)
     }
 
-    fn ensure_id(&mut self, id: u16, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        if let Some(info) = self.glyphs.get(&id) { return Some(*info); }
+    fn ensure_id(&mut self, key: (usize, u16), cell_height: u32) -> Option<EmojiGlyphInfo> {
+        if let Some(info) = self.glyphs.get(&key) { return Some(*info); }
         if self.full { return None; }
-        let loader = self.loader.as_ref()?;
+        let (face, id) = key;
+        let loader = self.loaders.get(face)?;
         let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height as f32 * 2.0))?;
-        self.add_glyph(id, glyph, cell_height)
+        self.store(key, glyph, cell_height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_glyph(&mut self, id: u16, glyph: EmojiGlyph, height: u32) -> Option<EmojiGlyphInfo> {
+        self.store((0, id), glyph, height)
     }
 
     /// Add glyph to atlas (high-quality pre-scaling + 2x supersampling)
-    pub(crate) fn add_glyph(
+    fn store(
         &mut self,
-        id: u16,
+        id: (usize, u16),
         glyph: EmojiGlyph,
         cell_height: u32,
     ) -> Option<EmojiGlyphInfo> {
@@ -1531,13 +1571,7 @@ impl EmojiAtlas {
 
     /// Whether emoji is available
     pub fn is_available(&self) -> bool {
-        self.loader.is_some() || !self.candidates.is_empty()
-    }
-
-    /// Get emoji glyph info
-    #[allow(dead_code)]
-    pub fn get_glyph(&self, c: char) -> Option<&EmojiGlyphInfo> {
-        self.glyphs.get(&self.loader.as_ref()?.codepoint_to_glyph_id(c as u32)?)
+        !self.loaders.is_empty() || self.next_candidate < self.candidates.len()
     }
 
     /// Upload texture to GPU
@@ -1642,14 +1676,14 @@ impl EmojiAtlas {
 
     /// Clear cache on font size change
     pub fn resize(&mut self, new_cell_height: u32) {
-        if let Some(loader) = &mut self.loader {
+        self.sequences.clear();
+        for loader in &mut self.loaders {
             if new_cell_height != 0 && new_cell_height != loader.target_size {
                 loader.target_size = new_cell_height;
                 if let Some((cblc, cbdt)) = loader.bitmap_tables {
                     let data = Rc::clone(&loader.data);
                     loader.glyphs.clear();
                     loader.parse_cblc_cbdt(&data, cblc, cbdt);
-                    self.sequences.clear();
                 }
             }
         }
@@ -1701,6 +1735,55 @@ mod tests {
     }
 
     #[test]
+    fn identical_glyph_ids_in_different_faces_use_distinct_slots() {
+        let mut atlas = EmojiAtlas::new(None);
+        let pixel = |r, b| EmojiGlyph { width: 1, height: 1, data: vec![r, 0, b, 255] };
+        let red = atlas.store((0, 8), pixel(255, 0), 8).unwrap();
+        let blue = atlas.store((1, 8), pixel(0, 255), 8).unwrap();
+        assert_ne!(red.uv_x, blue.uv_x);
+        for (face, slot, rgb) in [(0, red, [255, 0, 0]), (1, blue, [0, 0, 255])] {
+            let hit = atlas.ensure_id((face, 8), 8).unwrap();
+            assert_eq!(hit.uv_x, slot.uv_x);
+            let offset = (hit.uv_x * atlas.width as f32) as usize * 4;
+            assert_eq!(atlas.data[offset..offset + 3], rgb);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BCON_CBDT_FONT pointing to NotoColorEmoji.ttf"]
+    fn complete_emoji_precedes_component_fallback() {
+        let path = std::env::var("BCON_CBDT_FONT").unwrap();
+        for missing in [true, false] {
+            let mut primary = EmojiLoader::load(&path, 0, 20).unwrap();
+            let id = primary.shape_grapheme("👩‍💻").unwrap();
+            if missing {
+                // Keep the component glyphs but remove the ligature bitmap.
+                primary.glyphs.remove(&id);
+            }
+            let mut atlas = EmojiAtlas::new(None);
+            atlas.loaders.push(primary);
+            atlas.candidates = vec![(path.clone(), 0)];
+            atlas.searched_system = true;
+            atlas.ensure_grapheme("🇯🇵", 20).unwrap();
+            assert_eq!(atlas.loaders.len(), 1);
+            for _ in 0..3 {
+                atlas.ensure_grapheme("👩‍💻", 20).unwrap();
+                assert_eq!(atlas.sequences["👩‍💻"], Some((usize::from(missing), id)));
+            }
+            assert_eq!(atlas.loaders.len(), 1 + usize::from(missing));
+            assert_eq!(atlas.glyphs.len(), 2);
+            atlas.full = true;
+            assert!(atlas.ensure_grapheme("👩🏽‍💻", 20).is_none());
+            assert!(!atlas.sequences.contains_key("👩🏽‍💻"));
+            assert!(atlas.recycle_if_full());
+            atlas.ensure_grapheme("👩🏽‍💻", 20).unwrap();
+            atlas.resize(16);
+            assert!(atlas.sequences.is_empty());
+            assert!(atlas.loaders.iter().all(|loader| loader.target_size == 16));
+        }
+    }
+
+    #[test]
     #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
     fn colrv1_emoji_and_sequences() {
         let loader = EmojiLoader::load(std::env::var("BCON_COLRV1_FONT").unwrap(), 0, 20).unwrap();
@@ -1715,7 +1798,7 @@ mod tests {
         }
 
         let mut atlas = EmojiAtlas::new(None);
-        atlas.loader = Some(loader);
+        atlas.loaders = vec![loader];
         let first = atlas.ensure_glyph('😀', 20).unwrap();
         for _ in 0..100 {
             let hit = atlas.ensure_glyph('😀', 20).unwrap();

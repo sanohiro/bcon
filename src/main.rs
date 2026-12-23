@@ -7647,25 +7647,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let emoji_size = cell_h.min(cell_span_w);
                         let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                         let emoji_y = y + (cell_h - emoji_size) / 2.0;
-                        if let Some(info) = emoji_atlas.ensure_grapheme(gl, grapheme, cell_h as u32)
+                        if let Some(info) = emoji_atlas.ensure_grapheme(grapheme, cell_h as u32)
                         {
                             emoji_renderer.push_emoji(
                                 emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                 info.uv_w, info.uv_h,
                             );
                             emoji_drawn = true;
-                        } else if let Some(first_emoji) =
-                            grapheme.chars().find(|c| font::emoji::is_emoji(*c))
-                        {
-                            // Retry with first emoji if entire ZWJ sequence not found
-                            if let Some(info) = emoji_atlas.ensure_glyph(first_emoji, cell_h as u32)
-                            {
-                                emoji_renderer.push_emoji(
-                                    emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
-                                    info.uv_w, info.uv_h,
-                                );
-                                emoji_drawn = true;
-                            }
                         }
                     }
                     if !emoji_drawn { 'glyph: {
@@ -8137,7 +8125,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !emoji || text.contains('\u{fe0e}') || !atlas.is_available() {
                 return false;
             }
-            let Some(info) = atlas.ensure_grapheme(gl, text, cell_h as u32) else {
+            let Some(info) = atlas.ensure_grapheme(text, cell_h as u32) else {
                 return false;
             };
             let size = cell_h.min(span);
@@ -9122,9 +9110,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let emoji_info = (preedit_caret.is_none() && !hidden
                                 && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32)
-                                .or_else(|| cell.grapheme.chars().find(|c| font::emoji::is_emoji(*c))
-                                    .and_then(|ch| emoji_atlas.ensure_glyph(ch, cell_h as u32))))
+                            .then(|| emoji_atlas.ensure_grapheme(&cell.grapheme, cell_h as u32))
                             .flatten();
                             if let Some(info) = emoji_info {
                                 // Color emoji keep their colors on top of the block.

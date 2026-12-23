@@ -120,7 +120,7 @@ impl FontFinder {
     }
 
     /// Search for color emoji font
-    pub fn find_emoji(&self) -> Option<FontMatch> {
+    pub fn emoji_fonts(&self) -> impl Iterator<Item = FontMatch> + '_ {
         let candidates = [
             "Noto Color Emoji",
             "Apple Color Emoji",
@@ -128,14 +128,14 @@ impl FontFinder {
             "EmojiOne",
         ];
 
-        for name in candidates {
-            if let Some(m) = self.find_font(name) {
-                return Some(m);
-            }
-        }
+        candidates.into_iter().filter_map(|name| self.find_font(name))
+    }
 
-        warn!("Color emoji font not found");
-        None
+    pub fn find_emoji(&self) -> Option<FontMatch> {
+        self.emoji_fonts().next().or_else(|| {
+            warn!("Color emoji font not found");
+            None
+        })
     }
 
     /// Search for Nerd Font (symbol/icon font)

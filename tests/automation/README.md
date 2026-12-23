@@ -99,6 +99,12 @@ For the isolated COLRv1 test, point `BCON_COLRV1_FONT` at Noto-COLRv1.ttf and
 run `cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored`.
 CI tests a pinned font. Fedora exercises the distribution font.
 
+For the fallback test, set `BCON_CBDT_FONT` to a full NotoColorEmoji.ttf
+and run `cargo test --locked --bin bcon complete_emoji_precedes_component_fallback -- --ignored`.
+The test removes the 👩‍💻 bitmap from the primary strike index in memory,
+keeps the individual components and opens a second copy on demand.
+It also checks the complete primary, cache reuse, atlas exhaustion and resize.
+
 ## Arch Linux and AUR
 
 Run `tests/automation/qemu/test arch` on an x86_64 host with the QEMU

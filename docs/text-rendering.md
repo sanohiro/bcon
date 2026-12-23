@@ -22,6 +22,33 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Color emoji fallback (2026-12-23)
+
+Try the specified face first. Look for a complete color glyph in the
+remaining candidates before falling back to individual components.
+The first miss beyond the standard paths triggers a fontconfig search.
+Retain the results, including failed loads. Key the atlas by face and
+glyph ID and invalidate sequence choices when changing strike size.
+
+For the visual test, remove only the woman + ZWJ + laptop ligature
+from the GSUB table of Noto Color Emoji. Set that file as the preferred
+font in the guest and leave the complete Noto installation in place.
+Compare `👩‍💻x 👩x 💻x 👩🏽‍💻x 👨‍💻x 🇯🇵x 1️⃣x` on white and black.
+The old fallback lost the laptop. Putting two tiny images side by side
+made the laptop look like a blue dash at 12px. Using the complete glyph
+from the second font matched the full-font control pixel for pixel at
+12, 16 and 20px, including cursor, edit and restored frames.
+
+In two release ABBA rounds on the host, the first missing ligature took
+0.49 ms median including opening the fallback, up from 0.22 ms for just
+the first component. With full Noto the same glyph took 0.24 ms in both
+versions. Ten cached samples occupied ten slots and used one face with
+full Noto. Repeated lookups averaged 35–37 ns across those samples.
+The KVM mixed-edit p95 ranges overlapped (2.31–2.71 ms before and
+2.33–2.70 ms after). The first mixed edit took 9.39–9.91 ms before
+and 10.01–10.73 ms after. These timings include llvmpipe rendering.
+The edit, mixed-style and scroll captures matched across all four runs.
+
 ## White backgrounds and decorations (2026-12-23)
 
 Use `BCON_TEST_TEXT_DIR` with the [GPU benchmark](../tests/automation/README.md#offscreen-gpu-timing)
