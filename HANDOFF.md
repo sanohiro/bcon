@@ -4,9 +4,11 @@
 
 ## Text rendering experiments ready for delegation
 
-The [plan](docs/text-plan.ja.md) and [paste-ready requests](docs/text-plan/requests.ja.md)
-are complete. No rendering change or candidate has been adopted. If assigned,
-start with T00 on the current checkout, then L01 for the grayscale fixture.
+When asked to advance the text rendering plan (「テキスト描画の計画を進めて」),
+follow [automatic progression](docs/text-plan.ja.md#自動進行) and resume from
+[the progress log](docs/text-plan/progress.ja.md). Start at T00 if new.
+Continue across experiments without waiting for per-ID requests. The
+[single-task prompts](docs/text-plan/requests.ja.md) apply only if requested.
 The implementing model must open real output images and judge visual appeal
 and readability using the [review procedure](docs/text-plan/review.ja.md).
 
