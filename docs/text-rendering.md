@@ -22,6 +22,47 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Shaping and color probes (2026-12-23)
+
+The synthetic one-to-many substitution exposed a lost base glyph. Keep
+that prototype separate until tested on real affected fonts. Styled
+JetBrains Mono arrows joined, but the separate components of `!==` were
+easier to distinguish at 12 px. In Monaspace Neon the preferred arrow
+and equality variants differed. Leave feature selection unchanged.
+Cascadia Code returned to identical pixels at weight 400 after weight
+500 with fresh atlases. Neither a global weight change nor a one-pixel
+CJK baseline adjustment consistently improved both backgrounds.
+HarfRust and rustybuzz agreed on glyph positions and clusters across
+60 samples, including 14 with missing glyphs. This comparison provides
+no reason to change the production dependency.
+
+| Stage | Representation in the tested path |
+|---|---|
+| Grayscale glyph atlas | R8 coverage |
+| Text and UI colors | Encoded RGB values in the shader output |
+| Emoji atlas | Premultiplied color, sRGB texture decoded on sampling |
+| Emoji fragment output | Encoded RGB, linear alpha |
+| Terminal framebuffer and presentation | RGBA8 with encoded values, blit to ARGB8888 |
+
+In llvmpipe, changing only the framebuffer to SRGB8_ALPHA8 moved a
+half-alpha white disc on black from 128 to 188, but also changed an
+opaque gray from 128 to 187. Keep RGBA8 until all shader outputs and
+presentation agree. Dual-source blending reduced LCD fringes over
+stripes when the supplied background was wrong. Physical RGB order,
+transparency and video still need testing. For 4× enlargement, rerasterizing
+at 64 px preserved the strokes of 鬱 better than scaling a 16 px raster.
+
+## Atlas pressure (2026-12-23)
+
+Fill each 2048-square atlas with distinct CJK or emoji entries. At test
+sizes 16, 24 and 48, the 4 MiB text atlas admitted 9974, 5357 and 1610
+entries. The 16 MiB color atlas admitted 3600, 1681 and 400. These are
+fixture sizes, independent of the terminal's configured font size. After
+overflow, recycling restored all four ideographs and four emoji. Run
+`recycled_atlases_match_a_fresh_frame` with the ignored GPU tests to
+exercise two rebuilds on smaller textures. This does not cover a single
+visible frame whose working set exceeds the atlas capacity.
+
 ## Color emoji fallback (2026-12-23)
 
 Try the specified face first. Look for a complete color glyph in the
