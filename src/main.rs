@@ -418,6 +418,14 @@ fn draw_block_text(
         };
         let style = cell_font_style(cell.attrs);
         // The text pass draws these without a font glyph.
+        if (constants::SEXTANT_START..=constants::SEXTANT_END).contains(&(cell.ch() as u32)) {
+            if col == cursor {
+                drawing::geometry::sextant(cell.ch() as u32, width, atlas.cell_height, |dx, dy, w, h| {
+                    renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+                });
+            }
+            continue;
+        }
         if col == cursor && ('─'..='╿').contains(&cell.ch())
             && draw_box_drawing(cell.ch(), x, y, cell_w, atlas.cell_height, fg, bg, atlas, renderer)
         {
@@ -7135,6 +7143,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let eighth_w = cell_pixel_w / 8.0;
 
                         match cp {
+                            constants::SEXTANT_START..=constants::SEXTANT_END => {
+                                drawing::geometry::sextant(cp, cell_pixel_w, cell_h, |dx, dy, w, h| {
+                                    text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
+                                });
+                            }
                             // === Block elements: U+2580-U+259F ===
 
                             // Upper/Lower eighth blocks (vertical divisions)

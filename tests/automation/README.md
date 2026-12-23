@@ -1609,7 +1609,10 @@ GALLIUM_DRIVER=llvmpipe cargo test --locked --bin bcon powerline_outline_instanc
 
 The guest captures the common sample, changes the font size in 2px steps,
 and checks the first light box against a cut line and shifted row. It compares
-restored rows with the original frame. Inspect the cursor and selection PNGs
+restored rows with the original frame. With Python 3.10 or later, the Unicode
+names supply an independent reference for all 64 sextant masks on both
+backgrounds. The test also checks the block cursor, restoration, overline,
+strikethrough and hidden text. Inspect the cursor and selection PNGs
 separately. The GPU test counts submitted instances for a two-row fixture.
 
 For shaping, use the same regular TTF at face index zero on both sides.

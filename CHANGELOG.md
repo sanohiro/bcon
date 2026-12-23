@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sextant block characters (U+1FB00 through U+1FB3B) render directly on the cell grid, including under a block cursor, even when the font lacks them.
+
 ### Changed
 
 - When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.

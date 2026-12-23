@@ -132,6 +132,31 @@ pub fn distance_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32)
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Emit at most one rectangle per row. Shared rounded boundaries keep adjacent
+/// parts complementary even when the cell is narrower than two pixels.
+pub fn sextant(cp: u32, width: f32, height: f32, mut rect: impl FnMut(f32, f32, f32, f32)) {
+    use crate::constants::{SEXTANT_END, SEXTANT_START};
+    debug_assert!((SEXTANT_START..=SEXTANT_END).contains(&cp));
+    // Row-major masks omit space, left half (21), right half (42) and full block.
+    let index = cp - SEXTANT_START;
+    let mask = index + 1 + u32::from(index >= 20) + u32::from(index >= 40);
+    let split = (width / 2.).round();
+    let mut top = 0.;
+    for row in 0..3 {
+        let bottom = (height * (row + 1) as f32 / 3.).round();
+        let (left, right) = match (mask >> (2 * row)) & 3 {
+            1 => (0., split),
+            2 => (split, width),
+            3 => (0., width),
+            _ => (0., 0.),
+        };
+        if top < bottom && left < right {
+            rect(left, top, right - left, bottom - top);
+        }
+        top = bottom;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +179,34 @@ mod tests {
 
         // Point at segment start
         assert!((distance_to_segment(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sextant_masks_cover_exactly_the_selected_pixels() {
+        use crate::constants::{SEXTANT_END, SEXTANT_START};
+        let masks = (1..63).filter(|&bits| bits != 0b010101 && bits != 0b101010);
+        for (cp, bits) in (SEXTANT_START..=SEXTANT_END).zip(masks) {
+            for (w, h) in [(1usize, 1usize), (2, 3), (7, 16), (10, 20), (12, 25)] {
+                let mut pixels = vec![false; w * h];
+                sextant(cp, w as f32, h as f32, |x, y, width, height| {
+                    assert!(width > 0. && height > 0.);
+                    assert!(x >= 0. && y >= 0. && x + width <= w as f32 && y + height <= h as f32);
+                    for j in y as usize..(y + height) as usize {
+                        for i in x as usize..(x + width) as usize {
+                            assert!(!std::mem::replace(&mut pixels[j * w + i], true));
+                        }
+                    }
+                });
+                for (i, &filled) in pixels.iter().enumerate() {
+                    let col = usize::from(i % w >= w.div_ceil(2));
+                    let row = (6 * (i / w) + 3) / (2 * h);
+                    assert_eq!(
+                        filled,
+                        bits & (1 << (2 * row + col)) != 0,
+                        "U+{cp:X} at {i}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -22,6 +22,17 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Sextant blocks (2026-12-23)
+
+Draw U+1FB00 through U+1FB3B as two columns and three rows, skipping
+the four masks already represented by space, left half, right half and
+full block. Round shared edges once and emit at most three rectangles.
+Use the same geometry under the block cursor and exclude these characters
+from ligature runs. The old path showed missing-glyph boxes on the guest.
+At 12, 16 and 20 px, all 64 masks matched the independent Unicode name
+reference on both backgrounds in `tests/automation/qemu/text_review.py`.
+Diagonal wedges and private-use progress bars remain separate trials.
+
 ## Shaping and color probes (2026-12-23)
 
 The synthetic one-to-many substitution exposed a lost base glyph. Keep

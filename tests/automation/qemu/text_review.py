@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import time
+import unicodedata
 
 from run import machine
 
@@ -64,6 +65,41 @@ def check_decorations(image):
             raise AssertionError("Hidden cells painted decorations")
 
 
+def sextant_lines():
+    chars = {0: " ", 21: "▌", 42: "▐", 63: "█"}
+    for cp in range(0x1fb00, 0x1fb3c):
+        parts = unicodedata.name(chr(cp)).split("-")[1]
+        chars[sum(1 << (int(i) - 1) for i in parts)] = chr(cp)
+    lines = ["".join(chars[i] for i in range(n, n + 16)) + " X" for n in range(0, 64, 16)]
+    steps = "".join(chars[i] for i in (1, 3, 7, 15, 31, 63, 62, 60, 56, 48, 32, 0) * 3)
+    return lines + [steps, "▁▂▃▄▅▆▇█ ▌▐ ▚▞"]
+
+
+def check_sextants(image, cursor, w, h):
+    pixels = image.convert("L").load()
+    block = cursor.convert("L").load()
+    # Mask 9 has the top left and middle right bits set.
+    ink, paper = block[8 + 9*w, 8], block[8 + 10*w - 1, 8]
+    if ink == paper or (ink, paper) == (0, 255):
+        raise AssertionError("Missing block cursor or sextant")
+    for mask in range(64):
+        x, y = 8 + mask % 16 * w, 8 + mask // 16 * h
+        for j in range(h):
+            row = (j >= (h + 1) // 3) + (j >= (2*h + 1) // 3)
+            for i in range(w):
+                filled = mask & (1 << (2*row + (i >= (w + 1) // 2)))
+                expected = 0 if filled else 255
+                if (pixels[x+i, y+j] != expected or pixels[x+i, y+j+6*h] != 255 - expected
+                        or (mask == 9 and block[x+i, y+j] != (ink if filled else paper))):
+                    raise AssertionError(f"Wrong sextant {mask} at {i},{j} in {w}x{h}")
+    for offset, height in [(0, 1), (h // 2, 1), (h, h)]:
+        y = 8 + 12*h + offset
+        strip = image.convert("L").crop((8, y, 8 + 16*w, y + height))
+        expected = 255 if offset == h else 0
+        if strip.getextrema() != (expected, expected):
+            raise AssertionError(f"Sextant decoration at y={y}")
+
+
 def capture(guest, output):
     # Write only to the worker's PTY in this disposable guest.
     tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
@@ -101,8 +137,17 @@ def capture(guest, output):
             guest.keys(keys)
             time.sleep(.5)
         label = f"symbols-{size}"
+        w, h = {12: (7, 16), 16: (10, 20), 20: (12, 25)}[size]
+        lines = sextant_lines()
+        samples = rows(lines, [light, dark]) + rows(lines[:1], ["9;53;" + light, "8;9;53;" + light])
+        six = show(f"sextants-{size}", clear + "\r\n".join(samples))
+        cursor = show(f"sextants-{size}-cursor", "\033[1;10H\033[2 q\033[?25h")
+        restored = show(f"sextants-{size}-restore", "\033[?25l")
+        if restored.tobytes() != six.tobytes():
+            raise AssertionError("Sextant did not restore after hiding cursor")
+        check_sextants(six, cursor, w, h)
         original = show(label, clear + "\r\n".join(shapes))
-        check_box(original, *{12: (7, 16), 16: (10, 20), 20: (12, 25)}[size])
+        check_box(original, w, h)
         for i in (0, 1, 3):
             home = f"\033[{i+1};1H"
             edited = show(f"{label}-edit-{i}", home + "\033[2K edited")
