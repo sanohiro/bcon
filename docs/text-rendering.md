@@ -22,6 +22,42 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## White backgrounds and decorations (2026-12-23)
+
+Use `BCON_TEST_TEXT_DIR` with the [GPU benchmark](../tests/automation/README.md#offscreen-gpu-timing)
+for matching R8 and horizontal LCD sheets. The default R8 output on
+llvmpipe was 151, 149 and 106 for masks 95, 96 and 128 on white. Reducing
+the compensation to 85% produced 163, 162 and 125. The thin horizontal
+strokes of 警 looked weaker at small sizes. Reducing compensation near
+dense strokes or only in the midtones showed no clear advantage at native
+size. Enabling FreeType outline darkening also made dense characters heavier
+on black. Keep the existing defaults. These were framebuffer comparisons,
+without a physical subpixel panel.
+
+The generated shapes bypassed the normal strike pass. Block and Powerline
+backgrounds also covered an earlier overline. Both now reach the strike
+pass and paint their overlines after their backgrounds. Single, double,
+curly and colored underlines used a separate pass and matched the baseline.
+The [VT fixture](../tests/automation/README.md#text-and-separator-review)
+checks strike and overline continuity, inverse and hidden text, and edit
+restoration at 16px. At 20px a separate comparison found the same two
+one-level differences on a curly underline in both builds after restoring
+an unrelated row.
+
+KVM with llvmpipe at 1024×768, release `rows --mixed-styles`, two runs per
+version in baseline, candidate, candidate, baseline order. Values are the
+ranges of the two runs. All three workloads produced identical final PNGs.
+
+| Operation | Baseline median / p95 (ms) | Candidate median / p95 (ms) |
+|---|---|---|
+| Single edit | 1.93–1.95 / 4.76–4.83 | 1.90–1.96 / 3.86–4.26 |
+| Mixed styles | 1.80–1.94 / 2.30–2.75 | 1.865–1.89 / 2.36–2.57 |
+| Scroll one row | 3.74–3.755 / 4.31–4.45 | 3.655–3.725 / 4.18–4.19 |
+
+First mixed edits took 9.25–10.03 ms and 8.89–9.09 ms respectively.
+After scrolling, process RSS was 127072–128908 KiB and 127228–127456 KiB.
+The comparison checks for regressions and does not establish a speedup.
+
 ## Review procedure
 
 Run the release GPU benchmark with BCON_TEST_TEXT_PNG pointing to a PNG

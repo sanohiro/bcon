@@ -47,6 +47,23 @@ def check_box(image, w, h):
         raise AssertionError("Missed broken box")
 
 
+def check_decorations(image):
+    # The 16px fixture starts each run after a six-column SGR label.
+    # Include the spaces between samples so a glyph cannot fake a full line.
+    pixels = image.convert("L")
+    for first, ink in [(0, 0), (12, 255)]:
+        for row, offset in [(0, 10), (4, 0), (5, 10), (6, 0), (11, 0), (11, 10)]:
+            y = 8 + (first + row) * 20 + offset
+            expected = 255 - ink if row in (5, 6) else ink
+            strip = pixels.crop((68, y, 248, y + 1))
+            if strip.getextrema() != (expected, expected):
+                raise AssertionError(f"Interrupted decoration at y={y}")
+        y = 8 + (first + 7) * 20
+        background = 255 - ink
+        if pixels.crop((68, y, 248, y + 40)).getextrema() != (background, background):
+            raise AssertionError("Hidden cells painted decorations")
+
+
 def capture(guest, output):
     # Write only to the worker's PTY in this disposable guest.
     tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
@@ -66,6 +83,18 @@ def capture(guest, output):
     text += ["\033[107;30mfn main() {\033[K", "    let width = cols / 2;  \033[90m// 桁数を確認\033[K",
              '\033[30m    println!("警告 {width}");\033[K', "}\033[K", "\033[7m  src/main.rs   編集中   16:4 \033[K\033[m"]
     show("text", clear + "\r\n".join(text))
+    sample = "A│╭═▒\ue0b0\ue0b1B  A│╭═▒\ue0b0\ue0b1B"
+    styles = ["9", "4", "4:2", "4:3", "53", "7;9", "7;53", "8;9", "8;53",
+              "4;58;2;250;70;30", "0", "9;53"]
+    lines = [f"{code:4}  \033[{code}m{sample}" for code in styles]
+    decorated = rows(lines, [light, dark])
+    original = show("decorations", clear + "\r\n".join(decorated))
+    check_decorations(original)
+    edited = show("decorations-edit", "\033[H\033[2Kchanged")
+    restored = show("decorations-restore", "\033[H" + decorated[0])
+    if edited.tobytes() == original.tobytes() or restored.tobytes() != original.tobytes():
+        raise AssertionError("Strikethrough did not change and restore")
+
     shapes = rows(SHAPES, [light, dark, "38;2;245;250;255;48;2;27;68;107"])
     for size, keys in [(16, ""), (12, "ctrl+minus " * 2), (20, "ctrl+equal " * 4)]:
         if keys:

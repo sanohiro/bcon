@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Strikethrough now continues across generated box lines, block elements and Powerline separators. Overlines remain visible over block and Powerline backgrounds.
+
 #### Stability
 
 - Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.

@@ -7036,8 +7036,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue;
                 }
 
-                // Overline rendering (CSI 53 m) — skip if HIDDEN
-                if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
+                // Transition cells paint a background in the glyph pass.
+                // Defer their overlines until after that background.
+                let overline = cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE);
+                if overline && !is_transition_char(cell.ch()) {
                     let fg = dim(cell, col, foreground_at(cell, col));
                     text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
                 }
@@ -7080,7 +7082,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue;
                 }
 
-                if !grapheme.is_empty() && grapheme != " " && !in_ligature_continuation {
+                'cell_ink: {
+                    if grapheme.is_empty() || grapheme == " " || in_ligature_continuation {
+                        break 'cell_ink;
+                    }
                     // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
                     let fg = dim(cell, col, foreground_at(cell, col));
 
@@ -7100,7 +7105,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             &glyph_atlas, &mut text_renderer,
                         )
                     {
-                        continue;
+                        break 'cell_ink;
                     }
 
                     // Half-block and Powerline characters: draw as pixel-perfect rectangles
@@ -7622,7 +7627,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 );
                             }
                         }
-                        continue;
+                        if overline {
+                            text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
+                        }
+                        break 'cell_ink;
                     }
 
                     // Emoji check (use cached IS_EMOJI flag from Cell)
