@@ -1476,3 +1476,68 @@ fn powerline_outline_instances() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn recycled_atlases_match_a_fresh_frame() {
+    use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
+    use crate::font::lcd_atlas::GlyphKey;
+
+    with_gl(|gl| {
+        let mut atlas = test_atlas(gl, 16);
+        let mut emoji = EmojiAtlas::new(None);
+        // Keep the text texture stride. Emoji UVs require a square packing limit.
+        atlas.atlas_height = 64;
+        emoji.width = 128;
+        emoji.height = 128;
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        let mut icons = crate::gpu::EmojiRenderer::new(gl).unwrap();
+        let solid = |color: [u8; 4]| EmojiGlyph {
+            width: 32, height: 32, data: color.repeat(32 * 32),
+        };
+        let mut frame = |atlas: &mut LcdGlyphAtlas, emoji: &mut EmojiAtlas| {
+            unsafe {
+                gl.clear_color(0., 0., 0., 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            text.begin();
+            for ch in "AδéZ".chars() {
+                atlas.ensure_glyph(ch);
+                assert!(atlas.get_glyph(ch).is_some());
+            }
+            text.push_text_with_bg("AδéZ", 8., 24., [1.; 4], [0.; 3], atlas);
+            atlas.upload_if_dirty(gl);
+            text.flush(gl, atlas, 256, 256);
+            icons.begin();
+            for (i, color) in [[255, 0, 0, 255], [0, 255, 0, 255]].into_iter().enumerate() {
+                let g = emoji.add_glyph(i as u16, solid(color), 16).unwrap();
+                icons.push_emoji(8. + 20. * i as f32, 32., 16., 16., g.uv_x, g.uv_y, g.uv_w, g.uv_h);
+            }
+            emoji.upload_if_dirty(gl);
+            icons.flush(gl, emoji, 256, 256);
+            read(gl)
+        };
+        let expected = frame(&mut atlas, &mut emoji);
+        assert!(expected[..32 * 256 * 4].chunks_exact(4).any(|p| p[0] > 128));
+        for (x, channel) in [(16, 0), (36, 1)] {
+            assert_eq!(expected[(40 * 256 + x) * 4 + channel], 255);
+        }
+        for _ in 0..2 {
+            for glyph_id in 1..2000 {
+                atlas.ensure_glyph_id(GlyphKey { font_idx: 0, glyph_id });
+                if atlas.is_full() { break; }
+            }
+            for id in 2..32 {
+                if emoji.add_glyph(id, solid([0, 0, 255, 255]), 16).is_none() { break; }
+            }
+            atlas.upload_if_dirty(gl);
+            emoji.upload_if_dirty(gl);
+            assert!(atlas.recycle_if_full());
+            assert!(emoji.recycle_if_full());
+            assert!(atlas.get_glyph('δ').is_none());
+            assert!(frame(&mut atlas, &mut emoji) == expected);
+            assert!(!atlas.recycle_if_full());
+            assert!(!emoji.recycle_if_full());
+        }
+    });
+}
