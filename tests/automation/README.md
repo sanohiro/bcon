@@ -1612,6 +1612,25 @@ and checks the first light box against a cut line and shifted row. It compares
 restored rows with the original frame. Inspect the cursor and selection PNGs
 separately. The GPU test counts submitted instances for a two-row fixture.
 
+For shaping, use the same regular TTF at face index zero on both sides.
+The host prints the raw clusters, IDs, advances and offsets in font units,
+inclusive horizontal ink bounds in pixels at 16px, and the resulting grid
+slots. Set `BCON_FONT_INDEX` for a different face in the host report only.
+
+```sh
+export BCON_FONT="$(fc-match -f '%{file}' 'JetBrains Mono')"
+cargo test --locked --bin bcon report_shaping_positions -- --ignored --nocapture
+cargo test --locked --bin bcon ligature_boundaries_match_individual_glyph_pixels -- --ignored --nocapture
+python3 tests/automation/qemu/shaping_review.py work/text-trials/shaping-01 "$BCON_FONT"
+```
+
+Check the family returned by fontconfig before interpreting the output.
+The guest records the file hash, shows normal, bold and italic rows, moves
+the cursor over arrows and combining marks, checks restoration, then selects
+part of an operator and searches for `=`. The host shapes the marks directly
+to expose offsets. The normal terminal handles multi-scalar cells in its
+separate cluster renderer, so their empty row slots are expected.
+
 For review over SSH, build a self-contained HTML file from an explicit list
 of matching PNGs. Use a new directory containing only material for review.
 The page includes the full-resolution images, so it also works offline.

@@ -514,3 +514,60 @@ fn ligature_boundaries_match_individual_glyph_pixels() {
         assert_eq!(pixels(shaper.shape_line(&grid, 0)), normal);
     }
 }
+
+/// Compare the font's native positions with the fixed-grid renderer's slots.
+/// Glyph substitution and metrics vary across font versions.
+#[test]
+#[ignore = "requires BCON_FONT pointing to a local font"]
+fn report_shaping_positions() {
+    use super::fontconfig::FontData;
+    use super::freetype::{FaceSource, FtFont, HintingMode, LcdFilterMode, LcdMode};
+    let path = std::env::var("BCON_FONT").unwrap();
+    let bytes = std::rc::Rc::new(std::fs::read(&path).unwrap());
+    let index = std::env::var("BCON_FONT_INDEX").map_or(0, |s| s.parse().unwrap());
+    let font = FtFont::load(
+        FaceSource::Memory(FontData { bytes: bytes.clone(), index }),
+        16, LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light,
+    ).unwrap();
+    let mut shaper = TextShaper::new(&bytes, index).unwrap();
+    eprintln!("font={path} index={index} units/em={}", shaper.face_main.units_per_em());
+    for text in ["->", "=>", "===", "!==", "ffi", "x\u{301}X", "x\u{323}X"] {
+        let mut grid = Grid::new(unicode_width::UnicodeWidthStr::width(text), 1);
+        let mut column = 0;
+        for c in text.chars() {
+            grid.put_char(c);
+            column += unicode_width::UnicodeWidthChar::width(c).unwrap() as u32;
+            shaper.buffer.add(c, column - 1);
+        }
+        let raw = shaper.shape_segment();
+        eprintln!("input={text:?}");
+        for (info, pos) in raw.glyph_infos().iter().zip(raw.glyph_positions()) {
+            let glyph = font.rasterize_glyph_id(info.glyph_id).unwrap();
+            let mut ink = None;
+            if glyph.width != 0 {
+                for (i, &coverage) in glyph.bitmap.iter().enumerate() {
+                    if coverage == 0 { continue; }
+                    let x = glyph.bearing_x + (i % glyph.width as usize) as i32;
+                    let (lo, hi) = ink.unwrap_or((x, x));
+                    ink = Some((lo.min(x), hi.max(x)));
+                }
+            }
+            eprintln!("cluster={} gid={} advance=({}, {}) offset=({}, {}) ink_px={ink:?}",
+                info.cluster, info.glyph_id, pos.x_advance, pos.y_advance, pos.x_offset, pos.y_offset);
+        }
+        let slots = shaper.shape_line(&grid, 0).to_vec();
+        eprintln!("grid={slots:?}");
+        assert_eq!(slots.len(), column as usize);
+        assert_eq!(shaper.shape_line(&grid, 0), slots);
+        // Multi-scalar cells take a separate rendering path.
+        if text.is_ascii() && raw.glyph_infos().iter().all(|g| g.glyph_id != 0) {
+            for info in raw.glyph_infos() {
+                let count = raw.glyph_infos().iter().filter(|g| g.cluster == info.cluster).count();
+                if count == 1 {
+                    assert_eq!(slots[info.cluster as usize].unwrap().glyph_id as u32, info.glyph_id);
+                }
+            }
+        }
+        shaper.buffer = raw.clear();
+    }
+}
