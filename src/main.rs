@@ -317,6 +317,12 @@ fn is_transition_char(ch: char) -> bool {
     constants::is_transition_char(ch as u32)
 }
 
+// Pass 1 must paint the background when Pass 2 skips the foreground.
+fn ink_visible(attrs: terminal::grid::CellAttrs, blink_visible: bool) -> bool {
+    use terminal::grid::CellAttrs;
+    !attrs.contains(CellAttrs::HIDDEN) && (blink_visible || !attrs.contains(CellAttrs::BLINK))
+}
+
 fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontStyle {
     use font::lcd_atlas::FontStyle;
     use terminal::grid::CellAttrs;
@@ -402,9 +408,8 @@ fn draw_block_text(
     for col in first..end {
         let cell = grid.cell(row, col);
         if col < skip || cell.width == 0 || cell.ch() == ' '
-            || cell.attrs.contains(CellAttrs::HIDDEN)
+            || !ink_visible(cell.attrs, blink_visible)
             || (col != cursor && cell.attrs.contains(CellAttrs::IS_EMOJI))
-            || (!blink_visible && cell.attrs.contains(CellAttrs::BLINK))
         {
             continue;
         }
@@ -434,7 +439,7 @@ fn draw_block_text(
             continue;
         }
         if col == cursor && ('─'..='╿').contains(&cell.ch())
-            && draw_box_drawing(cell.ch(), x, y, cell_w, atlas.cell_height, fg, bg, atlas, renderer)
+            && draw_box_drawing(cell.ch(), x, y, width, atlas.cell_height, fg, bg, atlas, renderer)
         {
             continue;
         }
@@ -561,7 +566,7 @@ fn draw_box_drawing(
         return true;
     }
 
-    drawing::box_lines::draw(ch, cell_w, cell_h, t, |dx, dy, w, h| {
+    drawing::box_lines::draw(ch, cell_w, cell_h, atlas.cell_width, t, |dx, dy, w, h| {
         tr.push_rect(x + dx, y + dy, w, h, fg, atlas);
     })
 }
@@ -6663,7 +6668,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // would show through, causing visual artifacts (vertical lines)
                 let first_ch = cell.grapheme.chars().next().unwrap_or(' ');
                 let is_transition = is_transition_char(first_ch)
-                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                    && ink_visible(cell.attrs, text_blink_visible);
 
                 // For transition characters: flush current run and skip this cell
                 // The background will be handled specially in Pass 2
@@ -6973,7 +6978,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // SGR 8 leaves only the background, including under a
                 // selection or search tint. Do not paint a glyph mask.
-                if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
+                if !ink_visible(cell.attrs, text_blink_visible) {
                     continue;
                 }
 
@@ -6989,10 +6994,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // Check INVERSE for decorations
                 let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
-
-                if cell.attrs.contains(terminal::grid::CellAttrs::BLINK) && !text_blink_visible {
-                    continue;
-                }
 
                 // Transition cells paint a background in the glyph pass.
                 // Defer their overlines until after that background.
@@ -7059,7 +7060,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Use the final cell background for antialiased corners.
                     if ('─'..='╿').contains(&first_char)
                         && draw_box_drawing(
-                            first_char, x, y, cell_w, cell_h, fg, bg,
+                            first_char, x, y, cell_pixel_w, cell_h, fg, bg,
                             &glyph_atlas, &mut text_renderer,
                         )
                     {
@@ -8891,8 +8892,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
                             // Hidden text stays hidden under the cursor too.
-                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
-                                || (!text_blink_visible && cell.attrs.contains(terminal::grid::CellAttrs::BLINK));
+                            let hidden = !ink_visible(cell.attrs, text_blink_visible);
                             let emoji_info = (preedit_caret.is_none() && !hidden
                                 && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())

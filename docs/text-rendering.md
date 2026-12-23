@@ -36,7 +36,9 @@ includes ranges, first-use timing and memory.
 ## Straight box lines (2026-12-23)
 
 Use the same integer stroke positions for all 109 straight box characters
-in the text and cursor passes. The font previously changed the weight or
+in the text and cursor passes. Use the requested OSC 66 width for stroke
+length and the regular cell width for the gap between double strokes.
+The font previously changed the weight or
 position of an arm at a join. The four arms specify light, heavy, double
 or absent. For a double corner, join the inner and outer rails separately.
 At a mixed corner, extend the single stroke to the far rail. At a through
@@ -117,7 +119,9 @@ visible frame whose working set exceeds the atlas capacity.
 
 Try the specified face first. Look for a complete color glyph in the
 remaining candidates before falling back to individual components.
-The first miss beyond the standard paths triggers a fontconfig search.
+After the standard paths, try known families and then color faces in
+fontconfig's emoji preference order. Keep faces with overlapping character
+sets because they may supply different ligatures.
 Retain the results, including failed loads. Key the atlas by face and
 glyph ID and invalidate sequence choices when changing strike size.
 

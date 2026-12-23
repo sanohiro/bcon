@@ -105,6 +105,29 @@ The test removes the 👩‍💻 bitmap from the primary strike index in memory,
 keeps the individual components and opens a second copy on demand.
 It also checks the complete primary, cache reuse, atlas exhaustion and resize.
 
+To check fallback beyond the built-in family list, give the test process an
+isolated fontconfig configuration. Use the same absolute `BCON_CBDT_FONT`
+path as above. The scan rule changes the family reported by fontconfig
+without modifying the font file.
+
+```sh
+fixture=$(mktemp -d)
+mkdir "$fixture/fonts" "$fixture/cache"
+ln -s "$BCON_CBDT_FONT" "$fixture/fonts/fixture.ttf"
+cat >"$fixture/fonts.conf" <<EOF
+<fontconfig>
+  <dir>$fixture/fonts</dir>
+  <cachedir>$fixture/cache</cachedir>
+  <match target="scan">
+    <edit name="family" mode="assign_replace"><string>Fixture Color</string></edit>
+    <edit name="fullname" mode="assign_replace"><string>Fixture Color</string></edit>
+  </match>
+</fontconfig>
+EOF
+FONTCONFIG_FILE="$fixture/fonts.conf" cargo test --locked --bin bcon \
+    emoji_fallback_discovers_an_unlisted_family -- --ignored
+```
+
 ## Arch Linux and AUR
 
 Run `tests/automation/qemu/test arch` on an x86_64 host with the QEMU
@@ -1616,7 +1639,9 @@ at each size. It also checks the block cursor, restoration, overline,
 strikethrough and hidden text. Inspect the cursor and selection PNGs
 separately. For the 109 straight box characters the test decodes Unicode
 names, checks stroke counts and edge profiles, and verifies cursor damage
-and restoration at a mixed corner. The GPU test counts submitted instances
+and restoration at a mixed corner. It also checks two-cell OSC 66 strokes,
+including under the cursor, and samples both blink phases to verify the
+sextant background. The GPU test counts submitted instances
 for a two-row fixture.
 
 For shaping, use the same regular TTF at face index zero on both sides.

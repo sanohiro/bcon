@@ -172,6 +172,46 @@ def check_line_edges(image, w, h):
                 raise AssertionError(f"{ch} {direction} {style} at {w}x{h}: {edge}")
 
 
+def check_wide_lines(image, cursor, w, h):
+    # A double-width glyph must have the same profile as its single-width neighbors.
+    for row, strokes in enumerate((1, 2, 1)):
+        y = 8 + row*h
+        reference = [image.getpixel((8+w, y+j)) for j in range(h)]
+        ink = [rgb == (255, 255, 255) for rgb in reference]
+        if sum(on and (i == 0 or not ink[i-1]) for i, on in enumerate(ink)) != strokes:
+            raise AssertionError(f"Missing reference stroke in row {row}")
+        for x in range(8+w, 8+5*w):
+            if any(image.getpixel((x, y+j)) != rgb for j, rgb in enumerate(reference)):
+                raise AssertionError(f"Broken OSC 66 line in row {row} at x={x}")
+    left, right = 8+2*w, 8+4*w
+    if ImageChops.difference(image, cursor).getbbox() != (left, 8, right, 8+h):
+        raise AssertionError("Wrong cursor width on OSC 66 line")
+    for y in range(8, 8+h):
+        expected = cursor.getpixel((left, y))
+        if any(cursor.getpixel((x, y)) != expected for x in range(left, right)):
+            raise AssertionError("Interrupted wide stroke under cursor")
+    if len(set(cursor.crop((left, 8, right, 8+h)).tobytes())) < 2:
+        raise AssertionError("Missing stroke under cursor")
+
+
+def check_blink(guest, show, clear):
+    # Observe both phases instead of assuming a specific blink start time.
+    data = clear + "\033[38;2;255;255;255;48;2;0;90;200;5mA🬀🬁🬂B\033[m"
+    frame = show("blink", data)
+    phases = set()
+    for i in range(16):
+        band = frame.crop((8, 8, 58, 28)).convert("RGB")
+        visible = band.crop((0, 0, 10, 20)).getextrema()[0][1] > 0
+        phases.add(visible)
+        if not visible and band.getextrema() != ((0, 0), (90, 90), (200, 200)):
+            raise AssertionError("Blink removed a sextant background")
+        if len(phases) == 2:
+            return
+        time.sleep(.12)
+        frame = guest.frame(f"blink-{i}")
+    raise AssertionError("Did not see both blink phases")
+
+
 def capture(guest, output):
     # Write only to the worker's PTY in this disposable guest.
     tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
@@ -203,6 +243,7 @@ def capture(guest, output):
     if edited.tobytes() == original.tobytes() or restored.tobytes() != original.tobytes():
         raise AssertionError("Strikethrough did not change and restore")
 
+    check_blink(guest, show, clear)
     shapes = rows(SHAPES, [light, dark, "38;2;245;250;255;48;2;27;68;107"])
     for size, keys in [(16, ""), (12, "ctrl+minus " * 2), (20, "ctrl+equal " * 4)]:
         if keys:
@@ -210,6 +251,10 @@ def capture(guest, output):
             time.sleep(.5)
         label = f"symbols-{size}"
         w, h = {12: (7, 16), 16: (10, 20), 20: (12, 25)}[size]
+        wide = [f"X{ch}\033]66;w=2;{ch}\a{ch}X" for ch in "━═─"]
+        image = show(f"wide-{size}", clear + "\r\n".join(rows(wide, [dark])))
+        cursor = show(f"wide-{size}-cursor", "\033[1;3H\033[2 q\033[?25h")
+        check_wide_lines(image, cursor, w, h)
         strips = rows(["▁▂▃▄▅▆▇█▏▎▍▌▋▊▉▀▐▔▕ X"], [light, dark])
         bars = show(f"strips-{size}", clear + "\r\n".join(strips))
         cursor = show(f"strips-{size}-cursor", "\033[1;19H\033[2 q\033[?25h")

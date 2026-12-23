@@ -1784,6 +1784,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the isolated Fixture Color fontconfig setup in tests/automation/README.md"]
+    fn emoji_fallback_discovers_an_unlisted_family() {
+        let finder = crate::font::fontconfig::FontFinder::new().unwrap();
+        let font = finder.find_emoji().expect("no color font found");
+        assert_eq!(font.family, "Fixture Color");
+        let mut primary = EmojiLoader::load(&font.path, font.index, 20).unwrap();
+        let id = primary.shape_grapheme("👩‍💻").unwrap();
+        primary.glyphs.remove(&id);
+        let mut atlas = EmojiAtlas::new(None);
+        atlas.candidates.clear();
+        atlas.loaders.push(primary);
+        atlas.ensure_grapheme("🇯🇵", 20).unwrap();
+        assert!(!atlas.searched_system);
+        atlas.ensure_grapheme("👩‍💻", 20).unwrap();
+        assert!(atlas.searched_system);
+        assert_eq!(atlas.sequences["👩‍💻"], Some((1, id)));
+        assert_eq!(atlas.loaders.len(), 2);
+    }
+
+    #[test]
     #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
     fn colrv1_emoji_and_sequences() {
         let loader = EmojiLoader::load(std::env::var("BCON_COLRV1_FONT").unwrap(), 0, 20).unwrap();

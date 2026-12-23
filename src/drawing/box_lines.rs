@@ -124,13 +124,15 @@ pub fn draw(
     ch: char,
     w: f32,
     h: f32,
+    cell_width: f32,
     light: f32,
     mut rect: impl FnMut(f32, f32, f32, f32),
 ) -> bool {
     let Some([left, right, up, down]) = arms(ch) else {
         return false;
     };
-    let span = if w >= 10. { 4. } else { 3. };
+    // OSC 66 can widen one glyph. Match the rail spacing of its neighbors.
+    let span = if cell_width >= 10. { 4. } else { 3. };
     if w.min(h) < span {
         return false;
     }
@@ -206,17 +208,41 @@ mod tests {
     use super::*;
 
     fn pixels(ch: char, w: usize, h: usize, t: usize) -> Vec<bool> {
+        sized_pixels(ch, w, h, w, t)
+    }
+
+    fn sized_pixels(ch: char, w: usize, h: usize, cell: usize, t: usize) -> Vec<bool> {
         let mut grid = vec![false; w * h];
-        assert!(draw(ch, w as f32, h as f32, t as f32, |x, y, dx, dy| {
-            assert!(x >= 0. && y >= 0. && dx > 0. && dy > 0.);
-            assert!(x + dx <= w as f32 && y + dy <= h as f32);
-            for j in y as usize..(y + dy) as usize {
-                for i in x as usize..(x + dx) as usize {
-                    grid[j * w + i] = true;
+        assert!(draw(
+            ch,
+            w as f32,
+            h as f32,
+            cell as f32,
+            t as f32,
+            |x, y, dx, dy| {
+                assert!(x >= 0. && y >= 0. && dx > 0. && dy > 0.);
+                assert!(x + dx <= w as f32 && y + dy <= h as f32);
+                for j in y as usize..(y + dy) as usize {
+                    for i in x as usize..(x + dx) as usize {
+                        grid[j * w + i] = true;
+                    }
                 }
             }
-        }));
+        ));
         grid
+    }
+
+    #[test]
+    fn wide_lines_match_their_single_cell_neighbors() {
+        for (w, h) in [(7, 16), (10, 20)] {
+            for ch in ['─', '━', '═'] {
+                let reference = pixels(ch, w, h, 1);
+                let wide = sized_pixels(ch, 2 * w, h, w, 1);
+                for (row, single) in wide.chunks_exact(2 * w).zip(reference.chunks_exact(w)) {
+                    assert_eq!(row, single.repeat(2), "{ch} at {w}x{h}");
+                }
+            }
+        }
     }
 
     #[test]
