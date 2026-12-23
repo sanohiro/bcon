@@ -1605,3 +1605,20 @@ The guest captures the common sample, changes the font size in 2px steps,
 and checks the first light box against a cut line and shifted row. It compares
 restored rows with the original frame. Inspect the cursor and selection PNGs
 separately. The GPU test counts submitted instances for a two-row fixture.
+
+For review over SSH, build a self-contained HTML file from an explicit list
+of matching PNGs. Use a new directory containing only material for review.
+The page includes the full-resolution images, so it also works offline.
+
+```sh
+site=$(mktemp -d "$PWD/work/text-trials/site-XXXXXX")
+python3 tests/automation/text_review_page.py work/before work/after \
+    "$site/index.html" text.png symbols-16.png
+python3 -m http.server 8765 --bind 127.0.0.1 --directory "$site"
+```
+
+From your local machine, run `ssh -N -L 8765:127.0.0.1:8765 user@host`
+with your SSH destination and open [the comparison](http://127.0.0.1:8765/).
+Use the arrow keys to switch images at the same position. The viewer labels
+the two inputs. For a blind comparison, randomize their order and keep the
+key outside the served directory.
