@@ -418,6 +418,13 @@ fn draw_block_text(
         };
         let style = cell_font_style(cell.attrs);
         // The text pass draws these without a font glyph.
+        if matches!(cell.ch() as u32, 0x2580..=0x2590 | 0x2594..=0x2595) {
+            if col == cursor {
+                let (dx, dy, w, h) = drawing::geometry::block_strip(cell.ch() as u32, width, atlas.cell_height);
+                renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+            }
+            continue;
+        }
         if (constants::SEXTANT_START..=constants::SEXTANT_END).contains(&(cell.ch() as u32)) {
             if col == cursor {
                 drawing::geometry::sextant(cell.ch() as u32, width, atlas.cell_height, |dx, dy, w, h| {
@@ -7138,173 +7145,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
 
                         // For transition characters: use programmatic draw or glyph fallback
-                        // Block elements helper - fractional heights and widths
-                        let eighth_h = cell_h / 8.0;
-                        let eighth_w = cell_pixel_w / 8.0;
-
                         match cp {
                             constants::SEXTANT_START..=constants::SEXTANT_END => {
                                 drawing::geometry::sextant(cp, cell_pixel_w, cell_h, |dx, dy, w, h| {
                                     text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
                                 });
                             }
-                            // === Block elements: U+2580-U+259F ===
-
-                            // Upper/Lower eighth blocks (vertical divisions)
-                            0x2580 => {
-                                // ▀ Upper half block (4/8 from top)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    (4.0 * eighth_h).ceil(),
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2581 => {
-                                // ▁ Lower one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2582 => {
-                                // ▂ Lower one quarter block (2/8)
-                                let h = (2.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2583 => {
-                                // ▃ Lower three eighths block
-                                let h = (3.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2584 => {
-                                // ▄ Lower half block (4/8)
-                                let h = cell_h - (4.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2585 => {
-                                // ▅ Lower five eighths block
-                                let h = (5.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2586 => {
-                                // ▆ Lower three quarters block (6/8)
-                                let h = (6.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2587 => {
-                                // ▇ Lower seven eighths block
-                                let h = (7.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2588 => {
-                                // █ Full block (8/8)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Left/Right eighth blocks (horizontal divisions)
-                            0x2589 => {
-                                // ▉ Left seven eighths block
-                                let w = (7.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258A => {
-                                // ▊ Left three quarters block (6/8)
-                                let w = (6.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258B => {
-                                // ▋ Left five eighths block
-                                let w = (5.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258C => {
-                                // ▌ Left half block (4/8)
-                                let w = (4.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258D => {
-                                // ▍ Left three eighths block
-                                let w = (3.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258E => {
-                                // ▎ Left one quarter block (2/8)
-                                let w = (2.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258F => {
-                                // ▏ Left one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x2590 => {
-                                // ▐ Right half block (4/8 from right)
-                                let w = (4.0 * eighth_w).floor();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
+                            0x2580..=0x2590 | 0x2594..=0x2595 => {
+                                let (dx, dy, w, h) = drawing::geometry::block_strip(cp, cell_pixel_w, cell_h);
+                                text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
                             }
 
                             // Shade blocks
@@ -7344,25 +7193,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     cell_h,
                                     shade_fg,
                                     bg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Upper and right one eighth blocks
-                            0x2594 => {
-                                // ▔ Upper one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(x, y, cell_pixel_w, h, fg, &glyph_atlas);
-                            }
-                            0x2595 => {
-                                // ▕ Right one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
                                     &glyph_atlas,
                                 );
                             }

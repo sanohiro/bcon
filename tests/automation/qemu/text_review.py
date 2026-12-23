@@ -100,6 +100,36 @@ def check_sextants(image, cursor, w, h):
             raise AssertionError(f"Sextant decoration at y={y}")
 
 
+def check_strips(image, cursor, w, h):
+    pixels = image.convert("L").load()
+    block = cursor.convert("L").load()
+    # The last column contains the right eighth, under the block cursor.
+    x0 = 8 + 18*w
+    paper, ink = block[x0, 8], block[x0+w-1, 8]
+    if ink == paper or (ink, paper) == (0, 255):
+        raise AssertionError("Missing cursor or right eighth")
+    for col in range(19):
+        x = 8 + col*w
+        for j in range(h):
+            for i in range(w):
+                if col < 8:
+                    filled = j >= ((7-col)*h + 4) // 8
+                elif col < 15:
+                    filled = i < ((col-7)*w + 4) // 8
+                elif col == 15:
+                    filled = j < (h+1) // 2
+                elif col == 16:
+                    filled = i >= (w+1) // 2
+                elif col == 17:
+                    filled = j < (h+4) // 8
+                else:
+                    filled = i >= (7*w+4) // 8
+                expected = 0 if filled else 255
+                if (pixels[x+i, 8+j] != expected or pixels[x+i, 8+j+h] != 255-expected
+                        or (col == 18 and block[x+i, 8+j] != (ink if filled else paper))):
+                    raise AssertionError(f"Block {col} at {i},{j} in {w}x{h}")
+
+
 def capture(guest, output):
     # Write only to the worker's PTY in this disposable guest.
     tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
@@ -138,6 +168,13 @@ def capture(guest, output):
             time.sleep(.5)
         label = f"symbols-{size}"
         w, h = {12: (7, 16), 16: (10, 20), 20: (12, 25)}[size]
+        strips = rows(["▁▂▃▄▅▆▇█▏▎▍▌▋▊▉▀▐▔▕ X"], [light, dark])
+        bars = show(f"strips-{size}", clear + "\r\n".join(strips))
+        cursor = show(f"strips-{size}-cursor", "\033[1;19H\033[2 q\033[?25h")
+        restored = show(f"strips-{size}-restore", "\033[?25l")
+        if restored.tobytes() != bars.tobytes():
+            raise AssertionError("Block strips did not restore after hiding cursor")
+        check_strips(bars, cursor, w, h)
         lines = sextant_lines()
         samples = rows(lines, [light, dark]) + rows(lines[:1], ["9;53;" + light, "8;9;53;" + light])
         six = show(f"sextants-{size}", clear + "\r\n".join(samples))

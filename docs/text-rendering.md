@@ -22,6 +22,17 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Eighth blocks (2026-12-23)
+
+Use one rounded boundary for opposite pieces. For instance, at a width of
+10 pixels, independently rounding both widths upward makes the 7/8 and
+1/8 strips cover 11 pixels in total. The shared boundary gives 9 and 1.
+Keep each interior boundary at least one pixel from either edge when
+the dimension is at least two pixels. Without this constraint a four-pixel
+cell loses the right eighth. Use the same rectangles under a block cursor.
+The tests cover dimensions 2 through 512 and compare 19 glyphs against
+guest pixels on both backgrounds. Quadrants, shades and braille are unchanged.
+
 ## Sextant blocks (2026-12-23)
 
 Draw U+1FB00 through U+1FB3B as two columns and three rows, skipping
