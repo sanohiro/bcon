@@ -1588,3 +1588,20 @@ unpack stride is reset, and samples
 emoji colors on both sides of a texture expansion. It then checks image replacement
 using fresh IDs, a size change and texture cache invalidation. This isolates rendering. PTY input,
 frame scheduling, KMS and physical display latency are outside its scope.
+
+### Text and separator review
+
+Run `tests/automation/qemu/test --only geometry unicode row-damage` first
+to prepare the guest and debug binary. After changing product code, rebuild
+with `cargo build --locked`. Use a fresh output directory for each run.
+
+```sh
+source work/qemu/env
+python3 tests/automation/qemu/text_review.py work/text-trials/guest-01
+GALLIUM_DRIVER=llvmpipe cargo test --locked --bin bcon powerline_outline_instances -- --ignored --nocapture
+```
+
+The guest captures the common sample, changes the font size in 2px steps,
+and checks the first light box against a cut line and shifted row. It compares
+restored rows with the original frame. Inspect the cursor and selection PNGs
+separately. The GPU test counts submitted instances for a two-row fixture.

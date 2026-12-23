@@ -1435,3 +1435,44 @@ fn wide_fallback_symbols_fit_one_cell() {
         assert!(atlas.fitted_icon('→').is_none());
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn powerline_outline_instances() {
+    with_gl(|gl| {
+        for size in [12, 16, 20] {
+            let atlas = test_atlas(gl, size);
+            let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+            let (w, h) = (atlas.cell_width, atlas.cell_height);
+            // Two rows of mirrored separators. Measure only the submitted
+            // rows, including one background run per row.
+            let mut reference = None;
+            for (label, rows) in [("first", 2), ("repeat", 2), ("edit", 1), ("full", 2)] {
+                text.begin();
+                for row in 0..rows {
+                    text.push_rect(0., row as f32 * h, 2. * w, h, [0., 0., 0., 1.], &atlas);
+                }
+                let backgrounds = text.instance_count();
+                let mut counts = Vec::new();
+                for row in 0..rows {
+                    for right in [true, false] {
+                        let start = text.instance_count();
+                        crate::draw_powerline_triangle_outline(
+                            if right { 0. } else { w }, row as f32 * h, w, h,
+                            [1.; 4], [0.; 3], &atlas, &mut text, right,
+                        );
+                        counts.push(text.instance_count() - start);
+                    }
+                }
+                eprintln!("{w}x{h} {label} backgrounds={backgrounds} foreground={counts:?}");
+                assert_eq!(backgrounds, rows);
+                assert!(counts[0] > 0);
+                let expected = *reference.get_or_insert(counts[0]);
+                assert!(counts.iter().all(|&count| count == expected));
+                text.flush(gl, &atlas, 256, 256);
+            }
+            text.destroy(gl);
+            atlas.destroy(gl);
+        }
+    });
+}

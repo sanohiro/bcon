@@ -1,0 +1,100 @@
+"""Capture static text and edited symbol rows on the QEMU guest VT."""
+import argparse
+from pathlib import Path
+import time
+
+from run import machine
+
+TEXT = [
+    "編集 警告 認識 機能 構築 漢字 読書 資料 繊細 ぬ め 目 日 量 鬱",
+    "東京駅の乗換案内を検索。設定を確認してから、次へ進みます。",
+    "let file_01 = (width + 1) / 2;   // 境界と余白を確認",
+    "Il1| 0O8B rn m w i @# {} [] () -> => !== === gypqj .,:; /",
+    "A日B語C「、。」 x\u0301X x\u0323X か\u3099  ╭─┬─╮ ┏━┳━┓ ╔═╦═╗",
+    "\ue0b0\ue0b1 \uf07b src  \uf07bx  😀 🖥︎ 🖥️ 🇯🇵 👩‍💻 ✌🏽 1️⃣",
+]
+SHAPES = [
+    "┌─┬─┐ ╭─╮ ┏━┳━┓ ╔═╦═╗ ╞═╪═╡ ┄┄ ╱╲╳ ▀▄ ▌▐ ▚▞ ░▒▓ ⣿",
+    "│ │ │ │ │ ┃ ┃ ┃ ║ ║ ║",
+    "└─┴─┘ ╰─╯ ┗━┻━┛ ╚═╩═╝",
+    "".join(map(chr, range(0xe0b0, 0xe0b8))) + "  \uf07b src  \uf07bx  \033[1m\uf07bx\033[m",
+]
+
+
+def rows(lines, styles):
+    return [f"\033[0;{style}m{line}\033[K\033[m" for style in styles for line in lines]
+
+
+def joined(image, w, h):
+    """Follow the top and left strokes across the first light box."""
+    x, y = 8 + w // 2, 8 + h // 2
+    black = image.convert("L").load()
+    return (all(black[i, y] < 32 for i in range(x, x + 4 * w)) and
+            all(black[x, j] < 32 for j in range(y, y + 2 * h)))
+
+
+def check_box(image, w, h):
+    if not joined(image, w, h):
+        raise AssertionError("Interrupted light box")
+    # Negative controls for a missing column and a shifted center row.
+    cut = image.copy()
+    cut.paste("white", (8 + w, 8, 9 + w, 8 + h))
+    shifted = image.copy()
+    box = (8, 8 + h, 8 + 5 * w, 8 + 2 * h)
+    shifted.paste("white", box)
+    shifted.paste(image.crop(box), (8 + w, 8 + h))
+    if joined(cut, w, h) or joined(shifted, w, h):
+        raise AssertionError("Missed broken box")
+
+
+def capture(guest, output):
+    # Write only to the worker's PTY in this disposable guest.
+    tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
+    if not tty.startswith("pts/") or not tty[4:].isdigit():
+        raise RuntimeError(f"Missing worker PTY: {tty!r}")
+
+    def show(label, data):
+        (output / (label + ".ansi")).write_bytes(data.encode())
+        guest.shell("cat >/dev/" + tty, data.encode())
+        time.sleep(.5)
+        return guest.frame(label)
+
+    clear = "\033[?25l\033[H\033[2J"
+    light = "38;2;0;0;0;48;2;255;255;255"
+    dark = "38;2;255;255;255;48;2;0;0;0"
+    text = rows(TEXT, [f"{weight};{colors}" for colors in (light, dark) for weight in (22, 1)])
+    text += ["\033[107;30mfn main() {\033[K", "    let width = cols / 2;  \033[90m// 桁数を確認\033[K",
+             '\033[30m    println!("警告 {width}");\033[K', "}\033[K", "\033[7m  src/main.rs   編集中   16:4 \033[K\033[m"]
+    show("text", clear + "\r\n".join(text))
+    shapes = rows(SHAPES, [light, dark, "38;2;245;250;255;48;2;27;68;107"])
+    for size, keys in [(16, ""), (12, "ctrl+minus " * 2), (20, "ctrl+equal " * 4)]:
+        if keys:
+            guest.keys(keys)
+            time.sleep(.5)
+        label = f"symbols-{size}"
+        original = show(label, clear + "\r\n".join(shapes))
+        check_box(original, *{12: (7, 16), 16: (10, 20), 20: (12, 25)}[size])
+        for i in (0, 1, 3):
+            home = f"\033[{i+1};1H"
+            edited = show(f"{label}-edit-{i}", home + "\033[2K edited")
+            restored = show(f"{label}-restore-{i}", home + shapes[i])
+            if edited.tobytes() == original.tobytes() or restored.tobytes() != original.tobytes():
+                raise AssertionError(f"Row {i} did not change and restore at {size}px")
+        show(label + "-cursor", "\033[4;2H\033[2 q\033[?25h")
+        guest.pointer(10, 15, "left")
+        guest.pointer(156, 15)
+        guest.pointer(156, 15, "left", False)
+        time.sleep(.4)
+        guest.frame(label + "-selection")
+        guest.pointer(10, 15, "left")
+        guest.pointer(10, 15, "left", False)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    output = parser.parse_args().output.resolve()
+    output.mkdir(parents=True)
+    with machine(output) as guest:
+        guest.upload()
+        capture(guest, output)
