@@ -2,6 +2,20 @@
 
 ## No active task
 
+## Text rendering experiments ready for delegation
+
+The [plan](docs/text-plan.ja.md) and [paste-ready requests](docs/text-plan/requests.ja.md)
+are complete. No rendering change or candidate has been adopted. If assigned,
+start with T00 on the current checkout, then L01 for the grayscale fixture.
+The implementing model must open real output images and judge visual appeal
+and readability using the [review procedure](docs/text-plan/review.ja.md).
+
+On 61b5140, the llvmpipe GPU bench and KVM geometry, unicode and row-damage
+checks passed. The existing bench PNG is horizontal LCD only. No physical
+panel or candidate comparison was run for this planning task. Local files
+under work/text-review-61b5140/ and work/qemu/run-fb49o82g/ are optional.
+No product edits, blockers or pending implementation work in this handoff.
+
 ## Memory use after 1.11.0
 
 Branch `perf/history-memory`, stacked on `fix/source-audit-1.11` (PR #89).
