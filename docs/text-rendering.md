@@ -22,6 +22,17 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Combined VT results (2026-12-23)
+
+Compare the initial renderer at cdf305c with ef9f3c6 on KVM and llvmpipe.
+Run `tests/automation/qemu/test rows --mixed-styles A B B A` and repeat
+in reverse order with release binaries. The median of four edit p50s
+changed from 1.94 to 1.92 ms. The median edit p95 rose from 4.05 to
+4.29 ms and the one-row scroll p95 from 4.27 to 4.40 ms. The ranges
+overlapped. Keep the visual fixes and repeat the latency measurements
+on physical hardware. The [trial log](text-plan/progress.ja.md#統合版の評価)
+includes ranges, first-use timing and memory.
+
 ## Straight box lines (2026-12-23)
 
 Use the same integer stroke positions for all 109 straight box characters
