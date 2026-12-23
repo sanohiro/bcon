@@ -1614,7 +1614,10 @@ names supply an independent reference for all 64 sextant masks on both
 backgrounds. The test checks 19 solid block strips against the cell dimensions
 at each size. It also checks the block cursor, restoration, overline,
 strikethrough and hidden text. Inspect the cursor and selection PNGs
-separately. The GPU test counts submitted instances for a two-row fixture.
+separately. For the 109 straight box characters the test decodes Unicode
+names, checks stroke counts and edge profiles, and verifies cursor damage
+and restoration at a mixed corner. The GPU test counts submitted instances
+for a two-row fixture.
 
 For shaping, use the same regular TTF at face index zero on both sides.
 The host prints the raw clusters, IDs, advances and offsets in font units,

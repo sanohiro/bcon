@@ -22,6 +22,23 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Straight box lines (2026-12-23)
+
+Use the same integer stroke positions for all 109 straight box characters
+in the text and cursor passes. The font previously changed the weight or
+position of an arm at a join. The four arms specify light, heavy, double
+or absent. For a double corner, join the inner and outer rails separately.
+At a mixed corner, extend the single stroke to the far rail. At a through
+double line, stop the single stroke at the near rail to preserve the gap.
+Checking edge profiles alone missed disconnected mixed corners, so the
+tests also check four-way pixel connectivity.
+
+Keep dashes, diagonal lines and arcs separate. A fixed inter-dash gap
+helped small vertical lines, but a five-pixel cell cannot show four distinct
+dashes with a gap between each pair of adjacent cells. The progress bar
+trial checked glyph names because the last six characters in the tested
+private-use range were spinner frames.
+
 ## Eighth blocks (2026-12-23)
 
 Use one rounded boundary for opposite pieces. For instance, at a width of

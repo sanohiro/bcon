@@ -4,6 +4,8 @@ from pathlib import Path
 import time
 import unicodedata
 
+from PIL import ImageChops
+
 from run import machine
 
 TEXT = [
@@ -130,6 +132,46 @@ def check_strips(image, cursor, w, h):
                     raise AssertionError(f"Block {col} at {i},{j} in {w}x{h}")
 
 
+STRAIGHT = ("─━│┃" + "".join(map(chr, range(0x250c, 0x254c))) +
+            "".join(map(chr, range(0x2550, 0x256d))) + "".join(map(chr, range(0x2574, 0x2580))))
+
+
+def line_arms(ch):
+    """Decode Unicode names independently of the renderer's direction table."""
+    words = unicodedata.name(ch).removeprefix("BOX DRAWINGS ")
+    words = words.replace("HORIZONTAL", "LEFT RIGHT").replace("VERTICAL", "UP DOWN")
+    styles = {"SINGLE": "LIGHT", "LIGHT": "LIGHT", "HEAVY": "HEAVY", "DOUBLE": "DOUBLE"}
+    default = styles.get(words.split()[0])
+    arms = {}
+    for part in words.split(" AND "):
+        tokens = part.split()
+        style = next((styles[token] for token in tokens if token in styles), default)
+        for direction in tokens:
+            if direction not in styles:
+                arms[direction] = style
+    return arms
+
+
+def check_line_edges(image, w, h):
+    pixels = image.convert("L").load()
+    profiles = {}
+    for i, ch in enumerate(STRAIGHT):
+        x, y = 8 + (i % 24)*w, 8 + (i // 24)*h
+        arms = line_arms(ch)
+        for direction, dx, dy in [("LEFT", 0, None), ("RIGHT", w-1, None),
+                                  ("UP", None, 0), ("DOWN", None, h-1)]:
+            if dx is None:
+                edge = tuple(pixels[x+j, y+dy] for j in range(w))
+            else:
+                edge = tuple(pixels[x+dx, y+j] for j in range(h))
+            style = arms.get(direction)
+            runs = sum(v == 0 and (j == 0 or edge[j-1] != 0) for j, v in enumerate(edge))
+            expected = 2 if style == "DOUBLE" else int(style is not None)
+            key = (dx is None, style)
+            if runs != expected or edge != profiles.setdefault(key, edge):
+                raise AssertionError(f"{ch} {direction} {style} at {w}x{h}: {edge}")
+
+
 def capture(guest, output):
     # Write only to the worker's PTY in this disposable guest.
     tty = guest.shell("ps -eo tty,args | awk '/^pts.*python3 .*worker.py/{print $1;exit}'").strip()
@@ -175,6 +217,20 @@ def capture(guest, output):
         if restored.tobytes() != bars.tobytes():
             raise AssertionError("Block strips did not restore after hiding cursor")
         check_strips(bars, cursor, w, h)
+        chart = [STRAIGHT[i:i+24] for i in range(0, len(STRAIGHT), 24)]
+        chart += ["┏━━┳━━┓ ┍━━┯━━┑ ╔══╦══╗ ╒══╤══╕ ╓──╥──╖",
+                  "┃  ┃  ┃ │  │  │ ║  ║  ║ │  │  │ ║  ║  ║",
+                  "┣━━╋━━┫ ┝━━┿━━┥ ╠══╬══╣ ╞══╪══╡ ╟──╫──╢",
+                  "┗━━┻━━┛ ┕━━┷━━┙ ╚══╩══╝ ╘══╧══╛ ╙──╨──╜"]
+        boxes = show(f"lines-{size}", clear + "\r\n".join(rows(chart, [light, dark])))
+        check_line_edges(boxes, w, h)
+        cursor = show(f"lines-{size}-cursor", "\033[6;25H\033[2 q\033[?25h")
+        corner = (8 + 24*w, 8 + 5*h, 8 + 25*w, 8 + 6*h)
+        if ImageChops.difference(boxes, cursor).getbbox() != corner:
+            raise AssertionError("Block cursor did not cover exactly the mixed corner")
+        restored = show(f"lines-{size}-restore", "\033[?25l")
+        if restored.tobytes() != boxes.tobytes():
+            raise AssertionError("Box corner did not restore after hiding cursor")
         lines = sextant_lines()
         samples = rows(lines, [light, dark]) + rows(lines[:1], ["9;53;" + light, "8;9;53;" + light])
         six = show(f"sextants-{size}", clear + "\r\n".join(samples))

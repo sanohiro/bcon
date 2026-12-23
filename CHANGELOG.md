@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Rendering
 
+- Heavy, double and mixed box lines now meet at consistent positions across cells, including under the cursor.
 - Opposite block characters now share the same pixel boundary. Bar graphs keep their edge strokes under the block cursor.
 - The cursor stays inside the pane while waiting for text to wrap. A block cursor covers the entire wide character at the right edge.
 - Translucent highlights blend with images underneath them. Box corners no longer miss their outermost pixel.

@@ -543,10 +543,6 @@ fn draw_box_drawing(
     // Line centers - where the middle of the line stroke sits
     let line_cx = (x + (cell_w - t) * 0.5).round() + t * 0.5;
     let line_cy = (y + (cell_h - t) * 0.5).round() + t * 0.5;
-    // Rectangle positions for lines
-    let rect_x = (x + (cell_w - t) * 0.5).round();
-    let rect_y = (y + (cell_h - t) * 0.5).round();
-
     if matches!(ch, '╭' | '╮' | '╰' | '╯') {
         let sx = if matches!(ch, '╭' | '╰') { 1.0 } else { -1.0 };
         let sy = if matches!(ch, '╭' | '╮') { 1.0 } else { -1.0 };
@@ -565,62 +561,9 @@ fn draw_box_drawing(
         return true;
     }
 
-    match ch {
-        '─' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            true
-        }
-        '│' => {
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┌' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '┐' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '└' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '┘' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '├' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┤' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┬' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '┴' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '┼' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        _ => false,
-    }
+    drawing::box_lines::draw(ch, cell_w, cell_h, t, |dx, dy, w, h| {
+        tr.push_rect(x + dx, y + dy, w, h, fg, atlas);
+    })
 }
 
 fn draw_coverage_row(
