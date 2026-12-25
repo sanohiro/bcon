@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.
 - Logging out with several tabs open could abort the login console.
+- Connecting a mouse or touchpad whose name is not valid UTF-8 no longer aborts bcon. The kernel can cut a long Japanese name inside a character.
 - Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
 - A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
 - When seatd stops while bcon is on another VT, bcon exits as it does in the foreground instead of using a full CPU core.
@@ -65,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With `modifyOtherKeys` set to 2, typing shifted letters and punctuation once again sends the printed character.
 - Text committed by the input method arrives in the order it was typed.
+- Keys typed just as fcitx5 stops responding also keep their order.
+- Japanese input works in programs with long Japanese file names. A name cut inside a character disabled it.
+- A custom XKB key that types 64 bytes or more sends exactly its text.
 - Japanese input returns after fcitx5 exits, with any number of panes, and works in pipelines such as `history | fzf` whose first process has ended.
 - A Shift held for a local shortcut or the mouse no longer toggles the input method. The `Ctrl+Shift+J` toggle resets at logout.
 - Dead keys and Compose sequences work in applications that use the Kitty keyboard protocol. Several modified keys, including `Ctrl+Shift+Tab`, `Ctrl+Alt` combinations and JIS and ISO keys, send their expected codes.

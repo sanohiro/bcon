@@ -4295,8 +4295,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             let pane_ime = ime_states.get(&ime_target).and_then(|state| {
-                state.client.as_ref().filter(|client| !client.disconnected()
-                    && (!is_root || state.uid.is_some()))
+                // A disconnected client rejects the key. It then waits until
+                // the keys returned by the input method have been applied.
+                state.client.as_ref().filter(|_| !is_root || state.uid.is_some())
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
             let local_composition = pane_ime.is_none();

@@ -822,9 +822,9 @@ impl Pty {
 
     fn parse_uids(status: &[u8]) -> Option<(u32, u32)> {
         let end = memchr::memrchr(b'\n', status)?;
-        let status = std::str::from_utf8(&status[..end]).ok()?;
-        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-        let mut ids = line.split_ascii_whitespace();
+        // The kernel cuts long names at 15 bytes, even inside a character.
+        let line = status[..end].split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"Uid:"))?;
+        let mut ids = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
         Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
     }
 
@@ -1098,6 +1098,7 @@ mod tests {
         assert_eq!(Pty::parse_uids(b"Uid: 1000 1000"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000 bad 1000 1000\n"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000\n"), None);
+        assert_eq!(Pty::parse_uids(b"Name:\tab\xe6\x97\nUid:\t1000\t1000\t0\t0\nGid:"), Some((1000, 1000)));
         assert_eq!(
             Pty::process_uids(std::process::id() as i32),
             Some((Uid::current().as_raw(), Uid::effective().as_raw())),

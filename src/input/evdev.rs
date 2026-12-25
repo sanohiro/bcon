@@ -374,7 +374,7 @@ fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
     event.keypad = kitty_keypad(raw).map(|_| raw);
     event.keysym = normalize_keypad_navigation(raw);
-    event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
+    event.utf8 = super::layout::key_utf8(&mods.state, xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
     event.repeat_chord_changed = pressed != event.chord();
@@ -513,11 +513,20 @@ const KEY_RIGHTSHIFT: u32 = 54;
 const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTALT: u32 = 100;
 
+/// Name for log messages. `Device::name` panics unless it is UTF-8, and
+/// the kernel cuts long names at a byte limit, even inside a character.
+fn device_name(device: &LibinputDevice) -> String {
+    use input::AsRaw;
+    // SAFETY: libinput returns a C string that lives as long as the device.
+    unsafe { std::ffi::CStr::from_ptr(input::ffi::libinput_device_get_name(device.as_raw_mut())) }
+        .to_string_lossy().into_owned()
+}
+
 /// Apply touchpad-related libinput settings to a device
 fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
     // Tap-to-click
     if device.config_tap_finger_count() > 0 {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) = device.config_tap_set_enabled(mouse_config.tap_to_click) {
             warn!("Failed to set tap-to-click on '{}': {:?}", name, e);
         } else {
@@ -530,7 +539,7 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 
     // Natural scrolling
     if device.config_scroll_has_natural_scroll() {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) =
             device.config_scroll_set_natural_scroll_enabled(mouse_config.natural_scroll)
         {
@@ -542,7 +551,7 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 
     // Disable-while-typing
     if device.config_dwt_is_available() {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) = device.config_dwt_set_enabled(mouse_config.disable_while_typing) {
             warn!("Failed to set dwt on '{}': {:?}", name, e);
         } else if mouse_config.disable_while_typing {
@@ -794,7 +803,7 @@ impl EvdevKeyboard {
 
                     // Get keysym and UTF-8 (before state update)
                     let sym = self.mods.state.key_get_one_sym(xkb_keycode);
-                    let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
+                    let utf8 = super::layout::key_utf8(&self.mods.state, xkb_keycode);
 
                     // Update xkb state
                     let direction = match key_state {
@@ -855,7 +864,7 @@ impl EvdevKeyboard {
 
                         // Get keysym and UTF-8 (before state update)
                         let sym = self.mods.state.key_get_one_sym(xkb_keycode);
-                        let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
+                        let utf8 = super::layout::key_utf8(&self.mods.state, xkb_keycode);
                         // IME (fcitx5) expects the modifier state *before*
                         // this event, following the X11 convention. Shift-tap
                         // toggles rely on the release carrying Shift.
@@ -1055,7 +1064,7 @@ impl EvdevKeyboard {
                 Event::Device(dev_event) => match dev_event {
                     DeviceEvent::Added(ev) => {
                         let mut device = ev.device();
-                        debug!("Input device added: {:?}", device.name());
+                        debug!("Input device added: {:?}", device_name(&device));
                         if device.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers += 1;
                             self.pointing_devices.push(device.clone());
@@ -1075,7 +1084,7 @@ impl EvdevKeyboard {
                         }
                     }
                     DeviceEvent::Removed(ev) => {
-                        debug!("Input device removed: {:?}", ev.device().name());
+                        debug!("Input device removed: {:?}", device_name(&ev.device()));
                         let removed = ev.device();
                         if removed.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers = self.pointers.saturating_sub(1);
