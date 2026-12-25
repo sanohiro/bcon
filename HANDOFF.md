@@ -2,6 +2,20 @@
 
 ## No active task
 
+## Source audit of December 25
+
+Branch `fix/audit-dec25` from 61b5140, including PR #93. Nine areas were
+audited and each confirmed defect has a fix. See the changelog and commits.
+
+Docker ARM64: 718 tests pass as root and as a user, plus 19 font and llvmpipe
+tests. Not run: the KVM suite including issue58, physical displays, and an
+fcitx5 failure while typing.
+
+Left as is: a shell that ignores SIGHUP survives logging out of a shared login,
+because the hangup also ends its supervisor. drm-ffi 0.7.1 trusts the count of
+its second GETRESOURCES call, so a connector added in between is read from
+uninitialized memory.
+
 ## Memory use after 1.11.0
 
 Branch `perf/history-memory`, stacked on `fix/source-audit-1.11` (PR #89).
