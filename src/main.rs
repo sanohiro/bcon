@@ -106,11 +106,21 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
 }
 
 fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
-    wait_for_activity_or_exit(fds, deadline, |_| false);
+    wait_unless_live(fds, deadline, |_| false);
+}
+
+/// Wait for any descriptor, including the PTYs from `poll_terminals`. A
+/// finished pane ends the wait so it can be reaped.
+fn wait_for_terminals(fds: &mut [libc::pollfd], deadline: Instant, tabs: &pane::tab::TabManager) {
+    wait_unless_live(fds, deadline, |fd| {
+        tabs.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
+            (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
+        })
+    });
 }
 
 /// Only suppress repeated hangups from a PTY whose child is still running.
-fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
+fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -140,6 +150,31 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_p
             p.fd = -1;
         }
     }
+}
+
+#[test]
+fn hangup_ends_the_wait_only_after_the_child_exits() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // Put a master without a slave behind the pane, as if its running child
+    // had closed the terminal. Keep the original so the child gets no SIGHUP.
+    let term = terminal::Terminal::new(20, 5).unwrap();
+    let fd = term.pty_fd();
+    let hung = nix::pty::openpty(None, None).unwrap();
+    drop(hung.slave);
+    // SAFETY: `fd` stays open and owned by the pane. The copy is owned here.
+    let _original = unsafe {
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+        assert!(copy >= 0 && libc::dup2(hung.master.as_raw_fd(), fd) == fd);
+        std::os::fd::OwnedFd::from_raw_fd(copy)
+    };
+    let tabs = pane::tab::TabManager::new(term, pane::PaneRect { x: 0., y: 0., width: 160., height: 80. });
+    let wait = Duration::from_millis(60);
+    let start = Instant::now();
+    wait_for_terminals(&mut [read_pollfd(fd)], start + wait, &tabs);
+    assert!(start.elapsed() >= wait);
+    let start = Instant::now();
+    wait_for_activity(&mut [read_pollfd(fd)], start + Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 // A broken login child can keep exiting while the renderer stays healthy.
@@ -3562,7 +3597,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     until = now;
                 }
             }
-            wait_for_activity(&mut idle_fds, until);
+            wait_for_terminals(&mut idle_fds, until, &tab_mgr);
             if drm::shutdown_requested() {
                 info!("Shutdown signal received while display unavailable, exiting...");
                 break;
@@ -6169,11 +6204,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if ime_timer || screenshot_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
-            wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
-                tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
-                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
-                })
-            });
+            wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);
             continue;
         }
         // A full PTY can stall the writer while the driver is busy. Drain

@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
 - Deleting visible Kitty images keeps those in scrollback.
 - Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
+- A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
 
 ### Performance
 
