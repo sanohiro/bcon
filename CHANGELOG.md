@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Long selections keep both ends when scrolling through the middle or resizing the pane.
 - Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.
 - Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
+- Without root, splits and tabs start the same shell as the first pane, taken from `$SHELL` or else the account. The first pane also inherits its directory to splits and copies its path when the two differ.
 - Widening a pane no longer erases zsh output that had no trailing newline.
 - Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
 - Selections, search matches and copied text stay on their text while the view or output scrolls.
@@ -80,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel images keep their declared background even when the raster contains no painted pixels.
 - Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
 - Deleting visible Kitty images keeps those in scrollback.
+- A temporary Kitty image that cannot be deleted after reading is displayed instead of dropped.
 - Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
 
 ### Performance
