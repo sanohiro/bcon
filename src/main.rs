@@ -1744,7 +1744,9 @@ fn forced_local_bit(button: input::MouseButton) -> u8 {
 }
 
 /// Update text selection range for a configured selection keybind.
-fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) {
+/// Returns whether the highlight changed.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) -> bool {
+    let previous = term.selection;
     let cols = term.grid.cols();
     let rows = term.grid.rows();
     let cur_row = term.grid.cursor_row.saturating_add(term.scroll_offset).min(rows - 1);
@@ -1788,6 +1790,10 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
             sel.end_col = cols.saturating_sub(1);
         }
     }
+    // At the edge of the view the selection may continue off screen.
+    let moved = term.selection != previous;
+    if moved { term.selection_end_moved(); }
+    moved
 }
 
 /// Truncate a string to fit within `max_cols` display columns.
@@ -1827,6 +1833,25 @@ fn selection_and_titles_use_visible_columns() {
     handle_selection_key(&mut term, SelectionMove::End);
     let sel = term.selection.unwrap();
     assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
+}
+
+#[test]
+fn selection_keys_keep_text_outside_the_view() {
+    let mut term = terminal::Terminal::with_scrollback(5, 2, 10, "xterm").unwrap();
+    for line in ["one", "two", "three", "four"] {
+        for ch in line.chars() { term.grid.put_char(ch); }
+        if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }
+    }
+    term.scroll_back(1);
+    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4 });
+    term.scroll_back(1);
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    // The highlight already reaches the last visible cell.
+    assert!(!handle_selection_key(&mut term, SelectionMove::End));
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    assert!(handle_selection_key(&mut term, SelectionMove::Up));
+    // The end is now the last cell of the first row, before the anchor.
+    assert_eq!(term.get_selection_text(), "\nt");
 }
 
 /// Consecutive successful swaps with the same scene and edit band.
@@ -5196,9 +5221,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     };
 
                     if let Some(movement) = selection_move {
-                        let previous = term.selection;
-                        handle_selection_key(term, movement);
-                        needs_redraw |= term.selection != previous;
+                        needs_redraw |= handle_selection_key(term, movement);
                         continue;
                     }
 

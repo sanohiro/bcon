@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Widening a pane no longer erases zsh output that had no trailing newline.
 - Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
 - Selections, search matches and copied text stay on their text while the view or output scrolls.
+- A selection made before copy mode stays on its text when the copy cursor scrolls. Copying no longer returns an older mouse selection instead of the highlighted one.
+- Searching for a single character while output discards old history no longer counts some matches twice.
+- A status query canceled after `ESC` no longer sends a reply.
 
 #### Rendering
 
