@@ -331,6 +331,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                                     8,
                                     740,
                                     step as i32 * 20,
+                                    black,
                                 );
                             }
                             let start_row = (37 - step + offset) % 37;
@@ -1069,6 +1070,31 @@ fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
         LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
     LcdGlyphAtlas::new(gl, font, size, None, None, LcdMode::Grayscale, LcdFilterMode::Default,
         None, false, HintingMode::Light).unwrap()
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
+fn scroll_copy_clears_old_margins() {
+    with_gl(|gl| {
+        let frame = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let spare = frame.spare(gl).unwrap();
+        frame.clear(gl, 0., 1., 0., 1.);
+        // Ink of an older frame, for example with another font size.
+        spare.clear(gl, 1., 1., 1., 1.);
+        spare.copy_rows_up(gl, &frame, 8, 200, 20, (0., 0., 1.));
+        let pixels = read(gl);
+        for (y, row) in pixels.chunks_exact(1024).enumerate() {
+            let want = match y {
+                8..188 => [0, 255, 0, 255],
+                // The caller draws the exposed rows.
+                188..208 => [255; 4],
+                _ => [0, 0, 255, 255],
+            };
+            assert!(row.chunks_exact(4).all(|p| p == want), "row {y}: {:?}", &row[..4]);
+        }
+        frame.destroy(gl);
+        spare.destroy(gl);
+    });
 }
 
 #[test]

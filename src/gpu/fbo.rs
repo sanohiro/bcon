@@ -252,16 +252,22 @@ impl Fbo {
         }
     }
 
-    /// Experiment with scrolling between distinct buffers. The caller
-    /// redraws the exposed rows and keeps both margins clear.
+    /// Scroll between distinct buffers. The caller redraws the exposed
+    /// rows. Clear the margins, which can hold ink from an older frame or
+    /// rows from a grid with another font size.
     pub(crate) fn copy_rows_up(&self, gl: &glow::Context, previous: &Self,
-                               top: i32, height: i32, shift: i32) {
+                               top: i32, height: i32, shift: i32, margin_color: (f32, f32, f32)) {
         assert_ne!(self.framebuffer, previous.framebuffer);
         assert_eq!(self.size(), previous.size());
         assert!(shift > 0 && shift < height && top >= 0 && top + height <= self.height as i32);
         let y = self.height as i32 - top;
         let w = self.width as i32;
         self.bind(gl);
+        let bottom = (top + height) as f32;
+        self.clear_regions(gl, [
+            (0., 0., w as f32, top as f32),
+            (0., bottom, w as f32, self.height as f32 - bottom),
+        ], 0, margin_color);
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(previous.framebuffer));
             gl.blit_framebuffer(0, y - height, w, y - shift,

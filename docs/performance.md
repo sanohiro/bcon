@@ -3345,8 +3345,7 @@ first eligible scroll when it costs at most 8 MiB (3 MiB at 1024×768).
 The renderer enforces this limit automatically. Once
 either the shift or the repaint exceeds a quarter of the rows, draw the
 whole screen. A rapid burst can cross that threshold before the first
-copy. The spare retains its margins across compatible frames. Changes to
-the layout or background invalidate them.
+copy. Each copy clears the margins, which can hold ink of an older frame.
 
 The offscreen benchmark now compares 12 and 98 characters per row at
 three step sizes, including the final framebuffer blit and GL completion.

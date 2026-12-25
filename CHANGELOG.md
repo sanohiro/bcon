@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.
 - Logging out with several tabs open could abort the login console.
+- Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
+- A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
+- When seatd stops while bcon is on another VT, bcon exits as it does in the foreground instead of using a full CPU core.
 
 #### Output and history
 
@@ -45,8 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cell backgrounds no longer hide undercurls, and underlines are no longer cut by descenders or kanji.
 - Heavy and double box lines join between cells without gaps. Shade blocks blend with the cell background.
 - The character under a block cursor keeps its shape for box drawing, icons and emoji.
-- Accents on capital letters no longer leave specks in the row above or get clipped by edits there.
+- Accents on capital letters no longer leave specks in the row above or above the first row, and are no longer clipped by edits or scrolling there.
+- Changing the font size after scrolling no longer leaves a strip of old text below the last row.
 - Emoji edges no longer darken, and small emoji are smoother.
+- Vector color emoji (COLR fonts such as Noto-COLRv1, the Fedora default) keep their relative size and position. `🔸` was drawn as large as `🔶`.
+- A character drawn with a fallback font keeps the same typeface in bold and italic.
 - Night light, ICC and HDR settings of a desktop on another virtual terminal no longer tint bcon.
 - In split panes, the cursor and input method popup no longer jump while an application is halfway through a synchronized update.
 - Reloading the configuration updates colors in existing panes and applies new repeat and pointer settings to connected devices.
@@ -68,11 +74,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
 - Deleting visible Kitty images keeps those in scrollback.
 - Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
-- A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
-- When seatd stops while bcon is on another VT, bcon exits as it does in the foreground instead of using a full CPU core.
-- Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
-- A character drawn with a fallback font keeps the same typeface in bold and italic.
-- Vector color emoji (COLR fonts such as Noto-COLRv1, the Fedora default) keep their relative size and position. `🔸` was drawn as large as `🔶`.
 
 ### Performance
 

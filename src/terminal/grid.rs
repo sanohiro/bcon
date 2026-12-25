@@ -2202,8 +2202,9 @@ impl Grid {
     pub fn scroll_copied(&mut self, shift: usize) {
         self.pending_scroll = None;
         self.overhang.resize_with(self.rows, Default::default);
-        // The last row that left may have drawn into the new first row.
-        if shift > 0 && self.overhang.get(shift - 1).is_some_and(|o| o.get()) { self.dirty_rows[0] = true; }
+        // The last row that left may have drawn into the new first row, and
+        // ink of that row above its cells was not part of the copy.
+        if shift > 0 && self.overhang.iter().skip(shift - 1).take(2).any(|o| o.get()) { self.dirty_rows[0] = true; }
         self.overhang.drain(..shift.min(self.rows));
         self.overhang.resize_with(self.rows, Default::default);
     }
@@ -6006,6 +6007,7 @@ mod tests {
         // The flags follow the pixels when the frame is scrolled by a copy.
         g.clear_dirty();
         g.scroll_copied(2);
+        assert_eq!(dirty(&g), [0]);
         g.mark_dirty(1);
         g.spread_overhang();
         assert_eq!(dirty(&g), [0, 1, 2]);

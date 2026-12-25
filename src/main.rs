@@ -2987,7 +2987,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // pipeline is otherwise compiled at the first partial repaint.
     let mut compiler_release = Some(Instant::now() + Duration::from_secs(2));
     let mut blitter = None;
-    let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     #[derive(Clone, Copy)]
     struct RowPaint {
@@ -3466,7 +3465,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if !egl_context.context_lost() { buffer.destroy(gl); }
                 }
                 spare_expiry = None;
-                spare_margins_valid = false;
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
                 confirmed_outputs.clear();
@@ -3636,7 +3634,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             compiler_release = Some(Instant::now() + Duration::from_secs(2));
             spare_fbo = None;
             spare_expiry = None;
-            spare_margins_valid = false;
             blit_history = Default::default();
             previous_layout.clear();
             previous_background = None;
@@ -3762,7 +3759,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 configure_text(&mut text_renderer, &new_cfg);
                 config_bg = new_cfg.appearance.background_rgb();
                 previous_background = None;
-                spare_margins_valid = false;
                 cfg = new_cfg;
                 ime_enabled = cfg.terminal.ime;
 
@@ -4043,7 +4039,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if let Some(buffer) = spare_fbo.take() { buffer.destroy(gl); }
                     reuse_scroll = u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
                     spare_expiry = None;
-                    spare_margins_valid = false;
                     blit_history = Default::default();
                     previous_layout.clear();
                     previous_background = None;
@@ -6127,7 +6122,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     buffer.destroy(gl);
                     info!("Released idle scroll framebuffer");
                 }
-                spare_margins_valid = false;
                 spare_expiry = None;
             }
             if !needs_redraw && !display_paused && restore.master && scanout.deadline().is_none()
@@ -6456,9 +6450,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.scroll_offset == 0 && !term.is_synchronized_update()
             && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
             && term.grid.image_placements.is_empty();
-        // After the first copy each buffer has the same untouched margins.
-        // Reset on any change that could place other content there.
-        if full_clear || !track_scroll { spare_margins_valid = false; }
         let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
         if shift > 0 {
             let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
@@ -6473,12 +6464,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             if let Some(dst) = &mut spare_fbo {
-                if !spare_margins_valid {
-                    dst.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
-                    spare_margins_valid = true;
-                }
                 dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
-                                 shift as i32 * cell_h as i32);
+                                 shift as i32 * cell_h as i32, canvas_bg);
                 std::mem::swap(dst, cached);
                 term.grid.scroll_copied(shift);
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
@@ -6586,9 +6573,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // LCD filtering and italic bearings can extend past the first
             // and last columns. Erase those fringes with the affected rows.
             // A split pane must never clear its neighbour's pixels.
+            // Accents and descenders do the same above and below the grid.
+            let (mut above, mut below) = (0.0, 0.0);
             if !multi_pane {
-                rect.x = 0.0;
-                rect.width = screen_w as f32;
+                above = rect.y;
+                below = screen_h as f32 - rect.y - grid.rows() as f32 * cell_h;
+                rect = pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32);
             }
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
@@ -6596,7 +6586,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let first = rows.next()?;
                     let mut end = first + 1;
                     while rows.next_if_eq(&end).is_some() { end += 1; }
-                    Some((rect.x, rect.y + first as f32 * cell_h, rect.width, (end - first) as f32 * cell_h))
+                    let mut top = pane.rect.y + first as f32 * cell_h;
+                    let mut height = (end - first) as f32 * cell_h;
+                    if first == 0 { top -= above; height += above; }
+                    if end == grid.rows() { height += below; }
+                    Some((rect.x, top, rect.width, height))
                 });
                 fbo.clear_regions(gl, bands, display_config.rotation, bg_color);
             } else {
