@@ -652,7 +652,8 @@ impl LcdGlyphAtlas {
             place_cjk(g, ch, self.cell_width, self.font_size)
         } else {
             let mut found = None;
-            for (_path, font) in &mut self.font_fallbacks {
+            // The regular glyph came from the last matching font.
+            for (_path, font) in self.font_fallbacks.iter_mut().rev() {
                 if let Some(g) = font.rasterize_with_phase(ch, phase) {
                     found = Some(g);
                     break;
@@ -906,7 +907,8 @@ impl LcdGlyphAtlas {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
-        for (_path, font) in &mut self.font_fallbacks {
+        // Same order as the regular glyph, so both styles use one typeface.
+        for (_path, font) in self.font_fallbacks.iter_mut().rev() {
             if let Some(g) = try_font!(font) {
                 return Some(g);
             }

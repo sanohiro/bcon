@@ -26,6 +26,18 @@ pub use freetype::{FtFont, FtGlyph, LcdMode};
 #[allow(unused_imports)]
 pub use lcd_atlas::LcdGlyphAtlas;
 
+/// Whether an open font file can stay mapped. Package managers replace fonts
+/// atomically and users cannot modify the mapped inode. Any other font can be
+/// overwritten in place, and reading past its new end would raise SIGBUS.
+fn can_map(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    const PACKAGED: &str = "/usr/share/fonts";
+    path.starts_with(PACKAGED)
+        && file.metadata().is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+        && std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .is_ok_and(|actual| actual.starts_with(PACKAGED))
+}
+
 // Glyph UVs refer to a square logical atlas. Back only occupied shelves
 // with texture storage, growing in powers of two to keep UV scaling exact.
 fn texture_rows(used: u32, limit: u32) -> u32 {

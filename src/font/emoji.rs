@@ -592,22 +592,14 @@ pub struct EmojiLoader {
 
 fn font_data(mut file: &File, path: &Path) -> std::io::Result<Mmap> {
     use std::io::{Error, ErrorKind, Read};
-    use std::os::unix::fs::MetadataExt;
 
     let meta = file.metadata()?;
     if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "expected a font file")); }
-    use std::os::fd::AsRawFd;
-    if path.starts_with("/usr/share/fonts") && meta.uid() == 0 && meta.mode() & 0o022 == 0
-        && std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .is_ok_and(|actual| actual.starts_with("/usr/share/fonts"))
-    {
-        // SAFETY: package-managed fonts are replaced atomically and users
-        // cannot modify the mapped inode.
+    if super::can_map(file, path) {
+        // SAFETY: nobody can truncate or modify the mapped inode.
         return unsafe { Mmap::map(file) };
     }
 
-    // A user font can be overwritten in place. Keep a stable snapshot so
-    // truncating it cannot cause SIGBUS during a later glyph lookup.
     let len = usize::try_from(meta.len())
         .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
     let mut data = memmap2::MmapMut::map_anon(len)?;

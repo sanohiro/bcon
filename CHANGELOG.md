@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deleting visible Kitty images keeps those in scrollback.
 - Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
 - A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
+- Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
+- A character drawn with a fallback font keeps the same typeface in bold and italic.
 
 ### Performance
 
