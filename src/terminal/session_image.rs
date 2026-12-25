@@ -230,7 +230,7 @@ impl SessionImageOpener {
             let data = kitty::read_regular_image(&file, params)
                 .and_then(|data| kitty::decode_payload(params, data))
                 .map_err(anyhow::Error::msg)?;
-            cleanup.after_read(&file)?;
+            if let Err(e) = cleanup.after_read(&file) { cleanup_failed(&e); }
             return Ok(data);
         }
         let uid = login_uid.filter(|id| *id != 0).map(Uid::from_raw);
@@ -275,7 +275,7 @@ impl SessionImageOpener {
             *slot = None;
             return Err(e.into());
         }
-        ensure!(ack == [0], "temporary image cleanup failed");
+        if ack != [0] { cleanup_failed(&"refused by the login session"); }
         pixels.map_err(anyhow::Error::msg)
     }
 
@@ -378,6 +378,11 @@ fn serve(mut input: impl Read + AsRawFd) -> Result<()> {
     }
 }
 
+/// The image was read, so show it even if its file has to stay.
+fn cleanup_failed(reason: &dyn std::fmt::Display) {
+    log::warn!("Kitty: cannot remove temporary image: {reason}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +468,24 @@ mod tests {
         symlink(dir.path().join("ordinary"), &link).unwrap();
         assert!(open_staged(&link, true).is_err());
         assert!(Source::File.open("/dev/null").is_err());
+    }
+
+    #[test]
+    fn a_temporary_file_that_cannot_be_removed_is_still_displayed() {
+        if Uid::effective().is_root() { return; }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("tty-graphics-protocol-locked");
+        std::fs::write(&path, b"RGB").unwrap();
+        let mode = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        let params = KittyParams {
+            format: kitty::KittyFormat::Rgb, width: 1, height: 1,
+            transmission: kitty::KittyTransmission::TempFile, ..Default::default()
+        };
+        let image = SessionImageOpener::read(&mut None, None, Source::Temporary,
+            path.to_str().unwrap(), &params, Vec::new());
+        mode(0o700);
+        assert!(image.is_ok(), "{:?}", image.err());
     }
 
     #[test]
