@@ -1227,6 +1227,38 @@ fn narrow_emoji_average_their_texels() {
 }
 
 #[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans, DejaVu Serif and DejaVu Sans Mono"]
+fn every_style_of_a_character_uses_one_fallback_font() {
+    use crate::font::lcd_atlas::FontStyle;
+    with_gl(|gl| {
+        let load = |family| {
+            let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font(family).unwrap();
+            crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), 20,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap()
+        };
+        // Both fallbacks have the first character. Only the order in which
+        // text needed them differs.
+        let glyphs = |fonts: &[&'static str], early: bool| {
+            let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), 20, None, None,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+            for (i, font) in fonts.iter().enumerate() {
+                atlas.add_fallback(std::rc::Rc::new((font.into(), 0)), load(font));
+                if i == 0 && early { atlas.ensure_glyph('Ҵ'); }
+            }
+            atlas.ensure_glyph('Ҵ');
+            atlas.ensure_glyph_phased('Ҵ', 0.5);
+            atlas.ensure_glyph_styled('Ҵ', FontStyle::Bold, 0.);
+            [atlas.get_glyph('Ҵ'), atlas.get_glyph_phased('Ҵ', 0.5), atlas.get_glyph_styled('Ҵ', 0., FontStyle::Bold)]
+                .map(|g| { let g = g.unwrap(); (g.width, g.height, g.bearing_x, g.bearing_y, g.advance) })
+        };
+        let (sans, serif) = (glyphs(&["DejaVu Sans"], false), glyphs(&["DejaVu Serif"], false));
+        for i in 0..3 { assert_ne!(sans[i], serif[i]); }
+        assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], true), sans);
+        assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], false), serif);
+    });
+}
+
+#[test]
 #[ignore = "requires Mesa surfaceless EGL, DejaVu Sans and DejaVu Sans Mono"]
 fn wide_fallback_symbols_fit_one_cell() {
     with_gl(|gl| for size in [12, 16, 20, 28] {
