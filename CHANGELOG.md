@@ -71,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
 - Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
 - A character drawn with a fallback font keeps the same typeface in bold and italic.
+- Vector color emoji (COLR fonts such as Noto-COLRv1, the Fedora default) keep their relative size and position. `🔸` was drawn as large as `🔶`.
 
 ### Performance
 
