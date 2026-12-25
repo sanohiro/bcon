@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.
 - Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
 - Without root, splits and tabs start the same shell as the first pane, taken from `$SHELL` or else the account. The first pane also inherits its directory to splits and copies its path when the two differ.
+- Squeezing a pane to one column, for example with a much larger font, no longer removes every wide character from its history.
 - Widening a pane no longer erases zsh output that had no trailing newline.
 - Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
 - Selections, search matches and copied text stay on their text while the view or output scrolls.

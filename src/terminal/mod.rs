@@ -1273,6 +1273,7 @@ impl Terminal {
         (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
         max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<PaneUser>,
     ) -> Result<Self> {
+        let cols = cols.max(grid::MIN_COLUMNS);
         let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
         if cell_width > 0 && cell_height > 0 {
             grid.image_cell_size = Some((cell_width, cell_height));
@@ -1347,6 +1348,7 @@ impl Terminal {
 
     /// Reflow once using the final grid and pixel dimensions, then notify the PTY.
     pub fn resize_with_cells(&mut self, cols: usize, rows: usize, width: u32, height: u32) {
+        let cols = cols.max(grid::MIN_COLUMNS);
         if (cols, rows, width, height) == (self.grid.cols(), self.grid.rows(), self.cell_width, self.cell_height) {
             return;
         }
@@ -1438,6 +1440,7 @@ impl Terminal {
 
     /// Resize terminal (when font size changes)
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        let new_cols = new_cols.max(grid::MIN_COLUMNS);
         if (new_cols, new_rows) != (self.grid.cols(), self.grid.rows()) {
             self.apply_resize(new_cols, new_rows);
         }

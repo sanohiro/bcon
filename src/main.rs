@@ -7995,11 +7995,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let r = pane.rect;
         let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
         let clip = (r.x, r.y, r.width, h);
+        // The narrowest grid can be wider than its pane.
+        let clipped = shift > 0.0 || r.width < terminal::grid::MIN_COLUMNS as f32 * cell_w;
         let clip_view = || {
             gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
                 display_config.width, display_config.height);
         };
-        if shift > 0.0 { clip_view(); }
+        if clipped { clip_view(); }
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
         // to avoid cursor trails in cached content
@@ -8033,7 +8035,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Smooth scrolling and edit reuse already have an active scissor.
         let flush_images = |renderer: &mut gpu::ImageRenderer| {
             if !renderer.retain_visible(clip) { return; }
-            let set_clip = !reuse_edit && shift == 0.0;
+            let set_clip = !reuse_edit && !clipped;
             if set_clip { clip_view(); }
             renderer.flush(gl, screen_w, screen_h, &term.images);
             if set_clip { unsafe { gl.disable(glow::SCISSOR_TEST); } }
@@ -8072,7 +8074,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             queue_placement(&mut image_renderer, placement);
         }
         flush_images(&mut image_renderer);
-        if !reuse_edit && shift > 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_edit && clipped { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
@@ -8988,10 +8990,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // This prevents cursor trails in cached content
         if !notification_panel_open {
             text_renderer.begin();
+            // The narrowest grid can be wider than its pane.
+            let pane_cols = ((tab_mgr.active_tab().active_pane().rect.width / cell_w + 0.01) as usize).max(1);
 
             if let Some(ref cm) = term.copy_mode {
                 // Copy mode cursor (yellow outline)
-                let cursor_x = margin_x + cm.cursor_col as f32 * cell_w;
+                let cursor_x = margin_x + cm.cursor_col.min(pane_cols - 1) as f32 * cell_w;
                 let cursor_y = margin_y + cm.cursor_row as f32 * cell_h;
                 let border = 2.0_f32;
                 // Top edge
@@ -9048,6 +9052,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         };
                         (col, false)
                     });
+                    let cursor_col = cursor_col.min(pane_cols - 1);
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
                     let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
@@ -9124,7 +9129,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // A block cursor covers both cells of a wide character.
                     let cursor_cell = grid.cell(cursor_row, cursor_col);
-                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 {
+                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 && cursor_col + 1 < pane_cols {
                         cell_w * 2.0
                     } else {
                         cell_w

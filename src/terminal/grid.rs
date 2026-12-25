@@ -82,6 +82,9 @@ pub struct Hyperlink {
 
 /// Column indexes in compact rows take 16 bits.
 const MAX_COLUMNS: usize = u16::MAX as usize;
+/// A narrower grid has no place for wide characters, so reflowing to one
+/// column would remove them from the whole history.
+pub const MIN_COLUMNS: usize = 2;
 
 /// Maximum scrollback lines
 const MAX_SCROLLBACK: usize = 10000;
@@ -1833,7 +1836,7 @@ impl Grid {
 
     /// Create grid with specified size and scrollback limit
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
-        let cols = cols.clamp(1, MAX_COLUMNS);
+        let cols = cols.clamp(MIN_COLUMNS, MAX_COLUMNS);
         let rows = rows.max(1);
         // Initialize default tab stops at every 8th column
         let mut tab_stops = vec![false; cols];
@@ -2572,13 +2575,15 @@ impl Grid {
     }
 
     fn soft_wrap(&mut self) {
-        self.wrapped_lines[self.cursor_row] = true;
         self.cursor_col = 0;
         if self.cursor_row == self.scroll_bottom {
+            self.wrapped_lines[self.cursor_row] = true;
             self.scroll_up(1);
         } else if self.cursor_row + 1 < self.rows {
+            self.wrapped_lines[self.cursor_row] = true;
             self.cursor_row += 1;
         }
+        // Below a scrolling region the last row is overwritten instead.
     }
 
     /// Combine combining character (dakuten, handakuten, etc.) with previous cell using NFC normalization
@@ -2647,7 +2652,7 @@ impl Grid {
             if let Some((_, true)) = extend(&mut head.grapheme, ch) {
                 // Never store a wide presentation in a single cell. Consume
                 // the modifier without replacing the base when it cannot wrap.
-                if self.cols < 2 || !self.modes.auto_wrap || row != self.cursor_row
+                if !self.modes.auto_wrap || row != self.cursor_row
                     || (row != self.scroll_bottom && row + 1 >= self.rows)
                 {
                     return true;
@@ -3057,7 +3062,7 @@ impl Grid {
         self.resolve_pending_wrap();
         // Wide character doesn't fit at right edge -> fill current cell with space and move to next line
         if char_width == 2 && self.cursor_col + 1 >= self.cols {
-            if !self.modes.auto_wrap || self.cols < 2 { return; }
+            if !self.modes.auto_wrap { return; }
             self.clear_wide_char_at(self.cursor_row, self.cursor_col);
             let spacer = Cell::wide_spacer(self.pen.fg, self.pen.bg, self.pen.attrs);
             let (col, line) = (self.cursor_col, &mut self.cells[self.cursor_row]);
@@ -5419,7 +5424,7 @@ impl Grid {
     pub(super) fn resize_tracking(&mut self, new_cols: usize, new_rows: usize,
         positions: &mut [Option<(usize, usize)>; 4],
     ) {
-        let new_cols = new_cols.clamp(1, MAX_COLUMNS);
+        let new_cols = new_cols.clamp(MIN_COLUMNS, MAX_COLUMNS);
         let new_rows = new_rows.max(1);
         let oldest = self.scrollback_total - self.scrollback.len() as u64;
         // Inline images consume whole rows. Keep their previous heights until
@@ -5908,11 +5913,6 @@ fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<C
 
         // Wide character doesn't fit at right edge
         if w == 2 && col + 1 >= new_cols {
-            if new_cols < 2 {
-                // Terminal too narrow for wide chars — skip
-                i += 2; // skip head + continuation
-                continue;
-            }
             // Fill remaining with space and wrap
             if col < new_cols {
                 current_row[col] = Cell::wide_spacer(cell.fg, cell.bg, cell.attrs);
@@ -6406,9 +6406,36 @@ mod tests {
         assert!(g.scrollback.len() > 100);
         assert!(g.scrollback.iter().all(|r| r.cells.get().is_none()));
         g.enter_alternate_screen();
+        g.put_char('a');
         g.put_char('日');
+        g.resize(2, 3);
+        assert_eq!(g.cell(0, 1).width, 1);
+    }
+
+    #[test]
+    fn a_pane_squeezed_to_one_column_keeps_wide_characters() {
+        let mut g = Grid::with_scrollback(10, 3, 100);
+        for line in ["a日本b", "漢字", "x"] {
+            for ch in line.chars() { g.put_char(ch); }
+            g.carriage_return();
+            g.linefeed();
+        }
         g.resize(1, 3);
-        assert_eq!(g.cell(0, 0).width, 1);
+        g.resize(10, 3);
+        let history = (0..g.scrollback_len()).flat_map(|i| g.scrollback_row(i).unwrap().iter());
+        let screen = (0..g.rows()).flat_map(|r| g.screen_row(r).iter());
+        let text: String = history.chain(screen).filter(|c| c.width != 0).map(|c| c.ch()).collect();
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["a日本b", "漢字", "x"]);
+    }
+
+    #[test]
+    fn overwriting_the_row_below_a_region_does_not_continue_it() {
+        let mut g = Grid::new(4, 3);
+        g.set_scroll_region(1, 2);
+        g.move_cursor_to(3, 1);
+        for ch in "abcde".chars() { g.put_char(ch); }
+        assert_eq!(rows_text(&g)[2], "ebcd");
+        assert!(!g.is_line_wrapped(2));
     }
 
     #[test]
@@ -6431,9 +6458,9 @@ mod tests {
     #[test]
     fn a_widening_selector_needs_room_for_both_cells() {
         for (base, selector) in [('❤', '\u{fe0f}'), ('1', '\u{20e3}'), ('✌', '🏽')] {
-            for cols in [1, 4] {
+            for cols in [2, 4] {
                 let mut g = Grid::new(cols, 2);
-                g.modes.auto_wrap = cols == 1;
+                g.modes.auto_wrap = false;
                 g.cursor_col = cols - 1;
                 g.put_char(base);
                 g.clear_dirty();
@@ -6646,12 +6673,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_dimensions_keep_one_addressable_cell() {
+    fn zero_dimensions_keep_the_smallest_grid() {
         let mut grid = Grid::new(0, 0);
-        assert_eq!((grid.cols(), grid.rows()), (1, 1));
+        assert_eq!((grid.cols(), grid.rows()), (MIN_COLUMNS, 1));
         grid.resize(4, 3);
         grid.resize(0, 0);
-        assert_eq!((grid.cols(), grid.rows()), (1, 1));
+        assert_eq!((grid.cols(), grid.rows()), (MIN_COLUMNS, 1));
         assert_eq!(grid.shown_cursor(), (0, 0, true));
     }
 
