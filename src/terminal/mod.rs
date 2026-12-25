@@ -9866,6 +9866,17 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn kitty_image_leaving_a_one_row_screen_requests_a_redraw() {
+        let mut t = term(10, 1, b"\x1b[?1049habc\r\x1b_Ga=t,i=42,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        t.grid.output_changed = false;
+        // The image scrolls out with the text and leaves no placement behind.
+        feed(&mut t, b"\x1b_Ga=p,i=42,c=10,r=1,q=2\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert_eq!(row_text(&t, 0).trim(), "");
+        assert!(t.grid.output_changed);
+    }
+
+    #[test]
     fn kitty_stay_clips_both_edges_on_the_alternate_screen() {
         let mut t = term(10, 4, b"\x1b[?1049h\x1b[1;2H");
         feed(&mut t, b"\x1b_Ga=T,i=42,C=1,c=2,r=3,f=24,s=1,v=1,q=2;/wAA\x1b\\");

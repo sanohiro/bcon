@@ -5155,6 +5155,9 @@ impl Grid {
                     self.scroll_up(batch);
                     remaining -= batch;
                 }
+                // The text moved even if the image left a one-row region
+                // entirely and no placement reports the change.
+                self.output_changed = true;
                 if let Some(mut p) = deferred.take() {
                     let room = self.cursor_row - self.scroll_top;
                     let clipped = scroll_needed.saturating_sub(room);
