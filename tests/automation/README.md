@@ -99,6 +99,35 @@ For the isolated COLRv1 test, point `BCON_COLRV1_FONT` at Noto-COLRv1.ttf and
 run `cargo test --locked --bin bcon colrv1_emoji_and_sequences -- --ignored`.
 CI tests a pinned font. Fedora exercises the distribution font.
 
+For the fallback test, set `BCON_CBDT_FONT` to a full NotoColorEmoji.ttf
+and run `cargo test --locked --bin bcon complete_emoji_precedes_component_fallback -- --ignored`.
+The test removes the 👩‍💻 bitmap from the primary strike index in memory,
+keeps the individual components and opens a second copy on demand.
+It also checks the complete primary, cache reuse, atlas exhaustion and resize.
+
+To check fallback beyond the built-in family list, give the test process an
+isolated fontconfig configuration. Use the same absolute `BCON_CBDT_FONT`
+path as above. The scan rule changes the family reported by fontconfig
+without modifying the font file.
+
+```sh
+fixture=$(mktemp -d)
+mkdir "$fixture/fonts" "$fixture/cache"
+ln -s "$BCON_CBDT_FONT" "$fixture/fonts/fixture.ttf"
+cat >"$fixture/fonts.conf" <<EOF
+<fontconfig>
+  <dir>$fixture/fonts</dir>
+  <cachedir>$fixture/cache</cachedir>
+  <match target="scan">
+    <edit name="family" mode="assign_replace"><string>Fixture Color</string></edit>
+    <edit name="fullname" mode="assign_replace"><string>Fixture Color</string></edit>
+  </match>
+</fontconfig>
+EOF
+FONTCONFIG_FILE="$fixture/fonts.conf" cargo test --locked --bin bcon \
+    emoji_fallback_discovers_an_unlisted_family -- --ignored
+```
+
 ## Arch Linux and AUR
 
 Run `tests/automation/qemu/test arch` on an x86_64 host with the QEMU
@@ -1545,6 +1574,16 @@ BCON_EXPECT_RENDERER=virgl tests/automation/gpu-bench auto
 BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
 ```
 
+For visual review, install Noto Sans CJK and prepare the pinned
+`work/qemu/mono.ttf` with the QEMU runner. Set `BCON_TEST_TEXT_DIR` to a
+fresh directory when running the benchmark. It writes `r8-{12,14,16,20}.png`
+and `lcd-{12,14,16,20}.png` after timing. The four bands use white, pale
+gray, black and navy backgrounds. These are regular, unshaped glyphs with
+Light hinting and the Default LCD filter. The fixed LCD suppression values
+are 0.75 on light and 0 on dark backgrounds. Compare with a guest capture
+for shaping, styles and per-cell suppression. `BCON_TEST_TEXT_PNG` still
+writes the original three-size horizontal LCD sample to a single file.
+
 For another driver, use `tests/automation/gpu-bench auto` and check the
 printed GL renderer. Set `BCON_EXPECT_RENDERER` to require a substring.
 The WSL launcher preloads the D3D12 libraries for driver cleanup at exit.
@@ -1578,3 +1617,65 @@ unpack stride is reset, and samples
 emoji colors on both sides of a texture expansion. It then checks image replacement
 using fresh IDs, a size change and texture cache invalidation. This isolates rendering. PTY input,
 frame scheduling, KMS and physical display latency are outside its scope.
+
+### Text and separator review
+
+Run `tests/automation/qemu/test --only geometry unicode row-damage` first
+to prepare the guest and debug binary. After changing product code, rebuild
+with `cargo build --locked`. Use a fresh output directory for each run.
+
+```sh
+source work/qemu/env
+python3 tests/automation/qemu/text_review.py work/text-trials/guest-01
+GALLIUM_DRIVER=llvmpipe cargo test --locked --bin bcon powerline_outline_instances -- --ignored --nocapture
+```
+
+The guest captures the common sample, changes the font size in 2px steps,
+and checks the first light box against a cut line and shifted row. It compares
+restored rows with the original frame. With Python 3.10 or later, the Unicode
+names supply an independent reference for all 64 sextant masks on both
+backgrounds. The test checks 19 solid block strips against the cell dimensions
+at each size. It also checks the block cursor, restoration, overline,
+strikethrough and hidden text. Inspect the cursor and selection PNGs
+separately. For the 109 straight box characters the test decodes Unicode
+names, checks stroke counts and edge profiles, and verifies cursor damage
+and restoration at a mixed corner. It also checks two-cell OSC 66 strokes,
+including under the cursor, and samples both blink phases to verify the
+sextant background. The GPU test counts submitted instances
+for a two-row fixture.
+
+For shaping, use the same regular TTF at face index zero on both sides.
+The host prints the raw clusters, IDs, advances and offsets in font units,
+inclusive horizontal ink bounds in pixels at 16px, and the resulting grid
+slots. Set `BCON_FONT_INDEX` for a different face in the host report only.
+
+```sh
+export BCON_FONT="$(fc-match -f '%{file}' 'JetBrains Mono')"
+cargo test --locked --bin bcon report_shaping_positions -- --ignored --nocapture
+cargo test --locked --bin bcon ligature_boundaries_match_individual_glyph_pixels -- --ignored --nocapture
+python3 tests/automation/qemu/shaping_review.py work/text-trials/shaping-01 "$BCON_FONT"
+```
+
+Check the family returned by fontconfig before interpreting the output.
+The guest records the file hash, shows normal, bold and italic rows, moves
+the cursor over arrows and combining marks, checks restoration, then selects
+part of an operator and searches for `=`. The host shapes the marks directly
+to expose offsets. The normal terminal handles multi-scalar cells in its
+separate cluster renderer, so their empty row slots are expected.
+
+For review over SSH, build a self-contained HTML file from an explicit list
+of matching PNGs. Use a new directory containing only material for review.
+The page includes the full-resolution images, so it also works offline.
+
+```sh
+site=$(mktemp -d "$PWD/work/text-trials/site-XXXXXX")
+python3 tests/automation/text_review_page.py work/before work/after \
+    "$site/index.html" text.png symbols-16.png
+python3 -m http.server 8765 --bind 127.0.0.1 --directory "$site"
+```
+
+From your local machine, run `ssh -N -L 8765:127.0.0.1:8765 user@host`
+with your SSH destination and open [the comparison](http://127.0.0.1:8765/).
+Use the arrow keys to switch images at the same position. The viewer labels
+the two inputs. For a blind comparison, randomize their order and keep the
+key outside the served directory.

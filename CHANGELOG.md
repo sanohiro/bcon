@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sextant block characters (U+1FB00 through U+1FB3B) render directly on the cell grid, including under a block cursor, even when the font lacks them.
+
 ### Changed
 
+- When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
 - The color emoji font is no longer copied into memory, and shader compiler data is released after startup. Together this saves about 18 MB with Mesa and Noto Color Emoji.
@@ -20,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bcon@.service` no longer limits capabilities. Login shells inherited the limit, so even `sudo` could not run `ping`, `ip`, `nft` or `chroot`. Install the new unit and restart the service or reboot to apply it.
 
 ### Fixed
+
+- Strikethrough now continues across generated box lines, block elements and Powerline separators. Overlines remain visible over block and Powerline backgrounds.
 
 #### Stability
 
@@ -48,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Rendering
 
+- Box lines span both cells when requested with OSC 66, including under a block cursor. Blinking block characters keep their background when the foreground disappears.
+- Heavy, double and mixed box lines now meet at consistent positions across cells, including under the cursor.
+- Opposite block characters now share the same pixel boundary. Bar graphs keep their edge strokes under the block cursor.
 - The cursor stays inside the pane while waiting for text to wrap. A block cursor covers the entire wide character at the right edge.
 - Translucent highlights blend with images underneath them. Box corners no longer miss their outermost pixel.
 - The hardware mouse pointer turns with the display.

@@ -22,6 +22,164 @@ typing, scrolling or startup. Evaluate appearance separately from shader cost.
 5. Compare hinting and LCD filters by size, luminance-aware weight correction
    and underline exclusion independently.
 
+## Combined VT results (2026-12-23)
+
+Compare the initial renderer at cdf305c with ef9f3c6 on KVM and llvmpipe.
+Run `tests/automation/qemu/test rows --mixed-styles A B B A` and repeat
+in reverse order with release binaries. The median of four edit p50s
+changed from 1.94 to 1.92 ms. The median edit p95 rose from 4.05 to
+4.29 ms and the one-row scroll p95 from 4.27 to 4.40 ms. The ranges
+overlapped. Keep the visual fixes and repeat the latency measurements
+on physical hardware. The [trial log](text-plan/progress.ja.md#統合版の評価)
+includes ranges, first-use timing and memory.
+
+## Straight box lines (2026-12-23)
+
+Use the same integer stroke positions for all 109 straight box characters
+in the text and cursor passes. Use the requested OSC 66 width for stroke
+length and the regular cell width for the gap between double strokes.
+The font previously changed the weight or
+position of an arm at a join. The four arms specify light, heavy, double
+or absent. For a double corner, join the inner and outer rails separately.
+At a mixed corner, extend the single stroke to the far rail. At a through
+double line, stop the single stroke at the near rail to preserve the gap.
+Checking edge profiles alone missed disconnected mixed corners, so the
+tests also check four-way pixel connectivity.
+
+Keep dashes, diagonal lines and arcs separate. A fixed inter-dash gap
+helped small vertical lines, but a five-pixel cell cannot show four distinct
+dashes with a gap between each pair of adjacent cells. The progress bar
+trial checked glyph names because the last six characters in the tested
+private-use range were spinner frames.
+
+## Eighth blocks (2026-12-23)
+
+Use one rounded boundary for opposite pieces. For instance, at a width of
+10 pixels, independently rounding both widths upward makes the 7/8 and
+1/8 strips cover 11 pixels in total. The shared boundary gives 9 and 1.
+Keep each interior boundary at least one pixel from either edge when
+the dimension is at least two pixels. Without this constraint a four-pixel
+cell loses the right eighth. Use the same rectangles under a block cursor.
+The tests cover dimensions 2 through 512 and compare 19 glyphs against
+guest pixels on both backgrounds. Quadrants, shades and braille are unchanged.
+
+## Sextant blocks (2026-12-23)
+
+Draw U+1FB00 through U+1FB3B as two columns and three rows, skipping
+the four masks already represented by space, left half, right half and
+full block. Round shared edges once and emit at most three rectangles.
+Use the same geometry under the block cursor and exclude these characters
+from ligature runs. The old path showed missing-glyph boxes on the guest.
+At 12, 16 and 20 px, all 64 masks matched the independent Unicode name
+reference on both backgrounds in `tests/automation/qemu/text_review.py`.
+Diagonal wedges and private-use progress bars remain separate trials.
+
+## Shaping and color probes (2026-12-23)
+
+The synthetic one-to-many substitution exposed a lost base glyph. Keep
+that prototype separate until tested on real affected fonts. Styled
+JetBrains Mono arrows joined, but the separate components of `!==` were
+easier to distinguish at 12 px. In Monaspace Neon the preferred arrow
+and equality variants differed. Leave feature selection unchanged.
+Cascadia Code returned to identical pixels at weight 400 after weight
+500 with fresh atlases. Neither a global weight change nor a one-pixel
+CJK baseline adjustment consistently improved both backgrounds.
+HarfRust and rustybuzz agreed on glyph positions and clusters across
+60 samples, including 14 with missing glyphs. This comparison provides
+no reason to change the production dependency.
+
+| Stage | Representation in the tested path |
+|---|---|
+| Grayscale glyph atlas | R8 coverage |
+| Text and UI colors | Encoded RGB values in the shader output |
+| Emoji atlas | Premultiplied color, sRGB texture decoded on sampling |
+| Emoji fragment output | Encoded RGB, linear alpha |
+| Terminal framebuffer and presentation | RGBA8 with encoded values, blit to ARGB8888 |
+
+In llvmpipe, changing only the framebuffer to SRGB8_ALPHA8 moved a
+half-alpha white disc on black from 128 to 188, but also changed an
+opaque gray from 128 to 187. Keep RGBA8 until all shader outputs and
+presentation agree. Dual-source blending reduced LCD fringes over
+stripes when the supplied background was wrong. Physical RGB order,
+transparency and video still need testing. For 4× enlargement, rerasterizing
+at 64 px preserved the strokes of 鬱 better than scaling a 16 px raster.
+
+## Atlas pressure (2026-12-23)
+
+Fill each 2048-square atlas with distinct CJK or emoji entries. At test
+sizes 16, 24 and 48, the 4 MiB text atlas admitted 9974, 5357 and 1610
+entries. The 16 MiB color atlas admitted 3600, 1681 and 400. These are
+fixture sizes, independent of the terminal's configured font size. After
+overflow, recycling restored all four ideographs and four emoji. Run
+`recycled_atlases_match_a_fresh_frame` with the ignored GPU tests to
+exercise two rebuilds on smaller textures. This does not cover a single
+visible frame whose working set exceeds the atlas capacity.
+
+## Color emoji fallback (2026-12-23)
+
+Try the specified face first. Look for a complete color glyph in the
+remaining candidates before falling back to individual components.
+After the standard paths, try known families and then color faces in
+fontconfig's emoji preference order. Keep faces with overlapping character
+sets because they may supply different ligatures.
+Retain the results, including failed loads. Key the atlas by face and
+glyph ID and invalidate sequence choices when changing strike size.
+
+For the visual test, remove only the woman + ZWJ + laptop ligature
+from the GSUB table of Noto Color Emoji. Set that file as the preferred
+font in the guest and leave the complete Noto installation in place.
+Compare `👩‍💻x 👩x 💻x 👩🏽‍💻x 👨‍💻x 🇯🇵x 1️⃣x` on white and black.
+The old fallback lost the laptop. Putting two tiny images side by side
+made the laptop look like a blue dash at 12px. Using the complete glyph
+from the second font matched the full-font control pixel for pixel at
+12, 16 and 20px, including cursor, edit and restored frames.
+
+In two release ABBA rounds on the host, the first missing ligature took
+0.49 ms median including opening the fallback, up from 0.22 ms for just
+the first component. With full Noto the same glyph took 0.24 ms in both
+versions. Ten cached samples occupied ten slots and used one face with
+full Noto. Repeated lookups averaged 35–37 ns across those samples.
+The KVM mixed-edit p95 ranges overlapped (2.31–2.71 ms before and
+2.33–2.70 ms after). The first mixed edit took 9.39–9.91 ms before
+and 10.01–10.73 ms after. These timings include llvmpipe rendering.
+The edit, mixed-style and scroll captures matched across all four runs.
+
+## White backgrounds and decorations (2026-12-23)
+
+Use `BCON_TEST_TEXT_DIR` with the [GPU benchmark](../tests/automation/README.md#offscreen-gpu-timing)
+for matching R8 and horizontal LCD sheets. The default R8 output on
+llvmpipe was 151, 149 and 106 for masks 95, 96 and 128 on white. Reducing
+the compensation to 85% produced 163, 162 and 125. The thin horizontal
+strokes of 警 looked weaker at small sizes. Reducing compensation near
+dense strokes or only in the midtones showed no clear advantage at native
+size. Enabling FreeType outline darkening also made dense characters heavier
+on black. Keep the existing defaults. These were framebuffer comparisons,
+without a physical subpixel panel.
+
+The generated shapes bypassed the normal strike pass. Block and Powerline
+backgrounds also covered an earlier overline. Both now reach the strike
+pass and paint their overlines after their backgrounds. Single, double,
+curly and colored underlines used a separate pass and matched the baseline.
+The [VT fixture](../tests/automation/README.md#text-and-separator-review)
+checks strike and overline continuity, inverse and hidden text, and edit
+restoration at 16px. At 20px a separate comparison found the same two
+one-level differences on a curly underline in both builds after restoring
+an unrelated row.
+
+KVM with llvmpipe at 1024×768, release `rows --mixed-styles`, two runs per
+version in baseline, candidate, candidate, baseline order. Values are the
+ranges of the two runs. All three workloads produced identical final PNGs.
+
+| Operation | Baseline median / p95 (ms) | Candidate median / p95 (ms) |
+|---|---|---|
+| Single edit | 1.93–1.95 / 4.76–4.83 | 1.90–1.96 / 3.86–4.26 |
+| Mixed styles | 1.80–1.94 / 2.30–2.75 | 1.865–1.89 / 2.36–2.57 |
+| Scroll one row | 3.74–3.755 / 4.31–4.45 | 3.655–3.725 / 4.18–4.19 |
+
+First mixed edits took 9.25–10.03 ms and 8.89–9.09 ms respectively.
+After scrolling, process RSS was 127072–128908 KiB and 127228–127456 KiB.
+The comparison checks for regressions and does not establish a speedup.
+
 ## Review procedure
 
 Run the release GPU benchmark with BCON_TEST_TEXT_PNG pointing to a PNG

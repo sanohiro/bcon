@@ -136,7 +136,7 @@ class Guest:
     def enable_kitty_shm(self):
         """Compatibility hook for casty's runner. Shared memory works by default."""
 
-    def upload(self, *, installed=False, release=False):
+    def upload(self, *, installed=False, release=False, calibrate=True):
         if not installed:
             profile = "release" if release else "debug"
             subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target" / profile / "bcon"], check=True)
@@ -158,7 +158,9 @@ class Guest:
         archive = subprocess.check_output(["tar", "cf", "-", *files], cwd=self.tmp)
         self.shell("tar xf - && bash start.sh" + (" installed" if installed else ""), archive)
         self.ready("alphabet")
-        self.font = Font(Image.open(self.artifacts / "alphabet.png"))
+        # The screen reader assumes the pinned font and its 10x20 grid.
+        if calibrate:
+            self.font = Font(Image.open(self.artifacts / "alphabet.png"))
         self.shell("touch calibrated")
         self.expect("boot", lambda im: has_color(im.crop((0, 0, 200, 28)), (53, 184, 104), 1000))
         self.pid = self.shell("cat bcon.pid").strip()

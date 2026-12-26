@@ -16,6 +16,12 @@ because the hangup also ends its supervisor. drm-ffi 0.7.1 trusts the count of
 its second GETRESOURCES call, so a connector added in between is read from
 uninitialized memory.
 
+## Text rendering experiments of December 23
+
+The integrated changes cover decorations, emoji fallback, sextants, eighth
+blocks and straight box strokes. See the [progress log](docs/text-plan/progress.ja.md)
+for remaining trials. Refresh comparisons against current main before resuming.
+
 ## Memory use after 1.11.0
 
 Branch `perf/history-memory`, stacked on `fix/source-audit-1.11` (PR #89).
