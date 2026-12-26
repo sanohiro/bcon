@@ -121,6 +121,7 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
     }
     even_strokes(&mut bitmap, width as usize);
     Some(FtGlyph {
+        refined_curves: true,
         bitmap,
         width: width as u32,
         height: height as u32,
@@ -131,7 +132,7 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
 }
 
 // The contrast cutoff makes a thin diagonal look pinched next to a
-// nearly solid pixel. Lift only its weak edges, by at most 10/255.
+// nearly solid pixel. Lift only its weak edges, by at most 15/255.
 fn even_strokes(pixels: &mut [u8], width: usize) {
     let src = pixels.to_vec();
     let height = src.len() / width;
@@ -164,7 +165,12 @@ fn even_strokes(pixels: &mut [u8], width: usize) {
             if (pos >= 2 && src[i - 2 * step] > l) || (pos + 2 < limit && src[i + 2 * step] > r) {
                 continue;
             }
-            let d = ((peak - 224) / 3).min((128 - edges) / 2).min(l.min(r));
+            let gain = (peak - 224) / 3;
+            let weak = l.min(r);
+            // With off-center strokes the weaker edge can fall below
+            // the contrast cutoff. Taper the extra lift out by 32/255.
+            let extra = (32u8.saturating_sub(weak) / 2).min(gain / 2);
+            let d = (gain + extra).min((128 - edges) / 2).min(weak);
             // A bend can reach one sample from both axes.
             pixels[i - step] = pixels[i - step].max(l + d);
             pixels[i + step] = pixels[i + step].max(r + d);
@@ -202,6 +208,18 @@ mod tests {
         path.clear();
         cubic(&mut path, [right; 4]);
         assert_eq!(path, [right]);
+    }
+
+    #[test]
+    fn taper_the_lift_on_an_off_center_curve() {
+        // A slice through the upper right of の. One edge is below
+        // the default contrast cutoff and the other is clearly visible.
+        let mut arc = [122, 234, 7, 17, 251, 73, 0, 214, 120];
+        even_strokes(&mut arc, 3);
+        assert_eq!(arc, [122, 234, 7, 30, 251, 86, 0, 214, 120]);
+        let mut faint = [122, 234, 7, 2, 255, 73, 0, 214, 120];
+        even_strokes(&mut faint, 3);
+        assert_eq!(faint, [122, 234, 7, 4, 255, 75, 0, 214, 120]);
     }
 
     #[test]

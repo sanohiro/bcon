@@ -846,6 +846,38 @@ fn check_tone(
             );
             assert!(error <= 2);
 
+            // Compare the same 256 edge coverages in both polarities.
+            // Keep the selector through a cell split and a width fit.
+            let mut contrast = |refined_curves: bool, reverse: bool| {
+                let glyph = crate::font::lcd_atlas::GlyphInfo { refined_curves, ..ramp };
+                let dark = 44. / 255.;
+                let (fg, bg) = if reverse { (dark, 1.) } else { (1., dark) };
+                gl.clear_color(bg, bg, bg, 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_glyph_with_info(&glyph, 0., 0., [fg, fg, fg, 1.], [bg; 3], 0.);
+                // Change red by one code value to force two quads while
+                // keeping the measured green channel's endpoints fixed.
+                tr.split_cell_glyph(0, 0., 128., 2, |col| {
+                    ([bg - col as f32 / 255., bg, bg], col as f32)
+                });
+                assert_eq!(tr.instance_count(), 2);
+                tr.fit_text_width(0, 0., 256.);
+                tr.flush(gl, atlas, W, H);
+                let mut strip = [0; 256 * 4];
+                gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut strip));
+                strip.chunks_exact(4).map(|p| p[1].abs_diff((bg * 255.).round() as u8))
+                    .collect::<Vec<_>>()
+            };
+            let light = contrast(true, false);
+            let dark = contrast(true, true);
+            assert_eq!(light, contrast(false, false));
+            assert_eq!((dark[0], dark[255]), (0, 211));
+            assert!(dark.windows(2).all(|p| p[0] <= p[1]));
+            assert!(dark.iter().zip(&light).all(|(a, b)| a.abs_diff(*b) <= 3));
+            gl.clear_color(1., 1., 1., 1.);
+
             // Zero borders isolate a single sample and a two-row stroke.
             let mask = [
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 95, 95, 95, 0, 0, 0, 0, 0, 95, 95, 95, 0, 0,

@@ -240,6 +240,8 @@ impl LcdSubpixel {
 /// FreeType rasterization result
 #[allow(dead_code)]
 pub struct FtGlyph {
+    /// The mask came from the small grayscale CJK curve rasterizer.
+    pub(crate) refined_curves: bool,
     /// Bitmap data (grayscale: 1byte/pixel, LCD: 3bytes/pixel)
     pub bitmap: Vec<u8>,
     /// Bitmap width (pixels)
@@ -647,6 +649,7 @@ impl FtFont {
         let (width, height, data) = unpack_bitmap(&bitmap, self.lcd_mode)?;
 
         Some(FtGlyph {
+            refined_curves: false,
             bitmap: data,
             width,
             height,
@@ -872,6 +875,7 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
     for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
         let original = font.rasterize_with_phase('警', phase).unwrap();
         let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+        assert!(!g.refined_curves);
         let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
         assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
         assert_eq!(g.bearing_y, original.bearing_y + 1);
@@ -928,6 +932,7 @@ fn small_curves_follow_the_hinted_outline_at_native_size() {
     for ch in ['か', 'の', '人', '永'] {
         let native = font.rasterize(ch).unwrap();
         let refined = font.rasterize_in_cell(ch, Some((10., 15., 20.)), SubpixelPhase::Phase0).unwrap();
+        assert!(refined.refined_curves && !native.refined_curves);
         let metrics = |g: &FtGlyph| (g.width, g.height, g.bearing_x, g.bearing_y, g.advance);
         assert_eq!(metrics(&native), metrics(&refined));
 

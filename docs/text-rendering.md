@@ -1137,3 +1137,37 @@ the ARM64 guest took about 12–15 microseconds per glyph originally and
 16–18 with refinement. Rendering a 4× bitmap per axis and downsampling
 took about 32 microseconds. These timings include loading and rasterizing
 each glyph once. Cached draws do not repeat the work.
+
+### Balancing curved strokes on light backgrounds
+
+Compared with 40e4e23, dark text on a white cell had more variation in
+stroke weight than the same text in reverse. Leave grayscale contrast
+clipping in place. For small CJK masks from the cubic rasterizer only,
+replace the dark-ink coefficient with `6.25 / (1 + 7.5 a) + 0.1875`,
+where a is the coverage after gamma and contrast. This approximates the
+sRGB difference from the background when swapping white and #282c34.
+The fully corrected curve is concave and its derivative at one is above
+0.077. Interpolation with uncorrected coverage keeps the endpoints and
+monotonicity. The R8 renderer carries the selection in the unused LCD
+mix attribute. The atlas format and instance size stay the same.
+
+[Skia's mask correction](https://github.com/google/skia/blob/main/src/core/SkMaskGamma.cpp#L68-L115)
+informed the comparison. Applying the new curve to every grayscale glyph
+lightened the fitted strokes in 警 and darkened the Latin sample. Testing
+only weak edges with four extra texture reads still left a thin row in
+か. The retained version leaves both categories alone.
+
+Separately, let the existing diagonal adjustment lift each edge by up to
+five more coverage levels when one side falls near the contrast cutoff.
+This change affects both polarities. Across 21,168 characters at 14–18 px
+and three horizontal phases it preserved all mask dimensions, bearings,
+advances and empty pixels.
+
+In the same 16 px guest, the range of row sums for the right stroke of
+か fell from 51 to 8 on white and remained 8 on dark. On the upper right
+of の (columns 14–18, rows 6–10) the range fell from 41 to 13 on white
+and 27 to 13 on dark. The captured 16 px 警, Latin sample and bold rows
+matched the previous version. At 14 px 警 did not get a stem fit and
+its middle strokes still looked crowded. Pure black on white showed
+less improvement than the default colors. These are comparisons of
+pixel intensities, not a psychophysical measure of perceived weight.
