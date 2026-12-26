@@ -499,7 +499,7 @@ fn draw_block_text(
             }
         }
         if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
-            let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
+            let key = font::lcd_atlas::GlyphKey::shaped(style, sg.glyph_id);
             if let Some(info) = atlas.get_glyph_by_id(&key) {
                 let left = (origin + info.bearing_x).round();
                 if left < x + width && left + info.width as f32 > x {
@@ -6924,7 +6924,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 && term.copy_mode.is_none() && grid.cursor_row == row)
                 .then_some(grid.cursor_col);
             let shaped_map = text_shaper.as_mut().map(|shaper| {
-                shaper.shape_row(source, cursor_col, row_selection, &row_search_matches)
+                shaper.shape_render_row(source, cursor_col, row_selection, &row_search_matches, Some(&mut glyph_atlas))
             });
             // Compact ASCII has uniform colors and no decorations. Submit
             // shaped glyphs directly until a font fallback is required.
@@ -7521,24 +7521,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let glyph_start = text_renderer.instance_count();
                         // Try ligature rendering via shaped glyph map
                         let mut shaped_drawn = false;
-                        if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                            if grapheme.len() > first_char.len_utf8() {
+                        if grapheme.len() > first_char.len_utf8() {
+                            if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
                                 if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, &font_data) {
                                     for glyph in glyphs {
                                         text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
                                     }
                                     shaped_drawn = true;
                                 }
-                            } else if let Some(sg) = shaped_map
-                                .and_then(|map| map[col])
-                                .filter(|sg| sg.glyph_id != 0)
-                            {
-                                let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
-                                if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
-                                    text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
-                                    ligature_skip_until = col + sg.cell_span as usize;
-                                    shaped_drawn = true;
-                                }
+                            }
+                        } else if let Some(sg) = shaped_map
+                            .and_then(|map| map[col])
+                            .filter(|sg| sg.glyph_id != 0)
+                        {
+                            let key = font::lcd_atlas::GlyphKey::shaped(font_style, sg.glyph_id);
+                            if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
+                                text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
+                                ligature_skip_until = col + sg.cell_span as usize;
+                                shaped_drawn = true;
                             }
                         }
 
@@ -9000,10 +9000,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     // scissor below clips the result to the cursor block.
                                     let shaped = text_shaper.as_mut()
                                         .filter(|_| cell.width == 1 && cell.ch() != ' ')
-                                        .map(|shaper| shaper.shape_row(
+                                        .map(|shaper| shaper.shape_render_row(
                                             grid.display_row(cursor_row, 0).unwrap(), Some(cursor_col),
                                             term.selection_cols(cursor_row),
                                             &term.get_search_matches_for_display_row(cursor_row),
+                                            Some(&mut glyph_atlas),
                                         ));
                                     draw_block_text(
                                         &mut text_renderer, &mut glyph_atlas, grid, shaped,

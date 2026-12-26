@@ -688,12 +688,34 @@ impl FtFont {
         filter: LcdFilterMode,
         weights: Option<[u8; 5]>,
     ) -> Option<Self> {
+        self.load_sibling(bold, italic, filter, weights, false).map(|(font, _)| font)
+    }
+
+    fn load_sibling(
+        &self,
+        bold: bool,
+        italic: bool,
+        filter: LcdFilterMode,
+        weights: Option<[u8; 5]>,
+        shape: bool,
+    ) -> Option<(Self, Option<super::fontconfig::FontData>)> {
         use freetype::face::StyleFlag;
         if !self.face.style_flags().is_empty() { return None; }
         let family = self.face.family_name()?;
         let matched = super::fontconfig::FontFinder::new().ok()?.find_style(&family, bold, italic)?;
+        // Share one immutable copy between shaping and rasterization. Keep
+        // large fallback collections file-backed and skip named instances
+        // whose variation coordinates rustybuzz would not know about.
+        let data = if shape && matched.index <= 0xffff
+            && matched.path.metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
+        {
+            matched.load().ok()
+        } else {
+            None
+        };
+        let source = data.clone().map(FaceSource::Memory).unwrap_or(FaceSource::File(matched));
         let font = Self::load(
-            FaceSource::File(matched), self.size_px, self.lcd_mode,
+            source, self.size_px, self.lcd_mode,
             filter, weights, self.hinting_mode,
         ).ok()?;
         let flags = font.face.style_flags();
@@ -703,7 +725,7 @@ impl FtFont {
         {
             return None;
         }
-        Some(font)
+        Some((font, data))
     }
 
     // Light hinting preserves horizontal spacing. Ask for the scaled
@@ -745,8 +767,8 @@ impl FtFont {
         italic: bool,
         filter: LcdFilterMode,
         weights: Option<[u8; 5]>,
-    ) -> Option<Self> {
-        let font = self.sibling_face(bold, italic, filter, weights)?;
+    ) -> Option<(Self, Option<super::fontconfig::FontData>)> {
+        let (font, data) = self.load_sibling(bold, italic, filter, weights, true)?;
         // Check grid compatibility without rendering or allocating bitmaps.
         let width = self.advance_px('M')?;
         for ch in ['M', 'i', '0'] {
@@ -754,7 +776,7 @@ impl FtFont {
                 return None;
             }
         }
-        Some(font)
+        Some((font, data))
     }
 
     /// Get glyph ID for character
@@ -865,7 +887,7 @@ fn real_styles_match_regular_metrics() {
         16, LcdMode::LcdHorizontal, LcdFilterMode::Default, None, HintingMode::Light,
     ).unwrap();
     for (bold, italic) in [(true, false), (false, true), (true, true)] {
-        let mut styled = regular.styled_face(bold, italic, LcdFilterMode::Default, None).unwrap();
+        let (mut styled, _) = regular.styled_face(bold, italic, LcdFilterMode::Default, None).unwrap();
         for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
             let glyph = styled.rasterize_with_phase('a', phase).unwrap();
             let base = regular.rasterize('a').unwrap();
