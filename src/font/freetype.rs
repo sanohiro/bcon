@@ -509,7 +509,9 @@ impl FtFont {
 
         let glyph = self.face.glyph();
         let mut han_fit = None;
-        if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale()) {
+        let compact_han = (12..=13).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
+            && self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light;
+        if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale() || compact_han) {
             let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
             if ('一'..='鿿').contains(&ch) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
@@ -521,7 +523,7 @@ impl FtFont {
                 };
             }
             // Keep the mask and gap adjustments for crowded horizontal strokes together.
-            if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
+            if !compact_han && han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
                 if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32, full_em) {
                     return Some(data);
                 }
@@ -983,6 +985,35 @@ fn cjk_bold_preserves_wide_advances() {
                 assert_eq!(glyph.advance, advance);
                 assert_ne!(glyph.bitmap, regular.rasterize_with_phase(ch, phase).unwrap().bitmap);
                 assert_eq!(bold.rasterize_italic_with_phase(ch, phase).unwrap().advance, advance);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular"]
+fn dense_han_compact_sizes_preserve_the_lower_edge() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    for (size, cell, ch) in [(12, (7., 12., 16.), '書'), (13, (8., 13., 18.), '費')] {
+        let mut font = FtFont::load(FaceSource::File(face.clone()), size, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+            let raw = font.rasterize_with_phase(ch, phase).unwrap();
+            let g = font.rasterize_phased_in_cell(ch, phase, Some(cell)).unwrap();
+            assert_eq!(g.advance, raw.advance);
+            assert_eq!(g.height, raw.height + 1);
+            assert_eq!(g.bearing_y, raw.bearing_y + 1);
+            let contrast = |glyph: &FtGlyph| {
+                let w = glyph.width as usize;
+                glyph.bitmap.iter().zip(glyph.bitmap.iter().skip(w))
+                    .map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>()
+            };
+            assert!(contrast(&g) > contrast(&raw), "{ch} at {phase:?}");
+            for unchanged in ['罰', 'ひ', '7'] {
+                let raw = font.rasterize_with_phase(unchanged, phase).unwrap();
+                let fitted = font.rasterize_phased_in_cell(unchanged, phase, Some(cell)).unwrap();
+                assert_eq!(raw.bitmap, fitted.bitmap);
+                assert_eq!(raw.bearing_y, fitted.bearing_y);
             }
         }
     }
