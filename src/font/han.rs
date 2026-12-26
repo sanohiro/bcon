@@ -4,6 +4,8 @@
 use freetype::ffi::FT_Pos as Pos;
 use freetype::{GlyphSlot, Vector};
 
+mod bold;
+
 const PX: Pos = 64;
 
 #[derive(Default, Copy, Clone)]
@@ -374,6 +376,7 @@ pub(super) unsafe fn align(
     ascent: i32,
     height: i32,
     phase: Option<Pos>,
+    bold: bool,
 ) -> Option<Fit> {
     // Leave at least one scanline clear before the next row.
     let bounds = ((ascent - height + 1) as Pos * PX, ascent as Pos * PX);
@@ -394,7 +397,11 @@ pub(super) unsafe fn align(
         {
             return None;
         }
-        let fit = fit(points, ends, tags, em as Pos, bounds)?;
+        let fit = if bold {
+            bold::fit(points, ends, tags, em as Pos, bounds)?
+        } else {
+            fit(points, ends, tags, em as Pos, bounds)?
+        };
         if let Some(dx) = phase {
             if points
                 .iter()
