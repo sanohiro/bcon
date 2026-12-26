@@ -57,7 +57,11 @@ pub(super) fn support(glyph: &mut FtGlyph, limit: u8) {
         let below = src.get(i + w).copied().unwrap_or(0);
         let ridge = pixel.saturating_sub(above.max(below));
         let sides = src[i - 1].min(src[i + 1]);
-        *pixel += limit.min((160 - *pixel) / 2).min(ridge / 3).min(sides / 3);
+        // A short turn can also be a ridge. Require a nearby sample of
+        // similar strength and taper off across a 1/16 px difference.
+        let slope = pixel.abs_diff(src[i - 1]).min(pixel.abs_diff(src[i + 1]));
+        let flat = 2 * 16u8.saturating_sub(slope);
+        *pixel += limit.min((160 - *pixel) / 2).min(ridge / 3).min(sides / 3).min(flat);
     }
 }
 
@@ -91,6 +95,17 @@ mod tests {
             0,   0,   0,   0, 255, 48,
             0, 125, 142, 142, 255, 48,
         ]);
+    }
+
+    #[test]
+    fn leave_tapers_and_tips_alone() {
+        let mut glyph = FtGlyph {
+            bitmap: vec![7, 54, 35, 0, 74, 132, 80, 0, 3, 110, 33],
+            width: 11, height: 1, bearing_x: 0, bearing_y: 0, advance: 16., curve_tone: false,
+        };
+        let original = glyph.bitmap.clone();
+        support(&mut glyph, 28);
+        assert_eq!(glyph.bitmap, original);
     }
 
     #[test]
