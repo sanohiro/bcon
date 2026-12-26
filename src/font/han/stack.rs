@@ -95,7 +95,14 @@ pub(super) fn fit(
             target += PX;
         }
         let top = target + 2 * radius;
-        if (target - low).abs().max((top - high).abs()) > 5 * PX / 2 { continue; }
+        let extended = (target - low).abs().max((top - high).abs()) > 5 * PX / 2;
+        // A tightly packed lower box and four more bars need eleven rows.
+        // A larger shift is possible only with room above the entire stack.
+        if extended && (!light || !box_base || run.len() != 6 || top - high > 4 * PX
+            || max - high < 5 * PX)
+        {
+            continue;
+        }
         // Preserve thin horizontal strokes, with a little extra weight
         // for native bold. The atlas handles the gaps separately.
         let half = |i: usize| {
@@ -106,6 +113,10 @@ pub(super) fn fit(
                 r.clamp(18, 31)
             }
         };
+        let start = top + half(last);
+        let end = (max + PX).min(bounds.1);
+        // Reserve five full rows above the lower stack.
+        if extended && end - start < 5 * PX { continue; }
         let outside = |shift: Pos, room: Pos, dist: Pos| {
             let outer = shift.clamp(-PX, PX.min(room.max(0)));
             let span = (2 * PX).max((shift - outer).abs() + PX / 2);
@@ -131,7 +142,12 @@ pub(super) fn fit(
                     return middle + half(i) + (y - hi) * gap / (run[i + 1].0 - hi);
                 }
             }
-            y + outside(top + half(last) - run[last].1, bounds.1 - max, y - run[last].1)
+            if extended {
+                // Distribute the compression across the upper component.
+                // Easing over just two rows would close its first opening.
+                return start + (y - run[last].1) * (end - start) / (max - run[last].1);
+            }
+            y + outside(start - run[last].1, bounds.1 - max, y - run[last].1)
         };
         let (bottom, top) = (remap(min), remap(max));
         let delta = (bounds.1 - top).min(0) + (bounds.0 - bottom).max(0);
@@ -149,9 +165,10 @@ pub(super) fn fit(
         // A stack without a common column can combine independent
         // radicals. Check the mask rather than rejecting every split bar.
         let disjoint = run.iter().map(|s| s.3).min()? - run.iter().map(|s| s.2).max()? < PX;
-        if light && (disjoint || (!box_base && bottom + delta < min)) {
+        if light && (disjoint || extended || (!box_base && bottom + delta < min)) {
             *trial = Some(super::choice::Trial {
                 original: points.to_vec(),
+                extended,
                 disjoint,
                 first: (!box_base).then(|| remap(run[0].0) + delta),
             });
@@ -273,6 +290,29 @@ mod tests {
         let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut None).unwrap();
         let lift = PX * Pos::from(result.raise);
         assert!(points.iter().all(|p| (-PX..=14 * PX).contains(&(p.y + lift))));
+    }
+
+    #[test]
+    fn dense_lower_box_keeps_five_rows_for_the_upper_component() {
+        let (mut points, ends) = thin_stack();
+        for (i, pair) in points[..48].chunks_exact_mut(8).enumerate() {
+            for p in pair { p.y -= 6 * i as Pos; }
+        }
+        // Four rows would leave an upper component visibly compressed.
+        let mut short = points.clone();
+        for p in &mut short[52..] { p.y -= 2 * PX; }
+        let saved: Vec<_> = short.iter().map(|p| p.y).collect();
+        let mut trial = None;
+        assert!(fit(&mut short, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut trial).is_none());
+        assert!(trial.is_none());
+        assert!(short.iter().map(|p| p.y).eq(saved));
+
+        let mut trial = None;
+        let fit = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut trial);
+        assert!(fit.is_some());
+        assert!(trial.is_some_and(|t| t.extended));
+        assert!(points[54].y - points[42].y >= 5 * PX);
+        assert_eq!(points[42].y - points[2].y, 10 * PX);
     }
 
     #[test]
