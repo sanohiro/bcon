@@ -4,6 +4,7 @@ use super::{GlyphSlot, Pos, Vector, PX};
 
 pub(super) struct Trial {
     pub(super) original: Vec<Vector>,
+    pub(super) compact: bool,
     pub(super) extended: bool,
     pub(super) disjoint: bool,
     // Bottom of the first fitted bar, only for a separate lower component.
@@ -11,7 +12,9 @@ pub(super) struct Trial {
 }
 
 struct Profile {
+    top: Pos,
     bottom: Pos,
+    light_ink: (Pos, Pos),
     // Maximum number of separate strokes in any column. Check both
     // modest and stronger coverage so faint strokes also have a vote.
     runs: [u8; 2],
@@ -20,6 +23,20 @@ struct Profile {
 }
 
 impl Profile {
+    // A change of one row is conspicuous at 12–13 px. Only accept
+    // a new opening with stronger vertical contrast at similar weight.
+    fn improves_compact(&self, original: &Self) -> bool {
+        self.bottom == original.bottom
+            && (original.top..=original.top + 1).contains(&self.top)
+            && self.light_ink.0 == original.light_ink.0
+            && (original.light_ink.1..=original.light_ink.1 + 1).contains(&self.light_ink.1)
+            && self.runs[0] >= original.runs[0]
+            && self.runs[1] >= original.runs[1]
+            && self.runs[1] > original.runs[0]
+            && self.contrast * 20 >= original.contrast * 21
+            && self.ink.abs_diff(original.ink) * 10 <= original.ink as u32
+    }
+
     // Accept a shorter terminal only if it recovers the original row
     // without merging strokes or losing more than 5% of the contrast.
     fn preserves(&self, fitted: &Self, bottom: Pos) -> bool {
@@ -31,11 +48,17 @@ impl Profile {
 }
 
 fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
-    // Approximate visible edges and the separation of dark strokes on
-    // a light background. Work in raw mask coverage, before compositing.
-    let skip = bitmap
-        .rchunks_exact(width)
-        .position(|row| row.iter().any(|&v| v >= 55))?;
+    // Approximate visible edges for dark ink on white and light ink
+    // on a dark background under the default grayscale tone curve.
+    let limits = |threshold| {
+        let mut rows = bitmap.rchunks_exact(width);
+        let visible = |row: &[u8]| row.iter().any(|&v| v >= threshold);
+        let first = rows.clone().position(visible)?;
+        let last = rows.rposition(visible)?;
+        Some((bottom + first as Pos, bottom + last as Pos))
+    };
+    let light_ink = limits(42)?;
+    let (bottom, top) = limits(55)?;
     let mut runs = [0; 2];
     let mut contrast = 0;
     let mut ink = 0;
@@ -58,7 +81,9 @@ fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
         }
     }
     Some(Profile {
-        bottom: bottom + skip as Pos,
+        top,
+        bottom,
+        light_ink,
         runs,
         contrast,
         ink,
@@ -105,11 +130,15 @@ impl Trial {
     ) -> bool {
         let preview = |p: &[Vector]| measure(slot, p, ends, tags);
         let (Some(original), Some(fitted)) = (preview(&self.original), preview(points)) else {
-            if self.extended {
+            if self.extended || self.compact {
                 points.copy_from_slice(&self.original);
             }
-            return !self.extended;
+            return !self.extended && !self.compact;
         };
+        if self.compact && !fitted.improves_compact(&original) {
+            points.copy_from_slice(&self.original);
+            return false;
+        }
         // Require a new opening and retain at least four fifths of the
         // original coverage before allowing the extra displacement.
         if self.extended
@@ -168,22 +197,67 @@ mod tests {
     #[test]
     fn compare_separation_at_two_coverages_and_ignore_a_faint_tail() {
         let p = profile(&[180, 0, 20, 0, 100, 40, 30, 0], 2, -2).unwrap();
-        assert_eq!(p.bottom, -1);
+        assert_eq!((p.bottom, p.top), (-1, 1));
         assert_eq!(p.runs, [2, 1]);
         assert_eq!(p.contrast, 600);
         assert!(profile(&[0, 20, 0, 0], 2, 0).is_none());
     }
 
     #[test]
+    fn compact_preview_preserves_weight_and_baseline() {
+        let original = Profile {
+            top: 10,
+            bottom: -1,
+            light_ink: (-1, 10),
+            runs: [4, 4],
+            contrast: 1000,
+            ink: 800,
+        };
+        let mut better = Profile {
+            top: 11,
+            bottom: -1,
+            light_ink: (-1, 11),
+            runs: [5, 5],
+            contrast: 1100,
+            ink: 820,
+        };
+        assert!(better.improves_compact(&original));
+        better.light_ink.0 = -2;
+        assert!(!better.improves_compact(&original));
+        better.light_ink.0 = -1;
+        better.runs[0] = 3;
+        assert!(!better.improves_compact(&original));
+        better.runs[0] = 5;
+        better.top = 12;
+        assert!(!better.improves_compact(&original));
+        better.top = 11;
+        better.bottom = -2;
+        assert!(!better.improves_compact(&original));
+        better.bottom = -1;
+        better.runs[1] = 4;
+        assert!(!better.improves_compact(&original));
+        better.runs[1] = 5;
+        better.ink = 900;
+        assert!(!better.improves_compact(&original));
+        better.ink = 820;
+        better.contrast = 1010;
+        assert!(!better.improves_compact(&original));
+    }
+
+    #[test]
     fn shortening_requires_restored_height_and_clear_strokes() {
         let fitted = Profile {
+            top: 11,
             bottom: -3,
+            light_ink: (-3, 11),
             runs: [7, 6],
             contrast: 1000,
             ink: 500,
         };
         let mut shorter = Profile {
+            top: 11,
             bottom: -2,
+            light_ink: (-2, 11),
             runs: [7, 6],
             contrast: 960,
             ink: 480,
