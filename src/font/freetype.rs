@@ -456,7 +456,7 @@ impl FtFont {
             }
             // Keep the mask and gap adjustments for crowded horizontal strokes together.
             if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
-                if let Some(data) = super::curves::rasterize(glyph) {
+                if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32) {
                     return Some(data);
                 }
             }
@@ -951,6 +951,45 @@ fn dense_han_stems_keep_both_boxes_open_at_intermediate_sizes() {
             // Preserve a distinct opening between the sides of the small box in 敬.
             let gap = ink(3, gap_y).min(ink(4, gap_y));
             assert!(gap <= 55, "{size} {phase:?} {gap}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
+fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+        for ch in ['が', 'ぎ', 'ご', 'ず', 'ガ', 'グ', 'デ', 'ヅ', 'ぱ', 'ぴ', 'ピ',
+                   'か', 'ぐ', 'で', 'ぼ', 'ぷ', 'ぺ', 'ぽ', 'ダ'] {
+            // With no headroom we should get the same cubic mask without the lift.
+            let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 10., 20.))).unwrap();
+            let g = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 20.))).unwrap();
+            assert_eq!((g.width, g.bearing_x, g.advance), (tight.width, tight.bearing_x, tight.advance));
+            if matches!(ch, 'か' | 'ぐ' | 'で' | 'ぼ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ダ') {
+                assert_eq!(g.bearing_y, tight.bearing_y);
+                assert_eq!(g.bitmap, tight.bitmap, "{ch} {phase:?}");
+                continue;
+            }
+            assert!(g.refined_curves && g.bearing_y <= 15);
+            // デ already reaches the last available row before the lift.
+            let extra = i32::from(ch != 'デ');
+            assert_eq!(g.bearing_y, tight.bearing_y + extra, "{ch} {phase:?}");
+            assert_eq!(g.height, tight.height + extra as u32);
+            let w = g.width as usize;
+            let aligned = &g.bitmap[extra as usize * w..];
+            assert_ne!(aligned, tight.bitmap, "{ch} {phase:?}");
+            for (y, (a, b)) in aligned.chunks_exact(w).zip(tight.bitmap.chunks_exact(w)).enumerate() {
+                let end = if y < 5 { w / 2 } else { w };
+                assert_eq!(a[..end], b[..end], "{ch} {phase:?} {y}");
+            }
+            if ch == 'ご' && matches!(phase, SubpixelPhase::Phase0) {
+                let row = &g.bitmap[w..2 * w];
+                assert!(row[w - 4] >= 150 && row[w - 3] < 20 && row[w - 2] >= 100);
+                assert!(g.bitmap[3 * w..4 * w].iter().all(|&v| v < 90));
+            }
         }
     }
 }

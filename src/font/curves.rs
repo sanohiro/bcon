@@ -29,8 +29,111 @@ fn cubic(out: &mut Vec<Vector>, [p, q, r, s]: [Vector; 4]) {
     out.push(s);
 }
 
+/// Give detached kana marks space above the base glyph. Translate only
+/// the flattened contours and stay within the existing mask width.
+fn lift_marks(
+    ch: char,
+    outline: &freetype::outline::Outline<'_>,
+    points: &mut [Vector],
+    ends: &[i16],
+    right: i64,
+    highest: i64,
+    ceiling: i64,
+) -> Option<i64> {
+    let mut mark = None;
+    unicode_normalization::char::decompose_canonical(ch, |c| match c {
+        '\u{3099}' => mark = Some(false),
+        '\u{309a}' => mark = Some(true),
+        _ => (),
+    });
+    let ring = mark?;
+    // CFF outlines for a short stroke and for either edge of a ring.
+    // Leave joined marks and unfamiliar contour layouts unchanged.
+    let pattern: &[_] = if ring {
+        &[1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2]
+    } else {
+        &[1, 1, 2, 2, 1, 1, 2, 2]
+    };
+    let range = |ends: &[i16], i: usize| {
+        let first = if i == 0 { 0 } else { ends[i - 1] as usize + 1 };
+        first..ends[i] as usize + 1
+    };
+    let (max_width, max_height) = if ring {
+        (5 * 64, 5 * 64)
+    } else {
+        (3 * 64, 4 * 64)
+    };
+    let mut marks = [(0, 0, 0, 0, 0); 2];
+    let mut n = 0;
+    let src = outline.points();
+    let contours = outline.contours();
+    for i in 0..contours.len() {
+        let tags = &outline.tags()[range(contours, i)];
+        if tags.len() != pattern.len() || !tags.iter().zip(pattern).all(|(t, k)| t & 3 == *k) {
+            continue;
+        }
+        let part = &src[range(contours, i)];
+        let x = part.iter().map(|p| p.x).max()?;
+        let y = part.iter().map(|p| p.y).max()?;
+        let w = x - part.iter().map(|p| p.x).min()?;
+        let h = y - part.iter().map(|p| p.y).min()?;
+        if x - w / 2 < right * 64 / 2 || w > max_width || h > max_height {
+            continue;
+        }
+        *marks.get_mut(n)? = (x, y, w, h, i);
+        n += 1;
+    }
+    marks.sort_unstable();
+    let [(x, y, w, h, a), (r, t, width, height, b)] = marks;
+    // A stroke of the base glyph passes above the marks in ぐ and で.
+    if n != 2 || t != highest {
+        return None;
+    }
+    let room = ceiling * 64 - t;
+    let (lift, dx, dy) = if ring {
+        // A concentric pair must move as a unit to preserve its opening.
+        let cx = r - width / 2;
+        let cy = t - height / 2;
+        if room < 64 || (x - w / 2 - cx).abs() > 2 || (y - h / 2 - cy).abs() > 2 {
+            return None;
+        }
+        // Leave a ring with at least a pixel of clearance alone.
+        let radius = (width + height) / 4 + 64;
+        let crowded = (0..contours.len()).filter(|&i| i != a && i != b).any(|i| {
+            src[range(contours, i)]
+                .iter()
+                .any(|p| (p.x - cx).pow(2) + (p.y - cy).pow(2) < radius * radius)
+        });
+        if !crowded {
+            return None;
+        }
+        (64, 0, 64)
+    } else {
+        if room < 32 || !(64..=3 * 64).contains(&(r - x)) || !(1..=64).contains(&(t - y)) {
+            return None;
+        }
+        let dx = (right * 64 - r).min(32);
+        let dy = room.min(80);
+        // If the outer dot is already against both edges, leave some
+        // vertical separation instead of crowding it with the inner dot.
+        let lift = if dx < 8 && dy < 64 {
+            dy - 32
+        } else {
+            dy.min(64)
+        };
+        (lift, dx, dy)
+    };
+    for (i, x, y) in [(a, 0, lift), (b, dx, dy)] {
+        for p in &mut points[range(ends, i)] {
+            p.x += x;
+            p.y += y;
+        }
+    }
+    Some((t + dy + 63).div_euclid(64))
+}
+
 /// Leave the hinted slot intact so FreeType can handle any unsupported outline.
-pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
+pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGlyph> {
     let outline = slot.outline()?;
     let raw = &slot.raw().outline;
     if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
@@ -60,12 +163,8 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
         .checked_add(63)?
         .div_euclid(64);
     let bottom = pts.iter().map(|p| p.y).min()?.div_euclid(64);
-    let top = pts
-        .iter()
-        .map(|p| p.y)
-        .max()?
-        .checked_add(63)?
-        .div_euclid(64);
+    let highest = pts.iter().map(|p| p.y).max()?;
+    let mut top = highest.checked_add(63)?.div_euclid(64);
     if left < -32 || bottom < -32 || right > 32 || top > 32 || left == right || bottom == top {
         return None;
     }
@@ -90,6 +189,14 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
         // FreeType closes each contour implicitly.
         points.pop();
         ends.push(i16::try_from(points.len().checked_sub(1)?).ok()?);
+    }
+    let kana = matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ');
+    if kana {
+        let ceiling = (top + 1).min(i64::from(ascent)).min(32);
+        if let Some(raised) = lift_marks(ch, &outline, &mut points, &ends, right, highest, ceiling)
+        {
+            top = raised;
+        }
     }
     let width = (right - left) as i32;
     let height = (top - bottom) as i32;
@@ -120,7 +227,9 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
         return None;
     }
     even_strokes(&mut bitmap, width as usize);
-    separate_verticals(&mut bitmap, width as usize);
+    if !kana {
+        separate_verticals(&mut bitmap, width as usize);
+    }
     Some(FtGlyph {
         refined_curves: true,
         bitmap,

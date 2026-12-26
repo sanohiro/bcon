@@ -1221,3 +1221,38 @@ cubic masks changed. Across 14–18 px and three phases all changes were
 in Han characters. The scan checked both moments row by row and verified
 reflection symmetry. The extra mask pass took about 0.65 microseconds
 per 16 px glyph on the Mac, measured without font loading or drawing.
+
+### Separating kana voicing marks
+
+At 16 px in d656fc0, the left stroke of the dakuten in ご touched the
+upper horizontal. The small rings in ぱ and ぴ also ran into the base.
+Use canonical decomposition to select voiced kana, then look for the
+two detached CFF contours. Check their geometry and the control box
+before translating the flattened points. Keep the base on its original
+grid, preserve the width and advance, and allow at most one additional
+row at the top of the mask, within the cell ascent.
+
+For dakuten, move the inner stroke up by at most one pixel. Give the
+outer stroke up to another quarter pixel above and half a pixel to the
+right. Limit the inner lift if both margins are tight. Moving both strokes
+right made the gap between them less distinct at some phases. Leave low
+marks alone in glyphs such as ぐ and で, where the base passes above the
+mark. Move a detached handakuten by one whole row only if a base control
+point comes within a pixel of the ring. This preserves the ring's shape
+in ぱ and avoids raising an already isolated ring in ぺ.
+
+Compare the separate masks of the base and each mark by taking the
+maximum of the smaller coverage values at coincident or edge-adjacent
+pixels. This measures contact on the pixel grid. In Noto Sans CJK JP,
+36 characters had a detached pair at the top. Over all five sizes and
+three phases, mean contact with the base fell from 71 to 17 out of 255.
+Mean contact between the dots fell from 76 to 33. Neither score increased
+in any of the 540 cases. In the 16 px guest, the marks in が, ぎ, ご and
+ず looked clearer in both polarities. Joined outlines, including ぼ and
+ぽ in this font, still use the original mark placement.
+
+In a separate timing run on the ARM64 guest, restricting the vertical
+stroke pass to Han reduced the median time to load and rasterize a kana
+glyph from 9.53 to 9.13 microseconds at 16 px. At each size the scan of
+21,168 characters in three phases found identical masks, and all five
+Ubuntu Server screenshots matched the unoptimized version byte for byte.
