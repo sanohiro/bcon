@@ -1364,8 +1364,9 @@ three within 0.5% of the reversed sums.
 Select that curve for light-hinted grayscale glyphs at 14–18 px with a
 positive advance of at most 3/4 em. This also covers narrow punctuation
 and symbols. Use the same selection for preloaded ASCII, glyph IDs,
-styled text and fractional origins. The narrow glyphs keep FreeType's
-bitmap. Full-em fitted Han, generated box arms, generated braille and
+styled text and fractional origins. Originally the narrow glyphs kept
+FreeType's bitmap. The following tests revisit their coverage.
+Full-em fitted Han, generated box arms, generated braille and
 LCD masks retain their previous treatment.
 
 With pure black ink, keeping the same coefficients made the edges too
@@ -1389,3 +1390,47 @@ on white, the largest deviation from the default dark ink after scaling
 its contrast from 211 to 255 fell from 20 to 3. The two dark-background
 Latin samples were unchanged. These measurements describe the VM pixels,
 not perceived contrast on a physical panel.
+
+### Narrow curves, diagonal strokes and overlapping outlines
+
+At 14–18 px in light-hinted grayscale mode, render narrow curves at
+four times the resolution after hinting. Average each 4×4 block within
+one destination pixel. In a local comparison with a 16× reference, the
+mean absolute error of 8,292 masks fell from 2.093 to 0.418 on a 0–255
+scale. This adds work on cache misses. Rendering 94 uncached ASCII
+characters at 16 px in DejaVu Sans Mono took about 350 microseconds,
+up from 204 in the same local harness.
+
+For narrow polygons use the native resolution. If the outline has a
+diagonal, balance the two edges of isolated diagonal strokes. On white,
+the mean RMS distance of slash and backslash row centroids from a fitted
+line across five sizes and three phases fell from 0.090 to 0.068 px in
+DejaVu Sans Mono. Keep overlapping outlines on FreeType's normal path
+to retain the treatment of joins in Cascadia Code. Applying the same
+4× sampling to cubic kana made stroke weight less consistent at the
+bottom of ひ and つ, so their existing path stays in place.
+
+### Colored ink on bright backgrounds
+
+A single grayscale coverage value can give saturated text a pale rim.
+Let d be the linear RGB difference between background and foreground,
+w the luminance weights, and s = dot(w, d). For dark colored ink on bright
+paper, adjust the per-channel contrast coefficients by a common factor
+times d − dot(w, d × d) / s, with componentwise multiplication. The
+luminance change sums to zero. The scalar coefficient still supplies
+alpha. Bound the factor so every channel stays monotone as coverage
+increases, even when a channel crosses its background value.
+
+In a 16 px Ubuntu Server sample with nine foreground colors on white,
+measure intermediate pixels by their RMS distance per component from
+the straight line between ink and paper in sRGB. The mean over colors
+fell from about 8 to 4 levels in samples with Noto Sans CJK JP, Noto
+Serif CJK JP and IPAMincho. This measures a color shift in one encoding.
+Use the GPU ramp tests for linear luminance and inspect text at normal
+size for legibility.
+
+See the [Japanese console trials](text-plan/console-quality.ja.md) for
+the dense Mincho and Gothic comparisons, mixed-script baselines, named
+weights, native bold and automatic font selection. The
+[glyph comparison tool](../tests/automation/README.md#finding-glyphs-to-inspect)
+helps identify cells to inspect.

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Japanese monospace fonts and automatically selected Japanese fallbacks use matching native bold faces when available. Variable fonts with a single weight axis use the named weight selected by Fontconfig for both shaping and rendering.
+- Small Mincho and Gothic text keeps more space between crowded horizontal strokes. Thin strokes in bold kanji stay visible. Small letters, digits and punctuation have more even curves and diagonals.
+- In grayscale mode, colored text on bright backgrounds retains more of its color at the edges.
+
 - At 14–18 px with light hinting and grayscale rendering, small Japanese curves and voicing marks are clearer in CJK fallback and Japanese monospace primary fonts. Crowded kanji strokes are easier to distinguish in regular and native bold text. Some regular 12–13 px kanji gain space between strokes while keeping the bottom edge fixed.
 - Nerd Font icons leave adjacent text visible, including in bold and italic runs. Progress bar segments with matching Nerd Font glyph names join across cells.
 - Native bold and italic programming fonts can display fixed-width operator ligatures. The renderer respects cursor, selection, search and style boundaries.
