@@ -4,6 +4,7 @@
 use freetype::ffi::FT_Pos as Pos;
 use freetype::{GlyphSlot, Vector};
 
+mod choice;
 mod stack;
 
 const PX: Pos = 64;
@@ -397,15 +398,16 @@ pub(super) unsafe fn align(
         {
             return None;
         }
+        let mut trial = None;
         let fit = if bold {
-            stack::fit(points, ends, tags, em as Pos, bounds, true)?
+            stack::fit(points, ends, tags, em as Pos, bounds, true, &mut trial)?
         } else {
             fit(points, ends, tags, em as Pos, bounds).or_else(|| {
                 // Keep the tighter height limits of the compact 12–13 px path.
                 if em < 14 {
                     return None;
                 }
-                stack::fit(points, ends, tags, em as Pos, bounds, false)
+                stack::fit(points, ends, tags, em as Pos, bounds, false, &mut trial)
             })?
         };
         if let Some(dx) = phase {
@@ -414,6 +416,12 @@ pub(super) unsafe fn align(
                 .all(|p| (dx..=dx + em as Pos * PX).contains(&p.x))
             {
                 balance_width(points, ends, tags, em as Pos, dx, fit.extra_width);
+            }
+        }
+        if let Some(trial) = trial {
+            // Judge the final columns after any width adjustment.
+            if !trial.select(slot, points, ends, tags) {
+                return None;
             }
         }
         Some(fit)

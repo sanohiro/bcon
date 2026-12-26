@@ -272,7 +272,7 @@ fn has_diagonal(points: &[Vector], ends: &[i16]) -> bool {
     false
 }
 
-fn render_path(
+pub(super) fn render_path(
     slot: &GlyphSlot,
     points: &mut [Vector],
     tags: &mut [std::ffi::c_char],
