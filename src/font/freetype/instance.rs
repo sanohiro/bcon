@@ -64,7 +64,7 @@ impl Instance {
         // coordinates against FreeType before using the shaped glyphs.
         for endpoint in [true, false] {
             for axis in &self.axes {
-                if axis.blend != 0 && (axis.blend.abs() == 65536) == endpoint
+                if axis.blend != 0 && (axis.blend.unsigned_abs() == 65536) == endpoint
                     && face.set_variation(axis.tag, axis.value).is_none()
                 {
                     return false;

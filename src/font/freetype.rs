@@ -467,9 +467,20 @@ impl FtFont {
     pub(crate) fn shaping_face<'a>(
         &self, data: &'a super::fontconfig::FontData,
     ) -> Option<rustybuzz::Face<'a>> {
+        // Keep the base face for main fonts whose variation coordinates
+        // cannot be represented by the shaper. Styled operators require
+        // an exact match instead.
+        self.exact_shaping_face(data).or_else(|| {
+            rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)
+        })
+    }
+
+    pub(super) fn exact_shaping_face<'a>(
+        &self, data: &'a super::fontconfig::FontData,
+    ) -> Option<rustybuzz::Face<'a>> {
         let mut face = rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)?;
-        if let Some(instance) = &self.instance {
-            if !instance.apply(&mut face) { return None; }
+        if data.index > 0xffff && !self.instance.as_ref()?.apply(&mut face) {
+            return None;
         }
         Some(face)
     }
@@ -826,7 +837,6 @@ impl FtFont {
         {
             return None;
         }
-        let data = data.filter(|d| d.index <= 0xffff || font.instance.is_some());
         Some((font, data))
     }
 
@@ -1088,7 +1098,7 @@ fn multi_axis_main_keeps_shaping() {
     let finder = super::fontconfig::FontFinder::new().unwrap();
     let data = finder.find_style("Roboto", true, false).unwrap().load().unwrap();
     assert!(data.index > 0xffff);
-    let font = FtFont::load(FaceSource::Memory(data.clone()), 16, LcdMode::Grayscale,
+    let mut font = FtFont::load(FaceSource::Memory(data.clone()), 16, LcdMode::Grayscale,
         LcdFilterMode::Default, None, HintingMode::Light).unwrap();
     let face = font.shaping_face(&data).unwrap();
     assert_eq!(face.variation_axes().len(), 2);
@@ -1100,6 +1110,10 @@ fn multi_axis_main_keeps_shaping() {
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str("ffi");
     assert!(rustybuzz::shape(&face, &[], buffer).len() < 3);
+
+    font.instance = None;
+    assert!(font.exact_shaping_face(&data).is_none());
+    assert!(!font.shaping_face(&data).unwrap().has_non_default_variation_coordinates());
 }
 
 #[test]
@@ -1120,7 +1134,7 @@ fn multi_axis_styles_keep_the_grid() {
             ).unwrap_or_else(|| panic!("missing {family} style {bold} {italic}"));
             let source = source.unwrap();
             assert!(source.index > 0xffff);
-            let shape = styled.shaping_face(&source).unwrap();
+            let shape = styled.exact_shaping_face(&source).unwrap();
             assert!(shape.has_non_default_variation_coordinates());
             for ch in "Mi0+=>".chars() {
                 assert_eq!(shape.glyph_hor_advance(shape.glyph_index(ch).unwrap()), Some(width));

@@ -1028,7 +1028,7 @@ impl LcdGlyphAtlas {
         }
         let sibling = self.style_face(style)?;
         let data = sibling.data.as_ref()?;
-        let face = sibling.font.shaping_face(data)?;
+        let face = sibling.font.exact_shaping_face(data)?;
         let advance = face.glyph_hor_advance(face.glyph_index('M')?)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         for (i, &byte) in text.iter().enumerate() {
