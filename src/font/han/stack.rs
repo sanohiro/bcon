@@ -73,10 +73,18 @@ pub(super) fn fit(
         let mut target = ((low + high) / 2 + PX / 4).div_euclid(PX) * PX + PX / 2 - radius;
         let min = points.iter().map(|p| p.y).min()?;
         let max = points.iter().map(|p| p.y).max()?;
-        // Keep the feet of a shallow box on its bottom row. Ignore faint
-        // overshoot below the baseline when choosing that row. Spend the
-        // odd pixel above, only with room for the upper component.
-        let baseline = (min + PX / 4).div_euclid(PX);
+        // A faint overshoot can add a row to the outline box without
+        // adding one to the visible glyph. For light stacks reserve the
+        // existing bottom row and allow one extra visible row above.
+        // Limit the outer translation before moving the inner strokes.
+        let overshoot = 3 * PX / 8;
+        let baseline = (min + overshoot).div_euclid(PX);
+        let bounds = if light {
+            let last_row = (max - 1 - overshoot).div_euclid(PX);
+            (bounds.0.max(min.min(baseline * PX)), bounds.1.min((last_row + 2) * PX))
+        } else {
+            bounds
+        };
         let box_base = run[0].0 - min <= if light { 5 * PX / 4 } else { PX / 2 };
         if light && box_base && target.div_euclid(PX) < baseline && max - high >= 5 * PX {
             target += PX;
@@ -132,9 +140,6 @@ pub(super) fn fit(
         let drop = min.div_euclid(PX) - (bottom + delta).div_euclid(PX);
         let rise = (top + delta - 1).div_euclid(PX) - (max - 1).div_euclid(PX);
         let raise = drop > rise && drop > 0 && top + delta + PX <= bounds.1;
-        if light && (rise > 1 || (bottom + delta).div_euclid(PX) + Pos::from(raise) < baseline) {
-            continue;
-        }
         if drop > 1 || (drop == 1 && rise > 1) { continue; }
         for p in points { p.y = remap(p.y) + delta; }
         let extra_width = ((top - bottom) - (max - min)).clamp(0, PX);
@@ -215,6 +220,26 @@ mod tests {
                 assert_eq!(bar[2].y - bar[0].y, width);
             }
         }
+    }
+
+    #[test]
+    fn faint_top_overshoot_does_not_allow_a_second_visible_row() {
+        let (mut points, ends) = thin_stack();
+        for (i, pair) in points[..48].chunks_exact_mut(8).enumerate() {
+            let bottom = 2 * PX + 116 * i as Pos;
+            for bar in pair.chunks_exact_mut(4) {
+                bar[0].y = bottom;
+                bar[1].y = bottom;
+                bar[2].y = bottom + 26;
+                bar[3].y = bottom + 26;
+            }
+        }
+        // A top tip protrudes by just four units into the next scanline.
+        for p in &mut points[48..52] { p.y += 52; }
+        for p in &mut points[52..] { p.y -= 52; }
+        let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false).unwrap();
+        let lift = PX * Pos::from(result.raise);
+        assert!(points.iter().all(|p| (-PX..=14 * PX).contains(&(p.y + lift))));
     }
 
     #[test]
