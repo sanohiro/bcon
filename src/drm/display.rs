@@ -448,6 +448,10 @@ impl SavedCrtc {
         self.info.handle()
     }
 
+    pub fn changes_resolution(&self, config: &DisplayConfig) -> bool {
+        self.info.mode().is_some_and(|old| old.size() != config.mode.size())
+    }
+
     pub fn restore(&self, device: &Device) -> Result<()> {
         let restore = || {
             device.set_crtc(
