@@ -2564,6 +2564,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Allocate the retained frame only when a partial repaint can use it.
     let mut fbo: Option<gpu::Fbo> = None;
 
+    let mut virtual_repaint = None;
     let mut pending_initial_modeset = false;
     if initial_drm_master {
         // Ensure we actually hold DRM master before the first modeset.
@@ -2593,6 +2594,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 startup.mark("initial_lock");
                 let frame = drm::scanout::Frame::new(&drm_device, bo)?;
                 scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
+                virtual_repaint = drm::hotplug::virtual_repaint_deadline(saved.changes_resolution(&display_config),
+                    display_config.connector_handle, &last_connector_snapshot);
                 saved_crtcs.push(saved);
                 Ok(())
             })();
@@ -2902,7 +2905,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut next_master_retry = Instant::now();
     let mut cursor_restore_pending = !initial_drm_master;
     let mut present_retry = None;
-    let mut virtual_repaint = None;
     let mut last_present_warning = None;
     use drm::output::Request;
     let mut display_request = None;
@@ -3877,13 +3879,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     pointer.cancel(term);
                     if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
                     display_config = next;
-                    // A virtual display can still be resizing when KMS accepts
-                    // the first flip after a modeset. Present again once, even
-                    // for an idle terminal, without delaying input or that flip.
-                    virtual_repaint = (restoring_output && last_connector_snapshot.iter().any(|s| {
-                        s.handle == display_config.connector_handle
-                            && s.interface == ::drm::control::connector::Interface::Virtual
-                    })).then(|| Instant::now() + Duration::from_millis(200));
+                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(restoring_output,
+                        display_config.connector_handle, &last_connector_snapshot);
                     if preview || trial_until.is_some() || output_retry.is_some() || restoring_output {
                         input_since = latency::monotonic_usec().unwrap_or(0);
                         pending_input.retain(|event| matches!(event, input::evdev::InputEvent::Key(k)
@@ -9087,6 +9084,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
                     startup.mark("initial_commit_start");
                     scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
+                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(saved.changes_resolution(&display_config),
+                        display_config.connector_handle, &last_connector_snapshot);
                     saved_crtcs.push(saved);
                     pending_initial_modeset = false;
                     startup.mark("modeset");

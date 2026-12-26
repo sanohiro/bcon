@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use std::os::unix::io::{AsFd, AsRawFd, RawFd};
+use std::time::{Duration, Instant};
 
 use drm::control::connector;
 
@@ -92,6 +93,18 @@ pub struct ConnectorSnapshot {
     pub(super) edid: Option<Vec<u8>>,
     pub port: String,
     pub interface: connector::Interface,
+}
+
+// A virtual display can still be resizing when KMS accepts a frame.
+// Present again once, even for an idle terminal, without delaying input.
+pub(crate) fn virtual_repaint_deadline(
+    resizing: bool,
+    output: connector::Handle,
+    snapshot: &[ConnectorSnapshot],
+) -> Option<Instant> {
+    (resizing && snapshot.iter().any(|s| {
+        s.handle == output && s.interface == connector::Interface::Virtual
+    })).then(|| Instant::now() + Duration::from_millis(200))
 }
 
 impl ConnectorSnapshot {
@@ -277,18 +290,36 @@ impl ConnectorChanges {
     }
 }
 
-#[test]
-fn incomplete_probe_preserves_connection_but_cannot_authorize_switch() {
-    let handle = std::num::NonZeroU32::new(1).unwrap().into();
-    let old = [ConnectorSnapshot {
-        handle,
+#[cfg(test)]
+fn test_output(interface: connector::Interface) -> ConnectorSnapshot {
+    ConnectorSnapshot {
+        handle: std::num::NonZeroU32::new(1).unwrap().into(),
         connected: true,
         mode_count: 0,
         modes: Vec::new(),
         edid: None,
         port: "DP-1".to_string(),
-        interface: connector::Interface::DisplayPort,
-    }];
+        interface,
+    }
+}
+
+#[test]
+fn repaint_after_resize_only_on_the_selected_virtual_output() {
+    let displays = [test_output(connector::Interface::Virtual)];
+    let output = displays[0].handle;
+    let other = std::num::NonZeroU32::new(2).unwrap().into();
+    assert!(virtual_repaint_deadline(true, output, &displays).is_some());
+    assert!(virtual_repaint_deadline(false, output, &displays).is_none());
+    assert!(virtual_repaint_deadline(true, other, &displays).is_none());
+    assert!(virtual_repaint_deadline(true, output, &[]).is_none());
+    let physical = [test_output(connector::Interface::DisplayPort)];
+    assert!(virtual_repaint_deadline(true, output, &physical).is_none());
+}
+
+#[test]
+fn incomplete_probe_preserves_connection_but_cannot_authorize_switch() {
+    let old = [test_output(connector::Interface::DisplayPort)];
+    let handle = old[0].handle;
     let (held, uncertain) = collect_probe(&[handle], &old, |_| None);
     assert_eq!(uncertain, [handle]);
     assert!(!detect_changes(&old, &held).has_changes());
