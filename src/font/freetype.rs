@@ -419,8 +419,10 @@ impl FtFont {
 
     /// Rasterize character
     pub fn rasterize(&self, ch: char) -> Option<FtGlyph> {
-        // Check if glyph exists in font
-        // get_char_index returns 0 if not found
+        self.rasterize_in_cell(ch, None)
+    }
+
+    pub(super) fn rasterize_in_cell(&self, ch: char, cell: Option<(f32, f32)>) -> Option<FtGlyph> {
         let glyph_index = self.face.get_char_index(ch as usize);
         if glyph_index.is_none() || glyph_index == Some(0) {
             return None;
@@ -434,6 +436,14 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
+        if let Some((ascent, height)) = cell {
+            if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
+                && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
+            {
+                // SAFETY: the slot was just loaded and has no borrowed outline.
+                unsafe { super::han::align(glyph, self.size_px, ascent as i32, height as i32); }
+            }
+        }
 
         // Select rendering mode
         let render_mode = match self.lcd_mode {
@@ -452,11 +462,12 @@ impl FtFont {
     /// Rasterize with subpixel phase
     /// phase: 0, 1/3, 2/3 pixel horizontal offset
     pub fn rasterize_with_phase(&mut self, ch: char, phase: SubpixelPhase) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
+        self.rasterize_phased_in_cell(ch, phase, None)
+    }
 
+    pub(super) fn rasterize_phased_in_cell(
+        &mut self, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32)>,
+    ) -> Option<FtGlyph> {
         // Apply subpixel offset
         let delta = freetype::ffi::FT_Vector {
             x: phase.fixed_offset(),
@@ -466,40 +477,7 @@ impl FtFont {
             FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), &delta);
         }
 
-        // Load glyph (apply hinting mode)
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            // Reset transform
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
-        let glyph = self.face.glyph();
-
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
-        };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
-        let result = self.extract_glyph_data(glyph);
+        let result = self.rasterize_in_cell(ch, cell);
         unsafe {
             FT_Set_Transform(
                 self.face.raw_mut() as *mut _,
@@ -855,6 +833,33 @@ fn cjk_bold_preserves_wide_advances() {
                 assert_ne!(glyph.bitmap, regular.rasterize_with_phase(ch, phase).unwrap().bitmap);
                 assert_eq!(bold.rasterize_italic_with_phase(ch, phase).unwrap().advance, advance);
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular"]
+fn dense_han_stems_are_separate_at_all_horizontal_phases() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    let cell = Some((15., 20.));
+    for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+        let original = font.rasterize_with_phase('警', phase).unwrap();
+        let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+        assert_eq!(g.advance, original.advance);
+        assert!(g.bearing_y <= 15 && g.height as i32 - g.bearing_y <= 4);
+        // Four horizontal strokes above the bottom box of the speech radical.
+        for y in 1..=7 {
+            let row = (g.bearing_y - 1 - y) as usize;
+            let center = row * g.width as usize + (8 - g.bearing_x) as usize;
+            let ink = g.bitmap[center];
+            assert!(if y % 2 == 1 { ink >= 145 } else { ink <= 30 }, "{phase:?} y={y} ink={ink}");
+        }
+        assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
+        for ch in ['あ', '察', '告', 'A'] {
+            assert_eq!(font.rasterize_phased_in_cell(ch, phase, cell).unwrap().bitmap,
+                font.rasterize_with_phase(ch, phase).unwrap().bitmap);
         }
     }
 }

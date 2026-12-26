@@ -13,6 +13,7 @@ pub(crate) mod braille;
 pub mod emoji;
 pub mod fontconfig;
 pub mod freetype;
+mod han;
 pub mod lcd_atlas;
 pub mod shaper;
 

@@ -934,3 +934,53 @@ weight on outer edges. LCD rendering keeps the per-channel curve above.
 Compare the sample lines above at 12, 14, 16 and 20 px with
 `font.render_mode` omitted. Check that regular text, including the faint
 horizontal strokes in 警, matches the original grayscale rendering.
+
+## Dense Han strokes at 16 px (2026-12-26)
+
+The baseline was 1a719ec. In the regular Noto Sans CJK JP outline of 警,
+the center of a thin horizontal stroke fell on a pixel boundary. FreeType
+returned 95/255 on both rows at the center. The adjacent strokes also
+filled the rows on either side. A coverage curve alone cannot put the
+missing space back between these lines.
+
+The [character complexity study](https://doi.org/10.1002/hfm.20663)
+motivated testing stroke separation in complex characters. It does not
+validate this implementation or measure Japanese terminal use. Other
+references were FreeType's [rendering notes](https://freetype.org/freetype2/docs/hinting/text-rendering-general.html),
+its [CJK edge fitting](https://github.com/freetype/freetype/blob/master/src/autofit/afcjk.c)
+and [WezTerm's FreeType rasterizer](https://github.com/wezterm/wezterm/blob/main/wezterm-font/src/rasterizer/freetype.rs).
+
+The first trial matched isolated rectangles and moved only 36 regular
+glyphs in U+4E00–U+9FFF at 16 px. The current trial pairs overlapping
+horizontal edges with opposite directions. It moves groups of at least
+three crowded strokes toward alternate pixel centers before rasterization.
+An intermediate version moved nearby points abruptly. The current mapping
+interpolates between stems and checks the destination cell bounds. The
+maximum displacement is one pixel in either direction. This can make a
+dense character two pixels taller. The advance, baseline and row height
+stay fixed. Only the regular CJK fallback path at 14–18 px with light
+hinting and grayscale coverage opts in. No shader or LCD change.
+
+On Ubuntu ARM64 in Parallels, DejaVu Sans Mono and Noto Sans CJK JP,
+virgl, 1024×768, 10×20 cells, the fit changed 585 of 20,992 regular Han
+outlines tested at 16 px. This count measures changes, not preferences.
+The strokes in 警, 書 and 量 were easier to separate on dark and white
+backgrounds. The original and fitted crops of 察 and 告 were identical.
+Some characters look taller, particularly in consecutive dense rows.
+The upper part of 警 is still crowded. Inspect the following at native
+resolution, then zoom with nearest-neighbor sampling to check the gaps.
+
+```sh
+for style in '97;40' '30;107' '37;40' '1;97;40'; do
+    printf '\033[%sm警察警告    警報を確認してください。  警戒情報  0123456789\033[K\033[m\n' "$style"
+    printf '\033[%sm警 罰 書 量 層 責 償 履 響 導 費 賃  認識 機能 構築\033[K\033[m\n' "$style"
+done
+cargo test --locked --bin bcon dense_han -- --ignored
+```
+
+A separate optimized FreeType loop loaded and rendered each code point once
+per pass without an atlas. Four alternating pairs (ABBA BAAB) took
+13.56/15.20/14.41/13.23 µs per glyph for the baseline and
+17.09/16.28/14.69/14.32 µs with fitting. The extra work applies on cache
+misses. These timings exclude layout, uploads and presentation. Physical
+panels, other CJK families and end-to-end latency remain unverified.
