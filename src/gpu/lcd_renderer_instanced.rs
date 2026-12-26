@@ -22,7 +22,7 @@ layout(location = 0) in vec4 a_pos_size;     // xy = position, zw = size
 layout(location = 1) in vec4 a_uv_pos_size;  // xy = uv position, zw = uv size
 layout(location = 2) in vec4 a_fg_color;
 layout(location = 3) in vec3 a_bg_color;
-layout(location = 4) in float a_lcd_disable; // 1.0 = use grayscale AA
+layout(location = 4) in float a_lcd_disable; // LCD mix or grayscale tone selector
 
 uniform mat4 u_projection;
 uniform sampler2D u_atlas;
@@ -154,7 +154,21 @@ void main() {
     // Compensate for the loss of apparent weight in linear-light blending.
     // Favor weak samples split across rows. The curve is monotone, fixes
     // zero and one, and does not depend on the zoom level.
+#ifdef GRAYSCALE
+    // Match the edge contrast of light ink on the default dark console.
+    // Toward pure black, keep the same fraction of the sRGB contrast
+    // range. Fade the correction out by linear RGB 0.025 (sRGB 44/255).
+    float k = 2.4 - 1.65 * gray;
+    if (v_lcd_disable == 2.0) {
+        float brightest = max(v_fg_linear.r, max(v_fg_linear.g, v_fg_linear.b));
+        float black = max(0.0, 1.0 - 40.0 * brightest);
+        black *= black;
+        k = (6.25 + 1.25 * black) / (1.0 + 7.5 * gray) + (0.1875 - 0.0875 * black);
+    }
+    coverage += vec3(dark_ink * gray * (1.0 - gray) * k);
+#else
     coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
+#endif
 
     vec3 blended_linear = mix(v_bg_linear, v_fg_linear.rgb, coverage * v_fg_linear.a);
     vec3 blended_srgb = linear_to_srgb(blended_linear);
@@ -290,6 +304,10 @@ impl LcdShaderInstanced {
 }
 
 use super::MAX_TEXT_QUADS;
+
+// R8 has no LCD channels to mix. Reserve 2.0 for its contrast curve,
+// outside the LCD mix range and the negative rectangle sentinel.
+const CURVE_TONE: f32 = 2.0;
 
 // Logical atlas positions are integer texels or a half-texel sample
 // for solid rectangles. Keep geometry and colors at full precision.
@@ -474,7 +492,7 @@ impl LcdTextRendererInstanced {
             glyph.rect[0] = x.round();
             let rounded_w = (x + scaled_w).round() - glyph.rect[0];
             glyph.rect[2] = if glyph.rect[2] > 0.0 { rounded_w.max(1.0) } else { 0.0 };
-            glyph.lcd_disable = 1.0;
+            glyph.lcd_disable = glyph.lcd_disable.max(1.0);
         }
     }
 
@@ -512,10 +530,15 @@ impl LcdTextRendererInstanced {
         let end = left + part.rect[2];
         let first = (((left - origin) / cell_w).floor() as usize).min(cols - 1);
         let last = ((((end - 1.0) - origin) / cell_w).floor() as usize).min(cols - 1);
-        (part.bg, part.lcd_disable) = background(first);
+        let curved = part.lcd_disable == CURVE_TONE;
+        let mut colors = |col| {
+            let (bg, mix) = background(col);
+            (bg, if curved { CURVE_TONE } else { mix })
+        };
+        (part.bg, part.lcd_disable) = colors(first);
         self.instances[start] = part;
         for col in first + 1..=last {
-            let (bg, mix) = background(col);
+            let (bg, mix) = colors(col);
             if bg == part.bg && mix == part.lcd_disable {
                 continue;
             }
@@ -751,7 +774,7 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable,
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
     }
 
@@ -778,7 +801,7 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable,
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
     }
 

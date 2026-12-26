@@ -240,6 +240,8 @@ impl LcdSubpixel {
 /// FreeType rasterization result
 #[allow(dead_code)]
 pub struct FtGlyph {
+    /// Use the grayscale contrast curve for narrow glyphs and refined CJK outlines.
+    pub(crate) curve_tone: bool,
     /// Bitmap data (grayscale: 1byte/pixel, LCD: 3bytes/pixel)
     pub bitmap: Vec<u8>,
     /// Bitmap width (pixels)
@@ -417,10 +419,19 @@ impl FtFont {
         Ok(())
     }
 
+    fn small_grayscale(&self) -> bool {
+        self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
+            && (14..=18).contains(&self.size_px)
+    }
+
     /// Rasterize character
     pub fn rasterize(&self, ch: char) -> Option<FtGlyph> {
-        // Check if glyph exists in font
-        // get_char_index returns 0 if not found
+        self.rasterize_in_cell(ch, None, SubpixelPhase::Phase0)
+    }
+
+    pub(super) fn rasterize_in_cell(
+        &self, ch: char, cell: Option<(f32, f32, f32)>, phase: SubpixelPhase,
+    ) -> Option<FtGlyph> {
         let glyph_index = self.face.get_char_index(ch as usize);
         if glyph_index.is_none() || glyph_index == Some(0) {
             return None;
@@ -434,6 +445,25 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
+        let mut han_fit = None;
+        if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale()) {
+            let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
+            if ('一'..='鿿').contains(&ch) {
+                // Only widen full-em glyphs with at least two spare pixels per side.
+                let room = full_em && 2. * width >= self.size_px as f32 + 4.;
+                // SAFETY: the slot was just loaded and has no borrowed outline.
+                han_fit = unsafe {
+                    super::han::align(glyph, self.size_px, ascent as i32, height as i32,
+                        room.then(|| phase.fixed_offset()))
+                };
+            }
+            // Keep the mask and gap adjustments for crowded horizontal strokes together.
+            if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
+                if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32, full_em) {
+                    return Some(data);
+                }
+            }
+        }
 
         // Select rendering mode
         let render_mode = match self.lcd_mode {
@@ -446,17 +476,28 @@ impl FtFont {
             return None;
         }
 
-        self.extract_glyph_data(glyph)
+        let mut data = self.extract_glyph_data(glyph)?;
+        if let Some(fit) = han_fit {
+            if let Some(y) = fit.compact_row {
+                super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
+            }
+            // Apply placement after the mask adjustment in outline coordinates.
+            if fit.raise {
+                data.bearing_y += 1;
+            }
+        }
+        Some(data)
     }
 
     /// Rasterize with subpixel phase
     /// phase: 0, 1/3, 2/3 pixel horizontal offset
     pub fn rasterize_with_phase(&mut self, ch: char, phase: SubpixelPhase) -> Option<FtGlyph> {
-        let glyph_index = self.face.get_char_index(ch as usize);
-        if glyph_index.is_none() || glyph_index == Some(0) {
-            return None;
-        }
+        self.rasterize_phased_in_cell(ch, phase, None)
+    }
 
+    pub(super) fn rasterize_phased_in_cell(
+        &mut self, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>,
+    ) -> Option<FtGlyph> {
         // Apply subpixel offset
         let delta = freetype::ffi::FT_Vector {
             x: phase.fixed_offset(),
@@ -466,40 +507,7 @@ impl FtFont {
             FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), &delta);
         }
 
-        // Load glyph (apply hinting mode)
-        let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
-        if self.face.load_char(ch as usize, load_flags).is_err() {
-            // Reset transform
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
-        let glyph = self.face.glyph();
-
-        let render_mode = match self.lcd_mode {
-            LcdMode::Grayscale => RenderMode::Normal,
-            LcdMode::LcdHorizontal => RenderMode::Lcd,
-            LcdMode::LcdVertical => RenderMode::LcdV,
-        };
-
-        if glyph.render_glyph(render_mode).is_err() {
-            unsafe {
-                FT_Set_Transform(
-                    self.face.raw_mut() as *mut _,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-            }
-            return None;
-        }
-
-        let result = self.extract_glyph_data(glyph);
+        let result = self.rasterize_in_cell(ch, cell, phase);
         unsafe {
             FT_Set_Transform(
                 self.face.raw_mut() as *mut _,
@@ -643,7 +651,12 @@ impl FtFont {
 
         let (width, height, data) = unpack_bitmap(&bitmap, self.lcd_mode)?;
 
+        // The 26.6 advance remains stable across subpixel phases.
+        // Up to 3/4 em includes monospaced letters and
+        // digits while keeping full-em Han on their existing path.
+        let narrow = (1..=i64::from(self.size_px) * 48).contains(&metrics.horiAdvance);
         Some(FtGlyph {
+            curve_tone: narrow && self.small_grayscale(),
             bitmap: data,
             width,
             height,
@@ -814,6 +827,36 @@ mod bitmap_tests {
 }
 
 #[test]
+#[ignore = "requires DejaVu Sans Mono"]
+fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    for (size, mode, hinting, expected) in [
+        (13, LcdMode::Grayscale, HintingMode::Light, false),
+        (14, LcdMode::Grayscale, HintingMode::Light, true),
+        (16, LcdMode::Grayscale, HintingMode::Light, true),
+        (18, LcdMode::Grayscale, HintingMode::Light, true),
+        (19, LcdMode::Grayscale, HintingMode::Light, false),
+        (16, LcdMode::Grayscale, HintingMode::Normal, false),
+        (16, LcdMode::LcdHorizontal, HintingMode::Light, false),
+    ] {
+        let mut font = FtFont::load(
+            FaceSource::File(finder.find_font("DejaVu Sans Mono").unwrap()),
+            size, mode, LcdFilterMode::Default, None, hinting,
+        ).unwrap();
+        for ch in ['4', '8', 'r', 'L', '=', 'é', 'Ω'] {
+            let id = font.get_glyph_index(ch).unwrap();
+            assert_eq!(font.rasterize_glyph_id(id).unwrap().curve_tone, expected);
+            assert_eq!(font.rasterize(ch).unwrap().curve_tone, expected);
+            for phase in [SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+                assert_eq!(font.rasterize_with_phase(ch, phase).unwrap().curve_tone, expected);
+            }
+            assert_eq!(font.rasterize_bold(ch).unwrap().curve_tone, expected);
+            assert_eq!(font.rasterize_italic(ch).unwrap().curve_tone, expected);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the regular, bold, oblique and bold oblique DejaVu Sans Mono faces"]
 fn real_styles_match_regular_metrics() {
     let finder = super::fontconfig::FontFinder::new().unwrap();
@@ -856,5 +899,173 @@ fn cjk_bold_preserves_wide_advances() {
                 assert_eq!(bold.rasterize_italic_with_phase(ch, phase).unwrap().advance, advance);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular"]
+fn dense_han_stems_are_separate_at_all_horizontal_phases() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    let cell = Some((10., 15., 20.));
+    for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+        let original = font.rasterize_with_phase('警', phase).unwrap();
+        let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+        assert!(!g.curve_tone);
+        let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
+        assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
+        assert_eq!(g.bearing_y, original.bearing_y + 1);
+        assert_eq!(g.height, original.height + 1);
+        let visible_bottom = |glyph: &FtGlyph| {
+            let mut rows = glyph.bitmap.chunks_exact(glyph.width as usize);
+            let last = rows.rposition(|row| row.iter().any(|&v| v >= 10)).unwrap();
+            last as i32 - glyph.bearing_y
+        };
+        let report = font.rasterize_phased_in_cell('報', phase, cell).unwrap();
+        assert_eq!(visible_bottom(&g), visible_bottom(&report), "警報 {phase:?}");
+        assert!((narrow.width..=narrow.width + 1).contains(&g.width));
+        assert_ne!(g.bitmap, narrow.bitmap);
+        assert_eq!(g.advance, original.advance);
+        assert!(g.bearing_y <= 15 && g.height as i32 - g.bearing_y <= 4);
+        // Check the mask independently of the one-pixel placement change.
+        let ink_at = |x: i32, y: i32| {
+            let row = (original.bearing_y - 1 - y) as usize;
+            g.bitmap[row * g.width as usize + (x - g.bearing_x) as usize]
+        };
+        // Four strokes above the bottom box, plus both sides of its opening.
+        for y in -3..=7 {
+            let ink = ink_at(8, y);
+            assert!(if y % 2 != 0 { ink >= 145 } else { ink <= 30 }, "{phase:?} y={y} ink={ink}");
+        }
+        // The smaller opening in the upper left also survives the fit.
+        assert!(ink_at(3, 9).min(ink_at(4, 9)) <= 30);
+        if matches!(phase, SubpixelPhase::Phase0) {
+            // The gap below the crossing on the right should be distinctly
+            // lighter in coverage than either of the two diagonals.
+            assert!(ink_at(11, 9) < ink_at(10, 9).min(ink_at(12, 9)) / 2);
+        }
+        assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
+        for ch in ['あ', '報', '察', '告', '日', 'A'] {
+            let in_cell = font.rasterize_phased_in_cell(ch, phase, cell).unwrap();
+            let base = font.rasterize_with_phase(ch, phase).unwrap();
+            assert_eq!(in_cell.bearing_y, base.bearing_y);
+            assert_eq!(in_cell.bearing_x, base.bearing_x);
+            assert_eq!((in_cell.width, in_cell.height), (base.width, base.height));
+            assert_eq!(in_cell.advance, base.advance);
+            if matches!(ch, '日' | 'A') {
+                assert_eq!(in_cell.bitmap, base.bitmap);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular"]
+fn dense_han_stems_keep_both_boxes_open_at_intermediate_sizes() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    for (size, width, ascent, height, bottom, gap_y) in [
+        (14, 8., 13., 18., -3, 9), (15, 9., 14., 19., -3, 9), (17, 10., 16., 22., -2, 11),
+    ] {
+        let face = finder.find_font("Noto Sans CJK JP").unwrap();
+        let mut font = FtFont::load(FaceSource::File(face), size, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+            let original = font.rasterize_with_phase('警', phase).unwrap();
+            let cell = Some((width, ascent, height));
+            let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+            assert_eq!(g.advance, original.advance);
+            assert_eq!(g.bearing_y, original.bearing_y + 1);
+            assert_eq!(g.bearing_y - g.height as i32, bottom);
+            let ink = |x: i32, y: i32| {
+                let row = (g.bearing_y - 1 - y) as usize;
+                g.bitmap[row * g.width as usize + (x - g.bearing_x) as usize]
+            };
+            for i in 0..11 {
+                let v = ink(size as i32 / 2, bottom + i);
+                assert!(if i % 2 == 0 { v >= 130 } else { v <= 30 }, "{size} {phase:?} {i} {v}");
+            }
+            // Preserve a distinct opening between the sides of the small box in 敬.
+            let gap = ink(3, gap_y).min(ink(4, gap_y));
+            assert!(gap <= 55, "{size} {phase:?} {gap}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
+fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+        for ch in ['が', 'ぎ', 'ご', 'ず', 'ガ', 'グ', 'デ', 'ヅ', 'ぱ', 'ぴ', 'ピ',
+                   'か', 'ぐ', 'で', 'ぼ', 'ぷ', 'ぺ', 'ぽ', 'ダ'] {
+            // With no headroom we should get the same cubic mask without the lift.
+            let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 10., 20.))).unwrap();
+            let g = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 20.))).unwrap();
+            // Proportional kana must keep their own mark placement even with headroom.
+            let proportional = super::curves::rasterize(font.face.glyph(), ch, 15, false).unwrap();
+            assert_eq!(proportional.bitmap, tight.bitmap);
+            assert_eq!(proportional.bearing_y, tight.bearing_y);
+            assert_eq!((g.width, g.bearing_x, g.advance), (tight.width, tight.bearing_x, tight.advance));
+            if matches!(ch, 'か' | 'ぐ' | 'で' | 'ぼ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ダ') {
+                assert_eq!(g.bearing_y, tight.bearing_y);
+                assert_eq!(g.bitmap, tight.bitmap, "{ch} {phase:?}");
+                continue;
+            }
+            assert!(g.curve_tone && g.bearing_y <= 15);
+            // デ already reaches the last available row before the lift.
+            let extra = i32::from(ch != 'デ');
+            assert_eq!(g.bearing_y, tight.bearing_y + extra, "{ch} {phase:?}");
+            assert_eq!(g.height, tight.height + extra as u32);
+            let w = g.width as usize;
+            let aligned = &g.bitmap[extra as usize * w..];
+            assert_ne!(aligned, tight.bitmap, "{ch} {phase:?}");
+            for (y, (a, b)) in aligned.chunks_exact(w).zip(tight.bitmap.chunks_exact(w)).enumerate() {
+                let end = if y < 5 { w / 2 } else { w };
+                assert_eq!(a[..end], b[..end], "{ch} {phase:?} {y}");
+            }
+            if ch == 'ご' && matches!(phase, SubpixelPhase::Phase0) {
+                let row = &g.bitmap[w..2 * w];
+                assert!(row[w - 4] >= 150 && row[w - 3] < 20 && row[w - 2] >= 100);
+                assert!(g.bitmap[3 * w..4 * w].iter().all(|&v| v < 90));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
+fn small_curves_follow_the_hinted_outline_at_native_size() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    for ch in ['か', 'の', '人', '永'] {
+        let native = font.rasterize(ch).unwrap();
+        let refined = font.rasterize_in_cell(ch, Some((10., 15., 20.)), SubpixelPhase::Phase0).unwrap();
+        assert!(refined.curve_tone && !native.curve_tone);
+        let metrics = |g: &FtGlyph| (g.width, g.height, g.bearing_x, g.bearing_y, g.advance);
+        assert_eq!(metrics(&native), metrics(&refined));
+
+        // Enlarge a copy after hinting. Account for the subpixel margins
+        // cropped from the high-resolution bitmap before averaging.
+        font.face.load_char(ch as usize, LoadFlag::TARGET_LIGHT).unwrap();
+        let glyph = font.face.glyph().get_glyph().unwrap();
+        let scale = 16 << 16;
+        glyph.transform(Some(freetype::Matrix { xx: scale, xy: 0, yx: 0, yy: scale }), None).unwrap();
+        let high = glyph.to_bitmap(RenderMode::Normal, None).unwrap();
+        let bitmap = high.bitmap();
+        let dx = (high.left() - native.bearing_x * 16) as usize;
+        let dy = (native.bearing_y * 16 - high.top()) as usize;
+        let mut sums = vec![0u32; native.bitmap.len()];
+        for (y, row) in bitmap.buffer().chunks_exact(bitmap.pitch() as usize).enumerate() {
+            for (x, &v) in row[..bitmap.width() as usize].iter().enumerate() {
+                sums[(dy + y) / 16 * native.width as usize + (dx + x) / 16] += u32::from(v);
+            }
+        }
+        let error = |g: &FtGlyph| g.bitmap.iter().zip(&sums)
+            .map(|(&a, &sum)| u32::from(a).abs_diff((sum + 128) / 256)).sum::<u32>();
+        assert!(error(&refined) < error(&native), "{ch}");
     }
 }

@@ -846,6 +846,50 @@ fn check_tone(
             );
             assert!(error <= 2);
 
+            // Compare the same 256 edge coverages in both polarities.
+            // Keep the selector through a cell split and a width fit.
+            let mut contrast = |curve_tone: bool, reverse: bool, shade: u8| {
+                let glyph = crate::font::lcd_atlas::GlyphInfo { curve_tone, ..ramp };
+                let dark = f32::from(shade) / 255.;
+                let (fg, bg) = if reverse { (dark, 1.) } else { (1., dark) };
+                gl.clear_color(bg, bg, bg, 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_glyph_with_info(&glyph, 0., 0., [fg, fg, fg, 1.], [bg; 3], 0.);
+                // Change red by one code value to force two quads while
+                // keeping the measured green channel's endpoints fixed.
+                tr.split_cell_glyph(0, 0., 128., 2, |col| {
+                    ([bg - col as f32 / 255., bg, bg], col as f32)
+                });
+                assert_eq!(tr.instance_count(), 2);
+                tr.fit_text_width(0, 0., 256.);
+                tr.flush(gl, atlas, W, H);
+                let mut strip = [0; 256 * 4];
+                gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut strip));
+                strip.chunks_exact(4).map(|p| p[1].abs_diff((bg * 255.).round() as u8))
+                    .collect::<Vec<_>>()
+            };
+            let light = contrast(true, false, 44);
+            let dark = contrast(true, true, 44);
+            assert_eq!(light, contrast(false, false, 44));
+            assert_eq!((dark[0], dark[255]), (0, 211));
+            assert!(dark.windows(2).all(|p| p[0] <= p[1]));
+            assert!(dark.iter().zip(&light).all(|(a, b)| a.abs_diff(*b) <= 3));
+            // Darkening the foreground should preserve the fraction of
+            // available contrast at each point of the coverage ramp.
+            for shade in [0, 10, 22, 33] {
+                let ramp = contrast(true, true, shade);
+                let span = 255 - shade;
+                assert_eq!((ramp[0], ramp[255]), (0, span));
+                assert!(ramp.windows(2).all(|p| p[0] <= p[1]));
+                for (i, (&value, &reference)) in ramp.iter().zip(&dark).enumerate() {
+                    let expected = (f32::from(reference) * f32::from(span) / 211.).round() as u8;
+                    assert!(value.abs_diff(expected) <= 4, "{shade} at {i}: {value} vs {expected}");
+                }
+            }
+            gl.clear_color(1., 1., 1., 1.);
+
             // Zero borders isolate a single sample and a two-row stroke.
             let mask = [
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 95, 95, 95, 0, 0, 0, 0, 0, 95, 95, 95, 0, 0,
@@ -1566,7 +1610,7 @@ fn recycled_atlases_match_a_fresh_frame() {
             text.begin();
             for ch in "AδéZ".chars() {
                 atlas.ensure_glyph(ch);
-                assert!(atlas.get_glyph(ch).is_some());
+                assert!(atlas.get_glyph(ch).unwrap().curve_tone);
             }
             text.push_text_with_bg("AδéZ", 8., 24., [1.; 4], [0.; 3], atlas);
             atlas.upload_if_dirty(gl);

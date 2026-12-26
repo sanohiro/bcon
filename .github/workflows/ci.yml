@@ -31,7 +31,7 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libseat-dev libsystemd-dev \
             pkg-config cmake clang \
-            python3-pil fonts-dejavu-core rpm createrepo-c
+            python3-pil fonts-dejavu-core fonts-noto-cjk rpm createrepo-c
 
       - name: Test QEMU harness without a VM
         run: /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests/automation/qemu -v
@@ -45,6 +45,7 @@ jobs:
           "$test_bin"
           BCON_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
             "$test_bin" --ignored font::shaper::cached_
+          "$test_bin" --ignored font::freetype::small_ font::freetype::dense_han_ font::freetype::cjk_bold_
           test_case=terminal::pty::tests::authenticated_pane_pty_is_writable_by_its_shell_user
           BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
           sudo env BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"

@@ -934,3 +934,458 @@ weight on outer edges. LCD rendering keeps the per-channel curve above.
 Compare the sample lines above at 12, 14, 16 and 20 px with
 `font.render_mode` omitted. Check that regular text, including the faint
 horizontal strokes in 警, matches the original grayscale rendering.
+
+## Small grayscale text in the renderer
+
+These adjustments run automatically at 14–18 px with light hinting.
+Other sizes, LCD modes and hinting settings keep their existing rendering.
+No adjustment changes the cell dimensions or the text advance.
+
+- For regular text from the configured CJK fallback, fit groups of crowded
+  horizontal strokes before rasterization. Preserve openings in compressed
+  rows. When an extra row would protrude below the original bottom, use
+  space above the glyph if available. Keep balanced growth at both ends.
+- For unfitted Han and kana with cubic curves in that same path, subdivide
+  the hinted outline and balance partial coverage along diagonals, close
+  verticals and tight turns. Leave unsupported outlines to FreeType.
+  Reposition detached voicing marks only on full-em kana with a matching
+  pair of short strokes or nested ring contours and room above the base.
+  Joined marks keep their original positions.
+- For those cubic masks and for narrow glyphs up to three quarters of an
+  em, adjust the contrast of dark ink against lighter backgrounds. This
+  also covers styled Latin text. Fitted full-em Han and generated box or
+  braille cells keep the original contrast curve.
+
+The sections below record individual trials in order. Measurements use
+Noto Sans CJK JP and DejaVu Sans Mono. The checks use outline geometry
+and metrics, so results can differ with other fonts.
+
+## Dense Han strokes at 16 px (2026-12-26)
+
+The baseline was 1a719ec. In the regular Noto Sans CJK JP outline of 警,
+the center of a thin horizontal stroke fell on a pixel boundary. FreeType
+returned 95/255 on both rows at the center. The adjacent strokes also
+filled the rows on either side. A coverage curve alone cannot put the
+missing space back between these lines.
+
+The [character complexity study](https://doi.org/10.1002/hfm.20663)
+motivated testing stroke separation in complex characters. It does not
+validate this implementation or measure Japanese terminal use. Other
+references were FreeType's [rendering notes](https://freetype.org/freetype2/docs/hinting/text-rendering-general.html),
+its [CJK edge fitting](https://github.com/freetype/freetype/blob/master/src/autofit/afcjk.c)
+and [WezTerm's FreeType rasterizer](https://github.com/wezterm/wezterm/blob/main/wezterm-font/src/rasterizer/freetype.rs).
+
+The first trial matched isolated rectangles and moved only 36 regular
+glyphs in U+4E00–U+9FFF at 16 px. The current trial pairs overlapping
+horizontal edges with opposite directions. It moves groups of at least
+three crowded strokes toward alternate pixel centers before rasterization.
+An intermediate version moved nearby points abruptly. The current mapping
+interpolates between stems and checks the destination cell bounds. The
+maximum displacement is one pixel in either direction. This can make a
+dense character two pixels taller. The advance, baseline and row height
+stay fixed. Only the regular CJK fallback path at 14–18 px with light
+hinting and grayscale coverage opts in. No shader or LCD change.
+
+On Ubuntu ARM64 in Parallels, DejaVu Sans Mono and Noto Sans CJK JP,
+virgl, 1024×768, 10×20 cells, the fit changed 585 of 20,992 regular Han
+outlines tested at 16 px. This count measures changes, not preferences.
+The strokes in 警, 書 and 量 were easier to separate on dark and white
+backgrounds. The original and fitted crops of 察 and 告 were identical.
+Some characters look taller, particularly in consecutive dense rows.
+The upper part of 警 is still crowded. Inspect the following at native
+resolution, then zoom with nearest-neighbor sampling to check the gaps.
+
+```sh
+for style in '97;40' '30;107' '37;40' '1;97;40'; do
+    printf '\033[%sm警察警告    警報を確認してください。  警戒情報  0123456789\033[K\033[m\n' "$style"
+    printf '\033[%sm警 罰 書 量 層 責 償 履 響 導 費 賃  認識 機能 構築\033[K\033[m\n' "$style"
+done
+cargo test --locked --bin bcon dense_han -- --ignored
+```
+
+A separate optimized FreeType loop loaded and rendered each code point once
+per pass without an atlas. Four alternating pairs (ABBA BAAB) took
+13.56/15.20/14.41/13.23 µs per glyph for the baseline and
+17.09/16.28/14.69/14.32 µs with fitting. The extra work applies on cache
+misses. These timings exclude layout, uploads and presentation. Physical
+panels, other CJK families and end-to-end latency remain unverified.
+
+### Proportions after separating the strokes
+
+Compared with 1913c85 on the same Parallels guest. Compressing the outline
+back into its original height closed the bottom opening of 警. Widening all
+complex characters made the stroke weight less consistent across a line.
+The retained trial uses only the extra height from the first fit to set a
+width budget. Full-em Han glyphs need at least two spare pixels on each
+side. The mapping distributes up to one extra pixel per side, giving less
+to columns containing long vertical edges. It keeps the original advance,
+vertical coordinates from the first fit and horizontal subpixel offset.
+
+At 16 px, the visible bounds of 警 changed from 16×18 to 18×18 pixels
+in the black prompt capture (5% luminance threshold). The horizontal gaps
+survived. The character looks less elongated but still slightly larger
+than 察. The change is most visible in 警察警告 and 警報. It is subtle
+in running prose. The full-em regular face scan over U+4E00–U+9FFF found
+580 wider outlines at 16 px with 10×20 cells, 335 at 18 px with 11×23
+cells and none at 14 px with 8×18 cells. The narrower cells keep the
+previous vertical fit. These counts describe outline changes, not an
+assessment of every glyph. No manual font setting was added.
+
+### Reducing the size difference in 警察 and 警告
+
+In 64c98c2 the two extra rows in 警 and the matching width increase
+made it stand out in a sentence. Restoring the original 16 px height
+crowded the top of 敬 or closed the lower 口, depending on where the
+outline was compressed.
+
+The new fit only reconsiders outlines that grew by two whole pixels.
+On the longer side of the fitted strokes it looks for two adjacent
+rows away from both the strokes and the outer edge. A horizontal edge
+within a quarter pixel of the shared boundary rules out that pair,
+including short edges around small openings. Over the selected pair
+the displacement drops from one pixel to zero. This restores one edge
+of the glyph and limits the extra width to a quarter pixel per side.
+The previous fit stays in place if there is no suitable pair.
+
+In the same 16 px Parallels prompt, 警 measured 16×17 instead of 18×18
+at the same 5% threshold. Its top aligned with 察 and 告. The bottom
+still extended one pixel farther. Both neighboring glyphs matched their
+previous captures pixel for pixel. The four strokes above 口 remained
+separate at all three horizontal phases in the FreeType test. At native
+size the difference was clearest in 警察警告 and more subtle in prose.
+The left side of 敬 still has very little space.
+
+Of the 20,992 regular Noto Sans CJK JP outlines scanned at 16 px, the
+same 585 received a fit. Relative to 64c98c2, 31 of them changed in
+both the dark and light terminal captures. In the FreeType scan, counting
+rows between the first and last samples with coverage at least 10/255,
+134 glyphs still gained two rows over the unfitted font, down from 165.
+The scan checks geometry. It does not establish the quality of every
+glyph or other font families.
+
+### Preserving small openings near a compressed row
+
+Against 324a529, the remaining concern in 警 was the contrast between
+the crowded upper strokes and the open rows of 言. Lightening the
+entire dense region weakened lines. Shortening the first horizontal
+stroke also changed the proportions of 言.
+
+The retained trial leaves the outline intact. For a two-row fit, the
+grayscale rasterizer inspects the combined row and two rows on either
+side. A sample must have stronger neighbors on opposite sides and a
+stronger neighbor on the other axis. This protects thin strokes that
+dip in coverage along their length but form a peak across it.
+The adjustment removes three quarters of the local difference, capped
+at half the original coverage. It runs once on a glyph cache miss.
+
+At 16 px, the Parallels prompt showed 13 changed pixels in the top of
+each 警, with the same 16×17 bounds. 言 within 警, 察 and 告 matched
+the previous capture. The gap below the crossing in the upper right
+was clearer at high magnification. The difference at 1× was small.
+The top still looks crowded. All 31 compacted glyphs changed on both
+backgrounds in the 585-glyph sheet.
+
+An outline comparison over U+4E00–U+9FFF at 14–18 px and all three
+horizontal phases found no point changes from 324a529. For each compacted
+mask the check also verified that every nonzero sample retained at least
+half its original coverage and that changes stayed within the five rows.
+
+### Keeping the lower edge of 警 level with 報
+
+In 8cba63f the 17 px 警 and the 16 px 報 shared a top edge. The bottom
+of 口 in 警 fell one row below 報. A trial that lowered glyphs based on
+their center of mass moved 費 and 賃 but left 警報 unchanged. That trial
+was reverted.
+
+When fitting adds one pixel row below the original outline control box
+and leaves the top row unchanged, the renderer raises the glyph by one
+pixel if the cell has room above. It adjusts the vertical bearing after
+opening the gaps in the mask. This preserves the grayscale samples.
+Glyphs that grow on both sides keep their placement.
+
+In the 16 px Ubuntu Server capture on Parallels, counting from row zero
+at the top of the cell, 警 moved from rows 1–17 to 0–16. 報, 察 and 告
+stayed on rows 1–16. On both dark and light backgrounds, 241 of the 585
+fitted Noto Sans CJK JP glyphs moved up exactly one pixel compared with
+8cba63f. The other 344 matched pixel for pixel. The control box can
+include points outside the visible strokes, so the placement rule alone
+does not guarantee a common visible edge for every pair.
+
+### Curves and thin diagonals at 14–18 px
+
+In 4392cce the outer arc of の had a flat spot, and the short stroke on
+the right of か alternated between thick and thin rows. Two effects
+contributed. [FreeType's grayscale renderer](https://github.com/freetype/freetype/blob/master/src/smooth/ftgrays.c#L40-L64)
+computes pixel coverage from line segments that approximate the curves.
+The default gamma and contrast settings also discard coverage up to
+23/255. At a thin diagonal, one nearly solid pixel with two weak edges
+can look narrower than two moderately covered pixels.
+
+Keep light hinting and the original cell and phase. For cubic outlines
+in the regular grayscale kana and Han fallback, choose the number of
+segments per cubic with [Wang's formula as used in Skia](https://github.com/google/skia/blob/main/src/gpu/tessellate/WangsFormula.h#L22-L31).
+The target deviation is 1/64 px before rounding. FreeType fills that
+polygon at the original size. Leave crowded Han with a stem fit on the
+previous path, including the placement and small openings in 警.
+
+Refining the polygon alone improved the arc but left the weight variation
+in か. Raising weak edges throughout a glyph thickened corners in く and
+へ. The retained trial only reinforces two nonempty, lightly covered edges
+opposite each other around a strong diagonal. It skips local gaps and adds
+at most 10/255 to an edge. The shader and the atlas format are unchanged.
+
+In Parallels on Ubuntu Server, with Hack Nerd Font Mono and Noto Sans CJK
+JP at 16 px, the green-channel differences from the background summed
+across rows 6–9 of the right stroke in か were as follows. Rows and columns
+start at zero in a 20×20 double cell. The sum covers columns 13–18.
+
+| Background | 4392cce | Refined |
+| --- | --- | --- |
+| Dark | 345, 317, 345, 319 | 346, 339, 344, 347 |
+| White | 356, 283, 358, 294 | 356, 306, 357, 317 |
+
+At actual size the change was subtle. The right edge of の looked rounder.
+The diagonal in か still varied in weight on white. The captured 警, bold
+rows and Latin sample matched the baseline pixel for pixel. These checks
+cover VM captures only.
+
+For a separate geometric check, scale each hinted outline by 32 on both
+axes and average its coverage back into the original pixel grid. At 16 px
+all 88 eligible characters in the sample moved closer to this reference.
+Summed absolute differences in 8-bit coverage fell from 504 to 152 for
+か, 1173 to 194 for の, 614 to 83 for 人 and 555 to 112 for 永. The
+reference approximates area coverage. It does not measure legibility.
+
+A scan of 21,168 kana and Han characters at 14–18 px in three horizontal
+phases found no changes to mask dimensions or bearings. A 16 px pass on
+the ARM64 guest took about 12–15 microseconds per glyph originally and
+16–18 with refinement. Rendering a 4× bitmap per axis and downsampling
+took about 32 microseconds. These timings include loading and rasterizing
+each glyph once. Cached draws do not repeat the work.
+
+### Balancing curved strokes on light backgrounds
+
+Compared with 40e4e23, dark text on a white cell had more variation in
+stroke weight than the same text in reverse. Leave grayscale contrast
+clipping in place. For small CJK masks from the cubic rasterizer only,
+replace the dark-ink coefficient with `6.25 / (1 + 7.5 a) + 0.1875`,
+where a is the coverage after gamma and contrast. This approximates the
+sRGB difference from the background when swapping white and #282c34.
+The fully corrected curve is concave and its derivative at one is above
+0.077. Interpolation with uncorrected coverage keeps the endpoints and
+monotonicity. The R8 renderer carries the selection in the unused LCD
+mix attribute. The atlas format and instance size stay the same.
+
+[Skia's mask correction](https://github.com/google/skia/blob/main/src/core/SkMaskGamma.cpp#L68-L115)
+informed the comparison. Applying the new curve to every grayscale glyph
+lightened the fitted strokes in 警 and darkened the Latin sample. Testing
+only weak edges with four extra texture reads still left a thin row in
+か. The retained version leaves both categories alone.
+
+Separately, let the existing diagonal adjustment lift each edge by up to
+five more coverage levels when one side falls near the contrast cutoff.
+This change affects both polarities. Across 21,168 characters at 14–18 px
+and three horizontal phases it preserved all mask dimensions, bearings,
+advances and empty pixels.
+
+In the same 16 px guest, the range of row sums for the right stroke of
+か fell from 51 to 8 on white and remained 8 on dark. On the upper right
+of の (columns 14–18, rows 6–10) the range fell from 41 to 13 on white
+and 27 to 13 on dark. The captured 16 px 警, Latin sample and bold rows
+matched the previous version. At 14 px 警 did not get a stem fit and
+its middle strokes still looked crowded. Pure black on white showed
+less improvement than the default colors. These are comparisons of
+pixel intensities, not a psychophysical measure of perceived weight.
+
+### Keeping the lower box open across sizes
+
+At 14, 15 and 17 px the centered fit in 4ef4f78 skipped 警. Six strokes
+in 言 need eleven rows, counting the five gaps. Centering all six
+required too much motion. The six can also split into a single stroke
+and a group of five, as in 誓 at 16 px, when the bottom box is already
+two pixels high between stroke centers.
+
+Try a second fit only after the normal groups fail. Check that the six
+bottom strokes overlap, with a long bar across the character above the
+box and the two short strokes. Allow the full two-pixel spacing in this
+group. Place the base one row below its original center and keep the feet
+on the same row. Preserve the space immediately above 言 and taper the
+remaining shift to one pixel at the top. Starting the taper immediately
+above 言 darkened the opening in the upper left of 敬. The two openings
+are tested separately, following a failure mode in
+[Yasumoto et al., Interaction 1998, Fig. 7](https://www.interaction-ipsj.org/archives/paper1998/pdf1998/paper98-049.pdf#page=6).
+Their study used stroke fonts. The checks here use grayscale CFF outlines.
+
+Across U+4E00–U+9FFF in Noto Sans CJK JP the additional fit affected
+9, 5, 7, 4 and 0 characters at 14 through 18 px respectively, in each
+of three phases. All previous fits retained their outline and placement.
+In the Ubuntu Server console, 警 grew by one row at each end at 14 and
+15 px and only at the top at 17 px. The bottom aligned with 報 at 17 px.
+Keeping the original bottom at 14 px left too little detail in 敬.
+At 16 and 18 px the existing alignment of 警 was unchanged.
+
+### Adjacent vertical strokes
+
+At 16 px two vertical strokes on the left of 風 each straddle a pixel
+boundary. The four neighboring pixels had almost equal coverage for
+three rows. In the cubic mask, look for two pairs of approximately one
+pixel of coverage with clear flanks and similar values on consecutive
+rows. Transfer up to 24/255 from each inner pixel to its outer neighbor.
+The equal transfers preserve both total coverage and its first moment
+across the row. The mask bounds and the instance data stay the same.
+
+In the 16 px guest at phase zero, the green-channel contrast difference
+between the outer and inner pairs in 風, averaged per pair and rounded
+toward zero, changed from −1, 6, 18 to 36, 43, 56 on dark. A stronger
+middle-row adjustment made a visible dent in the vertical in 凧. Moving
+40 levels throughout a run gave a clearer gap in 風 but more abrupt
+transitions at the ends in other characters.
+
+In a scan of 21,168 characters at 16 px and phase zero, 253 of the 20,163
+cubic masks changed. Across 14–18 px and three phases all changes were
+in Han characters. The scan checked both moments row by row and verified
+reflection symmetry. The extra mask pass took about 0.65 microseconds
+per 16 px glyph on the Mac, measured without font loading or drawing.
+
+### Separating kana voicing marks
+
+At 16 px in d656fc0, the left stroke of the dakuten in ご touched the
+upper horizontal. The small rings in ぱ and ぴ also ran into the base.
+Use canonical decomposition to select voiced kana, then look for the
+two detached CFF contours. Check their geometry and the control box
+before translating the flattened points. Keep the base on its original
+grid, preserve the width and advance, and allow at most one additional
+row at the top of the mask, within the cell ascent.
+
+For dakuten, move the inner stroke up by at most one pixel. Give the
+outer stroke up to another quarter pixel above and half a pixel to the
+right. Limit the inner lift if both margins are tight. Moving both strokes
+right made the gap between them less distinct at some phases. Leave low
+marks alone in glyphs such as ぐ and で, where the base passes above the
+mark. Move a detached handakuten by one whole row only if a base control
+point comes within a pixel of the ring. This preserves the ring's shape
+in ぱ and avoids raising an already isolated ring in ぺ.
+
+Compare the separate masks of the base and each mark by taking the
+maximum of the smaller coverage values at coincident or edge-adjacent
+pixels. This measures contact on the pixel grid. In Noto Sans CJK JP,
+36 characters had a detached pair at the top. Over all five sizes and
+three phases, mean contact with the base fell from 71 to 17 out of 255.
+Mean contact between the dots fell from 76 to 33. Neither score increased
+in any of the 540 cases. In the 16 px guest, the marks in が, ぎ, ご and
+ず looked clearer in both polarities. Joined outlines, including ぼ and
+ぽ in this font, still use the original mark placement.
+
+In a separate timing run on the ARM64 guest, restricting the vertical
+stroke pass to Han reduced the median time to load and rasterize a kana
+glyph from 9.53 to 9.13 microseconds at 16 px. At each size the scan of
+21,168 characters in three phases found identical masks, and all five
+Ubuntu Server screenshots matched the unoptimized version byte for byte.
+
+### Following the center of a kana curve
+
+In 246dec7, the lower sweep of ヴ had a visible step on white. When
+the lighter edge of a diagonal falls near the contrast cutoff, the
+visible center moves toward the other edge. In ぼ, two rows near the
+top of the left stroke looked thinner than the rest. Moving the stroke
+sideways sharpened its middle but introduced a kink near the hook.
+
+Keep the outline and placement fixed. On isolated diagonals in the
+small grayscale kana path, transfer up to 10/255 of mask coverage from
+the stronger edge to the weaker one. Limit the transfer as the stronger
+edge approaches full coverage, especially to avoid overcorrecting white
+on black. Reduce the existing symmetric lift when the transfer already
+makes the weak edge more visible. For narrow sections with combined
+edge coverage between 32 and 88, allow up to three more levels per edge,
+or up to ten on the sole covered edge. Leave zero samples empty.
+
+In the 16 px Ubuntu Server capture with Noto Sans CJK JP, measure the
+absolute green-channel difference from the background in each pixel
+of a 20×20 cell. For ヴ, take the vertical centroid of those differences
+in columns 9 and 10 over rows 10–17, counting from zero. The distance
+between the two centers was 0.65 px in the mask before stroke adjustments.
+For ぼ, sum the differences across columns 2–6 and take the range of
+those sums over rows 4–9.
+
+| Foreground on white | ヴ before | ヴ after | ぼ before | ぼ after |
+| --- | ---: | ---: | ---: | ---: |
+| #282c34 | 0.86 px | 0.71 px | 24 | 13 |
+| #000000 | 0.81 px | 0.68 px | 19 | 19 |
+
+The change at reading size was subtle. The lower loop of ぼ still
+looked angular. The range for the upper right of の stayed at 13 on
+the default white background and rose from 25 to 27 for white on pure
+black. At 14 px the captured ぼ was unchanged. Across 21,168 characters
+at 14–18 px in three horizontal phases, only kana masks changed. All
+dimensions, bearings, advances and empty pixels were preserved.
+
+### Keeping the weight at tight turns
+
+In e415584 the bottom of ひ and the tops of the arcs in つ and ら
+lost weight at a local maximum of coverage. A nearly horizontal or
+vertical section can have the same problem as a diagonal. Some faint
+corners on the outside of the turn also fell below the contrast cutoff.
+
+For small grayscale kana, restore partially covered corners with an
+inked diagonal and clear space outside. Compare adjacent cross sections
+after that and the original diagonal correction. If both neighbors
+have more visible edge coverage, lift the weak edge where it continues
+into a neighbor and share the correction with the stronger one. Raising
+only the stronger edge moved the center of the line too far. Use the
+same scratch space as the diagonal pass and leave zero samples blank.
+
+In the 16 px guest, sum green-channel differences from white in three
+consecutive columns at each turn. As above, coordinates start at zero.
+The foreground is #282c34.
+
+| Turn | Columns | Rows | Before | After |
+| --- | --- | --- | --- | --- |
+| ひ | 7–9 | 13–17 | 338, 300, 323 | 338, 322, 323 |
+| つ | 10–12 | 3–7 | 301, 263, 304 | 301, 296, 304 |
+| ら | 10–12 | 6–10 | 266, 241, 293 | 266, 268, 293 |
+
+The difference at reading size was small. The same dips were reduced
+on the reversed palette. Some corners looked heavier in white on pure
+black, particularly in へ. A stronger corner adjustment accentuated
+that effect. Across 21,168 characters at 14–18 px and three phases, the
+changes were confined to kana and preserved empty pixels and metrics.
+The median time to load and rasterize a 16 px kana on the ARM64 guest
+went from 9.56 to 10.08 microseconds over six runs per version. Only
+cache misses incur this cost.
+
+### Small letters, digits and symbols on white
+
+In DejaVu Sans Mono, 4, L and = looked lighter on white than in the
+reverse palette. At 16 px the sums of green-channel differences from
+the background were 95.1%, 93.4% and 93.4% of the reversed sums. The
+existing grayscale contrast curve for refined CJK masks brought all
+three within 0.5% of the reversed sums.
+
+Select that curve for light-hinted grayscale glyphs at 14–18 px with a
+positive advance of at most 3/4 em. This also covers narrow punctuation
+and symbols. Use the same selection for preloaded ASCII, glyph IDs,
+styled text and fractional origins. The narrow glyphs keep FreeType's
+bitmap. Full-em fitted Han, generated box arms, generated braille and
+LCD masks retain their previous treatment.
+
+With pure black ink, keeping the same coefficients made the edges too
+light relative to the available contrast. Matching white on pure black
+instead made small eights look heavy. Use the fractional edge contrast
+of the default dark ink on white as the target. For the selected masks,
+including refined CJK, interpolate the numerator from 6.25 to 7.5 and
+the constant term from 0.1875 to 0.1 as the foreground approaches black.
+Use the square of the remaining distance below 0.025 in the brightest
+linear RGB channel, normalized by 0.025. This keeps the same denominator
+and leaves the default palette's curve in place. At either endpoint the
+corrected coverage is concave with positive slope at full coverage.
+Intermediate curves are convex combinations of the endpoints.
+
+In the Ubuntu Server captures, compare the intermediate pixels of digits,
+uppercase letters, lowercase letters and punctuation with the colors
+#282c34 and white swapped. At 16 px the mean absolute difference between
+the two green-channel contrasts fell from 8.16 to 0.48 levels out of 255.
+The maximum fell from 19 to 2 at every size tested. For pure black ink
+on white, the largest deviation from the default dark ink after scaling
+its contrast from 211 to 255 fell from 20 to 3. The two dark-background
+Latin samples were unchanged. These measurements describe the VM pixels,
+not perceived contrast on a physical panel.

@@ -33,6 +33,7 @@ const _: () = assert!(ATLAS_SIDE * 2 <= u16::MAX as u32);
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(dead_code)]
 pub struct GlyphInfo {
+    pub(crate) curve_tone: bool,
     /// Origin and extent in half texels, independent of GPU texture growth.
     pub atlas: [u16; 4],
     pub width: u32,
@@ -149,7 +150,7 @@ fn fill_box_cell(glyph: FtGlyph, w: i32, h: i32, ascent: f32) -> FtGlyph {
         if dy != 0 && !same(at(sx, sy), at(sx, sy + dy)) { sy = y; }
         if let Some(source) = at(sx, sy) { px.copy_from_slice(source); }
     }
-    FtGlyph { bitmap, width: w as u32, height: h as u32, bearing_x: 0,
+    FtGlyph { curve_tone: false, bitmap, width: w as u32, height: h as u32, bearing_x: 0,
         bearing_y: ascent.round() as i32, advance: glyph.advance }
 }
 
@@ -157,7 +158,7 @@ fn fill_box_cell(glyph: FtGlyph, w: i32, h: i32, ascent: f32) -> FtGlyph {
 fn box_fill_extends_arms_without_smearing_parallel_strokes() {
     // An antialiased vertical stroke in columns 0..3 of an 8x10 bitmap.
     let row = [90, 255, 40, 0, 0, 0, 0, 0];
-    let glyph = |bitmap| FtGlyph { bitmap, width: 8, height: 10, bearing_x: 0, bearing_y: 9, advance: 8. };
+    let glyph = |bitmap| FtGlyph { curve_tone: false, bitmap, width: 8, height: 10, bearing_x: 0, bearing_y: 9, advance: 8. };
     let filled = fill_box_cell(glyph(row.repeat(10)), 8, 12, 10.);
     assert_eq!(filled.bitmap, row.repeat(12));
     // A horizontal arm with a faded end reaches the edge at full strength.
@@ -314,6 +315,7 @@ impl LcdGlyphAtlas {
                 glyphs.insert(
                     ch,
                     GlyphInfo {
+                        curve_tone: ft_glyph.curve_tone,
                         atlas: [x0, y0, bw, bh].map(|v| (v * 2) as u16),
                         width: bw,
                         height: bh,
@@ -394,7 +396,7 @@ impl LcdGlyphAtlas {
             }
         }
         if let Some(ref cjk) = self.font_cjk {
-            if let Some(g) = cjk.rasterize(ch) {
+            if let Some(g) = cjk.rasterize_in_cell(ch, Some((self.cell_width, self.ascent, self.cell_height)), SubpixelPhase::Phase0) {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
@@ -586,6 +588,7 @@ impl LcdGlyphAtlas {
         self.damage.add(x0..x0 + bw, y0..y0 + bh);
 
         Some(GlyphInfo {
+            curve_tone: glyph.curve_tone,
             atlas: [x0, y0, bw, bh].map(|v| (v * 2) as u16),
             width: bw,
             height: bh,
@@ -684,7 +687,7 @@ impl LcdGlyphAtlas {
         } else if let Some(g) = self
             .font_cjk
             .as_mut()
-            .and_then(|f| f.rasterize_with_phase(ch, phase))
+            .and_then(|f| f.rasterize_phased_in_cell(ch, phase, Some((self.cell_width, self.ascent, self.cell_height))))
         {
             place_cjk(g, ch, self.cell_width, self.font_size)
         } else {
@@ -1306,7 +1309,7 @@ mod tests {
     fn cjk_placement_preserves_relative_bearings_and_advance() {
         let offset = |ch, left, advance, cell| {
             let glyph = FtGlyph {
-                bitmap: vec![], width: 0, height: 0, bearing_x: left, bearing_y: 0, advance,
+                curve_tone: false, bitmap: vec![], width: 0, height: 0, bearing_x: left, bearing_y: 0, advance,
             };
             let placed = place_cjk(glyph, ch, cell, 16);
             assert_eq!(placed.advance, advance);

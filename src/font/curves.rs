@@ -1,0 +1,756 @@
+//! Refine cubic curves in small grayscale CJK glyphs on a cache miss.
+use super::freetype::FtGlyph;
+use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
+
+// The curve iterator expects an explicit start point and takes two
+// controls at a time. A final cubic can end at the implicit start.
+fn cubic_contours(tags: &[std::ffi::c_char], ends: &[i16]) -> bool {
+    let mut first = 0;
+    let mut has_cubic = false;
+    for &end in ends {
+        let Some([start, rest @ ..]) = tags.get(first..=end as usize) else {
+            return false;
+        };
+        if start & 3 != 1 {
+            return false;
+        }
+        let mut controls = 0;
+        for tag in rest {
+            match tag & 3 {
+                1 if controls != 1 => controls = 0,
+                2 if controls < 2 => {
+                    controls += 1;
+                    has_cubic = true;
+                }
+                _ => return false,
+            }
+        }
+        if controls == 1 {
+            return false;
+        }
+        first = end as usize + 1;
+    }
+    has_cubic && first == tags.len()
+}
+
+/// Flatten in bitmap-local 26.6 coordinates. Wang's formula for a cubic
+/// with a tolerance of one coordinate unit (1/64 px) before rounding.
+/// See https://github.com/google/skia/blob/main/src/gpu/tessellate/WangsFormula.h
+fn cubic(out: &mut Vec<Vector>, [p, q, r, s]: [Vector; 4]) {
+    let squared = |a: Vector, b: Vector, c: Vector| {
+        let dx = a.x - 2 * b.x + c.x;
+        let dy = a.y - 2 * b.y + c.y;
+        dx * dx + dy * dy
+    };
+    let d = (squared(p, q, r).max(squared(q, r, s)) as f64).sqrt();
+    let n = (d * 0.75).sqrt().ceil().max(1.) as i64;
+    // The 64 px extent limit bounds n to 94 and keeps the Bernstein
+    // polynomial in range. Round just once at the output.
+    let denom = n * n * n;
+    for k in 1..n {
+        let u = n - k;
+        let eval = |a, b, c, d| {
+            (u * u * u * a + 3 * u * k * (u * b + k * c) + k * k * k * d + denom / 2) / denom
+        };
+        out.push(Vector {
+            x: eval(p.x, q.x, r.x, s.x),
+            y: eval(p.y, q.y, r.y, s.y),
+        });
+    }
+    out.push(s);
+}
+
+/// Give detached kana marks space above the base glyph. Translate only
+/// the flattened contours and stay within the existing mask width.
+fn lift_marks(
+    ch: char,
+    outline: &freetype::outline::Outline<'_>,
+    points: &mut [Vector],
+    ends: &[i16],
+    right: i64,
+    highest: i64,
+    ceiling: i64,
+) -> Option<i64> {
+    let mut mark = None;
+    unicode_normalization::char::decompose_canonical(ch, |c| match c {
+        '\u{3099}' => mark = Some(false),
+        '\u{309a}' => mark = Some(true),
+        _ => (),
+    });
+    let ring = mark?;
+    // CFF outlines for a short stroke and for either edge of a ring.
+    // Leave joined marks and unfamiliar contour layouts unchanged.
+    let pattern: &[_] = if ring {
+        &[1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2]
+    } else {
+        &[1, 1, 2, 2, 1, 1, 2, 2]
+    };
+    let range = |ends: &[i16], i: usize| {
+        let first = if i == 0 { 0 } else { ends[i - 1] as usize + 1 };
+        first..ends[i] as usize + 1
+    };
+    let (max_width, max_height) = if ring {
+        (5 * 64, 5 * 64)
+    } else {
+        (3 * 64, 4 * 64)
+    };
+    let mut marks = [(0, 0, 0, 0, 0); 2];
+    let mut n = 0;
+    let src = outline.points();
+    let contours = outline.contours();
+    for i in 0..contours.len() {
+        let tags = &outline.tags()[range(contours, i)];
+        if tags.len() != pattern.len() || !tags.iter().zip(pattern).all(|(t, k)| t & 3 == *k) {
+            continue;
+        }
+        let part = &src[range(contours, i)];
+        let x = part.iter().map(|p| p.x).max()?;
+        let y = part.iter().map(|p| p.y).max()?;
+        let w = x - part.iter().map(|p| p.x).min()?;
+        let h = y - part.iter().map(|p| p.y).min()?;
+        if x - w / 2 < right * 64 / 2 || w > max_width || h > max_height {
+            continue;
+        }
+        *marks.get_mut(n)? = (x, y, w, h, i);
+        n += 1;
+    }
+    marks.sort_unstable();
+    let [(x, y, w, h, a), (r, t, width, height, b)] = marks;
+    // A stroke of the base glyph passes above the marks in ぐ and で.
+    if n != 2 || t != highest {
+        return None;
+    }
+    let room = ceiling * 64 - t;
+    let (lift, dx, dy) = if ring {
+        // A concentric pair must move as a unit to preserve its opening.
+        let cx = r - width / 2;
+        let cy = t - height / 2;
+        if room < 64
+            || width <= w
+            || height <= h
+            || (x - w / 2 - cx).abs() > 2
+            || (y - h / 2 - cy).abs() > 2
+        {
+            return None;
+        }
+        // Leave a ring with at least a pixel of clearance alone.
+        let radius = (width + height) / 4 + 64;
+        let crowded = (0..contours.len()).filter(|&i| i != a && i != b).any(|i| {
+            src[range(contours, i)]
+                .iter()
+                .any(|p| (p.x - cx).pow(2) + (p.y - cy).pow(2) < radius * radius)
+        });
+        if !crowded {
+            return None;
+        }
+        (64, 0, 64)
+    } else {
+        // The base kana can also have a contour with the same tags.
+        // Require a pair of strokes of equal size within a quarter pixel.
+        if room < 32
+            || w.abs_diff(width) > 16
+            || h.abs_diff(height) > 16
+            || !(64..=3 * 64).contains(&(r - x))
+            || !(1..=64).contains(&(t - y))
+        {
+            return None;
+        }
+        let dx = (right * 64 - r).min(32);
+        let dy = room.min(80);
+        // If the outer dot is already against both edges, leave some
+        // vertical separation instead of crowding it with the inner dot.
+        let lift = if dx < 8 && dy < 64 {
+            dy - 32
+        } else {
+            dy.min(64)
+        };
+        (lift, dx, dy)
+    };
+    for (i, x, y) in [(a, 0, lift), (b, dx, dy)] {
+        for p in &mut points[range(ends, i)] {
+            p.x += x;
+            p.y += y;
+        }
+    }
+    Some((t + dy + 63).div_euclid(64))
+}
+
+/// Leave the hinted slot intact so FreeType can handle any unsupported outline.
+pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) -> Option<FtGlyph> {
+    let outline = slot.outline()?;
+    let raw = &slot.raw().outline;
+    if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
+        return None;
+    }
+    if !cubic_contours(outline.tags(), outline.contours()) {
+        return None;
+    }
+
+    // Match FreeType's whole-pixel control box, including negative bearings.
+    let pts = outline.points();
+    let left = pts.iter().map(|p| p.x).min()?.div_euclid(64);
+    let right = pts
+        .iter()
+        .map(|p| p.x)
+        .max()?
+        .checked_add(63)?
+        .div_euclid(64);
+    let bottom = pts.iter().map(|p| p.y).min()?.div_euclid(64);
+    let highest = pts.iter().map(|p| p.y).max()?;
+    let mut top = highest.checked_add(63)?.div_euclid(64);
+    if left < -32 || bottom < -32 || right > 32 || top > 32 || left == right || bottom == top {
+        return None;
+    }
+    let local = |p: Vector| Vector {
+        x: p.x - left * 64,
+        y: p.y - bottom * 64,
+    };
+    let mut points = Vec::with_capacity(pts.len() * 2);
+    let mut ends = Vec::with_capacity(raw.n_contours as usize);
+    for contour in outline.contours_iter() {
+        points.push(local(*contour.start()));
+        for segment in contour {
+            match segment {
+                Curve::Line(p) => points.push(local(p)),
+                Curve::Bezier3(q, r, s) => {
+                    let p = *points.last()?;
+                    cubic(&mut points, [p, local(q), local(r), local(s)]);
+                }
+                Curve::Bezier2(..) => return None,
+            }
+        }
+        // FreeType closes each contour implicitly.
+        points.pop();
+        ends.push(i16::try_from(points.len().checked_sub(1)?).ok()?);
+    }
+    let kana = matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ');
+    if kana && full_em {
+        let ceiling = (top + 1).min(i64::from(ascent)).min(32);
+        if let Some(raised) = lift_marks(ch, &outline, &mut points, &ends, right, highest, ceiling)
+        {
+            top = raised;
+        }
+    }
+    let width = (right - left) as i32;
+    let height = (top - bottom) as i32;
+    let mut bitmap = vec![0; (width * height) as usize];
+    let mut on_curve = vec![1; points.len()];
+    let mut path = ffi::FT_Outline {
+        n_points: points.len().try_into().ok()?,
+        n_contours: raw.n_contours,
+        tags: on_curve.as_mut_ptr(),
+        points: points.as_mut_ptr(),
+        contours: ends.as_mut_ptr(),
+        flags: raw.flags & !ffi::FT_OUTLINE_OWNER,
+    };
+    let target = ffi::FT_Bitmap {
+        rows: height,
+        width,
+        pitch: width,
+        buffer: bitmap.as_mut_ptr(),
+        num_grays: 256,
+        pixel_mode: ffi::FT_PIXEL_MODE_GRAY as _,
+        palette_mode: 0,
+        palette: std::ptr::null_mut(),
+    };
+    // SAFETY: Each point has one tag, ends index the last point of each
+    // contour, and the target has pitch * height writable bytes. All four
+    // buffers and the slot's library live through this synchronous call.
+    if unsafe { ffi::FT_Outline_Get_Bitmap(slot.raw().library, &mut path, &target) } != 0 {
+        return None;
+    }
+    even_strokes(&mut bitmap, width as usize, kana);
+    if !kana {
+        separate_verticals(&mut bitmap, width as usize);
+    }
+    Some(FtGlyph {
+        curve_tone: true,
+        bitmap,
+        width: width as u32,
+        height: height as u32,
+        bearing_x: left as i32,
+        bearing_y: top as i32,
+        advance: (slot.metrics().horiAdvance >> 6) as f32,
+    })
+}
+
+// Work from the weaker edge to the stronger one, independent of orientation.
+// The nearly solid middle sample stays fixed.
+fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
+    let edges = weak.saturating_add(strong);
+    let gain = (peak - 224) / 3;
+    // A light edge can fall below the contrast cutoff. Taper the extra
+    // lift out by 32/255. Stop lifting when the edges total 128/255.
+    let extra = (32u8.saturating_sub(weak) / 2).min(gain / 2);
+    let lift = (gain + extra)
+        .min(128u8.saturating_sub(edges) / 2)
+        .min(weak);
+    let (lo, hi) = (weak + lift, strong + lift);
+    if !kana {
+        return (lo, hi);
+    }
+
+    // A curve passing close to a pixel center can still look pinched.
+    // Taper off at tips and at wider strokes. With only one covered
+    // edge, reinforce that edge alone and leave the blank side empty.
+    let thin = (peak - 224)
+        .min(20)
+        .min(edges.saturating_sub(32))
+        .min(88u8.saturating_sub(edges))
+        / 2;
+    if weak == 0 {
+        return (0, strong + thin);
+    }
+    let both = (thin / 3).min(weak - lift);
+
+    // The contrast curve pulls the visible center toward the stronger
+    // edge. Transfer at most 10/255 back, keeping the donor above the
+    // cutoff. The empirical ceiling falls as the donor darkens to avoid
+    // overcorrecting light text on black.
+    let ceiling = 64 - hi / 5;
+    let transfer = ceiling
+        .saturating_sub(lo)
+        .min((hi - lo) / 8)
+        .min(peak - 224)
+        .min(10)
+        .min(lo.saturating_sub(10))
+        .min(hi.saturating_sub(24))
+        .min(192u8.saturating_sub(hi));
+    // Bringing the weak edge above the cutoff can also increase the
+    // apparent weight. Ease back the larger symmetric lifts in that case.
+    let trim = (transfer / 2).min(lift.saturating_sub(7));
+    (lo + both + transfer - trim, hi + both - transfer - trim)
+}
+
+fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
+    let mut src = pixels.to_vec();
+    let height = src.len() / width;
+    for (i, &peak) in src.iter().enumerate() {
+        if peak <= 224 {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        if x == 0 || x + 1 == width || y == 0 || y + 1 == height {
+            continue;
+        }
+        // The stronger pair of diagonally opposite samples must describe
+        // a stroke through this pixel. Skip straight runs and corners.
+        let (nw, ne, sw, se) = (
+            src[i - width - 1],
+            src[i - width + 1],
+            src[i + width - 1],
+            src[i + width + 1],
+        );
+        if nw.min(se) <= ne.max(sw) && ne.min(sw) <= nw.max(se) {
+            continue;
+        }
+        for (step, pos, limit) in [(1, x, width), (width, y, height)] {
+            let (l, r) = (src[i - step], src[i + step]);
+            if l.max(r) >= 192 || (!kana && (l.saturating_add(r) >= 128 || l == 0 || r == 0)) {
+                continue;
+            }
+            // Preserve gaps next to another stroke.
+            if (pos >= 2 && src[i - 2 * step] > l) || (pos + 2 < limit && src[i + 2 * step] > r) {
+                continue;
+            }
+            let (lo, hi) = stroke_edges(l.min(r), l.max(r), peak, kana);
+            let (a, b) = if l <= r { (lo, hi) } else { (hi, lo) };
+            // At a bend, keep the higher of two proposed corrections.
+            // Ignore unchanged samples so either axis can reduce coverage.
+            for (j, value) in [(i - step, a), (i + step, b)] {
+                if value != src[j] {
+                    pixels[j] = if pixels[j] == src[j] {
+                        value
+                    } else {
+                        pixels[j].max(value)
+                    };
+                }
+            }
+        }
+    }
+    if kana {
+        restore_corners(&src, pixels, width);
+        // Compare the edges after the diagonal corrections. Reuse the
+        // scratch mask so neither scan direction affects the result.
+        src.copy_from_slice(pixels);
+        even_turns(&src, pixels, width);
+    }
+}
+
+// A thin corner of a curve can disappear under the contrast cutoff.
+// Require a solid diagonal on the inside and three blank samples on
+// the outside. A bend can touch the edge of the mask, as in つ.
+fn restore_corners(src: &[u8], pixels: &mut [u8], width: usize) {
+    let height = src.len() / width;
+    for (i, &v) in src.iter().enumerate() {
+        if !(8..=36).contains(&v) {
+            continue;
+        }
+        let at = |dx: isize, dy: isize| {
+            let x = (i % width).wrapping_add_signed(dx);
+            let y = (i / width).wrapping_add_signed(dy);
+            if x < width && y < height {
+                src[y * width + x]
+            } else {
+                0
+            }
+        };
+        let dx = if at(1, 0) != 0 { 1 } else { -1 };
+        let dy = if at(0, 1) != 0 { 1 } else { -1 };
+        let (a, b) = (at(dx, 0), at(0, dy));
+        if a.min(b) < 72
+            || u16::from(a) + u16::from(b) < 288
+            || at(dx, dy) < 176
+            || at(-dx, 0) != 0
+            || at(0, -dy) != 0
+            || at(-dx, -dy) != 0
+            || at(dx, -dy).max(at(-dx, dy)) > 208
+        {
+            continue;
+        }
+        // Approximate the inverse of the default contrast ramp near
+        // its cutoff. Keep any stronger diagonal correction.
+        pixels[i] = pixels[i].max(23 + 2 * v / 5);
+    }
+}
+
+// A nearly horizontal or vertical arc can lose weight at its apex.
+// Compare the visible edges of three consecutive cross sections.
+fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
+    let height = src.len() / width;
+    let ink = |a: u8, b: u8| a.saturating_sub(24).saturating_add(b.saturating_sub(24));
+    for (i, &peak) in src.iter().enumerate() {
+        if peak <= 224 {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+            continue;
+        }
+        for (step, along, pos, limit) in [(width, 1, y, height), (1, width, x, width)] {
+            let edges = |j: usize| (src[j - step], src[j + step]);
+            let (l, r) = edges(i);
+            if l.min(r) >= 24 || !(25..96).contains(&l.max(r)) {
+                continue;
+            }
+            // Follow one continuous stroke. Stay out of gaps and joins.
+            let (a, b) = edges(i - along);
+            let (c, d) = edges(i + along);
+            if !(208..=peak).contains(&src[i - along])
+                || !(208..=peak).contains(&src[i + along])
+                || a.max(b).max(c).max(d) > 160
+                || (pos >= 2 && src[i - 2 * step] > l)
+                || (pos + 2 < limit && src[i + 2 * step] > r)
+            {
+                continue;
+            }
+            let lift = ink(a, b)
+                .min(ink(c, d))
+                .saturating_sub(ink(l, r))
+                .min(peak - 224)
+                .min(16);
+            if lift == 0 {
+                continue;
+            }
+            // Share the lift when a faint edge continues into a neighbor.
+            // Raising just the strong edge pushes the center off the arc.
+            let (weak, strong, neighbor) = if l < r {
+                (i - step, i + step, a.max(c))
+            } else {
+                (i + step, i - step, b.max(d))
+            };
+            if src[weak] != 0 && neighbor >= 24 {
+                pixels[weak] = pixels[weak].max(24 + src[weak].min(lift).min(10));
+                pixels[strong] = pixels[strong].max(src[strong] + lift / 2);
+            } else {
+                pixels[strong] = pixels[strong].max(src[strong] + lift);
+            }
+        }
+    }
+}
+
+// Two thin uprights can merge into a four-column grey band. Require
+// similar coverage on consecutive rows and blank columns on both sides.
+fn separate_verticals(pixels: &mut [u8], width: usize) {
+    if width < 4 || pixels.len() / width < 2 {
+        return;
+    }
+    // A stem is roughly one pixel of coverage spread over two columns.
+    // These bounds imply outer = 88..208 and inner = 56..176. Even after
+    // the largest transfer, every sample stays above the default cutoff
+    // of 23, so a four-column group cannot overlap one already processed.
+    let stem = |outer: i16, inner: i16| {
+        (208..=320).contains(&(outer + inner)) && (-32..=96).contains(&(outer - inner))
+    };
+    for x in 0..=width - 4 {
+        let mut previous: Option<&mut [u8; 4]> = None;
+        let mut above = false;
+        // Delay edits by one row to compare unmodified samples. The final
+        // empty row flushes any pair that touches the bottom of the mask.
+        for row in pixels.chunks_exact_mut(width).map(Some).chain([None]) {
+            let current = row.and_then(|r| {
+                if !(88..=208).contains(&r[x])
+                    || (x > 0 && r[x - 1] > 23)
+                    || (x + 4 < width && r[x + 4] > 23)
+                {
+                    return None;
+                }
+                let p: &mut [u8; 4] = (&mut r[x..x + 4]).try_into().unwrap();
+                let [a, b, c, d] = p.map(i16::from);
+                (stem(a, b) && stem(d, c)).then_some(p)
+            });
+            let mut below = false;
+            if let Some(p) = previous {
+                below = current
+                    .as_ref()
+                    .is_some_and(|q| (0..4).all(|i| p[i].abs_diff(q[i]) <= 24));
+                if above || below {
+                    // Aim for an outer-to-inner difference of 80 per stem.
+                    // Transferring t from each inner sample to the outer
+                    // one adds 4t to the combined difference. Limit the
+                    // transfer to 24/255, including at both ends of a run.
+                    let [a, b, c, d] = p.map(i16::from);
+                    let t = ((160 + b + c - a - d) / 4).clamp(0, 24) as u8;
+                    *p = [p[0] + t, p[1] - t, p[2] - t, p[3] + t];
+                }
+            }
+            previous = current;
+            above = below;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_complete_cubic_segments_within_each_contour() {
+        assert!(cubic_contours(&[1, 1, 1, 2, 2], &[1, 4]));
+        assert!(cubic_contours(&[5, 2, 2, 1, 1], &[4]));
+        for tags in [
+            &[1, 2, 1][..],
+            &[1, 2, 2, 2],
+            &[1, 2],
+            &[2, 2, 1],
+            &[1, 2, 2, 3],
+            &[1, 0, 1],
+            &[1, 1],
+        ] {
+            assert!(!cubic_contours(tags, &[tags.len() as i16 - 1]));
+        }
+        for ends in [&[1, 3][..], &[2], &[4], &[-1, 3], &[2, 2, 3]] {
+            assert!(!cubic_contours(&[1, 2, 2, 1], ends));
+        }
+    }
+
+    #[test]
+    fn cubic_matches_a_symmetric_arch_and_preserves_its_endpoint() {
+        let origin = Vector { x: 0, y: 0 };
+        let right = Vector { x: 1024, y: 0 };
+        let mut path = vec![origin];
+        cubic(
+            &mut path,
+            [
+                origin,
+                Vector { x: 0, y: 1024 },
+                Vector { x: 1024, y: 1024 },
+                right,
+            ],
+        );
+        assert_eq!(path.last(), Some(&right));
+        assert!(path.windows(2).all(|pair| pair[0].x <= pair[1].x));
+        let n = path.len() - 1;
+        for (i, p) in path.iter().enumerate() {
+            let t = i as f64 / n as f64;
+            assert!((p.y as f64 - 3072. * t * (1. - t)).abs() <= 0.5);
+            assert_eq!(p.x + path[n - i].x, 1024);
+        }
+        assert!(path.iter().any(|p| p.y >= 767));
+        path.clear();
+        cubic(&mut path, [right; 4]);
+        assert_eq!(path, [right]);
+    }
+
+    #[test]
+    fn taper_the_lift_on_an_off_center_curve() {
+        // A slice through the upper right of の. One edge is below
+        // the default contrast cutoff and the other is clearly visible.
+        let mut arc = [122, 234, 7, 17, 251, 73, 0, 214, 120];
+        let mut kana = arc;
+        even_strokes(&mut arc, 3, false);
+        assert_eq!(arc, [122, 234, 7, 30, 251, 86, 0, 214, 120]);
+        even_strokes(&mut kana, 3, true);
+        assert_eq!(kana, [122, 234, 7, 34, 251, 76, 0, 214, 120]);
+        let mut faint = [122, 234, 7, 2, 255, 73, 0, 214, 120];
+        even_strokes(&mut faint, 3, false);
+        assert_eq!(faint, [122, 234, 7, 4, 255, 75, 0, 214, 120]);
+    }
+
+    #[test]
+    fn balance_kana_edges_across_both_axes() {
+        // Right sweep of ヴ. The edge sum is already high enough.
+        let original = [0, 171, 200, 29, 250, 106, 175, 228, 9];
+        let mut han = original;
+        even_strokes(&mut han, 3, false);
+        assert_eq!(han, original);
+        let mut kana = original;
+        even_strokes(&mut kana, 3, true);
+        // The middle row keeps its sum. The exposed lower right corner
+        // also regains a faint edge above the cutoff.
+        assert_eq!(kana, [0, 171, 200, 38, 250, 97, 175, 228, 26]);
+        let transpose = |a: [u8; 9]| std::array::from_fn(|i| a[i % 3 * 3 + i / 3]);
+        let mut turned: [u8; 9] = transpose(original);
+        even_strokes(&mut turned, 3, true);
+        assert_eq!(turned, transpose(kana));
+        let mut reversed = original;
+        reversed.reverse();
+        even_strokes(&mut reversed, 3, true);
+        reversed.reverse();
+        assert_eq!(reversed, kana);
+
+        // Only the exposed corners change. The gap and its neighbor
+        // must retain their original coverage, without any transfer.
+        let gap = [0, 171, 200, 0, 29, 250, 106, 160, 175, 228, 9, 0];
+        let mut adjacent = gap;
+        even_strokes(&mut adjacent, 4, true);
+        assert_eq!(
+            adjacent,
+            [0, 171, 200, 0, 34, 250, 106, 160, 175, 228, 26, 0]
+        );
+    }
+
+    #[test]
+    fn keep_thin_kana_turns_visible_without_filling_blank_edges() {
+        // Two successive rows through the left stroke of ぼ.
+        let mut stroke = [0, 241, 74, 25, 255, 27, 62, 244, 0, 95, 210, 0];
+        even_strokes(&mut stroke, 3, true);
+        assert_eq!(stroke, [0, 241, 74, 41, 255, 43, 72, 244, 0, 95, 210, 0]);
+        assert_eq!(stroke_edges(0, 20, 255, true), (0, 20));
+        assert_eq!(stroke_edges(0, 128, 255, true), (0, 128));
+        assert_eq!(stroke_edges(23, 24, 225, true), (23, 24));
+    }
+
+    #[test]
+    fn restore_the_edge_of_a_turn_only_on_an_exposed_corner() {
+        // At the right edge of つ the faint sample touches the mask boundary.
+        let mut edge = [254, 88, 238, 14, 83, 0];
+        even_strokes(&mut edge, 2, true);
+        assert_eq!(edge, [254, 88, 238, 28, 83, 0]);
+        let mut reversed = [0, 83, 14, 238, 88, 254];
+        even_strokes(&mut reversed, 2, true);
+        reversed.reverse();
+        assert_eq!(reversed, edge);
+
+        let gap = [254, 88, 0, 238, 14, 165, 83, 0, 0];
+        let mut crowded = gap;
+        even_strokes(&mut crowded, 3, true);
+        assert_eq!(crowded, gap);
+    }
+
+    #[test]
+    fn even_the_apex_of_an_arc_without_extending_its_outline() {
+        // The top of つ. The two flanks are already reinforced by the
+        // diagonal pass when we compare them to the center column.
+        let arc = [
+            0, 22, 44, 34, 1, 234, 255, 255, 255, 233, 78, 30, 4, 20, 105,
+        ];
+        let mut kana = arc;
+        even_strokes(&mut kana, 5, true);
+        assert_eq!(&kana[1..4], &[41, 56, 51]);
+        assert_eq!(&kana[11..14], &[47, 32, 39]);
+        let mut han = arc;
+        even_strokes(&mut han, 5, false);
+        assert_eq!((han[2], han[12]), (48, 8));
+
+        // The upper edge of ら is empty. Only its lower edge may change.
+        let mut top = [0, 0, 0, 237, 252, 230, 51, 36, 74];
+        even_strokes(&mut top, 3, true);
+        assert_eq!(top, [0, 0, 0, 237, 252, 230, 51, 51, 74]);
+    }
+
+    #[test]
+    fn leave_gaps_and_even_sections_alone_at_a_turn() {
+        let base = [66, 255, 47, 10, 255, 76, 35, 255, 72];
+        let mut side = base;
+        even_turns(&base, &mut side, 3);
+        assert_eq!(side, [66, 255, 47, 31, 255, 79, 35, 255, 72]);
+        let gap = [0, 66, 255, 47, 128, 10, 255, 76, 0, 35, 255, 72];
+        let mut adjacent = gap;
+        even_turns(&gap, &mut adjacent, 4);
+        assert_eq!(adjacent, gap);
+        let flat = [10, 255, 76].repeat(3);
+        let mut straight = flat.clone();
+        even_turns(&flat, &mut straight, 3);
+        assert_eq!(straight, flat);
+    }
+
+    #[test]
+    fn reinforce_only_the_partial_edges_of_a_slanted_stroke() {
+        let mut pixels = [0, 163, 193, 0, 0, 38, 252, 63, 0, 0, 177, 178];
+        even_strokes(&mut pixels, 4, false);
+        assert_eq!(pixels, [0, 163, 193, 0, 0, 47, 252, 72, 0, 0, 177, 178]);
+        let mut turned = [0, 0, 0, 163, 38, 0, 193, 252, 177, 0, 63, 178];
+        even_strokes(&mut turned, 3, false);
+        assert_eq!(turned, [0, 0, 0, 163, 47, 0, 193, 252, 177, 0, 72, 178]);
+        let flat = [36, 255, 36, 36, 255, 36, 36, 255, 36];
+        let gap = [163, 193, 0, 0, 38, 252, 63, 160, 0, 177, 178, 0];
+        let mut adjacent = gap;
+        even_strokes(&mut adjacent, 4, false);
+        assert_eq!(adjacent, gap);
+        let empty = [163, 193, 0, 0, 252, 63, 0, 177, 178];
+        let wrap = [0, 80, 255, 40, 0, 0, 50, 0, 0];
+        for input in [flat, empty, wrap] {
+            let mut samples = input;
+            even_strokes(&mut samples, 3, false);
+            assert_eq!(input, samples);
+        }
+    }
+
+    #[test]
+    fn separates_uprights_without_altering_row_weight_or_centroid() {
+        // Left outer stroke and inner box in 風 at 16 px.
+        let mut pixels = [141, 150, 123, 127, 151, 140, 123, 127, 168, 124, 123, 127];
+        let original = pixels;
+        separate_verticals(&mut pixels, 4);
+        assert_eq!(
+            pixels,
+            [165, 126, 99, 151, 175, 116, 99, 151, 192, 100, 99, 151]
+        );
+        for (a, b) in original.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+            let moments = |row: &[u8]| {
+                row.iter().enumerate().fold((0, 0), |(m, x), (i, &v)| {
+                    (m + v as usize, x + i * v as usize)
+                })
+            };
+            assert_eq!(moments(a), moments(b));
+        }
+        let mut reflected = original;
+        reflected.reverse();
+        separate_verticals(&mut reflected, 4);
+        reflected.reverse();
+        assert_eq!(pixels, reflected);
+    }
+
+    #[test]
+    fn ignores_crossings_isolated_rows_and_strokes_with_an_existing_gap() {
+        let gap = [175, 79, 79, 175];
+        let diagonal = [141, 150, 123, 127, 168, 124, 123, 127];
+        let crossing = [128; 10];
+        let solid = [255; 12];
+        let stripe = [120; 4];
+        for (src, w) in [
+            (&gap.repeat(3)[..], 4),
+            (&diagonal, 4),
+            (&crossing, 5),
+            (&solid, 4),
+            (&stripe, 4),
+            (&crossing, 0),
+            (&crossing, 2),
+        ] {
+            let mut pixels = src.to_vec();
+            separate_verticals(&mut pixels, w);
+            assert_eq!(pixels, src);
+        }
+    }
+}

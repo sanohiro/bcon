@@ -10,6 +10,7 @@ pub(super) fn rasterize(bits: u8, w: u32, h: u32, ascent: f32, mode: LcdMode) ->
     // Derive each center from its grid fraction so odd sizes don't drift.
     if bits == 0 || w == 0 || h == 0 {
         return FtGlyph {
+            curve_tone: false,
             bitmap: Vec::new(),
             width: 0,
             height: 0,
@@ -44,6 +45,7 @@ pub(super) fn rasterize(bits: u8, w: u32, h: u32, ascent: f32, mode: LcdMode) ->
         }
     }
     FtGlyph {
+        curve_tone: false,
         width: w,
         height: h,
         bearing_x: 0,
