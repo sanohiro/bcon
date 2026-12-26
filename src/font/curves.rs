@@ -342,6 +342,13 @@ pub(super) struct Cjk {
 pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
     let outline = slot.outline()?;
     let raw = &slot.raw().outline;
+    // The normal FreeType renderer already oversamples overlapping
+    // contours. FT_Outline_Get_Bitmap at 1x can darken their joins.
+    // This flag from ftimage.h is missing in our freetype-sys bindings.
+    const FT_OUTLINE_OVERLAP: i32 = 0x40;
+    if cjk.is_none() && raw.flags & FT_OUTLINE_OVERLAP != 0 {
+        return None;
+    }
     if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
         return None;
     }
