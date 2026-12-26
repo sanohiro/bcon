@@ -1112,6 +1112,14 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
                 let end = if y < 5 { w / 2 } else { w };
                 assert_eq!(a[..end], b[..end], "{ch} {phase:?} {y}");
             }
+            if ch == 'ぱ' && matches!(phase, SubpixelPhase::Phase0) {
+                // A clear opening in the ring, surrounded by a visible rim.
+                let x = w - 2;
+                assert!(g.bitmap[w + x] < 24 && g.bitmap[2 * w + x] < 24);
+                for i in [x, w + x - 1, w + x + 1, 3 * w + x] {
+                    assert!(g.bitmap[i] > 100);
+                }
+            }
             if ch == 'ご' && matches!(phase, SubpixelPhase::Phase0) {
                 let row = &g.bitmap[w..2 * w];
                 assert!(row[w - 4] >= 150 && row[w - 3] < 20 && row[w - 2] >= 100);
