@@ -1,4 +1,4 @@
-"""Rank changed glyphs in two matching, unscaled bcon PNGs for visual review."""
+"""Rank changed glyphs in two matching, unscaled 8-bit bcon PNGs for visual review."""
 
 import argparse
 from collections import Counter
@@ -80,6 +80,9 @@ def compare(before, after, origin, cell, text=None, grid=None):
     if before.size != after.size:
         raise ValueError("PNG dimensions differ")
     for image in (before, after):
+        # Converting integer grayscale to L clips every value above 255.
+        if image.mode.startswith("I"):
+            raise ValueError("use 8-bit PNG screenshots")
         if "A" in image.getbands() or "transparency" in image.info:
             if image.convert("RGBA").getchannel("A").getextrema()[0] != 255:
                 raise ValueError("use opaque screenshots")

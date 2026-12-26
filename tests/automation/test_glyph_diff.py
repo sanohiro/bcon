@@ -79,6 +79,18 @@ class ScreenshotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 diff.compare(a, a, (1, 0), (3, 3), grid=size)
 
+    def test_reject_16_bit_png_before_luma_clipping(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = Path(root) / "a.png", Path(root) / "b.png"
+            frame = Image.new("I;16", (8, 8), 65535)
+            frame.save(a)
+            frame.putpixel((4, 4), 16384)
+            frame.save(b)
+            with Image.open(a) as before, Image.open(b) as after:
+                for first in [before, Image.new("L", before.size, 255)]:
+                    with self.assertRaisesRegex(ValueError, "8-bit"):
+                        diff.compare(first, after, (0, 0), (8, 8), grid=(1, 1))
+
     def test_ranked_json(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = Path(root) / "a.png", Path(root) / "b.png"

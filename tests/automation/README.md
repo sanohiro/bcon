@@ -1684,10 +1684,10 @@ key outside the served directory.
 
 After reading both images at normal size, use `glyph_diff.py` to locate
 changed characters. Install Pillow in a local Python environment for PNG
-input. Use two unscaled, opaque screenshots with the same dimensions, text,
-cell geometry and colors. Each sampled row needs one solid background that
-occupies more pixels than any other shade. Keep cursors and overlays out of
-the sample.
+input. Use two unscaled, opaque PNGs with 8 bits per channel and matching
+dimensions, text, cell geometry and colors. Each sampled row needs one solid
+background that occupies more pixels than any other shade. Keep cursors and
+overlays out of the sample.
 
 ```sh
 python3 tests/automation/glyph_diff.py before.png after.png \

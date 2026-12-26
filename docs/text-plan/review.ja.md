@@ -22,7 +22,7 @@ SSH 越しにユーザーに目視をお願いするときは、できる限り 
 
 ### 差の大きい文字を探す
 
-等倍で読んだ後に [glyph_diff.py の使用例](../../tests/automation/README.md#finding-glyphs-to-inspect) を使うと、同じ寸法の PNG から見直す位置を絞り込める。Pillow が必要。行ごとに背景色が一定で、最も多い輝度が背景になる範囲を選ぶ。
+等倍で読んだ後に [glyph_diff.py の使用例](../../tests/automation/README.md#finding-glyphs-to-inspect) を使うと、寸法が同じで各チャンネルが 8 ビットの不透明な PNG から見直す位置を絞り込める。Pillow が必要。行ごとに背景色が一定で、最も多い輝度が背景になる範囲を選ぶ。
 
 ```sh
 python3 tests/automation/glyph_diff.py before.png after.png \
