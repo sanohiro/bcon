@@ -14,10 +14,11 @@ struct Bar {
 }
 
 #[derive(Debug, PartialEq)]
-struct Fit {
+pub(super) struct Fit {
     extra_width: Pos,
     // Baseline-relative pixel row in the positive-up outline coordinates.
-    compact_row: Option<i32>,
+    pub(super) compact_row: Option<i32>,
+    pub(super) raise: bool,
 }
 
 // A row of three or more thin strokes needs a clear pixel between adjacent
@@ -192,18 +193,28 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
     } else {
         None
     };
-    for p in points {
-        let mut shift = offset(p.y);
+    let fitted = |y: Pos| {
+        let mut shift = offset(y);
         if let Some((dir, start)) = band {
             // Ease the whole-pixel shift back to zero over just these
             // two rows. The fitted stems and the far edge stay hinted.
-            shift -= dir * (dir * p.y - start).clamp(0, 2 * PX) / 2;
+            shift -= dir * (dir * y - start).clamp(0, 2 * PX) / 2;
         }
-        p.y += shift;
+        y + shift
+    };
+    // Keep the original bottom when the fit adds a single row below.
+    // The top edge is exclusive. A balanced two-row expansion stays put.
+    let (bottom, top) = (fitted(min), fitted(max));
+    let raise = top + PX <= bounds.1
+        && (top - 1).div_euclid(PX) == (max - 1).div_euclid(PX)
+        && bottom.div_euclid(PX) == min.div_euclid(PX) - 1;
+    for p in points {
+        p.y = fitted(p.y);
     }
     // With only one row of residual growth a quarter pixel per side
     // keeps the verticals of small boxes close to their hinted columns.
     Some(Fit {
+        raise,
         extra_width: if band.is_some() { PX / 2 } else { growth },
         compact_row: band.map(|(dir, start)| {
             // The two outer rows now meet in a single pixel. Round down
@@ -293,7 +304,7 @@ pub(super) fn open_gaps(pixels: &mut [u8], width: usize, row: i32) {
     }
 }
 
-/// Returns the pixel row where two rows were combined, if any.
+/// Return mask and placement adjustments for the fitted outline.
 ///
 /// # Safety
 /// The caller must own the freshly loaded slot with no outstanding borrows
@@ -304,7 +315,7 @@ pub(super) unsafe fn align(
     ascent: i32,
     height: i32,
     phase: Option<Pos>,
-) -> Option<i32> {
+) -> Option<Fit> {
     // Leave at least one scanline clear before the next row.
     let bounds = ((ascent - height + 1) as Pos * PX, ascent as Pos * PX);
     let o = &slot.raw().outline;
@@ -333,7 +344,7 @@ pub(super) unsafe fn align(
                 balance_width(points, ends, tags, em as Pos, dx, fit.extra_width);
             }
         }
-        fit.compact_row
+        Some(fit)
     }
 }
 
@@ -409,6 +420,7 @@ mod tests {
                 fit(&mut guarded, &ends, &[1; 24], 16, bounds),
                 Some(Fit {
                     extra_width: 2 * PX,
+                    raise: false,
                     compact_row: None
                 })
             );
@@ -416,6 +428,7 @@ mod tests {
                 fit(&mut p, &ends[..5], &[1; 21], 16, bounds),
                 Some(Fit {
                     extra_width: PX / 2,
+                    raise: dir == 1,
                     compact_row: Some(if dir > 0 { 10 } else { -11 })
                 })
             );
@@ -426,6 +439,26 @@ mod tests {
                 [-2 * PX, 10 * PX, 10 * PX + 32, 11 * PX, 13 * PX + 32]
             );
         }
+    }
+
+    #[test]
+    fn extra_row_goes_above_when_the_cell_has_room() {
+        for base in [0, -2 * PX] {
+            let mut roomy = bars(&[base + 95, base + 191, base + 287]);
+            let mut tight = roomy.clone();
+            let place = |points: &mut [Vector], ceiling| {
+                fit(points, &[3, 7, 11], &[1; 12], 16, (base, base + ceiling))
+                    .unwrap()
+                    .raise
+            };
+            assert!(place(&mut roomy, 6 * PX));
+            assert!(!place(&mut tight, 5 * PX));
+            assert_eq!(roomy, tight);
+        }
+        // Already grew upwards. Moving again would lift the bottom.
+        let mut above = bars(&[96, 192, 288]);
+        let fit = fit(&mut above, &[3, 7, 11], &[1; 12], 16, (0, 960)).unwrap();
+        assert!(!fit.raise);
     }
 
     #[test]

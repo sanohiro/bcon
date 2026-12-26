@@ -1064,3 +1064,24 @@ An outline comparison over U+4E00–U+9FFF at 14–18 px and all three
 horizontal phases found no point changes from 324a529. For each compacted
 mask the check also verified that every nonzero sample retained at least
 half its original coverage and that changes stayed within the five rows.
+
+### Keeping the lower edge of 警 level with 報
+
+In 8cba63f the 17 px 警 and the 16 px 報 shared a top edge. The bottom
+of 口 in 警 fell one row below 報. A trial that lowered glyphs based on
+their center of mass moved 費 and 賃 but left 警報 unchanged. That trial
+was reverted.
+
+When fitting adds one pixel row below the original outline control box
+and leaves the top row unchanged, the renderer raises the glyph by one
+pixel if the cell has room above. It adjusts the vertical bearing after
+opening the gaps in the mask. This preserves the grayscale samples.
+Glyphs that grow on both sides keep their placement.
+
+In the 16 px Ubuntu Server capture on Parallels, counting from row zero
+at the top of the cell, 警 moved from rows 1–17 to 0–16. 報, 察 and 告
+stayed on rows 1–16. On both dark and light backgrounds, 241 of the 585
+fitted Noto Sans CJK JP glyphs moved up exactly one pixel compared with
+8cba63f. The other 344 matched pixel for pixel. The control box can
+include points outside the visible strokes, so the placement rule alone
+does not guarantee a common visible edge for every pair.

@@ -438,7 +438,7 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
-        let mut compact_row = None;
+        let mut han_fit = None;
         if let Some((width, ascent, height)) = cell {
             if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
                 && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
@@ -447,7 +447,7 @@ impl FtFont {
                 let room = 2. * width >= self.size_px as f32 + 4.
                     && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
-                compact_row = unsafe {
+                han_fit = unsafe {
                     super::han::align(glyph, self.size_px, ascent as i32, height as i32,
                         room.then(|| phase.fixed_offset()))
                 };
@@ -466,8 +466,14 @@ impl FtFont {
         }
 
         let mut data = self.extract_glyph_data(glyph)?;
-        if let Some(y) = compact_row {
-            super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
+        if let Some(fit) = han_fit {
+            if let Some(y) = fit.compact_row {
+                super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
+            }
+            // Apply placement after the mask adjustment in outline coordinates.
+            if fit.raise {
+                data.bearing_y += 1;
+            }
         }
         Some(data)
     }
@@ -862,14 +868,22 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
         let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
         let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
         assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
-        assert_eq!(g.bearing_y, original.bearing_y);
+        assert_eq!(g.bearing_y, original.bearing_y + 1);
         assert_eq!(g.height, original.height + 1);
+        let visible_bottom = |glyph: &FtGlyph| {
+            let mut rows = glyph.bitmap.chunks_exact(glyph.width as usize);
+            let last = rows.rposition(|row| row.iter().any(|&v| v >= 10)).unwrap();
+            last as i32 - glyph.bearing_y
+        };
+        let report = font.rasterize_phased_in_cell('報', phase, cell).unwrap();
+        assert_eq!(visible_bottom(&g), visible_bottom(&report), "警報 {phase:?}");
         assert!((narrow.width..=narrow.width + 1).contains(&g.width));
         assert_ne!(g.bitmap, narrow.bitmap);
         assert_eq!(g.advance, original.advance);
         assert!(g.bearing_y <= 15 && g.height as i32 - g.bearing_y <= 4);
+        // Check the mask independently of the one-pixel placement change.
         let ink_at = |x: i32, y: i32| {
-            let row = (g.bearing_y - 1 - y) as usize;
+            let row = (original.bearing_y - 1 - y) as usize;
             g.bitmap[row * g.width as usize + (x - g.bearing_x) as usize]
         };
         // Four strokes above the bottom box, plus both sides of its opening.
@@ -885,9 +899,11 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
             assert!(ink_at(11, 9) < ink_at(10, 9).min(ink_at(12, 9)) / 2);
         }
         assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
-        for ch in ['あ', '察', '告', 'A'] {
-            assert_eq!(font.rasterize_phased_in_cell(ch, phase, cell).unwrap().bitmap,
-                font.rasterize_with_phase(ch, phase).unwrap().bitmap);
+        for ch in ['あ', '報', '察', '告', 'A'] {
+            let in_cell = font.rasterize_phased_in_cell(ch, phase, cell).unwrap();
+            let base = font.rasterize_with_phase(ch, phase).unwrap();
+            assert_eq!(in_cell.bearing_y, base.bearing_y);
+            assert_eq!(in_cell.bitmap, base.bitmap);
         }
     }
 }
