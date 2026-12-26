@@ -8,6 +8,7 @@ pub(super) fn fit(
     em: Pos,
     bounds: (Pos, Pos),
     bold: bool,
+    trial: &mut Option<super::choice::Trial>,
 ) -> Option<Fit> {
     // A vertical stroke often splits a horizontal edge into two short
     // segments. Combine their lengths only at the same height and winding.
@@ -18,7 +19,8 @@ pub(super) fn fit(
     } else {
         (em * PX / 3, em * PX * 2 / 3)
     };
-    let mut edges = [(0, 0); 48];
+    // Track each edge's height, signed length and horizontal extent.
+    let mut edges = [(0, 0, 0, 0); 48];
     let mut n = 0;
     let mut start = 0;
     let mut area = 0i64;
@@ -33,8 +35,10 @@ pub(super) fn fit(
             {
                 if let Some(edge) = edges[..n].iter_mut().find(|e| e.0 == a.y && (e.1 > 0) == (dx > 0)) {
                     edge.1 += dx;
+                    edge.2 = edge.2.min(a.x.min(b.x));
+                    edge.3 = edge.3.max(a.x.max(b.x));
                 } else {
-                    *edges.get_mut(n)? = (a.y, dx);
+                    *edges.get_mut(n)? = (a.y, dx, a.x.min(b.x), a.x.max(b.x));
                     n += 1;
                 }
             }
@@ -43,26 +47,27 @@ pub(super) fn fit(
         start = end as usize + 1;
     }
     if n < 10 || area == 0 { return None; }
-    let mut bars = [(0, 0); 16];
+    // A bar spans only the intersection of its top and bottom edges.
+    let mut bars = [(0, 0, 0, 0); 16];
     let mut count = 0;
     let min_edge = em * PX * 3 / 10;
     edges[..n].sort_unstable();
-    for (i, &(bottom, dx)) in edges[..n].iter().enumerate() {
+    for (i, &(bottom, dx, x0, x1)) in edges[..n].iter().enumerate() {
         if (dx > 0) != (area > 0) || dx.abs() < min_edge { continue; }
         if count > 0 && bars[count - 1].1 >= bottom { continue; }
-        let Some(&(top, _)) = edges[i + 1..n].iter().find(|&&(y, width)| {
+        let Some(&(top, _, u, v)) = edges[i + 1..n].iter().find(|&&(y, width, _, _)| {
             (PX / 3..=108).contains(&(y - bottom)) && (width > 0) != (dx > 0) && width.abs() >= min_edge
         }) else { continue; };
-        *bars.get_mut(count)? = (bottom, top);
+        *bars.get_mut(count)? = (bottom, top, x0.max(u), x1.min(v));
         count += 1;
     }
-    let center = |&(bottom, top): &(Pos, Pos)| (bottom + top) / 2;
+    let center = |&(bottom, top, _, _): &(Pos, Pos, Pos, Pos)| (bottom + top) / 2;
     for run in bars[..count].chunk_by(|a, b| (3 * PX / 4..=9 * PX / 4).contains(&(center(b) - center(a)))) {
         if run.len() < 5 { continue; }
         // Mincho faces can have sub-half-pixel horizontals even in bold.
         // An isolated narrow pair in a thick stack can instead be a join.
-        let fine = run.iter().any(|&(lo, hi)| hi - lo < PX / 2);
-        let widest = run.iter().map(|&(lo, hi)| hi - lo).max()?;
+        let fine = run.iter().any(|&(lo, hi, _, _)| hi - lo < PX / 2);
+        let widest = run.iter().map(|&(lo, hi, _, _)| hi - lo).max()?;
         if (fine && widest > 36) || (!bold && widest > 72) { continue; }
         let light = !bold || fine;
         let last = run.len() - 1;
@@ -91,8 +96,8 @@ pub(super) fn fit(
         }
         let top = target + 2 * radius;
         if (target - low).abs().max((top - high).abs()) > 5 * PX / 2 { continue; }
-        // Preserve thin horizontal strokes. The native bold mask is
-        // attenuated once more before insertion into the atlas.
+        // Preserve thin horizontal strokes, with a little extra weight
+        // for native bold. The atlas handles the gaps separately.
         let half = |i: usize| {
             let r = (run[i].1 - run[i].0) / 2;
             if bold {
@@ -116,7 +121,7 @@ pub(super) fn fit(
                 }
                 return y - outside(run[0].0 - base, min - bounds.0, run[0].0 - y);
             }
-            for (i, &(lo, hi)) in run.iter().enumerate() {
+            for (i, &(lo, hi, _, _)) in run.iter().enumerate() {
                 let middle = target + 2 * PX * i as Pos;
                 if y <= hi {
                     return middle - half(i) + (y - lo) * 2 * half(i) / (hi - lo);
@@ -141,6 +146,16 @@ pub(super) fn fit(
         let rise = (top + delta - 1).div_euclid(PX) - (max - 1).div_euclid(PX);
         let raise = drop > rise && drop > 0 && top + delta + PX <= bounds.1;
         if drop > 1 || (drop == 1 && rise > 1) { continue; }
+        // A stack without a common column can combine independent
+        // radicals. Check the mask rather than rejecting every split bar.
+        let disjoint = run.iter().map(|s| s.3).min()? - run.iter().map(|s| s.2).max()? < PX;
+        if light && (disjoint || (!box_base && bottom + delta < min)) {
+            *trial = Some(super::choice::Trial {
+                original: points.to_vec(),
+                disjoint,
+                first: (!box_base).then(|| remap(run[0].0) + delta),
+            });
+        }
         for p in points { p.y = remap(p.y) + delta; }
         let extra_width = ((top - bottom) - (max - min)).clamp(0, PX);
         return Some(Fit { extra_width, compact_row: None, raise });
@@ -175,7 +190,7 @@ mod tests {
         for reverse in [false, true] {
             let mut points = divided_bars(3 * PX / 2);
             if reverse { points.reverse(); }
-            let adjustment = fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true).unwrap();
+            let adjustment = fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true, &mut None).unwrap();
             if reverse { points.reverse(); }
             assert!(adjustment.extra_width <= 3 * PX / 2);
             for (i, pair) in points.chunks_exact(8).enumerate() {
@@ -208,10 +223,28 @@ mod tests {
     }
 
     #[test]
+    fn check_for_a_shared_column_across_all_bars() {
+        for split in [false, true] {
+            let (mut points, ends) = thin_stack();
+            for (row, pair) in points[..48].chunks_exact_mut(8).enumerate() {
+                let left = if split { 1 + 8 * (row % 2) as Pos } else { 5 };
+                // Keep the second half out of the central area.
+                for (p, x) in pair.iter_mut().zip([left, left+6, left+6, left, 0, 1, 1, 0]) {
+                    p.x = x * PX;
+                }
+            }
+            let mut trial = None;
+            let fit = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut trial);
+            assert!(fit.is_some());
+            assert_eq!(trial.is_some_and(|t| t.disjoint), split);
+        }
+    }
+
+    #[test]
     fn thin_stacks_keep_their_bottom_row_and_open_gaps_in_both_weights() {
         for (bold, width) in [(false, 36), (true, 46)] {
             let (mut points, ends) = thin_stack();
-            let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), bold).unwrap();
+            let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), bold, &mut None).unwrap();
             assert!(!result.raise);
             assert_eq!(points.iter().map(|p| p.y).min().unwrap().div_euclid(PX), -2);
             for (i, bar) in points[..48].chunks_exact(8).enumerate() {
@@ -237,7 +270,7 @@ mod tests {
         // A top tip protrudes by just four units into the next scanline.
         for p in &mut points[48..52] { p.y += 52; }
         for p in &mut points[52..] { p.y -= 52; }
-        let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false).unwrap();
+        let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut None).unwrap();
         let lift = PX * Pos::from(result.raise);
         assert!(points.iter().all(|p| (-PX..=14 * PX).contains(&(p.y + lift))));
     }
@@ -249,7 +282,7 @@ mod tests {
             p.y -= 3 * PX;
         }
         let ys: Vec<_> = points.iter().map(|p| p.y).collect();
-        assert!(fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false).is_none());
+        assert!(fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut None).is_none());
         assert!(points.iter().map(|p| p.y).eq(ys));
     }
 
@@ -260,7 +293,7 @@ mod tests {
             if p.y == PX { p.y = 28; }
         }
         let ends: Vec<i16> = (1..=12).map(|n| n * 4 - 1).collect();
-        assert!(fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true).is_none());
+        assert!(fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true, &mut None).is_none());
     }
 
     #[test]
@@ -270,7 +303,7 @@ mod tests {
             let mut points = divided_bars(step);
             points.truncate(count * 4);
             let ys: Vec<_> = points.iter().map(|p| p.y).collect();
-            assert!(fit(&mut points, &ends[..count], &[1; 48], 16, (-4 * PX, top * PX), true).is_none());
+            assert!(fit(&mut points, &ends[..count], &[1; 48], 16, (-4 * PX, top * PX), true, &mut None).is_none());
             assert!(points.iter().map(|p| p.y).eq(ys));
         }
     }

@@ -1,0 +1,192 @@
+//! Compare small grayscale masks only after a light stack fits.
+//! All coordinates are baseline-relative, positive upwards.
+use super::{GlyphSlot, Pos, Vector, PX};
+
+pub(super) struct Trial {
+    pub(super) original: Vec<Vector>,
+    pub(super) disjoint: bool,
+    // Bottom of the first fitted bar, only for a separate lower component.
+    pub(super) first: Option<Pos>,
+}
+
+struct Profile {
+    bottom: Pos,
+    // Maximum number of separate strokes in any column. Check both
+    // modest and stronger coverage so faint strokes also have a vote.
+    runs: [u8; 2],
+    contrast: i32,
+}
+
+impl Profile {
+    // Accept a shorter terminal only if it recovers the original row
+    // without merging strokes or losing more than 5% of the contrast.
+    fn preserves(&self, fitted: &Self, bottom: Pos) -> bool {
+        self.bottom == bottom
+            && self.runs[0] >= fitted.runs[0]
+            && self.runs[1] >= fitted.runs[1]
+            && self.contrast * 20 >= fitted.contrast * 19
+    }
+}
+
+fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
+    // Approximate visible edges and the separation of dark strokes on
+    // a light background. Work in raw mask coverage, before compositing.
+    let skip = bitmap
+        .rchunks_exact(width)
+        .position(|row| row.iter().any(|&v| v >= 55))?;
+    let mut runs = [0; 2];
+    let mut contrast = 0;
+    for x in 0..width {
+        let mut prev = 0;
+        let mut count = [0; 2];
+        for &v in bitmap[x..].iter().step_by(width) {
+            for (k, threshold) in [96, 105].into_iter().enumerate() {
+                if prev < threshold && v >= threshold {
+                    count[k] += 1;
+                }
+            }
+            contrast += i32::from(v.abs_diff(prev));
+            prev = v;
+        }
+        contrast += i32::from(prev);
+        for k in 0..2 {
+            runs[k] = runs[k].max(count[k]);
+        }
+    }
+    Some(Profile {
+        bottom: bottom + skip as Pos,
+        runs,
+        contrast,
+    })
+}
+
+fn measure(
+    slot: &GlyphSlot,
+    points: &[Vector],
+    ends: &[i16],
+    tags: &[std::ffi::c_char],
+) -> Option<Profile> {
+    let left = points.iter().map(|p| p.x).min()?.div_euclid(PX);
+    let bottom = points.iter().map(|p| p.y).min()?.div_euclid(PX);
+    let right = (points.iter().map(|p| p.x).max()? + PX - 1).div_euclid(PX);
+    let top = (points.iter().map(|p| p.y).max()? + PX - 1).div_euclid(PX);
+    let (w, h) = (right - left, top - bottom);
+    if !(1..=32).contains(&w) || !(1..=32).contains(&h) {
+        return None;
+    }
+    let mut local = points.to_vec();
+    for p in &mut local {
+        p.x -= left * PX;
+        p.y -= bottom * PX;
+    }
+    let bitmap = super::super::curves::render_path(
+        slot,
+        &mut local,
+        &mut tags.to_vec(),
+        &mut ends.to_vec(),
+        w as i32,
+        h as i32,
+    )?;
+    profile(&bitmap, w as usize, bottom)
+}
+
+impl Trial {
+    pub(super) fn select(
+        self,
+        slot: &GlyphSlot,
+        points: &mut [Vector],
+        ends: &[i16],
+        tags: &[std::ffi::c_char],
+    ) -> bool {
+        let preview = |p: &[Vector]| measure(slot, p, ends, tags);
+        let (Some(original), Some(fitted)) = (preview(&self.original), preview(points)) else {
+            return true;
+        };
+        // Strokes from different radicals can masquerade as one stack.
+        // Keep the source when a stroke disappears without a substantial
+        // gain in contrast across the remaining strokes.
+        if self.disjoint
+            && fitted.runs[1] < original.runs[0]
+            && fitted.contrast * 5 < original.contrast * 6
+            && original.bottom >= fitted.bottom
+        {
+            points.copy_from_slice(&self.original);
+            return false;
+        }
+        let Some(first) = self.first.filter(|_| fitted.bottom < original.bottom) else {
+            return true;
+        };
+        let min = self.original.iter().map(|p| p.y).min().unwrap();
+        let Some(shorter) = shorten(points, first, min) else {
+            return true;
+        };
+        if preview(&shorter).is_some_and(|p| p.preserves(&fitted, original.bottom)) {
+            points.copy_from_slice(&shorter);
+        }
+        true
+    }
+}
+
+// Move the terminal back to the original tip. Taper the displacement
+// to zero across the lower component, keeping every fitted bar fixed.
+fn shorten(points: &[Vector], first: Pos, min: Pos) -> Option<Vec<Vector>> {
+    let bottom = points.iter().map(|p| p.y).min()?;
+    if min <= bottom || first - min <= PX {
+        return None;
+    }
+    let mut out = points.to_vec();
+    for p in &mut out {
+        if p.y < first {
+            p.y += (min - bottom) * (first - p.y) / (first - bottom);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_separation_at_two_coverages_and_ignore_a_faint_tail() {
+        let p = profile(&[180, 0, 20, 0, 100, 40, 30, 0], 2, -2).unwrap();
+        assert_eq!(p.bottom, -1);
+        assert_eq!(p.runs, [2, 1]);
+        assert_eq!(p.contrast, 600);
+        assert!(profile(&[0, 20, 0, 0], 2, 0).is_none());
+    }
+
+    #[test]
+    fn shortening_requires_restored_height_and_clear_strokes() {
+        let fitted = Profile {
+            bottom: -3,
+            runs: [7, 6],
+            contrast: 1000,
+        };
+        let mut shorter = Profile {
+            bottom: -2,
+            runs: [7, 6],
+            contrast: 960,
+        };
+        assert!(shorter.preserves(&fitted, -2));
+        assert!(!shorter.preserves(&fitted, -1));
+        shorter.runs[1] = 5;
+        assert!(!shorter.preserves(&fitted, -2));
+        shorter.runs[1] = 6;
+        shorter.contrast = 800;
+        assert!(!shorter.preserves(&fitted, -2));
+    }
+
+    #[test]
+    fn shortening_stays_below_the_stack_without_moving_columns() {
+        let path = [-128, -80, 64, 128].map(|y| Vector { x: 35, y });
+        let shorter = shorten(&path, 64, -96).unwrap();
+        assert!(shorter.iter().all(|p| p.x == 35));
+        assert_eq!(shorter[0].y, -96);
+        assert!((-96..64).contains(&shorter[1].y));
+        assert_eq!(shorter[2].y, 64);
+        assert_eq!(shorter[3].y, 128);
+        assert!(shorten(&path, 64, -128).is_none());
+        assert!(shorten(&path, -64, -96).is_none());
+    }
+}
