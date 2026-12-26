@@ -1,4 +1,4 @@
-//! Refine cubic curves in small grayscale CJK glyphs on a cache miss.
+//! Refine curves in small grayscale CJK glyphs on a cache miss.
 use super::freetype::FtGlyph;
 use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
 
@@ -99,7 +99,7 @@ fn lift_marks(
     });
     let ring = mark?;
     // CFF outlines for a short stroke and for either edge of a ring.
-    // Leave joined marks and unfamiliar contour layouts unchanged.
+    // Leave rings joined to the body and unfamiliar layouts unchanged.
     let pattern: &[_] = if ring {
         &[1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2]
     } else {
@@ -133,6 +133,49 @@ fn lift_marks(
         }
         *marks.get_mut(n)? = (x, y, w, h, i);
         n += 1;
+    }
+    // A voiced kana can have the left stroke joined to the body.
+    // Require the same slanted cap on a larger contour, within 1/16 px.
+    // Only the detached stroke can move, by at most half a pixel per axis.
+    if n == 1 && !ring {
+        let (r, t, w, h, b) = marks[0];
+        let dot = &src[range(contours, b)];
+        let (p, q) = (dot[0], dot[1]);
+        if t != highest
+            || ceiling * 64 - t < 32
+            || src.iter().any(|v| v.x > r)
+            || w >= h
+            || p.y != t
+            || q.x != r - w
+            || dot[4].y != t - h
+            || dot[5].x != r
+            || p.x <= q.x
+            || p.y <= q.y
+        {
+            return None;
+        }
+        let paired = (0..contours.len()).any(|i| {
+            let body = &src[range(contours, i)];
+            let tags = &outline.tags()[range(contours, i)];
+            body.len() > dot.len()
+                && body.windows(2).enumerate().any(|(j, cap)| {
+                    tags[j] & 3 == 1
+                        && tags[j + 1] & 3 == 1
+                        && (64..=3 * 64).contains(&(p.x - cap[0].x))
+                        && (1..=64).contains(&(p.y - cap[0].y))
+                        && (p.x - q.x).abs_diff(cap[0].x - cap[1].x) <= 4
+                        && (p.y - q.y).abs_diff(cap[0].y - cap[1].y) <= 4
+                })
+        });
+        if !paired {
+            return None;
+        }
+        let dx = (right * 64 - r).min(32);
+        for p in &mut points[range(ends, b)] {
+            p.x += dx;
+            p.y += 32;
+        }
+        return Some((t + 32 + 63).div_euclid(64));
     }
     marks.sort_unstable();
     let [(x, y, w, h, a), (r, t, width, height, b)] = marks;
@@ -196,6 +239,77 @@ fn lift_marks(
     Some((t + dy + 63).div_euclid(64))
 }
 
+fn valid_ends(ends: &[i16], n: usize) -> bool {
+    ends.first().is_some_and(|&end| end >= 0)
+        && ends.windows(2).all(|pair| pair[0] < pair[1])
+        && ends.last().is_some_and(|&end| end as usize + 1 == n)
+}
+
+// Let FreeType start a TrueType contour on a control point and
+// insert implicit midpoints, including one across the seam.
+fn quadratic_contours(tags: &[std::ffi::c_char]) -> bool {
+    tags.iter().all(|t| t & 2 == 0) && tags.iter().any(|t| t & 1 == 0)
+}
+
+fn render_path(
+    slot: &GlyphSlot,
+    points: &mut [Vector],
+    tags: &mut [std::ffi::c_char],
+    ends: &mut [i16],
+    width: i32,
+    height: i32,
+) -> Option<Vec<u8>> {
+    if points.len() != tags.len()
+        || !valid_ends(ends, points.len())
+        || !(1..=256).contains(&width)
+        || !(1..=256).contains(&height)
+    {
+        return None;
+    }
+    let mut bitmap = vec![0; (width * height) as usize];
+    let mut path = ffi::FT_Outline {
+        n_points: points.len().try_into().ok()?,
+        n_contours: ends.len().try_into().ok()?,
+        tags: tags.as_mut_ptr(),
+        points: points.as_mut_ptr(),
+        contours: ends.as_mut_ptr(),
+        flags: slot.raw().outline.flags & !ffi::FT_OUTLINE_OWNER,
+    };
+    let target = ffi::FT_Bitmap {
+        rows: height,
+        width,
+        pitch: width,
+        buffer: bitmap.as_mut_ptr(),
+        num_grays: 256,
+        pixel_mode: ffi::FT_PIXEL_MODE_GRAY as _,
+        palette_mode: 0,
+        palette: std::ptr::null_mut(),
+    };
+    // SAFETY: Both paths supply one tag per point, increasing contour
+    // ends that cover the points, and a bounded positive width and height.
+    // The four buffers and library live through this synchronous call.
+    if unsafe { ffi::FT_Outline_Get_Bitmap(slot.raw().library, &mut path, &target) } != 0 {
+        return None;
+    }
+    Some(bitmap)
+}
+
+fn average_4x(high: &[u8], width: usize) -> Vec<u8> {
+    let stride = width * 4;
+    let mut bitmap = Vec::with_capacity(high.len() / 16);
+    for rows in high.chunks_exact(4 * stride) {
+        for x in (0..stride).step_by(4) {
+            let sum: u16 = rows
+                .chunks_exact(stride)
+                .flat_map(|row| &row[x..x + 4])
+                .map(|&v| u16::from(v))
+                .sum();
+            bitmap.push(((sum + 8) / 16) as u8);
+        }
+    }
+    bitmap
+}
+
 /// Leave the hinted slot intact so FreeType can handle any unsupported outline.
 pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) -> Option<FtGlyph> {
     let outline = slot.outline()?;
@@ -203,7 +317,8 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) 
     if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
         return None;
     }
-    if !cubic_contours(outline.tags(), outline.contours()) {
+    let quadratic = quadratic_contours(outline.tags());
+    if !quadratic && !cubic_contours(outline.tags(), outline.contours()) {
         return None;
     }
 
@@ -226,6 +341,40 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) 
         x: p.x - left * 64,
         y: p.y - bottom * 64,
     };
+    let width = (right - left) as i32;
+    let glyph = |bitmap, top: i64| FtGlyph {
+        curve_tone: true,
+        bitmap,
+        width: width as u32,
+        height: (top - bottom) as u32,
+        bearing_x: left as i32,
+        bearing_y: top as i32,
+        advance: (slot.metrics().horiAdvance >> 6) as f32,
+    };
+    if quadratic {
+        // Enlarge a copy after hinting so stem placement and phase are
+        // unchanged. Average over each original pixel, without smoothing
+        // across its neighbors or applying the cubic stroke adjustments.
+        let mut points: Vec<_> = pts
+            .iter()
+            .map(|&p| {
+                let v = local(p);
+                Vector {
+                    x: v.x * 4,
+                    y: v.y * 4,
+                }
+            })
+            .collect();
+        let high = render_path(
+            slot,
+            &mut points,
+            &mut outline.tags().to_vec(),
+            &mut outline.contours().to_vec(),
+            4 * width,
+            4 * (top - bottom) as i32,
+        )?;
+        return Some(glyph(average_4x(&high, width as usize), top));
+    }
     let mut points = Vec::with_capacity(pts.len() * 2);
     let mut ends = Vec::with_capacity(raw.n_contours as usize);
     for contour in outline.contours_iter() {
@@ -252,47 +401,14 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) 
             top = raised;
         }
     }
-    let width = (right - left) as i32;
     let height = (top - bottom) as i32;
-    let mut bitmap = vec![0; (width * height) as usize];
-    let mut on_curve = vec![1; points.len()];
-    let mut path = ffi::FT_Outline {
-        n_points: points.len().try_into().ok()?,
-        n_contours: raw.n_contours,
-        tags: on_curve.as_mut_ptr(),
-        points: points.as_mut_ptr(),
-        contours: ends.as_mut_ptr(),
-        flags: raw.flags & !ffi::FT_OUTLINE_OWNER,
-    };
-    let target = ffi::FT_Bitmap {
-        rows: height,
-        width,
-        pitch: width,
-        buffer: bitmap.as_mut_ptr(),
-        num_grays: 256,
-        pixel_mode: ffi::FT_PIXEL_MODE_GRAY as _,
-        palette_mode: 0,
-        palette: std::ptr::null_mut(),
-    };
-    // SAFETY: Each point has one tag, ends index the last point of each
-    // contour, and the target has pitch * height writable bytes. All four
-    // buffers and the slot's library live through this synchronous call.
-    if unsafe { ffi::FT_Outline_Get_Bitmap(slot.raw().library, &mut path, &target) } != 0 {
-        return None;
-    }
+    let mut tags = vec![1; points.len()];
+    let mut bitmap = render_path(slot, &mut points, &mut tags, &mut ends, width, height)?;
     even_strokes(&mut bitmap, width as usize, kana);
     if !kana {
         separate_verticals(&mut bitmap, width as usize);
     }
-    Some(FtGlyph {
-        curve_tone: true,
-        bitmap,
-        width: width as u32,
-        height: height as u32,
-        bearing_x: left as i32,
-        bearing_y: top as i32,
-        advance: (slot.metrics().horiAdvance >> 6) as f32,
-    })
+    Some(glyph(bitmap, top))
 }
 
 // Work from the weaker edge to the stronger one, independent of orientation.
@@ -451,7 +567,7 @@ fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
         for (step, along, pos, limit) in [(width, 1, y, height), (1, width, x, width)] {
             let edges = |j: usize| (src[j - step], src[j + step]);
             let (l, r) = edges(i);
-            if l.min(r) >= 24 || !(25..96).contains(&l.max(r)) {
+            if l.min(r) >= 24 || !(4..96).contains(&l.max(r)) {
                 continue;
             }
             // Follow one continuous stroke. Stay out of gaps and joins.
@@ -471,6 +587,25 @@ fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
                 .min(peak - 224)
                 .min(16);
             if lift == 0 {
+                continue;
+            }
+            // At a tight turn both partial edges can disappear under
+            // the contrast cutoff. Restore the edge visible on both
+            // flanks. On a steep bend share some lift with the outside
+            // to keep the stroke center on the curve.
+            if l.max(r) <= 24 {
+                let (inner, outer, flank) = if a.min(c) > b.max(d) {
+                    (i - step, i + step, a.min(c))
+                } else if b.min(d) > a.max(c) {
+                    (i + step, i - step, b.min(d))
+                } else {
+                    continue;
+                };
+                if flank >= 32 && src[inner] >= 4 {
+                    pixels[inner] = pixels[inner].max(24 + lift.min(12).min(2 * src[inner]));
+                    let extra = flank.saturating_sub(48).min(lift / 2).min(src[outer]);
+                    pixels[outer] = pixels[outer].max(src[outer] + extra);
+                }
                 continue;
             }
             // Share the lift when a faint edge continues into a neighbor.
@@ -556,6 +691,33 @@ mod tests {
         assert_eq!(ring_offset(32, 63, 116, 128, 38), 0);
         assert_eq!(ring_offset(12, 32, 116, 128, 38), 0);
         assert_eq!(ring_offset(12, 63, 144, 144, 38), 0);
+    }
+
+    #[test]
+    fn accept_implicit_quadratic_starts_but_reject_mixed_or_broken_paths() {
+        assert!(valid_ends(&[1, 4], 5));
+        assert!(quadratic_contours(&[0, 0, 0, 0]));
+        assert!(quadratic_contours(&[0, 5, 1, 0, 1]));
+        assert!(quadratic_contours(&[1, 0, 0, 1]));
+        assert!(!quadratic_contours(&[1, 1, 1]));
+        for tag in [2, 3] {
+            assert!(!quadratic_contours(&[0, 1, tag]));
+        }
+        for ends in [&[1, 1, 3][..], &[-1, 3], &[2, 1, 3], &[2], &[4], &[]] {
+            assert!(!valid_ends(ends, 4));
+        }
+    }
+
+    #[test]
+    fn average_each_pixel_without_spreading_ink_to_its_neighbors() {
+        let mut high = [0; 64];
+        for row in high.chunks_exact_mut(8).take(4) {
+            row[..4].fill(255);
+        }
+        high[4] = 8;
+        high[32] = 7;
+        high[63] = 255;
+        assert_eq!(average_4x(&high, 2), [255, 1, 0, 16]);
     }
 
     #[test]
@@ -701,6 +863,36 @@ mod tests {
         let mut top = [0, 0, 0, 237, 252, 230, 51, 36, 74];
         even_strokes(&mut top, 3, true);
         assert_eq!(top, [0, 0, 0, 237, 252, 230, 51, 51, 74]);
+    }
+
+    #[test]
+    fn recover_a_turn_with_both_edges_below_the_cutoff() {
+        // Bottom of the loop in ぼ. The surrounding columns bend up.
+        let arc = [74, 5, 71, 241, 255, 252, 4, 24, 26];
+        let expected = [74, 34, 71, 241, 255, 252, 4, 32, 26];
+        let transpose = |a: [u8; 9]| std::array::from_fn::<_, 9, _>(|i| a[i % 3 * 3 + i / 3]);
+        for (src, result) in [(arc, expected), (transpose(arc), transpose(expected))] {
+            let mut pixels = src;
+            even_turns(&src, &mut pixels, 3);
+            assert_eq!(pixels, result);
+            let mut reversed = src;
+            reversed.reverse();
+            pixels = reversed;
+            even_turns(&reversed, &mut pixels, 3);
+            pixels.reverse();
+            assert_eq!(pixels, result);
+        }
+
+        // An empty inner edge or flanks on opposite sides give no
+        // evidence of a turn.
+        for src in [
+            [74, 0, 71, 241, 255, 252, 4, 24, 26],
+            [74, 5, 4, 241, 255, 252, 4, 24, 71],
+        ] {
+            let mut pixels = src;
+            even_turns(&src, &mut pixels, 3);
+            assert_eq!(pixels, src);
+        }
     }
 
     #[test]

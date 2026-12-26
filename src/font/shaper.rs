@@ -583,14 +583,14 @@ fn styled_cells_split_regular_runs_on_cache_hits() {
 }
 
 #[test]
-fn combining_cells_and_braille_split_single_scalar_runs() {
+fn combining_cells_and_generated_shapes_split_single_scalar_runs() {
     let mut grid = Grid::new(8, 1);
-    for ch in "xx\u{301}x\u{323}⣿x".chars() {
+    for ch in "xx\u{301}x\u{323}⣿x\u{1fb3c}".chars() {
         grid.put_char(ch);
     }
     assert_eq!(grid.cell(0, 1).grapheme.as_str(), "x\u{301}");
     assert_eq!(grid.cell(0, 2).grapheme.as_str(), "x\u{323}");
-    for (col, expected) in "x   x".chars().enumerate() {
+    for (col, expected) in "x   x ".chars().enumerate() {
         assert_eq!(regular_char(grid.cell(0, col)), expected);
     }
 }

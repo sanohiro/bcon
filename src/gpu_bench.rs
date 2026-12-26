@@ -1474,20 +1474,48 @@ fn font_box_lines_join_between_cells() {
 fn narrow_emoji_average_their_texels() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     with_gl(|gl| {
-        // Stripes at the atlas resolution must blend to an even gray.
-        let data = (0..44 * 44).flat_map(|i| { let c = if i % 44 / 2 % 2 == 0 { 255 } else { 0 }; [c, c, c, 255] }).collect();
-        let mut emoji = EmojiAtlas::new(None);
-        let info = emoji.add_glyph(1, EmojiGlyph { width: 44, height: 44, data }, 22).unwrap();
-        emoji.upload_if_dirty(gl);
+        // Cover an exact 2x reduction, fractional one- and two-cell sizes
+        // and 5x reduction, where four taps miss the middle texel entirely.
         let mut r = crate::gpu::EmojiRenderer::new(gl).unwrap();
-        r.begin();
-        r.push_emoji(10., 10., 10., 10., info.uv_x, info.uv_y, info.uv_w, info.uv_h);
-        unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
-        r.flush(gl, &emoji, 256, 256);
-        let p = read(gl);
-        let row: Vec<u8> = (11..19).map(|x| p[(15 * 256 + x) * 4]).collect();
-        let (min, max) = (row.iter().min().unwrap(), row.iter().max().unwrap());
-        assert!(max - min < 60, "aliased: {row:?}");
+        for (side, width) in [(40, 20), (40, 10), (44, 10), (46, 10), (46, 20), (50, 10)] {
+            let mut emoji = EmojiAtlas::new(None);
+            let mut images = Vec::new();
+            for period in [2, 3, 4, 5] {
+                let data = (0..side * side).flat_map(|i| {
+                    let c = if i % side % period == period / 2 { 255 } else { 0 };
+                    [c, c, c, 255]
+                }).collect();
+                let glyph = EmojiGlyph { width: side, height: side, data };
+                images.push((period, emoji.add_glyph(period as u16, glyph, side / 2).unwrap()));
+            }
+            emoji.upload_if_dirty(gl);
+            for rotation in [0, 90] {
+                r.set_rotation(rotation);
+                r.begin();
+                for &(period, g) in &images {
+                    r.push_emoji(10., (period * 32) as f32, width as f32, width as f32, g.uv_x, g.uv_y, g.uv_w, g.uv_h);
+                }
+                unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
+                r.flush(gl, &emoji, 256, 256);
+                let pixels = read(gl);
+                let span = side as f32 / width as f32;
+                for &(period, _) in &images {
+                    for col in 0..width {
+                        let left = col as f32 * span;
+                        let white: f32 = (0..side).filter(|i| i % period == period / 2)
+                            .map(|i| ((i as f32 + 1.).min(left + span) - (i as f32).max(left)).max(0.)).sum();
+                        let expected = (crate::linear_to_srgb(white / span) * 255.).round() as u8;
+                        let (x, y) = (10 + col, period * 32 + 5);
+                        let (x, y) = if rotation == 0 { (x, y) } else { (255 - y, x) };
+                        let value = pixels[((y * 256 + x) * 4) as usize];
+                        assert!(value.abs_diff(expected) <= 2,
+                            "{side}→{width} period {period} col {col} rotation {rotation}: {value} vs {expected}");
+                    }
+                }
+            }
+            emoji.destroy(gl);
+        }
+        r.destroy(gl);
     });
 }
 
@@ -1797,6 +1825,58 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
         fbo.destroy(gl);
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn diagonal_blocks_keep_their_cell_and_cursor_coverage() {
+    with_gl(|gl| {
+        let fbo = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let mut atlas = test_atlas(gl, 16);
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        let chars: String = ('\u{1fb3c}'..='\u{1fb67}').collect();
+        let mut term = crate::terminal::Terminal::new(48, 1).unwrap();
+        term.process_output(chars.as_bytes());
+        // Render each character directly, then replay the same grid cells
+        // through the block cursor. Test both normal and double width masks.
+        for width in [10., 20.] {
+            let mut render = |cursor| {
+                fbo.clear(gl, 0., 0., 0., 0.);
+                text.begin();
+                for (i, ch) in chars.chars().enumerate() {
+                    assert_eq!(term.grid.cell(0, i).ch(), ch);
+                    let x = (i % 11) as f32 * width;
+                    let y = (i / 11) as f32 * atlas.cell_height;
+                    if cursor {
+                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                            row: 0, cursor: i, x, y, width, baseline: y + 15.,
+                            fg: [1.; 4], bg: [0.; 3], blink_visible: true,
+                        });
+                    } else {
+                        let shape = crate::drawing::cell_mask::Shape::for_char(ch).unwrap();
+                        text.push_cell_mask(shape, [x, y, width, atlas.cell_height], [1.; 4], [0.; 3], &mut atlas);
+                    }
+                }
+                assert_eq!(text.instance_count(), 44);
+                atlas.upload_if_dirty(gl);
+                text.flush(gl, &atlas, 256, 256);
+                read(gl)
+            };
+            let pixels = render(false);
+            assert!(render(true) == pixels);
+            let (w, h) = (width as usize, atlas.cell_height as usize);
+            for y in 0..2*h {
+                for x in 0..11*w {
+                    let index = (y * 256 + x) * 4 + 3;
+                    assert_eq!(u16::from(pixels[index]) + u16::from(pixels[index + 2*h*256*4]), 255);
+                }
+            }
+        }
+        fbo.destroy(gl);
+        text.destroy(gl);
+        atlas.destroy(gl);
+    });
+}
+
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
