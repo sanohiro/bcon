@@ -9,12 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Diagonal blocks U+1FB3C through U+1FB67 render on the cell grid even if no installed font contains them.
 - Sextant block characters (U+1FB00 through U+1FB3B) render directly on the cell grid, including under a block cursor, even when the font lacks them.
 
 ### Changed
 
-- At 14–18 px with light hinting and grayscale rendering, closely spaced strokes in kanji stay clearer and kana curves look more even in the regular CJK fallback font. The cell size stays the same.
-- At those sizes and settings, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
+- At 14–18 px with light hinting and grayscale rendering, small Japanese curves and voicing marks are clearer in CJK fallback and Japanese monospace primary fonts. Crowded kanji strokes are easier to distinguish in regular and native bold text. Some regular 12–13 px kanji gain space between strokes while keeping the bottom edge fixed.
+- Nerd Font icons leave adjacent text visible, including in bold and italic runs. Progress bar segments with matching Nerd Font glyph names join across cells.
+- Native bold and italic programming fonts can display fixed-width operator ligatures. The renderer respects cursor, selection, search and style boundaries.
+- Color emoji use area-weighted sampling when reduced to narrow cells. Powerline outline separators reuse cached coverage.
+- At 14–18 px with light hinting and grayscale rendering, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
 - When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
