@@ -141,7 +141,7 @@ fn cjk_bold_coverage(sample: u8) -> u8 {
     sample - ((a * (255 - a) + 255) / 510) as u8
 }
 
-fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode) {
+fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode, preserve_strokes: bool) {
     // LCD samples are separate color channels, not adjacent grayscale pixels.
     if mode != LcdMode::Grayscale || width == 0 {
         for sample in bitmap {
@@ -170,7 +170,7 @@ fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode) {
             let a = f32::from(*sample) / 255.0;
             let gap = f32::from(flank) / 255.0 - a;
             *sample = ((a - (0.5 + 1.6 * gap) * a * (1.0 - a)) * 255.0).round() as u8;
-        } else {
+        } else if !preserve_strokes {
             *sample = cjk_bold_coverage(*sample);
         }
     }
@@ -1140,18 +1140,21 @@ impl LcdGlyphAtlas {
         bold: &mut FtFont, ch: char, style: FontStyle, phase: SubpixelPhase,
         advance: f32, cell: (f32, f32, f32), mode: LcdMode,
     ) -> Option<FtGlyph> {
+        let han = ('一'..='鿿').contains(&ch);
         let mut glyph = if style == FontStyle::BoldItalic {
             bold.rasterize_italic_with_phase(ch, phase)?
         } else {
-            let cell = ('一'..='鿿').contains(&ch).then_some(cell);
-            bold.rasterize_phased_in_cell(ch, phase, cell)?
+            bold.rasterize_phased_in_cell(ch, phase, han.then_some(cell))?
         };
         if glyph.advance != advance {
             return None;
         }
         // Open counters in dense CJK bold faces once at cache insertion.
         // Keep the outline metrics, solid strokes and empty padding intact.
-        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, mode);
+        // A partial pixel can be the entire horizontal stroke of a small
+        // Mincho glyph. Open gaps without thinning the strokes themselves.
+        let preserve_strokes = han && style == FontStyle::Bold && bold.small_grayscale();
+        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, mode, preserve_strokes);
         Some(glyph)
     }
 
@@ -1580,10 +1583,19 @@ mod tests {
     #[test]
     fn cjk_bold_opens_grayscale_gaps_along_either_axis() {
         for width in [1, 3] {
-            let mut pixels = [255, 128, 255];
-            adjust_cjk_bold(&mut pixels, width, LcdMode::Grayscale);
-            assert_eq!(pixels, [255, 45, 255]);
+            for preserve in [false, true] {
+                let mut pixels = [255, 128, 255];
+                adjust_cjk_bold(&mut pixels, width, LcdMode::Grayscale, preserve);
+                assert_eq!(pixels, [255, 45, 255]);
+            }
         }
+    }
+
+    #[test]
+    fn small_bold_han_preserves_hairlines_while_opening_counters() {
+        let mut pixels = [0, 115, 115, 0, 0, 255, 128, 255, 0, 115, 115, 0];
+        adjust_cjk_bold(&mut pixels, 4, LcdMode::Grayscale, true);
+        assert_eq!(pixels, [0, 115, 115, 0, 0, 255, 45, 255, 0, 115, 115, 0]);
     }
 
     #[test]
@@ -1591,10 +1603,15 @@ mod tests {
         let src = [0, 255, 128, 255, 128, 0];
         for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
             let mut pixels = src;
-            adjust_cjk_bold(&mut pixels, 2, mode);
+            adjust_cjk_bold(&mut pixels, 2, mode, false);
             assert_eq!(pixels, src.map(cjk_bold_coverage));
+            if mode != LcdMode::Grayscale {
+                let mut pixels = src;
+                adjust_cjk_bold(&mut pixels, 2, mode, true);
+                assert_eq!(pixels, src.map(cjk_bold_coverage));
+            }
         }
-        adjust_cjk_bold(&mut [], 0, LcdMode::Grayscale);
+        adjust_cjk_bold(&mut [], 0, LcdMode::Grayscale, false);
     }
 
     #[test]
