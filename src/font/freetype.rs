@@ -1000,7 +1000,7 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
         LcdFilterMode::Default, None, HintingMode::Light).unwrap();
     for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
         for ch in ['が', 'ぎ', 'ご', 'ず', 'ガ', 'グ', 'デ', 'ヅ', 'ぱ', 'ぴ', 'ピ',
-                   'か', 'ぐ', 'で', 'ぼ', 'ぷ', 'ぺ', 'ぽ', 'ダ'] {
+                   'か', 'ぐ', 'で', 'ぼ', 'ぷ', 'ぺ', 'ぽ', 'ダ', 'ブ', 'プ'] {
             // With no headroom we should get the same cubic mask without the lift.
             let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 10., 20.))).unwrap();
             let g = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 20.))).unwrap();
@@ -1009,14 +1009,15 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
             assert_eq!(proportional.bitmap, tight.bitmap);
             assert_eq!(proportional.bearing_y, tight.bearing_y);
             assert_eq!((g.width, g.bearing_x, g.advance), (tight.width, tight.bearing_x, tight.advance));
-            if matches!(ch, 'か' | 'ぐ' | 'で' | 'ぼ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ダ') {
+            if matches!(ch, 'か' | 'ぐ' | 'で' | 'ぷ' | 'ぺ' | 'ぽ' | 'プ') {
                 assert_eq!(g.bearing_y, tight.bearing_y);
                 assert_eq!(g.bitmap, tight.bitmap, "{ch} {phase:?}");
                 continue;
             }
             assert!(g.curve_tone && g.bearing_y <= 15);
-            // デ already reaches the last available row before the lift.
-            let extra = i32::from(ch != 'デ');
+            // デ and ブ already occupy the top row. The half-pixel lift
+            // of the outer dot in ぼ also fits inside the original mask.
+            let extra = i32::from(!matches!(ch, 'デ' | 'ブ' | 'ぼ'));
             assert_eq!(g.bearing_y, tight.bearing_y + extra, "{ch} {phase:?}");
             assert_eq!(g.height, tight.height + extra as u32);
             let w = g.width as usize;
@@ -1025,6 +1026,13 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
             for (y, (a, b)) in aligned.chunks_exact(w).zip(tight.bitmap.chunks_exact(w)).enumerate() {
                 let end = if y < 5 { w / 2 } else { w };
                 assert_eq!(a[..end], b[..end], "{ch} {phase:?} {y}");
+            }
+            if ch == 'ぼ' && matches!(phase, SubpixelPhase::Phase0) {
+                // The exposed tip of the joined stroke stays put. The
+                // detached dot now leaves a gap beside it.
+                let i = 2 * w + w - 3;
+                assert_eq!(g.bitmap[i], tight.bitmap[i]);
+                assert!(g.bitmap[i] > 130 && g.bitmap[i + 1] < 24 && g.bitmap[i + 2] > 160);
             }
             if ch == 'ぱ' && matches!(phase, SubpixelPhase::Phase0) {
                 // A clear opening in the ring, surrounded by a visible rim.

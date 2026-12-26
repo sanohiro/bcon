@@ -99,7 +99,7 @@ fn lift_marks(
     });
     let ring = mark?;
     // CFF outlines for a short stroke and for either edge of a ring.
-    // Leave joined marks and unfamiliar contour layouts unchanged.
+    // Leave rings joined to the body and unfamiliar layouts unchanged.
     let pattern: &[_] = if ring {
         &[1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2]
     } else {
@@ -133,6 +133,49 @@ fn lift_marks(
         }
         *marks.get_mut(n)? = (x, y, w, h, i);
         n += 1;
+    }
+    // A voiced kana can have the left stroke joined to the body.
+    // Require the same slanted cap on a larger contour, within 1/16 px.
+    // Only the detached stroke can move, by at most half a pixel per axis.
+    if n == 1 && !ring {
+        let (r, t, w, h, b) = marks[0];
+        let dot = &src[range(contours, b)];
+        let (p, q) = (dot[0], dot[1]);
+        if t != highest
+            || ceiling * 64 - t < 32
+            || src.iter().any(|v| v.x > r)
+            || w >= h
+            || p.y != t
+            || q.x != r - w
+            || dot[4].y != t - h
+            || dot[5].x != r
+            || p.x <= q.x
+            || p.y <= q.y
+        {
+            return None;
+        }
+        let paired = (0..contours.len()).any(|i| {
+            let body = &src[range(contours, i)];
+            let tags = &outline.tags()[range(contours, i)];
+            body.len() > dot.len()
+                && body.windows(2).enumerate().any(|(j, cap)| {
+                    tags[j] & 3 == 1
+                        && tags[j + 1] & 3 == 1
+                        && (64..=3 * 64).contains(&(p.x - cap[0].x))
+                        && (1..=64).contains(&(p.y - cap[0].y))
+                        && (p.x - q.x).abs_diff(cap[0].x - cap[1].x) <= 4
+                        && (p.y - q.y).abs_diff(cap[0].y - cap[1].y) <= 4
+                })
+        });
+        if !paired {
+            return None;
+        }
+        let dx = (right * 64 - r).min(32);
+        for p in &mut points[range(ends, b)] {
+            p.x += dx;
+            p.y += 32;
+        }
+        return Some((t + 32 + 63).div_euclid(64));
     }
     marks.sort_unstable();
     let [(x, y, w, h, a), (r, t, width, height, b)] = marks;
