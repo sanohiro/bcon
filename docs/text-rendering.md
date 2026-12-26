@@ -1327,3 +1327,40 @@ changes were confined to kana and preserved empty pixels and metrics.
 The median time to load and rasterize a 16 px kana on the ARM64 guest
 went from 9.56 to 10.08 microseconds over six runs per version. Only
 cache misses incur this cost.
+
+### Small letters, digits and symbols on white
+
+In DejaVu Sans Mono, 4, L and = looked lighter on white than in the
+reverse palette. At 16 px the sums of green-channel differences from
+the background were 95.1%, 93.4% and 93.4% of the reversed sums. The
+existing grayscale contrast curve for refined CJK masks brought all
+three within 0.5% of the reversed sums.
+
+Select that curve for light-hinted grayscale glyphs at 14–18 px with a
+positive advance of at most 3/4 em. This also covers narrow punctuation
+and symbols. Use the same selection for preloaded ASCII, glyph IDs,
+styled text and fractional origins. The narrow glyphs keep FreeType's
+bitmap. Full-em fitted Han, generated box arms, generated braille and
+LCD masks retain their previous treatment.
+
+With pure black ink, keeping the same coefficients made the edges too
+light relative to the available contrast. Matching white on pure black
+instead made small eights look heavy. Use the fractional edge contrast
+of the default dark ink on white as the target. For the selected masks,
+including refined CJK, interpolate the numerator from 6.25 to 7.5 and
+the constant term from 0.1875 to 0.1 as the foreground approaches black.
+Use the square of the remaining distance below 0.025 in the brightest
+linear RGB channel, normalized by 0.025. This keeps the same denominator
+and leaves the default palette's curve in place. At either endpoint the
+corrected coverage is concave with positive slope at full coverage.
+Intermediate curves are convex combinations of the endpoints.
+
+In the Ubuntu Server captures, compare the intermediate pixels of digits,
+uppercase letters, lowercase letters and punctuation with the colors
+#282c34 and white swapped. At 16 px the mean absolute difference between
+the two green-channel contrasts fell from 8.16 to 0.48 levels out of 255.
+The maximum fell from 19 to 2 at every size tested. For pure black ink
+on white, the largest deviation from the default dark ink after scaling
+its contrast from 211 to 255 fell from 20 to 3. The two dark-background
+Latin samples were unchanged. These measurements describe the VM pixels,
+not perceived contrast on a physical panel.

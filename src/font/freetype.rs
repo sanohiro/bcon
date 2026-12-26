@@ -240,8 +240,8 @@ impl LcdSubpixel {
 /// FreeType rasterization result
 #[allow(dead_code)]
 pub struct FtGlyph {
-    /// The mask came from the small grayscale CJK curve rasterizer.
-    pub(crate) refined_curves: bool,
+    /// Use the grayscale contrast curve for narrow glyphs and refined CJK outlines.
+    pub(crate) curve_tone: bool,
     /// Bitmap data (grayscale: 1byte/pixel, LCD: 3bytes/pixel)
     pub bitmap: Vec<u8>,
     /// Bitmap width (pixels)
@@ -419,6 +419,11 @@ impl FtFont {
         Ok(())
     }
 
+    fn small_grayscale(&self) -> bool {
+        self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
+            && (14..=18).contains(&self.size_px)
+    }
+
     /// Rasterize character
     pub fn rasterize(&self, ch: char) -> Option<FtGlyph> {
         self.rasterize_in_cell(ch, None, SubpixelPhase::Phase0)
@@ -441,9 +446,7 @@ impl FtFont {
 
         let glyph = self.face.glyph();
         let mut han_fit = None;
-        let small_gray = self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
-            && (14..=18).contains(&self.size_px);
-        if let Some((width, ascent, height)) = cell.filter(|_| small_gray) {
+        if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale()) {
             if ('一'..='鿿').contains(&ch) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
                 let room = 2. * width >= self.size_px as f32 + 4.
@@ -648,8 +651,12 @@ impl FtFont {
 
         let (width, height, data) = unpack_bitmap(&bitmap, self.lcd_mode)?;
 
+        // The 26.6 advance remains stable across subpixel phases.
+        // Up to 3/4 em includes monospaced letters and
+        // digits while keeping full-em Han on their existing path.
+        let narrow = (1..=i64::from(self.size_px) * 48).contains(&metrics.horiAdvance);
         Some(FtGlyph {
-            refined_curves: false,
+            curve_tone: narrow && self.small_grayscale(),
             bitmap: data,
             width,
             height,
@@ -820,6 +827,36 @@ mod bitmap_tests {
 }
 
 #[test]
+#[ignore = "requires DejaVu Sans Mono"]
+fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    for (size, mode, hinting, expected) in [
+        (13, LcdMode::Grayscale, HintingMode::Light, false),
+        (14, LcdMode::Grayscale, HintingMode::Light, true),
+        (16, LcdMode::Grayscale, HintingMode::Light, true),
+        (18, LcdMode::Grayscale, HintingMode::Light, true),
+        (19, LcdMode::Grayscale, HintingMode::Light, false),
+        (16, LcdMode::Grayscale, HintingMode::Normal, false),
+        (16, LcdMode::LcdHorizontal, HintingMode::Light, false),
+    ] {
+        let mut font = FtFont::load(
+            FaceSource::File(finder.find_font("DejaVu Sans Mono").unwrap()),
+            size, mode, LcdFilterMode::Default, None, hinting,
+        ).unwrap();
+        for ch in ['4', '8', 'r', 'L', '=', 'é', 'Ω'] {
+            let id = font.get_glyph_index(ch).unwrap();
+            assert_eq!(font.rasterize_glyph_id(id).unwrap().curve_tone, expected);
+            assert_eq!(font.rasterize(ch).unwrap().curve_tone, expected);
+            for phase in [SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+                assert_eq!(font.rasterize_with_phase(ch, phase).unwrap().curve_tone, expected);
+            }
+            assert_eq!(font.rasterize_bold(ch).unwrap().curve_tone, expected);
+            assert_eq!(font.rasterize_italic(ch).unwrap().curve_tone, expected);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the regular, bold, oblique and bold oblique DejaVu Sans Mono faces"]
 fn real_styles_match_regular_metrics() {
     let finder = super::fontconfig::FontFinder::new().unwrap();
@@ -875,7 +912,7 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
     for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
         let original = font.rasterize_with_phase('警', phase).unwrap();
         let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
-        assert!(!g.refined_curves);
+        assert!(!g.curve_tone);
         let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
         assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
         assert_eq!(g.bearing_y, original.bearing_y + 1);
@@ -973,7 +1010,7 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
                 assert_eq!(g.bitmap, tight.bitmap, "{ch} {phase:?}");
                 continue;
             }
-            assert!(g.refined_curves && g.bearing_y <= 15);
+            assert!(g.curve_tone && g.bearing_y <= 15);
             // デ already reaches the last available row before the lift.
             let extra = i32::from(ch != 'デ');
             assert_eq!(g.bearing_y, tight.bearing_y + extra, "{ch} {phase:?}");
@@ -1003,7 +1040,7 @@ fn small_curves_follow_the_hinted_outline_at_native_size() {
     for ch in ['か', 'の', '人', '永'] {
         let native = font.rasterize(ch).unwrap();
         let refined = font.rasterize_in_cell(ch, Some((10., 15., 20.)), SubpixelPhase::Phase0).unwrap();
-        assert!(refined.refined_curves && !native.refined_curves);
+        assert!(refined.curve_tone && !native.curve_tone);
         let metrics = |g: &FtGlyph| (g.width, g.height, g.bearing_x, g.bearing_y, g.advance);
         assert_eq!(metrics(&native), metrics(&refined));
 

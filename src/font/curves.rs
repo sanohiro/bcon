@@ -231,7 +231,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGly
         separate_verticals(&mut bitmap, width as usize);
     }
     Some(FtGlyph {
-        refined_curves: true,
+        curve_tone: true,
         bitmap,
         width: width as u32,
         height: height as u32,

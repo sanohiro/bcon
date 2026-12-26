@@ -155,11 +155,16 @@ void main() {
     // Favor weak samples split across rows. The curve is monotone, fixes
     // zero and one, and does not depend on the zoom level.
 #ifdef GRAYSCALE
-    // For refined curves, match the edge contrast of light ink on a
-    // dark console when the foreground and background are reversed.
-    float k = v_lcd_disable == 2.0
-        ? 6.25 / (1.0 + 7.5 * gray) + 0.1875
-        : 2.4 - 1.65 * gray;
+    // Match the edge contrast of light ink on the default dark console.
+    // Toward pure black, keep the same fraction of the sRGB contrast
+    // range. Fade the correction out by linear RGB 0.025 (sRGB 44/255).
+    float k = 2.4 - 1.65 * gray;
+    if (v_lcd_disable == 2.0) {
+        float brightest = max(v_fg_linear.r, max(v_fg_linear.g, v_fg_linear.b));
+        float black = max(0.0, 1.0 - 40.0 * brightest);
+        black *= black;
+        k = (6.25 + 1.25 * black) / (1.0 + 7.5 * gray) + (0.1875 - 0.0875 * black);
+    }
     coverage += vec3(dark_ink * gray * (1.0 - gray) * k);
 #else
     coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
@@ -300,8 +305,8 @@ impl LcdShaderInstanced {
 
 use super::MAX_TEXT_QUADS;
 
-// R8 has no LCD channels to mix. Reserve 2.0 for its refined curve
-// masks, outside the LCD mix range and the negative rectangle sentinel.
+// R8 has no LCD channels to mix. Reserve 2.0 for its contrast curve,
+// outside the LCD mix range and the negative rectangle sentinel.
 const CURVE_TONE: f32 = 2.0;
 
 // Logical atlas positions are integer texels or a half-texel sample
@@ -769,7 +774,7 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable: if glyph.refined_curves { CURVE_TONE } else { lcd_disable },
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
     }
 
@@ -796,7 +801,7 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable: if glyph.refined_curves { CURVE_TONE } else { lcd_disable },
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
     }
 
