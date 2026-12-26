@@ -979,7 +979,8 @@ impl LcdGlyphAtlas {
         let mut glyph = if style == FontStyle::BoldItalic {
             bold.rasterize_italic_with_phase(ch, phase)?
         } else {
-            bold.rasterize_with_phase(ch, phase)?
+            let cell = ('一'..='鿿').contains(&ch).then_some((self.cell_width, self.ascent, self.cell_height));
+            bold.rasterize_phased_in_cell(ch, phase, cell)?
         };
         if glyph.advance != advance {
             return None;

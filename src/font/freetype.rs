@@ -511,17 +511,18 @@ impl FtFont {
         let mut han_fit = None;
         if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale()) {
             let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
-            if ('一'..='鿿').contains(&ch) {
+            let bold = self.face.style_flags().contains(freetype::face::StyleFlag::BOLD);
+            if ('一'..='鿿').contains(&ch) && (!bold || full_em) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
                 let room = full_em && 2. * width >= self.size_px as f32 + 4.;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
                 han_fit = unsafe {
                     super::han::align(glyph, self.size_px, ascent as i32, height as i32,
-                        room.then(|| phase.fixed_offset()))
+                        room.then(|| phase.fixed_offset()), bold)
                 };
             }
             // Keep the mask and gap adjustments for crowded horizontal strokes together.
-            if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
+            if !bold && han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
                 if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32, full_em) {
                     return Some(data);
                 }
