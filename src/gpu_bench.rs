@@ -1741,6 +1741,22 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
                     }
                 }
             }
+            if family == "Fira Code" {
+                // Fira suppresses the slash ligature inside a word.
+                // Distinguish the surrounding letters on cache hits too.
+                for (text, changed) in [(r" /\ ", [1, 2].as_slice()), (r"a/\b", &[]),
+                    ("_!=_", &[1, 2]), ("a->b", &[1, 2]), (r"a/\b", &[]), (r" /\ ", &[1, 2])]
+                {
+                    let mut grid = Grid::new(4, 1);
+                    grid.set_attr(CellAttrs::BOLD);
+                    for ch in text.chars() { grid.put_char(ch); }
+                    let row = grid.display_row(0, 0).unwrap();
+                    let slots = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas));
+                    for (i, slot) in slots.iter().enumerate() {
+                        assert_eq!(slot.is_some(), changed.contains(&i), "{text} at {i}");
+                    }
+                }
+            }
             // Overflow both row generations and the bounded segment map.
             // A glyph ID from one style/size must never be used in another.
             for i in 0..600 {

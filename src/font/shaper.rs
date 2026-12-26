@@ -31,16 +31,17 @@ fn regular_char(cell: &Cell) -> char {
     }
 }
 
-// Use two spare bits in both row and segment keys to distinguish operator
-// glyph IDs from the three native styles. The regular shaper still sees a
-// space, so a run cannot bridge an unsupported or synthetic style.
+// Use two spare bits in both row and segment keys to distinguish the
+// three native styles. Include adjacent ASCII letters and numbers: a font
+// can explicitly suppress a substitution inside an identifier or path.
+// The regular shaper still sees a space at every styled position.
 const STYLE_MASK: u32 = 3 << 21;
 
 fn cell_key(cell: &Cell, styled: bool) -> u32 {
     let ch = if !cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC) {
         regular_char(cell) as u32
     } else if styled && cell.width == 1 && cell.grapheme.len() == 1
-        && cell.grapheme.as_bytes()[0].is_ascii_punctuation()
+        && cell.grapheme.as_bytes()[0].is_ascii_graphic()
         && !cell.attrs.intersects(CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT | CellAttrs::IS_EMOJI)
     {
         let style = crate::cell_font_style(cell.attrs);
@@ -191,7 +192,7 @@ impl<'a> TextShaper<'a> {
                 self.row_key.extend(
                     source.cells().iter().map(|cell| {
                         let key = cell_key(cell, atlas.is_some());
-                        has_styled |= key & STYLE_MASK != 0;
+                        has_styled |= key & STYLE_MASK != 0 && (key as u8).is_ascii_punctuation();
                         key
                     }),
                 );
@@ -285,7 +286,11 @@ impl<'a> TextShaper<'a> {
             }
             let key = &self.row_key[start..end];
             // Bound work for long borders and repeated punctuation.
-            if !(2..=32).contains(&key.len()) { continue; }
+            if !(2..=32).contains(&key.len()) || !key.windows(2).any(|pair| {
+                (pair[0] as u8).is_ascii_punctuation() && (pair[1] as u8).is_ascii_punctuation()
+            }) {
+                continue;
+            }
             let slots = &mut self.result_buf[start..end];
             if let Some(glyphs) = self.segments.get(key) {
                 slots.copy_from_slice(glyphs);
@@ -296,8 +301,9 @@ impl<'a> TextShaper<'a> {
             for (byte, &k) in bytes.iter_mut().zip(key) {
                 *byte = k as u8;
             }
-            if let Some((run, joins)) = atlas.shape_operators(style, &bytes[..key.len()], &self.features) {
+            if let Some((run, changed, joins)) = atlas.shape_operators(style, &bytes[..key.len()], &self.features) {
                 for (i, (slot, info)) in slots.iter_mut().zip(run.glyph_infos()).enumerate() {
+                    if changed & (1 << i) == 0 { continue; }
                     *slot = Some(ShapedGlyph {
                         glyph_id: info.glyph_id as u16,
                         cell_span: 1,
@@ -708,7 +714,7 @@ fn operator_keys_separate_styles_and_exclude_special_cells() {
         excluded(&cell);
     }
     cell.width = 1;
-    for s in ["x", "あ", ">\u{301}", " "] {
+    for s in ["あ", ">\u{301}", " "] {
         cell.grapheme = s.into();
         excluded(&cell);
     }

@@ -78,8 +78,8 @@ fn next_style_generation() -> usize {
 struct StyledFace {
     font: FtFont,
     data: Option<super::fontconfig::FontData>,
-    // Styled runs contain only ASCII punctuation (one script/direction).
-    plan: std::cell::OnceCell<rustybuzz::ShapePlan>,
+    // Printable ASCII is LTR, with either Latin or unset script.
+    plans: [std::cell::OnceCell<rustybuzz::ShapePlan>; 2],
 }
 
 // Center the em box of the selected CJK fallback, never the ink bounds.
@@ -890,7 +890,7 @@ impl LcdGlyphAtlas {
         let face = &mut self.styles[slot];
         face.get_or_init(|| {
             let (font, data) = self.font_main.styled_face(bold, italic, self.lcd_filter, self.lcd_weights)?;
-            Some(StyledFace { font, data, plan: Default::default() })
+            Some(StyledFace { font, data, plans: Default::default() })
         });
         face.get_mut()?.as_mut()
     }
@@ -903,7 +903,7 @@ impl LcdGlyphAtlas {
         style: FontStyle,
         text: &[u8],
         features: &[rustybuzz::Feature],
-    ) -> Option<(rustybuzz::GlyphBuffer, u32)> {
+    ) -> Option<(rustybuzz::GlyphBuffer, u32, u32)> {
         if text.len() > u32::BITS as usize { return None; }
         for &byte in text {
             self.font_main.get_glyph_index(char::from(byte)).filter(|&id| id != 0)?;
@@ -919,12 +919,17 @@ impl LcdGlyphAtlas {
             buffer.add(ch, i as u32);
         }
         buffer.guess_segment_properties();
-        let plan = sibling.plan.get_or_init(|| {
-            rustybuzz::ShapePlan::new(&face, buffer.direction(), None, None, features)
+        let script = match buffer.script() {
+            rustybuzz::script::UNKNOWN => None,
+            rustybuzz::script::LATIN => Some(rustybuzz::script::LATIN),
+            _ => return None,
+        };
+        let plan = sibling.plans[usize::from(script.is_some())].get_or_init(|| {
+            rustybuzz::ShapePlan::new(&face, buffer.direction(), script, None, features)
         });
         let shaped = rustybuzz::shape_with_plan(&face, plan, buffer);
         if shaped.len() != text.len() { return None; }
-        let mut changed = false;
+        let mut changed = 0;
         let mut joins = 0;
         let mut right = 0;
         for (i, (g, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
@@ -933,7 +938,14 @@ impl LcdGlyphAtlas {
             {
                 return None;
             }
-            changed |= g.glyph_id != u32::from(face.glyph_index(char::from(text[i]))?.0);
+            if g.glyph_id == u32::from(face.glyph_index(char::from(text[i]))?.0) {
+                right = 0;
+                continue;
+            }
+            // Neighbors supply contextual rules, not additional glyph
+            // substitutions. Reject replacements involving nonoperators.
+            if !text[i].is_ascii_punctuation() { return None; }
+            changed |= 1 << i;
             // Some fonts join two operator pieces with equal, opposite
             // overhangs. The second piece's faint fringe would paint over
             // the first piece's solid stroke. Keep true ligature overhangs
@@ -948,7 +960,7 @@ impl LcdGlyphAtlas {
                 right = 0;
             }
         }
-        changed.then_some((shaped, joins))
+        (changed != 0).then_some((shaped, changed, joins))
     }
 
     fn native_style(&mut self, ch: char, style: FontStyle, phase: SubpixelPhase) -> Option<FtGlyph> {
