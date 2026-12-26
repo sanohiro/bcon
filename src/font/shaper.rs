@@ -23,6 +23,7 @@ fn regular_char(cell: &Cell) -> char {
         // of both ligature runs and their single-scalar cache keys.
         if cell.grapheme.len() != ch.len_utf8() || super::braille::is_pattern(ch)
             || super::lcd_atlas::is_box_glyph(ch)
+            || crate::drawing::cell_mask::Shape::for_char(ch).is_some()
             || (crate::constants::SEXTANT_START..=crate::constants::SEXTANT_END).contains(&(ch as u32)) {
             ' '
         } else {

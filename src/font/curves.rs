@@ -60,6 +60,26 @@ fn cubic(out: &mut Vec<Vector>, [p, q, r, s]: [Vector; 4]) {
     out.push(s);
 }
 
+// A small ring centered at a pixel junction spreads its opening over
+// four partly covered samples. Move it toward the next column center,
+// staying inside the original mask and away from the base kana.
+fn ring_offset(cx: i64, cy: i64, w: i64, h: i64, room: i64) -> i64 {
+    let phase = |v: i64| v.rem_euclid(64);
+    let edge = |v| phase(v).min(64 - phase(v));
+    // Larger openings already expose the background. Limit the inner
+    // bounding box to 4.25 square pixels and the phase to about 1/5 px.
+    if w * h > 17 * 64 * 64 / 4 || edge(cx) > 13 || edge(cy) > 13 {
+        return 0;
+    }
+    let dx = (32 - phase(cx)).rem_euclid(64).min(32).min(room);
+    // A right bearing can limit the move before it clears the junction.
+    if edge(cx + dx) >= edge(cx) + 8 {
+        dx
+    } else {
+        0
+    }
+}
+
 /// Give detached kana marks space above the base glyph. Translate only
 /// the flattened contours and stay within the existing mask width.
 fn lift_marks(
@@ -143,7 +163,8 @@ fn lift_marks(
         if !crowded {
             return None;
         }
-        (64, 0, 64)
+        let dx = ring_offset(cx, cy, w, h, right * 64 - r);
+        (64, dx, 64)
     } else {
         // The base kana can also have a contour with the same tags.
         // Require a pair of strokes of equal size within a quarter pixel.
@@ -166,7 +187,7 @@ fn lift_marks(
         };
         (lift, dx, dy)
     };
-    for (i, x, y) in [(a, 0, lift), (b, dx, dy)] {
+    for (i, x, y) in [(a, if ring { dx } else { 0 }, lift), (b, dx, dy)] {
         for p in &mut points[range(ends, i)] {
             p.x += x;
             p.y += y;
@@ -523,6 +544,19 @@ fn separate_verticals(pixels: &mut [u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_small_rings_only_when_both_axes_straddle_pixels() {
+        assert_eq!(ring_offset(60, 63, 123, 128, 25), 25);
+        assert_eq!(ring_offset(55, 63, 116, 128, 38), 32);
+        assert_eq!(ring_offset(12, 63, 116, 128, 48), 20);
+        // Too little room to move away from the junction.
+        assert_eq!(ring_offset(55, 63, 116, 128, 16), 0);
+        // The center is already clear or the opening is large.
+        assert_eq!(ring_offset(32, 63, 116, 128, 38), 0);
+        assert_eq!(ring_offset(12, 32, 116, 128, 38), 0);
+        assert_eq!(ring_offset(12, 63, 144, 144, 38), 0);
+    }
 
     #[test]
     fn require_complete_cubic_segments_within_each_contour() {

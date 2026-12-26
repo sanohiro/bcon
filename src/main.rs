@@ -268,63 +268,6 @@ fn ellipse_sdf(nx: f32, ny: f32, rx: f32, ry: f32, len: f32) -> f32 {
     (len - 1.0) * k.min(rx.min(ry))
 }
 
-/// Calculate shortest distance from point P to line segment AB.
-///
-/// Used for anti-aliased outline rendering of powerline triangle shapes.
-///
-/// # Algorithm
-/// Uses point-to-line projection to find the closest point on segment AB:
-///
-/// 1. Compute vectors: v = B - A (segment direction), w = P - A (point offset)
-/// 2. Project P onto infinite line AB: t = dot(v, w) / dot(v, v)
-/// 3. Clamp t to [0, 1] to stay within segment
-/// 4. Return distance from P to the clamped projection point
-///
-/// # Geometric Cases
-/// - t < 0 (c1 <= 0): Point projects before segment start A → return |PA|
-/// - t > 1 (c2 <= c1): Point projects after segment end B → return |PB|
-/// - 0 <= t <= 1: Point projects within segment → return perpendicular distance
-///
-/// # Arguments
-/// * `px`, `py` - Point coordinates
-/// * `ax`, `ay` - Segment start (A)
-/// * `bx`, `by` - Segment end (B)
-///
-/// # Reference
-/// <https://en.wikipedia.org/wiki/Distance_from_a_point_to_a_line>
-#[inline]
-fn distance_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let vx = bx - ax; // Segment direction vector
-    let vy = by - ay;
-    let wx = px - ax; // Vector from segment start to point
-    let wy = py - ay;
-
-    // c1 = dot(v, w): projection of w onto v (unnormalized)
-    let c1 = vx * wx + vy * wy;
-    if c1 <= 0.0 {
-        // Point projects before segment start: closest point is A
-        return (wx * wx + wy * wy).sqrt();
-    }
-
-    // c2 = dot(v, v) = |v|²: squared length of segment
-    let c2 = vx * vx + vy * vy;
-    if c2 <= c1 {
-        // Point projects after segment end: closest point is B
-        let dx = px - bx;
-        let dy = py - by;
-        return (dx * dx + dy * dy).sqrt();
-    }
-
-    // Point projects within segment: compute perpendicular distance
-    // t = c1 / c2 is the normalized projection parameter (0 <= t <= 1)
-    let t = c1 / c2;
-    let proj_x = ax + t * vx;
-    let proj_y = ay + t * vy;
-    let dx = px - proj_x;
-    let dy = py - proj_y;
-    (dx * dx + dy * dy).sqrt()
-}
-
 /// sRGB to linear conversion (same calculation as shader)
 #[allow(dead_code)]
 fn srgb_to_linear(c: f32) -> f32 {
@@ -456,8 +399,13 @@ fn draw_block_text(
                 renderer.fit_text_width(start, origin, cell_w * cell.width as f32);
             }
         };
-        let style = cell_font_style(cell.attrs);
         // The text pass draws these without a font glyph.
+        if let Some(shape) = drawing::cell_mask::Shape::for_char(cell.ch()) {
+            if col == cursor {
+                renderer.push_cell_mask(shape, [x, y, width, atlas.cell_height], fg, bg, atlas);
+            }
+            continue;
+        }
         if matches!(cell.ch() as u32, 0x2580..=0x2590 | 0x2594..=0x2595) {
             if col == cursor {
                 let (dx, dy, w, h) = drawing::geometry::block_strip(cell.ch() as u32, width, atlas.cell_height);
@@ -478,6 +426,13 @@ fn draw_block_text(
         {
             continue;
         }
+        if let Some(bar) = progress_bar(cell, atlas) {
+            if col == cursor {
+                renderer.push_glyph_with_info(&bar, origin, baseline, fg, bg, 1.0);
+            }
+            continue;
+        }
+        let style = rendered_style(cell, atlas);
         if is_narrow_icon(cell, style)
             && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
                 && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style)))
@@ -523,12 +478,37 @@ fn draw_block_text(
     }
 }
 
+fn progress_bar(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> Option<font::lcd_atlas::GlyphInfo> {
+    if !('\u{ee00}'..='\u{ee05}').contains(&cell.ch())
+        || cell.width != 1 || cell.grapheme.len() != cell.ch().len_utf8()
+    {
+        return None;
+    }
+    atlas.progress_bar(cell.ch())
+}
+
+// Use the upright icon in both text passes. Bold and italic outlines can
+// extend into an occupied neighbor even in a Mono Nerd Font.
+fn rendered_style(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> font::lcd_atlas::FontStyle {
+    use font::lcd_atlas::FontStyle;
+    let style = cell_font_style(cell.attrs);
+    if style != FontStyle::Regular && font::freetype::is_icon_pua(cell.ch())
+        && is_narrow_icon(cell, FontStyle::Regular)
+    {
+        atlas.ensure_glyph(cell.ch());
+        if atlas.get_glyph(cell.ch()).is_some_and(|g| g.nerd == font::freetype::NerdSymbol::Icon) {
+            return FontStyle::Regular;
+        }
+    }
+    style
+}
+
 fn is_narrow_icon(cell: &terminal::grid::Cell, style: font::lcd_atlas::FontStyle) -> bool {
     // Japanese fonts draw one-cell symbols such as ① and ※ two cells wide.
     let symbol = match cell.ch() as u32 {
         0x2500..=0x259f | 0x2800..=0x28ff => false,
         0x2000..=0x2bff => true,
-        0xe000..=0xf8ff | 0xf0000..=0xffffd => style == font::lcd_atlas::FontStyle::Regular,
+        _ if font::freetype::is_icon_pua(cell.ch()) => style == font::lcd_atlas::FontStyle::Regular,
         _ => false,
     };
     symbol && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
@@ -695,87 +675,6 @@ fn draw_powerline_triangle(
             };
             aa_alpha_from_distance(d, AA_WIDTH_SOLID)
         });
-    }
-}
-
-/// Draw powerline triangle outline (E0B1/E0B3).
-///
-/// Renders only the diagonal edges of the triangle shape (not filled).
-///
-/// # Glyph Mapping
-/// - U+E0B1 (▷): Right-pointing outline triangle
-/// - U+E0B3 (◁): Left-pointing outline triangle
-///
-/// # Algorithm
-/// 1. Define triangle vertices: base on one side, tip (apex) on the opposite
-/// 2. For each pixel, compute distance to both diagonal edges
-/// 3. Use minimum distance for anti-aliased rendering
-///
-/// # Triangle Vertices
-/// ```text
-/// Right-pointing (▷):        Left-pointing (◁):
-///       /|                         |\
-///      / |                         | \
-///     /  |  tip at (w, h/2)       |  \  tip at (0, h/2)
-///     \  |                         |  /
-///      \ |                         | /
-///       \|                         |/
-///   base at x=0               base at x=w
-/// ```
-fn draw_powerline_triangle_outline(
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    fg: [f32; 4],
-    bg: [f32; 3],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-    right: bool,
-) {
-    let w_px = (cell_w - 1.0).max(1.0);
-    let h_px = (cell_h - 1.0).max(1.0);
-    let half = h_px * 0.5;
-
-    // Define triangle vertices: base on one side, tip on the other
-    let (x0, y0, x1, y1, x2, y2) = if right {
-        // Right-pointing: tip at (w, half)
-        (0.5, 0.5, w_px + 0.5, half + 0.5, 0.5, h_px + 0.5)
-    } else {
-        // Left-pointing: tip at (0, half)
-        (w_px + 0.5, 0.5, 0.5, half + 0.5, w_px + 0.5, h_px + 0.5)
-    };
-
-    let ww = w_px as i32 + 1;
-    let hh = h_px as i32 + 1;
-
-    for py in 0..hh {
-        for px in 0..ww {
-            let px_f = px as f32 + 0.5;
-            let py_f = py as f32 + 0.5;
-
-            // Distance to either diagonal edge
-            let d1 = distance_to_segment(px_f, py_f, x0, y0, x1, y1);
-            let d2 = distance_to_segment(px_f, py_f, x2, y2, x1, y1);
-            let d = d1.min(d2);
-
-            // Skip pixels far from the outline
-            if d > OUTLINE_STROKE_HALF + AA_WIDTH_OUTLINE {
-                continue;
-            }
-
-            // Linear falloff from stroke edge
-            let alpha = if d <= OUTLINE_STROKE_HALF {
-                1.0
-            } else {
-                1.0 - (d - OUTLINE_STROKE_HALF) / AA_WIDTH_OUTLINE
-            };
-
-            if alpha > ALPHA_THRESHOLD_OUTLINE {
-                let aa_fg = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(x + px as f32, y + py as f32, 1.0, 1.0, aa_fg, bg, atlas);
-            }
-        }
     }
 }
 
@@ -7374,29 +7273,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 false,
                                 1.0,
                             ),
-                            // E0B1/E0B3: thin separators (outline only)
-                            0xE0B1 => draw_powerline_triangle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                            ),
-                            0xE0B3 => draw_powerline_triangle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                            ),
                             // E0B4/E0B6: solid semicircles
                             0xE0B4 => draw_powerline_semicircle(
                                 x,
@@ -7445,7 +7321,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 &mut text_renderer,
                                 false,
                             ),
-                            _ => {
+                            _ => if let Some(shape) = drawing::cell_mask::Shape::for_char(first_char) {
+                                text_renderer.push_cell_mask(
+                                    shape, [x, y, cell_pixel_w, cell_h], fg, bg, &mut glyph_atlas,
+                                );
+                            } else {
                                 // Fallback for unhandled transition chars (powerline variants, etc.)
                                 // Apply LCD compositing with actual cell background
                                 glyph_atlas.ensure_glyph(first_char);
@@ -7494,11 +7374,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     if !emoji_drawn { 'glyph: {
-                        let font_style = cell_font_style(cell.attrs);
                         let baseline_y = (y + ascent).round();
 
                         let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
+                        if let Some(bar) = progress_bar(cell, &mut glyph_atlas) {
+                            text_renderer.push_glyph_with_info(&bar, x, baseline_y, fg, bg, lcd_mix);
+                            break 'glyph;
+                        }
+                        let font_style = rendered_style(cell, &mut glyph_atlas);
                         if is_narrow_icon(cell, font_style) {
                             let boundary = |start: usize, end: usize| {
                                 start == col + 1 || end == col + 1
