@@ -1467,5 +1467,35 @@ offsets or extra atlas entries.
   For edge fraction `f` this measure is `f * (1 - f)`. The outer columns,
   vertical positions and advance remain fixed.
 
+### Additional small text and variable font trials
+
+- For a sloping kana edge near the contrast cutoff, require a continuous
+  stroke and a change of edge strength on both sides of the sample.
+  Raise a faint sample to 28/255 and reduce its stronger counterpart by
+  10/255 if still unchanged. This helps center the visible stroke.
+- Within a fit of six horizontal bars, try returning up to a quarter of
+  a pixel to the upper component. Require a stable bottom, no fewer
+  openings, no ink loss and at least 1% more vertical contrast.
+- At 12–13 px, if the usual fit fails, try a compact group of at least
+  four horizontal strokes sharing a column. Keep the lower edge fixed
+  at two thresholds, allow at most one extra row above and require at
+  least 5% more vertical contrast and ink within 10% of the original.
+  Count the maximum number of separate runs in any column. Neither
+  threshold (96 or 105) may lose runs, and the new count at 105 must
+  exceed the original count at 96. Reject unmeasurable masks.
+- For a named variable font instance, read design and normalized
+  coordinates from FreeType. Apply the design coordinates to the shaper
+  and check its normalized coordinates, including the font’s axis
+  mapping. Support up to 31 axes. If coordinates cannot be matched,
+  use the base face for main text and skip operator shaping with that
+  styled face.
+- A named weight of 800 or 900 can already be the regular face. On the
+  small grayscale path, open inner gaps of full-em Han once. For
+  synthetic bold or bold italic, strengthen partial coverage of full-em
+  Han and kana by at most 32/255. Use the corresponding upright or
+  slanted mask without expanding its outline again. This applies to
+  in-cell glyphs, including Japanese fallback fonts. Real bold keeps
+  its own gap and hairline adjustments.
+
 See the [console comparisons](text-plan/console-quality.ja.md) for the
 test faces, rejected variants and limitations of these measurements.
