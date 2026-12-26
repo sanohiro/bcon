@@ -1084,6 +1084,18 @@ impl LcdGlyphAtlas {
     fn native_style(&mut self, ch: char, style: FontStyle, phase: SubpixelPhase) -> Option<FtGlyph> {
         // Preserve the fallback chain for characters absent from the main face.
         self.font_main.get_glyph_index(ch).filter(|&id| id != 0)?;
+        // On a Japanese monospace grid the bold sibling can also supply
+        // two-cell glyphs. Require the same full-em advance in both faces.
+        if matches!(style, FontStyle::Bold | FontStyle::BoldItalic) && is_wide_cjk(ch) {
+            if let Some(cell) = self.main_cell() {
+                let advance = self.font_main.cjk_advance_px(ch)?;
+                if advance == self.font_size as f32 {
+                    let mode = self.lcd_mode;
+                    let bold = &mut self.style_face(FontStyle::Bold)?.font;
+                    return Self::wide_bold(bold, ch, style, phase, advance, cell, mode);
+                }
+            }
+        }
         let glyph = self.style_face(style)?.font.rasterize_with_phase(ch, phase)?;
         (glyph.advance == self.cell_width).then_some(glyph)
     }
@@ -1120,10 +1132,18 @@ impl LcdGlyphAtlas {
             regular.sibling_face(true, false, self.lcd_filter, self.lcd_weights).map(Box::new)
         });
         let bold = sibling.get_mut()?.as_mut()?;
+        let cell = (self.cell_width, self.ascent, self.cell_height);
+        Self::wide_bold(bold, ch, style, phase, advance, cell, self.lcd_mode)
+    }
+
+    fn wide_bold(
+        bold: &mut FtFont, ch: char, style: FontStyle, phase: SubpixelPhase,
+        advance: f32, cell: (f32, f32, f32), mode: LcdMode,
+    ) -> Option<FtGlyph> {
         let mut glyph = if style == FontStyle::BoldItalic {
             bold.rasterize_italic_with_phase(ch, phase)?
         } else {
-            let cell = ('一'..='鿿').contains(&ch).then_some((self.cell_width, self.ascent, self.cell_height));
+            let cell = ('一'..='鿿').contains(&ch).then_some(cell);
             bold.rasterize_phased_in_cell(ch, phase, cell)?
         };
         if glyph.advance != advance {
@@ -1131,7 +1151,7 @@ impl LcdGlyphAtlas {
         }
         // Open counters in dense CJK bold faces once at cache insertion.
         // Keep the outline metrics, solid strokes and empty padding intact.
-        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, self.lcd_mode);
+        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, mode);
         Some(glyph)
     }
 
@@ -1514,6 +1534,37 @@ impl AtlasFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Mesa surfaceless EGL and Noto Sans Mono CJK JP regular and bold"]
+    fn primary_wide_bold_uses_the_matching_face() {
+        crate::gpu_bench::with_gl(|gl| {
+            let face = crate::font::fontconfig::FontFinder::new().unwrap()
+                .find_font("Noto Sans Mono CJK JP").unwrap();
+            let font = FtFont::load(crate::font::freetype::FaceSource::File(face), 16,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let mut sibling = font.sibling_face(true, false, LcdFilterMode::Default, None).unwrap();
+            let mut atlas = LcdGlyphAtlas::new(gl, font, 16, None, None,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+            for size in [16, 15, 18] {
+                atlas.resize(size as f32);
+                sibling.set_size(size).unwrap();
+                let cell = atlas.main_cell().unwrap();
+                for ch in ['警', '報', 'の', '。'] {
+                    for style in [FontStyle::Bold, FontStyle::BoldItalic] {
+                        for x in [0., 0.35, 0.7] {
+                            let expected = LcdGlyphAtlas::wide_bold(&mut sibling, ch, style,
+                                SubpixelPhase::from_frac(x), size as f32, cell, LcdMode::Grayscale).unwrap();
+                            atlas.ensure_glyph_styled(ch, style, x);
+                            let g = atlas.get_glyph_styled(ch, x, style).unwrap();
+                            assert_eq!(g.advance, size as f32);
+                            assert_eq!(atlas.gray_mask(g), expected.bitmap, "{size}px {ch} {style:?} {x}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn cjk_bold_keeps_solid_strokes_and_padding() {

@@ -1296,7 +1296,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
 }
 
 #[cfg(test)]
-fn with_gl(f: impl FnOnce(&glow::Context) + Send + 'static) {
+pub(crate) fn with_gl(f: impl FnOnce(&glow::Context) + Send + 'static) {
     static EGL: std::sync::OnceLock<egl::DynamicInstance<egl::EGL1_5>> = std::sync::OnceLock::new();
     let egl = EGL.get_or_init(|| unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required().unwrap() });
     std::thread::spawn(move || {
