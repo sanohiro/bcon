@@ -6,6 +6,7 @@ use freetype::{GlyphSlot, Vector};
 
 mod choice;
 mod stack;
+mod side;
 
 const PX: Pos = 64;
 
@@ -402,13 +403,21 @@ pub(super) unsafe fn align(
         let fit = if bold {
             stack::fit(points, ends, tags, em as Pos, bounds, true, &mut trial)?
         } else {
-            fit(points, ends, tags, em as Pos, bounds).or_else(|| {
+            let fit = fit(points, ends, tags, em as Pos, bounds).or_else(|| {
                 // Keep the tighter height limits of the compact 12–13 px path.
                 if em < 14 {
                     return None;
                 }
                 stack::fit(points, ends, tags, em as Pos, bounds, false, &mut trial)
-            })?
+            });
+            // With no vertical fit, preserve the regular curve path in
+            // the caller. Horizontal spacing alone needs no mask adjustment.
+            if fit.is_none() && (14..=18).contains(&em) {
+                if let Some(dx) = phase {
+                    side::separate(points, ends, tags, em as Pos, dx);
+                }
+            }
+            fit?
         };
         if let Some(dx) = phase {
             if points
