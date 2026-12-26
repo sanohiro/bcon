@@ -1325,10 +1325,15 @@ fn read(gl: &glow::Context) -> Vec<u8> {
 
 #[cfg(test)]
 fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
+    test_atlas_mode(gl, size, LcdMode::Grayscale)
+}
+
+#[cfg(test)]
+fn test_atlas_mode(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
     let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font("DejaVu Sans Mono").unwrap();
     let font = crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), size,
-        LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
-    LcdGlyphAtlas::new(gl, font, size, None, None, LcdMode::Grayscale, LcdFilterMode::Default,
+        mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    LcdGlyphAtlas::new(gl, font, size, None, None, mode, LcdFilterMode::Default,
         None, false, HintingMode::Light).unwrap()
 }
 
@@ -1548,12 +1553,12 @@ fn wide_fallback_symbols_fit_one_cell() {
 fn powerline_outline_instances() {
     with_gl(|gl| {
         for size in [12, 16, 20] {
-            let atlas = test_atlas(gl, size);
+            let mut atlas = test_atlas(gl, size);
             let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
             let (w, h) = (atlas.cell_width, atlas.cell_height);
             // Two rows of mirrored separators. Measure only the submitted
             // rows, including one background run per row.
-            let mut reference = None;
+
             for (label, rows) in [("first", 2), ("repeat", 2), ("edit", 1), ("full", 2)] {
                 text.begin();
                 for row in 0..rows {
@@ -1562,25 +1567,100 @@ fn powerline_outline_instances() {
                 let backgrounds = text.instance_count();
                 let mut counts = Vec::new();
                 for row in 0..rows {
-                    for right in [true, false] {
+                    for ch in ['\u{e0b1}', '\u{e0b3}'] {
                         let start = text.instance_count();
-                        crate::draw_powerline_triangle_outline(
-                            if right { 0. } else { w }, row as f32 * h, w, h,
-                            [1.; 4], [0.; 3], &atlas, &mut text, right,
-                        );
+                        let shape = crate::drawing::cell_mask::Shape::for_char(ch).unwrap();
+                        let x = if ch == '\u{e0b1}' { 0. } else { w };
+                        text.push_cell_mask(shape, [x, row as f32 * h, w, h], [1.; 4], [0.; 3], &mut atlas);
                         counts.push(text.instance_count() - start);
                     }
                 }
                 eprintln!("{w}x{h} {label} backgrounds={backgrounds} foreground={counts:?}");
                 assert_eq!(backgrounds, rows);
-                assert!(counts[0] > 0);
-                let expected = *reference.get_or_insert(counts[0]);
-                assert!(counts.iter().all(|&count| count == expected));
+                assert!(counts.iter().all(|&count| count == 1));
+                atlas.upload_if_dirty(gl);
                 text.flush(gl, &atlas, 256, 256);
             }
             text.destroy(gl);
             atlas.destroy(gl);
         }
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn powerline_mask_matches_cursor_and_atlas_fallback() {
+    with_gl(|gl| {
+        let fbo = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
+            let mut atlas = test_atlas_mode(gl, 16, mode);
+            let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, mode).unwrap();
+            // A generated mask should bypass all text-specific adjustments.
+            text.set_contrast(1.5);
+            text.set_stem_darkening(0.15);
+            text.set_gamma(1.75);
+            text.set_subpixel_bgr(true);
+            for size in [16, 12, 20, 16] {
+                atlas.resize(size as f32);
+                for ch in ['\u{e0b1}', '\u{e0b3}'] {
+                    let shape = crate::drawing::cell_mask::Shape::for_char(ch).unwrap();
+                    let mut term = crate::terminal::Terminal::new(4, 1).unwrap();
+                    term.process_output(ch.to_string().as_bytes());
+                    let (w, h) = (atlas.cell_width, atlas.cell_height);
+                    for (fg, bg, video) in [
+                        ([1.; 4], [0.; 3], false),
+                        ([0., 0., 0., 1.], [1.; 3], false),
+                        ([0.8, 0.3, 0.6, 0.7], [0.2, 0.6, 0.4], true),
+                    ] {
+                        let mut render = |atlas: &mut LcdGlyphAtlas, cursor: bool| {
+                            fbo.clear(gl, bg[0], bg[1], bg[2], 0.);
+                            text.begin();
+                            if cursor {
+                                crate::draw_block_text(&mut text, atlas, &term.grid, None, crate::BlockText {
+                                    row: 0, cursor: 0, x: 0., y: 0., width: w, baseline: atlas.ascent,
+                                    fg, bg, blink_visible: true,
+                                });
+                            } else {
+                                text.push_cell_mask(shape, [0., 0., w, h], fg, bg, atlas);
+                            }
+                            let n = text.instance_count();
+                            atlas.upload_if_dirty(gl);
+                            if video { text.flush_over_video(gl, atlas, 256, 256); }
+                            else { text.flush(gl, atlas, 256, 256); }
+                            (n, read(gl))
+                        };
+                        let (n, expected) = render(&mut atlas, false);
+                        assert_eq!(n, 1);
+                        let (n, cursor) = render(&mut atlas, true);
+                        assert_eq!(n, 1);
+                        assert!(cursor == expected);
+                        assert!(cursor.chunks_exact(4).any(|p| p[3] != 0));
+                        if video { assert!(cursor.chunks_exact(4).all(|p| matches!(p[3], 0 | 255))); }
+
+                        // Fill the atlas after a reset. A cold mask now requires
+                        // individual pixels and must recover after recycling.
+                        atlas.resize(24.);
+                        atlas.resize(size as f32);
+                        atlas.atlas_height = 64;
+                        for id in 1..2000 {
+                            atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: id });
+                            if atlas.is_full() { break; }
+                        }
+                        assert!(atlas.is_full());
+                        let (n, fallback) = render(&mut atlas, false);
+                        assert!(n > 1);
+                        let max_diff = expected.iter().zip(&fallback).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        assert!(max_diff <= 1, "{mode:?} {size} {ch} {fg:?} difference {max_diff}");
+                        atlas.atlas_height = crate::font::lcd_atlas::ATLAS_SIDE;
+                        assert!(atlas.recycle_if_full());
+                        assert!(render(&mut atlas, false).1 == expected);
+                    }
+                }
+            }
+            text.destroy(gl);
+            atlas.destroy(gl);
+        }
+        fbo.destroy(gl);
     });
 }
 
