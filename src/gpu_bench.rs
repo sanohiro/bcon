@@ -1474,20 +1474,48 @@ fn font_box_lines_join_between_cells() {
 fn narrow_emoji_average_their_texels() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     with_gl(|gl| {
-        // Stripes at the atlas resolution must blend to an even gray.
-        let data = (0..44 * 44).flat_map(|i| { let c = if i % 44 / 2 % 2 == 0 { 255 } else { 0 }; [c, c, c, 255] }).collect();
-        let mut emoji = EmojiAtlas::new(None);
-        let info = emoji.add_glyph(1, EmojiGlyph { width: 44, height: 44, data }, 22).unwrap();
-        emoji.upload_if_dirty(gl);
+        // Cover an exact 2x reduction, fractional one- and two-cell sizes
+        // and 5x reduction, where four taps miss the middle texel entirely.
         let mut r = crate::gpu::EmojiRenderer::new(gl).unwrap();
-        r.begin();
-        r.push_emoji(10., 10., 10., 10., info.uv_x, info.uv_y, info.uv_w, info.uv_h);
-        unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
-        r.flush(gl, &emoji, 256, 256);
-        let p = read(gl);
-        let row: Vec<u8> = (11..19).map(|x| p[(15 * 256 + x) * 4]).collect();
-        let (min, max) = (row.iter().min().unwrap(), row.iter().max().unwrap());
-        assert!(max - min < 60, "aliased: {row:?}");
+        for (side, width) in [(40, 20), (40, 10), (44, 10), (46, 10), (46, 20), (50, 10)] {
+            let mut emoji = EmojiAtlas::new(None);
+            let mut images = Vec::new();
+            for period in [2, 3, 4, 5] {
+                let data = (0..side * side).flat_map(|i| {
+                    let c = if i % side % period == period / 2 { 255 } else { 0 };
+                    [c, c, c, 255]
+                }).collect();
+                let glyph = EmojiGlyph { width: side, height: side, data };
+                images.push((period, emoji.add_glyph(period as u16, glyph, side / 2).unwrap()));
+            }
+            emoji.upload_if_dirty(gl);
+            for rotation in [0, 90] {
+                r.set_rotation(rotation);
+                r.begin();
+                for &(period, g) in &images {
+                    r.push_emoji(10., (period * 32) as f32, width as f32, width as f32, g.uv_x, g.uv_y, g.uv_w, g.uv_h);
+                }
+                unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
+                r.flush(gl, &emoji, 256, 256);
+                let pixels = read(gl);
+                let span = side as f32 / width as f32;
+                for &(period, _) in &images {
+                    for col in 0..width {
+                        let left = col as f32 * span;
+                        let white: f32 = (0..side).filter(|i| i % period == period / 2)
+                            .map(|i| ((i as f32 + 1.).min(left + span) - (i as f32).max(left)).max(0.)).sum();
+                        let expected = (crate::linear_to_srgb(white / span) * 255.).round() as u8;
+                        let (x, y) = (10 + col, period * 32 + 5);
+                        let (x, y) = if rotation == 0 { (x, y) } else { (255 - y, x) };
+                        let value = pixels[((y * 256 + x) * 4) as usize];
+                        assert!(value.abs_diff(expected) <= 2,
+                            "{side}→{width} period {period} col {col} rotation {rotation}: {value} vs {expected}");
+                    }
+                }
+            }
+            emoji.destroy(gl);
+        }
+        r.destroy(gl);
     });
 }
 
