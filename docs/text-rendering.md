@@ -1293,3 +1293,37 @@ the default white background and rose from 25 to 27 for white on pure
 black. At 14 px the captured ぼ was unchanged. Across 21,168 characters
 at 14–18 px in three horizontal phases, only kana masks changed. All
 dimensions, bearings, advances and empty pixels were preserved.
+
+### Keeping the weight at tight turns
+
+In e415584 the bottom of ひ and the tops of the arcs in つ and ら
+lost weight at a local maximum of coverage. A nearly horizontal or
+vertical section can have the same problem as a diagonal. Some faint
+corners on the outside of the turn also fell below the contrast cutoff.
+
+For small grayscale kana, restore partially covered corners with an
+inked diagonal and clear space outside. Compare adjacent cross sections
+after that and the original diagonal correction. If both neighbors
+have more visible edge coverage, lift the weak edge where it continues
+into a neighbor and share the correction with the stronger one. Raising
+only the stronger edge moved the center of the line too far. Use the
+same scratch space as the diagonal pass and leave zero samples blank.
+
+In the 16 px guest, sum green-channel differences from white in three
+consecutive columns at each turn. As above, coordinates start at zero.
+The foreground is #282c34.
+
+| Turn | Columns | Rows | Before | After |
+| --- | --- | --- | --- | --- |
+| ひ | 7–9 | 13–17 | 338, 300, 323 | 338, 322, 323 |
+| つ | 10–12 | 3–7 | 301, 263, 304 | 301, 296, 304 |
+| ら | 10–12 | 6–10 | 266, 241, 293 | 266, 268, 293 |
+
+The difference at reading size was small. The same dips were reduced
+on the reversed palette. Some corners looked heavier in white on pure
+black, particularly in へ. A stronger corner adjustment accentuated
+that effect. Across 21,168 characters at 14–18 px and three phases, the
+changes were confined to kana and preserved empty pixels and metrics.
+The median time to load and rasterize a 16 px kana on the ARM64 guest
+went from 9.56 to 10.08 microseconds over six runs per version. Only
+cache misses incur this cost.

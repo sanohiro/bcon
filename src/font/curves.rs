@@ -290,7 +290,7 @@ fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
 }
 
 fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
-    let src = pixels.to_vec();
+    let mut src = pixels.to_vec();
     let height = src.len() / width;
     for (i, &peak) in src.iter().enumerate() {
         if peak <= 224 {
@@ -332,6 +332,105 @@ fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
                         pixels[j].max(value)
                     };
                 }
+            }
+        }
+    }
+    if kana {
+        restore_corners(&src, pixels, width);
+        // Compare the edges after the diagonal corrections. Reuse the
+        // scratch mask so neither scan direction affects the result.
+        src.copy_from_slice(pixels);
+        even_turns(&src, pixels, width);
+    }
+}
+
+// A thin corner of a curve can disappear under the contrast cutoff.
+// Require a solid diagonal on the inside and three blank samples on
+// the outside. A bend can touch the edge of the mask, as in つ.
+fn restore_corners(src: &[u8], pixels: &mut [u8], width: usize) {
+    let height = src.len() / width;
+    for (i, &v) in src.iter().enumerate() {
+        if !(8..=36).contains(&v) {
+            continue;
+        }
+        let at = |dx: isize, dy: isize| {
+            let x = (i % width).wrapping_add_signed(dx);
+            let y = (i / width).wrapping_add_signed(dy);
+            if x < width && y < height {
+                src[y * width + x]
+            } else {
+                0
+            }
+        };
+        let dx = if at(1, 0) != 0 { 1 } else { -1 };
+        let dy = if at(0, 1) != 0 { 1 } else { -1 };
+        let (a, b) = (at(dx, 0), at(0, dy));
+        if a.min(b) < 72
+            || u16::from(a) + u16::from(b) < 288
+            || at(dx, dy) < 176
+            || at(-dx, 0) != 0
+            || at(0, -dy) != 0
+            || at(-dx, -dy) != 0
+            || at(dx, -dy).max(at(-dx, dy)) > 208
+        {
+            continue;
+        }
+        // Approximate the inverse of the default contrast ramp near
+        // its cutoff. Keep any stronger diagonal correction.
+        pixels[i] = pixels[i].max(23 + 2 * v / 5);
+    }
+}
+
+// A nearly horizontal or vertical arc can lose weight at its apex.
+// Compare the visible edges of three consecutive cross sections.
+fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
+    let height = src.len() / width;
+    let ink = |a: u8, b: u8| a.saturating_sub(24).saturating_add(b.saturating_sub(24));
+    for (i, &peak) in src.iter().enumerate() {
+        if peak <= 224 {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+            continue;
+        }
+        for (step, along, pos, limit) in [(width, 1, y, height), (1, width, x, width)] {
+            let edges = |j: usize| (src[j - step], src[j + step]);
+            let (l, r) = edges(i);
+            if l.min(r) >= 24 || !(25..96).contains(&l.max(r)) {
+                continue;
+            }
+            // Follow one continuous stroke. Stay out of gaps and joins.
+            let (a, b) = edges(i - along);
+            let (c, d) = edges(i + along);
+            if !(208..=peak).contains(&src[i - along])
+                || !(208..=peak).contains(&src[i + along])
+                || a.max(b).max(c).max(d) > 160
+                || (pos >= 2 && src[i - 2 * step] > l)
+                || (pos + 2 < limit && src[i + 2 * step] > r)
+            {
+                continue;
+            }
+            let lift = ink(a, b)
+                .min(ink(c, d))
+                .saturating_sub(ink(l, r))
+                .min(peak - 224)
+                .min(16);
+            if lift == 0 {
+                continue;
+            }
+            // Share the lift when a faint edge continues into a neighbor.
+            // Raising just the strong edge pushes the center off the arc.
+            let (weak, strong, neighbor) = if l < r {
+                (i - step, i + step, a.max(c))
+            } else {
+                (i + step, i - step, b.max(d))
+            };
+            if src[weak] != 0 && neighbor >= 24 {
+                pixels[weak] = pixels[weak].max(24 + src[weak].min(lift).min(10));
+                pixels[strong] = pixels[strong].max(src[strong] + lift / 2);
+            } else {
+                pixels[strong] = pixels[strong].max(src[strong] + lift);
             }
         }
     }
@@ -444,7 +543,9 @@ mod tests {
         assert_eq!(han, original);
         let mut kana = original;
         even_strokes(&mut kana, 3, true);
-        assert_eq!(kana, [0, 171, 200, 38, 250, 97, 175, 228, 9]);
+        // The middle row keeps its sum. The exposed lower right corner
+        // also regains a faint edge above the cutoff.
+        assert_eq!(kana, [0, 171, 200, 38, 250, 97, 175, 228, 26]);
         let transpose = |a: [u8; 9]| std::array::from_fn(|i| a[i % 3 * 3 + i / 3]);
         let mut turned: [u8; 9] = transpose(original);
         even_strokes(&mut turned, 3, true);
@@ -455,11 +556,15 @@ mod tests {
         reversed.reverse();
         assert_eq!(reversed, kana);
 
-        // Avoid moving coverage out of a neighbor or across a gap.
+        // Only the exposed corners change. The gap and its neighbor
+        // must retain their original coverage, without any transfer.
         let gap = [0, 171, 200, 0, 29, 250, 106, 160, 175, 228, 9, 0];
         let mut adjacent = gap;
         even_strokes(&mut adjacent, 4, true);
-        assert_eq!(adjacent, gap);
+        assert_eq!(
+            adjacent,
+            [0, 171, 200, 0, 34, 250, 106, 160, 175, 228, 26, 0]
+        );
     }
 
     #[test]
@@ -471,6 +576,60 @@ mod tests {
         assert_eq!(stroke_edges(0, 20, 255, true), (0, 20));
         assert_eq!(stroke_edges(0, 128, 255, true), (0, 128));
         assert_eq!(stroke_edges(23, 24, 225, true), (23, 24));
+    }
+
+    #[test]
+    fn restore_the_edge_of_a_turn_only_on_an_exposed_corner() {
+        // At the right edge of つ the faint sample touches the mask boundary.
+        let mut edge = [254, 88, 238, 14, 83, 0];
+        even_strokes(&mut edge, 2, true);
+        assert_eq!(edge, [254, 88, 238, 28, 83, 0]);
+        let mut reversed = [0, 83, 14, 238, 88, 254];
+        even_strokes(&mut reversed, 2, true);
+        reversed.reverse();
+        assert_eq!(reversed, edge);
+
+        let gap = [254, 88, 0, 238, 14, 165, 83, 0, 0];
+        let mut crowded = gap;
+        even_strokes(&mut crowded, 3, true);
+        assert_eq!(crowded, gap);
+    }
+
+    #[test]
+    fn even_the_apex_of_an_arc_without_extending_its_outline() {
+        // The top of つ. The two flanks are already reinforced by the
+        // diagonal pass when we compare them to the center column.
+        let arc = [
+            0, 22, 44, 34, 1, 234, 255, 255, 255, 233, 78, 30, 4, 20, 105,
+        ];
+        let mut kana = arc;
+        even_strokes(&mut kana, 5, true);
+        assert_eq!(&kana[1..4], &[41, 56, 51]);
+        assert_eq!(&kana[11..14], &[47, 32, 39]);
+        let mut han = arc;
+        even_strokes(&mut han, 5, false);
+        assert_eq!((han[2], han[12]), (48, 8));
+
+        // The upper edge of ら is empty. Only its lower edge may change.
+        let mut top = [0, 0, 0, 237, 252, 230, 51, 36, 74];
+        even_strokes(&mut top, 3, true);
+        assert_eq!(top, [0, 0, 0, 237, 252, 230, 51, 51, 74]);
+    }
+
+    #[test]
+    fn leave_gaps_and_even_sections_alone_at_a_turn() {
+        let base = [66, 255, 47, 10, 255, 76, 35, 255, 72];
+        let mut side = base;
+        even_turns(&base, &mut side, 3);
+        assert_eq!(side, [66, 255, 47, 31, 255, 79, 35, 255, 72]);
+        let gap = [0, 66, 255, 47, 128, 10, 255, 76, 0, 35, 255, 72];
+        let mut adjacent = gap;
+        even_turns(&gap, &mut adjacent, 4);
+        assert_eq!(adjacent, gap);
+        let flat = [10, 255, 76].repeat(3);
+        let mut straight = flat.clone();
+        even_turns(&flat, &mut straight, 3);
+        assert_eq!(straight, flat);
     }
 
     #[test]
