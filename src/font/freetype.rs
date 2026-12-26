@@ -1055,9 +1055,23 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
 #[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
 fn small_curves_follow_the_hinted_outline_at_native_size() {
     let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
-    let font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+    check_small_curves(FaceSource::File(face), "かの人永");
+}
+
+#[test]
+#[ignore = "requires BCON_FONT pointing to a Japanese TrueType face"]
+fn quadratic_curves_follow_the_hinted_outline_at_native_size() {
+    let path = std::env::var_os("BCON_FONT").unwrap();
+    let data = super::fontconfig::FontData { bytes: std::fs::read(path).unwrap().into(), index: 0 };
+    // The loops in す and ぱ have implicit starting points in Droid Sans Fallback.
+    check_small_curves(FaceSource::Memory(data), "すぱヴのつ永");
+}
+
+#[cfg(test)]
+fn check_small_curves(source: FaceSource, sample: &str) {
+    let font = FtFont::load(source, 16, LcdMode::Grayscale,
         LcdFilterMode::Default, None, HintingMode::Light).unwrap();
-    for ch in ['か', 'の', '人', '永'] {
+    for ch in sample.chars() {
         let native = font.rasterize(ch).unwrap();
         let refined = font.rasterize_in_cell(ch, Some((10., 15., 20.)), SubpixelPhase::Phase0).unwrap();
         assert!(refined.curve_tone && !native.curve_tone);
