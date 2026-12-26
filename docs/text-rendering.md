@@ -935,6 +935,31 @@ Compare the sample lines above at 12, 14, 16 and 20 px with
 `font.render_mode` omitted. Check that regular text, including the faint
 horizontal strokes in 警, matches the original grayscale rendering.
 
+## Small grayscale text in the renderer
+
+These adjustments run automatically at 14–18 px with light hinting.
+Other sizes, LCD modes and hinting settings keep their existing rendering.
+No adjustment changes the cell dimensions or the text advance.
+
+- For regular text from the configured CJK fallback, fit groups of crowded
+  horizontal strokes before rasterization. Preserve openings in compressed
+  rows. When an extra row would protrude below the original bottom, use
+  space above the glyph if available. Keep balanced growth at both ends.
+- For unfitted Han and kana with cubic curves in that same path, subdivide
+  the hinted outline and balance partial coverage along diagonals, close
+  verticals and tight turns. Leave unsupported outlines to FreeType.
+  Reposition detached voicing marks only on full-em kana with a matching
+  pair of short strokes or nested ring contours and room above the base.
+  Joined marks keep their original positions.
+- For those cubic masks and for narrow glyphs up to three quarters of an
+  em, adjust the contrast of dark ink against lighter backgrounds. This
+  also covers styled Latin text. Fitted full-em Han and generated box or
+  braille cells keep the original contrast curve.
+
+The sections below record individual trials in order. Measurements use
+Noto Sans CJK JP and DejaVu Sans Mono. The checks use outline geometry
+and metrics, so results can differ with other fonts.
+
 ## Dense Han strokes at 16 px (2026-12-26)
 
 The baseline was 1a719ec. In the regular Noto Sans CJK JP outline of 警,

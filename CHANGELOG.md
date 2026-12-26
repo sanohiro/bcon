@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- At 14–18 px with light hinting and grayscale rendering, closely spaced strokes in kanji stay clearer and kana curves look more even in the regular CJK fallback font. The cell size stays the same.
+- At those sizes and settings, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
 - When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.

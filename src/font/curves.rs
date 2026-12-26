@@ -2,6 +2,37 @@
 use super::freetype::FtGlyph;
 use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
 
+// The curve iterator expects an explicit start point and takes two
+// controls at a time. A final cubic can end at the implicit start.
+fn cubic_contours(tags: &[std::ffi::c_char], ends: &[i16]) -> bool {
+    let mut first = 0;
+    let mut has_cubic = false;
+    for &end in ends {
+        let Some([start, rest @ ..]) = tags.get(first..=end as usize) else {
+            return false;
+        };
+        if start & 3 != 1 {
+            return false;
+        }
+        let mut controls = 0;
+        for tag in rest {
+            match tag & 3 {
+                1 if controls != 1 => controls = 0,
+                2 if controls < 2 => {
+                    controls += 1;
+                    has_cubic = true;
+                }
+                _ => return false,
+            }
+        }
+        if controls == 1 {
+            return false;
+        }
+        first = end as usize + 1;
+    }
+    has_cubic && first == tags.len()
+}
+
 /// Flatten in bitmap-local 26.6 coordinates. Wang's formula for a cubic
 /// with a tolerance of one coordinate unit (1/64 px) before rounding.
 /// See https://github.com/google/skia/blob/main/src/gpu/tessellate/WangsFormula.h
@@ -94,7 +125,12 @@ fn lift_marks(
         // A concentric pair must move as a unit to preserve its opening.
         let cx = r - width / 2;
         let cy = t - height / 2;
-        if room < 64 || (x - w / 2 - cx).abs() > 2 || (y - h / 2 - cy).abs() > 2 {
+        if room < 64
+            || width <= w
+            || height <= h
+            || (x - w / 2 - cx).abs() > 2
+            || (y - h / 2 - cy).abs() > 2
+        {
             return None;
         }
         // Leave a ring with at least a pixel of clearance alone.
@@ -109,7 +145,14 @@ fn lift_marks(
         }
         (64, 0, 64)
     } else {
-        if room < 32 || !(64..=3 * 64).contains(&(r - x)) || !(1..=64).contains(&(t - y)) {
+        // The base kana can also have a contour with the same tags.
+        // Require a pair of strokes of equal size within a quarter pixel.
+        if room < 32
+            || w.abs_diff(width) > 16
+            || h.abs_diff(height) > 16
+            || !(64..=3 * 64).contains(&(r - x))
+            || !(1..=64).contains(&(t - y))
+        {
             return None;
         }
         let dx = (right * 64 - r).min(32);
@@ -133,24 +176,14 @@ fn lift_marks(
 }
 
 /// Leave the hinted slot intact so FreeType can handle any unsupported outline.
-pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGlyph> {
+pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) -> Option<FtGlyph> {
     let outline = slot.outline()?;
     let raw = &slot.raw().outline;
     if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
         return None;
     }
-    // The iterator uses the first point of each contour as its origin.
-    // Leave quadratic outlines with implicit on-curve points to FreeType.
-    let tags = outline.tags();
-    if !tags.iter().any(|tag| tag & 3 == 2) || tags.iter().any(|tag| tag & 3 == 0) {
+    if !cubic_contours(outline.tags(), outline.contours()) {
         return None;
-    }
-    let mut first = 0;
-    for &end in outline.contours() {
-        if end < first || end >= raw.n_points || tags[first as usize] & 1 == 0 {
-            return None;
-        }
-        first = end + 1;
     }
 
     // Match FreeType's whole-pixel control box, including negative bearings.
@@ -191,7 +224,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGly
         ends.push(i16::try_from(points.len().checked_sub(1)?).ok()?);
     }
     let kana = matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ');
-    if kana {
+    if kana && full_em {
         let ceiling = (top + 1).min(i64::from(ascent)).min(32);
         if let Some(raised) = lift_marks(ch, &outline, &mut points, &ends, right, highest, ceiling)
         {
@@ -490,6 +523,26 @@ fn separate_verticals(pixels: &mut [u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_complete_cubic_segments_within_each_contour() {
+        assert!(cubic_contours(&[1, 1, 1, 2, 2], &[1, 4]));
+        assert!(cubic_contours(&[5, 2, 2, 1, 1], &[4]));
+        for tags in [
+            &[1, 2, 1][..],
+            &[1, 2, 2, 2],
+            &[1, 2],
+            &[2, 2, 1],
+            &[1, 2, 2, 3],
+            &[1, 0, 1],
+            &[1, 1],
+        ] {
+            assert!(!cubic_contours(tags, &[tags.len() as i16 - 1]));
+        }
+        for ends in [&[1, 3][..], &[2], &[4], &[-1, 3], &[2, 2, 3]] {
+            assert!(!cubic_contours(&[1, 2, 2, 1], ends));
+        }
+    }
 
     #[test]
     fn cubic_matches_a_symmetric_arch_and_preserves_its_endpoint() {

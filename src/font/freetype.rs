@@ -447,10 +447,10 @@ impl FtFont {
         let glyph = self.face.glyph();
         let mut han_fit = None;
         if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale()) {
+            let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
             if ('一'..='鿿').contains(&ch) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
-                let room = 2. * width >= self.size_px as f32 + 4.
-                    && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
+                let room = full_em && 2. * width >= self.size_px as f32 + 4.;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
                 han_fit = unsafe {
                     super::han::align(glyph, self.size_px, ascent as i32, height as i32,
@@ -459,7 +459,7 @@ impl FtFont {
             }
             // Keep the mask and gap adjustments for crowded horizontal strokes together.
             if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
-                if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32) {
+                if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32, full_em) {
                     return Some(data);
                 }
             }
@@ -1004,6 +1004,10 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
             // With no headroom we should get the same cubic mask without the lift.
             let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 10., 20.))).unwrap();
             let g = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 20.))).unwrap();
+            // Proportional kana must keep their own mark placement even with headroom.
+            let proportional = super::curves::rasterize(font.face.glyph(), ch, 15, false).unwrap();
+            assert_eq!(proportional.bitmap, tight.bitmap);
+            assert_eq!(proportional.bearing_y, tight.bearing_y);
             assert_eq!((g.width, g.bearing_x, g.advance), (tight.width, tight.bearing_x, tight.advance));
             if matches!(ch, 'か' | 'ぐ' | 'で' | 'ぼ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ダ') {
                 assert_eq!(g.bearing_y, tight.bearing_y);
