@@ -500,9 +500,9 @@ fn ligature_boundaries_match_individual_glyph_pixels() {
             grid.put_char(ch);
             styled.put_char(ch);
             styled.set_fg(Color::Indexed(1));
-            let mut single = Grid::new(1, 1);
+            let mut single = Grid::new(2, 1);
             single.put_char(ch);
-            expected.extend(pixels(shaper.shape_line(&single, 0)));
+            expected.extend(pixels(&shaper.shape_line(&single, 0)[..1]));
         }
         let source = grid.display_row(0, 0).unwrap();
         let normal = pixels(shaper.shape_line(&grid, 0));

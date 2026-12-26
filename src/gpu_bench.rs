@@ -331,6 +331,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                                     8,
                                     740,
                                     step as i32 * 20,
+                                    black,
                                 );
                             }
                             let start_row = (37 - step + offset) % 37;
@@ -1073,6 +1074,31 @@ fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL"]
+fn scroll_copy_clears_old_margins() {
+    with_gl(|gl| {
+        let frame = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let spare = frame.spare(gl).unwrap();
+        frame.clear(gl, 0., 1., 0., 1.);
+        // Ink of an older frame, for example with another font size.
+        spare.clear(gl, 1., 1., 1., 1.);
+        spare.copy_rows_up(gl, &frame, 8, 200, 20, (0., 0., 1.));
+        let pixels = read(gl);
+        for (y, row) in pixels.chunks_exact(1024).enumerate() {
+            let want = match y {
+                8..188 => [0, 255, 0, 255],
+                // The caller draws the exposed rows.
+                188..208 => [255; 4],
+                _ => [0, 0, 255, 255],
+            };
+            assert!(row.chunks_exact(4).all(|p| p == want), "row {y}: {:?}", &row[..4]);
+        }
+        frame.destroy(gl);
+        spare.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
 fn emoji_edges_do_not_darken() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     with_gl(|gl| {
@@ -1197,6 +1223,43 @@ fn narrow_emoji_average_their_texels() {
         let row: Vec<u8> = (11..19).map(|x| p[(15 * 256 + x) * 4]).collect();
         let (min, max) = (row.iter().min().unwrap(), row.iter().max().unwrap());
         assert!(max - min < 60, "aliased: {row:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans, DejaVu Serif and DejaVu Sans Mono"]
+fn every_style_of_a_character_uses_one_fallback_font() {
+    use crate::font::lcd_atlas::FontStyle;
+    with_gl(|gl| {
+        let load = |family| {
+            let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font(family).unwrap();
+            crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), 20,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap()
+        };
+        // Both fallbacks have the first character. Only the order in which
+        // text needed them differs.
+        let glyphs = |fonts: &[&'static str], early: bool| {
+            let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), 20, None, None,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+            for (i, font) in fonts.iter().enumerate() {
+                let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font(font).unwrap();
+                atlas.add_fallback(std::rc::Rc::new(face), load(font));
+                if i == 0 && early { atlas.ensure_glyph('Ҵ'); }
+            }
+            atlas.ensure_glyph('Ҵ');
+            atlas.ensure_glyph_phased('Ҵ', 0.5);
+            atlas.ensure_glyph_styled('Ҵ', FontStyle::Bold, 0.);
+            [atlas.get_glyph('Ҵ'), atlas.get_glyph_phased('Ҵ', 0.5), atlas.get_glyph_styled('Ҵ', 0., FontStyle::Bold)]
+                .map(|g| { let g = g.unwrap(); (g.width, g.height, g.bearing_x, g.bearing_y, g.advance) })
+        };
+        let (sans, serif) = (glyphs(&["DejaVu Sans"], false), glyphs(&["DejaVu Serif"], false));
+        for i in 0..3 { assert_ne!(sans[i], serif[i]); }
+        assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], true), sans);
+        assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], false), serif);
+        // Evict the original face while its regular glyph stays in the atlas.
+        let mut faces = ["DejaVu Serif"; 33];
+        faces[0] = "DejaVu Sans";
+        assert_eq!(glyphs(&faces, true), sans);
     });
 }
 

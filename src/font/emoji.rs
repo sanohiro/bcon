@@ -590,24 +590,65 @@ pub struct EmojiLoader {
     fontdue_font: Option<fontdue::Font>,
 }
 
+/// Rasterize at twice the logical size.
+const EMOJI_RENDER_SCALE: u32 = 2;
+
+/// Where the em box of a vector glyph lies in its square slot.
+struct EmSlot {
+    side: u32,
+    /// Font size in pixels per em
+    size: f32,
+    /// Glyph origin
+    x: i32,
+    baseline: i32,
+}
+
+impl EmSlot {
+    /// Move an image from its offset to the glyph origin into the slot. Only
+    /// ink outside the em box enlarges the square, which then scales down.
+    fn place(&self, glyph: EmojiGlyph, left: i32, top: i32) -> Option<EmojiGlyph> {
+        let row_bytes = glyph.width as usize * 4;
+        if row_bytes == 0 { return None; }
+        let mut ink: Option<(std::ops::Range<u32>, std::ops::Range<u32>)> = None;
+        for (y, row) in (0..).zip(glyph.data.chunks_exact(row_bytes)) {
+            let visible = |p: &[u8]| p[3] != 0;
+            let Some(first) = row.chunks_exact(4).position(visible) else { continue };
+            let (first, last) = (first as u32, row.chunks_exact(4).rposition(visible)? as u32);
+            let (cols, rows) = ink.get_or_insert((first..last + 1, y..y + 1));
+            *cols = cols.start.min(first)..cols.end.max(last + 1);
+            rows.end = y + 1;
+        }
+        let (cols, rows) = ink?;
+        let x = self.x.checked_add(left)?.checked_add_unsigned(cols.start)?;
+        let y = self.baseline.checked_add(top)?.checked_add_unsigned(rows.start)?;
+        let side = i32::try_from(self.side).ok()?;
+        let outside = |at: i32, len: usize| {
+            Some(at.checked_neg()?.max(at.checked_add(len as i32)?.checked_sub(side)?))
+        };
+        let margin = outside(x, cols.len())?.max(outside(y, rows.len())?).max(0);
+        if margin > 4096 { return None; }
+        let (x, y) = ((x + margin) as usize, (y + margin) as usize);
+        let side = (side + 2 * margin) as usize;
+        let mut data = vec![0; side * side * 4];
+        let source = cols.start as usize * 4..cols.end as usize * 4;
+        for (row, target) in rows.zip(data.chunks_exact_mut(side * 4).skip(y)) {
+            let pixels = &glyph.data[row as usize * row_bytes..][source.clone()];
+            target[x * 4..][..pixels.len()].copy_from_slice(pixels);
+        }
+        Some(EmojiGlyph { width: side as u32, height: side as u32, data })
+    }
+}
+
 fn font_data(mut file: &File, path: &Path) -> std::io::Result<Mmap> {
     use std::io::{Error, ErrorKind, Read};
-    use std::os::unix::fs::MetadataExt;
 
     let meta = file.metadata()?;
     if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "expected a font file")); }
-    use std::os::fd::AsRawFd;
-    if path.starts_with("/usr/share/fonts") && meta.uid() == 0 && meta.mode() & 0o022 == 0
-        && std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .is_ok_and(|actual| actual.starts_with("/usr/share/fonts"))
-    {
-        // SAFETY: package-managed fonts are replaced atomically and users
-        // cannot modify the mapped inode.
+    if super::can_map(file, path) {
+        // SAFETY: nobody can truncate or modify the mapped inode.
         return unsafe { Mmap::map(file) };
     }
 
-    // A user font can be overwritten in place. Keep a stable snapshot so
-    // truncating it cannot cause SIGBUS during a later glyph lookup.
     let len = usize::try_from(meta.len())
         .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
     let mut data = memmap2::MmapMut::map_anon(len)?;
@@ -1085,13 +1126,16 @@ impl EmojiLoader {
     }
 
     /// Rasterize COLR glyph (composite multiple layers)
-    fn render_colr_glyph(&self, glyph_id: u16, size: f32) -> Option<EmojiGlyph> {
+    fn render_colr_glyph(&self, glyph_id: u16, side: u32) -> Option<EmojiGlyph> {
         let range = self.colr_layers.get(&glyph_id)?.clone();
         let font = self.fontdue_font.as_ref()?;
         let layers = self.data.get(range)?.chunks_exact(4).map(|record| ColrLayer {
             glyph_id: read_u16(record, 0),
             palette_index: read_u16(record, 2),
         });
+
+        let slot = self.em_slot(glyph_id, side)?;
+        let size = slot.size;
 
         // Calculate bounding box for all layers
         let mut min_x = i32::MAX;
@@ -1185,10 +1229,22 @@ impl EmojiLoader {
             }
         }
 
-        Some(EmojiGlyph {
-            width,
-            height,
-            data: rgba,
+        slot.place(EmojiGlyph { width, height, data: rgba }, min_x, min_y)
+    }
+
+    /// Fit the em box of a vector glyph into a square of `side` pixels, like
+    /// the bitmap strikes, whose images cover the em box.
+    fn em_slot(&self, glyph_id: u16, side: u32) -> Option<EmSlot> {
+        let face = rustybuzz::ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        let advance = f32::from(face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(glyph_id))?);
+        let (ascender, descender) = (f32::from(face.ascender()), f32::from(face.descender()));
+        let scale = side as f32 / advance.max(ascender - descender);
+        if !scale.is_finite() || scale <= 0. { return None; }
+        Some(EmSlot {
+            side,
+            size: f32::from(face.units_per_em()) * scale,
+            x: ((side as f32 - advance * scale) / 2.).round() as i32,
+            baseline: ((side as f32 + (ascender + descender) * scale) / 2.).round() as i32,
         })
     }
 
@@ -1205,22 +1261,23 @@ impl EmojiLoader {
     }
 
     // Share the original bytes with rustybuzz and render only on atlas misses.
-    fn render_colrv1(&self, id: u16, size: f32) -> Option<EmojiGlyph> {
+    fn render_colrv1(&self, id: u16, side: u32) -> Option<EmojiGlyph> {
+        let slot = self.em_slot(id, side)?;
         let face = sigilbuzz::Face::parse_bytes(&self.data, self.face_index).ok()?;
-        let pix = sigilbuzz_render::Rasterizer::new()
-            .rasterize_colrv1_glyph(&face, id, 0, size, &[])
+        let (pix, at) = sigilbuzz_render::Rasterizer::new()
+            .rasterize_colrv1_glyph_placed(&face, id, 0, slot.size, &[])
             .ok()?;
-        Some(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data })
+        slot.place(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data }, at.left, at.top)
     }
 
-    /// Dynamically render and get COLR glyph
-    pub fn get_colr_glyph(&self, glyph_id: u16, size: f32) -> Option<EmojiGlyph> {
+    /// Dynamically render a COLR glyph for a square of `side` pixels
+    pub fn get_colr_glyph(&self, glyph_id: u16, side: u32) -> Option<EmojiGlyph> {
         if self.has_colrv1 {
-            if let Some(glyph) = self.render_colrv1(glyph_id, size) {
+            if let Some(glyph) = self.render_colrv1(glyph_id, side) {
                 return Some(glyph);
             }
         }
-        self.render_colr_glyph(glyph_id, size)
+        self.render_colr_glyph(glyph_id, side)
     }
 
     /// Shape grapheme and get glyph ID (flag/ZWJ support)
@@ -1424,7 +1481,7 @@ impl EmojiAtlas {
         if let Some(info) = self.glyphs.get(&id) { return Some(*info); }
         if self.full { return None; }
         let loader = self.loader.as_ref()?;
-        let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height as f32 * 2.0))?;
+        let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height * EMOJI_RENDER_SCALE))?;
         self.add_glyph(id, glyph, cell_height)
     }
 
@@ -1437,8 +1494,6 @@ impl EmojiAtlas {
     ) -> Option<EmojiGlyphInfo> {
         use image::{ImageBuffer, Rgba};
 
-        // 2x supersampling: rasterize at 2x logical size
-        const EMOJI_RENDER_SCALE: u32 = 2;
         let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
         if side == 0 || side > self.width.min(self.height)
             || glyph.width == 0 || glyph.height == 0 {
@@ -1701,18 +1756,46 @@ mod tests {
     }
 
     #[test]
+    fn vector_glyphs_keep_their_place_in_the_em_box() {
+        let slot = EmSlot { side: 8, size: 8., x: 1, baseline: 7 };
+        // A 2x1 ink area inside a 4x3 image with transparent edges.
+        let mut data = vec![0; 4 * 3 * 4];
+        data[(4 + 1) * 4..(4 + 3) * 4].fill(255);
+        let glyph = |data: &Vec<u8>| EmojiGlyph { width: 4, height: 3, data: data.clone() };
+        let ink = |g: &EmojiGlyph| g.data.chunks_exact(4).enumerate()
+            .filter(|(_, p)| p[3] != 0)
+            .map(|(i, _)| (i as u32 % g.width, i as u32 / g.width)).collect::<Vec<_>>();
+        let placed = slot.place(glyph(&data), 1, -4).unwrap();
+        assert_eq!((placed.width, placed.height), (8, 8));
+        assert_eq!(ink(&placed), [(3, 4), (4, 4)]);
+        // Only visible pixels enlarge the square, by the same amount on every side.
+        let placed = slot.place(glyph(&data), 5, -4).unwrap();
+        assert_eq!((placed.width, placed.height), (10, 10));
+        assert_eq!(ink(&placed), [(8, 5), (9, 5)]);
+        data.fill(0);
+        assert!(slot.place(glyph(&data), 1, -4).is_none());
+    }
+
+    #[test]
     #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
     fn colrv1_emoji_and_sequences() {
         let loader = EmojiLoader::load(std::env::var("BCON_COLRV1_FONT").unwrap(), 0, 20).unwrap();
         assert!(loader.has_colrv1);
         for emoji in ["😀", "🇯🇵", "❤️", "👩‍💻"] {
             let id = loader.shape_grapheme(emoji).unwrap();
-            let glyph = loader.get_colr_glyph(id, 40.0).unwrap();
+            let glyph = loader.get_colr_glyph(id, 40).unwrap();
             let color_pixels = glyph.data.chunks_exact(4)
                 .filter(|p| p[3] > 128 && p[0].abs_diff(p[2]) > 60)
                 .count();
             assert!(color_pixels > 30, "{emoji}");
         }
+        let ink = |ch: char| {
+            let glyph = loader.get_colr_glyph(loader.codepoint_to_glyph_id(ch as u32).unwrap(), 40).unwrap();
+            assert_eq!((glyph.width, glyph.height), (40, 40));
+            glyph.data.chunks_exact(4).filter(|p| p[3] > 128).count()
+        };
+        // Small and large diamonds and squares differ only in size.
+        assert!(ink('🔸') * 4 < ink('🔶') && ink('◾') * 3 < ink('⬛') * 2);
 
         let mut atlas = EmojiAtlas::new(None);
         atlas.loader = Some(loader);

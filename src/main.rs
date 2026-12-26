@@ -106,11 +106,21 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
 }
 
 fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
-    wait_for_activity_or_exit(fds, deadline, |_| false);
+    wait_unless_live(fds, deadline, |_| false);
+}
+
+/// Wait for any descriptor, including the PTYs from `poll_terminals`. A
+/// finished pane ends the wait so it can be reaped.
+fn wait_for_terminals(fds: &mut [libc::pollfd], deadline: Instant, tabs: &pane::tab::TabManager) {
+    wait_unless_live(fds, deadline, |fd| {
+        tabs.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
+            (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
+        })
+    });
 }
 
 /// Only suppress repeated hangups from a PTY whose child is still running.
-fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
+fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -140,6 +150,31 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, live_p
             p.fd = -1;
         }
     }
+}
+
+#[test]
+fn hangup_ends_the_wait_only_after_the_child_exits() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // Put a master without a slave behind the pane, as if its running child
+    // had closed the terminal. Keep the original so the child gets no SIGHUP.
+    let term = terminal::Terminal::new(20, 5).unwrap();
+    let fd = term.pty_fd();
+    let hung = nix::pty::openpty(None, None).unwrap();
+    drop(hung.slave);
+    // SAFETY: `fd` stays open and owned by the pane. The copy is owned here.
+    let _original = unsafe {
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+        assert!(copy >= 0 && libc::dup2(hung.master.as_raw_fd(), fd) == fd);
+        std::os::fd::OwnedFd::from_raw_fd(copy)
+    };
+    let tabs = pane::tab::TabManager::new(term, pane::PaneRect { x: 0., y: 0., width: 160., height: 80. });
+    let wait = Duration::from_millis(60);
+    let start = Instant::now();
+    wait_for_terminals(&mut [read_pollfd(fd)], start + wait, &tabs);
+    assert!(start.elapsed() >= wait);
+    let start = Instant::now();
+    wait_for_activity(&mut [read_pollfd(fd)], start + Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 // A broken login child can keep exiting while the renderer stays healthy.
@@ -1709,7 +1744,9 @@ fn forced_local_bit(button: input::MouseButton) -> u8 {
 }
 
 /// Update text selection range for a configured selection keybind.
-fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) {
+/// Returns whether the highlight changed.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) -> bool {
+    let previous = term.selection;
     let cols = term.grid.cols();
     let rows = term.grid.rows();
     let cur_row = term.grid.cursor_row.saturating_add(term.scroll_offset).min(rows - 1);
@@ -1753,6 +1790,10 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
             sel.end_col = cols.saturating_sub(1);
         }
     }
+    // At the edge of the view the selection may continue off screen.
+    let moved = term.selection != previous;
+    if moved { term.selection_end_moved(); }
+    moved
 }
 
 /// Truncate a string to fit within `max_cols` display columns.
@@ -1792,6 +1833,25 @@ fn selection_and_titles_use_visible_columns() {
     handle_selection_key(&mut term, SelectionMove::End);
     let sel = term.selection.unwrap();
     assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
+}
+
+#[test]
+fn selection_keys_keep_text_outside_the_view() {
+    let mut term = terminal::Terminal::with_scrollback(5, 2, 10, "xterm").unwrap();
+    for line in ["one", "two", "three", "four"] {
+        for ch in line.chars() { term.grid.put_char(ch); }
+        if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }
+    }
+    term.scroll_back(1);
+    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4 });
+    term.scroll_back(1);
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    // The highlight already reaches the last visible cell.
+    assert!(!handle_selection_key(&mut term, SelectionMove::End));
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    assert!(handle_selection_key(&mut term, SelectionMove::Up));
+    // The end is now the last cell of the first row, before the anchor.
+    assert_eq!(term.get_selection_text(), "\nt");
 }
 
 /// Consecutive successful swaps with the same scene and edit band.
@@ -2952,7 +3012,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // pipeline is otherwise compiled at the first partial repaint.
     let mut compiler_release = Some(Instant::now() + Duration::from_secs(2));
     let mut blitter = None;
-    let mut spare_margins_valid = false;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     #[derive(Clone, Copy)]
     struct RowPaint {
@@ -3431,7 +3490,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if !egl_context.context_lost() { buffer.destroy(gl); }
                 }
                 spare_expiry = None;
-                spare_margins_valid = false;
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
                 confirmed_outputs.clear();
@@ -3562,7 +3620,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     until = now;
                 }
             }
-            wait_for_activity(&mut idle_fds, until);
+            wait_for_terminals(&mut idle_fds, until, &tab_mgr);
             if drm::shutdown_requested() {
                 info!("Shutdown signal received while display unavailable, exiting...");
                 break;
@@ -3601,7 +3659,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             compiler_release = Some(Instant::now() + Duration::from_secs(2));
             spare_fbo = None;
             spare_expiry = None;
-            spare_margins_valid = false;
             blit_history = Default::default();
             previous_layout.clear();
             previous_background = None;
@@ -3727,7 +3784,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 configure_text(&mut text_renderer, &new_cfg);
                 config_bg = new_cfg.appearance.background_rgb();
                 previous_background = None;
-                spare_margins_valid = false;
                 cfg = new_cfg;
                 ime_enabled = cfg.terminal.ime;
 
@@ -4008,7 +4064,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if let Some(buffer) = spare_fbo.take() { buffer.destroy(gl); }
                     reuse_scroll = u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
                     spare_expiry = None;
-                    spare_margins_valid = false;
                     blit_history = Default::default();
                     previous_layout.clear();
                     previous_background = None;
@@ -4240,8 +4295,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             let pane_ime = ime_states.get(&ime_target).and_then(|state| {
-                state.client.as_ref().filter(|client| !client.disconnected()
-                    && (!is_root || state.uid.is_some()))
+                // A disconnected client rejects the key. It then waits until
+                // the keys returned by the input method have been applied.
+                state.client.as_ref().filter(|_| !is_root || state.uid.is_some())
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
             let local_composition = pane_ime.is_none();
@@ -5166,9 +5222,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     };
 
                     if let Some(movement) = selection_move {
-                        let previous = term.selection;
-                        handle_selection_key(term, movement);
-                        needs_redraw |= term.selection != previous;
+                        needs_redraw |= handle_selection_key(term, movement);
                         continue;
                     }
 
@@ -6092,7 +6146,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     buffer.destroy(gl);
                     info!("Released idle scroll framebuffer");
                 }
-                spare_margins_valid = false;
                 spare_expiry = None;
             }
             if !needs_redraw && !display_paused && restore.master && scanout.deadline().is_none()
@@ -6169,11 +6222,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if ime_timer || screenshot_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
-            wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
-                tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
-                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
-                })
-            });
+            wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);
             continue;
         }
         // A full PTY can stall the writer while the driver is busy. Drain
@@ -6425,9 +6474,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.scroll_offset == 0 && !term.is_synchronized_update()
             && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
             && term.grid.image_placements.is_empty();
-        // After the first copy each buffer has the same untouched margins.
-        // Reset on any change that could place other content there.
-        if full_clear || !track_scroll { spare_margins_valid = false; }
         let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
         if shift > 0 {
             let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
@@ -6442,12 +6488,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             if let Some(dst) = &mut spare_fbo {
-                if !spare_margins_valid {
-                    dst.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
-                    spare_margins_valid = true;
-                }
                 dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
-                                 shift as i32 * cell_h as i32);
+                                 shift as i32 * cell_h as i32, canvas_bg);
                 std::mem::swap(dst, cached);
                 term.grid.scroll_copied(shift);
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
@@ -6555,9 +6597,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // LCD filtering and italic bearings can extend past the first
             // and last columns. Erase those fringes with the affected rows.
             // A split pane must never clear its neighbour's pixels.
+            // Accents and descenders do the same above and below the grid.
+            let (mut above, mut below) = (0.0, 0.0);
             if !multi_pane {
-                rect.x = 0.0;
-                rect.width = screen_w as f32;
+                above = rect.y;
+                below = screen_h as f32 - rect.y - grid.rows() as f32 * cell_h;
+                rect = pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32);
             }
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
@@ -6565,7 +6610,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let first = rows.next()?;
                     let mut end = first + 1;
                     while rows.next_if_eq(&end).is_some() { end += 1; }
-                    Some((rect.x, rect.y + first as f32 * cell_h, rect.width, (end - first) as f32 * cell_h))
+                    let mut top = pane.rect.y + first as f32 * cell_h;
+                    let mut height = (end - first) as f32 * cell_h;
+                    if first == 0 { top -= above; height += above; }
+                    if end == grid.rows() { height += below; }
+                    Some((rect.x, top, rect.width, height))
                 });
                 fbo.clear_regions(gl, bands, display_config.rotation, bg_color);
             } else {
@@ -7946,11 +7995,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let r = pane.rect;
         let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
         let clip = (r.x, r.y, r.width, h);
+        // The narrowest grid can be wider than its pane.
+        let clipped = shift > 0.0 || r.width < terminal::grid::MIN_COLUMNS as f32 * cell_w;
         let clip_view = || {
             gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
                 display_config.width, display_config.height);
         };
-        if shift > 0.0 { clip_view(); }
+        if clipped { clip_view(); }
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
         // to avoid cursor trails in cached content
@@ -7984,7 +8035,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Smooth scrolling and edit reuse already have an active scissor.
         let flush_images = |renderer: &mut gpu::ImageRenderer| {
             if !renderer.retain_visible(clip) { return; }
-            let set_clip = !reuse_edit && shift == 0.0;
+            let set_clip = !reuse_edit && !clipped;
             if set_clip { clip_view(); }
             renderer.flush(gl, screen_w, screen_h, &term.images);
             if set_clip { unsafe { gl.disable(glow::SCISSOR_TEST); } }
@@ -8023,7 +8074,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             queue_placement(&mut image_renderer, placement);
         }
         flush_images(&mut image_renderer);
-        if !reuse_edit && shift > 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_edit && clipped { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
@@ -8939,10 +8990,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // This prevents cursor trails in cached content
         if !notification_panel_open {
             text_renderer.begin();
+            // The narrowest grid can be wider than its pane.
+            let pane_cols = ((tab_mgr.active_tab().active_pane().rect.width / cell_w + 0.01) as usize).max(1);
 
             if let Some(ref cm) = term.copy_mode {
                 // Copy mode cursor (yellow outline)
-                let cursor_x = margin_x + cm.cursor_col as f32 * cell_w;
+                let cursor_x = margin_x + cm.cursor_col.min(pane_cols - 1) as f32 * cell_w;
                 let cursor_y = margin_y + cm.cursor_row as f32 * cell_h;
                 let border = 2.0_f32;
                 // Top edge
@@ -8999,6 +9052,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         };
                         (col, false)
                     });
+                    let cursor_col = cursor_col.min(pane_cols - 1);
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
                     let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
@@ -9075,7 +9129,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // A block cursor covers both cells of a wide character.
                     let cursor_cell = grid.cell(cursor_row, cursor_col);
-                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 {
+                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 && cursor_col + 1 < pane_cols {
                         cell_w * 2.0
                     } else {
                         cell_w

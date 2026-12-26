@@ -1273,6 +1273,7 @@ impl Terminal {
         (cols, rows): (usize, usize), (cell_width, cell_height): (u32, u32),
         max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)], user: Option<PaneUser>,
     ) -> Result<Self> {
+        let cols = cols.max(grid::MIN_COLUMNS);
         let mut grid = Grid::with_scrollback(cols, rows, max_scrollback);
         if cell_width > 0 && cell_height > 0 {
             grid.image_cell_size = Some((cell_width, cell_height));
@@ -1347,6 +1348,7 @@ impl Terminal {
 
     /// Reflow once using the final grid and pixel dimensions, then notify the PTY.
     pub fn resize_with_cells(&mut self, cols: usize, rows: usize, width: u32, height: u32) {
+        let cols = cols.max(grid::MIN_COLUMNS);
         if (cols, rows, width, height) == (self.grid.cols(), self.grid.rows(), self.cell_width, self.cell_height) {
             return;
         }
@@ -1438,6 +1440,7 @@ impl Terminal {
 
     /// Resize terminal (when font size changes)
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        let new_cols = new_cols.max(grid::MIN_COLUMNS);
         if (new_cols, new_rows) != (self.grid.cols(), self.grid.rows()) {
             self.apply_resize(new_cols, new_rows);
         }
@@ -1514,6 +1517,7 @@ impl Terminal {
                 cm.selecting = false;
             }
             self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+            self.drag_bounds = None;
         } else {
             let absolute = |(r, c): (usize, usize)| (oldest + r as u64, c);
             self.project_selection(points[1].zip(points[2]).map(|(a, b)| [absolute(a), absolute(b)]));
@@ -1903,6 +1907,8 @@ impl Terminal {
                     self.abort_kitty_chunk();
                 }
                 if matches!(self.apc_state, ApcState::Escape) {
+                    // A cancelled query has no reply.
+                    self.dcs_handler = None;
                     // Flush a partial UTF-8 character before dropping the pending ESC.
                     self.process_byte_with_vte(byte);
                 }
@@ -1945,6 +1951,8 @@ impl Terminal {
                         // instead of vte, which truncates OSC at 1 KiB.
                     } else {
                         self.apc_state = ApcState::Normal;
+                        // Only ST completes a DCS.
+                        if byte != b'\\' { self.dcs_handler = None; }
                         self.process_byte_with_vte(0x1B);
                         self.process_byte_with_vte(byte);
                     }
@@ -3348,6 +3356,15 @@ impl Terminal {
         }
     }
 
+    /// Follow a keyboard move of the visible end. An anchor outside the
+    /// view stays where the selection started.
+    pub fn selection_end_moved(&mut self) {
+        let top = copy_view_top(&self.grid, self.scroll_offset);
+        if let (Some(s), Some(bounds)) = (self.selection, &mut self.drag_bounds) {
+            bounds[1] = (top + s.end_row as u64, s.end_col);
+        }
+    }
+
     pub fn selection_cols(&self, row: usize) -> Option<(usize, usize)> {
         let (start, end) = self.selection.as_ref()?.cols_for_row(row, self.grid.cols())?;
         let line = self.grid.scrollback_len() - self.scroll_offset + row;
@@ -4485,6 +4502,9 @@ impl Terminal {
                 let discard = rows.partition_point(|&(pos, _)| pos <= cut) - 1;
                 rows.drain(..discard);
                 for (pos, _) in rows.iter_mut() { *pos = pos.saturating_sub(cut); }
+                // Rows without pending text must not pull a later slice
+                // back over plain rows that were already searched.
+                if line.is_empty() { rows.clear(); }
             } else {
                 line.clear();
                 columns.clear();
@@ -4601,7 +4621,7 @@ impl Terminal {
     /// Exit copy mode
     pub fn exit_copy_mode(&mut self) {
         self.copy_mode = None;
-        self.selection = None;
+        self.clear_selection();
         info!("Copy mode ended");
     }
 
@@ -4615,22 +4635,22 @@ impl Terminal {
             let row = cm.cursor_row;
             cm.cursor_row = row.saturating_add_signed(delta_row).min(rows - 1);
             let excess = delta_row.unsigned_abs().saturating_sub(row.abs_diff(cm.cursor_row));
+            cm.cursor_col = cm.cursor_col.saturating_add_signed(delta_col).min(cols - 1);
             let offset = if delta_row < 0 {
                 self.scroll_offset.saturating_add(excess).min(self.grid.scrollback_len())
             } else {
                 self.scroll_offset.saturating_sub(excess)
             };
-            if self.scroll_offset != offset {
-                self.grid.compact_history(self.scroll_offset, offset);
-                self.scroll_offset = offset;
-                self.grid.mark_all_dirty();
-            }
-            cm.cursor_col = cm.cursor_col.saturating_add_signed(delta_col).min(cols - 1);
+            self.copy_mode_view(offset);
+        }
+    }
 
-            // Update selection if selecting
-            if cm.selecting {
-                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
-            }
+    /// Show `offset` after the copy cursor moved. A selection made before
+    /// copy mode stays on its text.
+    fn copy_mode_view(&mut self, offset: usize) {
+        if self.set_scroll_offset(offset) { return; }
+        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
+            self.selection = cm.get_selection(&self.grid, offset);
         }
     }
 
@@ -4651,34 +4671,19 @@ impl Terminal {
 
     /// Copy mode: go to beginning
     pub fn copy_mode_goto_top(&mut self) {
-        if let Some(ref mut cm) = self.copy_mode {
-            let new_offset = self.grid.scrollback_len();
-            if self.scroll_offset != new_offset {
-                self.grid.compact_history(self.scroll_offset, new_offset);
-                self.scroll_offset = new_offset;
-                self.grid.mark_all_dirty();
-            }
+        if let Some(cm) = &mut self.copy_mode {
             cm.cursor_row = 0;
             cm.cursor_col = 0;
-            if cm.selecting {
-                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
-            }
+            self.copy_mode_view(self.grid.scrollback_len());
         }
     }
 
     /// Copy mode: go to end
     pub fn copy_mode_goto_bottom(&mut self) {
-        if let Some(ref mut cm) = self.copy_mode {
-            if self.scroll_offset != 0 {
-                self.grid.compact_history(self.scroll_offset, 0);
-                self.scroll_offset = 0;
-                self.grid.mark_all_dirty();
-            }
+        if let Some(cm) = &mut self.copy_mode {
             cm.cursor_row = self.grid.rows() - 1;
             cm.cursor_col = 0;
-            if cm.selecting {
-                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
-            }
+            self.copy_mode_view(0);
         }
     }
 
@@ -4696,6 +4701,7 @@ impl Terminal {
     pub fn copy_mode_toggle_selection(&mut self) {
         if let Some(ref mut cm) = self.copy_mode {
             cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset));
+            self.drag_bounds = None;
             if cm.selecting {
                 self.selection = cm.get_selection(&self.grid, self.scroll_offset);
             } else {
@@ -9838,6 +9844,89 @@ mod review_regression_tests {
         t.project_drag(&drag);
         t.start_selection(1, 0);
         assert_eq!(t.get_selection_text(), "t");
+    }
+
+    #[test]
+    fn a_cancelled_status_query_sends_no_reply() {
+        // This header is not in the front end's table, so vte parses it.
+        let reply = |bytes: &[u8]| {
+            let mut t = term(10, 3, b"");
+            feed(&mut t, bytes);
+            t.replies.take()
+        };
+        assert!(!reply(b"\x1bP1$qm\x1b\\").is_empty());
+        for end in [&b"\x18"[..], b"\x1b\x18", b"\x1b\x1a", b"\x1b7"] {
+            let reply = reply(&[b"\x1bP1$qm", end].concat());
+            assert!(reply.is_empty(), "{end:?}: {reply:?}");
+        }
+    }
+
+    #[test]
+    fn eviction_between_search_slices_does_not_scan_rows_twice() {
+        let mut t = Terminal::with_scrollback(10, 2, 1029, "xterm").unwrap();
+        // One logical line leaves the plain-row path until it is cut into
+        // chunks. The plain rows after it take the direct path.
+        feed(&mut t, format!("界{}", "b".repeat(8300)).as_bytes());
+        for _ in 0..200 { feed(&mut t, b"\r\na"); }
+        t.start_search();
+        t.append_search_text("a");
+        t.begin_search(SearchAction::Submit);
+        // An expired deadline yields every 32 rows, past the long line.
+        for _ in 0..30 { t.scan_search(Some(std::time::Instant::now())); }
+        assert!(t.search_pending());
+        for _ in 0..900 { feed(&mut t, b"\r\nc"); }
+        while t.search_pending() { t.advance_search(); }
+        let kept = t.search.as_ref().unwrap().matches.len();
+        t.execute_search();
+        assert_eq!(kept, t.search.as_ref().unwrap().matches.len());
+    }
+
+    #[test]
+    fn copy_mode_selection_replaces_an_older_drag() {
+        for leave in [false, true] {
+            let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+            t.selection = Some(Selection { anchor_row: 1, anchor_col: 0, end_row: 2, end_col: 2 });
+            t.enter_copy_mode();
+            // One end leaves the view, so the original ends are kept.
+            t.scroll_back(1);
+            assert_eq!(t.get_selection_text(), "five\nsix");
+            if leave {
+                t.exit_copy_mode();
+                t.selection = Some(Selection { anchor_row: 2, anchor_col: 0, end_row: 2, end_col: 9 });
+            } else {
+                t.copy_mode_toggle_selection();
+                t.copy_mode_goto_line_start();
+            }
+            assert_eq!(t.get_selection_text(), "five");
+        }
+    }
+
+    #[test]
+    fn keyboard_selection_extends_one_that_starts_off_screen() {
+        let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        t.scroll_back(3);
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 9 });
+        t.scroll_forward(1);
+        assert_eq!(t.get_selection_text(), "one\ntwo");
+        t.selection.as_mut().unwrap().end_row += 1;
+        t.selection_end_moved();
+        assert_eq!(t.get_selection_text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn copy_mode_scrolling_keeps_an_older_selection_on_its_text() {
+        let scroll: [fn(&mut Terminal); 3] =
+            [|t| t.copy_mode_move(-3, 0), Terminal::copy_mode_goto_top, Terminal::copy_mode_page_up];
+        for scroll in scroll {
+            let mut t = term(10, 3, b"two\r\nthree\r\nfour\r\nfive\r\nsix");
+            t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 9 });
+            t.enter_copy_mode();
+            for _ in 0..4 { scroll(&mut t); }
+            assert!(t.scroll_offset > 0);
+            assert_eq!(t.get_selection_text(), "four");
+            t.copy_mode_goto_bottom();
+            assert_eq!(t.get_selection_text(), "four");
+        }
     }
 
     #[test]

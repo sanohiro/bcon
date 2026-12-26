@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.
 - Logging out with several tabs open could abort the login console.
+- Connecting a mouse or touchpad whose name is not valid UTF-8 no longer aborts bcon. The kernel can cut a long Japanese name inside a character.
+- Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
+- A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
+- When seatd stops while bcon is on another VT, bcon exits as it does in the foreground instead of using a full CPU core.
 
 #### Output and history
 
@@ -33,9 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Long selections keep both ends when scrolling through the middle or resizing the pane.
 - Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.
 - Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
+- Without root, splits and tabs start the same shell as the first pane, taken from `$SHELL` or else the account. The first pane also inherits its directory to splits and copies its path when the two differ.
+- Squeezing a pane to one column, for example with a much larger font, no longer removes every wide character from its history.
 - Widening a pane no longer erases zsh output that had no trailing newline.
 - Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
 - Selections, search matches and copied text stay on their text while the view or output scrolls.
+- A selection made before copy mode stays on its text when the copy cursor scrolls. Copying no longer returns an older mouse selection instead of the highlighted one.
+- Searching for a single character while output discards old history no longer counts some matches twice.
+- A status query canceled after `ESC` no longer sends a reply.
 
 #### Rendering
 
@@ -45,8 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cell backgrounds no longer hide undercurls, and underlines are no longer cut by descenders or kanji.
 - Heavy and double box lines join between cells without gaps. Shade blocks blend with the cell background.
 - The character under a block cursor keeps its shape for box drawing, icons and emoji.
-- Accents on capital letters no longer leave specks in the row above or get clipped by edits there.
+- Accents on capital letters no longer leave specks in the row above or above the first row, and are no longer clipped by edits or scrolling there.
+- Changing the font size after scrolling no longer leaves a strip of old text below the last row.
 - Emoji edges no longer darken, and small emoji are smoother.
+- Vector color emoji (COLR fonts such as Noto-COLRv1, the Fedora default) keep their relative size and position. `🔸` was drawn as large as `🔶`.
+- A character drawn with a fallback font keeps the same typeface in bold and italic.
 - Night light, ICC and HDR settings of a desktop on another virtual terminal no longer tint bcon.
 - In split panes, the cursor and input method popup no longer jump while an application is halfway through a synchronized update.
 - Reloading the configuration updates colors in existing panes and applies new repeat and pointer settings to connected devices.
@@ -56,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With `modifyOtherKeys` set to 2, typing shifted letters and punctuation once again sends the printed character.
 - Text committed by the input method arrives in the order it was typed.
+- Keys typed just as fcitx5 stops responding also keep their order.
+- Japanese input works in programs with long Japanese file names. A name cut inside a character disabled it.
+- A custom XKB key that types 64 bytes or more sends exactly its text.
 - Japanese input returns after fcitx5 exits, with any number of panes, and works in pipelines such as `history | fzf` whose first process has ended.
 - A Shift held for a local shortcut or the mouse no longer toggles the input method. The `Ctrl+Shift+J` toggle resets at logout.
 - Dead keys and Compose sequences work in applications that use the Kitty keyboard protocol. Several modified keys, including `Ctrl+Shift+Tab`, `Ctrl+Alt` combinations and JIS and ISO keys, send their expected codes.
@@ -67,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sixel images keep their declared background even when the raster contains no painted pixels.
 - Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
 - Deleting visible Kitty images keeps those in scrollback.
+- A temporary Kitty image that cannot be deleted after reading is displayed instead of dropped.
 - Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
 
 ### Performance

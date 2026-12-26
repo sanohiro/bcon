@@ -167,6 +167,9 @@ fn box_fill_extends_arms_without_smearing_parallel_strokes() {
     assert_eq!(filled.bitmap[48..56], [255; 8]);
 }
 
+/// File and face index, shared with the characters drawn from the font
+pub(crate) type FallbackKey = std::rc::Rc<super::fontconfig::FontMatch>;
+
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
 pub struct LcdGlyphAtlas {
@@ -209,7 +212,9 @@ pub struct LcdGlyphAtlas {
     /// are retried on the next size change.
     parked_fonts: [Option<FtFont>; 2],
     /// Dynamically loaded fallback fonts (from fontconfig, keyed by file path)
-    font_fallbacks: Vec<((std::path::PathBuf, u32), FtFont)>,
+    font_fallbacks: Vec<(FallbackKey, FtFont)>,
+    /// Fallback font that supplied each cached regular glyph
+    fallback_sources: HashMap<char, FallbackKey>,
     font_size: u32,
     /// LCD settings (stored for creating fallback fonts)
     lcd_mode: LcdMode,
@@ -362,6 +367,7 @@ impl LcdGlyphAtlas {
             font_cjk,
             parked_fonts: [None, None],
             font_fallbacks: Vec::new(),
+            fallback_sources: HashMap::default(),
             font_size,
             lcd_mode,
             lcd_filter,
@@ -405,35 +411,66 @@ impl LcdGlyphAtlas {
             .find_map(|(index, (_, font))| font.rasterize(ch).map(|glyph| (index, glyph)))?;
         // Recently used fonts stay at the back.
         self.font_fallbacks[index..].rotate_left(1);
+        self.note_fallback_source(ch);
         Some(glyph)
     }
 
-    /// Load a new fallback font via fontconfig for a specific character
-    fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
-        let matched = super::fontconfig::find_font_for_char(ch)?;
-        let key = (matched.path.clone(), matched.index);
-        if self.font_fallbacks.iter().any(|(existing, _)| *existing == key) { return None; }
-        let font = FtFont::load(
-            super::freetype::FaceSource::File(matched),
+    fn note_fallback_source(&mut self, ch: char) {
+        if let Some((key, _)) = self.font_fallbacks.last() {
+            self.fallback_sources.insert(ch, key.clone());
+        }
+    }
+
+    /// Move the font of the regular glyph to the back, where lookups start,
+    /// so that every style and phase of a character uses one typeface.
+    fn prefer_regular_fallback(&mut self, ch: char) {
+        self.ensure_glyph(ch);
+        let Some(source) = self.fallback_sources.get(&ch) else { return };
+        if let Some(index) = self.fallback_index(source) {
+            self.font_fallbacks[index..].rotate_left(1);
+        } else if let Some(font) = self.open_fallback(source) {
+            // The atlas can outlive the face cache. Reopen the exact face
+            // used for the regular glyph, including its collection index.
+            self.add_fallback(source.clone(), font);
+        }
+    }
+
+    fn fallback_index(&self, face: &super::fontconfig::FontMatch) -> Option<usize> {
+        self.font_fallbacks.iter().position(|(key, _)| key.index == face.index && key.path == face.path)
+    }
+
+    fn open_fallback(&self, face: &super::fontconfig::FontMatch) -> Option<FtFont> {
+        FtFont::load(
+            super::freetype::FaceSource::File(face.clone()),
             self.font_size,
             self.lcd_mode,
             self.lcd_filter,
             self.lcd_weights,
             self.hinting_mode,
-        )
-        .ok()?;
+        ).ok()
+    }
 
+    /// Load a new fallback font via fontconfig for a specific character
+    fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
+        let key = std::rc::Rc::new(super::fontconfig::find_font_for_char(ch)?);
+        if self.fallback_index(&key).is_some() { return None; }
+        let font = self.open_fallback(&key)?;
         let glyph = font.rasterize(ch)?;
         info!(
             "Fontconfig fallback loaded: {} (for U+{:04X} '{}')",
-            key.0.display(), ch as u32, ch
+            key.path.display(), ch as u32, ch
         );
+        self.add_fallback(key, font);
+        self.note_fallback_source(ch);
+        Some(glyph)
+    }
+
+    pub(crate) fn add_fallback(&mut self, key: FallbackKey, font: FtFont) {
         const MAX_FALLBACK_FONTS: usize = 32;
         if self.font_fallbacks.len() >= MAX_FALLBACK_FONTS {
             self.font_fallbacks.remove(0);
         }
         self.font_fallbacks.push((key, font));
-        Some(glyph)
     }
 
     /// Ensure glyph for character
@@ -489,7 +526,7 @@ impl LcdGlyphAtlas {
     }
 
     fn fit_icon(&mut self, ch: char) -> Option<GlyphInfo> {
-        self.ensure_glyph(ch);
+        self.prefer_regular_fallback(ch);
         let original = *self.get_glyph(ch)?;
         // Leave normal mono icons and their filter padding alone.
         if original.width as f32 <= self.cell_width + 1.0
@@ -498,7 +535,7 @@ impl LcdGlyphAtlas {
             return None;
         }
         if self.full { return None; }
-        // Same order as ensure_glyph. The fallback just used is at the back.
+        // Same order as ensure_glyph.
         let face = std::iter::once(&mut self.font_main)
             .chain(self.font_symbols.as_mut())
             .chain(self.font_cjk.as_mut())
@@ -652,7 +689,8 @@ impl LcdGlyphAtlas {
             place_cjk(g, ch, self.cell_width, self.font_size)
         } else {
             let mut found = None;
-            for (_path, font) in &mut self.font_fallbacks {
+            self.prefer_regular_fallback(ch);
+            for (_path, font) in self.font_fallbacks.iter_mut().rev() {
                 if let Some(g) = font.rasterize_with_phase(ch, phase) {
                     found = Some(g);
                     break;
@@ -707,11 +745,7 @@ impl LcdGlyphAtlas {
         // Non-phased glyph: check if already cached
         let has_base = self.styled_maps(style).0.contains_key(&ch);
         if !has_base {
-            let ft_glyph = self.rasterize_styled_from_chain(ch, style).or_else(|| {
-                // A styled glyph may be the first use of a new fallback face.
-                self.load_fontconfig_fallback(ch)?;
-                self.rasterize_styled_from_chain(ch, style)
-            });
+            let ft_glyph = self.rasterize_styled_from_chain(ch, style);
             if let Some(g) = ft_glyph {
                 if let Some(info) = self.pack_glyph(&g, &format!("U+{:04X}/{:?}", ch as u32, style))
                 {
@@ -906,7 +940,8 @@ impl LcdGlyphAtlas {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
-        for (_path, font) in &mut self.font_fallbacks {
+        self.prefer_regular_fallback(ch);
+        for (_path, font) in self.font_fallbacks.iter_mut().rev() {
             if let Some(g) = try_font!(font) {
                 return Some(g);
             }
@@ -1118,6 +1153,7 @@ impl LcdGlyphAtlas {
         // Clear atlas
         self.ascii.fill(None);
         self.glyphs.clear();
+        self.fallback_sources.clear();
         self.fitted_icons.clear();
         self.clusters.clear();
         self.phased_glyphs.clear();

@@ -62,6 +62,21 @@ pub fn prepare(cfg: &KeyboardInputConfig) -> (
     (compile, receive)
 }
 
+/// Text produced by a key. xkbcommon's own wrapper has a 64-byte buffer and
+/// reads past its end when a custom layout assigns longer text to one key.
+pub fn key_utf8(state: &xkb::State, key: xkb::Keycode) -> String {
+    // SAFETY: the state is live and the length is that of the buffer.
+    let get = |buf: &mut [u8]| unsafe {
+        xkb::ffi::xkb_state_key_get_utf8(state.get_raw_ptr(), key.into(), buf.as_mut_ptr().cast(), buf.len())
+    }.max(0) as usize;
+    let mut buf = [0; 64];
+    let len = get(&mut buf);
+    if len < buf.len() { return String::from_utf8_lossy(&buf[..len]).into_owned(); }
+    let mut buf = vec![0; len + 1];
+    get(&mut buf);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
 fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let build = |c: &KeyboardInputConfig| {
@@ -113,6 +128,22 @@ fn keymap(cfg: &KeyboardInputConfig) -> Result<xkb::Keymap> {
             cfg.xkb_layout
         )
     })
+}
+
+#[test]
+fn a_key_can_produce_long_text() {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    for count in [1, 63, 64, 200] {
+        let source = format!(r#"xkb_keymap {{
+            xkb_keycodes {{ <K> = 10; }};
+            xkb_types {{ include "basic" }};
+            xkb_compat {{ include "basic" }};
+            xkb_symbols {{ key <K> {{ [ {{ {} }} ] }}; }};
+        }};"#, vec!["a"; count].join(", "));
+        let map = xkb::Keymap::new_from_string(&context, source,
+            xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS).unwrap();
+        assert_eq!(key_utf8(&xkb::State::new(&map), xkb::Keycode::new(10)), "a".repeat(count));
+    }
 }
 
 #[test]

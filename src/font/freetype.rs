@@ -375,7 +375,16 @@ impl FtFont {
         // fallback collections on demand, preserving the selected TTC face.
         let face = match source {
             FaceSource::Memory(data) => library.new_memory_face(data.bytes, data.index as isize),
-            FaceSource::File(data) => library.new_face(data.path, data.index as isize),
+            FaceSource::File(data) => {
+                let mut file = std::fs::File::open(&data.path)?;
+                if super::can_map(&file, &data.path) {
+                    library.new_face(data.path, data.index as isize)
+                } else {
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                    library.new_memory_face(bytes, data.index as isize)
+                }
+            }
         }
             .map_err(|e| anyhow!("FreeType font loading failed: {:?}", e))?;
 
@@ -771,6 +780,19 @@ mod bitmap_tests {
         eprintln!("LCD bitmap and outline X differ for {changed} printable ASCII glyphs");
         assert!(crate::font::fontconfig::find_font_for_char('A').is_some());
         assert!(crate::font::fontconfig::find_font_for_char('\u{10ffff}').is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an installed monospace font"]
+    fn overwriting_a_user_font_keeps_its_face_usable() {
+        let mut face = crate::font::fontconfig::FontFinder::new().unwrap().find_monospace().unwrap();
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::copy(&face.path, copy.path()).unwrap();
+        face.path = copy.path().into();
+        let font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        copy.as_file().set_len(0).unwrap();
+        for ch in '!'..='~' { assert!(font.rasterize(ch).is_some(), "{ch}"); }
     }
 
     #[test]

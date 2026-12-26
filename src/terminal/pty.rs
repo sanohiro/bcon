@@ -370,16 +370,16 @@ impl Pty {
             unsafe { cmd.pre_exec(prepare_child_tty); }
             return Self::spawn_command(cmd, pty, term_env, extra_env);
         }
-        let mut cmd = Command::new(&user.shell);
-        let shell_name = user
-            .shell
+        let shell = user_shell(std::env::var_os("SHELL"), Some(user.shell));
+        let mut cmd = Command::new(&shell);
+        let shell_name = shell
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
         cmd.arg0(format!("-{}", shell_name.to_string_lossy()))
             .env("HOME", &user.dir)
             .env("USER", &user.name)
             .env("LOGNAME", &user.name)
-            .env("SHELL", &user.shell);
+            .env("SHELL", &shell);
 
         let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
         cmd.env_remove("PWD");
@@ -423,8 +423,9 @@ impl Pty {
         let (mut cmd, listener) = if Uid::current().is_root() {
             interactive_login(extra_env)
         } else {
-            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-            let name = std::path::Path::new(&shell)
+            let user = User::from_uid(Uid::current()).ok().flatten();
+            let shell = user_shell(std::env::var_os("SHELL"), user.map(|user| user.shell));
+            let name = shell
                 .file_name()
                 .unwrap_or("sh".as_ref());
             let mut cmd = Command::new(&shell);
@@ -704,7 +705,7 @@ impl Pty {
             && Self::process_uids(pid) == Some((uid.as_raw(), uid.as_raw()));
         if !foreground() { return None; }
         let user = User::from_uid(uid).ok()??;
-        let shell = std::fs::metadata(user.shell).ok()?;
+        let shell = std::fs::metadata(user_shell(std::env::var_os("SHELL"), Some(user.shell))).ok()?;
         let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
         if (shell.dev(), shell.ino()) != (exe.dev(), exe.ino()) { return None; }
         let dir = std::fs::OpenOptions::new().read(true)
@@ -822,9 +823,9 @@ impl Pty {
 
     fn parse_uids(status: &[u8]) -> Option<(u32, u32)> {
         let end = memchr::memrchr(b'\n', status)?;
-        let status = std::str::from_utf8(&status[..end]).ok()?;
-        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-        let mut ids = line.split_ascii_whitespace();
+        // The kernel cuts long names at 15 bytes, even inside a character.
+        let line = status[..end].split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"Uid:"))?;
+        let mut ids = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
         Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
     }
 
@@ -842,6 +843,19 @@ impl Pty {
             .into_string()
             .ok()
     }
+}
+
+/// Shell for panes of a rootless bcon. Splits and tabs start the same one
+/// as the first pane. `shell_directory` needs the path of a bare name.
+fn user_shell(env: Option<std::ffi::OsString>, account: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let shell = env.map(Into::into).into_iter().chain(account)
+        .find(|shell: &std::path::PathBuf| !shell.as_os_str().is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    if shell.as_os_str().as_bytes().contains(&b'/') { return shell; }
+    std::env::var_os("PATH").into_iter()
+        .flat_map(|path| std::env::split_paths(&path).map(|dir| dir.join(&shell)).collect::<Vec<_>>())
+        .find(|path| nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok())
+        .unwrap_or(shell)
 }
 
 pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
@@ -1098,6 +1112,7 @@ mod tests {
         assert_eq!(Pty::parse_uids(b"Uid: 1000 1000"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000 bad 1000 1000\n"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000\n"), None);
+        assert_eq!(Pty::parse_uids(b"Name:\tab\xe6\x97\nUid:\t1000\t1000\t0\t0\nGid:"), Some((1000, 1000)));
         assert_eq!(
             Pty::process_uids(std::process::id() as i32),
             Some((Uid::current().as_raw(), Uid::effective().as_raw())),
@@ -1339,6 +1354,31 @@ mod tests {
             println!("{name} from start p50 {:?} p95 {:?}", times[49], times[94]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn rootless_panes_share_one_shell() {
+        let shell = |env: Option<&str>, account: Option<&str>|
+            user_shell(env.map(Into::into), account.map(Into::into)).to_str().unwrap().to_owned();
+        assert_eq!(shell(Some("/bin/fish"), Some("/bin/bash")), "/bin/fish");
+        assert_eq!(shell(None, Some("/bin/bash")), "/bin/bash");
+        assert_eq!(shell(Some(""), Some("")), "/bin/sh");
+        assert_eq!(shell(None, None), "/bin/sh");
+        assert!(shell(Some("sh"), None).ends_with("/sh"));
+        assert_eq!(shell(Some("no-such-shell"), None), "no-such-shell");
+
+        let uid = Uid::current();
+        if uid.is_root() { return; }
+        let size = Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 };
+        let first = Pty::spawn(80, 24, "xterm").unwrap();
+        let split = Pty::spawn_as_user(size, "xterm", &[], uid.as_raw(), None).unwrap();
+        let exe = |pty: &Pty| std::fs::metadata(format!("/proc/{}/exe", pty.child_pid)).map(|m| m.ino()).unwrap();
+        assert_eq!(exe(&first), exe(&split));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while first.shell_directory().is_none() {
+            assert!(std::time::Instant::now() < until, "no directory for the first pane");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

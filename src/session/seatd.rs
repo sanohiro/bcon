@@ -143,6 +143,11 @@ impl SeatSession {
                 Err(err) => return Err(err).context("Failed to dispatch seat events"),
             }
         }
+        // libseat reports a closed seatd connection as "no events". Without
+        // this, the socket stays readable and wakes the main loop forever.
+        if !processed {
+            check_connection(self.get_fd()?)?;
+        }
         Ok(processed)
     }
 
@@ -215,6 +220,14 @@ impl SeatSession {
     }
 }
 
+fn check_connection(socket: RawFd) -> Result<()> {
+    let mut fd = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: poll gets one valid pollfd and does not retain it.
+    unsafe { libc::poll(&mut fd, 1, 0) };
+    anyhow::ensure!(fd.revents & (libc::POLLHUP | libc::POLLERR) == 0, "Seat connection closed");
+    Ok(())
+}
+
 impl Drop for SeatSession {
     fn drop(&mut self) {
         self.drain_closes();
@@ -229,10 +242,15 @@ impl Drop for SeatSession {
 mod tests {
     use super::*;
 
-    // Note: These tests require seatd or logind to be running
-    // and the user to have appropriate permissions.
-    // Skip in CI environment.
+    #[test]
+    fn a_closed_seat_socket_is_an_error() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        check_connection(client.as_raw_fd()).unwrap();
+        drop(server);
+        assert!(check_connection(client.as_raw_fd()).is_err());
+    }
 
+    // Requires a running seatd or logind and permission to open a session.
     #[test]
     #[ignore]
     fn test_open_session() {
