@@ -16,6 +16,7 @@ pub mod fontconfig;
 pub mod freetype;
 mod han;
 pub mod lcd_atlas;
+mod progress;
 pub mod shaper;
 
 // Re-export for convenience (allow dead_code since these are library exports)

@@ -325,6 +325,7 @@ pub(crate) enum NerdSymbol {
     #[default]
     Other,
     Icon,
+    Progress,
 }
 
 pub(crate) fn is_icon_pua(ch: char) -> bool {
@@ -340,6 +341,15 @@ fn nerd_family(family: &str) -> bool {
 }
 
 fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
+    // Other fonts reuse these codepoints (e.g. Fira Code). EE06..EE0B
+    // are spinner frames, even in Nerd Fonts.
+    const BARS: [&[u8]; 6] = [
+        b"extra-progress_empty_left", b"extra-progress_empty_mid", b"extra-progress_empty_right",
+        b"extra-progress_full_left", b"extra-progress_full_mid", b"extra-progress_full_right",
+    ];
+    if ('\u{ee00}'..='\u{ee05}').contains(&ch) {
+        return if name == BARS[ch as usize - 0xee00] { NerdSymbol::Progress } else { NerdSymbol::Other };
+    }
     let mut parts = name.splitn(2, |&b| b == b'-');
     if is_icon_pua(ch)
         && matches!(parts.next(), Some(b"fa" | b"fae" | b"oct" | b"md" | b"cod" | b"dev"
@@ -842,6 +852,15 @@ mod bitmap_tests {
             assert_eq!(nerd_symbol('\u{ee00}', name), NerdSymbol::Other);
         }
         assert_eq!(nerd_symbol('a', b"fa-folder"), NerdSymbol::Other);
+    }
+
+    #[test]
+    fn progress_bars_require_matching_codepoints_and_glyph_names() {
+        let left = b"extra-progress_empty_left";
+        assert_eq!(nerd_symbol('\u{ee00}', left), NerdSymbol::Progress);
+        assert_eq!(nerd_symbol('\u{ee01}', left), NerdSymbol::Other);
+        assert_eq!(nerd_symbol('\u{ee06}', b"extra-progress_spinner_1"), NerdSymbol::Other);
+        assert_eq!(nerd_symbol('\u{ee00}', b"uniEE00"), NerdSymbol::Other);
     }
 
     #[test]

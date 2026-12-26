@@ -547,6 +547,14 @@ impl LcdGlyphAtlas {
 
     }
 
+    /// Progress bars always use the full cell, including next to a blank.
+    /// Keep the original font glyph available for clusters and wide text.
+    pub(crate) fn progress_bar(&mut self, ch: char) -> Option<GlyphInfo> {
+        self.ensure_glyph(ch);
+        if self.get_glyph(ch)?.nerd != NerdSymbol::Progress { return None; }
+        self.fitted_icon(ch)
+    }
+
     /// Single-cell variant of an oversized symbol next to occupied text.
     pub fn fitted_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         if let Some(&info) = self.fitted_icons.get(&ch) {
@@ -560,6 +568,13 @@ impl LcdGlyphAtlas {
     fn fit_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         self.prefer_regular_fallback(ch);
         let original = *self.get_glyph(ch)?;
+        if original.nerd == NerdSymbol::Progress {
+            if self.full { return None; }
+            let glyph = super::progress::rasterize(
+                ch, self.cell_width as u32, self.cell_height as u32, self.font_size, self.ascent, self.lcd_mode,
+            )?;
+            return self.pack_glyph(&glyph, "progress bar");
+        }
         let nerd = original.nerd == NerdSymbol::Icon;
         let padding = if self.lcd_mode == LcdMode::LcdHorizontal { 2. } else { 0. };
         if nerd {
