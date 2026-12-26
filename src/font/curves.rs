@@ -451,7 +451,7 @@ fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
         for (step, along, pos, limit) in [(width, 1, y, height), (1, width, x, width)] {
             let edges = |j: usize| (src[j - step], src[j + step]);
             let (l, r) = edges(i);
-            if l.min(r) >= 24 || !(25..96).contains(&l.max(r)) {
+            if l.min(r) >= 24 || !(4..96).contains(&l.max(r)) {
                 continue;
             }
             // Follow one continuous stroke. Stay out of gaps and joins.
@@ -471,6 +471,25 @@ fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
                 .min(peak - 224)
                 .min(16);
             if lift == 0 {
+                continue;
+            }
+            // At a tight turn both partial edges can disappear under
+            // the contrast cutoff. Restore the edge visible on both
+            // flanks. On a steep bend share some lift with the outside
+            // to keep the stroke center on the curve.
+            if l.max(r) <= 24 {
+                let (inner, outer, flank) = if a.min(c) > b.max(d) {
+                    (i - step, i + step, a.min(c))
+                } else if b.min(d) > a.max(c) {
+                    (i + step, i - step, b.min(d))
+                } else {
+                    continue;
+                };
+                if flank >= 32 && src[inner] >= 4 {
+                    pixels[inner] = pixels[inner].max(24 + lift.min(12).min(2 * src[inner]));
+                    let extra = flank.saturating_sub(48).min(lift / 2).min(src[outer]);
+                    pixels[outer] = pixels[outer].max(src[outer] + extra);
+                }
                 continue;
             }
             // Share the lift when a faint edge continues into a neighbor.
@@ -701,6 +720,36 @@ mod tests {
         let mut top = [0, 0, 0, 237, 252, 230, 51, 36, 74];
         even_strokes(&mut top, 3, true);
         assert_eq!(top, [0, 0, 0, 237, 252, 230, 51, 51, 74]);
+    }
+
+    #[test]
+    fn recover_a_turn_with_both_edges_below_the_cutoff() {
+        // Bottom of the loop in ぼ. The surrounding columns bend up.
+        let arc = [74, 5, 71, 241, 255, 252, 4, 24, 26];
+        let expected = [74, 34, 71, 241, 255, 252, 4, 32, 26];
+        let transpose = |a: [u8; 9]| std::array::from_fn::<_, 9, _>(|i| a[i % 3 * 3 + i / 3]);
+        for (src, result) in [(arc, expected), (transpose(arc), transpose(expected))] {
+            let mut pixels = src;
+            even_turns(&src, &mut pixels, 3);
+            assert_eq!(pixels, result);
+            let mut reversed = src;
+            reversed.reverse();
+            pixels = reversed;
+            even_turns(&reversed, &mut pixels, 3);
+            pixels.reverse();
+            assert_eq!(pixels, result);
+        }
+
+        // An empty inner edge or flanks on opposite sides give no
+        // evidence of a turn.
+        for src in [
+            [74, 0, 71, 241, 255, 252, 4, 24, 26],
+            [74, 5, 4, 241, 255, 252, 4, 24, 71],
+        ] {
+            let mut pixels = src;
+            even_turns(&src, &mut pixels, 3);
+            assert_eq!(pixels, src);
+        }
     }
 
     #[test]
