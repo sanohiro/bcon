@@ -1,4 +1,4 @@
-//! Align long stacks of horizontal strokes in a native bold Han face.
+//! Align long stacks of horizontal strokes including split and hairline strokes.
 use super::{Fit, Pos, Vector, PX};
 
 pub(super) fn fit(
@@ -7,9 +7,17 @@ pub(super) fn fit(
     tags: &[std::ffi::c_char],
     em: Pos,
     bounds: (Pos, Pos),
+    bold: bool,
 ) -> Option<Fit> {
     // A vertical stroke often splits a horizontal edge into two short
     // segments. Combine their lengths only at the same height and winding.
+    // In lighter faces a bar divided by a wide stem may end just
+    // outside the central fifth of the em. Use the middle third here.
+    let (left, right) = if bold {
+        (em * PX * 2 / 5, em * PX * 3 / 5)
+    } else {
+        (em * PX / 3, em * PX * 2 / 3)
+    };
     let mut edges = [(0, 0); 48];
     let mut n = 0;
     let mut start = 0;
@@ -21,7 +29,7 @@ pub(super) fn fit(
             let dx = b.x - a.x;
             area -= dx as i64 * (a.y + b.y) as i64;
             if a.y == b.y && dx.abs() >= em * PX / 7 && tags[prev] & tags[i] & 1 != 0
-                && a.x.min(b.x) < em * PX * 3 / 5 && a.x.max(b.x) > em * PX * 2 / 5
+                && a.x.min(b.x) < right && a.x.max(b.x) > left
             {
                 if let Some(edge) = edges[..n].iter_mut().find(|e| e.0 == a.y && (e.1 > 0) == (dx > 0)) {
                     edge.1 += dx;
@@ -43,7 +51,7 @@ pub(super) fn fit(
         if (dx > 0) != (area > 0) || dx.abs() < min_edge { continue; }
         if count > 0 && bars[count - 1].1 >= bottom { continue; }
         let Some(&(top, _)) = edges[i + 1..n].iter().find(|&&(y, width)| {
-            (PX / 2..=108).contains(&(y - bottom)) && (width > 0) != (dx > 0) && width.abs() >= min_edge
+            (PX / 3..=108).contains(&(y - bottom)) && (width > 0) != (dx > 0) && width.abs() >= min_edge
         }) else { continue; };
         *bars.get_mut(count)? = (bottom, top);
         count += 1;
@@ -51,19 +59,40 @@ pub(super) fn fit(
     let center = |&(bottom, top): &(Pos, Pos)| (bottom + top) / 2;
     for run in bars[..count].chunk_by(|a, b| (3 * PX / 4..=9 * PX / 4).contains(&(center(b) - center(a)))) {
         if run.len() < 5 { continue; }
+        // Mincho faces can have sub-half-pixel horizontals even in bold.
+        // An isolated narrow pair in a thick stack can instead be a join.
+        let fine = run.iter().any(|&(lo, hi)| hi - lo < PX / 2);
+        let widest = run.iter().map(|&(lo, hi)| hi - lo).max()?;
+        if (fine && widest > 36) || (!bold && widest > 72) { continue; }
+        let light = !bold || fine;
         let last = run.len() - 1;
         let (low, high) = (center(&run[0]), center(&run[last]));
         let radius = last as Pos * PX;
         if high - low > 2 * radius - PX / 4 { continue; }
         // Bias a near tie upwards to keep the lower edge close to the baseline.
-        let target = ((low + high) / 2 + PX / 4).div_euclid(PX) * PX + PX / 2 - radius;
-        let top = target + 2 * radius;
-        if (target - low).abs().max((top - high).abs()) > 5 * PX / 2 { continue; }
+        let mut target = ((low + high) / 2 + PX / 4).div_euclid(PX) * PX + PX / 2 - radius;
         let min = points.iter().map(|p| p.y).min()?;
         let max = points.iter().map(|p| p.y).max()?;
-        // Retain roughly one pixel of ink per stroke, with an open row
-        // between them. Interpolate joins and stems monotonically.
-        let half = |i: usize| ((run[i].1 - run[i].0) / 2).clamp(30, 36);
+        // Keep the feet of a shallow box on its bottom row. Ignore faint
+        // overshoot below the baseline when choosing that row. Spend the
+        // odd pixel above, only with room for the upper component.
+        let baseline = (min + PX / 4).div_euclid(PX);
+        let box_base = run[0].0 - min <= if light { 5 * PX / 4 } else { PX / 2 };
+        if light && box_base && target.div_euclid(PX) < baseline && max - high >= 5 * PX {
+            target += PX;
+        }
+        let top = target + 2 * radius;
+        if (target - low).abs().max((top - high).abs()) > 5 * PX / 2 { continue; }
+        // Preserve thin horizontal strokes. The native bold mask is
+        // attenuated once more before insertion into the atlas.
+        let half = |i: usize| {
+            let r = (run[i].1 - run[i].0) / 2;
+            if bold {
+                if fine { 23 } else { r.clamp(30, 36) }
+            } else {
+                r.clamp(18, 31)
+            }
+        };
         let outside = |shift: Pos, room: Pos, dist: Pos| {
             let outer = shift.clamp(-PX, PX.min(room.max(0)));
             let span = (2 * PX).max((shift - outer).abs() + PX / 2);
@@ -72,7 +101,11 @@ pub(super) fn fit(
         let remap = |y: Pos| {
             if y <= run[0].0 {
                 let base = target - half(0);
-                if run[0].0 - min <= PX / 2 { return base; }
+                if box_base {
+                    // Leave enough of the feet to reach the original baseline.
+                    let foot = if light { (run[0].0 - y).min((base - min).max(0)) } else { 0 };
+                    return base - foot;
+                }
                 return y - outside(run[0].0 - base, min - bounds.0, run[0].0 - y);
             }
             for (i, &(lo, hi)) in run.iter().enumerate() {
@@ -99,6 +132,9 @@ pub(super) fn fit(
         let drop = min.div_euclid(PX) - (bottom + delta).div_euclid(PX);
         let rise = (top + delta - 1).div_euclid(PX) - (max - 1).div_euclid(PX);
         let raise = drop > rise && drop > 0 && top + delta + PX <= bounds.1;
+        if light && (rise > 1 || (bottom + delta).div_euclid(PX) + Pos::from(raise) < baseline) {
+            continue;
+        }
         if drop > 1 || (drop == 1 && rise > 1) { continue; }
         for p in points { p.y = remap(p.y) + delta; }
         let extra_width = ((top - bottom) - (max - min)).clamp(0, PX);
@@ -134,7 +170,7 @@ mod tests {
         for reverse in [false, true] {
             let mut points = divided_bars(3 * PX / 2);
             if reverse { points.reverse(); }
-            let adjustment = fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX)).unwrap();
+            let adjustment = fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true).unwrap();
             if reverse { points.reverse(); }
             assert!(adjustment.extra_width <= 3 * PX / 2);
             for (i, pair) in points.chunks_exact(8).enumerate() {
@@ -146,6 +182,62 @@ mod tests {
         }
     }
 
+    fn thin_stack() -> (Vec<Vector>, Vec<i16>) {
+        let mut points = divided_bars(96);
+        for p in &mut points {
+            if p.y % 96 == PX {
+                p.y -= 36;
+            }
+            p.y -= PX + 8 * (p.y / 96);
+        }
+        // Short feet below the first bar and an upper component with room.
+        for y in [-116, 880] {
+            points.extend([
+                Vector { x: PX, y },
+                Vector { x: 2 * PX, y },
+                Vector { x: 2 * PX, y: y + 8 },
+                Vector { x: PX, y: y + 8 },
+            ]);
+        }
+        (points, (1..=14).map(|n| n * 4 - 1).collect())
+    }
+
+    #[test]
+    fn thin_stacks_keep_their_bottom_row_and_open_gaps_in_both_weights() {
+        for (bold, width) in [(false, 36), (true, 46)] {
+            let (mut points, ends) = thin_stack();
+            let result = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), bold).unwrap();
+            assert!(!result.raise);
+            assert_eq!(points.iter().map(|p| p.y).min().unwrap().div_euclid(PX), -2);
+            for (i, bar) in points[..48].chunks_exact(8).enumerate() {
+                let center = (bar[0].y + bar[2].y) / 2;
+                assert_eq!(center, -96 + i as Pos * 2 * PX);
+                assert_eq!(bar[2].y - bar[0].y, width);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_thin_stack_without_room_above_before_mutating_points() {
+        let (mut points, ends) = thin_stack();
+        for p in &mut points[52..] {
+            p.y -= 3 * PX;
+        }
+        let ys: Vec<_> = points.iter().map(|p| p.y).collect();
+        assert!(fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false).is_none());
+        assert!(points.iter().map(|p| p.y).eq(ys));
+    }
+
+    #[test]
+    fn a_single_thin_pair_in_a_thick_stack_is_not_a_hairline_stack() {
+        let mut points = divided_bars(96);
+        for p in &mut points[..8] {
+            if p.y == PX { p.y = 28; }
+        }
+        let ends: Vec<i16> = (1..=12).map(|n| n * 4 - 1).collect();
+        assert!(fit(&mut points, &ends, &[1; 48], 16, (-4 * PX, 15 * PX), true).is_none());
+    }
+
     #[test]
     fn reject_sparse_short_and_clipped_stacks_before_mutating_points() {
         let ends: Vec<i16> = (1..=12).map(|n| n * 4 - 1).collect();
@@ -153,7 +245,7 @@ mod tests {
             let mut points = divided_bars(step);
             points.truncate(count * 4);
             let ys: Vec<_> = points.iter().map(|p| p.y).collect();
-            assert!(fit(&mut points, &ends[..count], &[1; 48], 16, (-4 * PX, top * PX)).is_none());
+            assert!(fit(&mut points, &ends[..count], &[1; 48], 16, (-4 * PX, top * PX), true).is_none());
             assert!(points.iter().map(|p| p.y).eq(ys));
         }
     }
