@@ -146,10 +146,7 @@ impl SeatSession {
         // libseat reports a closed seatd connection as "no events". Without
         // this, the socket stays readable and wakes the main loop forever.
         if !processed {
-            let mut fd = libc::pollfd { fd: self.get_fd()?, events: 0, revents: 0 };
-            // SAFETY: one descriptor owned by the open seat, no blocking.
-            unsafe { libc::poll(&mut fd, 1, 0) };
-            anyhow::ensure!(fd.revents & (libc::POLLHUP | libc::POLLERR) == 0, "Seat connection closed");
+            check_connection(self.get_fd()?)?;
         }
         Ok(processed)
     }
@@ -223,6 +220,14 @@ impl SeatSession {
     }
 }
 
+fn check_connection(socket: RawFd) -> Result<()> {
+    let mut fd = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: poll gets one valid pollfd and does not retain it.
+    unsafe { libc::poll(&mut fd, 1, 0) };
+    anyhow::ensure!(fd.revents & (libc::POLLHUP | libc::POLLERR) == 0, "Seat connection closed");
+    Ok(())
+}
+
 impl Drop for SeatSession {
     fn drop(&mut self) {
         self.drain_closes();
@@ -237,36 +242,15 @@ impl Drop for SeatSession {
 mod tests {
     use super::*;
 
-    // Note: These tests require seatd or logind to be running
-    // and the user to have appropriate permissions.
-    // Skip in CI environment.
-
     #[test]
-    #[ignore = "requires root and the seatd program"]
-    fn a_stopped_seatd_is_an_error() {
-        let socket = "/run/seatd.sock";
-        let mut daemon = std::process::Command::new("seatd").env("SEATD_VTBOUND", "0").spawn().unwrap();
-        std::env::set_var("LIBSEAT_BACKEND", "seatd");
-        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
-        for _ in 0..100 {
-            if Path::new(socket).exists() { break; }
-            wait();
-        }
-        let mut session = SeatSession::open().unwrap();
-        for _ in 0..10 { session.dispatch().unwrap(); }
-        assert!(session.is_active());
-        daemon.kill().unwrap();
-        daemon.wait().unwrap();
-        let mut failed = false;
-        for _ in 0..50 {
-            failed = session.dispatch().is_err();
-            if failed { break; }
-            wait();
-        }
-        let _ = std::fs::remove_file(socket);
-        assert!(failed);
+    fn a_closed_seat_socket_is_an_error() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        check_connection(client.as_raw_fd()).unwrap();
+        drop(server);
+        assert!(check_connection(client.as_raw_fd()).is_err());
     }
 
+    // Requires a running seatd or logind and permission to open a session.
     #[test]
     #[ignore]
     fn test_open_session() {
