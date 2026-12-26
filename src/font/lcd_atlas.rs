@@ -78,6 +78,36 @@ pub enum FontStyle {
     BoldItalic,
 }
 
+impl GlyphKey {
+    pub(crate) fn shaped(style: FontStyle, glyph_id: u16) -> Self {
+        // 0 is the regular face, 1 the CJK fallback. Styled glyph IDs are
+        // local to the selected sibling and must never alias those faces.
+        let font_idx = match style {
+            FontStyle::Regular => 0,
+            FontStyle::Bold => 2,
+            FontStyle::Italic => 3,
+            FontStyle::BoldItalic => 4,
+        };
+        Self { font_idx, glyph_id }
+    }
+}
+
+// Each set of sibling faces owns its own glyph ID namespace. Use a
+// generation rather than just the size, since two resizes can occur
+// between frames, or a new atlas can have the same metrics.
+fn next_style_generation() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct StyledFace {
+    font: FtFont,
+    data: Option<super::fontconfig::FontData>,
+    // Printable ASCII is LTR, with either Latin or unset script.
+    plans: [std::cell::OnceCell<rustybuzz::ShapePlan>; 2],
+}
+
 // Center the em box of the selected CJK fallback, never the ink bounds.
 // Keep a common origin for punctuation, kana and synthetic bold variants.
 fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
@@ -232,7 +262,7 @@ pub struct LcdGlyphAtlas {
     // FreeType font
     font_main: FtFont,
     // Cache successful lookups and misses until the next font size change.
-    styles: [std::cell::OnceCell<Option<FtFont>>; 3],
+    styles: [std::cell::OnceCell<Option<StyledFace>>; 3],
     cjk_bold: std::cell::OnceCell<Option<FtFont>>,
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
@@ -244,6 +274,7 @@ pub struct LcdGlyphAtlas {
     /// Fallback font that supplied each cached regular glyph
     fallback_sources: HashMap<char, FallbackKey>,
     font_size: u32,
+    pub(super) style_generation: usize,
     /// LCD settings (stored for creating fallback fonts)
     lcd_mode: LcdMode,
     lcd_filter: LcdFilterMode,
@@ -393,6 +424,7 @@ impl LcdGlyphAtlas {
             solid_uv,
             font_main,
             styles: Default::default(),
+            style_generation: next_style_generation(),
             cjk_bold: Default::default(),
             font_symbols,
             font_cjk,
@@ -937,20 +969,93 @@ impl LcdGlyphAtlas {
         }
     }
 
-    fn native_style(&mut self, ch: char, style: FontStyle, phase: SubpixelPhase) -> Option<FtGlyph> {
+    fn style_face(&mut self, style: FontStyle) -> Option<&mut StyledFace> {
         let (slot, bold, italic) = match style {
             FontStyle::Regular => return None,
             FontStyle::Bold => (0, true, false),
             FontStyle::Italic => (1, false, true),
             FontStyle::BoldItalic => (2, true, true),
         };
-        // Preserve the fallback chain for characters absent from the main face.
-        self.font_main.get_glyph_index(ch).filter(|&id| id != 0)?;
         let face = &mut self.styles[slot];
         face.get_or_init(|| {
-            self.font_main.styled_face(bold, italic, self.lcd_filter, self.lcd_weights)
+            let (font, data) = self.font_main.styled_face(bold, italic, self.lcd_filter, self.lcd_weights)?;
+            Some(StyledFace { font, data, plans: Default::default() })
         });
-        let glyph = face.get_mut()?.as_mut()?.rasterize_with_phase(ch, phase)?;
+        face.get_mut()?.as_mut()
+    }
+
+    // Only accept substitutions that preserve the fixed grid exactly.
+    // Missing real styles, offsets, merged clusters and proportional runs
+    // all keep the normal per-character (including synthetic) fallback.
+    pub(super) fn shape_operators(
+        &mut self,
+        style: FontStyle,
+        text: &[u8],
+        features: &[rustybuzz::Feature],
+    ) -> Option<(rustybuzz::GlyphBuffer, u32, u32)> {
+        if text.len() > u32::BITS as usize { return None; }
+        for &byte in text {
+            self.font_main.get_glyph_index(char::from(byte)).filter(|&id| id != 0)?;
+        }
+        let sibling = self.style_face(style)?;
+        let data = sibling.data.as_ref()?;
+        let face = rustybuzz::Face::from_slice(&data.bytes, data.index)?;
+        let advance = face.glyph_hor_advance(face.glyph_index('M')?)?;
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        for (i, &byte) in text.iter().enumerate() {
+            let ch = char::from(byte);
+            if face.glyph_hor_advance(face.glyph_index(ch)?)? != advance { return None; }
+            buffer.add(ch, i as u32);
+        }
+        buffer.guess_segment_properties();
+        let script = match buffer.script() {
+            rustybuzz::script::UNKNOWN => None,
+            rustybuzz::script::LATIN => Some(rustybuzz::script::LATIN),
+            _ => return None,
+        };
+        let plan = sibling.plans[usize::from(script.is_some())].get_or_init(|| {
+            rustybuzz::ShapePlan::new(&face, buffer.direction(), script, None, features)
+        });
+        let shaped = rustybuzz::shape_with_plan(&face, plan, buffer);
+        if shaped.len() != text.len() { return None; }
+        let mut changed = 0;
+        let mut joins = 0;
+        let mut right = 0;
+        for (i, (g, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
+            if g.cluster != i as u32 || g.glyph_id == 0 || pos.x_advance != i32::from(advance)
+                || pos.x_offset != 0 || pos.y_offset != 0 || pos.y_advance != 0
+            {
+                return None;
+            }
+            if g.glyph_id == u32::from(face.glyph_index(char::from(text[i]))?.0) {
+                right = 0;
+                continue;
+            }
+            // Neighbors supply contextual rules, not additional glyph
+            // substitutions. Reject replacements involving nonoperators.
+            if !text[i].is_ascii_punctuation() { return None; }
+            changed |= 1 << i;
+            // Some fonts join two operator pieces with equal, opposite
+            // overhangs. The second piece's faint fringe would paint over
+            // the first piece's solid stroke. Keep true ligature overhangs
+            // (a blank followed by a multi-cell glyph) entirely intact.
+            let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id as u16);
+            if let Some(bounds) = face.glyph_bounding_box(id) {
+                if right > 0 && right == -i32::from(bounds.x_min) && right <= i32::from(advance) / 8 {
+                    joins |= 1 << i;
+                }
+                right = i32::from(bounds.x_max) - i32::from(advance);
+            } else {
+                right = 0;
+            }
+        }
+        (changed != 0).then_some((shaped, changed, joins))
+    }
+
+    fn native_style(&mut self, ch: char, style: FontStyle, phase: SubpixelPhase) -> Option<FtGlyph> {
+        // Preserve the fallback chain for characters absent from the main face.
+        self.font_main.get_glyph_index(ch).filter(|&id| id != 0)?;
+        let glyph = self.style_face(style)?.font.rasterize_with_phase(ch, phase)?;
         (glyph.advance == self.cell_width).then_some(glyph)
     }
 
@@ -1119,6 +1224,8 @@ impl LcdGlyphAtlas {
         let face = match key.font_idx {
             0 => Some(&self.font_main),
             1 => self.font_cjk.as_ref(),
+            2..=4 => self.styles[key.font_idx as usize - 2].get()
+                .and_then(Option::as_ref).map(|style| &style.font),
             _ => None,
         };
         if let Some(ft_glyph) = face.and_then(|f| f.rasterize_glyph_id(key.glyph_id as u32)) {
@@ -1305,6 +1412,7 @@ impl LcdGlyphAtlas {
 
         (self.cell_width, self.cell_height, self.ascent) = Self::metrics(&self.font_main, new_size);
         self.styles = Default::default();
+        self.style_generation = next_style_generation();
         self.cjk_bold = Default::default();
         self.font_size = new_size_u32;
 

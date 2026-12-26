@@ -25,7 +25,7 @@ pub struct FontData {
 }
 
 impl FontMatch {
-    fn load(&self) -> Result<FontData> {
+    pub(super) fn load(&self) -> Result<FontData> {
         Ok(FontData { bytes: load_font_file(&self.path)?.into(), index: self.index })
     }
 }
