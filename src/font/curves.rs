@@ -226,7 +226,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGly
     if unsafe { ffi::FT_Outline_Get_Bitmap(slot.raw().library, &mut path, &target) } != 0 {
         return None;
     }
-    even_strokes(&mut bitmap, width as usize);
+    even_strokes(&mut bitmap, width as usize, kana);
     if !kana {
         separate_verticals(&mut bitmap, width as usize);
     }
@@ -241,9 +241,55 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32) -> Option<FtGly
     })
 }
 
-// The contrast cutoff makes a thin diagonal look pinched next to a
-// nearly solid pixel. Lift only its weak edges, by at most 15/255.
-fn even_strokes(pixels: &mut [u8], width: usize) {
+// Work from the weaker edge to the stronger one, independent of orientation.
+// The nearly solid middle sample stays fixed.
+fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
+    let edges = weak.saturating_add(strong);
+    let gain = (peak - 224) / 3;
+    // A light edge can fall below the contrast cutoff. Taper the extra
+    // lift out by 32/255. Stop lifting when the edges total 128/255.
+    let extra = (32u8.saturating_sub(weak) / 2).min(gain / 2);
+    let lift = (gain + extra)
+        .min(128u8.saturating_sub(edges) / 2)
+        .min(weak);
+    let (lo, hi) = (weak + lift, strong + lift);
+    if !kana {
+        return (lo, hi);
+    }
+
+    // A curve passing close to a pixel center can still look pinched.
+    // Taper off at tips and at wider strokes. With only one covered
+    // edge, reinforce that edge alone and leave the blank side empty.
+    let thin = (peak - 224)
+        .min(20)
+        .min(edges.saturating_sub(32))
+        .min(88u8.saturating_sub(edges))
+        / 2;
+    if weak == 0 {
+        return (0, strong + thin);
+    }
+    let both = (thin / 3).min(weak - lift);
+
+    // The contrast curve pulls the visible center toward the stronger
+    // edge. Transfer at most 10/255 back, keeping the donor above the
+    // cutoff. The empirical ceiling falls as the donor darkens to avoid
+    // overcorrecting light text on black.
+    let ceiling = 64 - hi / 5;
+    let transfer = ceiling
+        .saturating_sub(lo)
+        .min((hi - lo) / 8)
+        .min(peak - 224)
+        .min(10)
+        .min(lo.saturating_sub(10))
+        .min(hi.saturating_sub(24))
+        .min(192u8.saturating_sub(hi));
+    // Bringing the weak edge above the cutoff can also increase the
+    // apparent weight. Ease back the larger symmetric lifts in that case.
+    let trim = (transfer / 2).min(lift.saturating_sub(7));
+    (lo + both + transfer - trim, hi + both - transfer - trim)
+}
+
+fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
     let src = pixels.to_vec();
     let height = src.len() / width;
     for (i, &peak) in src.iter().enumerate() {
@@ -267,23 +313,26 @@ fn even_strokes(pixels: &mut [u8], width: usize) {
         }
         for (step, pos, limit) in [(1, x, width), (width, y, height)] {
             let (l, r) = (src[i - step], src[i + step]);
-            let edges = l.saturating_add(r);
-            if edges >= 128 || l == 0 || r == 0 {
+            if l.max(r) >= 192 || (!kana && (l.saturating_add(r) >= 128 || l == 0 || r == 0)) {
                 continue;
             }
             // Preserve gaps next to another stroke.
             if (pos >= 2 && src[i - 2 * step] > l) || (pos + 2 < limit && src[i + 2 * step] > r) {
                 continue;
             }
-            let gain = (peak - 224) / 3;
-            let weak = l.min(r);
-            // With off-center strokes the weaker edge can fall below
-            // the contrast cutoff. Taper the extra lift out by 32/255.
-            let extra = (32u8.saturating_sub(weak) / 2).min(gain / 2);
-            let d = (gain + extra).min((128 - edges) / 2).min(weak);
-            // A bend can reach one sample from both axes.
-            pixels[i - step] = pixels[i - step].max(l + d);
-            pixels[i + step] = pixels[i + step].max(r + d);
+            let (lo, hi) = stroke_edges(l.min(r), l.max(r), peak, kana);
+            let (a, b) = if l <= r { (lo, hi) } else { (hi, lo) };
+            // At a bend, keep the higher of two proposed corrections.
+            // Ignore unchanged samples so either axis can reduce coverage.
+            for (j, value) in [(i - step, a), (i + step, b)] {
+                if value != src[j] {
+                    pixels[j] = if pixels[j] == src[j] {
+                        value
+                    } else {
+                        pixels[j].max(value)
+                    };
+                }
+            }
         }
     }
 }
@@ -376,31 +425,72 @@ mod tests {
         // A slice through the upper right of の. One edge is below
         // the default contrast cutoff and the other is clearly visible.
         let mut arc = [122, 234, 7, 17, 251, 73, 0, 214, 120];
-        even_strokes(&mut arc, 3);
+        let mut kana = arc;
+        even_strokes(&mut arc, 3, false);
         assert_eq!(arc, [122, 234, 7, 30, 251, 86, 0, 214, 120]);
+        even_strokes(&mut kana, 3, true);
+        assert_eq!(kana, [122, 234, 7, 34, 251, 76, 0, 214, 120]);
         let mut faint = [122, 234, 7, 2, 255, 73, 0, 214, 120];
-        even_strokes(&mut faint, 3);
+        even_strokes(&mut faint, 3, false);
         assert_eq!(faint, [122, 234, 7, 4, 255, 75, 0, 214, 120]);
+    }
+
+    #[test]
+    fn balance_kana_edges_across_both_axes() {
+        // Right sweep of ヴ. The edge sum is already high enough.
+        let original = [0, 171, 200, 29, 250, 106, 175, 228, 9];
+        let mut han = original;
+        even_strokes(&mut han, 3, false);
+        assert_eq!(han, original);
+        let mut kana = original;
+        even_strokes(&mut kana, 3, true);
+        assert_eq!(kana, [0, 171, 200, 38, 250, 97, 175, 228, 9]);
+        let transpose = |a: [u8; 9]| std::array::from_fn(|i| a[i % 3 * 3 + i / 3]);
+        let mut turned: [u8; 9] = transpose(original);
+        even_strokes(&mut turned, 3, true);
+        assert_eq!(turned, transpose(kana));
+        let mut reversed = original;
+        reversed.reverse();
+        even_strokes(&mut reversed, 3, true);
+        reversed.reverse();
+        assert_eq!(reversed, kana);
+
+        // Avoid moving coverage out of a neighbor or across a gap.
+        let gap = [0, 171, 200, 0, 29, 250, 106, 160, 175, 228, 9, 0];
+        let mut adjacent = gap;
+        even_strokes(&mut adjacent, 4, true);
+        assert_eq!(adjacent, gap);
+    }
+
+    #[test]
+    fn keep_thin_kana_turns_visible_without_filling_blank_edges() {
+        // Two successive rows through the left stroke of ぼ.
+        let mut stroke = [0, 241, 74, 25, 255, 27, 62, 244, 0, 95, 210, 0];
+        even_strokes(&mut stroke, 3, true);
+        assert_eq!(stroke, [0, 241, 74, 41, 255, 43, 72, 244, 0, 95, 210, 0]);
+        assert_eq!(stroke_edges(0, 20, 255, true), (0, 20));
+        assert_eq!(stroke_edges(0, 128, 255, true), (0, 128));
+        assert_eq!(stroke_edges(23, 24, 225, true), (23, 24));
     }
 
     #[test]
     fn reinforce_only_the_partial_edges_of_a_slanted_stroke() {
         let mut pixels = [0, 163, 193, 0, 0, 38, 252, 63, 0, 0, 177, 178];
-        even_strokes(&mut pixels, 4);
+        even_strokes(&mut pixels, 4, false);
         assert_eq!(pixels, [0, 163, 193, 0, 0, 47, 252, 72, 0, 0, 177, 178]);
         let mut turned = [0, 0, 0, 163, 38, 0, 193, 252, 177, 0, 63, 178];
-        even_strokes(&mut turned, 3);
+        even_strokes(&mut turned, 3, false);
         assert_eq!(turned, [0, 0, 0, 163, 47, 0, 193, 252, 177, 0, 72, 178]);
         let flat = [36, 255, 36, 36, 255, 36, 36, 255, 36];
         let gap = [163, 193, 0, 0, 38, 252, 63, 160, 0, 177, 178, 0];
         let mut adjacent = gap;
-        even_strokes(&mut adjacent, 4);
+        even_strokes(&mut adjacent, 4, false);
         assert_eq!(adjacent, gap);
         let empty = [163, 193, 0, 0, 252, 63, 0, 177, 178];
         let wrap = [0, 80, 255, 40, 0, 0, 50, 0, 0];
         for input in [flat, empty, wrap] {
             let mut samples = input;
-            even_strokes(&mut samples, 3);
+            even_strokes(&mut samples, 3, false);
             assert_eq!(input, samples);
         }
     }

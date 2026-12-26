@@ -1256,3 +1256,40 @@ stroke pass to Han reduced the median time to load and rasterize a kana
 glyph from 9.53 to 9.13 microseconds at 16 px. At each size the scan of
 21,168 characters in three phases found identical masks, and all five
 Ubuntu Server screenshots matched the unoptimized version byte for byte.
+
+### Following the center of a kana curve
+
+In 246dec7, the lower sweep of ヴ had a visible step on white. When
+the lighter edge of a diagonal falls near the contrast cutoff, the
+visible center moves toward the other edge. In ぼ, two rows near the
+top of the left stroke looked thinner than the rest. Moving the stroke
+sideways sharpened its middle but introduced a kink near the hook.
+
+Keep the outline and placement fixed. On isolated diagonals in the
+small grayscale kana path, transfer up to 10/255 of mask coverage from
+the stronger edge to the weaker one. Limit the transfer as the stronger
+edge approaches full coverage, especially to avoid overcorrecting white
+on black. Reduce the existing symmetric lift when the transfer already
+makes the weak edge more visible. For narrow sections with combined
+edge coverage between 32 and 88, allow up to three more levels per edge,
+or up to ten on the sole covered edge. Leave zero samples empty.
+
+In the 16 px Ubuntu Server capture with Noto Sans CJK JP, measure the
+absolute green-channel difference from the background in each pixel
+of a 20×20 cell. For ヴ, take the vertical centroid of those differences
+in columns 9 and 10 over rows 10–17, counting from zero. The distance
+between the two centers was 0.65 px in the mask before stroke adjustments.
+For ぼ, sum the differences across columns 2–6 and take the range of
+those sums over rows 4–9.
+
+| Foreground on white | ヴ before | ヴ after | ぼ before | ぼ after |
+| --- | ---: | ---: | ---: | ---: |
+| #282c34 | 0.86 px | 0.71 px | 24 | 13 |
+| #000000 | 0.81 px | 0.68 px | 19 | 19 |
+
+The change at reading size was subtle. The lower loop of ぼ still
+looked angular. The range for the upper right of の stayed at 13 on
+the default white background and rose from 25 to 27 for white on pure
+black. At 14 px the captured ぼ was unchanged. Across 21,168 characters
+at 14–18 px in three horizontal phases, only kana masks changed. All
+dimensions, bearings, advances and empty pixels were preserved.
