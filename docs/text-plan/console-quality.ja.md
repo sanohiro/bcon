@@ -58,7 +58,7 @@ BCON_FONT="$fonts/DroidSansFallbackFull.ttf" \
 | 調べたこと | 結果と採否 |
 | --- | --- |
 | S1 字の高さ [#115](https://github.com/sanohiro/bcon/pull/115)・[#121](https://github.com/sanohiro/bcon/pull/121) | 14〜18px の細い横画が重なる漢字では、薄い輪郭端を考慮して横画を収める範囲を先に決める。下端を保ち、必要なら上に1行使う。IPA明朝「停・事」の上への伸びを抑えた。Noto Serif CJK JP の16px「警報」は通常・太字とも下端が揃う。従来から上下に1行ずつ広い Noto Sans CJK JP の太字「警」はそのまま。 |
-| S2 密な漢字の太さ [#119](https://github.com/sanohiro/bcon/pull/119) | 小さい実太字の漢字は両側を濃い画素に挟まれた谷を開け、画線自体の減衰を避ける。通常字に対する太字の濃さの比は16pxの見本行で UDEV Gothic が1.04から1.13、Noto Serif CJK JP が1.13から1.26。赤チャンネルの背景との差の合計を使用。 |
+| S2 密な漢字の太さ [#119](https://github.com/sanohiro/bcon/pull/119) | 小さい実太字の漢字は両側を濃い画素に挟まれた谷を開け、画線自体の減衰を避ける。16px の先頭行（漢字28字）の通常字に対する太字の濃さの比は、比較元から最終版で UDEV Gothic が1.58から1.13、Noto Serif CJK JP が1.10から1.26。UDEV は合成太字から実太字に切り替えた直後の1.04から、画線保護で1.13に回復した。赤チャンネルの背景との差の合計を使用。 |
 | S3 書体に合わせた選択 [#116](https://github.com/sanohiro/bcon/pull/116) | 日本語等幅書体の主フォントで全角の送りが両ウェイトで1em、セル2個の幅が1emかそれより1px広いときに、同じファミリーの太字を使う。Noto Sans Mono CJK JP と UDEV Gothic で確認。 |
 | S4 和欧混植 | 16px の「警報 08:09」「検知率 87.5%」を上下1pxの試行と比較。DejaVu Sans Mono と Noto Sans CJK JP、Noto Serif CJK JP、IPA明朝の組み合わせでは通常漢字列と数字列の濃さの重心差は0.3px未満。JetBrains Mono との混植も確認し、一律の上下移動は見送った。 |
 | A1 可変書体 [#114](https://github.com/sanohiro/bcon/pull/114) | Noto Serif JP、Noto Sans JP、Cascadia Code の名前付きウェイトを描画と字形選択に反映。複数軸の主書体は従来の処理を維持した。ファイル直指定では書体の既定値になる。通常の太さを使う場合はファミリー名で指定する。 |
