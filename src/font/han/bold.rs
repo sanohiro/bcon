@@ -91,12 +91,18 @@ pub(super) fn fit(
         let delta = (bounds.1 - top).min(0) + (bounds.0 - bottom).max(0);
         if delta.abs() > PX / 8 || bottom + delta < bounds.0 || top + delta > bounds.1
             || top - bottom > (em + 2) * PX + PX / 8
+            || (top - bottom) - (max - min) > 3 * PX
         {
             continue;
         }
+        // Avoid a lone extra row below when the cell has room above.
+        let drop = min.div_euclid(PX) - (bottom + delta).div_euclid(PX);
+        let rise = (top + delta - 1).div_euclid(PX) - (max - 1).div_euclid(PX);
+        let raise = drop > rise && drop > 0 && top + delta + PX <= bounds.1;
+        if drop > 1 || (drop == 1 && rise > 1) { continue; }
         for p in points { p.y = remap(p.y) + delta; }
-        let extra_width = ((top - bottom) - (max - min)).clamp(0, 3 * PX / 2);
-        return Some(Fit { extra_width, compact_row: None, raise: false });
+        let extra_width = ((top - bottom) - (max - min)).clamp(0, PX);
+        return Some(Fit { extra_width, compact_row: None, raise });
     }
     None
 }
