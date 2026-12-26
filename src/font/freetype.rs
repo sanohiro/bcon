@@ -1191,11 +1191,20 @@ fn dense_han_compact_sizes_preserve_the_lower_edge() {
                     .map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>()
             };
             assert!(contrast(&g) > contrast(&raw), "{ch} at {phase:?}");
-            for unchanged in ['罰', 'ひ', '7'] {
-                let raw = font.rasterize_with_phase(unchanged, phase).unwrap();
-                let fitted = font.rasterize_phased_in_cell(unchanged, phase, Some(cell)).unwrap();
-                assert_eq!(raw.bitmap, fitted.bitmap);
-                assert_eq!(raw.bearing_y, fitted.bearing_y);
+            // The left stack in 罰 has room for an extra opening
+            // only at 13 px. The lower edge stays on the original row.
+            for sample in ['罰', 'ひ', '7'] {
+                let raw = font.rasterize_with_phase(sample, phase).unwrap();
+                let fitted = font.rasterize_phased_in_cell(sample, phase, Some(cell)).unwrap();
+                if sample == '罰' && size == 13 {
+                    assert_eq!(fitted.advance, raw.advance);
+                    assert_eq!(fitted.bearing_y, raw.bearing_y + 1);
+                    assert_eq!(fitted.height, raw.height + 1);
+                    assert!(contrast(&fitted) > contrast(&raw));
+                } else {
+                    assert_eq!(raw.bitmap, fitted.bitmap);
+                    assert_eq!(raw.bearing_y, fitted.bearing_y);
+                }
             }
         }
     }

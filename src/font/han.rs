@@ -404,10 +404,6 @@ pub(super) unsafe fn align(
             stack::fit(points, ends, tags, em as Pos, bounds, true, &mut trial)?
         } else {
             let fit = fit(points, ends, tags, em as Pos, bounds).or_else(|| {
-                // Keep the tighter height limits of the compact 12–13 px path.
-                if em < 14 {
-                    return None;
-                }
                 stack::fit(points, ends, tags, em as Pos, bounds, false, &mut trial)
             });
             // With no vertical fit, preserve the regular curve path in

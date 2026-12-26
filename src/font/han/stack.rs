@@ -46,7 +46,11 @@ pub(super) fn fit(
         }
         start = end as usize + 1;
     }
-    if n < 10 || area == 0 { return None; }
+    // Compact cells rarely have room for five bars. Preview even
+    // four when the horizontal extents share a column.
+    let compact = em < 14;
+    let required = if compact { 4 } else { 5 };
+    if n < 2 * required || area == 0 { return None; }
     // A bar spans only the intersection of its top and bottom edges.
     let mut bars = [(0, 0, 0, 0); 16];
     let mut count = 0;
@@ -63,7 +67,7 @@ pub(super) fn fit(
     }
     let center = |&(bottom, top, _, _): &(Pos, Pos, Pos, Pos)| (bottom + top) / 2;
     for run in bars[..count].chunk_by(|a, b| (3 * PX / 4..=9 * PX / 4).contains(&(center(b) - center(a)))) {
-        if run.len() < 5 { continue; }
+        if run.len() < required { continue; }
         // Mincho faces can have sub-half-pixel horizontals even in bold.
         // An isolated narrow pair in a thick stack can instead be a join.
         let fine = run.iter().any(|&(lo, hi, _, _)| hi - lo < PX / 2);
@@ -110,7 +114,7 @@ pub(super) fn fit(
             if bold {
                 if fine { 23 } else { r.clamp(30, 36) }
             } else {
-                r.clamp(18, 31)
+                r.clamp(if compact { 14 } else { 18 }, 31)
             }
         };
         let start = top + half(last);
@@ -165,9 +169,15 @@ pub(super) fn fit(
         // A stack without a common column can combine independent
         // radicals. Check the mask rather than rejecting every split bar.
         let disjoint = run.iter().map(|s| s.3).min()? - run.iter().map(|s| s.2).max()? < PX;
-        if light && (disjoint || extended || (!box_base && bottom + delta < min)) {
+        // Preserve the original bottom and reserve at most one extra
+        // row above, as in the compact three-bar fit.
+        if compact && (disjoint || bottom + delta != min || top + delta > max + PX || raise) {
+            continue;
+        }
+        if light && (compact || disjoint || extended || (!box_base && bottom + delta < min)) {
             *trial = Some(super::choice::Trial {
                 original: points.to_vec(),
+                compact,
                 extended,
                 disjoint,
                 first: (!box_base).then(|| remap(run[0].0) + delta),
@@ -199,6 +209,29 @@ mod tests {
             }
         }
         points
+    }
+
+    #[test]
+    fn four_compact_bars_require_a_preview_and_a_fixed_base() {
+        let mut points = Vec::new();
+        for i in 0..4 {
+            let y = 4 + 112 * i;
+            points.extend([
+                Vector { x: 2 * PX, y },
+                Vector { x: 10 * PX, y },
+                Vector { x: 10 * PX, y: y + 56 },
+                Vector { x: 2 * PX, y: y + 56 },
+            ]);
+        }
+        let mut trial = None;
+        let ends = [3, 7, 11, 15];
+        let bounds = (-3 * PX, 12 * PX);
+        assert!(fit(&mut points, &ends, &[1; 16], 14, bounds, false, &mut trial).is_none());
+        assert!(trial.is_none());
+        assert!(fit(&mut points, &ends, &[1; 16], 12, bounds, false, &mut trial).is_some());
+        assert!(trial.is_some_and(|t| t.compact));
+        assert_eq!(points[0].y, 4);
+        assert_eq!(points[12].y, 4 + 6 * PX);
     }
 
     #[test]
