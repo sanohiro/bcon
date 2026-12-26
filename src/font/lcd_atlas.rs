@@ -394,7 +394,7 @@ impl LcdGlyphAtlas {
             }
         }
         if let Some(ref cjk) = self.font_cjk {
-            if let Some(g) = cjk.rasterize_in_cell(ch, Some((self.ascent, self.cell_height))) {
+            if let Some(g) = cjk.rasterize_in_cell(ch, Some((self.cell_width, self.ascent, self.cell_height)), SubpixelPhase::Phase0) {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
@@ -684,7 +684,7 @@ impl LcdGlyphAtlas {
         } else if let Some(g) = self
             .font_cjk
             .as_mut()
-            .and_then(|f| f.rasterize_phased_in_cell(ch, phase, Some((self.ascent, self.cell_height))))
+            .and_then(|f| f.rasterize_phased_in_cell(ch, phase, Some((self.cell_width, self.ascent, self.cell_height))))
         {
             place_cjk(g, ch, self.cell_width, self.font_size)
         } else {

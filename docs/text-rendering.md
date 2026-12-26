@@ -984,3 +984,24 @@ per pass without an atlas. Four alternating pairs (ABBA BAAB) took
 17.09/16.28/14.69/14.32 µs with fitting. The extra work applies on cache
 misses. These timings exclude layout, uploads and presentation. Physical
 panels, other CJK families and end-to-end latency remain unverified.
+
+### Proportions after separating the strokes
+
+Compared with 1913c85 on the same Parallels guest. Compressing the outline
+back into its original height closed the bottom opening of 警. Widening all
+complex characters made the stroke weight less consistent across a line.
+The retained trial uses only the extra height from the first fit to set a
+width budget. Full-em Han glyphs need at least two spare pixels on each
+side. The mapping distributes up to one extra pixel per side, giving less
+to columns containing long vertical edges. It keeps the original advance,
+vertical coordinates from the first fit and horizontal subpixel offset.
+
+At 16 px, the visible bounds of 警 changed from 16×18 to 18×18 pixels
+in the black prompt capture (5% luminance threshold). The horizontal gaps
+survived. The character looks less elongated but still slightly larger
+than 察. The change is most visible in 警察警告 and 警報. It is subtle
+in running prose. The full-em regular face scan over U+4E00–U+9FFF found
+580 wider outlines at 16 px with 10×20 cells, 335 at 18 px with 11×23
+cells and none at 14 px with 8×18 cells. The narrower cells keep the
+previous vertical fit. These counts describe outline changes, not an
+assessment of every glyph. No manual font setting was added.

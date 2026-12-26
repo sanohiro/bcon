@@ -21,7 +21,7 @@ fn fit(
     tags: &[std::ffi::c_char],
     em: Pos,
     bounds: (Pos, Pos),
-) -> bool {
+) -> Option<Pos> {
     let min = em * PX / 4;
     // Bound both stack space and pair comparisons for complex outlines.
     let mut edges = [(0, 0, 0); 48];
@@ -37,7 +37,7 @@ fn fit(
             area += (a.x - b.x) as i64 * (a.y + b.y) as i64;
             if a.y == b.y && (a.x - b.x).abs() >= min && tags[prev] & tags[i] & 1 != 0 {
                 if n == edges.len() {
-                    return false;
+                    return None;
                 }
                 edges[n] = (a.y, a.x, b.x);
                 n += 1;
@@ -47,7 +47,7 @@ fn fit(
         start = next;
     }
     if n < 6 || area == 0 {
-        return false;
+        return None;
     }
     let mut bars = [Bar::default(); 16];
     let mut count = 0;
@@ -65,7 +65,7 @@ fn fit(
                 continue;
             }
             if count == bars.len() {
-                return false;
+                return None;
             }
             bars[count] = Bar {
                 y: (y + top) / 2,
@@ -83,14 +83,16 @@ fn fit(
         }
         let left = run.iter().map(|s| s.left).max().unwrap();
         let right = run.iter().map(|s| s.right).min().unwrap();
-        if right - left >= 2 * PX && spread(points, run, bounds) {
-            return true;
+        if right - left >= 2 * PX {
+            if let Some(growth) = spread(points, run, bounds) {
+                return Some(growth);
+            }
         }
     }
-    false
+    None
 }
 
-fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> bool {
+fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> Option<Pos> {
     let low = run[0].y;
     let last = run.len() - 1;
     let high = run[last].y;
@@ -98,14 +100,14 @@ fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> bool {
     // of each stem intact. Decline fits needing more than one pixel of
     // motion plus a quarter pixel of remaining antialiasing.
     if high - low >= last as Pos * PX * 7 / 4 {
-        return false;
+        return None;
     }
     let target = ((low + high) / 2).div_euclid(PX) * PX + PX / 2 - last as Pos * PX;
     let mut shifts = [0; 16];
     for (i, bar) in run.iter().enumerate() {
         let d = target + 2 * PX * i as Pos - bar.y;
         if d.abs() > PX * 5 / 4 {
-            return false;
+            return None;
         }
         shifts[i] = d.clamp(-PX, PX);
     }
@@ -137,18 +139,71 @@ fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> bool {
     let min = points.iter().map(|p| p.y).min().unwrap();
     let max = points.iter().map(|p| p.y).max().unwrap();
     if min + offset(min) < bounds.0 || max + offset(max) > bounds.1 {
-        return false;
+        return None;
     }
     for p in points {
         p.y += offset(p.y)
     }
-    true
+    Some(offset(max) - offset(min))
+}
+
+// Keep the em bounds symmetric and the advance fixed. Spend at most one pixel on each
+// side, only when vertical fitting made this character taller. Give columns
+// with long vertical stems less of the extra width than open columns.
+fn balance_width(
+    points: &mut [Vector],
+    ends: &[i16],
+    tags: &[std::ffi::c_char],
+    em: Pos,
+    phase: Pos,
+    growth: Pos,
+) {
+    let radius = (growth / 2).min(PX);
+    if radius <= 0 || !(14..=18).contains(&em) {
+        return;
+    }
+    let mut weights = [4; 18];
+    let mut start = 0;
+    for &end in ends {
+        let mut j = end as usize;
+        for i in start..=end as usize {
+            let (a, b) = (points[j], points[i]);
+            if a.x == b.x && (a.y - b.y).abs() >= PX * 3 / 2 && tags[i] & tags[j] & 1 != 0 {
+                // Protect the column containing the edge.
+                let x = a.x - phase;
+                let col = x.div_euclid(PX);
+                if (0..em).contains(&col) {
+                    weights[col as usize] = 1
+                }
+            }
+            j = i;
+        }
+        start = end as usize + 1;
+    }
+    // Integrate the weights to obtain a continuous, monotone mapping.
+    let mut prefix = [0; 19];
+    for i in 0..em as usize {
+        prefix[i + 1] = prefix[i] + weights[i];
+    }
+    let total = prefix[em as usize] * PX;
+    for p in points {
+        let x = (p.x - phase).clamp(0, em * PX);
+        let i = (x / PX).min(em - 1) as usize;
+        let distance = prefix[i] * PX + (x - i as Pos * PX) * weights[i];
+        p.x += radius * (2 * distance - total) / total;
+    }
 }
 
 /// # Safety
 /// The caller must own the freshly loaded slot with no outstanding borrows
 /// of the underlying outline points.
-pub(super) unsafe fn align(slot: &GlyphSlot, em: u32, ascent: i32, height: i32) {
+pub(super) unsafe fn align(
+    slot: &GlyphSlot,
+    em: u32,
+    ascent: i32,
+    height: i32,
+    phase: Option<Pos>,
+) {
     // Leave at least one scanline clear before the next row.
     let bounds = ((ascent - height + 1) as Pos * PX, ascent as Pos * PX);
     let o = &slot.raw().outline;
@@ -166,7 +221,16 @@ pub(super) unsafe fn align(slot: &GlyphSlot, em: u32, ascent: i32, height: i32) 
             .iter()
             .all(|p| p.x.abs_diff(0) < 4096 && p.y.abs_diff(0) < 4096)
         {
-            fit(points, ends, tags, em as Pos, bounds);
+            let Some(growth) = fit(points, ends, tags, em as Pos, bounds) else {
+                return;
+            };
+            let Some(dx) = phase else { return };
+            if points
+                .iter()
+                .all(|p| (dx..=dx + em as Pos * PX).contains(&p.x))
+            {
+                balance_width(points, ends, tags, em as Pos, dx, growth);
+            }
         }
     }
 }
@@ -199,7 +263,7 @@ mod tests {
                 }
             }
             let before = p.clone();
-            assert!(fit(&mut p, &[3, 7, 11, 15], &[1; 16], 16, (-256, 960)));
+            assert!(fit(&mut p, &[3, 7, 11, 15], &[1; 16], 16, (-256, 960)).is_some());
             for (old, new) in before.iter().zip(&p) {
                 assert_eq!(old.x, new.x);
                 assert!(old.y.abs_diff(new.y) <= 64);
@@ -216,6 +280,52 @@ mod tests {
                 last = Some(top / PX);
             }
         }
+    }
+
+    #[test]
+    fn width_follows_height_without_disturbing_subpixel_offsets() {
+        for phase in [0, 21, 43] {
+            let mut points: Vec<_> = (0..=16 * PX)
+                .map(|x| Vector { x: x + phase, y: 0 })
+                .collect();
+            let original = points.clone();
+            balance_width(&mut points, &[1024], &[1; 1025], 16, phase, 0);
+            assert_eq!(points, original);
+            balance_width(&mut points, &[1024], &[1; 1025], 16, phase, 2 * PX);
+            assert_eq!(points[0].x, phase - PX);
+            assert_eq!(points[1024].x, phase + 17 * PX);
+            assert!(points.windows(2).all(|pair| pair[0].x < pair[1].x));
+            for (a, b) in original.iter().zip(points) {
+                assert!(a.x.abs_diff(b.x) <= PX as u64);
+                assert_eq!(a.y, b.y);
+            }
+        }
+    }
+
+    #[test]
+    fn distribute_extra_width_away_from_vertical_edges() {
+        let mut p = [
+            Vector { x: 2 * PX, y: 0 },
+            Vector {
+                x: 2 * PX,
+                y: 3 * PX,
+            },
+            Vector {
+                x: 3 * PX,
+                y: 3 * PX,
+            },
+            Vector {
+                x: 4 * PX,
+                y: 3 * PX,
+            },
+            Vector {
+                x: 5 * PX,
+                y: 3 * PX,
+            },
+        ];
+        balance_width(&mut p, &[4], &[1; 5], 16, 0, 2 * PX);
+        assert_eq!(p[0].x, p[1].x);
+        assert!(p[2].x - p[1].x < p[4].x - p[3].x);
     }
 
     #[test]
@@ -237,7 +347,7 @@ mod tests {
             }
             let before = p.clone();
             let bottom = if case == 3 { 120 } else { 0 };
-            assert!(!fit(&mut p, &[3, 7, 11], &tags, 16, (bottom, 960)));
+            assert!(fit(&mut p, &[3, 7, 11], &tags, 16, (bottom, 960)).is_none());
             assert_eq!(p, before);
         }
     }

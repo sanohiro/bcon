@@ -419,10 +419,12 @@ impl FtFont {
 
     /// Rasterize character
     pub fn rasterize(&self, ch: char) -> Option<FtGlyph> {
-        self.rasterize_in_cell(ch, None)
+        self.rasterize_in_cell(ch, None, SubpixelPhase::Phase0)
     }
 
-    pub(super) fn rasterize_in_cell(&self, ch: char, cell: Option<(f32, f32)>) -> Option<FtGlyph> {
+    pub(super) fn rasterize_in_cell(
+        &self, ch: char, cell: Option<(f32, f32, f32)>, phase: SubpixelPhase,
+    ) -> Option<FtGlyph> {
         let glyph_index = self.face.get_char_index(ch as usize);
         if glyph_index.is_none() || glyph_index == Some(0) {
             return None;
@@ -436,12 +438,15 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
-        if let Some((ascent, height)) = cell {
+        if let Some((width, ascent, height)) = cell {
             if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
                 && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
             {
+                // Only widen full-em glyphs with at least two spare pixels per side.
+                let room = 2. * width >= self.size_px as f32 + 4.
+                    && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
-                unsafe { super::han::align(glyph, self.size_px, ascent as i32, height as i32); }
+                unsafe { super::han::align(glyph, self.size_px, ascent as i32, height as i32, room.then(|| phase.fixed_offset())); }
             }
         }
 
@@ -466,7 +471,7 @@ impl FtFont {
     }
 
     pub(super) fn rasterize_phased_in_cell(
-        &mut self, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32)>,
+        &mut self, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>,
     ) -> Option<FtGlyph> {
         // Apply subpixel offset
         let delta = freetype::ffi::FT_Vector {
@@ -477,7 +482,7 @@ impl FtFont {
             FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), &delta);
         }
 
-        let result = self.rasterize_in_cell(ch, cell);
+        let result = self.rasterize_in_cell(ch, cell, phase);
         unsafe {
             FT_Set_Transform(
                 self.face.raw_mut() as *mut _,
@@ -843,10 +848,13 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
     let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
     let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
         LcdFilterMode::Default, None, HintingMode::Light).unwrap();
-    let cell = Some((15., 20.));
+    let cell = Some((10., 15., 20.));
     for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
         let original = font.rasterize_with_phase('警', phase).unwrap();
         let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+        let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
+        assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
+        assert!(g.width > narrow.width && g.width <= narrow.width + 2);
         assert_eq!(g.advance, original.advance);
         assert!(g.bearing_y <= 15 && g.height as i32 - g.bearing_y <= 4);
         // Four horizontal strokes above the bottom box of the speech radical.
