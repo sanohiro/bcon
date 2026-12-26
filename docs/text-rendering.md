@@ -1434,3 +1434,38 @@ the dense Mincho and Gothic comparisons, mixed-script baselines, named
 weights, native bold and automatic font selection. The
 [glyph comparison tool](../tests/automation/README.md#finding-glyphs-to-inspect)
 helps identify cells to inspect.
+
+### Compare small masks before caching
+
+These changes apply to the existing 14–18 px light-hinted grayscale
+paths. The atlas stores just the result. There are no per-character
+offsets or extra atlas entries.
+
+- For a short bend in a kana stroke, estimate the weight of the middle
+  one or two samples and the two shoulders on both light and dark
+  backgrounds. Support only a dip in both estimates. Existing coverage
+  can become more visible at a faint edge. Empty samples stay empty.
+- At the first in-cell Han glyph on each face and size, sample unhinted
+  田 without the subpixel translation. Require three distinct strokes on
+  each axis. Use the ratio of horizontal to vertical thickness to support
+  thin horizontal ridges by at most 28/255, tapering off near changes
+  in thickness. A missing or unsuitable probe disables this adjustment.
+  Native bold gets it after its gap adjustment. Resizing clears the probe.
+- For risky light Han stacks, compare small raw masks after width fitting.
+  If bars lack a shared column, the original can win when fitting would
+  merge strokes. For a detached lower tip that gains a visible row, try
+  shortening it without moving the bars. Require the original bottom,
+  preserved openings at both thresholds and at least 95% of the fitted
+  vertical contrast. A larger displacement of six lower bars needs five
+  pixels above them, an extra opening, at least 80% of the original ink
+  and no lower visible edge. Preview failure rules out the larger shift.
+  These comparisons precede any bold gap and hairline adjustments.
+- For regular full-em Han with two spare pixels on each side and no
+  vertical fit, look for a single central gap narrower than one pixel.
+  Translate each part outwards by 1/8 px only if both have sufficient
+  vertical edges and both reduce their length-weighted split coverage.
+  For edge fraction `f` this measure is `f * (1 - f)`. The outer columns,
+  vertical positions and advance remain fixed.
+
+See the [console comparisons](text-plan/console-quality.ja.md) for the
+test faces, rejected variants and limitations of these measurements.

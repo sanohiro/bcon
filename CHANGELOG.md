@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Japanese monospace fonts and automatically selected Japanese fallbacks use matching native bold faces when available. Variable fonts with a single weight axis use the named weight selected by Fontconfig for both shaping and rendering.
 - Small Mincho and Gothic text keeps more space between crowded horizontal strokes. Thin strokes in bold kanji stay visible. Small letters, digits and punctuation have more even curves and diagonals.
+- With light hinting and grayscale rendering, thin Mincho horizontals stay clearer and tight kana curves have more even weight. Some dense kanji keep a more even lower edge or gain space between their left and right parts.
 - In grayscale mode, colored text on bright backgrounds retains more of its color at the edges.
 
 - At 14–18 px with light hinting and grayscale rendering, small Japanese curves and voicing marks are clearer in CJK fallback and Japanese monospace primary fonts. Crowded kanji strokes are easier to distinguish in regular and native bold text. Some regular 12–13 px kanji gain space between strokes while keeping the bottom edge fixed.
