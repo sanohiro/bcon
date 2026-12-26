@@ -888,7 +888,60 @@ fn check_tone(
                     assert!(value.abs_diff(expected) <= 4, "{shade} at {i}: {value} vs {expected}");
                 }
             }
+            // Colored edges should track the ink's hue while retaining
+            // the original linear luminance and monotone RGB ramps.
             gl.clear_color(1., 1., 1., 1.);
+            let luminance = |rgb: [f32; 3]| {
+                let [r, g, b] = rgb.map(crate::srgb_to_linear);
+                0.2126 * r + 0.7152 * g + 0.0722 * b
+            };
+            let mut strip = [0u8; 256 * 4];
+            for rgb in [[194u8, 38, 56], [12, 87, 205], [1, 114, 56], [255, 0, 0]] {
+                let fg = rgb.map(|c| f32::from(c) / 255.);
+                let ink = 1. - luminance(fg);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_glyph_with_info(&ramp, 0., 0., [fg[0], fg[1], fg[2], 1.], [1.; 3], 0.);
+                tr.flush(gl, atlas, W, H);
+                gl.read_pixels(0, H as i32 - 1, 256, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut strip));
+                let mut last = [255u8; 3];
+                for (i, px) in strip.chunks_exact(4).enumerate() {
+                    let color = [px[0], px[1], px[2]];
+                    let c = (1.15 * (i as f32 / 255.).powf(1.15) - 0.075).clamp(0., 1.);
+                    let expected = 1. - ink * (c + ink * c * (1. - c) * (2.4 - 1.65 * c));
+                    let actual = luminance(color.map(|v| f32::from(v) / 255.));
+                    assert!((actual - expected).abs() < 0.01, "{rgb:?} at {i}: {actual} vs {expected}");
+                    assert!((0..3).all(|j| color[j] <= last[j]), "{rgb:?} at {i}");
+                    if i == 128 && rgb == [194, 38, 56] {
+                        // A single scalar correction leaves a pink edge.
+                        assert!(color[0] > color[1].saturating_add(85), "{color:?}");
+                    }
+                    last = color;
+                }
+                assert!((0..3).all(|j| last[j].abs_diff(rgb[j]) <= 1));
+            }
+            // Crossing the background value in just one color channel
+            // should never cause a jump in the neighboring channels.
+            let mut previous = None::<[u8; 4]>;
+            for blue in 249..=251 {
+                let bg = 250. / 255.;
+                gl.clear_color(bg, bg, bg, 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_glyph_with_info(&ramp, 0., 0.,
+                    [165. / 255., 0., blue as f32 / 255., 1.], [bg; 3], 0.);
+                tr.flush(gl, atlas, W, H);
+                let mut px = [0; 4];
+                gl.read_pixels(128, H as i32 - 1, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut px));
+                if let Some(old) = previous {
+                    assert!((0..4).all(|i| old[i].abs_diff(px[i]) <= 2), "{old:?} to {px:?}");
+                }
+                previous = Some(px);
+            }
+            gl.clear_color(1., 1., 1., 1.);
+
 
             // Zero borders isolate a single sample and a two-row stroke.
             let mask = [
