@@ -1085,3 +1085,55 @@ fitted Noto Sans CJK JP glyphs moved up exactly one pixel compared with
 8cba63f. The other 344 matched pixel for pixel. The control box can
 include points outside the visible strokes, so the placement rule alone
 does not guarantee a common visible edge for every pair.
+
+### Curves and thin diagonals at 14–18 px
+
+In 4392cce the outer arc of の had a flat spot, and the short stroke on
+the right of か alternated between thick and thin rows. Two effects
+contributed. [FreeType's grayscale renderer](https://github.com/freetype/freetype/blob/master/src/smooth/ftgrays.c#L40-L64)
+computes pixel coverage from line segments that approximate the curves.
+The default gamma and contrast settings also discard coverage up to
+23/255. At a thin diagonal, one nearly solid pixel with two weak edges
+can look narrower than two moderately covered pixels.
+
+Keep light hinting and the original cell and phase. For cubic outlines
+in the regular grayscale kana and Han fallback, choose the number of
+segments per cubic with [Wang's formula as used in Skia](https://github.com/google/skia/blob/main/src/gpu/tessellate/WangsFormula.h#L22-L31).
+The target deviation is 1/64 px before rounding. FreeType fills that
+polygon at the original size. Leave crowded Han with a stem fit on the
+previous path, including the placement and small openings in 警.
+
+Refining the polygon alone improved the arc but left the weight variation
+in か. Raising weak edges throughout a glyph thickened corners in く and
+へ. The retained trial only reinforces two nonempty, lightly covered edges
+opposite each other around a strong diagonal. It skips local gaps and adds
+at most 10/255 to an edge. The shader and the atlas format are unchanged.
+
+In Parallels on Ubuntu Server, with Hack Nerd Font Mono and Noto Sans CJK
+JP at 16 px, the green-channel differences from the background summed
+across rows 6–9 of the right stroke in か were as follows. Rows and columns
+start at zero in a 20×20 double cell. The sum covers columns 13–18.
+
+| Background | 4392cce | Refined |
+| --- | --- | --- |
+| Dark | 345, 317, 345, 319 | 346, 339, 344, 347 |
+| White | 356, 283, 358, 294 | 356, 306, 357, 317 |
+
+At actual size the change was subtle. The right edge of の looked rounder.
+The diagonal in か still varied in weight on white. The captured 警, bold
+rows and Latin sample matched the baseline pixel for pixel. These checks
+cover VM captures only.
+
+For a separate geometric check, scale each hinted outline by 32 on both
+axes and average its coverage back into the original pixel grid. At 16 px
+all 88 eligible characters in the sample moved closer to this reference.
+Summed absolute differences in 8-bit coverage fell from 504 to 152 for
+か, 1173 to 194 for の, 614 to 83 for 人 and 555 to 112 for 永. The
+reference approximates area coverage. It does not measure legibility.
+
+A scan of 21,168 kana and Han characters at 14–18 px in three horizontal
+phases found no changes to mask dimensions or bearings. A 16 px pass on
+the ARM64 guest took about 12–15 microseconds per glyph originally and
+16–18 with refinement. Rendering a 4× bitmap per axis and downsampling
+took about 32 microseconds. These timings include loading and rasterizing
+each glyph once. Cached draws do not repeat the work.

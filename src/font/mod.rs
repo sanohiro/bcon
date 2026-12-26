@@ -10,6 +10,7 @@
 
 pub mod atlas;
 pub(crate) mod braille;
+mod curves;
 pub mod emoji;
 pub mod fontconfig;
 pub mod freetype;

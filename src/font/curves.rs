@@ -1,0 +1,228 @@
+//! Refine cubic curves in small grayscale CJK glyphs on a cache miss.
+use super::freetype::FtGlyph;
+use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
+
+/// Flatten in bitmap-local 26.6 coordinates. Wang's formula for a cubic
+/// with a tolerance of one coordinate unit (1/64 px) before rounding.
+/// See https://github.com/google/skia/blob/main/src/gpu/tessellate/WangsFormula.h
+fn cubic(out: &mut Vec<Vector>, [p, q, r, s]: [Vector; 4]) {
+    let squared = |a: Vector, b: Vector, c: Vector| {
+        let dx = a.x - 2 * b.x + c.x;
+        let dy = a.y - 2 * b.y + c.y;
+        dx * dx + dy * dy
+    };
+    let d = (squared(p, q, r).max(squared(q, r, s)) as f64).sqrt();
+    let n = (d * 0.75).sqrt().ceil().max(1.) as i64;
+    // The 64 px extent limit bounds n to 94 and keeps the Bernstein
+    // polynomial in range. Round just once at the output.
+    let denom = n * n * n;
+    for k in 1..n {
+        let u = n - k;
+        let eval = |a, b, c, d| {
+            (u * u * u * a + 3 * u * k * (u * b + k * c) + k * k * k * d + denom / 2) / denom
+        };
+        out.push(Vector {
+            x: eval(p.x, q.x, r.x, s.x),
+            y: eval(p.y, q.y, r.y, s.y),
+        });
+    }
+    out.push(s);
+}
+
+/// Leave the hinted slot intact so FreeType can handle any unsupported outline.
+pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
+    let outline = slot.outline()?;
+    let raw = &slot.raw().outline;
+    if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
+        return None;
+    }
+    // The iterator uses the first point of each contour as its origin.
+    // Leave quadratic outlines with implicit on-curve points to FreeType.
+    let tags = outline.tags();
+    if !tags.iter().any(|tag| tag & 3 == 2) || tags.iter().any(|tag| tag & 3 == 0) {
+        return None;
+    }
+    let mut first = 0;
+    for &end in outline.contours() {
+        if end < first || end >= raw.n_points || tags[first as usize] & 1 == 0 {
+            return None;
+        }
+        first = end + 1;
+    }
+
+    // Match FreeType's whole-pixel control box, including negative bearings.
+    let pts = outline.points();
+    let left = pts.iter().map(|p| p.x).min()?.div_euclid(64);
+    let right = pts
+        .iter()
+        .map(|p| p.x)
+        .max()?
+        .checked_add(63)?
+        .div_euclid(64);
+    let bottom = pts.iter().map(|p| p.y).min()?.div_euclid(64);
+    let top = pts
+        .iter()
+        .map(|p| p.y)
+        .max()?
+        .checked_add(63)?
+        .div_euclid(64);
+    if left < -32 || bottom < -32 || right > 32 || top > 32 || left == right || bottom == top {
+        return None;
+    }
+    let local = |p: Vector| Vector {
+        x: p.x - left * 64,
+        y: p.y - bottom * 64,
+    };
+    let mut points = Vec::with_capacity(pts.len() * 2);
+    let mut ends = Vec::with_capacity(raw.n_contours as usize);
+    for contour in outline.contours_iter() {
+        points.push(local(*contour.start()));
+        for segment in contour {
+            match segment {
+                Curve::Line(p) => points.push(local(p)),
+                Curve::Bezier3(q, r, s) => {
+                    let p = *points.last()?;
+                    cubic(&mut points, [p, local(q), local(r), local(s)]);
+                }
+                Curve::Bezier2(..) => return None,
+            }
+        }
+        // FreeType closes each contour implicitly.
+        points.pop();
+        ends.push(i16::try_from(points.len().checked_sub(1)?).ok()?);
+    }
+    let width = (right - left) as i32;
+    let height = (top - bottom) as i32;
+    let mut bitmap = vec![0; (width * height) as usize];
+    let mut on_curve = vec![1; points.len()];
+    let mut path = ffi::FT_Outline {
+        n_points: points.len().try_into().ok()?,
+        n_contours: raw.n_contours,
+        tags: on_curve.as_mut_ptr(),
+        points: points.as_mut_ptr(),
+        contours: ends.as_mut_ptr(),
+        flags: raw.flags & !ffi::FT_OUTLINE_OWNER,
+    };
+    let target = ffi::FT_Bitmap {
+        rows: height,
+        width,
+        pitch: width,
+        buffer: bitmap.as_mut_ptr(),
+        num_grays: 256,
+        pixel_mode: ffi::FT_PIXEL_MODE_GRAY as _,
+        palette_mode: 0,
+        palette: std::ptr::null_mut(),
+    };
+    // SAFETY: Each point has one tag, ends index the last point of each
+    // contour, and the target has pitch * height writable bytes. All four
+    // buffers and the slot's library live through this synchronous call.
+    if unsafe { ffi::FT_Outline_Get_Bitmap(slot.raw().library, &mut path, &target) } != 0 {
+        return None;
+    }
+    even_strokes(&mut bitmap, width as usize);
+    Some(FtGlyph {
+        bitmap,
+        width: width as u32,
+        height: height as u32,
+        bearing_x: left as i32,
+        bearing_y: top as i32,
+        advance: (slot.metrics().horiAdvance >> 6) as f32,
+    })
+}
+
+// The contrast cutoff makes a thin diagonal look pinched next to a
+// nearly solid pixel. Lift only its weak edges, by at most 10/255.
+fn even_strokes(pixels: &mut [u8], width: usize) {
+    let src = pixels.to_vec();
+    let height = src.len() / width;
+    for (i, &peak) in src.iter().enumerate() {
+        if peak <= 224 {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        if x == 0 || x + 1 == width || y == 0 || y + 1 == height {
+            continue;
+        }
+        // The stronger pair of diagonally opposite samples must describe
+        // a stroke through this pixel. Skip straight runs and corners.
+        let (nw, ne, sw, se) = (
+            src[i - width - 1],
+            src[i - width + 1],
+            src[i + width - 1],
+            src[i + width + 1],
+        );
+        if nw.min(se) <= ne.max(sw) && ne.min(sw) <= nw.max(se) {
+            continue;
+        }
+        for (step, pos, limit) in [(1, x, width), (width, y, height)] {
+            let (l, r) = (src[i - step], src[i + step]);
+            let edges = l.saturating_add(r);
+            if edges >= 128 || l == 0 || r == 0 {
+                continue;
+            }
+            // Preserve gaps next to another stroke.
+            if (pos >= 2 && src[i - 2 * step] > l) || (pos + 2 < limit && src[i + 2 * step] > r) {
+                continue;
+            }
+            let d = ((peak - 224) / 3).min((128 - edges) / 2).min(l.min(r));
+            // A bend can reach one sample from both axes.
+            pixels[i - step] = pixels[i - step].max(l + d);
+            pixels[i + step] = pixels[i + step].max(r + d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_matches_a_symmetric_arch_and_preserves_its_endpoint() {
+        let origin = Vector { x: 0, y: 0 };
+        let right = Vector { x: 1024, y: 0 };
+        let mut path = vec![origin];
+        cubic(
+            &mut path,
+            [
+                origin,
+                Vector { x: 0, y: 1024 },
+                Vector { x: 1024, y: 1024 },
+                right,
+            ],
+        );
+        assert_eq!(path.last(), Some(&right));
+        assert!(path.windows(2).all(|pair| pair[0].x <= pair[1].x));
+        let n = path.len() - 1;
+        for (i, p) in path.iter().enumerate() {
+            let t = i as f64 / n as f64;
+            assert!((p.y as f64 - 3072. * t * (1. - t)).abs() <= 0.5);
+            assert_eq!(p.x + path[n - i].x, 1024);
+        }
+        assert!(path.iter().any(|p| p.y >= 767));
+        path.clear();
+        cubic(&mut path, [right; 4]);
+        assert_eq!(path, [right]);
+    }
+
+    #[test]
+    fn reinforce_only_the_partial_edges_of_a_slanted_stroke() {
+        let mut pixels = [0, 163, 193, 0, 0, 38, 252, 63, 0, 0, 177, 178];
+        even_strokes(&mut pixels, 4);
+        assert_eq!(pixels, [0, 163, 193, 0, 0, 47, 252, 72, 0, 0, 177, 178]);
+        let mut turned = [0, 0, 0, 163, 38, 0, 193, 252, 177, 0, 63, 178];
+        even_strokes(&mut turned, 3);
+        assert_eq!(turned, [0, 0, 0, 163, 47, 0, 193, 252, 177, 0, 72, 178]);
+        let flat = [36, 255, 36, 36, 255, 36, 36, 255, 36];
+        let gap = [163, 193, 0, 0, 38, 252, 63, 160, 0, 177, 178, 0];
+        let mut adjacent = gap;
+        even_strokes(&mut adjacent, 4);
+        assert_eq!(adjacent, gap);
+        let empty = [163, 193, 0, 0, 252, 63, 0, 177, 178];
+        let wrap = [0, 80, 255, 40, 0, 0, 50, 0, 0];
+        for input in [flat, empty, wrap] {
+            let mut samples = input;
+            even_strokes(&mut samples, 3);
+            assert_eq!(input, samples);
+        }
+    }
+}

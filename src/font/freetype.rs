@@ -439,10 +439,10 @@ impl FtFont {
 
         let glyph = self.face.glyph();
         let mut han_fit = None;
-        if let Some((width, ascent, height)) = cell {
-            if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
-                && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
-            {
+        let small_gray = self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
+            && (14..=18).contains(&self.size_px);
+        if let Some((width, ascent, height)) = cell.filter(|_| small_gray) {
+            if ('一'..='鿿').contains(&ch) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
                 let room = 2. * width >= self.size_px as f32 + 4.
                     && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
@@ -451,6 +451,12 @@ impl FtFont {
                     super::han::align(glyph, self.size_px, ascent as i32, height as i32,
                         room.then(|| phase.fixed_offset()))
                 };
+            }
+            // Keep the mask and gap adjustments for crowded horizontal strokes together.
+            if han_fit.is_none() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿') {
+                if let Some(data) = super::curves::rasterize(glyph) {
+                    return Some(data);
+                }
             }
         }
 
@@ -899,11 +905,50 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
             assert!(ink_at(11, 9) < ink_at(10, 9).min(ink_at(12, 9)) / 2);
         }
         assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
-        for ch in ['あ', '報', '察', '告', 'A'] {
+        for ch in ['あ', '報', '察', '告', '日', 'A'] {
             let in_cell = font.rasterize_phased_in_cell(ch, phase, cell).unwrap();
             let base = font.rasterize_with_phase(ch, phase).unwrap();
             assert_eq!(in_cell.bearing_y, base.bearing_y);
-            assert_eq!(in_cell.bitmap, base.bitmap);
+            assert_eq!(in_cell.bearing_x, base.bearing_x);
+            assert_eq!((in_cell.width, in_cell.height), (base.width, base.height));
+            assert_eq!(in_cell.advance, base.advance);
+            if matches!(ch, '日' | 'A') {
+                assert_eq!(in_cell.bitmap, base.bitmap);
+            }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
+fn small_curves_follow_the_hinted_outline_at_native_size() {
+    let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();
+    let font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    for ch in ['か', 'の', '人', '永'] {
+        let native = font.rasterize(ch).unwrap();
+        let refined = font.rasterize_in_cell(ch, Some((10., 15., 20.)), SubpixelPhase::Phase0).unwrap();
+        let metrics = |g: &FtGlyph| (g.width, g.height, g.bearing_x, g.bearing_y, g.advance);
+        assert_eq!(metrics(&native), metrics(&refined));
+
+        // Enlarge a copy after hinting. Account for the subpixel margins
+        // cropped from the high-resolution bitmap before averaging.
+        font.face.load_char(ch as usize, LoadFlag::TARGET_LIGHT).unwrap();
+        let glyph = font.face.glyph().get_glyph().unwrap();
+        let scale = 16 << 16;
+        glyph.transform(Some(freetype::Matrix { xx: scale, xy: 0, yx: 0, yy: scale }), None).unwrap();
+        let high = glyph.to_bitmap(RenderMode::Normal, None).unwrap();
+        let bitmap = high.bitmap();
+        let dx = (high.left() - native.bearing_x * 16) as usize;
+        let dy = (native.bearing_y * 16 - high.top()) as usize;
+        let mut sums = vec![0u32; native.bitmap.len()];
+        for (y, row) in bitmap.buffer().chunks_exact(bitmap.pitch() as usize).enumerate() {
+            for (x, &v) in row[..bitmap.width() as usize].iter().enumerate() {
+                sums[(dy + y) / 16 * native.width as usize + (dx + x) / 16] += u32::from(v);
+            }
+        }
+        let error = |g: &FtGlyph| g.bitmap.iter().zip(&sums)
+            .map(|(&a, &sum)| u32::from(a).abs_diff((sum + 128) / 256)).sum::<u32>();
+        assert!(error(&refined) < error(&native), "{ch}");
     }
 }
