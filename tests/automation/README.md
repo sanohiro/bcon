@@ -1679,3 +1679,47 @@ with your SSH destination and open [the comparison](http://127.0.0.1:8765/).
 Use the arrow keys to switch images at the same position. The viewer labels
 the two inputs. For a blind comparison, randomize their order and keep the
 key outside the served directory.
+
+### Finding glyphs to inspect
+
+After reading both images at normal size, use `glyph_diff.py` to locate
+changed characters. Install Pillow in a local Python environment for PNG
+input. Use two unscaled, opaque screenshots with the same dimensions, text,
+cell geometry and colors. Each sampled row needs one solid background that
+occupies more pixels than any other shade. Keep cursors and overlays out of
+the sample.
+
+```sh
+python3 tests/automation/glyph_diff.py before.png after.png \
+    --origin 8 8 --cell 10 20 --text '警報警察警告 ABC08' --unique --sort shift
+python3 tests/automation/glyph_diff.py before.png after.png \
+    --origin 8 248 --cell 20 20 --grid 29 1 --sort gaps --limit 0 --json
+python3 -m unittest discover -s tests/automation -p test_glyph_diff.py
+```
+
+The first example uses 10×20 px cells. `--text` accepts literal line breaks
+and counts precomposed wide and fullwidth characters as two columns. Use
+`--grid` for fixed rectangles, including clusters and ligatures. The second
+example inspects 29 blocks of two cells each, starting on line 13. Reported
+rows and columns start at 1 within the sample. Pixel coordinates start at 0
+in the full PNG. `--unique` keeps the highest ranked occurrence of each
+character. `--limit 0` shows every result.
+
+The tool uses 8-bit luma and reports signed changes from before to after.
+Use `--sort` to choose a view.
+
+- `change` ranks by total absolute luma difference divided by 255.
+- `ink` ranks by change in summed contrast against the row background,
+  in equivalent black-on-white pixels. Both thickness and color affect it.
+- `shift` ranks by displacement of the contrast centroid. Positive `dx` and
+  `dy` point right and down. A change in stroke weight can move the centroid.
+- `gaps` shows decreases first. For every three-pixel-wide strip, it counts
+  gaps between horizontal strokes, averaged across contrast thresholds.
+  A decrease can indicate merged strokes, lower contrast or shorter runs.
+- `edge` compares squared differences between adjacent pixels horizontally
+  and vertically, divided by summed squared contrast. Inspect large changes
+  for blur, jagged edges and changes in stroke width.
+
+A blank cell has no centroid or edge ratio. The report skips unchanged
+positions and ignores color changes at equal luma. It makes no quality
+judgment. Confirm each finding in the original screenshots.
