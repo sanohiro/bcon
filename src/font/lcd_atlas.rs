@@ -1155,6 +1155,9 @@ impl LcdGlyphAtlas {
         // Mincho glyph. Open gaps without thinning the strokes themselves.
         let preserve_strokes = han && style == FontStyle::Bold && bold.small_grayscale();
         adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, mode, preserve_strokes);
+        if preserve_strokes {
+            bold.support_hairlines(&mut glyph);
+        }
         Some(glyph)
     }
 
