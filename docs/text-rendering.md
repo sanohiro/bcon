@@ -1064,3 +1064,75 @@ An outline comparison over U+4E00–U+9FFF at 14–18 px and all three
 horizontal phases found no point changes from 324a529. For each compacted
 mask the check also verified that every nonzero sample retained at least
 half its original coverage and that changes stayed within the five rows.
+
+### Vertical placement after fitting
+
+Compared with 8cba63f. In the initial 16 px prompt, 警 already extended
+one row below 察 and 告. Moving 警 up to align the bottoms made 敬 float
+above its neighbors. In 交通費 and 運賃, 費 and 賃 gained a row at the
+top and looked high. Both read more evenly one pixel lower.
+
+[Koyama's examples of Japanese type design](https://note.com/toshi_koyama/n/nf96ef47e11e5)
+show how stroke distribution affects alignment. The [Heisei Mincho design
+account](https://www.jagat.or.jp/past_archives/story/5986.html) describes a
+slightly lower visual center for horizontal text. [Kotani et al. (2006)](https://doi.org/10.11371/iieej.35.296)
+compare perceived centers with models of stroke mass, silhouette and
+inverse-distance potential. [Kodansha's kana experiment](https://kodansha.tech/ja/blogs/aonami-font)
+also compares measured centers with running text. These studies motivated
+the comparison. None specifies a rounding rule for 16 px terminal cells.
+
+The trial preserves each glyph's own placement before fitting. Only
+consider outlines that gained one raster row at the top and kept their
+bottom row. Estimate the vertical centroid of the signed control polygons
+before and after fitting. Lower the bitmap by one pixel if the centroid
+rose by at least 36/64 px and a clear row will remain below it. The extra
+4/64 above half a pixel is an experimental margin for curved outlines.
+Measuring before width adjustment keeps horizontal phase out of the
+decision. Only the bearing changes. There is no second rasterization.
+
+#### Comparing positions
+
+For each fitted character, compare the positioned mask with the same
+FreeType Light mask before the Han fit. The table shows mean absolute
+vertical displacement in pixels across the 585 fitted glyphs at 16 px,
+phase zero. The first measure weights pixel centers by grayscale coverage.
+The second is an offline adaptation of the potential model. Evaluate
+pixel centers inside the convex hull of samples with coverage ≥64/255.
+At each center sum all ink samples weighted by their coverage divided
+by distance in pixels, with a minimum distance of one. Compute the
+vertical centroid of this field. Both measures are proxies for perception.
+
+| Placement | Moved | Coverage | Potential |
+|---|---:|---:|---:|
+| 8cba63f | 0 | 0.414 | 0.406 |
+| Prefer down whenever the visible box center rose half a pixel | 187 | 0.437 | 0.410 |
+| Move toward a common ink center at row 8.5 | 203 | 0.396 | 0.407 |
+| Undo coverage drift over half a pixel if all three phases agree | 189 | 0.359 | 0.378 |
+| Require agreement from both measures and all phases | 67 | 0.385 | 0.385 |
+| Signed control polygons, downward only | 55 | 0.392 | 0.388 |
+
+The visible box uses the outer rows with coverage ≥10/255. The
+comparisons allow at most one pixel of travel and keep one row clear
+below. The two reference-mask methods require multiple renders. The
+coverage-only method minimized its own error but raised 履 in 更新履歴
+and made it look high. The stricter agreement rule missed 費 and 賃.
+The polygon trial was consistent on both backgrounds in Parallels.
+All 55 moves reduced the coverage error at phase zero. Potential error
+increased for 亹, 攢, 置 and 霻. No reader preference study was run.
+
+The Noto Sans CJK JP regular scan covered U+4E00–U+9FFF at horizontal
+offsets 0, 21/64 and 43/64 px. For 14 through 18 px the test cells
+(width, ascent, height) were (8,13,18), (9,14,19), (10,15,20),
+(10,16,22) and (11,17,23). Respectively 87, 83, 55, 29 and 20 glyphs
+moved at every phase. Fitted outline points were unchanged. At 16 px
+the dark and light captures of all 585 fitted characters confirmed
+55 exact downward translations and 530 identical cells.
+
+```sh
+for style in '97;40' '30;107'; do
+    printf '\033[%sm警察警告　交通費　費用　運賃　書類　日暮れ　数量\033[K\033[m\n' "$style"
+    printf '\033[%sm交通費と運賃の合計を確認する。　費用　家賃　賃金\033[K\033[m\n' "$style"
+    printf '\033[%sm配置の変更　消費税の計算　賢明な判断　階層\033[K\033[m\n' "$style"
+done
+cargo test --locked --bin bcon dense_han -- --ignored
+```
