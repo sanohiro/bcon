@@ -1171,3 +1171,30 @@ matched the previous version. At 14 px 警 did not get a stem fit and
 its middle strokes still looked crowded. Pure black on white showed
 less improvement than the default colors. These are comparisons of
 pixel intensities, not a psychophysical measure of perceived weight.
+
+### Keeping the lower box open across sizes
+
+At 14, 15 and 17 px the centered fit in 4ef4f78 skipped 警. Six strokes
+in 言 need eleven rows, counting the five gaps. Centering all six
+required too much motion. The six can also split into a single stroke
+and a group of five, as in 誓 at 16 px, when the bottom box is already
+two pixels high between stroke centers.
+
+Try a second fit only after the normal groups fail. Check that the six
+bottom strokes overlap, with a long bar across the character above the
+box and the two short strokes. Allow the full two-pixel spacing in this
+group. Place the base one row below its original center and keep the feet
+on the same row. Preserve the space immediately above 言 and taper the
+remaining shift to one pixel at the top. Starting the taper immediately
+above 言 darkened the opening in the upper left of 敬. The two openings
+are tested separately, following a failure mode in
+[Yasumoto et al., Interaction 1998, Fig. 7](https://www.interaction-ipsj.org/archives/paper1998/pdf1998/paper98-049.pdf#page=6).
+Their study used stroke fonts. The checks here use grayscale CFF outlines.
+
+Across U+4E00–U+9FFF in Noto Sans CJK JP the additional fit affected
+9, 5, 7, 4 and 0 characters at 14 through 18 px respectively, in each
+of three phases. All previous fits retained their outline and placement.
+In the Ubuntu Server console, 警 grew by one row at each end at 14 and
+15 px and only at the top at 17 px. The bottom aligned with 報 at 17 px.
+Keeping the original bottom at 14 px left too little detail in 敬.
+At 16 and 18 px the existing alignment of 警 was unchanged.

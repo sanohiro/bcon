@@ -924,6 +924,38 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
 }
 
 #[test]
+#[ignore = "requires Noto Sans CJK JP regular"]
+fn dense_han_stems_keep_both_boxes_open_at_intermediate_sizes() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    for (size, width, ascent, height, bottom, gap_y) in [
+        (14, 8., 13., 18., -3, 9), (15, 9., 14., 19., -3, 9), (17, 10., 16., 22., -2, 11),
+    ] {
+        let face = finder.find_font("Noto Sans CJK JP").unwrap();
+        let mut font = FtFont::load(FaceSource::File(face), size, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+            let original = font.rasterize_with_phase('警', phase).unwrap();
+            let cell = Some((width, ascent, height));
+            let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
+            assert_eq!(g.advance, original.advance);
+            assert_eq!(g.bearing_y, original.bearing_y + 1);
+            assert_eq!(g.bearing_y - g.height as i32, bottom);
+            let ink = |x: i32, y: i32| {
+                let row = (g.bearing_y - 1 - y) as usize;
+                g.bitmap[row * g.width as usize + (x - g.bearing_x) as usize]
+            };
+            for i in 0..11 {
+                let v = ink(size as i32 / 2, bottom + i);
+                assert!(if i % 2 == 0 { v >= 130 } else { v <= 30 }, "{size} {phase:?} {i} {v}");
+            }
+            // Preserve a distinct opening between the sides of the small box in 敬.
+            let gap = ink(3, gap_y).min(ink(4, gap_y));
+            assert!(gap <= 55, "{size} {phase:?} {gap}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires Noto Sans CJK JP regular with cubic outlines"]
 fn small_curves_follow_the_hinted_outline_at_native_size() {
     let face = super::fontconfig::FontFinder::new().unwrap().find_font("Noto Sans CJK JP").unwrap();

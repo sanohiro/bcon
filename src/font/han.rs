@@ -92,12 +92,25 @@ fn fit(
         let left = run.iter().map(|s| s.left).max().unwrap();
         let right = run.iter().map(|s| s.right).min().unwrap();
         if right - left >= 2 * PX {
-            if let Some(fit) = spread(points, ends, run, bounds) {
+            if let Some(fit) = spread(points, ends, run, bounds, false) {
                 return Some(fit);
             }
         }
     }
-    None
+    // A lower component such as 言 needs eleven rows for six strokes.
+    // Its bottom box may already span exactly two pixels. Try including
+    // that stroke only after every centered fit has failed. A long bar
+    // across the glyph avoids stretching an adjacent radical.
+    let run = bars.get(..6)?;
+    if !run
+        .windows(2)
+        .all(|pair| (PX + 8..=2 * PX).contains(&(pair[1].y - pair[0].y)))
+        || run[4].right - run[4].left < em * PX * 3 / 4
+        || run.iter().map(|s| s.right).min()? - run.iter().map(|s| s.left).max()? < em * PX / 3
+    {
+        return None;
+    }
+    spread(points, ends, run, bounds, true)
 }
 
 // Look for two rows that can share one pixel on the longer side of
@@ -138,24 +151,45 @@ fn compact_band(
     None
 }
 
-fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) -> Option<Fit> {
+fn spread(
+    points: &mut [Vector],
+    ends: &[i16],
+    run: &[Bar],
+    bounds: (Pos, Pos),
+    lower: bool,
+) -> Option<Fit> {
     let low = run[0].y;
     let last = run.len() - 1;
     let high = run[last].y;
-    // Keep the center of the group within half a pixel and the thickness
-    // of each stem intact. Decline fits needing more than one pixel of
-    // motion plus a quarter pixel of remaining antialiasing.
     if high - low >= last as Pos * PX * 7 / 4 {
         return None;
     }
-    let target = ((low + high) / 2).div_euclid(PX) * PX + PX / 2 - last as Pos * PX;
+    let min = points.iter().map(|p| p.y).min().unwrap();
+    let max = points.iter().map(|p| p.y).max().unwrap();
+    let (target, limit) = if lower {
+        // Put the base one row below its original center. Leave at
+        // least four rows for the upper component after fitting.
+        let target = low.div_euclid(PX) * PX - PX / 2;
+        let top = target + 2 * PX * last as Pos;
+        if low - min > PX || max - high < 5 * PX || max + PX - (top + PX / 2) < 4 * PX {
+            return None;
+        }
+        (target, 2 * PX + PX / 4)
+    } else {
+        // Keep the center within half a pixel and allow a quarter
+        // pixel of remaining antialiasing at either extreme.
+        (
+            ((low + high) / 2).div_euclid(PX) * PX + PX / 2 - last as Pos * PX,
+            5 * PX / 4,
+        )
+    };
     let mut shifts = [0; 16];
     for (i, bar) in run.iter().enumerate() {
         let d = target + 2 * PX * i as Pos - bar.y;
-        if d.abs() > PX * 5 / 4 {
+        if d.abs() > limit {
             return None;
         }
-        shifts[i] = d.clamp(-PX, PX);
+        shifts[i] = if lower { d } else { d.clamp(-PX, PX) };
     }
     // Move the rest of the character by whole pixels to preserve its
     // existing hinting. Ease into that translation over the next pixel.
@@ -165,9 +199,19 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
     };
     let offset = |y: Pos| {
         if y < low - PX / 2 {
+            if lower {
+                // Keep the feet of the box on the same row as its base.
+                return target - PX / 2 - y;
+            }
             return outside(shifts[0], low - PX / 2 - y);
         }
         if y > high + PX / 2 {
+            if lower {
+                // Leave the small openings just above the run intact.
+                // Ease back to one pixel over at least two outer rows.
+                let start = high + 3 * PX;
+                return shifts[last] + (PX - shifts[last]) * (y - start).max(0) / (max - start);
+            }
             return outside(shifts[last], y - high - PX / 2);
         }
         for i in 0..last {
@@ -182,13 +226,11 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
         }
         shifts[last]
     };
-    let min = points.iter().map(|p| p.y).min().unwrap();
-    let max = points.iter().map(|p| p.y).max().unwrap();
     if min + offset(min) < bounds.0 || max + offset(max) > bounds.1 {
         return None;
     }
     let growth = offset(max) - offset(min);
-    let band = if growth == 2 * PX {
+    let band = if !lower && growth == 2 * PX {
         compact_band(points, ends, (low, high), (min, max))
     } else {
         None
@@ -211,16 +253,24 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
     for p in points {
         p.y = fitted(p.y);
     }
-    // With only one row of residual growth a quarter pixel per side
-    // keeps the verticals of small boxes close to their hinted columns.
+    // A quarter pixel per side on compacted glyphs keeps the verticals
+    // of small boxes close to their hinted columns.
     Some(Fit {
         raise,
-        extra_width: if band.is_some() { PX / 2 } else { growth },
-        compact_row: band.map(|(dir, start)| {
-            // The two outer rows now meet in a single pixel. Round down
-            // from its center so negative coordinates select the same row.
-            (dir * (start + PX + PX / 2)).div_euclid(PX) as i32
-        }),
+        extra_width: if lower || band.is_some() {
+            PX / 2
+        } else {
+            growth
+        },
+        compact_row: if lower {
+            Some(((high + shifts[last]).div_euclid(PX) + 3) as i32)
+        } else {
+            band.map(|(dir, start)| {
+                // The two outer rows now meet in a single pixel. Round down
+                // from its center so negative coordinates select the same row.
+                (dir * (start + PX + PX / 2)).div_euclid(PX) as i32
+            })
+        },
     })
 }
 
@@ -393,6 +443,35 @@ mod tests {
                 last = Some(top / PX);
             }
         }
+    }
+
+    #[test]
+    fn lower_six_strokes_need_a_wide_bar_and_room_above() {
+        // The centered fit would move the first stem by over two pixels.
+        let mut outline = bars(&[-84, 19, 109, 183, 263, 338, 743]);
+        let ends = [3, 7, 11, 15, 19, 23, 27];
+        let tags = [1; 28];
+        let bounds = (-256, 832);
+        let mut side = outline.clone();
+        assert!(fit(&mut side, &ends, &tags, 14, bounds).is_none());
+        assert_eq!(side, outline);
+
+        outline[17].x = 840;
+        outline[18].x = 840;
+        for cell in [(-128, 832), (-256, 768)] {
+            let mut tight = outline.clone();
+            assert!(fit(&mut tight, &ends, &tags, 14, cell).is_none());
+            assert_eq!(tight, outline);
+        }
+        let before = outline.clone();
+        let result = fit(&mut outline, &ends, &tags, 14, bounds).unwrap();
+        assert!(!result.raise);
+        assert_eq!(result.compact_row, Some(10));
+        for (i, bar) in outline[..24].chunks_exact(4).enumerate() {
+            assert_eq!(bar[0].y, -160 + 2 * PX * i as Pos - 20);
+            assert_eq!(bar[2].y - bar[0].y, 40);
+        }
+        assert_eq!(outline[26].y, before[26].y + PX);
     }
 
     #[test]
