@@ -92,4 +92,52 @@ mod tests {
             0, 125, 142, 142, 255, 48,
         ]);
     }
+
+    #[test]
+    #[ignore = "requires Noto Sans CJK JP and Noto Serif CJK JP regular and bold"]
+    fn profile_uses_face_and_size_but_not_phase() {
+        use crate::font::fontconfig::FontFinder;
+        use crate::font::freetype::{
+            FaceSource, FtFont, HintingMode, LcdFilterMode, SubpixelPhase,
+        };
+        let finder = FontFinder::new().unwrap();
+        for (family, high_contrast) in [("Noto Sans CJK JP", false), ("Noto Serif CJK JP", true)] {
+            for bold in [false, true] {
+                let face = finder.find_style(family, bold, false).unwrap();
+                let mut font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+                    LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+                let cell = Some((10., 15., 20.));
+                let mut previous = None;
+                for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+                    let sample = |font: &mut FtFont| {
+                        let mut glyph = font.rasterize_phased_in_cell('田', phase, cell).unwrap();
+                        if bold { font.support_hairlines(&mut glyph); }
+                        assert_eq!(glyph.advance, 16.);
+                        glyph.bitmap
+                    };
+                    font.set_size(16).unwrap();
+                    assert!(font.hairline.get().is_none());
+                    let adjusted = sample(&mut font);
+                    let limit = *font.hairline.get().unwrap();
+                    assert_eq!(limit > 0, high_contrast);
+                    if let Some(expected) = previous.replace(limit) {
+                        assert_eq!(expected, limit);
+                    }
+                    // Disable only the final lift and compare the same hinted mask.
+                    font.hairline.take();
+                    font.hairline.set(0).unwrap();
+                    let base = sample(&mut font);
+                    assert_eq!(adjusted != base, high_contrast);
+                    assert_eq!(base.len(), adjusted.len());
+                    for (a, b) in adjusted.into_iter().zip(base) {
+                        assert!((b..=b.saturating_add(limit)).contains(&a));
+                        assert_eq!(a == 0, b == 0);
+                    }
+                }
+                font.set_size(20).unwrap();
+                font.rasterize_in_cell('警', cell, SubpixelPhase::Phase0).unwrap();
+                assert!(font.hairline.get().is_none());
+            }
+        }
+    }
 }
