@@ -1198,3 +1198,26 @@ In the Ubuntu Server console, 警 grew by one row at each end at 14 and
 15 px and only at the top at 17 px. The bottom aligned with 報 at 17 px.
 Keeping the original bottom at 14 px left too little detail in 敬.
 At 16 and 18 px the existing alignment of 警 was unchanged.
+
+### Adjacent vertical strokes
+
+At 16 px two vertical strokes on the left of 風 each straddle a pixel
+boundary. The four neighboring pixels had almost equal coverage for
+three rows. In the cubic mask, look for two pairs of approximately one
+pixel of coverage with clear flanks and similar values on consecutive
+rows. Transfer up to 24/255 from each inner pixel to its outer neighbor.
+The equal transfers preserve both total coverage and its first moment
+across the row. The mask bounds and the instance data stay the same.
+
+In the 16 px guest at phase zero, the green-channel contrast difference
+between the outer and inner pairs in 風, averaged per pair and rounded
+toward zero, changed from −1, 6, 18 to 36, 43, 56 on dark. A stronger
+middle-row adjustment made a visible dent in the vertical in 凧. Moving
+40 levels throughout a run gave a clearer gap in 風 but more abrupt
+transitions at the ends in other characters.
+
+In a scan of 21,168 characters at 16 px and phase zero, 253 of the 20,163
+cubic masks changed. Across 14–18 px and three phases all changes were
+in Han characters. The scan checked both moments row by row and verified
+reflection symmetry. The extra mask pass took about 0.65 microseconds
+per 16 px glyph on the Mac, measured without font loading or drawing.

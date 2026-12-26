@@ -120,6 +120,7 @@ pub(super) fn rasterize(slot: &GlyphSlot) -> Option<FtGlyph> {
         return None;
     }
     even_strokes(&mut bitmap, width as usize);
+    separate_verticals(&mut bitmap, width as usize);
     Some(FtGlyph {
         refined_curves: true,
         bitmap,
@@ -174,6 +175,57 @@ fn even_strokes(pixels: &mut [u8], width: usize) {
             // A bend can reach one sample from both axes.
             pixels[i - step] = pixels[i - step].max(l + d);
             pixels[i + step] = pixels[i + step].max(r + d);
+        }
+    }
+}
+
+// Two thin uprights can merge into a four-column grey band. Require
+// similar coverage on consecutive rows and blank columns on both sides.
+fn separate_verticals(pixels: &mut [u8], width: usize) {
+    if width < 4 || pixels.len() / width < 2 {
+        return;
+    }
+    // A stem is roughly one pixel of coverage spread over two columns.
+    // These bounds imply outer = 88..208 and inner = 56..176. Even after
+    // the largest transfer, every sample stays above the default cutoff
+    // of 23, so a four-column group cannot overlap one already processed.
+    let stem = |outer: i16, inner: i16| {
+        (208..=320).contains(&(outer + inner)) && (-32..=96).contains(&(outer - inner))
+    };
+    for x in 0..=width - 4 {
+        let mut previous: Option<&mut [u8; 4]> = None;
+        let mut above = false;
+        // Delay edits by one row to compare unmodified samples. The final
+        // empty row flushes any pair that touches the bottom of the mask.
+        for row in pixels.chunks_exact_mut(width).map(Some).chain([None]) {
+            let current = row.and_then(|r| {
+                if !(88..=208).contains(&r[x])
+                    || (x > 0 && r[x - 1] > 23)
+                    || (x + 4 < width && r[x + 4] > 23)
+                {
+                    return None;
+                }
+                let p: &mut [u8; 4] = (&mut r[x..x + 4]).try_into().unwrap();
+                let [a, b, c, d] = p.map(i16::from);
+                (stem(a, b) && stem(d, c)).then_some(p)
+            });
+            let mut below = false;
+            if let Some(p) = previous {
+                below = current
+                    .as_ref()
+                    .is_some_and(|q| (0..4).all(|i| p[i].abs_diff(q[i]) <= 24));
+                if above || below {
+                    // Aim for an outer-to-inner difference of 80 per stem.
+                    // Transferring t from each inner sample to the outer
+                    // one adds 4t to the combined difference. Limit the
+                    // transfer to 24/255, including at both ends of a run.
+                    let [a, b, c, d] = p.map(i16::from);
+                    let t = ((160 + b + c - a - d) / 4).clamp(0, 24) as u8;
+                    *p = [p[0] + t, p[1] - t, p[2] - t, p[3] + t];
+                }
+            }
+            previous = current;
+            above = below;
         }
     }
 }
@@ -241,6 +293,53 @@ mod tests {
             let mut samples = input;
             even_strokes(&mut samples, 3);
             assert_eq!(input, samples);
+        }
+    }
+
+    #[test]
+    fn separates_uprights_without_altering_row_weight_or_centroid() {
+        // Left outer stroke and inner box in 風 at 16 px.
+        let mut pixels = [141, 150, 123, 127, 151, 140, 123, 127, 168, 124, 123, 127];
+        let original = pixels;
+        separate_verticals(&mut pixels, 4);
+        assert_eq!(
+            pixels,
+            [165, 126, 99, 151, 175, 116, 99, 151, 192, 100, 99, 151]
+        );
+        for (a, b) in original.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+            let moments = |row: &[u8]| {
+                row.iter().enumerate().fold((0, 0), |(m, x), (i, &v)| {
+                    (m + v as usize, x + i * v as usize)
+                })
+            };
+            assert_eq!(moments(a), moments(b));
+        }
+        let mut reflected = original;
+        reflected.reverse();
+        separate_verticals(&mut reflected, 4);
+        reflected.reverse();
+        assert_eq!(pixels, reflected);
+    }
+
+    #[test]
+    fn ignores_crossings_isolated_rows_and_strokes_with_an_existing_gap() {
+        let gap = [175, 79, 79, 175];
+        let diagonal = [141, 150, 123, 127, 168, 124, 123, 127];
+        let crossing = [128; 10];
+        let solid = [255; 12];
+        let stripe = [120; 4];
+        for (src, w) in [
+            (&gap.repeat(3)[..], 4),
+            (&diagonal, 4),
+            (&crossing, 5),
+            (&solid, 4),
+            (&stripe, 4),
+            (&crossing, 0),
+            (&crossing, 2),
+        ] {
+            let mut pixels = src.to_vec();
+            separate_verticals(&mut pixels, w);
+            assert_eq!(pixels, src);
         }
     }
 }
