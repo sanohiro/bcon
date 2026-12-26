@@ -352,6 +352,12 @@ fn is_transition_char(ch: char) -> bool {
     constants::is_transition_char(ch as u32)
 }
 
+// Pass 1 must paint the background when Pass 2 skips the foreground.
+fn ink_visible(attrs: terminal::grid::CellAttrs, blink_visible: bool) -> bool {
+    use terminal::grid::CellAttrs;
+    !attrs.contains(CellAttrs::HIDDEN) && (blink_visible || !attrs.contains(CellAttrs::BLINK))
+}
+
 fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontStyle {
     use font::lcd_atlas::FontStyle;
     use terminal::grid::CellAttrs;
@@ -437,9 +443,8 @@ fn draw_block_text(
     for col in first..end {
         let cell = grid.cell(row, col);
         if col < skip || cell.width == 0 || cell.ch() == ' '
-            || cell.attrs.contains(CellAttrs::HIDDEN)
+            || !ink_visible(cell.attrs, blink_visible)
             || (col != cursor && cell.attrs.contains(CellAttrs::IS_EMOJI))
-            || (!blink_visible && cell.attrs.contains(CellAttrs::BLINK))
         {
             continue;
         }
@@ -453,8 +458,23 @@ fn draw_block_text(
         };
         let style = cell_font_style(cell.attrs);
         // The text pass draws these without a font glyph.
+        if matches!(cell.ch() as u32, 0x2580..=0x2590 | 0x2594..=0x2595) {
+            if col == cursor {
+                let (dx, dy, w, h) = drawing::geometry::block_strip(cell.ch() as u32, width, atlas.cell_height);
+                renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+            }
+            continue;
+        }
+        if (constants::SEXTANT_START..=constants::SEXTANT_END).contains(&(cell.ch() as u32)) {
+            if col == cursor {
+                drawing::geometry::sextant(cell.ch() as u32, width, atlas.cell_height, |dx, dy, w, h| {
+                    renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+                });
+            }
+            continue;
+        }
         if col == cursor && ('─'..='╿').contains(&cell.ch())
-            && draw_box_drawing(cell.ch(), x, y, cell_w, atlas.cell_height, fg, bg, atlas, renderer)
+            && draw_box_drawing(cell.ch(), x, y, width, atlas.cell_height, fg, bg, atlas, renderer)
         {
             continue;
         }
@@ -563,10 +583,6 @@ fn draw_box_drawing(
     // Line centers - where the middle of the line stroke sits
     let line_cx = (x + (cell_w - t) * 0.5).round() + t * 0.5;
     let line_cy = (y + (cell_h - t) * 0.5).round() + t * 0.5;
-    // Rectangle positions for lines
-    let rect_x = (x + (cell_w - t) * 0.5).round();
-    let rect_y = (y + (cell_h - t) * 0.5).round();
-
     if matches!(ch, '╭' | '╮' | '╰' | '╯') {
         let sx = if matches!(ch, '╭' | '╰') { 1.0 } else { -1.0 };
         let sy = if matches!(ch, '╭' | '╮') { 1.0 } else { -1.0 };
@@ -585,62 +601,9 @@ fn draw_box_drawing(
         return true;
     }
 
-    match ch {
-        '─' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            true
-        }
-        '│' => {
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┌' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '┐' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '└' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '┘' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '├' => {
-            tr.push_rect(rect_x, rect_y, x + cell_w - rect_x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┤' => {
-            tr.push_rect(x, rect_y, rect_x + t - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┬' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, rect_y, t, y + cell_h - rect_y, fg, atlas);
-            true
-        }
-        '┴' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, rect_y + t - y, fg, atlas);
-            true
-        }
-        '┼' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        _ => false,
-    }
+    drawing::box_lines::draw(ch, cell_w, cell_h, atlas.cell_width, t, |dx, dy, w, h| {
+        tr.push_rect(x + dx, y + dy, w, h, fg, atlas);
+    })
 }
 
 fn draw_coverage_row(
@@ -6754,7 +6717,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // would show through, causing visual artifacts (vertical lines)
                 let first_ch = cell.grapheme.chars().next().unwrap_or(' ');
                 let is_transition = is_transition_char(first_ch)
-                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                    && ink_visible(cell.attrs, text_blink_visible);
 
                 // For transition characters: flush current run and skip this cell
                 // The background will be handled specially in Pass 2
@@ -7064,7 +7027,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                 // SGR 8 leaves only the background, including under a
                 // selection or search tint. Do not paint a glyph mask.
-                if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
+                if !ink_visible(cell.attrs, text_blink_visible) {
                     continue;
                 }
 
@@ -7081,12 +7044,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Check INVERSE for decorations
                 let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
 
-                if cell.attrs.contains(terminal::grid::CellAttrs::BLINK) && !text_blink_visible {
-                    continue;
-                }
-
-                // Overline rendering (CSI 53 m) — skip if HIDDEN
-                if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
+                // Transition cells paint a background in the glyph pass.
+                // Defer their overlines until after that background.
+                let overline = cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE);
+                if overline && !is_transition_char(cell.ch()) {
                     let fg = dim(cell, col, foreground_at(cell, col));
                     text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
                 }
@@ -7129,7 +7090,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     continue;
                 }
 
-                if !grapheme.is_empty() && grapheme != " " && !in_ligature_continuation {
+                'cell_ink: {
+                    if grapheme.is_empty() || grapheme == " " || in_ligature_continuation {
+                        break 'cell_ink;
+                    }
                     // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
                     let fg = dim(cell, col, foreground_at(cell, col));
 
@@ -7145,11 +7109,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Use the final cell background for antialiased corners.
                     if ('─'..='╿').contains(&first_char)
                         && draw_box_drawing(
-                            first_char, x, y, cell_w, cell_h, fg, bg,
+                            first_char, x, y, cell_pixel_w, cell_h, fg, bg,
                             &glyph_atlas, &mut text_renderer,
                         )
                     {
-                        continue;
+                        break 'cell_ink;
                     }
 
                     // Half-block and Powerline characters: draw as pixel-perfect rectangles
@@ -7174,168 +7138,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
 
                         // For transition characters: use programmatic draw or glyph fallback
-                        // Block elements helper - fractional heights and widths
-                        let eighth_h = cell_h / 8.0;
-                        let eighth_w = cell_pixel_w / 8.0;
-
                         match cp {
-                            // === Block elements: U+2580-U+259F ===
-
-                            // Upper/Lower eighth blocks (vertical divisions)
-                            0x2580 => {
-                                // ▀ Upper half block (4/8 from top)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    (4.0 * eighth_h).ceil(),
-                                    fg,
-                                    &glyph_atlas,
-                                );
+                            constants::SEXTANT_START..=constants::SEXTANT_END => {
+                                drawing::geometry::sextant(cp, cell_pixel_w, cell_h, |dx, dy, w, h| {
+                                    text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
+                                });
                             }
-                            0x2581 => {
-                                // ▁ Lower one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2582 => {
-                                // ▂ Lower one quarter block (2/8)
-                                let h = (2.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2583 => {
-                                // ▃ Lower three eighths block
-                                let h = (3.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2584 => {
-                                // ▄ Lower half block (4/8)
-                                let h = cell_h - (4.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2585 => {
-                                // ▅ Lower five eighths block
-                                let h = (5.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2586 => {
-                                // ▆ Lower three quarters block (6/8)
-                                let h = (6.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2587 => {
-                                // ▇ Lower seven eighths block
-                                let h = (7.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2588 => {
-                                // █ Full block (8/8)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Left/Right eighth blocks (horizontal divisions)
-                            0x2589 => {
-                                // ▉ Left seven eighths block
-                                let w = (7.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258A => {
-                                // ▊ Left three quarters block (6/8)
-                                let w = (6.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258B => {
-                                // ▋ Left five eighths block
-                                let w = (5.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258C => {
-                                // ▌ Left half block (4/8)
-                                let w = (4.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258D => {
-                                // ▍ Left three eighths block
-                                let w = (3.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258E => {
-                                // ▎ Left one quarter block (2/8)
-                                let w = (2.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258F => {
-                                // ▏ Left one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x2590 => {
-                                // ▐ Right half block (4/8 from right)
-                                let w = (4.0 * eighth_w).floor();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
+                            0x2580..=0x2590 | 0x2594..=0x2595 => {
+                                let (dx, dy, w, h) = drawing::geometry::block_strip(cp, cell_pixel_w, cell_h);
+                                text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
                             }
 
                             // Shade blocks
@@ -7375,25 +7186,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     cell_h,
                                     shade_fg,
                                     bg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Upper and right one eighth blocks
-                            0x2594 => {
-                                // ▔ Upper one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(x, y, cell_pixel_w, h, fg, &glyph_atlas);
-                            }
-                            0x2595 => {
-                                // ▕ Right one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
                                     &glyph_atlas,
                                 );
                             }
@@ -7671,7 +7463,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 );
                             }
                         }
-                        continue;
+                        if overline {
+                            text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
+                        }
+                        break 'cell_ink;
                     }
 
                     // Emoji check (use cached IS_EMOJI flag from Cell)
@@ -7688,25 +7483,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let emoji_size = cell_h.min(cell_span_w);
                         let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
                         let emoji_y = y + (cell_h - emoji_size) / 2.0;
-                        if let Some(info) = emoji_atlas.ensure_grapheme(gl, grapheme, cell_h as u32)
+                        if let Some(info) = emoji_atlas.ensure_grapheme(grapheme, cell_h as u32)
                         {
                             emoji_renderer.push_emoji(
                                 emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
                                 info.uv_w, info.uv_h,
                             );
                             emoji_drawn = true;
-                        } else if let Some(first_emoji) =
-                            grapheme.chars().find(|c| font::emoji::is_emoji(*c))
-                        {
-                            // Retry with first emoji if entire ZWJ sequence not found
-                            if let Some(info) = emoji_atlas.ensure_glyph(first_emoji, cell_h as u32)
-                            {
-                                emoji_renderer.push_emoji(
-                                    emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
-                                    info.uv_w, info.uv_h,
-                                );
-                                emoji_drawn = true;
-                            }
                         }
                     }
                     if !emoji_drawn { 'glyph: {
@@ -8180,7 +7963,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !emoji || text.contains('\u{fe0e}') || !atlas.is_available() {
                 return false;
             }
-            let Some(info) = atlas.ensure_grapheme(gl, text, cell_h as u32) else {
+            let Some(info) = atlas.ensure_grapheme(text, cell_h as u32) else {
                 return false;
             };
             let size = cell_h.min(span);
@@ -9163,14 +8946,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
                             // Hidden text stays hidden under the cursor too.
-                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN)
-                                || (!text_blink_visible && cell.attrs.contains(terminal::grid::CellAttrs::BLINK));
+                            let hidden = !ink_visible(cell.attrs, text_blink_visible);
                             let emoji_info = (preedit_caret.is_none() && !hidden
                                 && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32)
-                                .or_else(|| cell.grapheme.chars().find(|c| font::emoji::is_emoji(*c))
-                                    .and_then(|ch| emoji_atlas.ensure_glyph(ch, cell_h as u32))))
+                            .then(|| emoji_atlas.ensure_grapheme(&cell.grapheme, cell_h as u32))
                             .flatten();
                             if let Some(info) = emoji_info {
                                 // Color emoji keep their colors on top of the block.
