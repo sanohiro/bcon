@@ -526,7 +526,7 @@ impl FtFont {
         Ok(())
     }
 
-    fn small_grayscale(&self) -> bool {
+    pub(super) fn small_grayscale(&self) -> bool {
         self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
             && (14..=18).contains(&self.size_px)
     }
