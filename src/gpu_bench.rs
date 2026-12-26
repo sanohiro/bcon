@@ -1648,3 +1648,132 @@ fn recycled_atlases_match_a_fresh_frame() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, JetBrains Mono and Fira Code with their native styles"]
+fn native_style_operators_respect_grid_and_highlight_boundaries() {
+    use crate::font::{lcd_atlas::GlyphKey, shaper::TextShaper, FontFinder};
+    use crate::terminal::grid::{CellAttrs, Color, Grid};
+    with_gl(|gl| {
+        let finder = FontFinder::new().unwrap();
+        let fbo = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let mut renderer = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        for family in ["JetBrains Mono", "Fira Code"] {
+            let face = finder.find_font(family).unwrap();
+            let bytes = std::fs::read(&face.path).unwrap();
+            let mut shaper = TextShaper::new(&bytes, face.index).unwrap();
+            let font = crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), 16,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let mut atlas = LcdGlyphAtlas::new(gl, font, 16, None, None, LcdMode::Grayscale,
+                LcdFilterMode::Default, None, false, HintingMode::Light).unwrap();
+            for size in [16, 12, 20, 16] {
+                atlas.resize(size as f32);
+                for attrs in [CellAttrs::BOLD, CellAttrs::ITALIC, CellAttrs::BOLD | CellAttrs::ITALIC] {
+                    let mut grid = Grid::new(2, 1);
+                    grid.set_attr(attrs);
+                    grid.put_char('-');
+                    grid.put_char('>');
+                    let row = grid.display_row(0, 0).unwrap();
+                    let style = crate::cell_font_style(attrs);
+                    let native = family == "JetBrains Mono" || attrs == CellAttrs::BOLD;
+                    let shaped = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas)).to_vec();
+                    if native {
+                        // Compare to an independent shape using the exact sibling.
+                        let sibling = finder.find_style(family, attrs.contains(CellAttrs::BOLD),
+                            attrs.contains(CellAttrs::ITALIC)).unwrap();
+                        let data = std::fs::read(sibling.path).unwrap();
+                        let face = rustybuzz::Face::from_slice(&data, sibling.index).unwrap();
+                        let mut buffer = rustybuzz::UnicodeBuffer::new();
+                        buffer.push_str("->");
+                        let reference = rustybuzz::shape(&face, &[], buffer);
+                        assert_eq!(reference.len(), 2);
+                        fbo.clear(gl, 1., 1., 1., 1.);
+                        renderer.begin();
+                        for (col, (slot, info)) in shaped.iter().zip(reference.glyph_infos()).enumerate() {
+                            let glyph = slot.unwrap();
+                            assert_eq!(glyph.cell_span, 1);
+                            assert_eq!(u32::from(glyph.glyph_id), info.glyph_id);
+                            let key = GlyphKey::shaped(style, glyph.glyph_id);
+                            let cached = atlas.resolve_glyph_id(key).unwrap();
+                            assert_eq!(cached.advance, atlas.cell_width);
+                            let x = (col + 1) as f32 * atlas.cell_width;
+                            renderer.push_glyph_with_info(&glyph.placed(cached), x, 40., [0., 0., 0., 1.], [1.; 3], 1.);
+                        }
+                        atlas.upload_if_dirty(gl);
+                        renderer.flush(gl, &atlas, 256, 256);
+                        let image = read(gl);
+                        // The shaft must remain solid where two glyph pieces
+                        // overlap, including when the first piece is blank.
+                        let seam = 2 * atlas.cell_width as usize;
+                        let weight = |x| (10..48).map(|y: usize| {
+                            255 - image[4 * (y * 256 + x)]
+                        }).max().unwrap();
+                        assert!(weight(seam - 2) > 128);
+                        assert!(weight(seam - 1) >= weight(seam - 2).saturating_sub(4),
+                            "{family} {style:?} {size}px");
+                        assert!(weight(seam) >= weight(seam - 2).saturating_sub(4));
+                    } else {
+                        // Fira Code has no native italic face.
+                        assert_eq!(shaped, [None; 2]);
+                    }
+                    for (cursor, selection, search) in [
+                        (Some(0), None, &[][..]), (Some(1), None, &[][..]),
+                        (None, Some((0, 1)), &[][..]), (None, None, &[(1, 2, 0)][..]),
+                    ] {
+                        assert_eq!(shaper.shape_render_row(row, cursor, selection, search, Some(&mut atlas)), [None; 2]);
+                        assert_eq!(shaper.shape_render_row(row, None, None, &[], Some(&mut atlas)), shaped);
+                    }
+                    for split in 0..4 {
+                        let mut mixed = Grid::new(2, 1);
+                        mixed.set_attr(attrs);
+                        mixed.put_char('-');
+                        match split {
+                            0 => mixed.reset_attrs(),
+                            1 => mixed.set_bg(Color::Indexed(3)),
+                            2 => mixed.set_fg(Color::Indexed(2)),
+                            _ => mixed.set_attr(CellAttrs::HIDDEN),
+                        }
+                        mixed.put_char('>');
+                        let slots = shaper.shape_render_row(mixed.display_row(0, 0).unwrap(),
+                            None, None, &[], Some(&mut atlas));
+                        assert!(slots[0].is_none());
+                        assert_eq!(slots[1].is_some(), split == 0);
+                    }
+                }
+            }
+            // Overflow both row generations and the bounded segment map.
+            // A glyph ID from one style/size must never be used in another.
+            for i in 0..600 {
+                let mut grid = Grid::new(24, 1);
+                grid.set_attr(CellAttrs::BOLD);
+                grid.put_char('-');
+                grid.put_char('>');
+                grid.put_char(' ');
+                for bit in 0..10 {
+                    grid.put_char(if i & (1 << bit) == 0 { '-' } else { '=' });
+                }
+                let row = grid.display_row(0, 0).unwrap();
+                let slots = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas));
+                assert!(slots[..2].iter().all(Option::is_some));
+            }
+            let mut grid = Grid::new(2, 1);
+            grid.set_attr(CellAttrs::BOLD);
+            grid.put_char('-');
+            grid.put_char('>');
+            let row = grid.display_row(0, 0).unwrap();
+            let before = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas)).to_vec();
+            atlas.resize(20.);
+            atlas.resize(16.);
+            let after = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas));
+            assert_eq!(after, before);
+            for slot in after {
+                let key = GlyphKey::shaped(crate::cell_font_style(CellAttrs::BOLD), slot.unwrap().glyph_id);
+                assert!(atlas.get_glyph_by_id(&key).is_none());
+                assert!(atlas.resolve_glyph_id(key).is_some());
+            }
+            atlas.destroy(gl);
+        }
+        renderer.destroy(gl);
+        fbo.destroy(gl);
+    });
+}
