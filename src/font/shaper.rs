@@ -6,7 +6,7 @@
 //! Since terminals use fixed-width grids, shaping only affects
 //! **glyph selection** (positions are fixed to cell grid).
 
-use super::lcd_atlas::LcdGlyphAtlas;
+use super::lcd_atlas::{GlyphInfo, LcdGlyphAtlas};
 use crate::terminal::grid::{Cell, CellAttrs, DisplayRow, Grid};
 use log::debug;
 use std::collections::HashMap;
@@ -37,15 +37,16 @@ fn regular_char(cell: &Cell) -> char {
 const STYLE_MASK: u32 = 3 << 21;
 
 fn cell_key(cell: &Cell, styled: bool) -> u32 {
-    let ch = if styled && cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC)
-        && cell.width == 1 && cell.grapheme.len() == 1
+    let ch = if !cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC) {
+        regular_char(cell) as u32
+    } else if styled && cell.width == 1 && cell.grapheme.len() == 1
         && cell.grapheme.as_bytes()[0].is_ascii_punctuation()
         && !cell.attrs.intersects(CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT | CellAttrs::IS_EMOJI)
     {
         let style = crate::cell_font_style(cell.attrs);
         u32::from(cell.grapheme.as_bytes()[0]) | ((style as u32) << 21)
     } else {
-        regular_char(cell) as u32
+        ' ' as u32
     };
     ch | ((cell.width as u32) << 24)
 }
@@ -55,6 +56,24 @@ fn cell_key(cell: &Cell, styled: bool) -> u32 {
 pub struct ShapedGlyph {
     pub glyph_id: u16,
     pub cell_span: u8,
+    join_left: bool,
+}
+
+impl ShapedGlyph {
+    /// Clip the shared edge on a copy. The atlas entry is also usable
+    /// elsewhere in the string without its joining neighbor.
+    pub(crate) fn placed(self, mut info: GlyphInfo) -> GlyphInfo {
+        if self.join_left && info.bearing_x < 0. {
+            let pixels = (-info.bearing_x) as u32;
+            if pixels < info.width {
+                info.bearing_x = 0.;
+                info.width -= pixels;
+                info.atlas[0] += (pixels * 2) as u16;
+                info.atlas[2] -= (pixels * 2) as u16;
+            }
+        }
+        info
+    }
 }
 
 const RUN_START: u32 = 1 << 23;
@@ -85,7 +104,7 @@ pub struct TextShaper<'a> {
     /// Previous generation of `rows`: a full cache keeps recent rows here
     /// instead of reshaping the whole screen at once.
     old_rows: RowCache,
-    styled_size: Option<u32>,
+    style_generation: Option<usize>,
     features: Vec<rustybuzz::Feature>,
     result_buf: Row,
 }
@@ -112,7 +131,7 @@ impl<'a> TextShaper<'a> {
             rows: Default::default(),
             segments: Default::default(),
             old_rows: Default::default(),
-            styled_size: None,
+            style_generation: None,
             features,
             result_buf: Vec::with_capacity(256),
         })
@@ -150,12 +169,12 @@ impl<'a> TextShaper<'a> {
         let cols = source.len();
         // An atlas resize resolves native faces again. Their availability
         // and grid compatibility can change with the new pixel size.
-        let size = atlas.as_ref().map(|a| a.font_size);
-        if size != self.styled_size {
+        let generation = atlas.as_ref().map(|a| a.style_generation);
+        if generation != self.style_generation {
             self.rows = Default::default();
             self.old_rows = Default::default();
             self.segments.clear();
-            self.styled_size = size;
+            self.style_generation = generation;
         }
         let mut has_styled = false;
         // Key by text, style and cell widths
@@ -277,9 +296,13 @@ impl<'a> TextShaper<'a> {
             for (byte, &k) in bytes.iter_mut().zip(key) {
                 *byte = k as u8;
             }
-            if let Some(run) = atlas.shape_operators(style, &bytes[..key.len()], &self.features) {
-                for (slot, info) in slots.iter_mut().zip(run.glyph_infos()) {
-                    *slot = Some(ShapedGlyph { glyph_id: info.glyph_id as u16, cell_span: 1 });
+            if let Some((run, joins)) = atlas.shape_operators(style, &bytes[..key.len()], &self.features) {
+                for (i, (slot, info)) in slots.iter_mut().zip(run.glyph_infos()).enumerate() {
+                    *slot = Some(ShapedGlyph {
+                        glyph_id: info.glyph_id as u16,
+                        cell_span: 1,
+                        join_left: joins & (1 << i) != 0,
+                    });
                 }
             }
             if self.segments.len() == 256 {
@@ -303,6 +326,7 @@ impl<'a> TextShaper<'a> {
                 self.result_buf[col] = Some(ShapedGlyph {
                     glyph_id: 0,
                     cell_span: width,
+                    join_left: false,
                 });
             }
         }
@@ -400,6 +424,7 @@ impl<'a> TextShaper<'a> {
                 *slot = Some(ShapedGlyph {
                     glyph_id,
                     cell_span,
+                    join_left: false,
                 });
             }
         }
@@ -656,5 +681,35 @@ fn report_shaping_positions() {
             }
         }
         shaper.buffer = raw.clear();
+    }
+}
+
+#[test]
+fn operator_keys_separate_styles_and_exclude_special_cells() {
+    let mut cell = Cell { grapheme: ">".into(), ..Cell::empty() };
+    let mut keys = Vec::new();
+    for attrs in [CellAttrs::empty(), CellAttrs::BOLD, CellAttrs::ITALIC,
+                  CellAttrs::BOLD | CellAttrs::ITALIC] {
+        cell.attrs = attrs;
+        let key = cell_key(&cell, true);
+        assert!(!keys.contains(&key));
+        assert_eq!(key & RUN_START, 0);
+        assert_eq!(key & 0x1fffff, '>' as u32);
+        keys.push(key);
+    }
+    let excluded = |cell: &Cell| assert_eq!(cell_key(cell, true) & STYLE_MASK, 0);
+    for flag in [CellAttrs::SIZED_TEXT, CellAttrs::HIDDEN, CellAttrs::IS_EMOJI] {
+        cell.attrs = CellAttrs::BOLD | flag;
+        excluded(&cell);
+    }
+    cell.attrs = CellAttrs::BOLD;
+    for width in [0, 2] {
+        cell.width = width;
+        excluded(&cell);
+    }
+    cell.width = 1;
+    for s in ["x", "あ", ">\u{301}", " "] {
+        cell.grapheme = s.into();
+        excluded(&cell);
     }
 }

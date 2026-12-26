@@ -501,9 +501,10 @@ fn draw_block_text(
         if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
             let key = font::lcd_atlas::GlyphKey::shaped(style, sg.glyph_id);
             if let Some(info) = atlas.get_glyph_by_id(&key) {
+                let info = sg.placed(*info);
                 let left = (origin + info.bearing_x).round();
                 if left < x + width && left + info.width as f32 > x {
-                    renderer.push_glyph_with_info(info, origin, baseline, fg, bg, 1.0);
+                    renderer.push_glyph_with_info(&info, origin, baseline, fg, bg, 1.0);
                 }
                 skip = col + sg.cell_span as usize;
                 continue;
@@ -7536,6 +7537,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         {
                             let key = font::lcd_atlas::GlyphKey::shaped(font_style, sg.glyph_id);
                             if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
+                                let info = sg.placed(info);
                                 text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
                                 ligature_skip_until = col + sg.cell_span as usize;
                                 shaped_drawn = true;
