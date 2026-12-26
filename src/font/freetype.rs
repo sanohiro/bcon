@@ -438,7 +438,7 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
-        let mut han_fit = None;
+        let mut compact_row = None;
         if let Some((width, ascent, height)) = cell {
             if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
                 && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
@@ -447,7 +447,7 @@ impl FtFont {
                 let room = 2. * width >= self.size_px as f32 + 4.
                     && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
-                han_fit = unsafe {
+                compact_row = unsafe {
                     super::han::align(glyph, self.size_px, ascent as i32, height as i32,
                         room.then(|| phase.fixed_offset()))
                 };
@@ -466,13 +466,8 @@ impl FtFont {
         }
 
         let mut data = self.extract_glyph_data(glyph)?;
-        if let Some(fit) = han_fit {
-            if let Some(y) = fit.compact_row {
-                super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
-            }
-            if fit.lower {
-                data.bearing_y -= 1;
-            }
+        if let Some(y) = compact_row {
+            super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
         }
         Some(data)
     }
@@ -890,15 +885,6 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
             assert!(ink_at(11, 9) < ink_at(10, 9).min(ink_at(12, 9)) / 2);
         }
         assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
-        // With a shorter cell the same fit has no spare row below it.
-        for ch in ['費', '賃', '暮'] {
-            let lower = font.rasterize_phased_in_cell(ch, phase, cell).unwrap();
-            let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 18.))).unwrap();
-            assert_eq!(lower.bearing_y, tight.bearing_y - 1, "{ch} {phase:?}");
-            assert_eq!((lower.bearing_x, lower.width, lower.height, lower.advance),
-                (tight.bearing_x, tight.width, tight.height, tight.advance));
-            assert_eq!(lower.bitmap, tight.bitmap);
-        }
         for ch in ['あ', '察', '告', 'A'] {
             assert_eq!(font.rasterize_phased_in_cell(ch, phase, cell).unwrap().bitmap,
                 font.rasterize_with_phase(ch, phase).unwrap().bitmap);

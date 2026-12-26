@@ -14,11 +14,10 @@ struct Bar {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Fit {
+struct Fit {
     extra_width: Pos,
     // Baseline-relative pixel row in the positive-up outline coordinates.
-    pub(super) compact_row: Option<i32>,
-    pub(super) lower: bool,
+    compact_row: Option<i32>,
 }
 
 // A row of three or more thin strokes needs a clear pixel between adjacent
@@ -138,25 +137,6 @@ fn compact_band(
     None
 }
 
-// Approximate curves by their control polygons. Signed area subtracts
-// counters regardless of winding convention. The slot limits in align
-// keep the cross products and first moments within i64.
-fn center_y(points: &[Vector], ends: &[i16]) -> Option<f64> {
-    let (mut area, mut moment) = (0i64, 0i64);
-    let mut start = 0;
-    for &end in ends {
-        let mut a = points[end as usize];
-        for &b in &points[start..=end as usize] {
-            let cross = a.x as i64 * b.y as i64 - b.x as i64 * a.y as i64;
-            area += cross;
-            moment += cross * (a.y + b.y) as i64;
-            a = b;
-        }
-        start = end as usize + 1;
-    }
-    (area != 0).then(|| moment as f64 / (3. * area as f64))
-}
-
 fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) -> Option<Fit> {
     let low = run[0].y;
     let last = run.len() - 1;
@@ -212,39 +192,18 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
     } else {
         None
     };
-    let fitted = |y: Pos| {
-        let mut shift = offset(y);
+    for p in points {
+        let mut shift = offset(p.y);
         if let Some((dir, start)) = band {
             // Ease the whole-pixel shift back to zero over just these
             // two rows. The fitted stems and the far edge stay hinted.
-            shift -= dir * (dir * y - start).clamp(0, 2 * PX) / 2;
+            shift -= dir * (dir * p.y - start).clamp(0, 2 * PX) / 2;
         }
-        y + shift
-    };
-    // Only an extra row at the top presents a choice of placement.
-    // Keep the existing bottom clearance even after a one-pixel move.
-    let (bottom, top) = (fitted(min), fitted(max));
-    let can_lower = bottom - PX >= bounds.0
-        && bottom.div_euclid(PX) == min.div_euclid(PX)
-        && (top - 1).div_euclid(PX) == (max - 1).div_euclid(PX) + 1;
-    let before = if can_lower {
-        center_y(points, ends)
-    } else {
-        None
-    };
-    for p in &mut *points {
-        p.y = fitted(p.y);
+        p.y += shift;
     }
-    // Preserve the font's own center. Require half a pixel of drift
-    // plus a sixteenth for uncertainty in the polygon approximation.
-    // Measure before widening so all horizontal phases agree.
-    let lower = before.is_some_and(|old| {
-        center_y(points, ends).is_some_and(|new| new - old >= (PX / 2 + PX / 16) as f64)
-    });
     // With only one row of residual growth a quarter pixel per side
     // keeps the verticals of small boxes close to their hinted columns.
     Some(Fit {
-        lower,
         extra_width: if band.is_some() { PX / 2 } else { growth },
         compact_row: band.map(|(dir, start)| {
             // The two outer rows now meet in a single pixel. Round down
@@ -334,7 +293,7 @@ pub(super) fn open_gaps(pixels: &mut [u8], width: usize, row: i32) {
     }
 }
 
-/// Return the mask and placement adjustments for a fitted outline.
+/// Returns the pixel row where two rows were combined, if any.
 ///
 /// # Safety
 /// The caller must own the freshly loaded slot with no outstanding borrows
@@ -345,7 +304,7 @@ pub(super) unsafe fn align(
     ascent: i32,
     height: i32,
     phase: Option<Pos>,
-) -> Option<Fit> {
+) -> Option<i32> {
     // Leave at least one scanline clear before the next row.
     let bounds = ((ascent - height + 1) as Pos * PX, ascent as Pos * PX);
     let o = &slot.raw().outline;
@@ -374,7 +333,7 @@ pub(super) unsafe fn align(
                 balance_width(points, ends, tags, em as Pos, dx, fit.extra_width);
             }
         }
-        Some(fit)
+        fit.compact_row
     }
 }
 
@@ -450,7 +409,6 @@ mod tests {
                 fit(&mut guarded, &ends, &[1; 24], 16, bounds),
                 Some(Fit {
                     extra_width: 2 * PX,
-                    lower: false,
                     compact_row: None
                 })
             );
@@ -458,7 +416,6 @@ mod tests {
                 fit(&mut p, &ends[..5], &[1; 21], 16, bounds),
                 Some(Fit {
                     extra_width: PX / 2,
-                    lower: false,
                     compact_row: Some(if dir > 0 { 10 } else { -11 })
                 })
             );
@@ -469,56 +426,6 @@ mod tests {
                 [-2 * PX, 10 * PX, 10 * PX + 32, 11 * PX, 13 * PX + 32]
             );
         }
-    }
-
-    #[test]
-    fn lower_only_when_the_extra_top_row_pulls_the_center_up() {
-        for dx in [0, 21, 43] {
-            for reverse in [false, true] {
-                let mut outline = bars(&[96, 192, 288, 480, 640]);
-                for p in &mut outline {
-                    p.x += dx;
-                }
-                if reverse {
-                    for contour in outline.chunks_exact_mut(4) {
-                        contour.reverse();
-                    }
-                }
-                let ends = [3, 7, 11, 15, 19];
-                let mut short = outline[..12].to_vec();
-                let mut tight = outline.clone();
-                // The lower three stems alone shift the center by exactly
-                // half a pixel. Keep the original position in a close call.
-                assert!(
-                    !fit(&mut short, &ends[..3], &[1; 12], 16, (0, 960))
-                        .unwrap()
-                        .lower
-                );
-                assert!(
-                    fit(&mut outline, &ends, &[1; 20], 16, (0, 960))
-                        .unwrap()
-                        .lower
-                );
-                assert!(
-                    !fit(&mut tight, &ends, &[1; 20], 16, (64, 960))
-                        .unwrap()
-                        .lower
-                );
-                assert_eq!(outline, tight);
-            }
-        }
-    }
-
-    #[test]
-    fn centroid_subtracts_counters_and_ignores_zero_area() {
-        let mut outline = bars(&[128, 140]);
-        for p in &mut outline[4..] {
-            p.x = 128 + p.x / 2;
-            p.y = 140 + (p.y - 140) / 4;
-        }
-        outline[4..].reverse();
-        assert_eq!(center_y(&outline, &[3, 7]), Some((8. * 128. - 140.) / 7.));
-        assert_eq!(center_y(&outline[..2], &[1]), None);
     }
 
     #[test]
