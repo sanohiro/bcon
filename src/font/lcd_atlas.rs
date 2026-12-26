@@ -108,6 +108,12 @@ struct StyledFace {
     plans: [std::cell::OnceCell<rustybuzz::ShapePlan>; 2],
 }
 
+fn is_wide_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x20000..=0x323af)
+        && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
+}
+
 // Center the em box of the selected CJK fallback, never the ink bounds.
 // Keep a common origin for punctuation, kana and synthetic bold variants.
 fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
@@ -120,9 +126,7 @@ fn cjk_offset(ch: char, advance: f32, cell: f32, em: u32) -> i32 {
     if extra > 0.0
         && advance >= em as f32
         && advance < 2.0 * cell
-        && matches!(ch as u32, 0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x20000..=0x323af)
-        && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
+        && is_wide_cjk(ch)
     {
         // Emboldening can increase the advance. Stay within the available space.
         let room = 2.0 * cell - advance;
@@ -224,6 +228,16 @@ fn box_fill_extends_arms_without_smearing_parallel_strokes() {
     assert_eq!(filled.bitmap[48..56], [255; 8]);
 }
 
+// Cache the sibling with the regular face, so both leave the cache
+// together. Only a fallback used for bold CJK allocates a second font.
+type BoldFace = std::cell::OnceCell<Option<Box<FtFont>>>;
+
+struct Fallback {
+    key: FallbackKey,
+    font: FtFont,
+    bold: BoldFace,
+}
+
 /// File and face index, shared with the characters drawn from the font
 pub(crate) type FallbackKey = std::rc::Rc<super::fontconfig::FontMatch>;
 
@@ -263,14 +277,14 @@ pub struct LcdGlyphAtlas {
     font_main: FtFont,
     // Cache successful lookups and misses until the next font size change.
     styles: [std::cell::OnceCell<Option<StyledFace>>; 3],
-    cjk_bold: std::cell::OnceCell<Option<FtFont>>,
+    cjk_bold: BoldFace,
     font_symbols: Option<FtFont>,
     font_cjk: Option<FtFont>,
     /// Symbols and CJK fonts that could not take the current size. They
     /// are retried on the next size change.
     parked_fonts: [Option<FtFont>; 2],
     /// Dynamically loaded fallback fonts (from fontconfig, keyed by file path)
-    font_fallbacks: Vec<(FallbackKey, FtFont)>,
+    font_fallbacks: Vec<Fallback>,
     /// Fallback font that supplied each cached regular glyph
     fallback_sources: HashMap<char, FallbackKey>,
     font_size: u32,
@@ -475,12 +489,16 @@ impl LcdGlyphAtlas {
 
     /// Try to rasterize from already-loaded fontconfig fallback fonts
     fn rasterize_from_fallbacks(&mut self, ch: char) -> Option<FtGlyph> {
+        let cell = Some((self.cell_width, self.ascent, self.cell_height));
         let (index, glyph) = self
             .font_fallbacks
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(index, (_, font))| font.rasterize(ch).map(|glyph| (index, glyph)))?;
+            .find_map(|(index, face)| {
+                let glyph = face.font.rasterize_in_cell(ch, cell, SubpixelPhase::Phase0)?;
+                Some((index, glyph))
+            })?;
         // Recently used fonts stay at the back.
         self.font_fallbacks[index..].rotate_left(1);
         self.note_fallback_source(ch);
@@ -488,8 +506,8 @@ impl LcdGlyphAtlas {
     }
 
     fn note_fallback_source(&mut self, ch: char) {
-        if let Some((key, _)) = self.font_fallbacks.last() {
-            self.fallback_sources.insert(ch, key.clone());
+        if let Some(face) = self.font_fallbacks.last() {
+            self.fallback_sources.insert(ch, face.key.clone());
         }
     }
 
@@ -508,7 +526,7 @@ impl LcdGlyphAtlas {
     }
 
     fn fallback_index(&self, face: &super::fontconfig::FontMatch) -> Option<usize> {
-        self.font_fallbacks.iter().position(|(key, _)| key.index == face.index && key.path == face.path)
+        self.font_fallbacks.iter().position(|f| f.key.index == face.index && f.key.path == face.path)
     }
 
     fn open_fallback(&self, face: &super::fontconfig::FontMatch) -> Option<FtFont> {
@@ -527,7 +545,8 @@ impl LcdGlyphAtlas {
         let key = std::rc::Rc::new(super::fontconfig::find_font_for_char(ch)?);
         if self.fallback_index(&key).is_some() { return None; }
         let font = self.open_fallback(&key)?;
-        let glyph = font.rasterize(ch)?;
+        let cell = Some((self.cell_width, self.ascent, self.cell_height));
+        let glyph = font.rasterize_in_cell(ch, cell, SubpixelPhase::Phase0)?;
         info!(
             "Fontconfig fallback loaded: {} (for U+{:04X} '{}')",
             key.path.display(), ch as u32, ch
@@ -542,7 +561,7 @@ impl LcdGlyphAtlas {
         if self.font_fallbacks.len() >= MAX_FALLBACK_FONTS {
             self.font_fallbacks.remove(0);
         }
-        self.font_fallbacks.push((key, font));
+        self.font_fallbacks.push(Fallback { key, font, bold: Default::default() });
     }
 
     /// Ensure glyph for character
@@ -566,7 +585,8 @@ impl LcdGlyphAtlas {
             } else if let Some((g, symbol)) = self.rasterize_from_static_fonts(ch).or_else(|| {
                 let g = self.rasterize_from_fallbacks(ch).or_else(|| self.load_fontconfig_fallback(ch))?;
                 // Both fallback paths leave the selected face at the back.
-                Some((g, self.font_fallbacks.last_mut()?.1.nerd_symbol(ch)))
+                let nerd = self.font_fallbacks.last_mut()?.font.nerd_symbol(ch);
+                Some((place_cjk(g, ch, self.cell_width, self.font_size), nerd))
             }) {
                 nerd = symbol;
                 if is_box_glyph(ch) {
@@ -635,7 +655,7 @@ impl LcdGlyphAtlas {
         let face = std::iter::once(&mut self.font_main)
             .chain(self.font_symbols.as_mut())
             .chain(self.font_cjk.as_mut())
-            .chain(self.font_fallbacks.iter_mut().rev().map(|(_, font)| font))
+            .chain(self.font_fallbacks.iter_mut().rev().map(|f| &mut f.font))
             .find(|face| face.get_glyph_index(ch).is_some_and(|id| id != 0))?;
         let scale = self.cell_width / (original.width as f32 - if nerd { padding } else { 1. });
         let mut glyph = face.fit_icon(ch, scale)?;
@@ -814,9 +834,10 @@ impl LcdGlyphAtlas {
         } else {
             let mut found = None;
             self.prefer_regular_fallback(ch);
-            for (_path, font) in self.font_fallbacks.iter_mut().rev() {
-                if let Some(g) = font.rasterize_with_phase(ch, phase) {
-                    found = Some(g);
+            let cell = Some((self.cell_width, self.ascent, self.cell_height));
+            for face in self.font_fallbacks.iter_mut().rev() {
+                if let Some(g) = face.font.rasterize_phased_in_cell(ch, phase, cell) {
+                    found = Some(place_cjk(g, ch, self.cell_width, self.font_size));
                     break;
                 }
             }
@@ -1072,15 +1093,24 @@ impl LcdGlyphAtlas {
         {
             return None;
         }
-        let regular = self.font_cjk.as_mut()?;
-        let advance = regular.cjk_advance_px(ch)?;
+        let explicit = self.font_cjk.as_mut().and_then(|f| f.cjk_advance_px(ch));
+        let (regular, sibling, advance) = if let Some(advance) = explicit {
+            (self.font_cjk.as_mut()?, &mut self.cjk_bold, advance)
+        } else {
+            if !is_wide_cjk(ch) { return None; }
+            self.prefer_regular_fallback(ch);
+            let index = self.fallback_index(self.fallback_sources.get(&ch)?)?;
+            let face = &mut self.font_fallbacks[index];
+            let advance = face.font.cjk_advance_px(ch)?;
+            (&mut face.font, &mut face.bold, advance)
+        };
         if advance <= 0.0 || advance > 2.0 * self.cell_width {
             return None;
         }
-        self.cjk_bold.get_or_init(|| {
-            regular.sibling_face(true, false, self.lcd_filter, self.lcd_weights)
+        sibling.get_or_init(|| {
+            regular.sibling_face(true, false, self.lcd_filter, self.lcd_weights).map(Box::new)
         });
-        let bold = self.cjk_bold.get_mut()?.as_mut()?;
+        let bold = sibling.get_mut()?.as_mut()?;
         let mut glyph = if style == FontStyle::BoldItalic {
             bold.rasterize_italic_with_phase(ch, phase)?
         } else {
@@ -1130,6 +1160,13 @@ impl LcdGlyphAtlas {
                 return Some(g);
             }
         }
+        // A wide character can first occur in a styled run. Resolve its
+        // regular fallback before choosing a sibling or a synthetic style.
+        if is_wide_cjk(ch) && !self.fallback_sources.contains_key(&ch)
+            && !self.font_cjk.as_mut().is_some_and(|f| f.get_glyph_index(ch).is_some_and(|i| i != 0))
+        {
+            self.ensure_glyph(ch);
+        }
         if let Some(g) = self.native_cjk_bold(ch, style, phase) {
             return Some(place_cjk(g, ch, self.cell_width, self.font_size));
         }
@@ -1139,9 +1176,9 @@ impl LcdGlyphAtlas {
             }
         }
         self.prefer_regular_fallback(ch);
-        for (_path, font) in self.font_fallbacks.iter_mut().rev() {
-            if let Some(g) = try_font!(font) {
-                return Some(g);
+        for face in self.font_fallbacks.iter_mut().rev() {
+            if let Some(g) = try_font!(face.font) {
+                return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
         None
@@ -1409,7 +1446,10 @@ impl LcdGlyphAtlas {
         }
 
         self.font_fallbacks
-            .retain_mut(|(_, font)| font.set_size(new_size_u32).is_ok());
+            .retain_mut(|face| {
+                face.bold = Default::default();
+                face.font.set_size(new_size_u32).is_ok()
+            });
 
         (self.cell_width, self.cell_height, self.ascent) = Self::metrics(&self.font_main, new_size);
         self.styles = Default::default();
