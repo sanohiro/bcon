@@ -399,7 +399,6 @@ fn draw_block_text(
                 renderer.fit_text_width(start, origin, cell_w * cell.width as f32);
             }
         };
-        let style = rendered_style(cell, atlas);
         // The text pass draws these without a font glyph.
         if let Some(shape) = drawing::cell_mask::Shape::for_char(cell.ch()) {
             if col == cursor {
@@ -427,6 +426,13 @@ fn draw_block_text(
         {
             continue;
         }
+        if let Some(bar) = progress_bar(cell, atlas) {
+            if col == cursor {
+                renderer.push_glyph_with_info(&bar, origin, baseline, fg, bg, 1.0);
+            }
+            continue;
+        }
+        let style = rendered_style(cell, atlas);
         if is_narrow_icon(cell, style)
             && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
                 && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style)))
@@ -469,6 +475,15 @@ fn draw_block_text(
             fit(renderer);
         }
     }
+}
+
+fn progress_bar(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> Option<font::lcd_atlas::GlyphInfo> {
+    if !('\u{ee00}'..='\u{ee05}').contains(&cell.ch())
+        || cell.width != 1 || cell.grapheme.len() != cell.ch().len_utf8()
+    {
+        return None;
+    }
+    atlas.progress_bar(cell.ch())
 }
 
 // Use the upright icon in both text passes. Bold and italic outlines can
@@ -7358,11 +7373,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     if !emoji_drawn { 'glyph: {
-                        let font_style = rendered_style(cell, &mut glyph_atlas);
                         let baseline_y = (y + ascent).round();
 
                         let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
 
+                        if let Some(bar) = progress_bar(cell, &mut glyph_atlas) {
+                            text_renderer.push_glyph_with_info(&bar, x, baseline_y, fg, bg, lcd_mix);
+                            break 'glyph;
+                        }
+                        let font_style = rendered_style(cell, &mut glyph_atlas);
                         if is_narrow_icon(cell, font_style) {
                             let boundary = |start: usize, end: usize| {
                                 start == col + 1 || end == col + 1

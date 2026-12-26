@@ -1614,6 +1614,75 @@ fn styled_nerd_icons_leave_the_next_cell_untouched() {
 }
 
 #[test]
+#[ignore = "requires Mesa surfaceless EGL and BCON_TEST_NERD_FONT; optional BCON_TEST_TEXT_FONT"]
+fn nerd_progress_frames_join_and_clear() {
+    with_gl(|gl| for size in [12, 16, 20] {
+        let mut atlas = nerd_atlas(gl, size, LcdMode::Grayscale);
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        let (w, h, ascent) = (atlas.cell_width, atlas.cell_height, atlas.ascent);
+        for ch in '\u{ee06}'..='\u{ee0b}' { assert!(atlas.progress_bar(ch).is_none()); }
+        for bg in [0., 1.] {
+            // Write ten cells, as individual blocks under the cursor. Compare
+            // each return frame to the corresponding regular-weight frame.
+            let mut frame = |count: usize, sgr: &str, clear: bool| {
+                let mut term = crate::terminal::Terminal::new(11, 1).unwrap();
+                let bar: String = (0..10).map(|i| {
+                    let end = match i { 0 => 0, 9 => 2, _ => 1 };
+                    char::from_u32(if i < count { 0xee03 } else { 0xee00 } + end).unwrap()
+                }).collect();
+                term.process_output(format!("\x1b[{sgr}m{bar}").as_bytes());
+                text.begin();
+                text.push_rect(0., 0., 256., h, [bg, bg, bg, 1.], &atlas);
+                for cursor in 0..if clear { 0 } else { 10 } {
+                    assert!(crate::progress_bar(term.grid.cell(0, cursor), &mut atlas).is_some());
+                    crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                        row: 0, cursor, x: cursor as f32 * w, y: 0., baseline: ascent, width: w,
+                        fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
+                    });
+                }
+                atlas.upload_if_dirty(gl);
+                text.flush(gl, &atlas, 256, 256);
+                let width = 10 * w as usize + 1;
+                let mut pixels = vec![0; width * h as usize * 4];
+                // SAFETY: the current 256² target contains the entire strip.
+                unsafe {
+                    gl.read_pixels(0, 256 - h as i32, width as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(&mut pixels));
+                }
+                let mask: Vec<_> = pixels.iter().step_by(4).map(|&v| v != (bg * 255.) as u8).collect();
+                assert!(mask.chunks_exact(width).all(|row| !row[width - 1]));
+                if !clear { assert!(mask.chunks_exact(width).any(|row| row[..width - 1].iter().all(|&v| v))); }
+                mask
+            };
+            let reference: Vec<_> = (0..=10).map(|i| frame(i, "0", false)).collect();
+            let ink = |mask: &[bool]| mask.iter().filter(|&&v| v).count();
+            assert!(reference.windows(2).all(|pair| ink(&pair[0]) < ink(&pair[1])));
+            for i in (0..=10).rev() { assert!(reference[i] == frame(i, "1;3", false)); }
+            assert_eq!(ink(&frame(0, "0", true)), 0);
+        }
+        text.destroy(gl);
+        atlas.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, BCON_TEST_NERD_FONT and Fira Code as BCON_TEST_TEXT_FONT"]
+fn primary_private_use_glyph_wins_over_nerd_bars() {
+    with_gl(|gl| {
+        let mut atlas = nerd_atlas(gl, 16, LcdMode::Grayscale);
+        for ch in '\u{ee00}'..='\u{ee05}' {
+            assert!(atlas.progress_bar(ch).is_none());
+            let cell = crate::terminal::grid::Cell {
+                grapheme: ch.to_string().into(), attrs: crate::terminal::grid::CellAttrs::ITALIC,
+                ..Default::default()
+            };
+            assert_eq!(crate::rendered_style(&cell, &mut atlas), crate::font::lcd_atlas::FontStyle::Italic);
+        }
+        atlas.destroy(gl);
+    });
+}
+
+#[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
 fn powerline_outline_instances() {
     with_gl(|gl| {
