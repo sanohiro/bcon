@@ -94,7 +94,7 @@ fn fit(
         let left = run.iter().map(|s| s.left).max().unwrap();
         let right = run.iter().map(|s| s.right).min().unwrap();
         if right - left >= 2 * PX {
-            if let Some(fit) = spread(points, ends, run, bounds, false) {
+            if let Some(fit) = spread(points, ends, run, bounds, em, false) {
                 return Some(fit);
             }
         }
@@ -112,7 +112,7 @@ fn fit(
     {
         return None;
     }
-    spread(points, ends, run, bounds, true)
+    spread(points, ends, run, bounds, em, true)
 }
 
 // Look for two rows that can share one pixel on the longer side of
@@ -158,6 +158,7 @@ fn spread(
     ends: &[i16],
     run: &[Bar],
     bounds: (Pos, Pos),
+    em: Pos,
     lower: bool,
 ) -> Option<Fit> {
     let low = run[0].y;
@@ -252,6 +253,14 @@ fn spread(
     let raise = top + PX <= bounds.1
         && (top - 1).div_euclid(PX) == (max - 1).div_euclid(PX)
         && bottom.div_euclid(PX) == min.div_euclid(PX) - 1;
+    // At 12 and 13 px a two-row extension changes proportions too much.
+    // Keep the original lower edge and allow one additional row above.
+    if em < 14 {
+        let lift = if raise { PX } else { 0 };
+        if bottom + lift != min || top + lift > max + PX {
+            return None;
+        }
+    }
     for p in points {
         p.y = fitted(p.y);
     }
