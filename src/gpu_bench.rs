@@ -1557,6 +1557,44 @@ fn every_style_of_a_character_uses_one_fallback_font() {
 }
 
 #[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans Mono and Noto Sans CJK JP with bold"]
+fn automatic_cjk_matches_configured_face() {
+    use crate::font::lcd_atlas::FontStyle::*;
+    with_gl(|gl| {
+        let find = |family| crate::font::fontconfig::FontFinder::new().unwrap().find_font(family).unwrap();
+        let load = |family| crate::font::FtFont::load(crate::font::freetype::FaceSource::File(find(family)), 16,
+            LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        let glyphs = |automatic: bool| {
+            let family = "Noto Sans CJK JP";
+            let cjk = (!automatic).then(|| load(family));
+            let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), 16, None, cjk,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+            if automatic {
+                atlas.add_fallback(std::rc::Rc::new(find(family)), load(family));
+            }
+            let mut result = Vec::new();
+            for size in [16., 18., 14.] {
+                atlas.resize(size);
+                for ch in ['警', 'ぼ', '。'] {
+                    for style in [Bold, Regular, Italic, BoldItalic] {
+                        for phase in [0., 0.35, 0.7] {
+                            atlas.ensure_glyph_styled(ch, style, phase);
+                            let g = atlas.get_glyph_styled(ch, phase, style).unwrap();
+                            result.push((g.width, g.height, g.bearing_x, g.bearing_y, g.advance, g.curve_tone, atlas.gray_mask(g)));
+                        }
+                    }
+                }
+            }
+            result
+        };
+        let expected = glyphs(false);
+        for (i, (a, b)) in glyphs(true).iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a, b, "sample {i}");
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires Mesa surfaceless EGL, DejaVu Sans and DejaVu Sans Mono"]
 fn wide_fallback_symbols_fit_one_cell() {
     with_gl(|gl| for size in [12, 16, 20, 28] {
