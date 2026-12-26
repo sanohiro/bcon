@@ -5,7 +5,8 @@ use super::{GlyphSlot, Pos, Vector, PX};
 pub(super) struct Trial {
     pub(super) original: Vec<Vector>,
     pub(super) compact: bool,
-    pub(super) extended: bool,
+    // Top and full thickness of the last bar in the extended fit.
+    pub(super) extended: Option<(Pos, Pos)>,
     pub(super) disjoint: bool,
     // Bottom of the first fitted bar, only for a separate lower component.
     pub(super) first: Option<Pos>,
@@ -130,10 +131,10 @@ impl Trial {
     ) -> bool {
         let preview = |p: &[Vector]| measure(slot, p, ends, tags);
         let (Some(original), Some(fitted)) = (preview(&self.original), preview(points)) else {
-            if self.extended || self.compact {
+            if self.extended.is_some() || self.compact {
                 points.copy_from_slice(&self.original);
             }
-            return !self.extended && !self.compact;
+            return self.extended.is_none() && !self.compact;
         };
         if self.compact && !fitted.improves_compact(&original) {
             points.copy_from_slice(&self.original);
@@ -141,7 +142,7 @@ impl Trial {
         }
         // Require a new opening and retain at least four fifths of the
         // original coverage before allowing the extra displacement.
-        if self.extended
+        if self.extended.is_some()
             && (fitted.bottom < original.bottom
                 || fitted.runs[1] <= original.runs[1]
                 || fitted.ink * 5 < original.ink * 4)
@@ -160,6 +161,20 @@ impl Trial {
             points.copy_from_slice(&self.original);
             return false;
         }
+        if let Some((edge, thickness)) = self.extended {
+            // Use the extra room only if contrast improves by at least
+            // one percent without losing ink or closing an existing gap.
+            if let Some(candidate) = rebalance(points, edge, thickness) {
+                if preview(&candidate).is_some_and(|p| {
+                    p.preserves(&fitted, fitted.bottom)
+                        && p.contrast * 100 >= fitted.contrast * 101
+                        && p.ink >= fitted.ink
+                }) {
+                    points.copy_from_slice(&candidate);
+                }
+            }
+            return true;
+        }
         let Some(first) = self.first.filter(|_| fitted.bottom < original.bottom) else {
             return true;
         };
@@ -172,6 +187,31 @@ impl Trial {
         }
         true
     }
+}
+
+// With just five rows above the stack, move its last bar towards
+// the bottom of its own scanline. Distribute the spare fraction of a
+// pixel over the upper component, favoring its crowded lower strokes.
+fn rebalance(points: &[Vector], edge: Pos, thickness: Pos) -> Option<Vec<Vector>> {
+    let height = points.iter().map(|p| p.y).max()? - edge;
+    let base = edge - thickness;
+    let spare = base.rem_euclid(PX);
+    if !(1..=PX / 4).contains(&spare) || !(5 * PX..=11 * PX / 2).contains(&height) {
+        return None;
+    }
+    let mut out = points.to_vec();
+    for p in &mut out {
+        if p.y >= edge {
+            // The quadratic term vanishes at both ends and reaches
+            // one quarter pixel at mid-height. The mapping is monotone.
+            let y = p.y - edge;
+            p.y = edge - spare + y * (height + spare) / height
+                + y * (height - y) * PX / (height * height);
+        } else if p.y > base - PX {
+            p.y -= spare * (p.y - base + PX).min(PX) / PX;
+        }
+    }
+    Some(out)
 }
 
 // Move the terminal back to the original tip. Taper the displacement
@@ -269,6 +309,20 @@ mod tests {
         shorter.runs[1] = 6;
         shorter.contrast = 800;
         assert!(!shorter.preserves(&fitted, -2));
+    }
+
+    #[test]
+    fn narrow_cap_keeps_its_row_and_the_outer_strokes() {
+        let path: Vec<_> = (-64..=384).map(|y| Vector { x: 5, y }).collect();
+        let fitted = rebalance(&path, 50, 36).unwrap();
+        assert_eq!(fitted.first().unwrap().y, -64);
+        assert_eq!(fitted.last().unwrap().y, 384);
+        assert_eq!(fitted[64 + 14].y, 0);
+        assert_eq!(fitted[64 + 50].y, 36);
+        assert!(fitted.windows(2).all(|p| p[0].y <= p[1].y));
+        assert!(fitted.iter().all(|p| p.x == 5));
+        assert!(rebalance(&path, 8, 36).is_none());
+        assert!(rebalance(&path, 64, 64).is_none());
     }
 
     #[test]
