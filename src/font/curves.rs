@@ -1,4 +1,4 @@
-//! Refine curves in small grayscale glyphs on a cache miss.
+//! Refine curves and diagonals in small grayscale glyphs on a cache miss.
 use super::freetype::FtGlyph;
 use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
 
@@ -251,6 +251,27 @@ fn quadratic_contours(tags: &[std::ffi::c_char]) -> bool {
     tags.iter().all(|t| t & 2 == 0) && tags.iter().any(|t| t & 1 == 0)
 }
 
+// Each contour closes on its own first point. A jump between separate
+// contours does not make an axis-aligned glyph diagonal.
+fn has_diagonal(points: &[Vector], ends: &[i16]) -> bool {
+    if !valid_ends(ends, points.len()) {
+        return false;
+    }
+    let mut first = 0;
+    for &end in ends {
+        let contour = &points[first..=end as usize];
+        let mut prev = &points[end as usize];
+        for p in contour {
+            if p.x != prev.x && p.y != prev.y {
+                return true;
+            }
+            prev = p;
+        }
+        first = end as usize + 1;
+    }
+    false
+}
+
 fn render_path(
     slot: &GlyphSlot,
     points: &mut [Vector],
@@ -325,7 +346,13 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
         return None;
     }
     let quadratic = quadratic_contours(outline.tags());
-    if !quadratic && !cubic_contours(outline.tags(), outline.contours()) {
+    let polygon = cjk.is_none() && outline.tags().iter().all(|t| t & 3 == 1);
+    if polygon {
+        // Keep orthogonal shapes on FreeType's native path.
+        if !has_diagonal(outline.points(), outline.contours()) {
+            return None;
+        }
+    } else if !quadratic && !cubic_contours(outline.tags(), outline.contours()) {
         return None;
     }
 
@@ -359,28 +386,36 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
         advance: (slot.metrics().horiAdvance >> 6) as f32,
     };
     if quadratic || cjk.is_none() {
-        // Enlarge a copy after hinting so stem placement and phase are
-        // unchanged. Average over each original pixel, without smoothing
-        // across its neighbors or applying the cubic stroke adjustments.
+        // Enlarge curves after hinting so stem placement and phase are
+        // unchanged. Polygons already have accurate edge coverage at 1x.
+        let scale = if polygon { 1 } else { 4 };
         let mut points: Vec<_> = pts
             .iter()
             .map(|&p| {
                 let v = local(p);
                 Vector {
-                    x: v.x * 4,
-                    y: v.y * 4,
+                    x: v.x * i64::from(scale),
+                    y: v.y * i64::from(scale),
                 }
             })
             .collect();
-        let high = render_path(
+        let mut bitmap = render_path(
             slot,
             &mut points,
             &mut outline.tags().to_vec(),
             &mut outline.contours().to_vec(),
-            4 * width,
-            4 * (top - bottom) as i32,
+            scale * width,
+            scale * (top - bottom) as i32,
         )?;
-        return Some(glyph(average_4x(&high, width as usize), top));
+        if polygon {
+            // Reuse the kana diagonal correction without its turn and
+            // corner adjustments, which can darken straight stroke tips.
+            let src = bitmap.clone();
+            adjust_diagonals(&src, &mut bitmap, width as usize, true);
+        } else {
+            bitmap = average_4x(&bitmap, width as usize);
+        }
+        return Some(glyph(bitmap, top));
     }
     let Cjk {
         ch,
@@ -425,7 +460,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
 
 // Work from the weaker edge to the stronger one, independent of orientation.
 // The nearly solid middle sample stays fixed.
-fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
+fn stroke_edges(weak: u8, strong: u8, peak: u8, balance: bool) -> (u8, u8) {
     let edges = weak.saturating_add(strong);
     let gain = (peak - 224) / 3;
     // A light edge can fall below the contrast cutoff. Taper the extra
@@ -435,7 +470,7 @@ fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
         .min(128u8.saturating_sub(edges) / 2)
         .min(weak);
     let (lo, hi) = (weak + lift, strong + lift);
-    if !kana {
+    if !balance {
         return (lo, hi);
     }
 
@@ -473,6 +508,17 @@ fn stroke_edges(weak: u8, strong: u8, peak: u8, kana: bool) -> (u8, u8) {
 
 fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
     let mut src = pixels.to_vec();
+    adjust_diagonals(&src, pixels, width, kana);
+    if kana {
+        restore_corners(&src, pixels, width);
+        // Compare the edges after the diagonal corrections. Reuse the
+        // scratch mask so neither scan direction affects the result.
+        src.copy_from_slice(pixels);
+        even_turns(&src, pixels, width);
+    }
+}
+
+fn adjust_diagonals(src: &[u8], pixels: &mut [u8], width: usize, balance: bool) {
     let height = src.len() / width;
     for (i, &peak) in src.iter().enumerate() {
         if peak <= 224 {
@@ -495,14 +541,14 @@ fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
         }
         for (step, pos, limit) in [(1, x, width), (width, y, height)] {
             let (l, r) = (src[i - step], src[i + step]);
-            if l.max(r) >= 192 || (!kana && (l.saturating_add(r) >= 128 || l == 0 || r == 0)) {
+            if l.max(r) >= 192 || (!balance && (l.saturating_add(r) >= 128 || l == 0 || r == 0)) {
                 continue;
             }
             // Preserve gaps next to another stroke.
             if (pos >= 2 && src[i - 2 * step] > l) || (pos + 2 < limit && src[i + 2 * step] > r) {
                 continue;
             }
-            let (lo, hi) = stroke_edges(l.min(r), l.max(r), peak, kana);
+            let (lo, hi) = stroke_edges(l.min(r), l.max(r), peak, balance);
             let (a, b) = if l <= r { (lo, hi) } else { (hi, lo) };
             // At a bend, keep the higher of two proposed corrections.
             // Ignore unchanged samples so either axis can reduce coverage.
@@ -516,13 +562,6 @@ fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
                 }
             }
         }
-    }
-    if kana {
-        restore_corners(&src, pixels, width);
-        // Compare the edges after the diagonal corrections. Reuse the
-        // scratch mask so neither scan direction affects the result.
-        src.copy_from_slice(pixels);
-        even_turns(&src, pixels, width);
     }
 }
 
@@ -718,6 +757,33 @@ mod tests {
         for ends in [&[1, 1, 3][..], &[-1, 3], &[2, 1, 3], &[2], &[4], &[]] {
             assert!(!valid_ends(ends, 4));
         }
+    }
+
+    #[test]
+    fn check_polygon_diagonals_including_the_closing_segment() {
+        let points = [
+            (0, 0),
+            (2, 0),
+            (2, 1),
+            (0, 1),
+            (3, 3),
+            (5, 3),
+            (5, 4),
+            (3, 4),
+        ]
+        .map(|(x, y)| Vector { x, y });
+        assert!(!has_diagonal(&points, &[3, 7]));
+        assert!(has_diagonal(&points[..7], &[3, 6]));
+        assert!(!has_diagonal(&points, &[3, 8]));
+    }
+
+    #[test]
+    fn balance_an_isolated_diagonal_without_changing_its_tips() {
+        // Three rows from a slash with one edge near the contrast cutoff.
+        let src = [0, 153, 224, 25, 248, 107, 140, 233, 9];
+        let mut dst = src;
+        adjust_diagonals(&src, &mut dst, 3, true);
+        assert_eq!(dst, [0, 153, 224, 35, 248, 97, 140, 233, 9]);
     }
 
     #[test]
