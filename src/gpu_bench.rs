@@ -1242,7 +1242,8 @@ fn every_style_of_a_character_uses_one_fallback_font() {
             let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), 20, None, None,
                 LcdMode::Grayscale, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
             for (i, font) in fonts.iter().enumerate() {
-                atlas.add_fallback(std::rc::Rc::new((font.into(), 0)), load(font));
+                let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font(font).unwrap();
+                atlas.add_fallback(std::rc::Rc::new(face), load(font));
                 if i == 0 && early { atlas.ensure_glyph('Ҵ'); }
             }
             atlas.ensure_glyph('Ҵ');
@@ -1255,6 +1256,10 @@ fn every_style_of_a_character_uses_one_fallback_font() {
         for i in 0..3 { assert_ne!(sans[i], serif[i]); }
         assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], true), sans);
         assert_eq!(glyphs(&["DejaVu Sans", "DejaVu Serif"], false), serif);
+        // Evict the original face while its regular glyph stays in the atlas.
+        let mut faces = ["DejaVu Serif"; 33];
+        faces[0] = "DejaVu Sans";
+        assert_eq!(glyphs(&faces, true), sans);
     });
 }
 

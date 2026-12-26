@@ -168,7 +168,7 @@ fn box_fill_extends_arms_without_smearing_parallel_strokes() {
 }
 
 /// File and face index, shared with the characters drawn from the font
-pub(crate) type FallbackKey = std::rc::Rc<(std::path::PathBuf, u32)>;
+pub(crate) type FallbackKey = std::rc::Rc<super::fontconfig::FontMatch>;
 
 /// LCD subpixel rendering glyph atlas
 #[allow(dead_code)]
@@ -426,30 +426,39 @@ impl LcdGlyphAtlas {
     fn prefer_regular_fallback(&mut self, ch: char) {
         self.ensure_glyph(ch);
         let Some(source) = self.fallback_sources.get(&ch) else { return };
-        if let Some(index) = self.font_fallbacks.iter().position(|(key, _)| key == source) {
+        if let Some(index) = self.fallback_index(source) {
             self.font_fallbacks[index..].rotate_left(1);
+        } else if let Some(font) = self.open_fallback(source) {
+            // The atlas can outlive the face cache. Reopen the exact face
+            // used for the regular glyph, including its collection index.
+            self.add_fallback(source.clone(), font);
         }
     }
 
-    /// Load a new fallback font via fontconfig for a specific character
-    fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
-        let matched = super::fontconfig::find_font_for_char(ch)?;
-        let key = std::rc::Rc::new((matched.path.clone(), matched.index));
-        if self.font_fallbacks.iter().any(|(existing, _)| *existing == key) { return None; }
-        let font = FtFont::load(
-            super::freetype::FaceSource::File(matched),
+    fn fallback_index(&self, face: &super::fontconfig::FontMatch) -> Option<usize> {
+        self.font_fallbacks.iter().position(|(key, _)| key.index == face.index && key.path == face.path)
+    }
+
+    fn open_fallback(&self, face: &super::fontconfig::FontMatch) -> Option<FtFont> {
+        FtFont::load(
+            super::freetype::FaceSource::File(face.clone()),
             self.font_size,
             self.lcd_mode,
             self.lcd_filter,
             self.lcd_weights,
             self.hinting_mode,
-        )
-        .ok()?;
+        ).ok()
+    }
 
+    /// Load a new fallback font via fontconfig for a specific character
+    fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
+        let key = std::rc::Rc::new(super::fontconfig::find_font_for_char(ch)?);
+        if self.fallback_index(&key).is_some() { return None; }
+        let font = self.open_fallback(&key)?;
         let glyph = font.rasterize(ch)?;
         info!(
             "Fontconfig fallback loaded: {} (for U+{:04X} '{}')",
-            key.0.display(), ch as u32, ch
+            key.path.display(), ch as u32, ch
         );
         self.add_fallback(key, font);
         self.note_fallback_source(ch);
