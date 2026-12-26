@@ -4,6 +4,7 @@ use super::{GlyphSlot, Pos, Vector, PX};
 
 pub(super) struct Trial {
     pub(super) original: Vec<Vector>,
+    pub(super) extended: bool,
     pub(super) disjoint: bool,
     // Bottom of the first fitted bar, only for a separate lower component.
     pub(super) first: Option<Pos>,
@@ -15,6 +16,7 @@ struct Profile {
     // modest and stronger coverage so faint strokes also have a vote.
     runs: [u8; 2],
     contrast: i32,
+    ink: i32,
 }
 
 impl Profile {
@@ -36,6 +38,7 @@ fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
         .position(|row| row.iter().any(|&v| v >= 55))?;
     let mut runs = [0; 2];
     let mut contrast = 0;
+    let mut ink = 0;
     for x in 0..width {
         let mut prev = 0;
         let mut count = [0; 2];
@@ -46,6 +49,7 @@ fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
                 }
             }
             contrast += i32::from(v.abs_diff(prev));
+            ink += i32::from(v);
             prev = v;
         }
         contrast += i32::from(prev);
@@ -57,6 +61,7 @@ fn profile(bitmap: &[u8], width: usize, bottom: Pos) -> Option<Profile> {
         bottom: bottom + skip as Pos,
         runs,
         contrast,
+        ink,
     })
 }
 
@@ -100,8 +105,21 @@ impl Trial {
     ) -> bool {
         let preview = |p: &[Vector]| measure(slot, p, ends, tags);
         let (Some(original), Some(fitted)) = (preview(&self.original), preview(points)) else {
-            return true;
+            if self.extended {
+                points.copy_from_slice(&self.original);
+            }
+            return !self.extended;
         };
+        // Require a new opening and retain at least four fifths of the
+        // original coverage before allowing the extra displacement.
+        if self.extended
+            && (fitted.bottom < original.bottom
+                || fitted.runs[1] <= original.runs[1]
+                || fitted.ink * 5 < original.ink * 4)
+        {
+            points.copy_from_slice(&self.original);
+            return false;
+        }
         // Strokes from different radicals can masquerade as one stack.
         // Keep the source when a stroke disappears without a substantial
         // gain in contrast across the remaining strokes.
@@ -162,11 +180,13 @@ mod tests {
             bottom: -3,
             runs: [7, 6],
             contrast: 1000,
+            ink: 500,
         };
         let mut shorter = Profile {
             bottom: -2,
             runs: [7, 6],
             contrast: 960,
+            ink: 480,
         };
         assert!(shorter.preserves(&fitted, -2));
         assert!(!shorter.preserves(&fitted, -1));
