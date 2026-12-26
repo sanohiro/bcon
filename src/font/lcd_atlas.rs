@@ -6,6 +6,7 @@ use log::{debug, info, warn};
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, NerdSymbol, SubpixelPhase};
+use crate::drawing::cell_mask::Shape;
 
 pub fn is_selector(ch: char) -> bool {
     matches!(ch as u32, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
@@ -206,6 +207,7 @@ pub struct LcdGlyphAtlas {
     ascii: [Option<GlyphInfo>; 128],
     /// None marks a symbol that already fits its cell.
     fitted_icons: HashMap<char, Option<GlyphInfo>>,
+    cell_masks: HashMap<(Shape, u32, u32), GlyphInfo>,
     clusters: HashMap<String, Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
@@ -372,6 +374,7 @@ impl LcdGlyphAtlas {
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
             fitted_icons: HashMap::default(),
+            cell_masks: HashMap::default(),
             clusters: HashMap::default(),
             full: false,
             phased_glyphs: HashMap::default(),
@@ -589,6 +592,31 @@ impl LcdGlyphAtlas {
         glyph.advance = self.cell_width;
         let info = self.pack_glyph(&glyph, "narrow icon")?;
         Some(if nerd { info.in_cell(self.cell_width as u32) } else { info })
+    }
+
+    /// Generated shapes occupy their own slots and bypass text hinting.
+    pub(crate) fn cell_mask(&mut self, shape: Shape, width: u32, height: u32) -> Option<GlyphInfo> {
+        let key = (shape, width, height);
+        if let Some(&info) = self.cell_masks.get(&key) {
+            return Some(info);
+        }
+        if self.full || width == 0 || height == 0 || width > self.atlas_width || height > self.atlas_height {
+            return None;
+        }
+        let channels = AtlasFormat::new(self.lcd_mode).channels;
+        let mut bitmap = vec![0; width as usize * height as usize * channels];
+        for (y, row) in bitmap.chunks_exact_mut(width as usize * channels).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
+                let coverage = shape.coverage(width, height, x as u32, y as u32);
+                pixel.fill((coverage * 255.).round() as u8);
+            }
+        }
+        let info = self.pack_glyph(&FtGlyph {
+            curve_tone: false, bitmap, width, height,
+            bearing_x: 0, bearing_y: 0, advance: width as f32,
+        }, "cell mask")?;
+        self.cell_masks.insert(key, info);
+        Some(info)
     }
 
     fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
@@ -1195,6 +1223,7 @@ impl LcdGlyphAtlas {
         self.glyphs.clear();
         self.fallback_sources.clear();
         self.fitted_icons.clear();
+        self.cell_masks.clear();
         self.clusters.clear();
         self.phased_glyphs.clear();
         self.glyph_id_map.clear();

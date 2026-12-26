@@ -98,9 +98,19 @@ void main() {
         frag_color = vec4(linear_to_srgb(v_fg_linear.rgb), v_fg_linear.a);
         return;
     }
+    // Geometric masks store linear area coverage even in the LCD atlas.
+    // Blend exactly as a solid texel with its alpha scaled by coverage.
+    vec3 mask = texture(u_atlas, v_uv).rgb;
+    if (v_lcd_disable == 3.0) {
+        if (mask.r == 0.0) discard;
+        float a = mask.r * v_fg_linear.a;
+        vec3 c = mix(v_bg_linear, v_fg_linear.rgb, a);
+        frag_color = vec4(linear_to_srgb(c), u_over_video ? 1.0 : a);
+        return;
+    }
 #ifdef GRAYSCALE
     // R8 has one coverage value. No channel reordering or fringe mixing.
-    float gray = texture(u_atlas, v_uv).r;
+    float gray = mask.r;
     if (gray == 0.0) discard;
     gray = pow(gray, u_gamma);
     if (u_contrast != 1.0 && gray < 1.0) {
@@ -112,7 +122,7 @@ void main() {
     if (gray == 0.0) discard;
     vec3 coverage = vec3(gray);
 #else
-    vec3 coverage = texture(u_atlas, v_uv).rgb;
+    vec3 coverage = mask;
     if (all(equal(coverage, vec3(0.0)))) discard;
 
     if (u_subpixel_bgr == 1) {
@@ -308,6 +318,7 @@ use super::MAX_TEXT_QUADS;
 // R8 has no LCD channels to mix. Reserve 2.0 for its contrast curve,
 // outside the LCD mix range and the negative rectangle sentinel.
 const CURVE_TONE: f32 = 2.0;
+const CELL_MASK: f32 = 3.0;
 
 // Logical atlas positions are integer texels or a half-texel sample
 // for solid rectangles. Keep geometry and colors at full precision.
@@ -803,6 +814,28 @@ impl LcdTextRendererInstanced {
             bg,
             lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
+    }
+
+    /// Use the same analytic coverage under a block cursor and in the row.
+    pub(crate) fn push_cell_mask(
+        &mut self, shape: crate::drawing::cell_mask::Shape, [x, y, w, h]: [f32; 4],
+        fg: [f32; 4], bg: [f32; 3], atlas: &mut LcdGlyphAtlas,
+    ) {
+        let (w, h) = (w as u32, h as u32);
+        if let Some(glyph) = atlas.cell_mask(shape, w, h) {
+            self.push_glyph_with_info(&glyph, x, y, fg, bg, CELL_MASK);
+            return;
+        }
+        // Preserve this frame even when the atlas needs recycling.
+        for py in 0..h {
+            for px in 0..w {
+                let a = shape.coverage(w, h, px, py);
+                if a > 0. {
+                    let ink = [fg[0], fg[1], fg[2], fg[3] * a];
+                    self.push_rect_with_bg(x + px as f32, y + py as f32, 1., 1., ink, bg, atlas);
+                }
+            }
+        }
     }
 
     /// Add rectangle (using default background)
