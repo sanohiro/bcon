@@ -2594,8 +2594,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 startup.mark("initial_lock");
                 let frame = drm::scanout::Frame::new(&drm_device, bo)?;
                 scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
-                virtual_repaint = drm::hotplug::virtual_repaint_deadline(saved.changes_resolution(&display_config),
-                    display_config.connector_handle, &last_connector_snapshot);
                 saved_crtcs.push(saved);
                 Ok(())
             })();
@@ -2612,6 +2610,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 egl_context.check_window()?;
                 display_config = selected.ok_or(error)?;
             }
+            // Include a successful fallback mode if the first request failed.
+            virtual_repaint = drm::hotplug::virtual_repaint_deadline(
+                saved_crtcs.last().is_some_and(|saved| saved.changes_resolution(&display_config)),
+                display_config.connector_handle, &last_connector_snapshot);
             info!("Phase 1 initialization complete");
             info!("Phase 1 complete (display active)");
         }
