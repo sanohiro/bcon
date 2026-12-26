@@ -921,6 +921,26 @@ fn check_tone(
                 }
                 assert!((0..3).all(|j| last[j].abs_diff(rgb[j]) <= 1));
             }
+            // Crossing the background value in just one color channel
+            // should never cause a jump in the neighboring channels.
+            let mut previous = None::<[u8; 4]>;
+            for blue in 249..=251 {
+                let bg = 250. / 255.;
+                gl.clear_color(bg, bg, bg, 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                tr.begin();
+                tr.push_glyph_with_info(&ramp, 0., 0.,
+                    [165. / 255., 0., blue as f32 / 255., 1.], [bg; 3], 0.);
+                tr.flush(gl, atlas, W, H);
+                let mut px = [0; 4];
+                gl.read_pixels(128, H as i32 - 1, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut px));
+                if let Some(old) = previous {
+                    assert!((0..4).all(|i| old[i].abs_diff(px[i]) <= 2), "{old:?} to {px:?}");
+                }
+                previous = Some(px);
+            }
+            gl.clear_color(1., 1., 1., 1.);
 
 
             // Zero borders isolate a single sample and a two-row stroke.

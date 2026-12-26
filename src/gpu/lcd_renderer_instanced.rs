@@ -32,7 +32,7 @@ flat out vec4 v_fg_linear;
 flat out vec3 v_bg_linear;
 flat out float v_lcd_disable;
 #ifdef GRAYSCALE
-flat out vec3 v_ink;
+flat out vec4 v_ink;
 #endif
 
 float srgb_to_linear_channel(float c) {
@@ -70,17 +70,18 @@ void main() {
     const vec3 w = vec3(0.2126, 0.7152, 0.0722);
     vec3 d = v_bg_linear - v_fg_linear.rgb;
     float ink = clamp(dot(w, d), 0.0, 1.0);
-    v_ink = vec3(ink);
+    v_ink = vec4(ink);
     float chroma = max(max(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b)
                  - min(min(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b);
     float paper = min(min(v_bg_linear.r, v_bg_linear.g), v_bg_linear.b);
-    if (ink > 0.5 && paper > 0.6 && chroma > 0.02 && all(greaterThanEqual(d, vec3(0.0)))) {
-        // For 0 <= d <= 1 the weighted mean lies in [ink, 1].
-        // Ease in the change and bound it to keep every channel monotone.
+    if (ink > 0.5 && paper > 0.6 && chroma > 0.02) {
+        // mean >= ink, so no channel can exceed one. Bound the
+        // reduction even if one ink component is lighter than the paper.
         float t = smoothstep(0.02, 0.22, chroma) * smoothstep(0.6, 0.95, paper)
                 * smoothstep(0.5, 0.8, ink);
         float mean = dot(w, d * d) / ink;
-        v_ink += min(t, ink / mean) * (d - vec3(mean));
+        float floor_delta = min(0.0, min(d.r, min(d.g, d.b)));
+        v_ink.rgb += min(t, ink / (mean - floor_delta)) * (d - vec3(mean));
     }
 #endif
 }
@@ -94,7 +95,7 @@ flat in vec4 v_fg_linear;
 flat in vec3 v_bg_linear;
 flat in float v_lcd_disable;
 #ifdef GRAYSCALE
-flat in vec3 v_ink;
+flat in vec4 v_ink;
 #endif
 
 uniform sampler2D u_atlas;
@@ -201,15 +202,17 @@ void main() {
         black *= black;
         k = (6.25 + 1.25 * black) / (1.0 + 7.5 * gray) + (0.1875 - 0.0875 * black);
     }
-    coverage += v_ink * gray * (1.0 - gray) * k;
+    vec4 adjusted = vec4(gray) + v_ink * gray * (1.0 - gray) * k;
+    coverage = adjusted.rgb;
+    float alpha = adjusted.a * v_fg_linear.a;
 #else
     coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
+    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
 #endif
 
     vec3 blended_linear = mix(v_bg_linear, v_fg_linear.rgb, coverage * v_fg_linear.a);
     vec3 blended_srgb = linear_to_srgb(blended_linear);
 
-    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
     // With blending off the RGB already includes the entire background.
     frag_color = vec4(blended_srgb, u_over_video ? 1.0 : alpha);
 }
