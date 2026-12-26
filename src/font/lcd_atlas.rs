@@ -195,8 +195,14 @@ fn base_glyph(
     Some(glyph)
 }
 
-// Expanding the outline again closes the last gaps at these weights.
 // Lift partial coverage by up to 32/255 without extending the mask.
+fn emphasize(bitmap: &mut [u8]) {
+    for sample in bitmap {
+        *sample = 255 - cjk_bold_coverage(255 - *sample);
+    }
+}
+
+// Expanding the outline again closes the last gaps at these weights.
 // Match the emphasis of kana and Han in mixed Japanese text.
 fn synthetic_bold(
     font: &mut FtFont, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>, italic: bool,
@@ -210,9 +216,7 @@ fn synthetic_bold(
             base_glyph(font, ch, phase, cell)?
         };
         if glyph.advance == font.size() as f32 {
-            for sample in &mut glyph.bitmap {
-                *sample = 255 - cjk_bold_coverage(255 - *sample);
-            }
+            emphasize(&mut glyph.bitmap);
             return Some(glyph);
         }
     }
@@ -1622,6 +1626,75 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn heavy_emphasis_keeps_openings_and_solid_strokes() {
+        let mut pixels = [0, 255, 128, 255, 0];
+        adjust_cjk_bold(&mut pixels, 5, LcdMode::Grayscale, true);
+        emphasize(&mut pixels);
+        assert_eq!(pixels, [0, 255, 64, 255, 0]);
+        let mut ramp: Vec<u8> = (0..=255).collect();
+        emphasize(&mut ramp);
+        assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]));
+        for (source, lifted) in (0u8..=255).zip(ramp) {
+            assert!((source..=source.saturating_add(32)).contains(&lifted));
+            assert_eq!(source == 0, lifted == 0);
+            assert_eq!(source == 255, lifted == 255);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires variable Noto Sans JP and Noto Serif JP"]
+    fn named_heavy_japanese_preserves_metrics_and_opens_counters_once() {
+        use crate::font::freetype::FaceSource;
+        let finder = crate::font::fontconfig::FontFinder::new().unwrap();
+        let cell = (10., 15., 20.);
+        let same = |a: &FtGlyph, b: &FtGlyph| {
+            let metrics = |g: &FtGlyph| (g.bearing_x, g.bearing_y, g.width, g.height, g.advance);
+            assert_eq!(metrics(a), metrics(b));
+            assert_eq!(a.bitmap, b.bitmap);
+        };
+        for family in ["Noto Sans JP", "Noto Serif JP"] {
+            let bold = finder.find_style(family, true, false).unwrap().load().unwrap();
+            // These families list Bold, ExtraBold and Black consecutively.
+            for offset in 0..=2 {
+                let mut face = bold.clone();
+                face.index += offset << 16;
+                let mode = LcdMode::Grayscale;
+                let mut font = FtFont::load(FaceSource::Memory(face), 16, mode,
+                    LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+                for size in [13, 14, 16, 18, 19] {
+                    font.set_size(size).unwrap();
+                    let active = offset > 0 && (14..=18).contains(&size);
+                    assert_eq!(font.heavy_grayscale(), active);
+                    for phase in [SubpixelPhase::Phase0, SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
+                        for ch in ['警', '響', 'ひ', 'ヴ', 'ー', 'A'] {
+                            let mut expected = font.rasterize_phased_in_cell(ch, phase, Some(cell)).unwrap();
+                            if active && matches!(ch, '警' | '響') {
+                                adjust_cjk_bold(&mut expected.bitmap, expected.width as usize, mode, true);
+                                let native = LcdGlyphAtlas::wide_bold(&mut font, ch, FontStyle::Bold,
+                                    phase, size as f32, cell, mode).unwrap();
+                                same(&native, &expected);
+                            }
+                            same(&base_glyph(&mut font, ch, phase, Some(cell)).unwrap(), &expected);
+                            let slanted = font.rasterize_italic_with_phase(ch, phase).unwrap();
+                            for (italic, mut reference) in [(false, expected), (true, slanted)] {
+                                if active && ch != 'A' {
+                                    emphasize(&mut reference.bitmap);
+                                } else if italic {
+                                    reference = font.rasterize_bold_italic_with_phase(ch, phase).unwrap();
+                                } else {
+                                    reference = font.rasterize_bold_with_phase(ch, phase).unwrap();
+                                }
+                                same(&synthetic_bold(&mut font, ch, phase, Some(cell), italic).unwrap(),
+                                    &reference);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
