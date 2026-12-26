@@ -58,6 +58,11 @@ impl Instance {
         Some(Self { axes, flags })
     }
 
+    pub(super) fn heavy(&self) -> bool {
+        self.axes.iter().any(|axis| axis.tag == Tag::from_bytes(b"wght")
+            && matches!(axis.value, 800. | 900.))
+    }
+
     pub(super) fn apply(&self, face: &mut rustybuzz::Face<'_>) -> bool {
         // ttf-parser remaps every axis through avar on each set_variation.
         // Set endpoints first, leave defaults alone and verify the final

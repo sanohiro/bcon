@@ -520,6 +520,10 @@ impl FtFont {
             && (14..=18).contains(&self.size_px)
     }
 
+    pub(super) fn heavy_grayscale(&self) -> bool {
+        self.small_grayscale() && self.instance.as_ref().is_some_and(instance::Instance::heavy)
+    }
+
     pub(super) fn support_hairlines(&self, data: &mut FtGlyph) {
         if let Some(&limit) = self.hairline.get() {
             hairline::support(data, limit);
