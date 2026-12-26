@@ -1,6 +1,6 @@
 //! Separate dense horizontal stems in small grayscale Han outlines.
-//! Work once on a cache miss, before antialiasing. Pixel coordinates are
-//! FreeType 26.6 values, positive upwards.
+//! Fit the outline on a cache miss and keep small openings in its mask.
+//! Outline coordinates are FreeType 26.6 values, positive upwards.
 use freetype::ffi::FT_Pos as Pos;
 use freetype::{GlyphSlot, Vector};
 
@@ -13,16 +13,22 @@ struct Bar {
     right: Pos,
 }
 
+#[derive(Debug, PartialEq)]
+struct Fit {
+    extra_width: Pos,
+    // Baseline-relative pixel row in the positive-up outline coordinates.
+    compact_row: Option<i32>,
+}
+
 // A row of three or more thin strokes needs a clear pixel between adjacent
 // strokes. Leave unrelated strokes in separate radicals out of the fit.
-// On success return the extra width allowed for this glyph.
 fn fit(
     points: &mut [Vector],
     ends: &[i16],
     tags: &[std::ffi::c_char],
     em: Pos,
     bounds: (Pos, Pos),
-) -> Option<Pos> {
+) -> Option<Fit> {
     let min = em * PX / 4;
     // Bound both stack space and pair comparisons for complex outlines.
     let mut edges = [(0, 0, 0); 48];
@@ -85,8 +91,8 @@ fn fit(
         let left = run.iter().map(|s| s.left).max().unwrap();
         let right = run.iter().map(|s| s.right).min().unwrap();
         if right - left >= 2 * PX {
-            if let Some(extra_width) = spread(points, ends, run, bounds) {
-                return Some(extra_width);
+            if let Some(fit) = spread(points, ends, run, bounds) {
+                return Some(fit);
             }
         }
     }
@@ -131,7 +137,7 @@ fn compact_band(
     None
 }
 
-fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) -> Option<Pos> {
+fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) -> Option<Fit> {
     let low = run[0].y;
     let last = run.len() - 1;
     let high = run[last].y;
@@ -197,7 +203,14 @@ fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) 
     }
     // With only one row of residual growth a quarter pixel per side
     // keeps the verticals of small boxes close to their hinted columns.
-    Some(if band.is_some() { PX / 2 } else { growth })
+    Some(Fit {
+        extra_width: if band.is_some() { PX / 2 } else { growth },
+        compact_row: band.map(|(dir, start)| {
+            // The two outer rows now meet in a single pixel. Round down
+            // from its center so negative coordinates select the same row.
+            (dir * (start + PX + PX / 2)).div_euclid(PX) as i32
+        }),
+    })
 }
 
 // Keep the em bounds symmetric and the advance fixed. Spend at most one pixel on each
@@ -247,6 +260,41 @@ fn balance_width(
     }
 }
 
+// A two-row fit can leave faint coverage in small openings. Inspect
+// the fitted row and its two neighbors on either side. Read unmodified
+// samples so the result is independent of traversal order.
+pub(super) fn open_gaps(pixels: &mut [u8], width: usize, row: i32) {
+    if width < 3 {
+        return;
+    }
+    let height = pixels.len() / width;
+    let row = row as usize;
+    if row >= height || height < 3 {
+        return;
+    }
+    let first = row.saturating_sub(3);
+    let end = (row + 4).min(height);
+    let band = &mut pixels[first * width..end * width];
+    let src = band.to_vec();
+    for y in 1..(end - first - 1) {
+        for x in 1..width - 1 {
+            let i = y * width + x;
+            let (left, right) = (src[i - 1], src[i + 1]);
+            let (up, down) = (src[i - width], src[i + width]);
+            // A dip along one axis can be the crest of a stroke across
+            // the other. Preserve it, and keep at least half the coverage.
+            if src[i] >= left.max(right) || src[i] >= up.max(down) {
+                continue;
+            }
+            let rim = left.min(right).max(up.min(down));
+            let dip = rim.saturating_sub(src[i]);
+            band[i] -= (dip - dip / 4).min(src[i] / 2);
+        }
+    }
+}
+
+/// Returns the pixel row where two rows were combined, if any.
+///
 /// # Safety
 /// The caller must own the freshly loaded slot with no outstanding borrows
 /// of the underlying outline points.
@@ -256,12 +304,12 @@ pub(super) unsafe fn align(
     ascent: i32,
     height: i32,
     phase: Option<Pos>,
-) {
+) -> Option<i32> {
     // Leave at least one scanline clear before the next row.
     let bounds = ((ascent - height + 1) as Pos * PX, ascent as Pos * PX);
     let o = &slot.raw().outline;
     if slot.outline().is_none() || o.n_contours < 3 || o.n_points < 12 {
-        return;
+        return None;
     }
     // SAFETY: a successful outline load supplies disjoint arrays of these
     // lengths until the next load/render. The private caller retains no
@@ -272,19 +320,20 @@ pub(super) unsafe fn align(
         let tags = std::slice::from_raw_parts(o.tags, o.n_points as usize);
         if points
             .iter()
-            .all(|p| p.x.abs_diff(0) < 4096 && p.y.abs_diff(0) < 4096)
+            .any(|p| p.x.abs_diff(0) >= 4096 || p.y.abs_diff(0) >= 4096)
         {
-            let Some(extra_width) = fit(points, ends, tags, em as Pos, bounds) else {
-                return;
-            };
-            let Some(dx) = phase else { return };
+            return None;
+        }
+        let fit = fit(points, ends, tags, em as Pos, bounds)?;
+        if let Some(dx) = phase {
             if points
                 .iter()
                 .all(|p| (dx..=dx + em as Pos * PX).contains(&p.x))
             {
-                balance_width(points, ends, tags, em as Pos, dx, extra_width);
+                balance_width(points, ends, tags, em as Pos, dx, fit.extra_width);
             }
         }
+        fit.compact_row
     }
 }
 
@@ -356,8 +405,20 @@ mod tests {
             }
             let bounds = (-16 * PX, 16 * PX);
             let ends = [3, 7, 11, 15, 20, 23];
-            assert_eq!(fit(&mut guarded, &ends, &[1; 24], 16, bounds), Some(2 * PX));
-            assert_eq!(fit(&mut p, &ends[..5], &[1; 21], 16, bounds), Some(PX / 2));
+            assert_eq!(
+                fit(&mut guarded, &ends, &[1; 24], 16, bounds),
+                Some(Fit {
+                    extra_width: 2 * PX,
+                    compact_row: None
+                })
+            );
+            assert_eq!(
+                fit(&mut p, &ends[..5], &[1; 21], 16, bounds),
+                Some(Fit {
+                    extra_width: PX / 2,
+                    compact_row: Some(if dir > 0 { 10 } else { -11 })
+                })
+            );
             assert_eq!(p[..16], guarded[..16]);
             let rows: Vec<_> = p[16..].iter().map(|point| point.y * dir).collect();
             assert_eq!(
@@ -365,6 +426,38 @@ mod tests {
                 [-2 * PX, 10 * PX, 10 * PX + 32, 11 * PX, 13 * PX + 32]
             );
         }
+    }
+
+    #[test]
+    fn open_faint_gaps_but_preserve_strokes_and_smooth_edges() {
+        let center = |left, right, up, down, ink| {
+            let mut mask = [0, up, 0, left, ink, right, 0, down, 0];
+            open_gaps(&mut mask, 3, 1);
+            mask[4]
+        };
+        assert_eq!(center(200, 220, 160, 0, 80), 40);
+        assert_eq!(center(0, 160, 220, 200, 80), 40);
+        assert_eq!(center(200, 220, 160, 0, 0), 0);
+        assert_eq!(center(255, 255, 0, 0, 170), 170);
+        assert_eq!(center(0, 0, 255, 255, 170), 170);
+        assert_eq!(center(50, 150, 50, 150, 100), 100);
+    }
+
+    #[test]
+    fn only_touch_the_compacted_row_and_two_rows_on_each_side() {
+        let mut mask = [200; 3 * 9];
+        for y in [1, 3, 6] {
+            mask[3 * y + 1] = 64;
+        }
+        let mut expected = mask;
+        for row in [-1, 9] {
+            open_gaps(&mut mask, 3, row);
+            assert_eq!(mask, expected);
+        }
+        open_gaps(&mut mask, 3, 4);
+        expected[3 * 3 + 1] = 32;
+        expected[3 * 6 + 1] = 32;
+        assert_eq!(mask, expected);
     }
 
     #[test]

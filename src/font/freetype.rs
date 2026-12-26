@@ -438,6 +438,7 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
+        let mut compact_row = None;
         if let Some((width, ascent, height)) = cell {
             if self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
                 && (14..=18).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
@@ -446,7 +447,10 @@ impl FtFont {
                 let room = 2. * width >= self.size_px as f32 + 4.
                     && glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
                 // SAFETY: the slot was just loaded and has no borrowed outline.
-                unsafe { super::han::align(glyph, self.size_px, ascent as i32, height as i32, room.then(|| phase.fixed_offset())); }
+                compact_row = unsafe {
+                    super::han::align(glyph, self.size_px, ascent as i32, height as i32,
+                        room.then(|| phase.fixed_offset()))
+                };
             }
         }
 
@@ -461,7 +465,11 @@ impl FtFont {
             return None;
         }
 
-        self.extract_glyph_data(glyph)
+        let mut data = self.extract_glyph_data(glyph)?;
+        if let Some(y) = compact_row {
+            super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
+        }
+        Some(data)
     }
 
     /// Rasterize with subpixel phase
@@ -871,6 +879,11 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
         }
         // The smaller opening in the upper left also survives the fit.
         assert!(ink_at(3, 9).min(ink_at(4, 9)) <= 30);
+        if matches!(phase, SubpixelPhase::Phase0) {
+            // The gap below the crossing on the right should be distinctly
+            // lighter in coverage than either of the two diagonals.
+            assert!(ink_at(11, 9) < ink_at(10, 9).min(ink_at(12, 9)) / 2);
+        }
         assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
         for ch in ['あ', '察', '告', 'A'] {
             assert_eq!(font.rasterize_phased_in_cell(ch, phase, cell).unwrap().bitmap,

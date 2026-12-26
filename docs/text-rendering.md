@@ -1037,3 +1037,30 @@ rows between the first and last samples with coverage at least 10/255,
 134 glyphs still gained two rows over the unfitted font, down from 165.
 The scan checks geometry. It does not establish the quality of every
 glyph or other font families.
+
+### Preserving small openings near a compressed row
+
+Against 324a529, the remaining concern in 警 was the contrast between
+the crowded upper strokes and the open rows of 言. Lightening the
+entire dense region weakened lines. Shortening the first horizontal
+stroke also changed the proportions of 言.
+
+The retained trial leaves the outline intact. For a two-row fit, the
+grayscale rasterizer inspects the combined row and two rows on either
+side. A sample must have stronger neighbors on opposite sides and a
+stronger neighbor on the other axis. This protects thin strokes that
+dip in coverage along their length but form a peak across it.
+The adjustment removes three quarters of the local difference, capped
+at half the original coverage. It runs once on a glyph cache miss.
+
+At 16 px, the Parallels prompt showed 13 changed pixels in the top of
+each 警, with the same 16×17 bounds. 言 within 警, 察 and 告 matched
+the previous capture. The gap below the crossing in the upper right
+was clearer at high magnification. The difference at 1× was small.
+The top still looks crowded. All 31 compacted glyphs changed on both
+backgrounds in the 585-glyph sheet.
+
+An outline comparison over U+4E00–U+9FFF at 14–18 px and all three
+horizontal phases found no point changes from 324a529. For each compacted
+mask the check also verified that every nonzero sample retained at least
+half its original coverage and that changes stayed within the five rows.
