@@ -176,6 +176,53 @@ fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode, preserve_stro
     }
 }
 
+// A named ExtraBold or Black instance can itself be the regular face.
+// Open its Han counters once, just as wide_bold does for a real sibling.
+// Keep the two paths separate so their adjustments never stack.
+fn base_glyph(
+    font: &mut FtFont, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>,
+) -> Option<FtGlyph> {
+    let mut glyph = if phase == SubpixelPhase::Phase0 {
+        font.rasterize_in_cell(ch, cell, phase)?
+    } else {
+        font.rasterize_phased_in_cell(ch, phase, cell)?
+    };
+    if cell.is_some() && ('一'..='鿿').contains(&ch) && font.heavy_grayscale()
+        && glyph.advance == font.size() as f32
+    {
+        adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, LcdMode::Grayscale, true);
+    }
+    Some(glyph)
+}
+
+// Expanding the outline again closes the last gaps at these weights.
+// Lift partial coverage by up to 32/255 without extending the mask.
+// Match the emphasis of kana and Han in mixed Japanese text.
+fn synthetic_bold(
+    font: &mut FtFont, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>, italic: bool,
+) -> Option<FtGlyph> {
+    if cell.is_some() && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '一'..='鿿')
+        && font.heavy_grayscale()
+    {
+        let mut glyph = if italic {
+            font.rasterize_italic_with_phase(ch, phase)?
+        } else {
+            base_glyph(font, ch, phase, cell)?
+        };
+        if glyph.advance == font.size() as f32 {
+            for sample in &mut glyph.bitmap {
+                *sample = 255 - cjk_bold_coverage(255 - *sample);
+            }
+            return Some(glyph);
+        }
+    }
+    if italic {
+        font.rasterize_bold_italic_with_phase(ch, phase)
+    } else {
+        font.rasterize_bold_with_phase(ch, phase)
+    }
+}
+
 /// Straight box drawing arms that come from the font. Dashes, light arcs
 /// and diagonals do not have a uniform profile at the cell edge.
 pub(crate) fn is_box_glyph(ch: char) -> bool {
@@ -471,7 +518,8 @@ impl LcdGlyphAtlas {
 
     /// Try to rasterize a character from the static font chain (main → symbols → CJK)
     fn rasterize_from_static_fonts(&mut self, ch: char) -> Option<(FtGlyph, NerdSymbol)> {
-        if let Some(g) = self.font_main.rasterize_in_cell(ch, self.main_cell(), SubpixelPhase::Phase0) {
+        let cell = self.main_cell();
+        if let Some(g) = base_glyph(&mut self.font_main, ch, SubpixelPhase::Phase0, cell) {
             return Some((g, self.font_main.nerd_symbol(ch)));
         }
         if let Some(ref mut symbols) = self.font_symbols {
@@ -480,7 +528,8 @@ impl LcdGlyphAtlas {
             }
         }
         if let Some(ref mut cjk) = self.font_cjk {
-            if let Some(g) = cjk.rasterize_in_cell(ch, Some((self.cell_width, self.ascent, self.cell_height)), SubpixelPhase::Phase0) {
+            let cell = Some((self.cell_width, self.ascent, self.cell_height));
+            if let Some(g) = base_glyph(cjk, ch, SubpixelPhase::Phase0, cell) {
                 return Some((place_cjk(g, ch, self.cell_width, self.font_size), cjk.nerd_symbol(ch)));
             }
         }
@@ -492,11 +541,11 @@ impl LcdGlyphAtlas {
         let cell = Some((self.cell_width, self.ascent, self.cell_height));
         let (index, glyph) = self
             .font_fallbacks
-            .iter()
+            .iter_mut()
             .enumerate()
             .rev()
             .find_map(|(index, face)| {
-                let glyph = face.font.rasterize_in_cell(ch, cell, SubpixelPhase::Phase0)?;
+                let glyph = base_glyph(&mut face.font, ch, SubpixelPhase::Phase0, cell)?;
                 Some((index, glyph))
             })?;
         // Recently used fonts stay at the back.
@@ -544,9 +593,9 @@ impl LcdGlyphAtlas {
     fn load_fontconfig_fallback(&mut self, ch: char) -> Option<FtGlyph> {
         let key = std::rc::Rc::new(super::fontconfig::find_font_for_char(ch)?);
         if self.fallback_index(&key).is_some() { return None; }
-        let font = self.open_fallback(&key)?;
+        let mut font = self.open_fallback(&key)?;
         let cell = Some((self.cell_width, self.ascent, self.cell_height));
-        let glyph = font.rasterize_in_cell(ch, cell, SubpixelPhase::Phase0)?;
+        let glyph = base_glyph(&mut font, ch, SubpixelPhase::Phase0, cell)?;
         info!(
             "Fontconfig fallback loaded: {} (for U+{:04X} '{}')",
             key.path.display(), ch as u32, ch
@@ -825,7 +874,9 @@ impl LcdGlyphAtlas {
 
         // Rasterize with subpixel phase
         // Fallback chain: main -> symbols -> CJK -> cached fallbacks
-        let ft_glyph = if let Some(g) = self.font_main.rasterize_phased_in_cell(ch, phase, self.main_cell()) {
+        let main_cell = self.main_cell();
+        let cell = Some((self.cell_width, self.ascent, self.cell_height));
+        let ft_glyph = if let Some(g) = base_glyph(&mut self.font_main, ch, phase, main_cell) {
             g
         } else if let Some(g) = self
             .font_symbols
@@ -836,15 +887,14 @@ impl LcdGlyphAtlas {
         } else if let Some(g) = self
             .font_cjk
             .as_mut()
-            .and_then(|f| f.rasterize_phased_in_cell(ch, phase, Some((self.cell_width, self.ascent, self.cell_height))))
+            .and_then(|f| base_glyph(f, ch, phase, cell))
         {
             place_cjk(g, ch, self.cell_width, self.font_size)
         } else {
             let mut found = None;
             self.prefer_regular_fallback(ch);
-            let cell = Some((self.cell_width, self.ascent, self.cell_height));
             for face in self.font_fallbacks.iter_mut().rev() {
-                if let Some(g) = face.font.rasterize_phased_in_cell(ch, phase, cell) {
+                if let Some(g) = base_glyph(&mut face.font, ch, phase, cell) {
                     found = Some(place_cjk(g, ch, self.cell_width, self.font_size));
                     break;
                 }
@@ -1174,12 +1224,12 @@ impl LcdGlyphAtlas {
         style: FontStyle,
     ) -> Option<FtGlyph> {
         macro_rules! try_font {
-            ($font:expr) => {
+            ($font:expr, $cell:expr) => {
                 match style {
                     FontStyle::Regular => $font.rasterize_with_phase(ch, phase),
-                    FontStyle::Bold => $font.rasterize_bold_with_phase(ch, phase),
+                    FontStyle::Bold => synthetic_bold($font, ch, phase, $cell, false),
                     FontStyle::Italic => $font.rasterize_italic_with_phase(ch, phase),
-                    FontStyle::BoldItalic => $font.rasterize_bold_italic_with_phase(ch, phase),
+                    FontStyle::BoldItalic => synthetic_bold($font, ch, phase, $cell, true),
                 }
             };
         }
@@ -1187,11 +1237,13 @@ impl LcdGlyphAtlas {
         if let Some(g) = self.native_style(ch, style, phase) {
             return Some(g);
         }
-        if let Some(g) = try_font!(&mut self.font_main) {
+        let main_cell = self.main_cell();
+        let cell = Some((self.cell_width, self.ascent, self.cell_height));
+        if let Some(g) = try_font!(&mut self.font_main, main_cell) {
             return Some(g);
         }
         if let Some(ref mut symbols) = self.font_symbols {
-            if let Some(g) = try_font!(symbols) {
+            if let Some(g) = try_font!(symbols, None) {
                 return Some(g);
             }
         }
@@ -1199,13 +1251,13 @@ impl LcdGlyphAtlas {
             return Some(place_cjk(g, ch, self.cell_width, self.font_size));
         }
         if let Some(ref mut cjk) = self.font_cjk {
-            if let Some(g) = try_font!(cjk) {
+            if let Some(g) = try_font!(cjk, cell) {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
         self.prefer_regular_fallback(ch);
         for face in self.font_fallbacks.iter_mut().rev() {
-            if let Some(g) = try_font!(face.font) {
+            if let Some(g) = try_font!(&mut face.font, cell) {
                 return Some(place_cjk(g, ch, self.cell_width, self.font_size));
             }
         }
