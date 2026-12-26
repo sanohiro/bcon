@@ -414,9 +414,18 @@ impl LcdGlyphAtlas {
         })
     }
 
+    // Japanese monospace faces can supply the wide glyph directly. Apply
+    // the same vertical fit and curve treatment as the CJK face when the
+    // cell pair matches the em (allow a pixel for odd sizes). Preserve
+    // wider grids' existing bearings and avoid expanding an uncentered face.
+    fn main_cell(&self) -> Option<(f32, f32, f32)> {
+        let extra = 2. * self.cell_width - self.font_size as f32;
+        (0.0..=1.0).contains(&extra).then_some((self.cell_width, self.ascent, self.cell_height))
+    }
+
     /// Try to rasterize a character from the static font chain (main → symbols → CJK)
     fn rasterize_from_static_fonts(&mut self, ch: char) -> Option<(FtGlyph, NerdSymbol)> {
-        if let Some(g) = self.font_main.rasterize(ch) {
+        if let Some(g) = self.font_main.rasterize_in_cell(ch, self.main_cell(), SubpixelPhase::Phase0) {
             return Some((g, self.font_main.nerd_symbol(ch)));
         }
         if let Some(ref mut symbols) = self.font_symbols {
@@ -756,7 +765,7 @@ impl LcdGlyphAtlas {
 
         // Rasterize with subpixel phase
         // Fallback chain: main -> symbols -> CJK -> cached fallbacks
-        let ft_glyph = if let Some(g) = self.font_main.rasterize_with_phase(ch, phase) {
+        let ft_glyph = if let Some(g) = self.font_main.rasterize_phased_in_cell(ch, phase, self.main_cell()) {
             g
         } else if let Some(g) = self
             .font_symbols
