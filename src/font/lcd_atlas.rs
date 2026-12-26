@@ -762,6 +762,14 @@ impl LcdGlyphAtlas {
         debug!("LCD atlas re-uploaded: {} glyphs", self.glyphs.len());
     }
 
+    #[cfg(test)]
+    pub(crate) fn gray_mask(&self, glyph: &GlyphInfo) -> Vec<u8> {
+        assert_eq!(self.lcd_mode, LcdMode::Grayscale);
+        let [x, y, w, h] = glyph.atlas.map(|v| usize::from(v) / 2);
+        self.atlas_data.chunks(self.atlas_width as usize).skip(y).take(h)
+            .flat_map(|row| row[x..x + w].iter().copied()).collect()
+    }
+
     pub fn solid_uv(&self) -> (f32, f32) {
         self.solid_uv
     }
@@ -1098,6 +1106,7 @@ impl LcdGlyphAtlas {
             (self.font_cjk.as_mut()?, &mut self.cjk_bold, advance)
         } else {
             if !is_wide_cjk(ch) { return None; }
+            // Also resolves the regular face on first use in a styled run.
             self.prefer_regular_fallback(ch);
             let index = self.fallback_index(self.fallback_sources.get(&ch)?)?;
             let face = &mut self.font_fallbacks[index];
@@ -1159,13 +1168,6 @@ impl LcdGlyphAtlas {
             if let Some(g) = try_font!(symbols) {
                 return Some(g);
             }
-        }
-        // A wide character can first occur in a styled run. Resolve its
-        // regular fallback before choosing a sibling or a synthetic style.
-        if is_wide_cjk(ch) && !self.fallback_sources.contains_key(&ch)
-            && !self.font_cjk.as_mut().is_some_and(|f| f.get_glyph_index(ch).is_some_and(|i| i != 0))
-        {
-            self.ensure_glyph(ch);
         }
         if let Some(g) = self.native_cjk_bold(ch, style, phase) {
             return Some(place_cjk(g, ch, self.cell_width, self.font_size));

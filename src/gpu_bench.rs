@@ -1580,7 +1580,7 @@ fn automatic_cjk_matches_configured_face() {
                         for phase in [0., 0.35, 0.7] {
                             atlas.ensure_glyph_styled(ch, style, phase);
                             let g = atlas.get_glyph_styled(ch, phase, style).unwrap();
-                            result.push((g.width, g.height, g.bearing_x, g.bearing_y, g.advance, g.curve_tone));
+                            result.push((g.width, g.height, g.bearing_x, g.bearing_y, g.advance, g.curve_tone, atlas.gray_mask(g)));
                         }
                     }
                 }
