@@ -1005,3 +1005,35 @@ in running prose. The full-em regular face scan over U+4E00–U+9FFF found
 cells and none at 14 px with 8×18 cells. The narrower cells keep the
 previous vertical fit. These counts describe outline changes, not an
 assessment of every glyph. No manual font setting was added.
+
+### Reducing the size difference in 警察 and 警告
+
+In 64c98c2 the two extra rows in 警 and the matching width increase
+made it stand out in a sentence. Restoring the original 16 px height
+crowded the top of 敬 or closed the lower 口, depending on where the
+outline was compressed.
+
+The new fit only reconsiders outlines that grew by two whole pixels.
+On the longer side of the fitted strokes it looks for two adjacent
+rows away from both the strokes and the outer edge. A horizontal edge
+within a quarter pixel of the shared boundary rules out that pair,
+including short edges around small openings. Over the selected pair
+the displacement drops from one pixel to zero. This restores one edge
+of the glyph and limits the extra width to a quarter pixel per side.
+The previous fit stays in place if there is no suitable pair.
+
+In the same 16 px Parallels prompt, 警 measured 16×17 instead of 18×18
+at the same 5% threshold. Its top aligned with 察 and 告. The bottom
+still extended one pixel farther. Both neighboring glyphs matched their
+previous captures pixel for pixel. The four strokes above 口 remained
+separate at all three horizontal phases in the FreeType test. At native
+size the difference was clearest in 警察警告 and more subtle in prose.
+The left side of 敬 still has very little space.
+
+Of the 20,992 regular Noto Sans CJK JP outlines scanned at 16 px, the
+same 585 received a fit. Relative to 64c98c2, 31 of them changed in
+both the dark and light terminal captures. In the FreeType scan, counting
+rows between the first and last samples with coverage at least 10/255,
+134 glyphs still gained two rows over the unfitted font, down from 165.
+The scan checks geometry. It does not establish the quality of every
+glyph or other font families.

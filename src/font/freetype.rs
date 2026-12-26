@@ -854,16 +854,23 @@ fn dense_han_stems_are_separate_at_all_horizontal_phases() {
         let g = font.rasterize_phased_in_cell('警', phase, cell).unwrap();
         let narrow = font.rasterize_phased_in_cell('警', phase, Some((8., 15., 20.))).unwrap();
         assert_eq!((g.height, g.bearing_y), (narrow.height, narrow.bearing_y));
-        assert!(g.width > narrow.width && g.width <= narrow.width + 2);
+        assert_eq!(g.bearing_y, original.bearing_y);
+        assert_eq!(g.height, original.height + 1);
+        assert!((narrow.width..=narrow.width + 1).contains(&g.width));
+        assert_ne!(g.bitmap, narrow.bitmap);
         assert_eq!(g.advance, original.advance);
         assert!(g.bearing_y <= 15 && g.height as i32 - g.bearing_y <= 4);
-        // Four horizontal strokes above the bottom box of the speech radical.
-        for y in 1..=7 {
+        let ink_at = |x: i32, y: i32| {
             let row = (g.bearing_y - 1 - y) as usize;
-            let center = row * g.width as usize + (8 - g.bearing_x) as usize;
-            let ink = g.bitmap[center];
-            assert!(if y % 2 == 1 { ink >= 145 } else { ink <= 30 }, "{phase:?} y={y} ink={ink}");
+            g.bitmap[row * g.width as usize + (x - g.bearing_x) as usize]
+        };
+        // Four strokes above the bottom box, plus both sides of its opening.
+        for y in -3..=7 {
+            let ink = ink_at(8, y);
+            assert!(if y % 2 != 0 { ink >= 145 } else { ink <= 30 }, "{phase:?} y={y} ink={ink}");
         }
+        // The smaller opening in the upper left also survives the fit.
+        assert!(ink_at(3, 9).min(ink_at(4, 9)) <= 30);
         assert_eq!(font.rasterize_with_phase('警', phase).unwrap().bitmap, original.bitmap);
         for ch in ['あ', '察', '告', 'A'] {
             assert_eq!(font.rasterize_phased_in_cell(ch, phase, cell).unwrap().bitmap,

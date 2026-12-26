@@ -15,6 +15,7 @@ struct Bar {
 
 // A row of three or more thin strokes needs a clear pixel between adjacent
 // strokes. Leave unrelated strokes in separate radicals out of the fit.
+// On success return the extra width allowed for this glyph.
 fn fit(
     points: &mut [Vector],
     ends: &[i16],
@@ -84,15 +85,53 @@ fn fit(
         let left = run.iter().map(|s| s.left).max().unwrap();
         let right = run.iter().map(|s| s.right).min().unwrap();
         if right - left >= 2 * PX {
-            if let Some(growth) = spread(points, run, bounds) {
-                return Some(growth);
+            if let Some(extra_width) = spread(points, ends, run, bounds) {
+                return Some(extra_width);
             }
         }
     }
     None
 }
 
-fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> Option<Pos> {
+// Look for two rows that can share one pixel on the longer side of
+// the run. Leave two rows clear at both ends of the search. Work in
+// coordinates increasing away from the run, mirroring the lower side.
+fn compact_band(
+    points: &[Vector],
+    ends: &[i16],
+    run: (Pos, Pos),
+    extent: (Pos, Pos),
+) -> Option<(Pos, Pos)> {
+    let (low, high) = run;
+    let (min, max) = extent;
+    let (dir, inner, outer) = if max - high >= low - min {
+        (1, high, max)
+    } else {
+        (-1, -low, -min)
+    };
+    let first = inner.div_euclid(PX) + 4;
+    let last = outer.div_euclid(PX) - 3;
+    'rows: for row in first..=last {
+        // Even a short horizontal edge near this boundary can border a
+        // one-pixel opening. Include the closing edge of each contour.
+        let center = row * PX;
+        let mut start = 0;
+        for &end in ends {
+            let mut prev = points[end as usize];
+            for &p in &points[start..=end as usize] {
+                if p.y == prev.y && (dir * p.y - center).abs() <= PX / 4 {
+                    continue 'rows;
+                }
+                prev = p;
+            }
+            start = end as usize + 1;
+        }
+        return Some((dir, center - PX));
+    }
+    None
+}
+
+fn spread(points: &mut [Vector], ends: &[i16], run: &[Bar], bounds: (Pos, Pos)) -> Option<Pos> {
     let low = run[0].y;
     let last = run.len() - 1;
     let high = run[last].y;
@@ -141,10 +180,24 @@ fn spread(points: &mut [Vector], run: &[Bar], bounds: (Pos, Pos)) -> Option<Pos>
     if min + offset(min) < bounds.0 || max + offset(max) > bounds.1 {
         return None;
     }
+    let growth = offset(max) - offset(min);
+    let band = if growth == 2 * PX {
+        compact_band(points, ends, (low, high), (min, max))
+    } else {
+        None
+    };
     for p in points {
-        p.y += offset(p.y)
+        let mut shift = offset(p.y);
+        if let Some((dir, start)) = band {
+            // Ease the whole-pixel shift back to zero over just these
+            // two rows. The fitted stems and the far edge stay hinted.
+            shift -= dir * (dir * p.y - start).clamp(0, 2 * PX) / 2;
+        }
+        p.y += shift;
     }
-    Some(offset(max) - offset(min))
+    // With only one row of residual growth a quarter pixel per side
+    // keeps the verticals of small boxes close to their hinted columns.
+    Some(if band.is_some() { PX / 2 } else { growth })
 }
 
 // Keep the em bounds symmetric and the advance fixed. Spend at most one pixel on each
@@ -156,9 +209,9 @@ fn balance_width(
     tags: &[std::ffi::c_char],
     em: Pos,
     phase: Pos,
-    growth: Pos,
+    extra_width: Pos,
 ) {
-    let radius = (growth / 2).min(PX);
+    let radius = (extra_width / 2).min(PX);
     if radius <= 0 || !(14..=18).contains(&em) {
         return;
     }
@@ -221,7 +274,7 @@ pub(super) unsafe fn align(
             .iter()
             .all(|p| p.x.abs_diff(0) < 4096 && p.y.abs_diff(0) < 4096)
         {
-            let Some(growth) = fit(points, ends, tags, em as Pos, bounds) else {
+            let Some(extra_width) = fit(points, ends, tags, em as Pos, bounds) else {
                 return;
             };
             let Some(dx) = phase else { return };
@@ -229,7 +282,7 @@ pub(super) unsafe fn align(
                 .iter()
                 .all(|p| (dx..=dx + em as Pos * PX).contains(&p.x))
             {
-                balance_width(points, ends, tags, em as Pos, dx, growth);
+                balance_width(points, ends, tags, em as Pos, dx, extra_width);
             }
         }
     }
@@ -279,6 +332,38 @@ mod tests {
                 }
                 last = Some(top / PX);
             }
+        }
+    }
+
+    #[test]
+    fn recover_one_row_on_either_side_without_moving_the_fitted_stems() {
+        for dir in [1, -1] {
+            let mut p = bars(&[150, 234, 320, 405]);
+            // Only the boundary at row ten has enough clearance.
+            for (i, y) in [-PX, 9 * PX, 10 * PX, 11 * PX, 13 * PX + 32]
+                .into_iter()
+                .enumerate()
+            {
+                p.push(Vector { x: i as Pos * 8, y });
+            }
+            for point in &mut p {
+                point.y *= dir;
+            }
+            let mut guarded = p.clone();
+            // A short closing edge bordering a counter prevents the fit.
+            for (x, y) in [(40, 10 * PX), (60, 11 * PX), (80, 10 * PX)] {
+                guarded.push(Vector { x, y: y * dir });
+            }
+            let bounds = (-16 * PX, 16 * PX);
+            let ends = [3, 7, 11, 15, 20, 23];
+            assert_eq!(fit(&mut guarded, &ends, &[1; 24], 16, bounds), Some(2 * PX));
+            assert_eq!(fit(&mut p, &ends[..5], &[1; 21], 16, bounds), Some(PX / 2));
+            assert_eq!(p[..16], guarded[..16]);
+            let rows: Vec<_> = p[16..].iter().map(|point| point.y * dir).collect();
+            assert_eq!(
+                rows,
+                [-2 * PX, 10 * PX, 10 * PX + 32, 11 * PX, 13 * PX + 32]
+            );
         }
     }
 
