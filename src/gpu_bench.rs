@@ -1543,6 +1543,71 @@ fn wide_fallback_symbols_fit_one_cell() {
     });
 }
 
+#[cfg(test)]
+fn nerd_atlas(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
+    use crate::font::fontconfig::FontMatch;
+    let load = |path| {
+        let face = FontMatch { path, family: String::new(), index: 0 };
+        crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), size,
+            mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap()
+    };
+    let nerd = load(std::env::var_os("BCON_TEST_NERD_FONT").unwrap().into());
+    let (main, symbols) = match std::env::var_os("BCON_TEST_TEXT_FONT") {
+        Some(path) => (load(path.into()), Some(nerd)),
+        None => (nerd, None),
+    };
+    LcdGlyphAtlas::new(gl, main, size, symbols, None,
+        mode, LcdFilterMode::Default, None, true, HintingMode::Light).unwrap()
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and BCON_TEST_NERD_FONT; optional BCON_TEST_TEXT_FONT"]
+fn styled_nerd_icons_leave_the_next_cell_untouched() {
+    with_gl(|gl| for size in [12, 16, 20] {
+        for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
+            let mut atlas = nerd_atlas(gl, size, mode);
+            let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, mode).unwrap();
+            let (w, h) = (atlas.cell_width as usize, atlas.cell_height as usize);
+            let ascent = atlas.ascent.round();
+            // Draw a blank + x control, followed by four attributes of each
+            // icon + x. Replay the neighbors as for a block cursor on x.
+            text.begin();
+            for (row, bg) in [0., 1.].into_iter().enumerate() {
+                let y = (row * h) as f32;
+                for (group, ch) in [' ', '\u{f07b}', '\u{f1d3}', '\u{f418}'].into_iter().enumerate() {
+                    let x = (group * 3 * w) as f32;
+                    for (style, sgr) in ["0", "1", "3", "1;3"].into_iter().enumerate() {
+                        let mut term = crate::terminal::Terminal::new(3, 1).unwrap();
+                        term.process_output(format!("\x1b[{sgr}m{ch}\x1b[mx").as_bytes());
+                        let x = x + w as f32;
+                        let y = y + (style * 2 * h) as f32;
+                        if group == 0 { text.push_rect(0., y, 256., h as f32, [bg, bg, bg, 1.], &atlas); }
+                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                            row: 0, cursor: 1, x, y, baseline: y + ascent, width: w as f32,
+                            fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
+                        });
+                    }
+                }
+            }
+            atlas.upload_if_dirty(gl);
+            text.flush(gl, &atlas, 256, 256);
+            let pixels = read(gl);
+            let cell = |x: usize, y: usize| pixels.chunks_exact(1024).skip(y * h).take(h)
+                .flat_map(|line| &line[x * w * 4..(x + 1) * w * 4]).copied().collect::<Vec<_>>();
+            for row in 0..8 {
+                assert!(cell(1, row) != cell(0, row), "missing x");
+                for x in [3, 6, 9] {
+                    assert!(cell(x, row) != cell(0, row), "missing icon");
+                    assert!(cell(x, row) == cell(x, row % 2), "attribute changed icon {size}px {mode:?} {row} {x}");
+                    assert!(cell(x + 1, row) == cell(1, row), "x overlap {size}px {mode:?} {row} {x}");
+                }
+            }
+            text.destroy(gl);
+            atlas.destroy(gl);
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
 fn powerline_outline_instances() {
