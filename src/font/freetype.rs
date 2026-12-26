@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+mod hairline;
+
 use anyhow::{anyhow, Result};
 use freetype::face::{LoadFlag, StyleFlag};
 use freetype::ffi::FT_Library;
@@ -390,6 +392,7 @@ pub struct FtFont {
     face: freetype::Face<Rc<Vec<u8>>>,
     nerd_family: bool,
     named_weight: Option<f32>,
+    hairline: std::cell::OnceCell<u8>,
     /// Current font size (pixels)
     size_px: u32,
     /// LCD rendering mode
@@ -468,6 +471,7 @@ impl FtFont {
 
         Ok(Self {
             named_weight: named_weight(&mut face, &library),
+            hairline: Default::default(),
             library: Arc::new(library),
             nerd_family: nerd_family(&family),
             face,
@@ -522,6 +526,7 @@ impl FtFont {
         self.face
             .set_pixel_sizes(0, size_px)
             .map_err(|e| anyhow!("FreeType size setting failed: {:?}", e))?;
+        self.hairline.take();
         self.size_px = size_px;
         Ok(())
     }
@@ -529,6 +534,12 @@ impl FtFont {
     pub(super) fn small_grayscale(&self) -> bool {
         self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
             && (14..=18).contains(&self.size_px)
+    }
+
+    pub(super) fn support_hairlines(&self, data: &mut FtGlyph) {
+        if let Some(&limit) = self.hairline.get() {
+            hairline::support(data, limit);
+        }
     }
 
     /// Rasterize character
@@ -542,6 +553,12 @@ impl FtFont {
         let glyph_index = self.face.get_char_index(ch as usize);
         if glyph_index.is_none() || glyph_index == Some(0) {
             return None;
+        }
+
+        // A probe uses the same slot. Run it before loading the requested glyph.
+        let sample = cell.is_some() && self.small_grayscale() && ('一'..='鿿').contains(&ch);
+        if sample {
+            self.hairline.get_or_init(|| hairline::measure(&self.face).unwrap_or(0));
         }
 
         // Load glyph (apply hinting mode)
@@ -572,7 +589,8 @@ impl FtFont {
                 && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿')
             {
                 let cjk = super::curves::Cjk { ch, ascent: ascent as i32, full_em };
-                if let Some(data) = super::curves::rasterize(glyph, Some(cjk)) {
+                if let Some(mut data) = super::curves::rasterize(glyph, Some(cjk)) {
+                    if sample { self.support_hairlines(&mut data); }
                     return Some(data);
                 }
             }
@@ -594,6 +612,10 @@ impl FtFont {
             if fit.raise {
                 data.bearing_y += 1;
             }
+        }
+        // Native bold needs this after its gap correction in the atlas.
+        if sample && !self.style_flags().contains(StyleFlag::BOLD) {
+            self.support_hairlines(&mut data);
         }
         Some(data)
     }
