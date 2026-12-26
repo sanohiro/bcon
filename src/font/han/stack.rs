@@ -178,7 +178,7 @@ pub(super) fn fit(
             *trial = Some(super::choice::Trial {
                 original: points.to_vec(),
                 compact,
-                extended,
+                extended: extended.then_some((start + delta, 2 * half(last))),
                 disjoint,
                 first: (!box_base).then(|| remap(run[0].0) + delta),
             });
@@ -343,7 +343,7 @@ mod tests {
         let mut trial = None;
         let fit = fit(&mut points, &ends, &[1; 56], 16, (-4 * PX, 15 * PX), false, &mut trial);
         assert!(fit.is_some());
-        assert!(trial.is_some_and(|t| t.extended));
+        assert!(trial.is_some_and(|t| t.extended.is_some()));
         assert!(points[54].y - points[42].y >= 5 * PX);
         assert_eq!(points[42].y - points[2].y, 10 * PX);
     }
