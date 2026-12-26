@@ -527,7 +527,8 @@ impl FtFont {
             if !compact_han && !bold && han_fit.is_none()
                 && matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿')
             {
-                if let Some(data) = super::curves::rasterize(glyph, ch, ascent as i32, full_em) {
+                let cjk = super::curves::Cjk { ch, ascent: ascent as i32, full_em };
+                if let Some(data) = super::curves::rasterize(glyph, Some(cjk)) {
                     return Some(data);
                 }
             }
@@ -540,11 +541,7 @@ impl FtFont {
             LcdMode::LcdVertical => RenderMode::LcdV,
         };
 
-        if glyph.render_glyph(render_mode).is_err() {
-            return None;
-        }
-
-        let mut data = self.extract_glyph_data(glyph)?;
+        let mut data = self.render_loaded(glyph, render_mode)?;
         if let Some(fit) = han_fit {
             if let Some(y) = fit.compact_row {
                 super::han::open_gaps(&mut data.bitmap, data.width as usize, data.bearing_y - 1 - y);
@@ -622,11 +619,7 @@ impl FtFont {
             LcdMode::LcdVertical => RenderMode::LcdV,
         };
 
-        if glyph.render_glyph(render_mode).is_err() {
-            return None;
-        }
-
-        self.extract_glyph_data(glyph)
+        self.render_loaded(glyph, render_mode)
     }
 
     /// Rasterize with synthetic bold (FT_GlyphSlot_Embolden)
@@ -707,24 +700,27 @@ impl FtFont {
             (_, LcdMode::LcdHorizontal) => RenderMode::Lcd,
             (_, LcdMode::LcdVertical) => RenderMode::LcdV,
         };
-        let glyph = self.face.glyph();
-        glyph.render_glyph(mode).ok()?;
-        self.extract_glyph_data(glyph)
+        self.render_loaded(self.face.glyph(), mode)
     }
 
-    /// Extract bitmap data from a rendered glyph slot
-    fn extract_glyph_data(&self, glyph: &freetype::GlyphSlot) -> Option<FtGlyph> {
-        let bitmap = glyph.bitmap();
+    /// Use the same coverage for character, shaped and styled glyphs.
+    fn render_loaded(&self, glyph: &freetype::GlyphSlot, mode: RenderMode) -> Option<FtGlyph> {
         let metrics = glyph.metrics();
-
-        let (width, height, data) = unpack_bitmap(&bitmap, self.lcd_mode)?;
-
         // The 26.6 advance remains stable across subpixel phases.
         // Up to 3/4 em includes monospaced letters and
         // digits while keeping full-em Han on their existing path.
         let narrow = (1..=i64::from(self.size_px) * 48).contains(&metrics.horiAdvance);
+        let curve_tone = narrow && self.small_grayscale();
+        if curve_tone {
+            if let Some(data) = super::curves::rasterize(glyph, None) {
+                return Some(data);
+            }
+        }
+
+        glyph.render_glyph(mode).ok()?;
+        let (width, height, data) = unpack_bitmap(&glyph.bitmap(), self.lcd_mode)?;
         Some(FtGlyph {
-            curve_tone: narrow && self.small_grayscale(),
+            curve_tone,
             bitmap: data,
             width,
             height,
@@ -958,8 +954,27 @@ fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
         ).unwrap();
         for ch in ['4', '8', 'r', 'L', '=', 'é', 'Ω'] {
             let id = font.get_glyph_index(ch).unwrap();
-            assert_eq!(font.rasterize_glyph_id(id).unwrap().curve_tone, expected);
-            assert_eq!(font.rasterize(ch).unwrap().curve_tone, expected);
+            let shaped = font.rasterize_glyph_id(id).unwrap();
+            let regular = font.rasterize(ch).unwrap();
+            assert_eq!(shaped.curve_tone, expected);
+            assert_eq!(regular.curve_tone, expected);
+            assert_eq!(shaped.bitmap, regular.bitmap);
+            if mode == LcdMode::Grayscale {
+                font.face.load_glyph(id, hinting.to_load_flag()).unwrap();
+                let slot = font.face.glyph();
+                slot.render_glyph(RenderMode::Normal).unwrap();
+                let native = slot.bitmap();
+                assert_eq!((regular.width, regular.height),
+                    (native.width() as u32, native.rows() as u32));
+                assert_eq!((regular.bearing_x, regular.bearing_y),
+                    (slot.bitmap_left(), slot.bitmap_top()));
+                assert_eq!(regular.advance, (slot.metrics().horiAdvance >> 6) as f32);
+                if !expected || matches!(ch, 'L' | '=') {
+                    assert_eq!(regular.bitmap, native.buffer());
+                } else if ch == '8' {
+                    assert_ne!(regular.bitmap, native.buffer());
+                }
+            }
             for phase in [SubpixelPhase::Phase1, SubpixelPhase::Phase2] {
                 assert_eq!(font.rasterize_with_phase(ch, phase).unwrap().curve_tone, expected);
             }
@@ -1147,7 +1162,8 @@ fn small_curves_separate_detached_dakuten_without_shifting_the_base() {
             let tight = font.rasterize_phased_in_cell(ch, phase, Some((10., 10., 20.))).unwrap();
             let g = font.rasterize_phased_in_cell(ch, phase, Some((10., 15., 20.))).unwrap();
             // Proportional kana must keep their own mark placement even with headroom.
-            let proportional = super::curves::rasterize(font.face.glyph(), ch, 15, false).unwrap();
+            let cjk = super::curves::Cjk { ch, ascent: 15, full_em: false };
+            let proportional = super::curves::rasterize(font.face.glyph(), Some(cjk)).unwrap();
             assert_eq!(proportional.bitmap, tight.bitmap);
             assert_eq!(proportional.bearing_y, tight.bearing_y);
             assert_eq!((g.width, g.bearing_x, g.advance), (tight.width, tight.bearing_x, tight.advance));

@@ -1,4 +1,4 @@
-//! Refine curves in small grayscale CJK glyphs on a cache miss.
+//! Refine curves in small grayscale glyphs on a cache miss.
 use super::freetype::FtGlyph;
 use freetype::{ffi, outline::Curve, GlyphSlot, Vector};
 
@@ -310,8 +310,15 @@ fn average_4x(high: &[u8], width: usize) -> Vec<u8> {
     bitmap
 }
 
+/// Extra context for CJK stroke adjustments and kana mark placement.
+pub(super) struct Cjk {
+    pub ch: char,
+    pub ascent: i32,
+    pub full_em: bool,
+}
+
 /// Leave the hinted slot intact so FreeType can handle any unsupported outline.
-pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) -> Option<FtGlyph> {
+pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
     let outline = slot.outline()?;
     let raw = &slot.raw().outline;
     if !(1..=2048).contains(&raw.n_points) || !(1..=raw.n_points).contains(&raw.n_contours) {
@@ -351,7 +358,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) 
         bearing_y: top as i32,
         advance: (slot.metrics().horiAdvance >> 6) as f32,
     };
-    if quadratic {
+    if quadratic || cjk.is_none() {
         // Enlarge a copy after hinting so stem placement and phase are
         // unchanged. Average over each original pixel, without smoothing
         // across its neighbors or applying the cubic stroke adjustments.
@@ -375,6 +382,11 @@ pub(super) fn rasterize(slot: &GlyphSlot, ch: char, ascent: i32, full_em: bool) 
         )?;
         return Some(glyph(average_4x(&high, width as usize), top));
     }
+    let Cjk {
+        ch,
+        ascent,
+        full_em,
+    } = cjk?;
     let mut points = Vec::with_capacity(pts.len() * 2);
     let mut ends = Vec::with_capacity(raw.n_contours as usize);
     for contour in outline.contours_iter() {
