@@ -31,6 +31,9 @@ out vec2 v_uv;
 flat out vec4 v_fg_linear;
 flat out vec3 v_bg_linear;
 flat out float v_lcd_disable;
+#ifdef GRAYSCALE
+flat out vec3 v_ink;
+#endif
 
 float srgb_to_linear_channel(float c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
@@ -60,6 +63,26 @@ void main() {
     v_fg_linear = vec4(srgb_to_linear(a_fg_color.rgb), a_fg_color.a);
     v_bg_linear = srgb_to_linear(a_bg_color);
     v_lcd_disable = a_lcd_disable;
+#ifdef GRAYSCALE
+    // On light backgrounds linear blending can desaturate colored edges.
+    // Redistribute the contrast correction between channels. Subtracting
+    // dot(w,d*d)/dot(w,d) makes the change in linear luminance zero.
+    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    vec3 d = v_bg_linear - v_fg_linear.rgb;
+    float ink = clamp(dot(w, d), 0.0, 1.0);
+    v_ink = vec3(ink);
+    float chroma = max(max(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b)
+                 - min(min(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b);
+    float paper = min(min(v_bg_linear.r, v_bg_linear.g), v_bg_linear.b);
+    if (ink > 0.5 && paper > 0.6 && chroma > 0.02 && all(greaterThanEqual(d, vec3(0.0)))) {
+        // For 0 <= d <= 1 the weighted mean lies in [ink, 1].
+        // Ease in the change and bound it to keep every channel monotone.
+        float t = smoothstep(0.02, 0.22, chroma) * smoothstep(0.6, 0.95, paper)
+                * smoothstep(0.5, 0.8, ink);
+        float mean = dot(w, d * d) / ink;
+        v_ink += min(t, ink / mean) * (d - vec3(mean));
+    }
+#endif
 }
 "#;
 
@@ -70,6 +93,9 @@ in vec2 v_uv;
 flat in vec4 v_fg_linear;
 flat in vec3 v_bg_linear;
 flat in float v_lcd_disable;
+#ifdef GRAYSCALE
+flat in vec3 v_ink;
+#endif
 
 uniform sampler2D u_atlas;
 uniform float u_gamma;
@@ -151,12 +177,12 @@ void main() {
     if (peak == 0.0) discard;
 #endif
 
+#ifndef GRAYSCALE
     // On light backgrounds, peak coverage widens verticals without
     // helping thin horizontal strokes. Use the mean for dark ink and
     // keep peak suppression for light text on dark or colored cells.
     float dark_ink = clamp(dot(v_bg_linear - v_fg_linear.rgb,
                                vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-#ifndef GRAYSCALE
     float gray = mix(peak, dot(coverage, vec3(1.0 / 3.0)), dark_ink);
     coverage = mix(coverage, vec3(gray), v_lcd_disable);
 #endif
@@ -175,7 +201,7 @@ void main() {
         black *= black;
         k = (6.25 + 1.25 * black) / (1.0 + 7.5 * gray) + (0.1875 - 0.0875 * black);
     }
-    coverage += vec3(dark_ink * gray * (1.0 - gray) * k);
+    coverage += v_ink * gray * (1.0 - gray) * k;
 #else
     coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
 #endif
@@ -204,14 +230,16 @@ pub struct LcdShaderInstanced {
 
 impl LcdShaderInstanced {
     pub fn new(gl: &glow::Context, mode: crate::font::freetype::LcdMode) -> Result<Self> {
-        let grayscale;
-        let fragment = if mode == crate::font::freetype::LcdMode::Grayscale {
-            grayscale = LCD_FRAGMENT_SHADER.replacen("\n", "\n#define GRAYSCALE\n", 1);
-            &grayscale
+        let (vs, fs);
+        let (vertex, fragment) = if mode == crate::font::freetype::LcdMode::Grayscale {
+            let gray = |shader: &str| shader.replacen("\n", "\n#define GRAYSCALE\n", 1);
+            vs = gray(LCD_VERTEX_SHADER);
+            fs = gray(LCD_FRAGMENT_SHADER);
+            (vs.as_str(), fs.as_str())
         } else {
-            LCD_FRAGMENT_SHADER
+            (LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)
         };
-        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], LCD_VERTEX_SHADER, fragment)?;
+        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], vertex, fragment)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
