@@ -1675,7 +1675,10 @@ mod tests {
                                 adjust_cjk_bold(&mut expected.bitmap, expected.width as usize, mode, true);
                                 let native = LcdGlyphAtlas::wide_bold(&mut font, ch, FontStyle::Bold,
                                     phase, size as f32, cell, mode).unwrap();
-                                same(&native, &expected);
+                                // Real siblings also receive the Mincho hairline lift.
+                                let mut sibling = FtGlyph { bitmap: expected.bitmap.clone(), ..expected };
+                                font.support_hairlines(&mut sibling);
+                                same(&native, &sibling);
                             }
                             same(&base_glyph(&mut font, ch, phase, Some(cell)).unwrap(), &expected);
                             let slanted = font.rasterize_italic_with_phase(ch, phase).unwrap();
