@@ -392,6 +392,9 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
         bearing_y: top as i32,
         advance: (slot.metrics().horiAdvance >> 6) as f32,
     };
+    let kana = cjk
+        .as_ref()
+        .is_some_and(|ctx| matches!(ctx.ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ'));
     if quadratic || cjk.is_none() {
         // Enlarge curves after hinting so stem placement and phase are
         // unchanged. Polygons already have accurate edge coverage at 1x.
@@ -421,6 +424,10 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
             adjust_diagonals(&src, &mut bitmap, width as usize, true);
         } else {
             bitmap = average_4x(&bitmap, width as usize);
+            if kana {
+                let src = bitmap.clone();
+                balance_arcs(&src, &mut bitmap, width as usize);
+            }
         }
         return Some(glyph(bitmap, top));
     }
@@ -447,7 +454,7 @@ pub(super) fn rasterize(slot: &GlyphSlot, cjk: Option<Cjk>) -> Option<FtGlyph> {
         points.pop();
         ends.push(i16::try_from(points.len().checked_sub(1)?).ok()?);
     }
-    let kana = matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ');
+
     if kana && full_em {
         let ceiling = (top + 1).min(i64::from(ascent)).min(32);
         if let Some(raised) = lift_marks(ch, &outline, &mut points, &ends, right, highest, ceiling)
@@ -522,6 +529,8 @@ fn even_strokes(pixels: &mut [u8], width: usize, kana: bool) {
         // scratch mask so neither scan direction affects the result.
         src.copy_from_slice(pixels);
         even_turns(&src, pixels, width);
+        src.copy_from_slice(pixels);
+        balance_arcs(&src, pixels, width);
     }
 }
 
@@ -678,6 +687,132 @@ fn even_turns(src: &[u8], pixels: &mut [u8], width: usize) {
                 pixels[strong] = pixels[strong].max(src[strong] + lift / 2);
             } else {
                 pixels[strong] = pixels[strong].max(src[strong] + lift);
+            }
+        }
+    }
+}
+
+// Estimate contrast on white and on pure black at the default tone.
+// Piecewise linear envelopes of the two grayscale ramps keep this
+// comparison in integer mask units. Neither is used for final blending.
+fn arc_weight(samples: [i32; 3]) -> (i32, i32) {
+    let light = |x: i32| {
+        ((5 * x - 118) / 2)
+            .min((3 * x - 43) / 2)
+            .min(x + 10)
+            .min((2 * x + 163) / 3)
+            .clamp(0, 211)
+    };
+    let dark = |x: i32| {
+        (7 * (x - 24) + 4)
+            .min(3 * x - 46)
+            .min(2 * x - 9)
+            .min(x + 51)
+            .min((2 * x + 300) / 3)
+            .clamp(0, 255)
+    };
+    (
+        samples.map(light).iter().sum(),
+        samples.map(dark).iter().sum(),
+    )
+}
+
+// Compare either one central section (a == b) or two. Both shoulders
+// must bend toward the same side and look heavier in both polarities.
+fn arc_gain(left: [i32; 3], a: [i32; 3], b: [i32; 3], right: [i32; 3]) -> i32 {
+    let tilt = |p: [i32; 3]| p[0] - p[2];
+    let bend = (tilt(left).min(tilt(right)) - tilt(a).max(tilt(b)))
+        .max(tilt(a).min(tilt(b)) - tilt(left).max(tilt(right)));
+    if bend < 12 {
+        return 0;
+    }
+    // Reject tapering tips and changes of stroke weight.
+    let ink = |p: [i32; 3]| p.iter().sum::<i32>();
+    if ink(a).min(ink(b)) + 48 < ink(left).min(ink(right)) {
+        return 0;
+    }
+    let (l, r) = (arc_weight(left), arc_weight(right));
+    let (p, q) = (arc_weight(a), arc_weight(b));
+    if p.0.abs_diff(q.0) > 24 || p.1.abs_diff(q.1) > 48 {
+        return 0;
+    }
+    bend.min(l.0.min(r.0) - p.0.max(q.0))
+        .min(l.1.min(r.1) - p.1.max(q.1))
+}
+
+// Share the lift between covered edges. A sample below the contrast
+// cutoff needs a larger deficit to justify making it visible.
+fn arc_edge(v: u8, opposite: u8, gain: i32) -> u8 {
+    let share = if opposite >= 8 { gain / 2 } else { gain };
+    if v < 8 || (v < 24 && share < 22) {
+        return v;
+    }
+    // The ramp is steepest just past the cutoff.
+    let cost = match v {
+        0..=31 => 6,
+        32..=44 => 4,
+        _ => 2,
+    };
+    let lift = (share / cost).min(9) as u8;
+    if lift == 0 {
+        v
+    } else {
+        v.max(24) + lift
+    }
+}
+
+// A turn can straddle two pixels. Detect the reversal in edge balance
+// across the apex, without assuming that every shoulder needs more ink.
+fn balance_arcs(src: &[u8], pixels: &mut [u8], width: usize) {
+    let height = src.len() / width;
+    for (i, &peak) in src.iter().enumerate() {
+        if peak <= 224 {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+            continue;
+        }
+        for (along, step, pos, len, cross, limit) in [
+            (1, width, x, width, y, height),
+            (width, 1, y, height, x, width),
+        ] {
+            let sample = |j| [src[j - step], src[j], src[j + step]].map(i32::from);
+            let isolated = |j: usize, max| {
+                (cross < 2 || src[j - 2 * step] <= max)
+                    && (cross + 2 >= limit || src[j + 2 * step] <= max)
+            };
+            let center = sample(i);
+            if center[0].max(center[2]) > 112 || !isolated(i, 0) {
+                continue;
+            }
+            for n in 1..=2 {
+                if pos + n >= len {
+                    break;
+                }
+                let j = i + (n - 1) * along;
+                let other = sample(j);
+                if other[1] <= 224 || other[0].max(other[2]) > 112 || !isolated(j, 0) {
+                    continue;
+                }
+                let (a, b) = (i - along, j + along);
+                let (left, right) = (sample(a), sample(b));
+                if left[1].min(right[1]) < 168
+                    || left[0].max(left[2]).max(right[0]).max(right[2]) > 170
+                    || !isolated(a, 32)
+                    || !isolated(b, 32)
+                {
+                    continue;
+                }
+                let gain = arc_gain(left, center, other, right);
+                if gain < 4 {
+                    continue;
+                }
+                for k in (i..=j).step_by(along) {
+                    for (e, f) in [(k - step, k + step), (k + step, k - step)] {
+                        pixels[e] = pixels[e].max(arc_edge(src[e], src[f], gain));
+                    }
+                }
             }
         }
     }
@@ -930,6 +1065,37 @@ mod tests {
     }
 
     #[test]
+    fn balance_a_two_pixel_turn_without_touching_its_shoulders() {
+        // Bottom of ひ. A single-column comparison misses the dip.
+        let src = [66, 31, 35, 90, 255, 255, 255, 252, 47, 79, 72, 34];
+        let mut dst = src;
+        balance_arcs(&src, &mut dst, 4);
+        assert_eq!(dst, [66, 32, 36, 90, 255, 255, 255, 252, 47, 82, 75, 34]);
+        let rotate = |a: [u8; 12]| std::array::from_fn::<_, 12, _>(|i| a[(2 - i % 3) * 4 + i / 3]);
+        let mut turned = rotate(src);
+        balance_arcs(&rotate(src), &mut turned, 3);
+        assert_eq!(turned, rotate(dst));
+        let mut adjacent = [0; 16];
+        adjacent[..12].copy_from_slice(&src);
+        adjacent[13] = 140;
+        let mut crowded = adjacent;
+        balance_arcs(&adjacent, &mut crowded, 4);
+        assert_eq!(crowded, adjacent);
+    }
+
+    #[test]
+    fn leave_straight_strokes_and_turns_with_enough_reverse_contrast_alone() {
+        for src in [
+            [44, 32, 32, 44, 255, 255, 255, 255, 44, 32, 32, 44],
+            [19, 30, 28, 16, 255, 255, 255, 255, 53, 39, 39, 51],
+        ] {
+            let mut dst = src;
+            balance_arcs(&src, &mut dst, 4);
+            assert_eq!(dst, src);
+        }
+    }
+
+    #[test]
     fn even_the_apex_of_an_arc_without_extending_its_outline() {
         // The top of つ. The two flanks are already reinforced by the
         // diagonal pass when we compare them to the center column.
@@ -938,7 +1104,7 @@ mod tests {
         ];
         let mut kana = arc;
         even_strokes(&mut kana, 5, true);
-        assert_eq!(&kana[1..4], &[41, 56, 51]);
+        assert_eq!(&kana[1..4], &[41, 57, 51]);
         assert_eq!(&kana[11..14], &[47, 32, 39]);
         let mut han = arc;
         even_strokes(&mut han, 5, false);
