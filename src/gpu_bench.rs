@@ -1942,3 +1942,33 @@ fn recycled_atlases_match_a_fresh_frame() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and Noto Sans Mono CJK JP"]
+fn primary_japanese_face_uses_cell_fit_at_every_phase() {
+    use crate::font::freetype::{FaceSource, FtFont, SubpixelPhase};
+    with_gl(|gl| {
+        let face = crate::font::fontconfig::FontFinder::new().unwrap()
+            .find_font("Noto Sans Mono CJK JP").unwrap();
+        let load = || FtFont::load(FaceSource::File(face.clone()), 16, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        let mut font = load();
+        let mut atlas = LcdGlyphAtlas::new(gl, load(), 16, None, None, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+        assert_eq!(atlas.cell_width, 8.);
+        for ch in ['警', '報', 'か', 'A'] {
+            atlas.ensure_glyph(ch);
+            for x in [0., 0.33, 0.67] {
+                let phase = SubpixelPhase::from_frac(x);
+                let raw = font.rasterize_with_phase(ch, phase).unwrap();
+                if x > 0. { atlas.ensure_glyph_phased(ch, x); }
+                let g = atlas.get_glyph_phased(ch, x).unwrap();
+                assert_eq!(g.advance, raw.advance);
+                let extra = u32::from(ch == '警');
+                assert_eq!(g.height, raw.height + extra, "{ch} at {phase:?}");
+                assert_eq!(g.bearing_y, raw.bearing_y as f32 + extra as f32);
+                if ch == 'か' { assert!(g.curve_tone); }
+            }
+        }
+    });
+}
