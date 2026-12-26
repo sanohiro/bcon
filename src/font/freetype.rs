@@ -320,11 +320,43 @@ fn unpack_bitmap(bitmap: &freetype::Bitmap, target: LcdMode) -> Option<(u32, u32
     Some((width as u32, height as u32, pixels))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NerdSymbol {
+    #[default]
+    Other,
+    Icon,
+}
+
+pub(crate) fn is_icon_pua(ch: char) -> bool {
+    matches!(ch as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
+}
+
+// Nerd Fonts also use abbreviated family names, e.g. JetBrainsMono NFM.
+// Require a known glyph namespace as well: patched fonts can contain
+// unrelated private-use glyphs inherited from the base font.
+fn nerd_family(family: &str) -> bool {
+    family.contains("Nerd Font")
+        || matches!(family.split_whitespace().last(), Some("NF" | "NFM" | "NFP"))
+}
+
+fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
+    let mut parts = name.splitn(2, |&b| b == b'-');
+    if is_icon_pua(ch)
+        && matches!(parts.next(), Some(b"fa" | b"fae" | b"oct" | b"md" | b"cod" | b"dev"
+            | b"linux" | b"seti" | b"weather" | b"custom" | b"pom"))
+        && parts.next().is_some_and(|tail| !tail.is_empty())
+    {
+        return NerdSymbol::Icon;
+    }
+    NerdSymbol::Other
+}
+
 /// FreeType font
 #[allow(dead_code)]
 pub struct FtFont {
     library: Arc<Library>,
     face: freetype::Face<Rc<Vec<u8>>>,
+    nerd_family: bool,
     /// Current font size (pixels)
     size_px: u32,
     /// LCD rendering mode
@@ -403,11 +435,32 @@ impl FtFont {
 
         Ok(Self {
             library: Arc::new(library),
+            nerd_family: nerd_family(&family),
             face,
             size_px,
             lcd_mode,
             hinting_mode,
         })
+    }
+
+    /// Classify the face that actually supplied the regular glyph, once on
+    /// atlas insertion. Leave unnamed glyphs and unknown private-use fonts alone.
+    pub(super) fn nerd_symbol(&mut self, ch: char) -> NerdSymbol {
+        if !self.nerd_family || !is_icon_pua(ch) || !self.face.has_glyph_names() {
+            return NerdSymbol::Other;
+        }
+        let Some(id) = self.get_glyph_index(ch) else { return NerdSymbol::Other };
+        let mut name = [0u8; 96];
+        // SAFETY: the face is exclusively borrowed and the buffer is writable
+        // for the specified length. No pointers escape the FreeType call.
+        let error = unsafe {
+            freetype::ffi::FT_Get_Glyph_Name(
+                self.face.raw_mut(), id, name.as_mut_ptr().cast(), name.len() as _,
+            )
+        };
+        if error != 0 { return NerdSymbol::Other; }
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        nerd_symbol(ch, &name[..end])
     }
 
     /// Change font size
@@ -776,6 +829,20 @@ impl FtFont {
 #[cfg(test)]
 mod bitmap_tests {
     use super::*;
+
+    #[test]
+    fn nerd_icons_require_a_known_family_and_namespace() {
+        for family in ["Symbols Nerd Font Mono", "JetBrainsMono NF", "Hack NFM"] {
+            assert!(nerd_family(family));
+        }
+        assert!(!nerd_family("Fira Code"));
+        assert_eq!(nerd_symbol('\u{f07b}', b"fa-folder"), NerdSymbol::Icon);
+        assert_eq!(nerd_symbol('\u{f0001}', b"md-vector_square"), NerdSymbol::Icon);
+        for name in [b"uniEE00".as_slice(), b"pl-branch", b"extra-progress_spinner_1", b"fa-"] {
+            assert_eq!(nerd_symbol('\u{ee00}', name), NerdSymbol::Other);
+        }
+        assert_eq!(nerd_symbol('a', b"fa-folder"), NerdSymbol::Other);
+    }
 
     #[test]
     #[ignore = "requires an installed monospace font"]

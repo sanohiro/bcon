@@ -399,7 +399,7 @@ fn draw_block_text(
                 renderer.fit_text_width(start, origin, cell_w * cell.width as f32);
             }
         };
-        let style = cell_font_style(cell.attrs);
+        let style = rendered_style(cell, atlas);
         // The text pass draws these without a font glyph.
         if let Some(shape) = drawing::cell_mask::Shape::for_char(cell.ch()) {
             if col == cursor {
@@ -471,12 +471,28 @@ fn draw_block_text(
     }
 }
 
+// Use the upright icon in both text passes. Bold and italic outlines can
+// extend into an occupied neighbor even in a Mono Nerd Font.
+fn rendered_style(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> font::lcd_atlas::FontStyle {
+    use font::lcd_atlas::FontStyle;
+    let style = cell_font_style(cell.attrs);
+    if style != FontStyle::Regular && font::freetype::is_icon_pua(cell.ch())
+        && is_narrow_icon(cell, FontStyle::Regular)
+    {
+        atlas.ensure_glyph(cell.ch());
+        if atlas.get_glyph(cell.ch()).is_some_and(|g| g.nerd == font::freetype::NerdSymbol::Icon) {
+            return FontStyle::Regular;
+        }
+    }
+    style
+}
+
 fn is_narrow_icon(cell: &terminal::grid::Cell, style: font::lcd_atlas::FontStyle) -> bool {
     // Japanese fonts draw one-cell symbols such as ① and ※ two cells wide.
     let symbol = match cell.ch() as u32 {
         0x2500..=0x259f | 0x2800..=0x28ff => false,
         0x2000..=0x2bff => true,
-        0xe000..=0xf8ff | 0xf0000..=0xffffd => style == font::lcd_atlas::FontStyle::Regular,
+        _ if font::freetype::is_icon_pua(cell.ch()) => style == font::lcd_atlas::FontStyle::Regular,
         _ => false,
     };
     symbol && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
@@ -7342,7 +7358,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     if !emoji_drawn { 'glyph: {
-                        let font_style = cell_font_style(cell.attrs);
+                        let font_style = rendered_style(cell, &mut glyph_atlas);
                         let baseline_y = (y + ascent).round();
 
                         let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
