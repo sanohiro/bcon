@@ -2626,6 +2626,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     info!("Phase 2: fonts & shaders...");
     let gl = renderer.gl();
 
+    let mut text_shaper = font_main.shaping_face(&font_data).map(font::shaper::TextShaper::from_face);
+
     // Create FreeType + LCD subpixel rendering atlas
     info!("Creating FreeType LCD atlas...");
     let mut glyph_atlas = font::lcd_atlas::LcdGlyphAtlas::new(
@@ -2644,7 +2646,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     startup.mark("glyph_atlas");
     // Text shaper for ligature support (rustybuzz)
     let mut last_shaping_cursor = None;
-    let mut text_shaper = font::shaper::TextShaper::new(&font_data.bytes, font_data.index);
     if text_shaper.is_some() {
         info!("Text shaper initialized (ligatures enabled)");
     }

@@ -327,6 +327,12 @@ bold italic. Install the matching faces where Fontconfig can find them.
 If the requested face or glyph is missing or its advance is incompatible,
 bcon keeps the synthetic style. No extra configuration is required.
 
+For variable fonts with a single weight axis (`wght`), bcon uses the named
+instance selected by Fontconfig for both shaping and rendering. To use
+Regular and Bold, specify the family name, for example `cjk = "Noto Serif JP"`.
+A direct file path starts at the font file's default weight, which can be
+as light as Thin.
+
 ## Font Size
 
 The default font size is `16.0` (px). For high-resolution displays, increase the size for readability:
