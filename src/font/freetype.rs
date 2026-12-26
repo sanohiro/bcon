@@ -489,9 +489,10 @@ impl FtFont {
         &self, data: &'a super::fontconfig::FontData,
     ) -> Option<rustybuzz::Face<'a>> {
         let mut face = rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)?;
-        if data.index > 0xffff {
-            // Do not shape at the base weight if the instance is unsupported.
-            face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), self.named_weight?)?;
+        // Keep base-face shaping for unsupported main instances, including
+        // multi-axis fonts. Styled operators require the exact sibling below.
+        if let Some(weight) = self.named_weight {
+            face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), weight)?;
         }
         Some(face)
     }
@@ -834,6 +835,7 @@ impl FtFont {
         {
             return None;
         }
+        let data = data.filter(|d| d.index <= 0xffff || font.named_weight.is_some());
         Some((font, data))
     }
 
@@ -1069,6 +1071,21 @@ fn named_weights_match_between_shaping_and_rasterization() {
             assert!(shape.has_non_default_variation_coordinates());
         }
     }
+}
+
+#[test]
+#[ignore = "requires variable Roboto with weight and width axes"]
+fn multi_axis_main_keeps_shaping() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    let data = finder.find_style("Roboto", true, false).unwrap().load().unwrap();
+    assert!(data.index > 0xffff);
+    let font = FtFont::load(FaceSource::Memory(data.clone()), 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    let face = font.shaping_face(&data).unwrap();
+    assert_eq!(face.variation_axes().len(), 2);
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str("ffi");
+    assert!(rustybuzz::shape(&face, &[], buffer).len() < 3);
 }
 
 #[test]
