@@ -761,12 +761,26 @@ fn arc_edge(v: u8, opposite: u8, gain: i32) -> u8 {
     }
 }
 
+// A diagonal section can lose one faint edge at the contrast cutoff.
+// Follow that edge from a visible neighbor into a gap while the opposite
+// edge gets stronger. Reject a taper or join, including a nearby stroke.
+fn crossing(a: [i32; 3], b: [i32; 3], strong: usize, level: i32) -> bool {
+    if a[1].min(b[1]) < 96 || a.iter().sum::<i32>().min(b.iter().sum()) < 224 {
+        return false;
+    }
+    let weak = 2 - strong;
+    let follows = |l: [i32; 3], r: [i32; 3]| {
+        l[weak] >= 48 && r[weak] <= 16 && l[strong] + 32 <= level && r[strong] >= level + 16
+    };
+    follows(a, b) || follows(b, a)
+}
+
 // A turn can straddle two pixels. Detect the reversal in edge balance
 // across the apex, without assuming that every shoulder needs more ink.
 fn balance_arcs(src: &[u8], pixels: &mut [u8], width: usize) {
     let height = src.len() / width;
     for (i, &peak) in src.iter().enumerate() {
-        if peak <= 224 {
+        if peak < 208 {
             continue;
         }
         let (x, y) = (i % width, i / width);
@@ -783,7 +797,29 @@ fn balance_arcs(src: &[u8], pixels: &mut [u8], width: usize) {
                     && (cross + 2 >= limit || src[j + 2 * step] <= max)
             };
             let center = sample(i);
-            if center[0].max(center[2]) > 112 || !isolated(i, 0) {
+            let strong = if center[0] > center[2] { 0 } else { 2 };
+            let level = center[strong];
+            if (5..=23).contains(&center[2 - strong])
+                && (72..=128).contains(&level)
+                && isolated(i, 24)
+                && isolated(i - along, 24)
+                && isolated(i + along, 24)
+                && crossing(sample(i - along), sample(i + along), strong, level)
+            {
+                // Near the default cutoff, 28/255 restores about ten
+                // displayed levels on white. Take those from the other
+                // side to keep the apparent weight nearly unchanged.
+                let (a, b) = if strong == 0 {
+                    (i - step, i + step)
+                } else {
+                    (i + step, i - step)
+                };
+                pixels[b] = pixels[b].max(28);
+                if pixels[a] == src[a] {
+                    pixels[a] -= 10;
+                }
+            }
+            if peak <= 224 || center[0].max(center[2]) > 112 || !isolated(i, 0) {
                 continue;
             }
             for n in 1..=2 {
@@ -810,7 +846,10 @@ fn balance_arcs(src: &[u8], pixels: &mut [u8], width: usize) {
                 }
                 for k in (i..=j).step_by(along) {
                     for (e, f) in [(k - step, k + step), (k + step, k - step)] {
-                        pixels[e] = pixels[e].max(arc_edge(src[e], src[f], gain));
+                        let lift = arc_edge(src[e], src[f], gain);
+                        if lift != src[e] {
+                            pixels[e] = pixels[e].max(lift);
+                        }
                     }
                 }
             }
@@ -1114,6 +1153,41 @@ mod tests {
         let mut top = [0, 0, 0, 237, 252, 230, 51, 36, 74];
         even_strokes(&mut top, 3, true);
         assert_eq!(top, [0, 0, 0, 237, 252, 230, 51, 51, 74]);
+    }
+
+    #[test]
+    fn center_a_faint_edge_on_the_slope_of_a_kana_curve() {
+        // The lower sweep of つ. The middle section loses one edge on
+        // white, pulling the visible stroke towards the opposite side.
+        let src = [60, 255, 52, 100, 248, 5, 171, 188, 0];
+        let expected = [60, 255, 52, 90, 248, 28, 171, 188, 0];
+        let transpose = |a: [u8; 9]| std::array::from_fn::<_, 9, _>(|i| a[i % 3 * 3 + i / 3]);
+        for (mut input, mut result) in [(src, expected), (transpose(src), transpose(expected))] {
+            for _ in 0..2 {
+                let mut pixels = input;
+                balance_arcs(&input, &mut pixels, 3);
+                assert_eq!(pixels, result);
+                input.reverse();
+                result.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn leave_blank_edges_tapers_and_nearby_strokes_alone() {
+        for mut sample in [
+            [60, 255, 52, 100, 248, 0, 171, 188, 0],
+            [60, 96, 52, 100, 248, 5, 171, 188, 0],
+            [60, 255, 52, 100, 248, 5, 80, 188, 0],
+        ] {
+            let original = sample;
+            balance_arcs(&original, &mut sample, 3);
+            assert_eq!(sample, original);
+        }
+        let gap = [60, 255, 52, 140, 100, 248, 5, 0, 171, 188, 0, 0];
+        let mut pixels = gap;
+        balance_arcs(&gap, &mut pixels, 4);
+        assert_eq!(pixels, gap);
     }
 
     #[test]
