@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use freetype::face::LoadFlag;
+use freetype::face::{LoadFlag, StyleFlag};
 use freetype::ffi::FT_Library;
 use freetype::render_mode::RenderMode;
 use freetype::{LcdFilter, Library};
@@ -361,12 +361,35 @@ fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
     NerdSymbol::Other
 }
 
+// Fontconfig encodes a named instance in the upper 16 bits of the face
+// index. FreeType applies it but may keep the base face's style flags.
+// Support a single weight axis. Never guess the values of additional axes.
+fn named_weight(face: &mut freetype::Face<Rc<Vec<u8>>>, library: &Library) -> Option<f32> {
+    use freetype::ffi;
+    if face.raw().face_index <= 0xffff { return None; }
+    let mut mm = std::ptr::null_mut();
+    // SAFETY: the face belongs to this library. On success FreeType owns
+    // the axis array until FT_Done_MM_Var. Read exactly one 16.16 value.
+    unsafe {
+        if ffi::FT_Get_MM_Var(face.raw_mut(), &mut mm) != 0 || mm.is_null() {
+            return None;
+        }
+        let mut value = 0;
+        let valid = (*mm).num_axis == 1 && !(*mm).axis.is_null()
+            && (*(*mm).axis).tag == u32::from_be_bytes(*b"wght").into()
+            && ffi::FT_Get_Var_Design_Coordinates(face.raw_mut(), 1, &mut value) == 0;
+        ffi::FT_Done_MM_Var(library.raw(), mm);
+        valid.then_some(value as f32 / 65536.)
+    }
+}
+
 /// FreeType font
 #[allow(dead_code)]
 pub struct FtFont {
     library: Arc<Library>,
     face: freetype::Face<Rc<Vec<u8>>>,
     nerd_family: bool,
+    named_weight: Option<f32>,
     /// Current font size (pixels)
     size_px: u32,
     /// LCD rendering mode
@@ -417,7 +440,7 @@ impl FtFont {
 
         // Keep shaping data shared in memory. Let FreeType page in large
         // fallback collections on demand, preserving the selected TTC face.
-        let face = match source {
+        let mut face = match source {
             FaceSource::Memory(data) => library.new_memory_face(data.bytes, data.index as isize),
             FaceSource::File(data) => {
                 let mut file = std::fs::File::open(&data.path)?;
@@ -444,6 +467,7 @@ impl FtFont {
         );
 
         Ok(Self {
+            named_weight: named_weight(&mut face, &library),
             library: Arc::new(library),
             nerd_family: nerd_family(&family),
             face,
@@ -451,6 +475,25 @@ impl FtFont {
             lcd_mode,
             hinting_mode,
         })
+    }
+
+    fn style_flags(&self) -> StyleFlag {
+        let mut flags = self.face.style_flags();
+        if let Some(weight) = self.named_weight {
+            flags.set(StyleFlag::BOLD, weight >= 700.);
+        }
+        flags
+    }
+
+    pub(crate) fn shaping_face<'a>(
+        &self, data: &'a super::fontconfig::FontData,
+    ) -> Option<rustybuzz::Face<'a>> {
+        let mut face = rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)?;
+        if data.index > 0xffff {
+            // Do not shape at the base weight if the instance is unsupported.
+            face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), self.named_weight?)?;
+        }
+        Some(face)
     }
 
     /// Classify the face that actually supplied the regular glyph, once on
@@ -513,7 +556,7 @@ impl FtFont {
             && self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light;
         if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale() || compact_han) {
             let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
-            let bold = self.face.style_flags().contains(freetype::face::StyleFlag::BOLD);
+            let bold = self.style_flags().contains(StyleFlag::BOLD);
             if ('一'..='鿿').contains(&ch) && (!bold || (full_em && !compact_han)) {
                 // Only widen full-em glyphs with at least two spare pixels per side.
                 let room = full_em && 2. * width >= self.size_px as f32 + 4.;
@@ -767,14 +810,12 @@ impl FtFont {
         weights: Option<[u8; 5]>,
         shape: bool,
     ) -> Option<(Self, Option<super::fontconfig::FontData>)> {
-        use freetype::face::StyleFlag;
-        if !self.face.style_flags().is_empty() { return None; }
+        if !self.style_flags().is_empty() { return None; }
         let family = self.face.family_name()?;
         let matched = super::fontconfig::FontFinder::new().ok()?.find_style(&family, bold, italic)?;
         // Share one immutable copy between shaping and rasterization. Keep
-        // large fallback collections file-backed and skip named instances
-        // whose variation coordinates rustybuzz would not know about.
-        let data = if shape && matched.index <= 0xffff
+        // large fallback collections file-backed.
+        let data = if shape
             && matched.path.metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
         {
             matched.load().ok()
@@ -786,7 +827,7 @@ impl FtFont {
             source, self.size_px, self.lcd_mode,
             filter, weights, self.hinting_mode,
         ).ok()?;
-        let flags = font.face.style_flags();
+        let flags = font.style_flags();
         if font.face.family_name()? != family
             || flags.contains(StyleFlag::BOLD) != bold
             || flags.contains(StyleFlag::ITALIC) != italic
@@ -984,6 +1025,48 @@ fn real_styles_match_regular_metrics() {
             let base = regular.rasterize('a').unwrap();
             assert_eq!(glyph.advance, base.advance);
             assert_ne!(glyph.bitmap, base.bitmap);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires variable Cascadia Code, Noto Sans JP and Noto Serif JP"]
+fn named_weights_match_between_shaping_and_rasterization() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    let load = |source| FtFont::load(source, 16, LcdMode::Grayscale,
+        LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    for (family, text) in [
+        ("Noto Sans JP", "警察警報ヴぼひつら"),
+        ("Noto Serif JP", "警察警報ヴぼひつら"),
+        ("Cascadia Code", "Mi0=><+!"),
+    ] {
+        let regular = finder.find_font(family).unwrap().load().unwrap();
+        let mut font = load(FaceSource::Memory(regular.clone()));
+        let mut bold = font.sibling_face(true, false, LcdFilterMode::Default, None).unwrap();
+        let matched = finder.find_style(family, true, false).unwrap().load().unwrap();
+        assert_eq!(bold.named_weight, Some(700.));
+        assert!(bold.style_flags().contains(StyleFlag::BOLD));
+        for (source, data, expected) in [(&font, &regular, 400.), (&bold, &matched, 700.)] {
+            let shape = source.shaping_face(data).unwrap();
+            let mut reference = rustybuzz::Face::from_slice(&data.bytes, 0).unwrap();
+            reference.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), expected).unwrap();
+            assert_eq!(shape.variation_coordinates(), reference.variation_coordinates());
+        }
+        for size in [12, 16, 20] {
+            font.set_size(size).unwrap();
+            bold.set_size(size).unwrap();
+            for ch in text.chars() {
+                let base = font.rasterize(ch).unwrap();
+                let styled = bold.rasterize(ch).unwrap();
+                assert_eq!(base.advance, styled.advance, "{family} {ch} at {size}px");
+                assert_ne!(base.bitmap, styled.bitmap, "{family} {ch} at {size}px");
+            }
+        }
+        if family == "Cascadia Code" {
+            let (styled, data) = font.styled_face(true, false, LcdFilterMode::Default, None).unwrap();
+            let data = data.unwrap();
+            let shape = styled.shaping_face(&data).unwrap();
+            assert!(shape.has_non_default_variation_coordinates());
         }
     }
 }

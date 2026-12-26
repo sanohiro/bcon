@@ -112,10 +112,12 @@ pub struct TextShaper<'a> {
 }
 
 impl<'a> TextShaper<'a> {
-    /// Create shaper from font data
+    /// For test and benchmark faces without a named instance.
     pub fn new(font_data: &'a [u8], index: u32) -> Option<Self> {
-        let face_main = rustybuzz::Face::from_slice(font_data, index & 0xffff)?;
+        Some(Self::from_face(rustybuzz::Face::from_slice(font_data, index)?))
+    }
 
+    pub(crate) fn from_face(face_main: rustybuzz::Face<'a>) -> Self {
         // Enable OTF features: calt, liga, clig
         let features = ["calt", "liga", "clig"]
             .iter()
@@ -124,7 +126,7 @@ impl<'a> TextShaper<'a> {
 
         debug!("TextShaper initialized");
 
-        Some(Self {
+        Self {
             face_main,
             buffer: rustybuzz::UnicodeBuffer::new(),
             plans: Vec::new(),
@@ -136,7 +138,7 @@ impl<'a> TextShaper<'a> {
             style_generation: None,
             features,
             result_buf: Vec::with_capacity(256),
-        })
+        }
     }
 
     /// Shape one line
@@ -644,11 +646,12 @@ fn report_shaping_positions() {
     let path = std::env::var("BCON_FONT").unwrap();
     let bytes = std::rc::Rc::new(std::fs::read(&path).unwrap());
     let index = std::env::var("BCON_FONT_INDEX").map_or(0, |s| s.parse().unwrap());
+    let data = FontData { bytes, index };
     let font = FtFont::load(
-        FaceSource::Memory(FontData { bytes: bytes.clone(), index }),
+        FaceSource::Memory(data.clone()),
         16, LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light,
     ).unwrap();
-    let mut shaper = TextShaper::new(&bytes, index).unwrap();
+    let mut shaper = TextShaper::from_face(font.shaping_face(&data).unwrap());
     eprintln!("font={path} index={index} units/em={}", shaper.face_main.units_per_em());
     for text in ["->", "=>", "===", "!==", "ffi", "x\u{301}X", "x\u{323}X"] {
         let mut grid = Grid::new(unicode_width::UnicodeWidthStr::width(text), 1);

@@ -999,7 +999,7 @@ impl LcdGlyphAtlas {
         }
         let sibling = self.style_face(style)?;
         let data = sibling.data.as_ref()?;
-        let face = rustybuzz::Face::from_slice(&data.bytes, data.index)?;
+        let face = sibling.font.shaping_face(data)?;
         let advance = face.glyph_hor_advance(face.glyph_index('M')?)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         for (i, &byte) in text.iter().enumerate() {
@@ -1183,7 +1183,7 @@ impl LcdGlyphAtlas {
         if !text.chars().skip(1).all(unicode_normalization::char::is_combining_mark) {
             return None;
         }
-        let face = rustybuzz::Face::from_slice(&font.bytes, font.index & 0xffff)?;
+        let face = self.font_main.shaping_face(font)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
         let run = rustybuzz::shape(&face, &[], buffer);
