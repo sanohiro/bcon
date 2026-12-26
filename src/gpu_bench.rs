@@ -1666,6 +1666,58 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn diagonal_blocks_keep_their_cell_and_cursor_coverage() {
+    with_gl(|gl| {
+        let fbo = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let mut atlas = test_atlas(gl, 16);
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        let chars: String = ('\u{1fb3c}'..='\u{1fb67}').collect();
+        let mut term = crate::terminal::Terminal::new(48, 1).unwrap();
+        term.process_output(chars.as_bytes());
+        // Render each character directly, then replay the same grid cells
+        // through the block cursor. Test both normal and double width masks.
+        for width in [10., 20.] {
+            let mut render = |cursor| {
+                fbo.clear(gl, 0., 0., 0., 0.);
+                text.begin();
+                for (i, ch) in chars.chars().enumerate() {
+                    assert_eq!(term.grid.cell(0, i).ch(), ch);
+                    let x = (i % 11) as f32 * width;
+                    let y = (i / 11) as f32 * atlas.cell_height;
+                    if cursor {
+                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                            row: 0, cursor: i, x, y, width, baseline: y + 15.,
+                            fg: [1.; 4], bg: [0.; 3], blink_visible: true,
+                        });
+                    } else {
+                        let shape = crate::drawing::cell_mask::Shape::for_char(ch).unwrap();
+                        text.push_cell_mask(shape, [x, y, width, atlas.cell_height], [1.; 4], [0.; 3], &mut atlas);
+                    }
+                }
+                assert_eq!(text.instance_count(), 44);
+                atlas.upload_if_dirty(gl);
+                text.flush(gl, &atlas, 256, 256);
+                read(gl)
+            };
+            let pixels = render(false);
+            assert!(render(true) == pixels);
+            let (w, h) = (width as usize, atlas.cell_height as usize);
+            for y in 0..2*h {
+                for x in 0..11*w {
+                    let index = (y * 256 + x) * 4 + 3;
+                    assert_eq!(u16::from(pixels[index]) + u16::from(pixels[index + 2*h*256*4]), 255);
+                }
+            }
+        }
+        fbo.destroy(gl);
+        text.destroy(gl);
+        atlas.destroy(gl);
+    });
+}
+
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
 fn recycled_atlases_match_a_fresh_frame() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     use crate::font::lcd_atlas::GlyphKey;
