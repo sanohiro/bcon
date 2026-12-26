@@ -44,14 +44,39 @@ float linear_to_srgb(float c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0/2.4) - 0.055;
 }
 
-void main() {
-    // SRGB8_ALPHA8 texture: automatically linearized when sampled
-    // Glyphs are stored at twice the cell height. One bilinear sample skips
-    // texels in emoji fitted to the cell width, so average four.
+vec4 downsample() {
+    vec2 scale = vec2(textureSize(u_texture, 0));
+    vec2 footprint = fwidth(v_uv) * scale;
     vec2 dx = dFdx(v_uv) * 0.25;
     vec2 dy = dFdy(v_uv) * 0.25;
-    vec4 texel = 0.25 * (texture(u_texture, v_uv + dx + dy) + texture(u_texture, v_uv + dx - dy)
+    if (min(footprint.x, footprint.y) > 3.01) {
+        // A small display cell may span 4-5 atlas texels per axis. Integrate
+        // the visible area by grouping adjacent texels into bilinear samples.
+        vec2 start = v_uv * scale - 0.5 * footprint;
+        vec2 first = floor(start) + 0.5;
+        vec2 a = 2.0 - fract(start);
+        vec2 b = min(footprint - a, 2.0);
+        vec2 c = footprint - a - b;
+        vec2 lo = (first + 1.0 / a) / scale;
+        vec2 mid = (first + 3.0 - 1.0 / b) / scale;
+        vec2 hi = (first + 5.0 - 1.0 / max(c, 1.0)) / scale;
+        vec3 wx = vec3(a.x, b.x, c.x) / footprint.x;
+        vec3 wy = vec3(a.y, b.y, c.y) / footprint.y;
+        vec4 sum = vec4(0.);
+        for (int i = 0; i < 3; i++) {
+            float v = vec3(lo.y, mid.y, hi.y)[i];
+            sum += wy[i] * (wx.x * texture(u_texture, vec2(lo.x, v))
+                          + wx.y * texture(u_texture, vec2(mid.x, v))
+                          + wx.z * texture(u_texture, vec2(hi.x, v)));
+        }
+        return sum;
+    }
+    return 0.25 * (texture(u_texture, v_uv + dx + dy) + texture(u_texture, v_uv + dx - dy)
                        + texture(u_texture, v_uv - dx + dy) + texture(u_texture, v_uv - dx - dy));
+}
+
+void main() {
+    vec4 texel = downsample();
     // Premultiplied in linear light, see EmojiAtlas::add_glyph.
     if (texel.a == 0.0) discard;
     vec3 linear_color = min(texel.rgb / texel.a, 1.0);
