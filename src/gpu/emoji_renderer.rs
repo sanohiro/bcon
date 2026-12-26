@@ -44,35 +44,55 @@ float linear_to_srgb(float c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0/2.4) - 0.055;
 }
 
+vec4 tap(vec2 uv) {
+    return textureLod(u_texture, uv, 0.0);
+}
+
 vec4 downsample() {
-    vec2 scale = vec2(textureSize(u_texture, 0));
-    vec2 footprint = fwidth(v_uv) * scale;
-    vec2 dx = dFdx(v_uv) * 0.25;
-    vec2 dy = dFdy(v_uv) * 0.25;
-    if (min(footprint.x, footprint.y) > 3.01) {
-        // A small display cell may span 4-5 atlas texels per axis. Integrate
-        // the visible area by grouping adjacent texels into bilinear samples.
-        vec2 start = v_uv * scale - 0.5 * footprint;
-        vec2 first = floor(start) + 0.5;
-        vec2 a = 2.0 - fract(start);
-        vec2 b = min(footprint - a, 2.0);
-        vec2 c = footprint - a - b;
-        vec2 lo = (first + 1.0 / a) / scale;
-        vec2 mid = (first + 3.0 - 1.0 / b) / scale;
-        vec2 hi = (first + 5.0 - 1.0 / max(c, 1.0)) / scale;
-        vec3 wx = vec3(a.x, b.x, c.x) / footprint.x;
-        vec3 wy = vec3(a.y, b.y, c.y) / footprint.y;
-        vec4 sum = vec4(0.);
-        for (int i = 0; i < 3; i++) {
-            float v = vec3(lo.y, mid.y, hi.y)[i];
-            sum += wy[i] * (wx.x * texture(u_texture, vec2(lo.x, v))
-                          + wx.y * texture(u_texture, vec2(mid.x, v))
-                          + wx.z * texture(u_texture, vec2(hi.x, v)));
-        }
-        return sum;
+    vec2 size = vec2(textureSize(u_texture, 0));
+    vec2 span = max(fwidth(v_uv) * size, vec2(0.0001));
+    // A glyph drawn at its natural cell height covers exactly two
+    // texels on each axis, centered on the bilinear sample.
+    if (all(lessThan(abs(span - 2.0), vec2(0.001)))) {
+        return tap(v_uv);
     }
-    return 0.25 * (texture(u_texture, v_uv + dx + dy) + texture(u_texture, v_uv + dx - dy)
-                       + texture(u_texture, v_uv - dx + dy) + texture(u_texture, v_uv - dx - dy));
+    if (all(lessThan(abs(span - 4.0), vec2(0.001)))) {
+        vec2 d = 1.0 / size;
+        return 0.25 * (tap(v_uv + d) + tap(v_uv - d)
+                     + tap(v_uv + vec2(d.x, -d.y)) + tap(v_uv - vec2(d.x, -d.y)));
+    }
+
+    vec2 start = v_uv * size - 0.5 * span;
+    vec2 first = floor(start) + 0.5;
+    // Group adjacent source texels in pairs. Each bilinear sample
+    // represents its covered area, including fractional border texels.
+    vec2 a = min(span, 2.0 - fract(start));
+    vec2 b = min(span - a, 2.0);
+    vec2 c = span - a - b;
+    vec2 lo = (first + max(1.0 - (1.0 - fract(start)) / a, 0.0)) / size;
+    vec2 mid = (first + 3.0 - 1.0 / max(b, 1.0)) / size;
+    // If more than two texels remain in the last group, sample its center.
+    vec2 hi = (first + max(5.0 - 1.0 / max(c, 1.0), 3.5 + 0.5 * c)) / size;
+    // With very narrow cells, six texels may no longer cover a pixel.
+    // Distribute samples symmetrically over that larger footprint.
+    if (max(span.x, span.y) > 6.001) {
+        lo = v_uv - span / (size * 3.0);
+        mid = v_uv;
+        hi = v_uv + span / (size * 3.0);
+        a = b = c = span / 3.0;
+    }
+    a /= span;
+    b /= span;
+    c /= span;
+    vec4 sum = a.y * (a.x * tap(lo) + b.x * tap(vec2(mid.x, lo.y)))
+             + b.y * (a.x * tap(vec2(lo.x, mid.y)) + b.x * tap(mid));
+    // Two-cell emoji usually need only four taps.
+    if (max(c.x, c.y) > 0.0) {
+        sum += c.x * (a.y * tap(vec2(hi.x, lo.y)) + b.y * tap(vec2(hi.x, mid.y)))
+             + c.y * (a.x * tap(vec2(lo.x, hi.y)) + b.x * tap(vec2(mid.x, hi.y))
+                    + c.x * tap(hi));
+    }
+    return sum;
 }
 
 void main() {
