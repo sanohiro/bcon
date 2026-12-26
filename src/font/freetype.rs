@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod hairline;
+mod instance;
 
 use anyhow::{anyhow, Result};
 use freetype::face::{LoadFlag, StyleFlag};
@@ -363,35 +364,13 @@ fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
     NerdSymbol::Other
 }
 
-// Fontconfig encodes a named instance in the upper 16 bits of the face
-// index. FreeType applies it but may keep the base face's style flags.
-// Support a single weight axis. Never guess the values of additional axes.
-fn named_weight(face: &mut freetype::Face<Rc<Vec<u8>>>, library: &Library) -> Option<f32> {
-    use freetype::ffi;
-    if face.raw().face_index <= 0xffff { return None; }
-    let mut mm = std::ptr::null_mut();
-    // SAFETY: the face belongs to this library. On success FreeType owns
-    // the axis array until FT_Done_MM_Var. Read exactly one 16.16 value.
-    unsafe {
-        if ffi::FT_Get_MM_Var(face.raw_mut(), &mut mm) != 0 || mm.is_null() {
-            return None;
-        }
-        let mut value = 0;
-        let valid = (*mm).num_axis == 1 && !(*mm).axis.is_null()
-            && (*(*mm).axis).tag == u32::from_be_bytes(*b"wght").into()
-            && ffi::FT_Get_Var_Design_Coordinates(face.raw_mut(), 1, &mut value) == 0;
-        ffi::FT_Done_MM_Var(library.raw(), mm);
-        valid.then_some(value as f32 / 65536.)
-    }
-}
-
 /// FreeType font
 #[allow(dead_code)]
 pub struct FtFont {
     library: Arc<Library>,
     face: freetype::Face<Rc<Vec<u8>>>,
     nerd_family: bool,
-    named_weight: Option<f32>,
+    instance: Option<instance::Instance>,
     hairline: std::cell::OnceCell<u8>,
     /// Current font size (pixels)
     size_px: u32,
@@ -470,7 +449,7 @@ impl FtFont {
         );
 
         Ok(Self {
-            named_weight: named_weight(&mut face, &library),
+            instance: instance::Instance::read(&mut face, &library),
             hairline: Default::default(),
             library: Arc::new(library),
             nerd_family: nerd_family(&family),
@@ -482,21 +461,15 @@ impl FtFont {
     }
 
     fn style_flags(&self) -> StyleFlag {
-        let mut flags = self.face.style_flags();
-        if let Some(weight) = self.named_weight {
-            flags.set(StyleFlag::BOLD, weight >= 700.);
-        }
-        flags
+        self.instance.as_ref().map_or_else(|| self.face.style_flags(), |instance| instance.flags)
     }
 
     pub(crate) fn shaping_face<'a>(
         &self, data: &'a super::fontconfig::FontData,
     ) -> Option<rustybuzz::Face<'a>> {
         let mut face = rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)?;
-        // Keep base-face shaping for unsupported main instances, including
-        // multi-axis fonts. Styled operators require the exact sibling below.
-        if let Some(weight) = self.named_weight {
-            face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), weight)?;
+        if let Some(instance) = &self.instance {
+            if !instance.apply(&mut face) { return None; }
         }
         Some(face)
     }
@@ -853,7 +826,7 @@ impl FtFont {
         {
             return None;
         }
-        let data = data.filter(|d| d.index <= 0xffff || font.named_weight.is_some());
+        let data = data.filter(|d| d.index <= 0xffff || font.instance.is_some());
         Some((font, data))
     }
 
@@ -1083,7 +1056,6 @@ fn named_weights_match_between_shaping_and_rasterization() {
         let mut font = load(FaceSource::Memory(regular.clone()));
         let mut bold = font.sibling_face(true, false, LcdFilterMode::Default, None).unwrap();
         let matched = finder.find_style(family, true, false).unwrap().load().unwrap();
-        assert_eq!(bold.named_weight, Some(700.));
         assert!(bold.style_flags().contains(StyleFlag::BOLD));
         for (source, data, expected) in [(&font, &regular, 400.), (&bold, &matched, 700.)] {
             let shape = source.shaping_face(data).unwrap();
@@ -1120,9 +1092,43 @@ fn multi_axis_main_keeps_shaping() {
         LcdFilterMode::Default, None, HintingMode::Light).unwrap();
     let face = font.shaping_face(&data).unwrap();
     assert_eq!(face.variation_axes().len(), 2);
+    assert!(font.style_flags().contains(StyleFlag::BOLD));
+    // Applying an avar mapping twice would move the weight towards black.
+    let mut reference = rustybuzz::Face::from_slice(&data.bytes, 0).unwrap();
+    reference.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), 700.).unwrap();
+    assert_eq!(face.variation_coordinates(), reference.variation_coordinates());
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str("ffi");
     assert!(rustybuzz::shape(&face, &[], buffer).len() < 3);
+}
+
+#[test]
+#[ignore = "requires the multi-axis variable fonts Noto Sans Mono, Inconsolata and Recursive"]
+fn multi_axis_styles_keep_the_grid() {
+    let finder = super::fontconfig::FontFinder::new().unwrap();
+    for family in ["Noto Sans Mono", "Inconsolata", "Recursive"] {
+        let data = finder.find_font(family).unwrap().load().unwrap();
+        let regular = FtFont::load(FaceSource::Memory(data.clone()), 16, LcdMode::Grayscale,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        let shape = regular.shaping_face(&data).unwrap();
+        let width = shape.glyph_hor_advance(shape.glyph_index('M').unwrap()).unwrap();
+        let advance = regular.advance_px('M').unwrap();
+        for (bold, italic) in [(true, false), (false, true), (true, true)] {
+            if italic && family != "Recursive" { continue; }
+            let (styled, source) = regular.styled_face(
+                bold, italic, LcdFilterMode::Default, None,
+            ).unwrap_or_else(|| panic!("missing {family} style {bold} {italic}"));
+            let source = source.unwrap();
+            assert!(source.index > 0xffff);
+            let shape = styled.shaping_face(&source).unwrap();
+            assert!(shape.has_non_default_variation_coordinates());
+            for ch in "Mi0+=>".chars() {
+                assert_eq!(shape.glyph_hor_advance(shape.glyph_index(ch).unwrap()), Some(width));
+                assert_eq!(styled.rasterize(ch).unwrap().advance, advance);
+            }
+            assert_ne!(regular.rasterize('M').unwrap().bitmap, styled.rasterize('M').unwrap().bitmap);
+        }
+    }
 }
 
 #[test]
