@@ -59,7 +59,13 @@ impl SearchMatches {
     }
 
     pub(super) fn clear(&mut self) {
-        self.runs.clear();
+        // Reuse ordinary result buffers, but don't pin a large index
+        // in a pane after editing or clearing a dense query.
+        if self.runs.capacity() * std::mem::size_of::<Run>() > 1024 * 1024 {
+            self.runs = VecDeque::new();
+        } else {
+            self.runs.clear();
+        }
         self.end = 0;
     }
 
@@ -182,4 +188,19 @@ fn indexed_hits_survive_partial_truncation_and_row_eviction() {
         hits,
         [(1, 0, 1, 1), (1, 2, 1, 3), (1, 4, 1, 5), (1, 6, 1, 7)]
     );
+}
+
+#[test]
+fn clearing_dense_results_releases_the_large_index() {
+    let mut matches = SearchMatches::default();
+    let line = b"xx ".repeat(40);
+    for row in 0..10_000 {
+        matches.ascii_hits(row, &line, b'x');
+    }
+    assert_eq!(matches.len(), 800_000);
+    assert!(matches.allocated_bytes() > 8 * 1024 * 1024);
+    matches.clear();
+    assert_eq!(matches.allocated_bytes(), 0);
+    matches.push_back((1, 2, 1, 3));
+    assert_eq!(matches.get(0), Some((1, 2, 1, 3)));
 }

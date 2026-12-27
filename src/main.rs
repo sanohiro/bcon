@@ -1134,7 +1134,7 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     // A pane can stay idle indefinitely after a live palette change.
     term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
-    term.notifications_enabled = cfg.notifications.enabled;
+    term.set_notifications_enabled(cfg.notifications.enabled);
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
 }

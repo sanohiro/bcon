@@ -781,10 +781,14 @@ impl ImageRegistry {
         Some(new)
     }
 
-    /// Register an image the client cannot refer to by ID.
-    pub fn insert_unnamed(&mut self, image: TerminalImage) -> u32 {
+    /// Erases and replacements can change visibility within one PTY read.
+    /// Refresh the eviction order only when a new image may need space.
+    fn insert_for_grid(&mut self, grid: &Grid, image: TerminalImage, named: bool) -> u32 {
+        if self.images.len() >= MAX_IMAGE_COUNT || self.total_bytes + image_byte_size(&image) > MAX_TOTAL_IMAGE_BYTES {
+            self.sync_placements(grid.placed_image_ids());
+        }
         let id = self.insert(image);
-        self.unnamed.insert(id);
+        if !named { self.unnamed.insert(id); }
         id
     }
 
@@ -859,7 +863,7 @@ impl ImageRegistry {
         }
     }
 
-    fn store_frame(&mut self, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
+    fn store_frame(&mut self, grid: &Grid, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
         let image = self.images.get(&frame.image_id).ok_or("ENOENT:image not found")?;
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
@@ -888,7 +892,10 @@ impl ImageRegistry {
                 return Err("ENOMEM:animation exceeds memory budget");
             }
             // Older images make room for a frame as they do for a new image.
-            while self.total_bytes + added > MAX_TOTAL_IMAGE_BYTES && self.evict_one(Some(frame.image_id)) {}
+            if self.total_bytes + added > MAX_TOTAL_IMAGE_BYTES {
+                self.sync_placements(grid.placed_image_ids());
+                while self.total_bytes + added > MAX_TOTAL_IMAGE_BYTES && self.evict_one(Some(frame.image_id)) {}
+            }
         }
         let image = self.images.get_mut(&frame.image_id).ok_or("ENOENT:image not found")?;
         // All validation precedes taking an existing canvas. Only appended
@@ -1137,11 +1144,11 @@ pub struct Terminal {
     pub notification_seq: u64,
     pub last_notification_seq: u64,
     /// Whether notifications are enabled (config: notifications.enabled)
-    pub notifications_enabled: bool,
+    notifications_enabled: bool,
     /// Current progress bar properties
     pub progress: NotificationProgress,
     /// Pending OSC 99 notifications (incomplete, keyed by id)
-    pub pending_notifications: HashMap<String, Notification>,
+    pending_notifications: HashMap<String, parser::PendingNotification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
     file_job: Option<file_job::Job>,
@@ -1380,6 +1387,13 @@ impl Terminal {
     /// Set clipboard file path
     pub fn set_clipboard_path(&mut self, path: &str) {
         self.clipboard.set_path(path);
+    }
+
+    pub fn set_notifications_enabled(&mut self, enabled: bool) {
+        self.notifications_enabled = enabled;
+        if !enabled {
+            self.pending_notifications.clear();
+        }
     }
 
     /// Get the home directory of the logged-in user (child process owner)
@@ -2227,7 +2241,7 @@ impl Terminal {
                     sixel_img.width, sixel_img.height, sixel_img.id
                 );
                 let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
-                let img_id = self.images.insert_unnamed(term_img);
+                let img_id = self.images.insert_for_grid(&self.grid, term_img, false);
                 self.images.prune_evicted(&mut self.grid);
                 self.dirty_image_ids.insert(img_id);
                 // The next image in this batch must not evict this one.
@@ -2923,11 +2937,7 @@ impl Terminal {
                         self.grid.mark_images_dirty();
                     }
                 }
-                if client_requested_response {
-                    self.images.insert(term_img);
-                } else {
-                    self.images.insert_unnamed(term_img);
-                }
+                self.images.insert_for_grid(&self.grid, term_img, client_requested_response);
 
                 let mut result = Ok("");
                 if action == KittyAction::TransmitAndDisplay {
@@ -2970,7 +2980,7 @@ impl Terminal {
 
                 let id = frame_data.image_id;
                 let rect = [frame_data.x, frame_data.y, frame_data.width, frame_data.height];
-                let result = self.images.store_frame(frame_data);
+                let result = self.images.store_frame(&self.grid, frame_data);
                 if matches!(result, Ok(true)) {
                     self.current_frame_changed(id, Some(rect));
                 }
@@ -6846,7 +6856,7 @@ mod animation_tests {
         let mut images = ImageRegistry::new();
         images.insert(TerminalImage::new(7, 3, 1, [background, layer, background].concat()));
         for _ in 0..count {
-            images.store_frame(kitty::KittyFrameData {
+            images.store_frame(&Grid::new(3, 1), kitty::KittyFrameData {
                 transient: false, image_id: 7, frame_number: 1, width: 1, height: 1,
                 x: 0, y: 0, gap: 40, data: layer.to_vec(), base_frame: 0, compose_mode: 0, bgcolor: 0,
             }).unwrap();
@@ -6886,7 +6896,7 @@ mod animation_tests {
         images.insert(root);
         let color = [200, 100, 50, 255];
         images
-            .store_frame(kitty::KittyFrameData {
+            .store_frame(&Grid::new(3, 1), kitty::KittyFrameData {
                 transient: false,
                 image_id: 42,
                 frame_number: 0,
@@ -8764,13 +8774,46 @@ mod review_regression_tests {
         assert_eq!(t.grid.image_placements[0].placement_id, 1);
     }
 
-    #[test]
-    fn eviction_sees_a_placement_deleted_in_the_same_read() {
+    fn full_image_grid() -> Terminal {
         let mut t = term(20, 10, b"");
         for id in 1..=MAX_IMAGE_COUNT {
             feed(&mut t, format!("\x1b_Ga=T,i={id},C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\").as_bytes());
         }
         assert_eq!(t.grid.image_placements.len(), MAX_IMAGE_COUNT);
+        t
+    }
+
+    #[test]
+    fn eviction_sees_a_clear_and_redisplay_in_the_same_read() {
+        let mut t = full_image_grid();
+        feed(&mut t, format!("\x1b[2J\x1b_Ga=p,i=1,C=1,q=2\x1b\\\
+                              \x1b_Ga=t,i={},f=24,s=1,v=1,q=2;/wAA\x1b\\", MAX_IMAGE_COUNT + 1).as_bytes());
+        assert!(t.images.contains(1));
+        assert!(!t.images.contains(2));
+    }
+
+    #[test]
+    fn eviction_sees_a_replacement_in_the_same_read() {
+        let mut t = full_image_grid();
+        feed(&mut t, format!("\x1b_Ga=t,i={MAX_IMAGE_COUNT},f=24,s=1,v=1,q=2;/wAA\x1b\\\
+                              \x1b_Ga=t,i={},f=24,s=1,v=1,q=2;/wAA\x1b\\", MAX_IMAGE_COUNT + 1).as_bytes());
+        assert!(t.images.contains(1));
+        assert!(!t.images.contains(MAX_IMAGE_COUNT as u32));
+    }
+
+    #[test]
+    fn retransmitting_a_parent_does_not_restore_old_children() {
+        let mut t = term(20, 10, b"\x1b_Ga=T,i=1,p=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=T,i=2,p=2,P=1,Q=1,H=2,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 2);
+        feed(&mut t, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert!(t.images.contains(2));
+    }
+
+    #[test]
+    fn eviction_sees_a_placement_deleted_in_the_same_read() {
+        let mut t = full_image_grid();
         feed(&mut t, format!("\x1b_Ga=d,d=i,i={MAX_IMAGE_COUNT}\x1b\\\
                               \x1b_Ga=t,i={},f=24,s=1,v=1,q=2;/wAA\x1b\\", MAX_IMAGE_COUNT + 1).as_bytes());
         assert!(t.images.contains(1));
@@ -9699,6 +9742,52 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn osc_99_discards_unfinished_messages_while_disabled() {
+        let mut t = term(10, 3, b"\x1b]99;i=live;shown\x07\x1b]99;i=job:d=0;before\x07");
+        t.set_notifications_enabled(false);
+        assert!(t.pending_notifications.is_empty());
+        feed(&mut t, b"\x1b]99;i=job:d=0;hidden\x07\x1b]99;i=live:p=close;\x07");
+        assert!(t.pending_notifications.is_empty());
+        assert!(t.notifications[0].live.is_none());
+        feed(&mut t, b"\x1b]99;i=check:p=?;\x07");
+        assert!(t.pty_response.starts_with(b"\x1b]99;i=check:p=?;"));
+        t.set_notifications_enabled(true);
+        feed(&mut t, b"\x1b]99;i=job;after\x07");
+        assert_eq!(t.notifications.len(), 2);
+        assert_eq!(t.notifications[1].title, "after");
+    }
+
+    #[test]
+    fn osc_99_bounds_each_field_at_a_utf8_boundary() {
+        let mut t = term(10, 3, b"");
+        let chunk = "x".repeat(32 * 1024 - 1);
+        for field in ["title", "body"] {
+            for _ in 0..2 {
+                feed(&mut t, format!("\x1b]99;i=job:p={field}:d=0;{chunk}\x07").as_bytes());
+            }
+        }
+        feed(&mut t, "\x1b]99;i=job:d=0;A完了\x07\x1b]99;i=job:d=0;Z\x07\x1b]99;i=job:p=body;ok!\x07".as_bytes());
+        let n = t.notifications.back().unwrap();
+        assert_eq!(n.title.len(), 64 * 1024 - 1);
+        assert!(n.title.ends_with('A'));
+        assert_eq!(n.body.len(), 64 * 1024);
+        assert!(n.body.ends_with("ok"));
+    }
+
+    #[test]
+    fn osc_99_complete_messages_do_not_evict_pending_chunks() {
+        let mut t = term(10, 3, b"");
+        for id in 0..32 {
+            feed(&mut t, format!("\x1b]99;i={id}:d=0;part\x07").as_bytes());
+        }
+        feed(&mut t, b"\x1b]99;;standalone\x07\x1b]99;i=other;done\x07");
+        assert_eq!(t.pending_notifications.len(), 32);
+        feed(&mut t, b"\x1b]99;i=new:d=0;part\x07");
+        assert_eq!(t.pending_notifications.len(), 32);
+        assert!(t.pending_notifications.contains_key("new"));
+    }
+
+    #[test]
     fn osc_notification_dialects_preserve_text_and_ignore_invalid_progress() {
         let mut t = term(10, 3, b"\x1b]9;4;1;42\x07");
         t.grid.output_changed = false;
@@ -9712,7 +9801,7 @@ mod review_regression_tests {
         feed(&mut t, "完了;;ok;\x1b\\".as_bytes());
         let n = t.notifications.back().unwrap();
         assert_eq!((&*n.title, &*n.body), ("Job", "完了;;ok;"));
-        t.notifications_enabled = false;
+        t.set_notifications_enabled(false);
         t.grid.output_changed = false;
         feed(&mut t, b"\x1b]777;notify;Job;silent\x07");
         assert_eq!(t.notifications.len(), 2);

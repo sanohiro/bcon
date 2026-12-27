@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Missing characters share a compact index across font styles. Clearing a large search releases the match index while the search bar is still open.
 - Package builders without pseudo-terminals can run `cargo test --locked -- --skip requires_pty_`. Parser, layout and image tests no longer start a login shell.
 - Japanese monospace fonts and automatically selected Japanese fallbacks use matching native bold faces when available. Variable fonts can use named instances with multiple axes for both shaping and rendering. This keeps the width and weight of faces such as Recursive and Inconsolata consistent.
 - Small Mincho and Gothic text keeps more space between crowded horizontal strokes. Thin strokes in bold kanji stay visible. Small letters, digits and punctuation have more even curves and diagonals.
@@ -39,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- At the image limit, a clear or replacement followed by more output in the same read no longer causes bcon to discard a visible image while unused images remain. Resending an image removes its old dependent placements.
+- Disabling notifications discards unfinished OSC 99 messages. Standalone messages leave pending chunks intact, and title and body limits apply across chunks without splitting UTF-8 characters.
 - The copy shortcut includes off-screen text just like `y` in copy mode. Existing selections survive entering copy mode and resizing, and half-page navigation works in a one-row pane.
 - Deleting a Kitty image placement now removes its dependent placements before the next command, so it can release unused pixels and avoid evicting a visible image. Moving a parent restores negative offsets that were clipped at the top or left edge.
 - Wide Hangul fallback characters sit closer to the center of their columns on roomy grids. Fonts with unusually low ascenders such as Nimbus Mono PS make better use of the space above and below each line.

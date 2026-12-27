@@ -62,6 +62,14 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::utils::color::parse_osc_color;
 
+/// Keep the prefix of each field even if a multibyte character left
+/// a few bytes unused at the end of a truncated chunk.
+pub struct PendingNotification {
+    message: Notification,
+    title_full: bool,
+    body_full: bool,
+}
+
 /// vte::Perform implementation
 /// Holds reference to Grid and directly applies parsed results
 pub struct Performer<'a> {
@@ -91,7 +99,7 @@ pub struct Performer<'a> {
     /// Active progress bar state
     pub progress: &'a mut NotificationProgress,
     /// Pending (incomplete) OSC 99 notifications
-    pub pending_notifications: &'a mut HashMap<String, Notification>,
+    pub pending_notifications: &'a mut HashMap<String, PendingNotification>,
     /// Whether notifications are enabled
     pub notifications_enabled: &'a bool,
     /// Terminator of the OSC being handled; replies use the same one
@@ -114,7 +122,7 @@ impl<'a> Performer<'a> {
         notifications: &'a mut VecDeque<Notification>,
         notification_seq: &'a mut u64,
         progress: &'a mut NotificationProgress,
-        pending_notifications: &'a mut HashMap<String, Notification>,
+        pending_notifications: &'a mut HashMap<String, PendingNotification>,
         notifications_enabled: &'a bool,
     ) -> Self {
         Self {
@@ -948,7 +956,7 @@ impl<'a> Perform for Performer<'a> {
                         self.grid.output_changed = true;
                         // Convert SixelImage to TerminalImage
                         let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
-                        let img_id = self.images.insert_unnamed(term_img);
+                        let img_id = self.images.insert_for_grid(self.grid, term_img, false);
                         self.images.prune_evicted(self.grid);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the
@@ -2010,21 +2018,19 @@ impl<'a> Performer<'a> {
             return;
         }
         let meta_str = String::from_utf8_lossy(params[1]);
-        let raw_payload = osc_rest(params, 2);
-
-        let mut id: Option<String> = None;
+        let mut id = None;
         let mut done = true;
-        let mut payload_type = String::from("title");
+        let mut payload_type = "title";
         let mut urgency: Option<u8> = None;
         let mut base64 = false;
         for kv in meta_str.split(':') {
             if let Some((key, value)) = kv.split_once('=') {
                 match key {
                     "i" if !value.is_empty() && value.len() <= 512 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b)) => {
-                        id = Some(value.to_owned());
+                        id = Some(value);
                     }
                     "d" => done = value != "0",
-                    "p" => payload_type = value.to_string(),
+                    "p" => payload_type = value,
                     "u" => urgency = value.parse().ok().map(|u: u8| u.min(2)),
                     "e" => base64 = value == "1",
                     _ => {}
@@ -2032,12 +2038,12 @@ impl<'a> Performer<'a> {
             }
         }
 
-        match payload_type.as_str() {
+        match payload_type {
             "?" => {
                 // Report capabilities: i=<id>:p=? ; supported keys
                 let response = format!(
                     "\x1b]99;i={}:p=?;p=title,body,close:a=focus:o=always:u=0,1,2{}",
-                    id.as_deref().unwrap_or(""),
+                    id.unwrap_or(""),
                     self.osc_st
                 );
                 self.pty_response.extend_from_slice(response.as_bytes());
@@ -2045,58 +2051,64 @@ impl<'a> Performer<'a> {
             }
             "close" => {
                 if let Some(close_id) = id {
-                    self.pending_notifications.remove(&close_id);
-                    self.retire_notification(&close_id);
+                    self.pending_notifications.remove(close_id);
+                    self.retire_notification(close_id);
                 }
                 return;
             }
             _ => {}
         }
 
-        let payload = if base64 {
-            match base64_decode(&raw_payload) {
-                Some(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
-                None => return,
-            }
-        } else {
-            String::from_utf8_lossy(&raw_payload).into_owned()
-        };
-
-        // Chunks without an id cannot be continued, so each stands alone.
-        // The empty string cannot collide with an explicit ID.
-        if id.is_none() && !done { return; }
-        let key = id.clone().unwrap_or_default();
-        const MAX_PENDING: usize = 32;
-        if !self.pending_notifications.contains_key(&key) && self.pending_notifications.len() >= MAX_PENDING {
-            if let Some(oldest) = self.pending_notifications.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone()) {
-                self.pending_notifications.remove(&oldest);
-            }
+        // Anonymous messages cannot be continued. Keep queries and close
+        // requests working while notifications are disabled.
+        if !*self.notifications_enabled || (id.is_none() && !done) {
+            return;
         }
-        let entry = self.pending_notifications.entry(key.clone()).or_insert_with(|| Notification {
-            live: id.as_ref().map(|_| std::sync::Arc::new(())),
-            id: id.clone(),
-            title: String::new(),
-            body: String::new(),
-            urgency: 1,
-            timestamp: std::time::Instant::now(),
-        });
-        const MAX_TEXT: usize = 64 * 1024;
-        match payload_type.as_str() {
-            "title" if entry.title.len() < MAX_TEXT => entry.title.push_str(&payload),
-            "body" if entry.body.len() < MAX_TEXT => entry.body.push_str(&payload),
-            _ => {}
+        let mut raw = osc_rest(params, 2);
+        if base64 {
+            let Some(decoded) = base64_decode(&raw) else { return };
+            raw = decoded.into();
+        }
+
+        let mut pending = id.and_then(|key| self.pending_notifications.remove(key))
+            .unwrap_or_else(|| PendingNotification {
+                message: Notification {
+                    live: None,
+                    id: None,
+                    title: String::new(),
+                    body: String::new(),
+                    urgency: 1,
+                    timestamp: std::time::Instant::now(),
+                },
+                title_full: false,
+                body_full: false,
+            });
+        let field = match payload_type {
+            "title" if !pending.title_full => Some((&mut pending.message.title, &mut pending.title_full)),
+            "body" if !pending.body_full => Some((&mut pending.message.body, &mut pending.body_full)),
+            _ => None,
+        };
+        if let Some((field, full)) = field {
+            const MAX_TEXT: usize = 64 * 1024;
+            let payload = String::from_utf8_lossy(&raw);
+            let room = MAX_TEXT - field.len();
+            *full = payload.len() >= room;
+            let mut end = payload.len().min(room);
+            while !payload.is_char_boundary(end) { end -= 1; }
+            field.push_str(&payload[..end]);
         }
         if let Some(u) = urgency {
-            entry.urgency = u;
+            pending.message.urgency = u;
         }
         if !done {
-            debug!("OSC 99 pending notification updated");
+            if let Some(key) = id { self.store_pending_notification(key, pending); }
             return;
         }
-
-        let Some(mut notif) = self.pending_notifications.remove(&key) else {
-            return;
-        };
+        let mut notif = pending.message;
+        if let Some(key) = id {
+            notif.id = Some(key.to_owned());
+            notif.live = Some(Arc::new(()));
+        }
         if notif.title.is_empty() {
             if notif.body.is_empty() {
                 return;
@@ -2105,6 +2117,19 @@ impl<'a> Performer<'a> {
         }
         debug!("OSC 99 notification received");
         self.push_notification(notif);
+    }
+
+    fn store_pending_notification(&mut self, id: &str, notif: PendingNotification) {
+        const MAX_PENDING: usize = 32;
+        if self.pending_notifications.len() >= MAX_PENDING {
+            let oldest = self.pending_notifications.iter()
+                .min_by_key(|(_, v)| v.message.timestamp).map(|(k, _)| k.clone());
+            if let Some(key) = oldest {
+                self.pending_notifications.remove(&key);
+            }
+        }
+        self.pending_notifications.insert(id.to_owned(), notif);
+        debug!("OSC 99 pending notification updated");
     }
 
     fn retire_notification(&mut self, id: &str) {
