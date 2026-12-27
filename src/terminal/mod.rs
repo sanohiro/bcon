@@ -1144,11 +1144,11 @@ pub struct Terminal {
     pub notification_seq: u64,
     pub last_notification_seq: u64,
     /// Whether notifications are enabled (config: notifications.enabled)
-    pub notifications_enabled: bool,
+    notifications_enabled: bool,
     /// Current progress bar properties
     pub progress: NotificationProgress,
     /// Pending OSC 99 notifications (incomplete, keyed by id)
-    pub pending_notifications: HashMap<String, Notification>,
+    pending_notifications: HashMap<String, Notification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
     file_job: Option<file_job::Job>,
@@ -1387,6 +1387,13 @@ impl Terminal {
     /// Set clipboard file path
     pub fn set_clipboard_path(&mut self, path: &str) {
         self.clipboard.set_path(path);
+    }
+
+    pub fn set_notifications_enabled(&mut self, enabled: bool) {
+        self.notifications_enabled = enabled;
+        if !enabled {
+            self.pending_notifications.clear();
+        }
     }
 
     /// Get the home directory of the logged-in user (child process owner)
@@ -9735,6 +9742,52 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn osc_99_discards_unfinished_messages_while_disabled() {
+        let mut t = term(10, 3, b"\x1b]99;i=live;shown\x07\x1b]99;i=job:d=0;before\x07");
+        t.set_notifications_enabled(false);
+        assert!(t.pending_notifications.is_empty());
+        feed(&mut t, b"\x1b]99;i=job:d=0;hidden\x07\x1b]99;i=live:p=close;\x07");
+        assert!(t.pending_notifications.is_empty());
+        assert!(t.notifications[0].live.is_none());
+        feed(&mut t, b"\x1b]99;i=check:p=?;\x07");
+        assert!(t.pty_response.starts_with(b"\x1b]99;i=check:p=?;"));
+        t.set_notifications_enabled(true);
+        feed(&mut t, b"\x1b]99;i=job;after\x07");
+        assert_eq!(t.notifications.len(), 2);
+        assert_eq!(t.notifications[1].title, "after");
+    }
+
+    #[test]
+    fn osc_99_bounds_each_field_at_a_utf8_boundary() {
+        let mut t = term(10, 3, b"");
+        let chunk = "x".repeat(32 * 1024 - 1);
+        for field in ["title", "body"] {
+            for _ in 0..2 {
+                feed(&mut t, format!("\x1b]99;i=job:p={field}:d=0;{chunk}\x07").as_bytes());
+            }
+        }
+        feed(&mut t, "\x1b]99;i=job:d=0;A完了\x07\x1b]99;i=job:p=body;ok!\x07".as_bytes());
+        let n = t.notifications.back().unwrap();
+        assert_eq!(n.title.len(), 64 * 1024 - 1);
+        assert!(n.title.ends_with('A'));
+        assert_eq!(n.body.len(), 64 * 1024);
+        assert!(n.body.ends_with("ok"));
+    }
+
+    #[test]
+    fn osc_99_complete_messages_do_not_evict_pending_chunks() {
+        let mut t = term(10, 3, b"");
+        for id in 0..32 {
+            feed(&mut t, format!("\x1b]99;i={id}:d=0;part\x07").as_bytes());
+        }
+        feed(&mut t, b"\x1b]99;;standalone\x07\x1b]99;i=other;done\x07");
+        assert_eq!(t.pending_notifications.len(), 32);
+        feed(&mut t, b"\x1b]99;i=new:d=0;part\x07");
+        assert_eq!(t.pending_notifications.len(), 32);
+        assert!(t.pending_notifications.contains_key("new"));
+    }
+
+    #[test]
     fn osc_notification_dialects_preserve_text_and_ignore_invalid_progress() {
         let mut t = term(10, 3, b"\x1b]9;4;1;42\x07");
         t.grid.output_changed = false;
@@ -9748,7 +9801,7 @@ mod review_regression_tests {
         feed(&mut t, "完了;;ok;\x1b\\".as_bytes());
         let n = t.notifications.back().unwrap();
         assert_eq!((&*n.title, &*n.body), ("Job", "完了;;ok;"));
-        t.notifications_enabled = false;
+        t.set_notifications_enabled(false);
         t.grid.output_changed = false;
         feed(&mut t, b"\x1b]777;notify;Job;silent\x07");
         assert_eq!(t.notifications.len(), 2);
