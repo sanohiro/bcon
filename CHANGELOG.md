@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Wide Hangul fallback characters sit closer to the center of their columns on roomy grids. Fonts with unusually low ascenders such as Nimbus Mono PS make better use of the space above and below each line.
 - Combining accents in bold and italic text follow the base letter in the main font, including under the block cursor. In grayscale, detached accents on tall letters such as ΐ can fit inside the row without moving the baseline.
-- On virtual displays, starting bcon at a different resolution could leave an idle terminal black until the next redraw.
+- On virtual displays, bcon presents the first terminal screen again after a resolution change or when the first modeset contains terminal output. This lets an idle terminal recover from a missed startup frame.
 - Strikethrough now continues across generated box lines, block elements and Powerline separators. Overlines remain visible over block and Powerline backgrounds.
 
 #### Stability

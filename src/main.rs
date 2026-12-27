@@ -9085,7 +9085,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
                     startup.mark("initial_commit_start");
                     scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
-                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(saved.changes_resolution(&display_config),
+                    // The first modeset already contains the PTY output. A virtual
+                    // display can miss it during VT handoff even at the same mode.
+                    // A hidden cursor and an idle PTY may never trigger another flip.
+                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(true,
                         display_config.connector_handle, &last_connector_snapshot);
                     saved_crtcs.push(saved);
                     pending_initial_modeset = false;
