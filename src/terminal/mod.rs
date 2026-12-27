@@ -1495,11 +1495,10 @@ impl Terminal {
             bounds.map(|b| position(b[0])),
             bounds.map(|b| position(b[1])),
             target,
+            // Before selection starts the copy cursor is independent of
+            // both ends of an existing mouse selection.
+            self.copy_mode.map(|cm| (top + cm.cursor_row, cm.cursor_col)),
         ];
-        if let Some(cm) = &self.copy_mode {
-            points[1] = cm.anchor_row.checked_sub(self.oldest_history_line()).map(|r| (r as usize, cm.anchor_col));
-            points[2] = Some((top + cm.cursor_row, cm.cursor_col));
-        }
         let searched = self.search.as_ref().is_some_and(|s| s.submitted);
         self.grid.resize_tracking(new_cols, new_rows, &mut points);
         self.placement_order.take();
@@ -1515,8 +1514,9 @@ impl Terminal {
             (row < new_rows).then_some((row, c))
         };
         let oldest = self.oldest_history_line();
+        let selecting = self.copy_mode.is_some_and(|cm| cm.selecting);
         if let Some(cm) = &mut self.copy_mode {
-            if let Some((r, c)) = points[2].and_then(visible) {
+            if let Some((r, c)) = points[4].and_then(visible) {
                 cm.cursor_row = r;
                 cm.cursor_col = c;
             } else {
@@ -1524,15 +1524,18 @@ impl Terminal {
                 cm.cursor_row = cm.cursor_row.min(new_rows.saturating_sub(1));
                 cm.cursor_col = cm.cursor_col.min(new_cols.saturating_sub(1));
             }
-            if let Some((r, c)) = points[1] {
-                cm.anchor_row = oldest + r as u64;
-                cm.anchor_col = c;
-            } else {
-                cm.selecting = false;
+            if selecting {
+                if let Some((r, c)) = points[1] {
+                    cm.anchor_row = oldest + r as u64;
+                    cm.anchor_col = c;
+                } else {
+                    cm.selecting = false;
+                }
+                self.selection = cm.get_selection(&self.grid, self.scroll_offset);
+                self.drag_bounds = None;
             }
-            self.selection = cm.get_selection(&self.grid, self.scroll_offset);
-            self.drag_bounds = None;
-        } else {
+        }
+        if !selecting {
             let absolute = |(r, c): (usize, usize)| (oldest + r as u64, c);
             self.project_selection(points[1].zip(points[2]).map(|(a, b)| [absolute(a), absolute(b)]));
         }
@@ -3291,6 +3294,13 @@ impl Terminal {
     fn selection_bounds(&self) -> Option<[(u64, usize); 2]> {
         let s = self.selection?;
         let top = copy_view_top(&self.grid, self.scroll_offset);
+        // Copy mode clamps only the highlight, never the text to copy.
+        if let Some(cm) = self.copy_mode.filter(|cm| cm.selecting) {
+            return Some([
+                (cm.anchor_row, cm.anchor_col),
+                (top + cm.cursor_row as u64, cm.cursor_col),
+            ]);
+        }
         Some(self.drag_bounds.unwrap_or([
             (top + s.anchor_row as u64, s.anchor_col),
             (top + s.end_row as u64, s.end_col),
@@ -3417,15 +3427,12 @@ impl Terminal {
 
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
-        let Some(sel) = &self.selection else { return String::new() };
-        if let Some(bounds) = self.drag_bounds {
-            let oldest = self.oldest_history_line();
-            let [(anchor_row, anchor_col), (end_row, end_col)] = bounds.map(|(row, col)| {
-                row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
-            });
-            return self.selection_text(&Selection { anchor_row, anchor_col, end_row, end_col }, 0);
-        }
-        self.selection_text(sel, self.grid.scrollback_len() - self.scroll_offset)
+        let Some(bounds) = self.selection_bounds() else { return String::new() };
+        let oldest = self.oldest_history_line();
+        let [(anchor_row, anchor_col), (end_row, end_col)] = bounds.map(|(row, col)| {
+            row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
+        });
+        self.selection_text(&Selection { anchor_row, anchor_col, end_row, end_col }, 0)
     }
 
     /// Cell on `line`, counted from the oldest history row through the
@@ -3502,8 +3509,8 @@ impl Terminal {
     }
 
     /// Set clipboard (internal buffer + write to file)
-    pub fn set_clipboard(&mut self, text: &str) {
-        if let Err(e) = self.clipboard.set(text.to_owned()) {
+    pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        if let Err(e) = self.clipboard.set(text.into()) {
             log::warn!("Failed to write clipboard file: {}", e);
         }
     }
@@ -3512,8 +3519,9 @@ impl Terminal {
     pub fn copy_selection(&mut self) {
         let text = self.get_selection_text();
         if !text.is_empty() {
-            self.set_clipboard(&text);
-            info!("Clipboard: {} characters copied", text.len());
+            let bytes = text.len();
+            self.set_clipboard(text);
+            info!("Clipboard: {bytes} bytes copied");
         }
     }
 
@@ -4619,7 +4627,6 @@ impl Terminal {
 
     /// Enter copy mode
     pub fn enter_copy_mode(&mut self) {
-        self.drag_bounds = None;
         // Start copy mode from current cursor position
         let cursor_row = self.grid.cursor_row;
         let mut cursor_col = self.grid.cursor_col.min(self.grid.cols() - 1);
@@ -4701,12 +4708,12 @@ impl Terminal {
 
     /// Copy mode: move half page up
     pub fn copy_mode_page_up(&mut self) {
-        self.copy_mode_move(-((self.grid.rows() / 2) as isize), 0);
+        self.copy_mode_move(-((self.grid.rows() / 2).max(1) as isize), 0);
     }
 
     /// Copy mode: move half page down
     pub fn copy_mode_page_down(&mut self) {
-        self.copy_mode_move((self.grid.rows() / 2) as isize, 0);
+        self.copy_mode_move((self.grid.rows() / 2).max(1) as isize, 0);
     }
 
     /// Copy mode: toggle selection
@@ -4867,30 +4874,9 @@ impl Terminal {
         }
     }
 
-    fn anchored_text(&self, row: u64, col: usize, end_row: usize, end_col: usize) -> String {
-        let history = self.grid.scrollback_len();
-        let oldest = self.grid.scrollback_total().saturating_sub(history as u64);
-        let (anchor_row, anchor_col) = match row.checked_sub(oldest) {
-            Some(line) => (line as usize, col),
-            None => (0, 0),
-        };
-        let sel = Selection {
-            anchor_row,
-            anchor_col,
-            end_row: history - self.scroll_offset + end_row,
-            end_col,
-        };
-        self.selection_text(&sel, 0)
-    }
-
     pub fn copy_mode_yank(&mut self) {
-        // Copy from the absolute anchor: the visible selection is clamped to
-        // the screen when the anchor has scrolled out of view.
-        if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting && self.selection.is_some()) {
-            let text = self.anchored_text(cm.anchor_row, cm.anchor_col, cm.cursor_row, cm.cursor_col);
-            if !text.is_empty() {
-                self.set_clipboard(&text);
-            }
+        if self.copy_mode.is_some_and(|cm| cm.selecting) {
+            self.copy_selection();
         }
         self.exit_copy_mode();
     }
@@ -7969,6 +7955,9 @@ mod review_regression_tests {
             t.copy_mode_move(-1, 0);
         }
         assert_eq!(t.selection.unwrap().anchor_row, 3, "anchor clamps to the last visible row");
+        t.copy_selection();
+        assert_eq!(t.clipboard.read().unwrap(), "\n1\n2\n3\n4\n5");
+        t.set_clipboard("reset");
         t.copy_mode_yank();
         // From column 1 of line "0" (the cursor) to the anchor on line "5".
         assert_eq!(t.clipboard.read().unwrap(), "\n1\n2\n3\n4\n5");
@@ -8063,6 +8052,39 @@ mod review_regression_tests {
         t.scroll_offset = 0;
         t.scroll_to_current_match();
         assert_eq!(t.scroll_offset, 0, "an evicted match is not scrolled to");
+    }
+
+    #[test]
+    fn entering_copy_mode_keeps_a_drag_beyond_the_viewport() {
+        let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 2, end_col: 3 });
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), "three\nfour\nfive");
+        t.enter_copy_mode();
+        assert_eq!(t.get_selection_text(), "three\nfour\nfive");
+    }
+
+    #[test]
+    fn resizing_in_copy_mode_preserves_both_the_cursor_and_an_older_selection() {
+        let mut t = term(10, 3, b"first\r\nsecond\r\nthird");
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 5 });
+        t.enter_copy_mode();
+        t.copy_mode_move(0, -3);
+        t.resize(8, 3);
+        assert_eq!(t.get_selection_text(), "first\nsecond");
+        let cm = t.copy_mode.unwrap();
+        assert_eq!((cm.cursor_row, cm.cursor_col), (2, 2));
+        assert!(!cm.selecting);
+    }
+
+    #[test]
+    fn copy_mode_pages_in_a_single_row_pane() {
+        let mut t = term(10, 1, b"one\r\ntwo");
+        t.enter_copy_mode();
+        t.copy_mode_page_up();
+        assert_eq!(t.scroll_offset, 1);
+        t.copy_mode_page_down();
+        assert_eq!(t.scroll_offset, 0);
     }
 
     #[test]

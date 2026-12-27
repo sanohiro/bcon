@@ -4568,7 +4568,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if raw.matches_binding(&bindings.copy_last_output) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if let Some(text) = term.last_output_text() {
-                            term.set_clipboard(&text);
+                            term.set_clipboard(text);
                         }
                         continue;
                     }
