@@ -253,6 +253,36 @@ fn adjust_cjk_bold(bitmap: &mut [u8], width: usize, mode: LcdMode, preserve_stro
     }
 }
 
+// Slanting a small bold outline can leave a gray bridge between strokes.
+// Only deepen valleys surrounded on at least three sides. This excludes
+// ridges along either axis, including one-pixel horizontal hairlines.
+fn open_italic_counters(mask: &mut [u8], width: usize) {
+    if width < 3 || mask.len() / width < 3 {
+        return;
+    }
+    let mut opened = mask.to_vec();
+    let mut count = 0;
+    for i in width..mask.len() - width {
+        if i % width == 0 || i % width == width - 1 {
+            continue;
+        }
+        let (l, r) = (mask[i - 1], mask[i + 1]);
+        let (u, d) = (mask[i - width], mask[i + width]);
+        // Second-lowest neighbor. Keep at least 48/255 of a partial
+        // stroke and leave fainter samples unchanged.
+        let rim = l.min(r).max(u.min(d)).min(l.max(r)).min(u.max(d));
+        let dip = rim.saturating_sub(mask[i]).min(mask[i].saturating_sub(48));
+        if dip > 0 {
+            opened[i] -= dip - dip / 5;
+            count += 1;
+        }
+    }
+    // Leave sparse glyphs with only isolated corners alone.
+    if count >= 5 {
+        mask.copy_from_slice(&opened);
+    }
+}
+
 // A named ExtraBold or Black instance can itself be the regular face.
 // Open its Han counters once, just as wide_bold does for a real sibling.
 // Keep the two paths separate so their adjustments never stack.
@@ -1318,6 +1348,10 @@ impl LcdGlyphAtlas {
         adjust_cjk_bold(&mut glyph.bitmap, glyph.width as usize, mode, preserve_strokes);
         if preserve_strokes {
             bold.support_hairlines(&mut glyph);
+        } else if han && style == FontStyle::BoldItalic && advance == bold.size() as f32
+            && bold.compact_grayscale() && bold.hairline_limit() > 0
+        {
+            open_italic_counters(&mut glyph.bitmap, glyph.width as usize);
         }
         Some(glyph)
     }
@@ -1949,6 +1983,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn italic_counters_leave_corners_and_sparse_masks_alone() {
+        let mut mask = [220; 45];
+        mask[15..30].copy_from_slice(&[220, 120, 220, 120, 220, 120, 220, 120, 220, 220, 220, 120, 80, 32, 220]);
+        mask[30 + 9..].fill(80);
+        let original = mask;
+        open_italic_counters(&mut mask, 15);
+        assert_eq!(mask, original);
+        // A fifth gap with just three higher neighbors enables the pass.
+        mask[15 + 9] = 120;
+        open_italic_counters(&mut mask, 15);
+        assert_eq!(&mask[15..30], &[220, 62, 220, 62, 220, 62, 220, 62, 220, 62, 220, 120, 80, 32, 220]);
+    }
+
+    #[test]
+    #[ignore = "requires Noto Serif CJK TC Bold"]
+    fn compact_italic_han_opens_gaps_without_moving_strokes() {
+        use crate::font::freetype::FaceSource;
+        let finder = crate::font::fontconfig::FontFinder::new().unwrap();
+        let face = finder.find_style("Noto Serif CJK TC", true, false).unwrap();
+        let mode = LcdMode::Grayscale;
+        let mut font = FtFont::load(FaceSource::File(face), 12, mode,
+            LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+        for size in [12, 14, 13, 11] {
+            font.set_size(size).unwrap();
+            let mut opened = false;
+            for phase in [SubpixelPhase::Phase2, SubpixelPhase::Phase0, SubpixelPhase::Phase1] {
+                for ch in "繁體地鐵讀取一".chars() {
+                    let mut before = font.rasterize_italic_with_phase(ch, phase).unwrap();
+                    let w = before.width as usize;
+                    adjust_cjk_bold(&mut before.bitmap, w, mode, false);
+                    let after = LcdGlyphAtlas::wide_bold(&mut font, ch, FontStyle::BoldItalic,
+                        phase, size as f32, (8., 13., 18.), mode).unwrap();
+                    let metrics = |g: &FtGlyph| (g.width, g.height, g.bearing_x, g.bearing_y, g.advance);
+                    assert_eq!(metrics(&after), metrics(&before));
+                    if ch == '一' { assert_eq!(after.bitmap, before.bitmap); }
+                    for (i, (&a, &b)) in before.bitmap.iter().zip(&after.bitmap).enumerate() {
+                        if a == b { continue; }
+                        opened = true;
+                        assert!(b < a && b >= 48 && a < 255);
+                        let src = &before.bitmap;
+                        assert!(i % w > 0 && i % w + 1 < w);
+                        let neighbors = [src[i - 1], src[i + 1], src[i - w], src[i + w]];
+                        assert!(neighbors.iter().filter(|&&v| v > a).count() >= 3);
+                    }
+                }
+            }
+            assert_eq!(opened, (12..=13).contains(&size), "{size}px");
         }
     }
 

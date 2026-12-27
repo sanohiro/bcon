@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native bold and italic programming fonts can display fixed-width operator ligatures. The renderer respects cursor, selection, search and style boundaries.
 - Color emoji use area-weighted sampling when reduced to narrow cells. Powerline outline separators reuse cached coverage.
 - At 12–32 px with light hinting and grayscale rendering, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
+- At 12–13 px in grayscale, dense bold italic Han characters in faces with thin horizontal strokes have clearer gaps between strokes.
 - When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.

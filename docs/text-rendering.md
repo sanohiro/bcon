@@ -1543,7 +1543,26 @@ font settings and leave the default CJK selection unchanged.
   Traditional Chinese text. Reducing the slant of bold Han at 12–13 px
   made their angle less consistent with adjacent kana and digits.
 
-At native size, 12 px bold italic Traditional Chinese Mincho still has
-little space inside dense characters. Check those lines separately from
-regular body text. These observations concern captured virtual display
-pixels. Physical panel filtering and viewing distance can affect the result.
+### Dense bold italic Han at 12–13 px
+
+Check `正在讀取繁體中文檔案` and `轉乘地鐵的旅客請在此站下車` with
+Noto Serif CJK TC and HK on both backgrounds. At 12 px the small spaces
+inside 體 and 鐵 can look gray even after the usual bold adjustment.
+Increasing contrast across the glyph also roughened fine lines.
+
+For light-hinted grayscale, use the existing hairline probe to identify
+faces with thin horizontal strokes. When slanting a full-em bold Han
+glyph, inspect the corrected mask once on insertion. If at least five
+interior samples have coverage above 48/255 and three or more higher-coverage
+neighbors in the mask, reduce those samples toward the background.
+Measure against the second-lowest of the four neighbors and keep at
+least 48/255. This leaves the peaks of thin strokes, the slant, the
+advance and the bounds in place. The condition follows glyph geometry
+and face metrics across languages.
+
+With the TC and HK 12 px test pages, the total foreground coverage in
+the bold italic rows decreased by less than 0.7% on each background.
+The change at native size is subtle. Fine details in these characters
+still have very little room. These observations concern captured virtual
+display pixels. Physical panel filtering and viewing distance can affect
+the result.

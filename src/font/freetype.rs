@@ -523,6 +523,16 @@ impl FtFont {
         self.light_grayscale() && (14..=18).contains(&self.size_px)
     }
 
+    pub(super) fn compact_grayscale(&self) -> bool {
+        self.light_grayscale() && (12..=13).contains(&self.size_px)
+    }
+
+    // Measuring the face replaces its glyph slot. Call before loading
+    // an outline or after copying out its bitmap.
+    pub(super) fn hairline_limit(&self) -> u8 {
+        *self.hairline.get_or_init(|| hairline::measure(&self.face).unwrap_or(0))
+    }
+
     pub(super) fn heavy_grayscale(&self) -> bool {
         self.small_grayscale() && self.instance.as_ref().is_some_and(instance::Instance::heavy)
     }
@@ -549,7 +559,7 @@ impl FtFont {
         // A probe uses the same slot. Run it before loading the requested glyph.
         let sample = cell.is_some() && self.small_grayscale() && ('一'..='鿿').contains(&ch);
         if sample {
-            self.hairline.get_or_init(|| hairline::measure(&self.face).unwrap_or(0));
+            self.hairline_limit();
         }
 
         // Load glyph (apply hinting mode)
@@ -561,8 +571,7 @@ impl FtFont {
 
         let glyph = self.face.glyph();
         let mut han_fit = None;
-        let compact_han = (12..=13).contains(&self.size_px) && ('一'..='鿿').contains(&ch)
-            && self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light;
+        let compact_han = self.compact_grayscale() && ('一'..='鿿').contains(&ch);
         if let Some((width, ascent, height)) = cell.filter(|_| self.small_grayscale() || compact_han) {
             let full_em = glyph.metrics().horiAdvance == i64::from(self.size_px) * 64;
             let bold = self.style_flags().contains(StyleFlag::BOLD);
