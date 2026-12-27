@@ -1148,7 +1148,7 @@ pub struct Terminal {
     /// Current progress bar properties
     pub progress: NotificationProgress,
     /// Pending OSC 99 notifications (incomplete, keyed by id)
-    pending_notifications: HashMap<String, Notification>,
+    pending_notifications: HashMap<String, parser::PendingNotification>,
     /// Allow Kitty graphics remote file/shm transfers (from config)
     pub allow_kitty_remote: bool,
     file_job: Option<file_job::Job>,
@@ -9766,7 +9766,7 @@ mod review_regression_tests {
                 feed(&mut t, format!("\x1b]99;i=job:p={field}:d=0;{chunk}\x07").as_bytes());
             }
         }
-        feed(&mut t, "\x1b]99;i=job:d=0;A完了\x07\x1b]99;i=job:p=body;ok!\x07".as_bytes());
+        feed(&mut t, "\x1b]99;i=job:d=0;A完了\x07\x1b]99;i=job:d=0;Z\x07\x1b]99;i=job:p=body;ok!\x07".as_bytes());
         let n = t.notifications.back().unwrap();
         assert_eq!(n.title.len(), 64 * 1024 - 1);
         assert!(n.title.ends_with('A'));

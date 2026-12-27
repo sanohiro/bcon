@@ -62,6 +62,14 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::utils::color::parse_osc_color;
 
+/// Keep the prefix of each field even if a multibyte character left
+/// a few bytes unused at the end of a truncated chunk.
+pub struct PendingNotification {
+    message: Notification,
+    title_full: bool,
+    body_full: bool,
+}
+
 /// vte::Perform implementation
 /// Holds reference to Grid and directly applies parsed results
 pub struct Performer<'a> {
@@ -91,7 +99,7 @@ pub struct Performer<'a> {
     /// Active progress bar state
     pub progress: &'a mut NotificationProgress,
     /// Pending (incomplete) OSC 99 notifications
-    pub pending_notifications: &'a mut HashMap<String, Notification>,
+    pub pending_notifications: &'a mut HashMap<String, PendingNotification>,
     /// Whether notifications are enabled
     pub notifications_enabled: &'a bool,
     /// Terminator of the OSC being handled; replies use the same one
@@ -114,7 +122,7 @@ impl<'a> Performer<'a> {
         notifications: &'a mut VecDeque<Notification>,
         notification_seq: &'a mut u64,
         progress: &'a mut NotificationProgress,
-        pending_notifications: &'a mut HashMap<String, Notification>,
+        pending_notifications: &'a mut HashMap<String, PendingNotification>,
         notifications_enabled: &'a bool,
     ) -> Self {
         Self {
@@ -2062,35 +2070,42 @@ impl<'a> Performer<'a> {
             raw = decoded.into();
         }
 
-        let pending = id.and_then(|key| self.pending_notifications.remove(key));
-        let mut notif = pending.unwrap_or_else(|| Notification {
-            live: None,
-            id: None,
-            title: String::new(),
-            body: String::new(),
-            urgency: 1,
-            timestamp: std::time::Instant::now(),
-        });
+        let mut pending = id.and_then(|key| self.pending_notifications.remove(key))
+            .unwrap_or_else(|| PendingNotification {
+                message: Notification {
+                    live: None,
+                    id: None,
+                    title: String::new(),
+                    body: String::new(),
+                    urgency: 1,
+                    timestamp: std::time::Instant::now(),
+                },
+                title_full: false,
+                body_full: false,
+            });
         let field = match payload_type {
-            "title" => Some(&mut notif.title),
-            "body" => Some(&mut notif.body),
+            "title" if !pending.title_full => Some((&mut pending.message.title, &mut pending.title_full)),
+            "body" if !pending.body_full => Some((&mut pending.message.body, &mut pending.body_full)),
             _ => None,
         };
-        if let Some(field) = field {
+        if let Some((field, full)) = field {
             const MAX_TEXT: usize = 64 * 1024;
             let payload = String::from_utf8_lossy(&raw);
-            let mut end = payload.len().min(MAX_TEXT - field.len());
+            let room = MAX_TEXT - field.len();
+            *full = payload.len() >= room;
+            let mut end = payload.len().min(room);
             while !payload.is_char_boundary(end) { end -= 1; }
             field.push_str(&payload[..end]);
         }
         if let Some(u) = urgency {
-            notif.urgency = u;
+            pending.message.urgency = u;
         }
+        if !done {
+            if let Some(key) = id { self.store_pending_notification(key, pending); }
+            return;
+        }
+        let mut notif = pending.message;
         if let Some(key) = id {
-            if !done {
-                self.store_pending_notification(key, notif);
-                return;
-            }
             notif.id = Some(key.to_owned());
             notif.live = Some(Arc::new(()));
         }
@@ -2104,11 +2119,11 @@ impl<'a> Performer<'a> {
         self.push_notification(notif);
     }
 
-    fn store_pending_notification(&mut self, id: &str, notif: Notification) {
+    fn store_pending_notification(&mut self, id: &str, notif: PendingNotification) {
         const MAX_PENDING: usize = 32;
         if self.pending_notifications.len() >= MAX_PENDING {
             let oldest = self.pending_notifications.iter()
-                .min_by_key(|(_, v)| v.timestamp).map(|(k, _)| k.clone());
+                .min_by_key(|(_, v)| v.message.timestamp).map(|(k, _)| k.clone());
             if let Some(key) = oldest {
                 self.pending_notifications.remove(&key);
             }
