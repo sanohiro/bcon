@@ -824,7 +824,9 @@ impl LcdGlyphAtlas {
             return info;
         }
         let result = self.fit_icon(ch);
-        if !self.full && (result.is_some() || !self.tofu_aliases.contains(ch, FontStyle::Regular)) {
+        // A missing icon uses no atlas space, even if the fallback
+        // fonts also lack the white square. Don't cache those misses.
+        if !self.full && (result.is_some() || self.glyphs.contains_key(&ch)) {
             self.fitted_icons.insert(ch, result);
         }
         result
