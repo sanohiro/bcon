@@ -1,6 +1,6 @@
 use super::*;
 fn term() -> Terminal {
-    let mut t = Terminal::new(40, 10).unwrap();
+    let mut t = Terminal::for_test(40, 10);
     t.set_cell_size(8, 16);
     t
 }

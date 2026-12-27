@@ -125,7 +125,7 @@ mod tests {
     use std::os::fd::AsFd;
 
     #[test]
-    fn restore_after_foreground_handoff() {
+    fn requires_pty_restore_after_foreground_handoff() {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
@@ -134,7 +134,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let pty = nix::pty::openpty(None, None).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "input::keyboard::tests::restore_after_foreground_handoff"])
+            cmd.args(["--exact", "input::keyboard::tests::requires_pty_restore_after_foreground_handoff"])
                 .env(CHILD, "1")
                 .stdin(pty.slave);
             // SAFETY: the child only uses syscalls on its private PTY before exec.
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_keyboard_restores_shared_pty_settings() {
+    fn requires_pty_dropping_keyboard_restores_shared_pty_settings() {
         let pty = nix::pty::openpty(None, None).unwrap();
         let fd = pty.slave.as_raw_fd();
         let before = termios::tcgetattr(pty.slave.as_fd()).unwrap();

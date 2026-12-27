@@ -500,7 +500,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         // Read the framebuffer to catch stale pixels, including after a resize
         // and after losing the GPU cache.
         use crate::terminal::{Terminal, TerminalImage};
-        let mut term = Terminal::new(80, 40)?;
+        let mut term = Terminal::for_test(80, 40);
         let mut renderer = crate::gpu::ImageRenderer::new(&gl)?;
         let clip = (8.25, 8.25, 32., 32.);
         for (quad, visible) in [
@@ -1216,7 +1216,7 @@ fn check_column_damage(
 // texture cache. Finish each draw before timing the next one.
 fn check_image_edits(gl: &glow::Context, width: u32, height: u32) -> anyhow::Result<()> {
     use crate::terminal::{Terminal, TerminalImage};
-    let mut term = Terminal::new(80, 40)?;
+    let mut term = Terminal::for_test(80, 40);
     let mut renderer = crate::gpu::ImageRenderer::new(gl)?;
     let id = 42;
     let pixels = [15, 30, 55, 255].repeat((width * height) as usize);
@@ -1320,7 +1320,7 @@ fn check_pointer_restore(gl: &glow::Context, buffer: &crate::gpu::Fbo, w: u32, h
 /// Lines and blocks are drawn without a font glyph, so nothing else has put
 /// them in the atlas. They must still show under a block cursor.
 fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut LcdGlyphAtlas) {
-    let mut term = crate::terminal::Terminal::new(12, 2).unwrap();
+    let mut term = crate::terminal::Terminal::for_test(12, 2);
     term.process_output("a─│╭█▌░\u{e0b0}".as_bytes());
     let mut missing = Vec::new();
     for cursor in 0..8 {
@@ -1332,7 +1332,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
         });
         // Neighbors are replayed too. Isolate the glyph of the cursor cell.
         let all = tr.instance_count();
-        let mut blank = crate::terminal::Terminal::new(12, 2).unwrap();
+        let mut blank = crate::terminal::Terminal::for_test(12, 2);
         let text: String = (0..8).map(|c| if c == cursor { ' ' } else {
             term.grid.cell(0, c).ch() }).collect();
         blank.process_output(text.as_bytes());
@@ -1701,7 +1701,7 @@ fn styled_nerd_icons_leave_the_next_cell_untouched() {
                 for (group, ch) in [' ', '\u{f07b}', '\u{f1d3}', '\u{f418}'].into_iter().enumerate() {
                     let x = (group * 3 * w) as f32;
                     for (style, sgr) in ["0", "1", "3", "1;3"].into_iter().enumerate() {
-                        let mut term = crate::terminal::Terminal::new(3, 1).unwrap();
+                        let mut term = crate::terminal::Terminal::for_test(3, 1);
                         term.process_output(format!("\x1b[{sgr}m{ch}\x1b[mx").as_bytes());
                         let x = x + w as f32;
                         let y = y + (style * 2 * h) as f32;
@@ -1744,7 +1744,7 @@ fn nerd_progress_frames_join_and_clear() {
             // Write ten cells, as individual blocks under the cursor. Compare
             // each return frame to the corresponding regular-weight frame.
             let mut frame = |count: usize, sgr: &str, clear: bool| {
-                let mut term = crate::terminal::Terminal::new(11, 1).unwrap();
+                let mut term = crate::terminal::Terminal::for_test(11, 1);
                 let bar: String = (0..10).map(|i| {
                     let end = match i { 0 => 0, 9 => 2, _ => 1 };
                     char::from_u32(if i < count { 0xee03 } else { 0xee00 } + end).unwrap()
@@ -1857,7 +1857,7 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
                 atlas.resize(size as f32);
                 for ch in ['\u{e0b1}', '\u{e0b3}'] {
                     let shape = crate::drawing::cell_mask::Shape::for_char(ch).unwrap();
-                    let mut term = crate::terminal::Terminal::new(4, 1).unwrap();
+                    let mut term = crate::terminal::Terminal::for_test(4, 1);
                     term.process_output(ch.to_string().as_bytes());
                     let (w, h) = (atlas.cell_width, atlas.cell_height);
                     for (fg, bg, video) in [
@@ -1925,7 +1925,7 @@ fn diagonal_blocks_keep_their_cell_and_cursor_coverage() {
         let mut atlas = test_atlas(gl, 16);
         let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
         let chars: String = ('\u{1fb3c}'..='\u{1fb67}').collect();
-        let mut term = crate::terminal::Terminal::new(48, 1).unwrap();
+        let mut term = crate::terminal::Terminal::for_test(48, 1);
         term.process_output(chars.as_bytes());
         // Render each character directly, then replay the same grid cells
         // through the block cursor. Test both normal and double width masks.

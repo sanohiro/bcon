@@ -153,7 +153,7 @@ fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl 
 }
 
 #[test]
-fn hangup_ends_the_wait_only_after_the_child_exits() {
+fn requires_pty_hangup_ends_the_wait_only_after_the_child_exits() {
     use std::os::fd::{AsRawFd, FromRawFd};
     // Put a master without a slave behind the pane, as if its running child
     // had closed the terminal. Keep the original so the child gets no SIGHUP.
@@ -1691,7 +1691,7 @@ fn selection_and_titles_use_visible_columns() {
     assert_eq!(truncate_to_width("a👩‍💻bc", 4), "a👩‍💻…");
     assert_eq!(truncate_to_width("a🇯🇵bc", 3), "a…");
     assert_eq!(truncate_to_width("aか\u{3099}bc", 4), "aか\u{3099}…");
-    let mut term = terminal::Terminal::new(6, 5).unwrap();
+    let mut term = terminal::Terminal::for_test(6, 5);
     term.scroll_offset = 2;
     handle_selection_key(&mut term, SelectionMove::End);
     let sel = term.selection.unwrap();
@@ -1700,7 +1700,7 @@ fn selection_and_titles_use_visible_columns() {
 
 #[test]
 fn selection_keys_keep_text_outside_the_view() {
-    let mut term = terminal::Terminal::with_scrollback(5, 2, 10, "xterm").unwrap();
+    let mut term = terminal::Terminal::test_with_scrollback(5, 2, 10);
     for line in ["one", "two", "three", "four"] {
         for ch in line.chars() { term.grid.put_char(ch); }
         if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }

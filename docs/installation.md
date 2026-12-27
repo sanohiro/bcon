@@ -429,6 +429,25 @@ To try the build, log in on a free console and run `./target/release/bcon` from 
 
 </details>
 
+### Tests for package builds
+
+Run `cargo test --locked` by default. If the build user has no login shell
+but can allocate a pseudo-terminal (PTY), try
+`SHELL="$(command -v sh)" cargo test --locked`. The tests use tools such
+as `sh` and `sleep` from `PATH`. The full suite also needs Bash.
+
+In a sandbox without usable PTYs, exclude only the tests that allocate one.
+
+```sh
+cargo test --locked -- --skip requires_pty_
+```
+
+For GNU Guix, the equivalent argument to `cargo-build-system` is
+`#:cargo-test-flags '("--" "--skip" "requires_pty_")`. Replace any older
+module skip list when packaging a version that supports this filter.
+Run the full suite on a PTY-capable host as well. The filter affects
+tests only. Running bcon still requires a working PTY and a shell.
+
 ## What is a virtual console?
 
 Linux lets you switch between several workspaces on one monitor. Each workspace is a virtual console with a name like `tty1` or `tty2`. Your desktop occupies one of them.

@@ -141,9 +141,9 @@ mod tests {
 
     fn tabs(n: usize, title: &str) -> TabManager {
         let area = PaneRect::new(0., 0., 800., 480.);
-        let mut tabs = TabManager::new(Terminal::new(40, 12).unwrap(), area);
+        let mut tabs = TabManager::new(Terminal::for_test(40, 12), area);
         for _ in 1..n {
-            tabs.new_tab(Terminal::new(40, 12).unwrap(), area);
+            tabs.new_tab(Terminal::for_test(40, 12), area);
         }
         for tab in &mut tabs.tabs {
             tab.active_pane_mut().terminal.grid.window_title = Some(title.into());

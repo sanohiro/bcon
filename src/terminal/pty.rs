@@ -468,6 +468,17 @@ impl Pty {
         Ok(Self::from_master(pty.master, child_pid))
     }
 
+    // Parser and layout tests feed bytes directly and collect replies in
+    // Terminal. No live process owns this descriptor. Exited prevents both
+    // signalling and reaping, and the PID is outside Linux's PID range.
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        let sink = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();
+        let pty = Self::from_master(sink.into(), Pid::from_raw(i32::MAX));
+        pty.state.set(ChildState::Exited);
+        pty
+    }
+
     fn from_master(master: OwnedFd, child_pid: Pid) -> Self {
         Self {
             listener: None,
@@ -1140,11 +1151,11 @@ mod tests {
     }
 
     #[test]
-    fn pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
+    fn requires_pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "kill -INT $$; exit 42"]);
         unsafe {
             cmd.pre_exec(|| {
@@ -1166,11 +1177,11 @@ mod tests {
     /// `history | fzf` and `cmd | vim -` keep reading the terminal after the
     /// first command, which names the process group, has exited.
     #[test]
-    fn ime_stays_available_after_the_pipeline_leader_exits() -> Result<()> {
+    fn requires_pty_ime_stays_available_after_the_pipeline_leader_exits() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/bash");
+        let mut cmd = Command::new("bash");
         cmd.args(["--norc", "-c", "set -m; stty raw -echo; true | sleep 5"]);
         unsafe { cmd.pre_exec(prepare_child_tty); }
         let pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
@@ -1191,11 +1202,11 @@ mod tests {
     }
 
     #[test]
-    fn dropping_scroll_reader_unblocks_a_full_relay() -> Result<()> {
+    fn requires_pty_dropping_scroll_reader_unblocks_a_full_relay() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "exec head -c 1048576 /dev/zero"]);
         unsafe { cmd.pre_exec(prepare_child_tty); }
         let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
@@ -1211,11 +1222,11 @@ mod tests {
     }
 
     #[test]
-    fn scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
+    fn requires_pty_scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 131072 /dev/zero && printf tail"]);
         let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
         pty.short_reads = 4;
@@ -1240,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_reader_returns_to_direct_reads_and_preserves_input() -> Result<()> {
+    fn requires_pty_scroll_reader_returns_to_direct_reads_and_preserves_input() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
@@ -1271,8 +1282,8 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_preserves_pending_bytes_and_frame_boundary() -> Result<()> {
-        let mut term = crate::terminal::Terminal::new(8, 3)?;
+    fn requires_pty_prefetch_preserves_pending_bytes_and_frame_boundary() -> Result<()> {
+        let mut term = crate::terminal::Terminal::for_test(8, 3);
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
@@ -1357,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn rootless_panes_share_one_shell() {
+    fn rootless_shell_selection() {
         let shell = |env: Option<&str>, account: Option<&str>|
             user_shell(env.map(Into::into), account.map(Into::into)).to_str().unwrap().to_owned();
         assert_eq!(shell(Some("/bin/fish"), Some("/bin/bash")), "/bin/fish");
@@ -1366,7 +1377,10 @@ mod tests {
         assert_eq!(shell(None, None), "/bin/sh");
         assert!(shell(Some("sh"), None).ends_with("/sh"));
         assert_eq!(shell(Some("no-such-shell"), None), "no-such-shell");
+    }
 
+    #[test]
+    fn requires_pty_rootless_panes_share_one_shell() {
         let uid = Uid::current();
         if uid.is_root() { return; }
         let size = Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 };
