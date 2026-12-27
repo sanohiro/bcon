@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deleting a Kitty image placement now removes its dependent placements before the next command, so it can release unused pixels and avoid evicting a visible image. Moving a parent restores negative offsets that were clipped at the top or left edge.
 - Wide Hangul fallback characters sit closer to the center of their columns on roomy grids. Fonts with unusually low ascenders such as Nimbus Mono PS make better use of the space above and below each line.
 - Combining accents in bold and italic text follow the base letter in the main font, including under the block cursor. In grayscale, detached accents on tall letters such as ΐ can fit inside the row without moving the baseline.
 - On virtual displays, bcon presents the first terminal screen again after a resolution change or when the first modeset contains terminal output. This lets an idle terminal recover from a missed startup frame.

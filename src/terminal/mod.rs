@@ -2419,11 +2419,11 @@ impl Terminal {
                 // Default delete target is 'a' (all) per Kitty Graphics spec
                 let target = params.delete_target.unwrap_or('a');
                 let free_data = target.is_uppercase();
-                let mut placed_ids: HashSet<u32> = HashSet::new();
+                let mut candidates: HashSet<u32> = HashSet::new();
                 if target == 'A' {
-                    placed_ids.extend(self.images.images.keys().copied());
+                    candidates.extend(self.images.images.keys().copied());
                 } else if matches!(target, 'C' | 'P' | 'X' | 'Y' | 'Z' | 'Q') {
-                    placed_ids.extend(self.grid.image_placements.iter().map(|p| p.id));
+                    candidates.extend(self.grid.image_placements.iter().map(|p| p.id));
                 }
                 match target {
                     'a' | 'A' => {
@@ -2438,8 +2438,8 @@ impl Terminal {
                         self.grid.image_placements.retain(|p| {
                             !p.named || p.id != id || (params.placement_id != 0 && p.placement_id != params.placement_id)
                         });
-                        if free_data && !self.grid.references_image(id) {
-                            self.images.remove(id);
+                        if free_data {
+                            candidates.insert(id);
                         }
                     }
                     'c' | 'C' => {
@@ -2506,17 +2506,8 @@ impl Terminal {
                             !p.named || !(min_id..=max_id).contains(&p.id)
                         });
                         if free_data {
-                            let ids_to_remove: Vec<_> = self
-                                .images
-                                .images
-                                .keys()
-                                .copied()
-                                .filter(|id| (min_id..=max_id).contains(id))
-                                .filter(|&id| !self.grid.references_image(id))
-                                .collect();
-                            for rid in ids_to_remove {
-                                self.images.remove(rid);
-                            }
+                            candidates.extend(self.images.images.keys().copied()
+                                .filter(|id| (min_id..=max_id).contains(id)));
                         }
                     }
                     'f' | 'F' => {
@@ -2526,13 +2517,20 @@ impl Terminal {
                     }
                     _ => {}
                 }
-                placed_ids.retain(|&id| !self.grid.references_image(id));
-                for id in placed_ids {
-                    self.images.remove(id);
-                }
                 if self.grid.image_placements.len() != before {
+                    // Finish the delete before the next command can reuse a parent ID
+                    // or evict a visible image based on stale placement information.
+                    self.grid.remove_orphaned_placements();
+                    self.images.placed = self.grid.placed_image_ids();
+                    candidates.retain(|id| !self.images.placed.contains(id));
                     self.grid.output_changed = true;
                     self.grid.mark_images_dirty();
+                } else {
+                    // Uppercase deletes can also release transmit-only images.
+                    candidates.retain(|&id| !self.grid.references_image(id));
+                }
+                for id in candidates {
+                    self.images.remove(id);
                 }
             }
             KittyAction::Display => {
@@ -8720,6 +8718,56 @@ mod review_regression_tests {
     }
 
 
+    fn relative_pair() -> Terminal {
+        term(20, 10, b"\x1b_Ga=T,i=1,p=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\
+                       \x1b_Ga=p,i=1,p=2,P=1,Q=1,H=2,q=2\x1b\\")
+    }
+
+    #[test]
+    fn deleting_the_last_parent_frees_image_bytes() {
+        let mut t = relative_pair();
+        assert_eq!(t.grid.image_placements.len(), 2);
+        assert!(t.images.total_bytes > 0);
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(!t.images.contains(1));
+        assert_eq!(t.images.total_bytes, 0);
+    }
+
+    #[test]
+    fn recreating_a_parent_in_the_same_read_does_not_revive_children() {
+        let mut t = relative_pair();
+        feed(&mut t, b"\x1b_Ga=d,d=i,i=1,p=1\x1b\\\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        assert_eq!(t.grid.image_placements.len(), 1);
+        assert_eq!(t.grid.image_placements[0].placement_id, 1);
+    }
+
+    #[test]
+    fn eviction_sees_a_placement_deleted_in_the_same_read() {
+        let mut t = term(20, 10, b"");
+        for id in 1..=MAX_IMAGE_COUNT {
+            feed(&mut t, format!("\x1b_Ga=T,i={id},C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\").as_bytes());
+        }
+        assert_eq!(t.grid.image_placements.len(), MAX_IMAGE_COUNT);
+        feed(&mut t, format!("\x1b_Ga=d,d=i,i={MAX_IMAGE_COUNT}\x1b\\\
+                              \x1b_Ga=t,i={},f=24,s=1,v=1,q=2;/wAA\x1b\\", MAX_IMAGE_COUNT + 1).as_bytes());
+        assert!(t.images.contains(1));
+        assert!(!t.images.contains(MAX_IMAGE_COUNT as u32));
+    }
+
+    #[test]
+    fn moving_a_parent_restores_clamped_relative_offsets() {
+        let mut t = relative_pair();
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=3,P=1,Q=2,H=-4,V=-1,q=2\x1b\\");
+        let at = |t: &Terminal| {
+            let p = t.grid.find_parent(1, 3).unwrap();
+            (p.row, p.col)
+        };
+        assert_eq!(at(&t), (0, 0));
+        feed(&mut t, b"\x1b[4;5H\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\");
+        assert_eq!(at(&t), (2, 2));
+    }
+
     #[test]
     fn relative_placements_follow_and_die_with_their_parent() {
         let mut t = term(20, 10, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
@@ -8769,6 +8817,28 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
         feed(&mut t, b"\x1b_Ga=d,d=I,i=2,q=2\x1b\\");
         assert_eq!(t.grid.image_placements.len(), 1);
+    }
+
+    #[test]
+    fn implicit_parent_does_not_move_the_updated_placement_twice() {
+        let mut t = term(20, 10, b"\x1b_Ga=T,i=1,p=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=T,i=2,p=2,P=1,H=3,f=24,s=1,v=1,q=2;/wAA\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=1,p=3,P=2,H=3,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=p,i=2,p=2,P=1,H=4,q=2\x1b\\");
+        assert_eq!(t.grid.find_parent(2, 2).unwrap().col, 4);
+        assert_eq!(t.grid.find_parent(1, 3).unwrap().col, 7);
+    }
+
+    #[test]
+    fn deleting_a_parent_preserves_the_other_screens_pixels() {
+        let mut t = relative_pair();
+        feed(&mut t, b"\x1b[?1049h\x1b_Ga=p,i=1,p=1,C=1,q=2\x1b\\\
+                       \x1b_Ga=p,i=1,p=2,P=1,Q=1,H=2,q=2\x1b\\");
+        feed(&mut t, b"\x1b_Ga=d,d=I,i=1,p=1\x1b\\");
+        assert!(t.grid.image_placements.is_empty());
+        assert!(t.images.contains(1));
+        feed(&mut t, b"\x1b[?1049l");
+        assert_eq!(t.grid.image_placements.len(), 2);
     }
 
     #[test]
