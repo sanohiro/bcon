@@ -922,30 +922,35 @@ impl KittyDecoder {
         u64::from(size.0) * u64::from(size.1) >= 512 * 512
     }
 
-    /// Whether an APC starts a command of its own because the client of this
-    /// transfer is gone (killed, or its connection dropped). Clients may
+    /// After handling standalone actions, check for a new transfer replacing
+    /// one whose client was killed or disconnected. Clients may
     /// repeat the whole header on every chunk, so look for keys that cannot
     /// belong to this transfer.
     pub fn interrupted_by(&self, data: &[u8]) -> bool {
-        if data.starts_with(b"m=") {
+        if data.starts_with(b"m=1;") || data.starts_with(b"m=0;") {
             return false;
         }
         let end = memchr::memchr(b';', data).unwrap_or(data.len());
         let Ok(control) = std::str::from_utf8(&data[..end]) else { return false };
-        let (mut query, mut transmit, mut feature, mut named, mut other_medium) = (false, false, false, false, false);
+        let (mut action, mut named, mut other_medium) = (None, false, false);
         for (key, value) in control.split(',').filter_map(|part| part.split_once('=')) {
             match key {
-                "a" => (query, transmit) = (value == "q", matches!(value, "t" | "T")),
-                "e" => feature = true,
+                "a" => action = Some(value),
                 "i" => named |= value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.id),
                 "I" => named |= value.parse().is_ok_and(|id: u32| id != 0 && id != self.params.number),
                 "t" => other_medium = matches!(value, "f" | "t" | "s"),
                 _ => {}
             }
         }
-        (query && !feature && self.params.action != KittyAction::Query)
-            || (transmit && (named || self.expired))
-            || (other_medium && self.params.transmission == KittyTransmission::Direct)
+        if other_medium && self.params.transmission == KittyTransmission::Direct { return true; }
+        match action {
+            Some("q") => self.params.action != KittyAction::Query || named || self.expired,
+            Some("t" | "T") => named || self.expired,
+            // An omitted action defaults to transmit, but an m/q-only
+            // continuation still belongs to the old transfer after expiry.
+            None => named,
+            _ => false,
+        }
     }
 
     /// Direct, uncompressed RGB data decoded across multiple APCs.
