@@ -948,7 +948,7 @@ impl<'a> Perform for Performer<'a> {
                         self.grid.output_changed = true;
                         // Convert SixelImage to TerminalImage
                         let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
-                        let img_id = self.images.insert_unnamed(term_img);
+                        let img_id = self.images.insert_for_grid(self.grid, term_img, false);
                         self.images.prune_evicted(self.grid);
                         // Mark for GPU texture upload — without this the
                         // renderer never sees the new pixel data and the

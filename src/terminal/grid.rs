@@ -5267,8 +5267,7 @@ impl Grid {
     /// the parent is any placement of the image, so a chain may otherwise
     /// resolve to itself once its root is gone. A breadth-first walk down
     /// from the roots visits each placement once.
-    fn resolve_relative_placements(&mut self, reposition: bool) -> bool {
-        let placements = &mut self.image_placements;
+    fn resolve_relative_placements(placements: &mut Vec<ImagePlacement>, reposition: bool) -> bool {
         if placements.iter().all(|p| p.parent_id == 0) {
             return false;
         }
@@ -5300,18 +5299,18 @@ impl Grid {
             }
         }
         let mut index = 0;
-        let before = self.image_placements.len();
-        self.image_placements.retain(|_| {
+        let before = placements.len();
+        placements.retain(|_| {
             index += 1;
             anchored[index - 1]
         });
-        self.image_placements.len() != before
+        placements.len() != before
     }
 
     /// Remove relative placements whose parent is gone, and theirs.
     /// Returns whether any were removed.
     pub fn remove_orphaned_placements(&mut self) -> bool {
-        self.resolve_relative_placements(false)
+        Self::resolve_relative_placements(&mut self.image_placements, false)
     }
 
     /// Place a decoded sixel image. With DECSDM (?80) it goes to the
@@ -5345,12 +5344,19 @@ impl Grid {
 
     /// Filter both screens. Returns whether the visible screen changed.
     pub fn retain_image_placements(&mut self, keep: impl Fn(u32) -> bool) -> bool {
+        // A replacement or eviction invalidates dependent placements
+        // before a later command can reuse the same ID on either screen.
+        let retain = |placements: &mut Vec<ImagePlacement>| {
+            let count = placements.len();
+            placements.retain(|p| keep(p.id));
+            if placements.len() == count { return false; }
+            Self::resolve_relative_placements(placements, false);
+            true
+        };
         if let Some(alt) = &mut self.alternate_screen {
-            alt.image_placements.retain(|p| keep(p.id));
+            retain(&mut alt.image_placements);
         }
-        let count = self.image_placements.len();
-        self.image_placements.retain(|p| keep(p.id));
-        self.image_placements.len() != count
+        retain(&mut self.image_placements)
     }
 
     /// Add a placement, dropping the oldest beyond `MAX_IMAGE_PLACEMENTS`.
@@ -5519,7 +5525,7 @@ impl Grid {
                 || p.row < self.scrollback_total + new_rows as u64);
         }
         if reflowed || new_rows < old_rows {
-            self.resolve_relative_placements(reflowed);
+            Self::resolve_relative_placements(&mut self.image_placements, reflowed);
         }
 
         // Clear row pool if column count changed (old rows have wrong size)
