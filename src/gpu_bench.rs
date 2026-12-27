@@ -1325,7 +1325,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
     let mut missing = Vec::new();
     for cursor in 0..8 {
         tr.begin();
-        crate::draw_block_text(tr, atlas, &term.grid, None, crate::BlockText {
+        crate::draw_block_text(tr, atlas, &term.grid, None, None, crate::BlockText {
             row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
             baseline: atlas.ascent.round(), width: atlas.cell_width,
             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
@@ -1337,7 +1337,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
             term.grid.cell(0, c).ch() }).collect();
         blank.process_output(text.as_bytes());
         tr.begin();
-        crate::draw_block_text(tr, atlas, &blank.grid, None, crate::BlockText {
+        crate::draw_block_text(tr, atlas, &blank.grid, None, None, crate::BlockText {
             row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
             baseline: atlas.ascent.round(), width: atlas.cell_width,
             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
@@ -1388,6 +1388,37 @@ fn test_atlas_mode(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtla
         mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
     LcdGlyphAtlas::new(gl, font, size, None, None, mode, LcdFilterMode::Default,
         None, false, HintingMode::Light).unwrap()
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+fn cursor_next_to_an_accent_rebuilds_the_cluster_on_a_cache_miss() {
+    with_gl(|gl| {
+        let mut atlas = test_atlas(gl, 16);
+        let data = crate::font::resolve_font("DejaVu Sans Mono").unwrap();
+        let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
+        let mut term = crate::terminal::Terminal::for_test(4, 1);
+        term.process_output("\x1b[1mя\u{301}\x1b[0m.".as_bytes());
+        let (w, h, baseline) = (atlas.cell_width, atlas.cell_height, atlas.ascent);
+        text.begin();
+        text.push_rect(0., 0., 256., 256., [0., 0., 0., 1.], &atlas);
+        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, Some(&data), crate::BlockText {
+            row: 0, cursor: 1, x: w, y: 0., baseline, width: w,
+            fg: [1.; 4], bg: [0.; 3], blink_visible: true,
+        });
+        atlas.upload_if_dirty(gl);
+        text.flush(gl, &atlas, 256, 256);
+        let pixels = read(gl);
+        // The period under the cursor leaves the upper half empty.
+        let ink = |col| pixels.chunks_exact(1024).take(h as usize / 2).any(|row| {
+            let start = col * w as usize * 4;
+            row[start..start + w as usize * 4].chunks_exact(4).any(|p| p[0] > 8)
+        });
+        assert_eq!(text.instance_count(), 4);
+        assert!(ink(0) && !ink(1));
+        text.destroy(gl);
+        atlas.destroy(gl);
+    });
 }
 
 #[test]
@@ -1706,7 +1737,7 @@ fn styled_nerd_icons_leave_the_next_cell_untouched() {
                         let x = x + w as f32;
                         let y = y + (style * 2 * h) as f32;
                         if group == 0 { text.push_rect(0., y, 256., h as f32, [bg, bg, bg, 1.], &atlas); }
-                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
                             row: 0, cursor: 1, x, y, baseline: y + ascent, width: w as f32,
                             fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
                         });
@@ -1754,7 +1785,7 @@ fn nerd_progress_frames_join_and_clear() {
                 text.push_rect(0., 0., 256., h, [bg, bg, bg, 1.], &atlas);
                 for cursor in 0..if clear { 0 } else { 10 } {
                     assert!(crate::progress_bar(term.grid.cell(0, cursor), &mut atlas).is_some());
-                    crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                    crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
                         row: 0, cursor, x: cursor as f32 * w, y: 0., baseline: ascent, width: w,
                         fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
                     });
@@ -1869,7 +1900,7 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
                             fbo.clear(gl, bg[0], bg[1], bg[2], 0.);
                             text.begin();
                             if cursor {
-                                crate::draw_block_text(&mut text, atlas, &term.grid, None, crate::BlockText {
+                                crate::draw_block_text(&mut text, atlas, &term.grid, None, None, crate::BlockText {
                                     row: 0, cursor: 0, x: 0., y: 0., width: w, baseline: atlas.ascent,
                                     fg, bg, blink_visible: true,
                                 });
@@ -1938,7 +1969,7 @@ fn diagonal_blocks_keep_their_cell_and_cursor_coverage() {
                     let x = (i % 11) as f32 * width;
                     let y = (i / 11) as f32 * atlas.cell_height;
                     if cursor {
-                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, crate::BlockText {
+                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
                             row: 0, cursor: i, x, y, width, baseline: y + 15.,
                             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
                         });

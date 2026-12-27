@@ -1499,3 +1499,51 @@ offsets or extra atlas entries.
 
 See the [console comparisons](text-plan/console-quality.ja.md) for the
 test faces, rejected variants and limitations of these measurements.
+
+## Multilingual reading checks on December 27, 2026
+
+Compared with `8eb8171` on Ubuntu Server ARM64 in Parallels using virgl.
+Run the [reading sample](../tests/README.md#multilingual-text) to check
+whole lines as well as individual letters. Check regular, bold, italic
+and bold italic on black and white at 12, 13, 14, 16, 18, 20, 24 and
+32 px. The main fonts included DejaVu Sans Mono and Nimbus Mono PS.
+Use Fira Code and JetBrains Mono as additional accent controls. Select
+Noto Sans CJK and Noto Serif CJK separately for JP, KR, SC and TC.
+HK was also checked at 12, 16 and 32 px. These tests use explicit
+font settings and leave the default CJK selection unchanged.
+
+- On a 10 px grid at 16 px, a Korean fallback can have a 15 px advance
+  in a 20 px space. Center the advance when the grid is wider than an
+  em. Keep tight grids unchanged. In the KR captures, measure the center
+  of the horizontal ink bounds at more than 24 levels of contrast from
+  the background. Across the eight sizes and both families, the mean
+  absolute offset fell from 2.40 to 0.38 px for 1,856 isolated samples
+  and from 2.45 to 0.50 px for 704 words. The masks matched pixel for
+  pixel after translation. Samples included `|한|글|용|홉|안|日|國|`
+  and `안녕하세요. 한글을 읽고 있습니다.`.
+- In DejaVu Sans Mono, the accent in a styled го́род could move onto
+  the next letter. Cache layouts by text and style. Use matching face
+  data for glyph IDs and positions. For synthetic styles, reuse the
+  regular positions only if the glyphs map one to one to the input.
+  Rebuild the layout on a block cursor cache miss, including adjacent
+  letters. Cross-font mark attachment remains outside this path.
+- Check `Αθήνα Κόσμος ΐΰ` and `παΐδι` at a black/white row boundary.
+  In regular DejaVu Sans Mono, the acute above the diaeresis extended
+  one pixel into the previous row at 16 px and two at 32 px. In grayscale
+  the renderer averages the detached top component into the available
+  rows. The remaining pixels keep their original positions. A glyph
+  without a clear gap or room for two rows keeps its original mask.
+- Nimbus Mono PS at 16 px reported an ascent of 10 px in a 20 px cell.
+  Its pipe extended above the row. Moving the common baseline to 15 px
+  kept the existing grid and left room for accents and descenders.
+- For narrow glyphs, use the existing dark-on-light contrast curve at
+  12–32 px in light-hinted grayscale. Keep the extra curve sampling
+  at 14–18 px. Extending that sampling gave little visible benefit.
+  Applying stronger contrast to wide italic glyphs crowded small
+  Traditional Chinese text. Reducing the slant of bold Han at 12–13 px
+  made their angle less consistent with adjacent kana and digits.
+
+At native size, 12 px bold italic Traditional Chinese Mincho still has
+little space inside dense characters. Check those lines separately from
+regular body text. These observations concern captured virtual display
+pixels. Physical panel filtering and viewing distance can affect the result.

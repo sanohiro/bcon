@@ -38,6 +38,19 @@ note, `s` skips, and `q` stops. Results are saved to `~/bcon-visual-*.log`.
 Screenshots record static results; watch the animations and actually switch
 away/back on the final page to check flicker and VT restoration.
 
+## Multilingual text
+
+Run `python3 tests/multilingual-text.py` in a UTF-8 session with at least
+80 columns and 28 rows. Compare the same lines on black and white at native
+size. Check that the messages line up after the location names, the stress
+marks sit above the vowels in Москва́ and го́род, and the Greek and Polish
+accents stay inside their rows. In the Korean message, check the space
+around 128. Compare the curves in ぼ and ヴ and the gaps in 警報.
+
+Repeat with the desired regional CJK family in `[font].cjk`. Use both
+Noto Sans CJK and Noto Serif CJK with the appropriate JP, KR, SC, TC or HK
+suffix. The script leaves font selection to bcon.
+
 ## Rotation and pointer coordinates
 
 Set `[display] rotation` to each of `0`, `90`, `180`, and `270`, restart bcon,

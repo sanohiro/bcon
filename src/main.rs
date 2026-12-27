@@ -368,6 +368,7 @@ fn draw_block_text(
     atlas: &mut font::LcdGlyphAtlas,
     grid: &terminal::grid::Grid,
     shaped: Option<&[Option<font::shaper::ShapedGlyph>]>,
+    font_data: Option<&font::fontconfig::FontData>,
     block: BlockText,
 ) {
     let BlockText { row, cursor, x, y, baseline, width, fg, bg, blink_visible } = block;
@@ -385,7 +386,7 @@ fn draw_block_text(
     let mut skip = first;
     for col in first..end {
         let cell = grid.cell(row, col);
-        if col < skip || cell.width == 0 || cell.ch() == ' '
+        if col < skip || cell.width == 0 || cell.grapheme == " "
             || !ink_visible(cell.attrs, blink_visible)
             || (col != cursor && cell.attrs.contains(CellAttrs::IS_EMOJI))
         {
@@ -442,10 +443,10 @@ fn draw_block_text(
                 continue;
             }
         }
-        if cell.grapheme.len() > cell.ch().len_utf8()
-            && cell_font_style(cell.attrs) == font::lcd_atlas::FontStyle::Regular
-        {
-            if let Some(glyphs) = atlas.cluster(&cell.grapheme) {
+        if col.abs_diff(cursor) <= 1 && cell.grapheme.len() > cell.ch().len_utf8() {
+            // A later pane may have evicted the layout. Resolve neighboring
+            // marks too, so their ink cannot move into the cursor column.
+            if let Some(glyphs) = font_data.and_then(|data| atlas.resolve_cluster(&cell.grapheme, style, data)) {
                 for glyph in glyphs {
                     renderer.push_glyph_with_info(glyph, origin, baseline, fg, bg, 1.0);
                 }
@@ -7407,13 +7408,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Try ligature rendering via shaped glyph map
                         let mut shaped_drawn = false;
                         if grapheme.len() > first_char.len_utf8() {
-                            if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                                if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, &font_data) {
-                                    for glyph in glyphs {
-                                        text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
-                                    }
-                                    shaped_drawn = true;
+                            if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, font_style, &font_data) {
+                                for glyph in glyphs {
+                                    text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
                                 }
+                                shaped_drawn = true;
                             }
                         } else if let Some(sg) = shaped_map
                             .and_then(|map| map[col])
@@ -8853,7 +8852,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             } else if preedit_caret.is_none() && !hidden {
                                 let neighbor_italic = |col| grid.cell(cursor_row, col).attrs
                                     .contains(terminal::grid::CellAttrs::ITALIC);
-                                if cell.ch() != ' '
+                                if cell.grapheme != " "
                                     || (cursor_col > 0 && neighbor_italic(cursor_col - 1))
                                     || (cursor_col + 1 < grid.cols() && neighbor_italic(cursor_col + 1))
                                 {
@@ -8893,7 +8892,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                             Some(&mut glyph_atlas),
                                         ));
                                     draw_block_text(
-                                        &mut text_renderer, &mut glyph_atlas, grid, shaped,
+                                        &mut text_renderer, &mut glyph_atlas, grid, shaped, Some(&font_data),
                                         BlockText {
                                             row: cursor_row, cursor: cursor_col, x: cursor_x, y: cursor_y,
                                             baseline: baseline_y, width: block_w, fg: text_color,

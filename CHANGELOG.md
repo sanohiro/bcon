@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nerd Font icons leave adjacent text visible, including in bold and italic runs. Progress bar segments with matching Nerd Font glyph names join across cells.
 - Native bold and italic programming fonts can display fixed-width operator ligatures. The renderer respects cursor, selection, search and style boundaries.
 - Color emoji use area-weighted sampling when reduced to narrow cells. Powerline outline separators reuse cached coverage.
-- At 14–18 px with light hinting and grayscale rendering, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
+- At 12–32 px with light hinting and grayscale rendering, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
 - When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
 - Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
 - History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Wide Hangul fallback characters sit closer to the center of their columns on roomy grids. Fonts with unusually low ascenders such as Nimbus Mono PS make better use of the space above and below each line.
+- Combining accents in bold and italic text follow the base letter in the main font, including under the block cursor. In grayscale, detached accents on tall letters such as ΐ can fit inside the row without moving the baseline.
 - On virtual displays, starting bcon at a different resolution could leave an idle terminal black until the next redraw.
 - Strikethrough now continues across generated box lines, block elements and Powerline separators. Overlines remain visible over block and Powerline backgrounds.
 
