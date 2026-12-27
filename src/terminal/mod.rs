@@ -8070,10 +8070,10 @@ mod review_regression_tests {
         t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 5 });
         t.enter_copy_mode();
         t.copy_mode_move(0, -3);
-        t.resize(8, 3);
+        t.resize(4, 3);
         assert_eq!(t.get_selection_text(), "first\nsecond");
         let cm = t.copy_mode.unwrap();
-        assert_eq!((cm.cursor_row, cm.cursor_col), (2, 2));
+        assert_eq!((cm.cursor_row, cm.cursor_col), (1, 2));
         assert!(!cm.selecting);
     }
 
