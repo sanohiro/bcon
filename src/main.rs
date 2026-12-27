@@ -4621,13 +4621,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
-                    if raw.matches_binding(&bindings.split_right) {
+                    let split = if raw.matches_binding(&bindings.split_right) {
+                        Some(pane::Direction::Horizontal)
+                    } else if raw.matches_binding(&bindings.split_down) {
+                        Some(pane::Direction::Vertical)
+                    } else {
+                        None
+                    };
+                    if let Some(direction) = split {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, cell_w, cell_h) else {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(direction, cell_w, cell_h) else {
                             continue 'main_loop;
                         };
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
@@ -4636,30 +4643,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
-                        }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if raw.matches_binding(&bindings.split_down) {
-                        if raw.action == input::KeyAction::Repeat { continue; }
-                        let user = term.pane_user(cfg.terminal.inherit_cwd);
-                        if persistent_login && user.is_none() { continue; }
-                        let share = user.is_some() || !is_root;
-                        let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, cell_w, cell_h) else {
-                            continue 'main_loop;
-                        };
-                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
-                                    (rect.height / cell_h).floor().max(1.) as usize);
-                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
-                            new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
+                                direction, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
