@@ -95,14 +95,14 @@ pub struct ConnectorSnapshot {
     pub interface: connector::Interface,
 }
 
-// A virtual display can still be resizing when KMS accepts a frame.
+// A virtual display may still be switching consoles or resizing when KMS accepts a frame.
 // Present again once, even for an idle terminal, without delaying input.
 pub(crate) fn virtual_repaint_deadline(
-    resizing: bool,
+    requested: bool,
     output: connector::Handle,
     snapshot: &[ConnectorSnapshot],
 ) -> Option<Instant> {
-    (resizing && snapshot.iter().any(|s| {
+    (requested && snapshot.iter().any(|s| {
         s.handle == output && s.interface == connector::Interface::Virtual
     })).then(|| Instant::now() + Duration::from_millis(200))
 }
@@ -304,7 +304,7 @@ fn test_output(interface: connector::Interface) -> ConnectorSnapshot {
 }
 
 #[test]
-fn repaint_after_resize_only_on_the_selected_virtual_output() {
+fn repaint_only_on_the_selected_virtual_output_when_requested() {
     let displays = [test_output(connector::Interface::Virtual)];
     let output = displays[0].handle;
     let other = std::num::NonZeroU32::new(2).unwrap().into();
