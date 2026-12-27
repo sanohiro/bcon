@@ -114,7 +114,7 @@ fn is_wide_cjk(ch: char) -> bool {
         && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
 }
 
-// Center the em box of the selected CJK fallback, never the ink bounds.
+// Center the CJK fallback by its metrics, never by the ink bounds.
 // Keep a common origin for punctuation, kana and synthetic bold variants.
 fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
     glyph.bearing_x += cjk_offset(ch, glyph.advance, cell, em);
@@ -123,13 +123,19 @@ fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
 
 fn cjk_offset(ch: char, advance: f32, cell: f32, em: u32) -> i32 {
     let extra = 2.0 * cell - em as f32;
-    if extra > 0.0
-        && advance >= em as f32
-        && advance < 2.0 * cell
-        && is_wide_cjk(ch)
+    let room = 2.0 * cell - advance;
+    if extra <= 0.0 || room <= 0.0 || advance <= 0.0 {
+        return 0;
+    }
+    // Hangul syllables and wide jamo can share a sub-em advance even
+    // in a CJK face. Leave tight grids alone to allow for overhangs.
+    if matches!(ch as u32, 0x1100..=0x115f | 0x3131..=0x318e | 0xa960..=0xa97c | 0xac00..=0xd7a3)
+        && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
     {
+        return (room * 0.5).round() as i32;
+    }
+    if advance >= em as f32 && is_wide_cjk(ch) {
         // Emboldening can increase the advance. Stay within the available space.
-        let room = 2.0 * cell - advance;
         return (extra * 0.5).round().min(room) as i32;
     }
     0
@@ -1767,6 +1773,21 @@ mod tests {
         assert_eq!(offset('日', 0, 8., 10.), 0);
         assert_eq!(offset('日', 0, 20., 10.), 0);
         assert_eq!(offset('日', 0, 19., 10.), 1);
+    }
+
+    #[test]
+    fn hangul_fallback_centers_the_advance_only_on_roomy_grids() {
+        for ch in ['가', '한', '힣', 'ㄱ', 'ᄀ', '\u{a960}'] {
+            assert_eq!(cjk_offset(ch, 15., 10., 16), 3);
+            assert_eq!(cjk_offset(ch, 16., 10., 16), 2);
+            assert_eq!(cjk_offset(ch, 15., 8., 16), 0);
+            assert_eq!(cjk_offset(ch, 15., 7., 16), 0);
+            assert_eq!(cjk_offset(ch, 20., 10., 16), 0);
+            assert_eq!(cjk_offset(ch, 0., 10., 16), 0);
+        }
+        for ch in ['\u{1161}', '\u{11a8}', '\u{ffa1}', '字', '。', 'A'] {
+            assert_eq!(cjk_offset(ch, 15., 10., 16), 0);
+        }
     }
 
     #[test]
