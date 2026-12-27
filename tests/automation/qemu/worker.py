@@ -44,7 +44,7 @@ def run(case, *, check_removal=False):
     if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
-    elif case in ("paste-bytes", "paste-confirm", "drag-history", "kitty-pad"):
+    elif case in ("paste-bytes", "paste-confirm", "drag-history", "copy-history", "kitty-pad"):
         import select
         previous = termios.tcgetattr(0)
         try:
@@ -52,7 +52,9 @@ def run(case, *, check_removal=False):
             if case in ("paste-bytes", "paste-confirm"):
                 data = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\x7fZ").decode()
                 display(f"\033]52;c;{data}\aPlain")
-            elif case == "drag-history":
+            elif case in ("drag-history", "copy-history"):
+                if case == "copy-history":
+                    display("\033[3J")
                 display("\033[?2004h" + "\r\n".join(f"row{i:03}" for i in range(90)))
             else:
                 display("\033[>11ukeypad")
@@ -72,10 +74,12 @@ def run(case, *, check_removal=False):
                 # preceding paste can still be held when this PTY enables flags.
                 _, sentinel, data = data.partition(b"\033[113;1:3u")
                 assert sentinel, data
-            if case == "drag-history":
-                # Release must copy more than one viewport of consecutive rows.
+            if case in ("drag-history", "copy-history"):
+                # Both shortcuts and pointer release must copy more than one viewport of consecutive rows.
                 assert data.startswith(b"\033[200~") and data.endswith(b"\033[201~"), data
                 rows = data[6:-6].splitlines()
+                if case == "copy-history":
+                    assert len(rows) == 90, rows
                 assert len(rows) > 37 and rows[-1] == b"row089", rows
                 assert rows == [f"row{i:03}".encode() for i in range(90 - len(rows), 90)], rows
                 data = b"ok"

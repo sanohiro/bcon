@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "key-modes", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "key-modes", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "copy-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -481,6 +481,12 @@ class Guest:
             self.words(name + "-bracket", "Bracket")
             self.keys("ctrl+shift+v")
             expected = "a\rb\rc\rd   Z\x1b[200~a\r\nb\nc\rd   \x1b[201~"
+        elif name == "copy-history":
+            self.words(name, "row089")
+            self.keys("ctrl+shift+spc v g")
+            self.expect(name + "-selected", lambda im: im.getpixel((208, 8)) != (0, 0, 0))
+            self.keys("ctrl+shift+c esc ctrl+shift+v")
+            expected = "ok"
         elif name == "drag-history":
             self.words(name, "row089")
             self.pointer(63, 738, "left")
@@ -1186,7 +1192,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "key-modes", "drag-history", "paste-bytes", "paste-confirm"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "key-modes", "drag-history", "copy-history", "paste-bytes", "paste-confirm"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")
