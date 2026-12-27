@@ -973,7 +973,7 @@ class Guest:
             self.keys("ctrl+shift+ret")
             self.expect("split-shell", lambda im: im.crop((530, 8, 760, 28)).convert("L")
                         .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
-            self.keys("p y t h o n 3 spc w o r k e r dot p y ret")
+            self.keys("p y t h o n 3 spc w o r k e r dot p y spc l o a d ret")
             busy = lambda im: im.crop((530, 60, 940, 690)).convert("L").histogram()
             self.expect("split-busy", lambda im: sum(busy(im)[120:]) > 5000)
             self.pointer(60, 18, "left")
