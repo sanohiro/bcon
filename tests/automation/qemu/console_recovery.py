@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from console_media import install_console
-from package_guest import authenticate
+from package_guest import authenticate, authenticate_getty
 from run import CACHE, ROOT, check_flip_timeouts, machine, wait_for
 
 
@@ -409,8 +409,7 @@ EOF
 cp .bash_profile .bashrc
 sudo systemctl restart getty@tty2
 sudo chvt 2""")
-    time.sleep(2)
-    authenticate(guest, password)
+    authenticate_getty(guest, password)
     guest.expect("before", lambda im: im.getpixel((200, 200)) == (20, 170, 80))
     pid = int(sh("pgrep -u tester -x bcon"))
     shell = sh(f"pgrep -P {pid} -x bash")
@@ -553,8 +552,7 @@ cp .bash_profile .bashrc
 touch pids events state
 sudo systemctl restart getty@tty2
 sudo chvt 2""")
-    time.sleep(2)
-    authenticate(guest, password)
+    authenticate_getty(guest, password)
     wait_for("pointer reader", lambda: sh("cat pids").strip(), 10)
     # The shell can start before the first modeset. Input is intentionally
     # suppressed until the initial display is active.

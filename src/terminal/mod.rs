@@ -2295,9 +2295,6 @@ impl Terminal {
         }
 
         let payload = &self.apc_buffer[1..];
-        if self.kitty_decoder.as_ref().is_some_and(|d| d.interrupted_by(payload)) {
-            self.kitty_decoder = None;
-        }
         log::trace!("Kitty APC received: {} bytes payload", payload.len());
 
         // A delete, put, animation, compose or feature query that arrives
@@ -2312,6 +2309,11 @@ impl Terminal {
             Some(_) => self.kitty_decoder.take(),
             None => None,
         };
+        // A feature probe may name a different medium without transmitting
+        // anything. Check for a replacement only after suspending its owner.
+        if self.kitty_decoder.as_ref().is_some_and(|d| d.interrupted_by(payload)) {
+            self.kitty_decoder = None;
+        }
 
         let decoder = self.kitty_decoder.get_or_insert_with(KittyDecoder::new);
         let (done, response) = decoder.process_with_spare(payload, &mut self.images.video_spare);

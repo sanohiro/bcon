@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-27
+
+bcon 1.12.0 improves small text and reduces the memory needed for long terminal histories. On a 200-column terminal, a line of colored Japanese text in scrollback now takes 576 bytes, down from 9,911 bytes in our [ARM64 measurements](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/performance.md#december-22-2026-memory-of-history-fonts-and-shaders).
+
+- Small Japanese characters have clearer stroke spacing. Box drawing, emoji and programming ligatures keep their shape across more font styles.
+- Copy mode preserves selections across scrolling and resizing. The copy shortcut includes off-screen text.
+- New guides cover experimental Fcitx5 input for [Chinese](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/chinese.md) and [Korean](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/korean.md).
+- If you use `bcon@.service`, install the updated unit and restart it after logging out, or reboot. The previous unit limited the capabilities available to login shells even when running commands with `sudo`.
+
+<details>
+<summary>Full list of changes</summary>
+
 ### Added
 
 - Diagonal blocks U+1FB3C through U+1FB67 render on the cell grid even if no installed font contains them.
@@ -40,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Split panes and tabs can start the same shell as the first pane when `SHELL` or its entry in `PATH` is relative.
+- When a held key starts repeating outside an IME composition, applications using Kitty keyboard events receive a press before repeats and a matching release.
+- Erasing a line of ASCII text clears strokes extending into adjacent rows, including tall vertical bars in Consolas.
+- Kitty feature queries can check another transfer medium between image chunks. A new image ID replaces an interrupted transfer even when the header starts with `m` or omits the default action.
 - At the image limit, a clear or replacement followed by more output in the same read no longer causes bcon to discard a visible image while unused images remain. Resending an image removes its old dependent placements.
 - Disabling notifications discards unfinished OSC 99 messages. Standalone messages leave pending chunks intact, and title and body limits apply across chunks without splitting UTF-8 characters.
 - The copy shortcut includes off-screen text just like `y` in copy mode. Existing selections survive entering copy mode and resizing, and half-page navigation works in a one-row pane.
@@ -122,6 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Large Kitty images sent directly are decoded without blocking input.
 - History rows release temporary memory after they are viewed, searched or copied.
 - Glyph lookups take less time per frame.
+
+</details>
 
 ## [1.11.0] - 2026-12-20
 

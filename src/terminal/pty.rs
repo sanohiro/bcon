@@ -862,11 +862,22 @@ fn user_shell(env: Option<std::ffi::OsString>, account: Option<std::path::PathBu
     let shell = env.map(Into::into).into_iter().chain(account)
         .find(|shell: &std::path::PathBuf| !shell.as_os_str().is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
-    if shell.as_os_str().as_bytes().contains(&b'/') { return shell; }
-    std::env::var_os("PATH").into_iter()
-        .flat_map(|path| std::env::split_paths(&path).map(|dir| dir.join(&shell)).collect::<Vec<_>>())
-        .find(|path| nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok())
-        .unwrap_or(shell)
+    if shell.is_absolute() { return shell; }
+    resolve_shell(shell, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_shell(mut shell: std::path::PathBuf, path: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    if !shell.as_os_str().as_bytes().contains(&b'/') {
+        let Some(path) = path else { return shell };
+        let Some(found) = std::env::split_paths(path)
+            .map(|dir| dir.join(&shell))
+            .find(|file| file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok())
+        else { return shell };
+        shell = found;
+    }
+    // Splits change directory before exec. Anchor relative paths here and
+    // preserve symlink names such as sh, which select the shell's behavior.
+    std::path::absolute(&shell).unwrap_or(shell)
 }
 
 pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
@@ -1377,6 +1388,19 @@ mod tests {
         assert_eq!(shell(None, None), "/bin/sh");
         assert!(shell(Some("sh"), None).ends_with("/sh"));
         assert_eq!(shell(Some("no-such-shell"), None), "no-such-shell");
+    }
+
+    #[test]
+    fn rootless_shell_is_resolved_before_the_pane_changes_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(user_shell(Some("./bin/sh".into()), None), cwd.join("bin/sh"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sh")).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), bin.join("sh")).unwrap();
+        let paths = std::env::join_paths([dir.path(), &bin]).unwrap();
+        assert_eq!(resolve_shell("sh".into(), Some(&paths)), bin.join("sh"));
     }
 
     #[test]

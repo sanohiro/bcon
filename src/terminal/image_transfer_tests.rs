@@ -68,21 +68,38 @@ fn a_new_command_replaces_an_interrupted_transfer() {
     feed(&mut t, b"\x1b_Ga=T,f=24,s=1,v=1,t=s,m=1;L25vbmU=\x1b\\");
     assert!(t.kitty_decoder.is_none());
     // Another image ID, and any new image once the old transfer expired.
-    for (expired, id) in [(false, 5), (true, 3)] {
+    for (expired, id, header) in [
+        (false, 5, "a=T,i=5"),
+        (false, 5, "m=0,a=T,i=5"),
+        (false, 5, "i=5"),
+        (true, 3, "a=T,i=3"),
+    ] {
         let mut t = term();
         feed(&mut t, cut);
         if expired {
             t.kitty_decoder.as_mut().unwrap().expire(std::time::Instant::now() + std::time::Duration::from_secs(61));
         }
-        feed(&mut t, format!("\x1b_Ga=T,i={id},f=24,s=1,v=1;/wAA\x1b\\").as_bytes());
+        feed(&mut t, format!("\x1b_G{header},f=24,s=1,v=1;/wAA\x1b\\").as_bytes());
+        assert_eq!(replies(&t), [format!("\x1b_Gi={id};OK\x1b\\")], "{header}");
         assert_eq!(t.images.get(id).unwrap().data, [255, 0, 0, 255]);
     }
     // Chunks repeating the header still belong to one transfer.
     let mut t = term();
     for (more, data) in [(1, "/wAA"), (0, "AP8A")] {
-        feed(&mut t, format!("\x1b_Ga=T,i=3,f=24,s=2,v=1,m={more};{data}\x1b\\").as_bytes());
+        feed(&mut t, format!("\x1b_Gm={more},a=T,i=3,f=24,s=2,v=1;{data}\x1b\\").as_bytes());
     }
     assert_eq!(t.images.get(3).unwrap().data, [255, 0, 0, 255, 0, 255, 0, 255]);
+}
+
+#[test]
+fn querying_a_medium_keeps_the_direct_transfer_in_progress() {
+    let mut t = term();
+    feed(&mut t, b"\x1b_Ga=t,i=4,f=24,s=2,v=1,m=1;/wAA\x1b\\");
+    feed(&mut t, b"\x1b_Ga=q,i=31,e=t,t=s\x1b\\");
+    assert_eq!(replies(&t), ["\x1b_Gi=31,e=t,t=s;OK\x1b\\"]);
+    feed(&mut t, b"\x1b_Gm=0;AP8A\x1b\\");
+    assert_eq!(replies(&t), ["\x1b_Gi=4;OK\x1b\\"]);
+    assert_eq!(t.images.get(4).unwrap().data, [255, 0, 0, 255, 0, 255, 0, 255]);
 }
 
 #[test]

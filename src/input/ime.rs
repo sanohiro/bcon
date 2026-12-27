@@ -593,19 +593,28 @@ fn repeat_after_preedit_is_exhausted_reaches_the_terminal() {
         utf8: "".into(), is_press: true, action: KeyAction::Press, time_usec: 0,
         mods_shift: false, mods_ctrl: false, mods_alt: false,
     };
-    assert!(!forward_unhandled(&mut keys, &key, true));
+    assert!(!forward_unhandled(&mut keys, &mut key, true));
     key.action = KeyAction::Repeat;
-    assert!(!forward_unhandled(&mut keys, &key, true));
-    assert!(forward_unhandled(&mut keys, &key, false));
+    assert!(!forward_unhandled(&mut keys, &mut key, true));
+    // Kitty event reporting needs a press before it can pair the release.
+    let mut term = crate::terminal::Terminal::for_test(10, 3);
+    term.grid.keyboard.kitty_flags = 10;
+    assert!(forward_unhandled(&mut keys, &mut key, false));
+    crate::write_raw_key(&mut term, &key);
+    assert_eq!(key.action, KeyAction::Press);
+    key.action = KeyAction::Repeat;
+    assert!(forward_unhandled(&mut keys, &mut key, false));
+    assert_eq!(key.action, KeyAction::Repeat);
     key.action = KeyAction::Release;
     key.is_press = false;
-    assert!(forward_unhandled(&mut keys, &key, false));
-    assert!(!forward_unhandled(&mut keys, &key, false));
+    assert!(forward_unhandled(&mut keys, &mut key, false));
+    assert!(term.grid.keyboard.take_release(key.keycode));
+    assert!(!forward_unhandled(&mut keys, &mut key, false));
 }
 
 fn forward_unhandled(
     keys: &mut std::collections::HashSet<u32>,
-    key: &RawKeyEvent,
+    key: &mut RawKeyEvent,
     handled: bool,
 ) -> bool {
     match key.action {
@@ -620,7 +629,10 @@ fn forward_unhandled(
         KeyAction::Repeat if handled => false,
         KeyAction::Repeat => {
             // A held key can outlive the composition that consumed its press.
-            keys.insert(key.keycode);
+            // The first repeat to reach the application starts its key sequence.
+            if keys.insert(key.keycode) {
+                key.action = KeyAction::Press;
+            }
             true
         }
         KeyAction::Release => keys.remove(&key.keycode) && !handled,
@@ -1003,7 +1015,7 @@ async fn ime_async_main(
 
             // Key event from main thread
             key = key_rx.recv() => {
-                let Some(key_event) = key else { break };
+                let Some(mut key_event) = key else { break };
 
                 let start = (trace_latency && key_event.action == KeyAction::Press)
                     .then(std::time::Instant::now);
@@ -1026,7 +1038,7 @@ async fn ime_async_main(
                 match reply {
                     Ok(handled) => {
                         let elapsed = start.map(|at| at.elapsed());
-                        if forward_unhandled(&mut unhandled_keys, &key_event, handled) {
+                        if forward_unhandled(&mut unhandled_keys, &mut key_event, handled) {
                             let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
                         }
                         if let Some(elapsed) = elapsed {
@@ -1035,7 +1047,7 @@ async fn ime_async_main(
                     }
                     Err(e) => {
                         warn!("ProcessKeyEvent error: {e}");
-                        if forward_unhandled(&mut unhandled_keys, &key_event, false) {
+                        if forward_unhandled(&mut unhandled_keys, &mut key_event, false) {
                             let _ = event_tx.send(ImeEvent::UnhandledKey(key_event));
                         }
                         break;
@@ -1053,8 +1065,8 @@ async fn ime_async_main(
 
     // Return queued physical keys in order on both focus and key failures.
     key_rx.close();
-    while let Some(key) = key_rx.recv().await {
-        if forward_unhandled(&mut unhandled_keys, &key, false) {
+    while let Some(mut key) = key_rx.recv().await {
+        if forward_unhandled(&mut unhandled_keys, &mut key, false) {
             let _ = event_tx.send(ImeEvent::UnhandledKey(key));
         }
     }
