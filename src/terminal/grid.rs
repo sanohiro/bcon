@@ -5240,22 +5240,23 @@ impl Grid {
             .flatten()
     }
 
-    /// Move the relative placements under placement (`id`, `placement_id`),
-    /// and theirs, by the distance it moved from `old` to `new`.
+    /// Reapply each offset to its immediate parent. Translating the chain
+    /// by a single delta loses negative offsets clamped at the top or left.
     pub fn move_relative_children(&mut self, id: u32, placement_id: u32, old: (u64, usize), new: (u64, usize)) {
-        let (drow, dcol) = (new.0 as i64 - old.0 as i64, new.1 as i64 - old.1 as i64);
-        if (drow, dcol) == (0, 0) {
+        if new == old {
             return;
         }
-        let mut parents = vec![(id, placement_id)];
+        let mut parents = vec![(id, placement_id, new)];
         let mut moved = std::collections::HashSet::new();
-        while let Some((pid, ppid)) = parents.pop() {
+        while let Some((pid, ppid, (row, col))) = parents.pop() {
             for (i, p) in self.image_placements.iter_mut().enumerate() {
                 let child = p.parent_id == pid && (p.parent_placement_id == 0 || p.parent_placement_id == ppid);
-                if child && !p.is_virtual && moved.insert(i) {
-                    p.row = (p.row as i64 + drow).max(0) as u64;
-                    p.col = (p.col as i64 + dcol).max(0) as usize;
-                    parents.push((p.id, p.placement_id));
+                // With Q=0 a descendant can also match the parent of
+                // the placement whose position was just set explicitly.
+                if child && !p.is_virtual && (p.id, p.placement_id) != (id, placement_id) && moved.insert(i) {
+                    p.row = row.saturating_add_signed(p.rel_v as i64);
+                    p.col = col.saturating_add_signed(p.rel_h as isize);
+                    parents.push((p.id, p.placement_id, (p.row, p.col)));
                 }
             }
         }
