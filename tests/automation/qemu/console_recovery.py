@@ -90,9 +90,14 @@ sudo systemctl reset-failed bcon@tty2 2>/dev/null || true""")
         # limit as a broken renderer. Do not kill the service itself.
         sh("""set -e
 sudo timeout 65 bash -c '
+set -e
+previous=
 for i in {1..15}; do
-    until pid=$(pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt); do sleep .1; done
+    # pgrep can still see the previous child until bcon reaps it.
+    until pid=$(pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt) &&
+          [ "$pid" != "$previous" ]; do sleep .1; done
     kill -KILL "$pid"
+    previous=$pid
     sleep .2
 done'""")
     elif case in ("crash", "fedora"):
