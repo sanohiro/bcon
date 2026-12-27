@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import time
 
-from package_guest import authenticate
+from package_guest import authenticate_getty
 from run import CACHE, ROOT, machine, wait_for
 
 
@@ -67,8 +67,7 @@ EOF
 cp .bash_profile .bashrc
 sudo systemctl restart getty@tty2
 sudo chvt 2""")
-    time.sleep(2)
-    authenticate(guest, password)
+    authenticate_getty(guest, password)
     guest.expect("before", lambda im: im.getpixel((200, 200)) == (20, 170, 80))
     before = content(guest.frame())
     modes = ("deep",) if away else ("s2idle", "deep")

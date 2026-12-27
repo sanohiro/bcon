@@ -120,6 +120,14 @@ def authenticate(guest, password):
     guest.keys(" ".join(password) + " ret")
 
 
+def authenticate_getty(guest, password):
+    # In the Debian guest, agetty can flush queued input well after systemd
+    # reports it active. Wait for the prompt on the actual text console.
+    wait_for("tty2 login prompt", lambda: guest.shell(
+        "sudo grep -aFq 'login: ' /dev/vcs2 && echo ready || true").strip() == "ready", 15)
+    authenticate(guest, password)
+
+
 def convert(guest, prefix):
     wait_for("login and IME", lambda: guest.shell("pgrep -u tester -x fcitx5 || true").strip())
     # Fcitx can be running while bcon is still retrying the D-Bus connection.
