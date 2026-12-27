@@ -1377,7 +1377,7 @@ fn read(gl: &glow::Context) -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
+pub(crate) fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
     test_atlas_mode(gl, size, LcdMode::Grayscale)
 }
 

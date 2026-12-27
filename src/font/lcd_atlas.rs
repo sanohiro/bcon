@@ -79,6 +79,24 @@ pub enum FontStyle {
     BoldItalic,
 }
 
+const TOFU: char = '\u{25A1}'; // WHITE SQUARE
+
+// Missing scalars share one atlas slot, so atlas fullness doesn't limit
+// their count. Allocate one bitmap per group of 64 scalars and style.
+#[derive(Default)]
+struct TofuAliases(HashMap<(FontStyle, u32), u64>);
+
+impl TofuAliases {
+    fn insert(&mut self, ch: char, style: FontStyle) {
+        *self.0.entry((style, ch as u32 / 64)).or_default() |= 1 << (ch as u32 % 64);
+    }
+
+    fn contains(&self, ch: char, style: FontStyle) -> bool {
+        self.0.get(&(style, ch as u32 / 64))
+            .is_some_and(|bits| bits & (1 << (ch as u32 % 64)) != 0)
+    }
+}
+
 impl GlyphKey {
     pub(crate) fn shaped(style: FontStyle, glyph_id: u16) -> Self {
         // 0 is the regular face, 1 the CJK fallback. Styled glyph IDs are
@@ -406,6 +424,7 @@ pub struct LcdGlyphAtlas {
     texture: glow::Texture,
     /// Glyphs without subpixel phase (backward compatible)
     glyphs: HashMap<char, GlyphInfo>,
+    tofu_aliases: TofuAliases,
     ascii: [Option<GlyphInfo>; 128],
     /// None marks a symbol that already fits its cell.
     fitted_icons: HashMap<char, Option<GlyphInfo>>,
@@ -594,6 +613,7 @@ impl LcdGlyphAtlas {
             texture,
             ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
             glyphs,
+            tofu_aliases: Default::default(),
             fitted_icons: HashMap::default(),
             cell_masks: HashMap::default(),
             clusters: HashMap::default(),
@@ -746,9 +766,6 @@ impl LcdGlyphAtlas {
     /// Additional subpixel phases are cached on demand.
     /// Fallback chain: main -> symbols -> CJK -> cached fallbacks -> fontconfig -> tofu
     pub fn ensure_glyph(&mut self, ch: char) {
-        // Tofu character for missing glyphs
-        const TOFU: char = '\u{25A1}'; // □ WHITE SQUARE
-
         if self.full || ch <= ' ' {
             return;
         }
@@ -774,14 +791,18 @@ impl LcdGlyphAtlas {
                 // All fallbacks exhausted - use tofu
                 if ch != TOFU {
                     self.ensure_glyph(TOFU);
-                    if let Some(tofu_info) = self.glyphs.get(&TOFU).cloned() {
-                        self.cache_glyph(ch, tofu_info);
+                    if let Some(&tofu) = self.glyphs.get(&TOFU) {
+                        if ch.is_ascii() {
+                            self.ascii[ch as usize] = Some(tofu);
+                        } else {
+                            self.tofu_aliases.insert(ch, FontStyle::Regular);
+                        }
                     }
                 }
                 return;
             };
 
-            if let Some(mut info) = self.pack_glyph(&ft_glyph, &format!("U+{:04X}", ch as u32)) {
+            if let Some(mut info) = self.pack_glyph(&ft_glyph, format_args!("U+{:04X}", ch as u32)) {
                 info.nerd = nerd;
                 self.cache_glyph(ch, info);
             }
@@ -803,7 +824,9 @@ impl LcdGlyphAtlas {
             return info;
         }
         let result = self.fit_icon(ch);
-        if !self.full { self.fitted_icons.insert(ch, result); }
+        if !self.full && (result.is_some() || !self.tofu_aliases.contains(ch, FontStyle::Regular)) {
+            self.fitted_icons.insert(ch, result);
+        }
         result
     }
 
@@ -815,7 +838,7 @@ impl LcdGlyphAtlas {
             let glyph = super::progress::rasterize(
                 ch, self.cell_width as u32, self.cell_height as u32, self.font_size, self.ascent, self.lcd_mode,
             )?;
-            return self.pack_glyph(&glyph, "progress bar");
+            return self.pack_glyph(&glyph, format_args!("progress bar"));
         }
         let nerd = original.nerd == NerdSymbol::Icon;
         let padding = if self.lcd_mode == LcdMode::LcdHorizontal { 2. } else { 0. };
@@ -844,7 +867,7 @@ impl LcdGlyphAtlas {
         let delta = (glyph.height as f32 - original.height as f32) / 2.0;
         glyph.bearing_y = (original.bearing_y + delta).round() as i32;
         glyph.advance = self.cell_width;
-        let info = self.pack_glyph(&glyph, "narrow icon")?;
+        let info = self.pack_glyph(&glyph, format_args!("narrow icon"))?;
         Some(if nerd { info.in_cell(self.cell_width as u32) } else { info })
     }
 
@@ -868,12 +891,12 @@ impl LcdGlyphAtlas {
         let info = self.pack_glyph(&FtGlyph {
             curve_tone: false, bitmap, width, height,
             bearing_x: 0, bearing_y: 0, advance: width as f32,
-        }, "cell mask")?;
+        }, format_args!("cell mask"))?;
         self.cell_masks.insert(key, info);
         Some(info)
     }
 
-    fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
+    fn pack_glyph(&mut self, glyph: &FtGlyph, label: std::fmt::Arguments<'_>) -> Option<GlyphInfo> {
         let bw = glyph.width;
         let mut bh = glyph.height;
 
@@ -968,7 +991,9 @@ impl LcdGlyphAtlas {
         if ch.is_ascii() {
             self.ascii[ch as usize].as_ref()
         } else {
-            self.glyphs.get(&ch)
+            self.glyphs.get(&ch).or_else(|| {
+                if self.tofu_aliases.contains(ch, FontStyle::Regular) { self.glyphs.get(&TOFU) } else { None }
+            })
         }
     }
 
@@ -1047,7 +1072,7 @@ impl LcdGlyphAtlas {
         };
 
         if let Some(info) =
-            self.pack_glyph(&ft_glyph, &format!("U+{:04X}@{}", ch as u32, phase as u8))
+            self.pack_glyph(&ft_glyph, format_args!("U+{:04X}@{}", ch as u32, phase as u8))
         {
             self.phased_glyphs.insert(key, info);
         }
@@ -1088,17 +1113,20 @@ impl LcdGlyphAtlas {
 
         // Non-phased glyph: check if already cached
         let has_base = self.styled_maps(style).0.contains_key(&ch);
-        if !has_base {
+        if !has_base && !self.tofu_aliases.contains(ch, style) {
             let ft_glyph = self.rasterize_styled_from_chain(ch, style);
             if let Some(g) = ft_glyph {
-                if let Some(info) = self.pack_glyph(&g, &format!("U+{:04X}/{:?}", ch as u32, style))
+                if let Some(info) = self.pack_glyph(&g, format_args!("U+{:04X}/{:?}", ch as u32, style))
                 {
                     self.styled_maps_mut(style).0.insert(ch, info);
                 }
             } else {
                 // Fallback: ensure regular glyph and copy
                 self.ensure_glyph(ch);
-                if let Some(info) = self.get_glyph(ch).cloned() {
+                if self.tofu_aliases.contains(ch, FontStyle::Regular) {
+                    // get_glyph_styled already falls back to the regular slot.
+                    self.tofu_aliases.insert(ch, style);
+                } else if let Some(&info) = self.get_glyph(ch) {
                     self.styled_maps_mut(style).0.insert(ch, info);
                 }
             }
@@ -1120,7 +1148,7 @@ impl LcdGlyphAtlas {
                 if let Some(g) = ft_glyph {
                     if let Some(info) = self.pack_glyph(
                         &g,
-                        &format!("U+{:04X}/{:?}@{}", ch as u32, style, phase as u8),
+                        format_args!("U+{:04X}/{:?}@{}", ch as u32, style, phase as u8),
                     ) {
                         self.styled_maps_mut(style).1.insert(key, info);
                     }
@@ -1529,7 +1557,7 @@ impl LcdGlyphAtlas {
             _ => None,
         };
         if let Some(ft_glyph) = face.and_then(|f| f.rasterize_glyph_id(key.glyph_id as u32)) {
-            if let Some(info) = self.pack_glyph(&ft_glyph, &format!("GID:{}", key.glyph_id)) {
+            if let Some(info) = self.pack_glyph(&ft_glyph, format_args!("GID:{}", key.glyph_id)) {
                 self.glyph_id_map.insert(key, info);
             }
         }
@@ -1652,6 +1680,7 @@ impl LcdGlyphAtlas {
         // Clear atlas
         self.ascii.fill(None);
         self.glyphs.clear();
+        self.tofu_aliases = Default::default();
         self.fallback_sources.clear();
         self.fitted_icons.clear();
         self.cell_masks.clear();
@@ -1809,6 +1838,69 @@ mod tests {
         assert_eq!((capital.bearing_y, acute.bearing_y, acute.height), (13., 15., 2));
         place_accent(&mut lcd.0, &mut lcd.1, '\u{301}', (10., 15., 20.), LcdMode::LcdVertical);
         assert_eq!(lcd.1.height, 4);
+    }
+
+    #[test]
+    fn tofu_aliases_are_specific_to_scalar_and_style() {
+        use FontStyle::*;
+        let mut aliases = TofuAliases::default();
+        for ch in ['\u{ffbf}', '\u{ffc0}', '\u{10ffff}'] {
+            aliases.insert(ch, Regular);
+            aliases.insert(ch, BoldItalic);
+            assert!(aliases.contains(ch, Regular));
+            assert!(aliases.contains(ch, BoldItalic));
+            assert!(!aliases.contains(ch, Bold));
+            assert!(!aliases.contains(ch, Italic));
+        }
+        for ch in ['\u{ffbe}', '\u{ffc1}', '\u{ffff}'] {
+            assert!(!aliases.contains(ch, Regular));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+    fn missing_characters_share_one_glyph_across_styles() {
+        crate::gpu_bench::with_gl(|gl| {
+            use FontStyle::*;
+            let mut atlas = crate::gpu_bench::test_atlas(gl, 16);
+            atlas.ensure_glyph('□');
+            let tofu = atlas.get_glyph('□').unwrap().atlas;
+            let count = atlas.glyphs.len();
+
+            // Exclude private-use characters provided by any installed font.
+            let missing = ('\u{f0000}'..='\u{10fffd}')
+                .filter(|&ch| crate::font::fontconfig::find_font_for_char(ch).is_none())
+                .collect::<Vec<_>>();
+            assert!(missing.len() > 4096);
+            #[cfg(target_env = "gnu")]
+            let heap = || {
+                // SAFETY: mallinfo2 only reads allocator statistics.
+                let info = unsafe { libc::mallinfo2() };
+                info.uordblks + info.hblkhd
+            };
+            #[cfg(target_env = "gnu")]
+            let before = heap();
+            #[cfg(target_env = "gnu")]
+            let start = std::time::Instant::now();
+            for &ch in &missing {
+                assert!(atlas.fitted_icon(ch).is_none());
+                for style in [Regular, Bold, Italic, BoldItalic] {
+                    atlas.ensure_glyph_styled(ch, style, 0.);
+                    assert_eq!(atlas.get_glyph_styled(ch, 0., style).unwrap().atlas, tofu);
+                }
+            }
+            #[cfg(target_env = "gnu")]
+            eprintln!("{} missing scalars in {:?}, heap delta {} bytes",
+                missing.len(), start.elapsed(), heap() as isize - before as isize);
+            assert_eq!(atlas.glyphs.len(), count);
+            assert!(atlas.fitted_icons.is_empty());
+            for style in [Bold, Italic, BoldItalic] {
+                assert!(atlas.styled_maps(style).0.is_empty());
+            }
+            atlas.resize(20.);
+            assert!(atlas.get_glyph(missing[0]).is_none());
+            atlas.destroy(gl);
+        });
     }
 
     #[test]
