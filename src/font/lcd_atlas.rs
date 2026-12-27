@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Result};
 use glow::HasContext;
 use log::{debug, info, warn};
+use smol_str::SmolStr;
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, NerdSymbol, SubpixelPhase};
@@ -101,11 +102,81 @@ fn next_style_generation() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// A font can have an anchor for the lowercase letter but no anchor for
+// the capital. Keep deliberate negative bearings and valid GPOS offsets
+// intact, but don't let the accent move to a different letter or row.
+fn place_accent(
+    letter: &mut GlyphInfo, mark: &mut GlyphInfo, ch: char,
+    (cell, ascent, height): (f32, f32, f32), mode: LcdMode,
+) {
+    let center = mark.bearing_x + mark.width as f32 * 0.5;
+    if mark.width == 0 || mark.width as f32 > cell || mark.height as f32 > height {
+        return;
+    }
+    let misplaced = !(0.0..cell).contains(&center);
+    let h = mark.height as f32;
+    match unicode_normalization::char::canonical_combining_class(ch) {
+        230 => {
+            if misplaced { mark.bearing_y = letter.bearing_y + h + 1.; }
+            if mark.bearing_y > ascent {
+                mark.bearing_y = ascent;
+                // On a capital with a second accent, lowering the whole
+                // stack can put the letter on the descender line. Limit
+                // the movement to one pixel at 16 px, then fit just the
+                // accent in the headroom, keeping at least two rows.
+                if letter.bearing_y + h > ascent {
+                    let spare = height - ascent + letter.bearing_y - letter.height as f32;
+                    let limit = (height / 20.).round().max(1.);
+                    letter.bearing_y -= spare.clamp(0., limit).min(letter.bearing_y + h - ascent);
+                    // Keep filtered LCD samples on their original rows.
+                    if mode == LcdMode::Grayscale {
+                        mark.height = mark.height.min((ascent - letter.bearing_y).max(2.) as u32);
+                    }
+                }
+            }
+        }
+        220 => {
+            if misplaced { mark.bearing_y = letter.bearing_y - letter.height as f32 - 1.; }
+            mark.bearing_y = mark.bearing_y.max(ascent - height + h);
+        }
+        _ => return,
+    }
+    if misplaced {
+        mark.bearing_x = ((cell - mark.width as f32) * 0.5).round();
+    }
+}
+
 struct StyledFace {
     font: FtFont,
     data: Option<super::fontconfig::FontData>,
     // Printable ASCII is LTR, with either Latin or unset script.
     plans: [std::cell::OnceCell<rustybuzz::ShapePlan>; 2],
+}
+
+// A precomposed letter can have accents above the face's ascender. Fit
+// only the detached top component, keeping the body and baseline intact.
+// Average coverage vertically over each destination row in source units.
+fn fit_high_mark(glyph: &FtGlyph, excess: usize) -> Option<Vec<u8>> {
+    let w = glyph.width as usize;
+    let h = glyph.height as usize;
+    let top = glyph.bitmap.chunks_exact(w).take(h / 2).position(|row| row.iter().all(|&p| p == 0))?;
+    let rows = top.checked_sub(excess)?;
+    if rows < 2 || rows * 2 < top { return None; }
+    let mut result = Vec::with_capacity((h - excess) * w);
+    for y in 0..rows {
+        let start = y * top;
+        let end = start + top;
+        for x in 0..w {
+            let mut sum = 0;
+            for src in start / rows..end.div_ceil(rows) {
+                let overlap = end.min((src + 1) * rows) - start.max(src * rows);
+                sum += usize::from(glyph.bitmap[src * w + x]) * overlap;
+            }
+            result.push(((sum + top / 2) / top) as u8);
+        }
+    }
+    result.extend_from_slice(&glyph.bitmap[top * w..]);
+    Some(result)
 }
 
 fn is_wide_cjk(ch: char) -> bool {
@@ -309,7 +380,7 @@ pub struct LcdGlyphAtlas {
     /// None marks a symbol that already fits its cell.
     fitted_icons: HashMap<char, Option<GlyphInfo>>,
     cell_masks: HashMap<(Shape, u32, u32), GlyphInfo>,
-    clusters: HashMap<String, Option<Vec<GlyphInfo>>>,
+    clusters: HashMap<(SmolStr, FontStyle), Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     glyph_id_map: HashMap<GlyphKey, GlyphInfo>,
@@ -365,6 +436,24 @@ pub struct LcdGlyphAtlas {
     subpixel_positioning: bool,
 }
 
+// Some faces reserve an unusually large descent, yet put even the
+// ASCII pipe above the row. Center that stroke in the existing leading
+// only if it overflows. Keep one shared baseline across styles and scripts.
+fn row_ascent(font: &FtFont, height: f32, ascent: f32, descender: f32) -> f32 {
+    let em = font.size() as f32;
+    if ascent >= 0.75 * em || height <= 1.0 + em.max(ascent - descender) {
+        return ascent;
+    }
+    let Some(bar) = font.rasterize('|') else { return ascent };
+    let top = bar.bearing_y as f32;
+    let span = bar.height as f32;
+    if top <= ascent || top >= span || span > height {
+        return ascent;
+    }
+    let centered = top + ((height - span) / 2.0).round();
+    centered.min(height - (em / 4.0).ceil()).max(ascent)
+}
+
 #[allow(dead_code)]
 impl LcdGlyphAtlas {
     /// Compute the same cell geometry before EGL setup and when rendering.
@@ -374,7 +463,7 @@ impl LcdGlyphAtlas {
         let height = line_height.max(ascent - descender).ceil() + 1.0;
         let width = font.rasterize('M').map(|g| g.advance.round())
             .unwrap_or((size * 0.6).round());
-        (width, height, ascent)
+        (width, height, row_ascent(font, height, ascent, descender))
     }
 
     pub fn new(
@@ -756,12 +845,24 @@ impl LcdGlyphAtlas {
 
     fn pack_glyph(&mut self, glyph: &FtGlyph, label: &str) -> Option<GlyphInfo> {
         let bw = glyph.width;
-        let bh = glyph.height;
+        let mut bh = glyph.height;
 
         if bw == 0 || bh == 0 || bw > self.atlas_width || bh > self.atlas_height {
             return Some(GlyphInfo { advance: glyph.advance, ..Default::default() });
         }
 
+        let mut bearing_y = glyph.bearing_y as f32;
+        let fitted = if self.lcd_mode == LcdMode::Grayscale && glyph.advance == self.cell_width
+            && bearing_y > self.ascent
+        {
+            fit_high_mark(glyph, (bearing_y - self.ascent) as usize)
+        } else {
+            None
+        };
+        if fitted.is_some() {
+            bh -= (bearing_y - self.ascent) as u32;
+            bearing_y = self.ascent;
+        }
         let pad = 4u32;
 
         if self.cursor_x + bw + pad > self.atlas_width {
@@ -779,7 +880,7 @@ impl LcdGlyphAtlas {
         let x0 = self.cursor_x;
         let y0 = self.cursor_y;
         AtlasFormat::new(self.lcd_mode).write(
-            &mut self.atlas_data, self.atlas_width, [x0, y0, bw, bh], &glyph.bitmap,
+            &mut self.atlas_data, self.atlas_width, [x0, y0, bw, bh], fitted.as_deref().unwrap_or(&glyph.bitmap),
         );
 
         self.cursor_x += bw + pad;
@@ -793,7 +894,7 @@ impl LcdGlyphAtlas {
             width: bw,
             height: bh,
             bearing_x: glyph.bearing_x as f32,
-            bearing_y: glyph.bearing_y as f32,
+            bearing_y,
             advance: glyph.advance,
         })
     }
@@ -1274,25 +1375,34 @@ impl LcdGlyphAtlas {
         None
     }
 
-    pub fn cluster(&self, text: &str) -> Option<&[GlyphInfo]> {
-        self.clusters.get(text)?.as_deref()
+    pub fn cluster(&self, text: &SmolStr, style: FontStyle) -> Option<&[GlyphInfo]> {
+        self.clusters.get(&(text.clone(), style))?.as_deref()
     }
 
     // Keep rare multi-scalar cells out of the ASCII and ligature paths.
     // Bound both successful layouts and misses. Glyph masks stay in the atlas.
-    pub fn resolve_cluster(&mut self, text: &str, font: &super::fontconfig::FontData) -> Option<&[GlyphInfo]> {
-        if !self.clusters.contains_key(text) {
+    pub fn resolve_cluster(
+        &mut self, text: &SmolStr, style: FontStyle, font: &super::fontconfig::FontData,
+    ) -> Option<&[GlyphInfo]> {
+        let key = (text.clone(), style);
+        if !self.clusters.contains_key(&key) {
             if self.clusters.len() >= 512 { self.clusters.clear(); }
-            let glyphs = self.shape_cluster(text, font);
-            self.clusters.insert(text.to_owned(), glyphs);
+            let glyphs = self.shape_cluster(text, style, font);
+            self.clusters.insert(key, glyphs);
         }
-        self.cluster(text)
+        self.cluster(text, style)
     }
 
-    fn shape_cluster(&mut self, text: &str, font: &super::fontconfig::FontData) -> Option<Vec<GlyphInfo>> {
+    fn shape_cluster(
+        &mut self, text: &str, style: FontStyle, font: &super::fontconfig::FontData,
+    ) -> Option<Vec<GlyphInfo>> {
         let mut chars = text.chars();
         let base = chars.next()?;
         let second = chars.next()?;
+        let single = unicode_width::UnicodeWidthChar::width(base) == Some(1);
+        if style != FontStyle::Regular && (!single || is_selector(second)) {
+            return None;
+        }
         if is_selector(second) && chars.next().is_none() {
             if let Some(id) = self.font_main.variant_id(base, second) {
                 let key = GlyphKey { font_idx: 0, glyph_id: id.try_into().ok()? };
@@ -1310,26 +1420,54 @@ impl LcdGlyphAtlas {
         if !text.chars().skip(1).all(unicode_normalization::char::is_combining_mark) {
             return None;
         }
-        let face = self.font_main.shaping_face(font)?;
+        // Use the same sibling for both the positioning tables and glyph IDs.
+        // For synthetic styles we can reuse positions only for an unchanged
+        // one-to-one sequence, drawing the existing styled character masks.
+        let em = self.font_size as f32;
+        let (face, synthetic) = match self.style_face(style) {
+            Some(s) => (s.font.exact_shaping_face(s.data.as_ref()?)?, false),
+            None => (self.font_main.shaping_face(font)?, style != FontStyle::Regular),
+        };
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let ltr = buffer.direction() == rustybuzz::Direction::LeftToRight;
+        if !ltr && style != FontStyle::Regular { return None; }
         let run = rustybuzz::shape(&face, &[], buffer);
         if run.is_empty() || run.glyph_infos().iter().any(|g| g.glyph_id == 0) {
             return None;
         }
         if face.units_per_em() == 0 { return None; }
-        let scale = self.font_size as f32 / face.units_per_em() as f32;
+        if synthetic && !text.chars().map(|ch| face.glyph_index(ch).map(|id| u32::from(id.0)))
+            .eq(run.glyph_infos().iter().map(|g| Some(g.glyph_id)))
+        {
+            return None;
+        }
+        let scale = em / face.units_per_em() as f32;
         let mut x = 0.;
         let mut y = 0.;
         let mut result = Vec::with_capacity(run.len());
+        let mut chars = text.chars();
         for (g, pos) in run.glyph_infos().iter().zip(run.glyph_positions()) {
-            let key = GlyphKey { font_idx: 0, glyph_id: g.glyph_id.try_into().ok()? };
-            let mut glyph = self.resolve_glyph_id(key)?;
+            let mut glyph = if synthetic {
+                let ch = chars.next()?;
+                self.ensure_glyph_styled(ch, style, 0.);
+                *self.get_glyph_styled(ch, 0., style)?
+            } else {
+                let key = GlyphKey::shaped(style, g.glyph_id.try_into().ok()?);
+                self.resolve_glyph_id(key)?
+            };
             glyph.bearing_x += x + pos.x_offset as f32 * scale;
             glyph.bearing_y += y + pos.y_offset as f32 * scale;
             result.push(glyph);
             x += pos.x_advance as f32 * scale;
             y += pos.y_advance as f32 * scale;
+        }
+        if ltr && single && text.chars().count() == 2 {
+            if let [letter, mark] = result.as_mut_slice() {
+                let cell = (self.cell_width, self.ascent, self.cell_height);
+                place_accent(letter, mark, second, cell, self.lcd_mode);
+            }
         }
         Some(result)
     }
@@ -1602,6 +1740,114 @@ impl AtlasFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_a_detached_top_mark_preserves_the_gap_and_body() {
+        let mut glyph = FtGlyph {
+            width: 2, height: 9, bearing_x: 0, bearing_y: 9, advance: 4., curve_tone: false,
+            bitmap: vec![0, 240, 120, 120, 240, 0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255],
+        };
+        let fit = fit_high_mark(&glyph, 1).unwrap();
+        assert_eq!(&fit[..4], &[40, 200, 200, 40]);
+        assert_eq!(&fit[4..], &glyph.bitmap[6..]);
+        assert!(fit_high_mark(&glyph, 2).is_none());
+        glyph.bitmap[6] = 1;
+        assert!(fit_high_mark(&glyph, 1).is_none());
+    }
+
+    #[test]
+    fn detached_marks_stay_with_the_base_and_respect_existing_anchors() {
+        let accent = |x, y, ch| {
+            let mut letter = GlyphInfo { width: 9, height: 12, bearing_y: 12., ..Default::default() };
+            let mut mark = GlyphInfo { width: 4, height: 3, bearing_x: x, bearing_y: y, ..Default::default() };
+            place_accent(&mut letter, &mut mark, ch, (10., 15., 20.), LcdMode::Grayscale);
+            (mark.bearing_x, mark.bearing_y)
+        };
+        assert_eq!(accent(13., 12., '\u{301}'), (3., 15.));
+        assert_eq!(accent(12., -1., '\u{323}'), (3., -1.));
+        assert_eq!(accent(4.5, 14.5, '\u{301}'), (4.5, 14.5));
+        assert_eq!(accent(4.5, 16., '\u{301}'), (4.5, 15.));
+        assert_eq!(accent(12., 8., '\u{338}'), (12., 8.));
+        let mut capital = GlyphInfo { height: 14, bearing_y: 14., ..Default::default() };
+        let mut acute = GlyphInfo { width: 4, height: 4, bearing_x: 3., bearing_y: 18., ..Default::default() };
+        let mut lcd = (capital, acute);
+        place_accent(&mut capital, &mut acute, '\u{301}', (10., 15., 20.), LcdMode::Grayscale);
+        assert_eq!((capital.bearing_y, acute.bearing_y, acute.height), (13., 15., 2));
+        place_accent(&mut lcd.0, &mut lcd.1, '\u{301}', (10., 15., 20.), LcdMode::LcdVertical);
+        assert_eq!(lcd.1.height, 4);
+    }
+
+    #[test]
+    #[ignore = "requires Mesa surfaceless EGL and DejaVu Sans Mono"]
+    fn accented_clusters_follow_style_and_stay_in_one_column() {
+        crate::gpu_bench::with_gl(|gl| {
+            use crate::font::freetype::FaceSource;
+            use FontStyle::*;
+            let face = crate::font::fontconfig::FontFinder::new().unwrap()
+                .find_font("DejaVu Sans Mono").unwrap();
+            let data = face.load().unwrap();
+            let font = FtFont::load(FaceSource::File(face), 16, LcdMode::Grayscale,
+                LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let mut atlas = LcdGlyphAtlas::new(gl, font, 16, None, None, LcdMode::Grayscale,
+                LcdFilterMode::Default, None, true, HintingMode::Light).unwrap();
+            for ch in ['ΐ', 'ΰ'] {
+                for style in [Regular, Bold, Italic, BoldItalic] {
+                    atlas.ensure_glyph_styled(ch, style, 0.);
+                    let glyph = atlas.get_glyph_styled(ch, 0., style).unwrap();
+                    assert!(glyph.bearing_y <= atlas.ascent, "{ch} {style:?} {glyph:?}");
+                }
+            }
+            for text in ["я\u{301}", "О\u{301}", "x\u{301}", "x\u{323}"] {
+                let text = SmolStr::new(text);
+                let mut masks = Vec::new();
+                for style in [Regular, Bold, Italic, BoldItalic] {
+                    let glyphs = atlas.resolve_cluster(&text, style, &data).unwrap();
+                    assert_eq!(glyphs.len(), 2);
+                    let mark = glyphs[1];
+                    masks.push(glyphs[0].atlas);
+                    assert!(mark.width > 0 && mark.height > 0);
+                    assert!((0.0..atlas.cell_width).contains(&(mark.bearing_x + mark.width as f32 * 0.5)),
+                        "{text} {style:?} {mark:?}");
+                    assert!(mark.bearing_y <= atlas.ascent);
+                    assert!(mark.height as f32 - mark.bearing_y <= atlas.cell_height - atlas.ascent);
+                }
+                for (i, style) in [Regular, Bold, Italic, BoldItalic].into_iter().enumerate() {
+                    assert_eq!(atlas.cluster(&text, style).unwrap()[0].atlas, masks[i]);
+                    assert!(!masks[..i].contains(&masks[i]));
+                }
+            }
+            atlas.resize(20.);
+            assert!(atlas.cluster(&SmolStr::new("я\u{301}"), Bold).is_none());
+            atlas.destroy(gl);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires Nimbus Mono PS regular, bold, italic and bold italic"]
+    fn low_ascent_face_keeps_accents_and_descenders_in_the_same_row() {
+        use crate::font::freetype::FaceSource;
+        let finder = crate::font::fontconfig::FontFinder::new().unwrap();
+        let regular = finder.find_font("Nimbus Mono PS").unwrap();
+        for size in [12, 13, 14, 16, 18, 20, 24, 32] {
+            let font = FtFont::load(FaceSource::File(regular.clone()), size,
+                LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let (width, height, baseline) = LcdGlyphAtlas::metrics(&font, size as f32);
+            let (ascent, descender, line_height) = font.line_metrics();
+            assert_eq!(height, line_height.max(ascent - descender).ceil() + 1.);
+            assert_eq!(width, font.rasterize('M').unwrap().advance.round());
+            let check = |face: &FtFont| {
+                for ch in "|ÅÉĢŐÇЙЇΰgjpy".chars() {
+                    let glyph = face.rasterize(ch).unwrap();
+                    let y = baseline - glyph.bearing_y as f32;
+                    assert!(y >= 0. && y + glyph.height as f32 <= height, "{ch} {size}px");
+                }
+            };
+            check(&font);
+            for (bold, italic) in [(true, false), (false, true), (true, true)] {
+                check(&font.sibling_face(bold, italic, LcdFilterMode::Default, None).unwrap());
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires Mesa surfaceless EGL and Noto Sans Mono CJK JP regular and bold"]
