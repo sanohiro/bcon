@@ -240,7 +240,9 @@ class Guest:
         self.keys("ctrl+x 1 alt+shift+comma" if emacs else "shift+semicolon o n l y ret g g")
         self.expect(name+"-top", lambda im: self.font.find(im, "日本語", range(3))
                     and not self.font.find(im, "target"))
-        edit = "a b c" if emacs else "i a b c esc"
+        # Park Vim's block cursor on the space before the Japanese text.
+        # Reverse video changes the thin strokes of the final inserted c.
+        edit = "a b c" if emacs else "i a b c esc w h"
         self.keys(edit)
         self.words(name+"-edit", "abcoriginal", "日本語")
         self.keys("ctrl+slash" if emacs else "u")
@@ -250,8 +252,9 @@ class Guest:
             self.key("i")
         self.keys("a b c")
         self.words(name+"-reedit", "abc", "riginal")
-        x, y = self.font.find(self.frame(name+"-insert"), "riginal", range(3))
-        self.compose(name, (x-1, y))
+        # LazyVim can insert completion preview text after the caret.
+        x, y = self.font.find(self.frame(name+"-insert"), "abc", range(3))
+        self.compose(name, (x+3, y))
         if not emacs:
             self.key("esc")
         self.words(name+"-committed", "abc", "riginal", "日本語")
@@ -1038,7 +1041,16 @@ class Guest:
                         .point(lambda v: 255 if v > 20 else 0).histogram()[255] > 2500)
             self.keys("esc esc ctrl+spc")
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
-            self.keys("ctrl+equal " * 28 + "ctrl+shift+f")
+            # Reflowing a full history in a debug build can take longer than
+            # the guest keyboard queue can buffer a burst of zoom shortcuts.
+            def zoom_count():
+                return int(self.shell("grep -c 'LCD font resize complete' bcon.log || true"))
+
+            start = zoom_count()
+            for step in range(1, 29):
+                self.key("ctrl", "equal")
+                wait_for(f"font resize {step}", lambda: zoom_count() >= start + step, 15)
+            self.keys("ctrl+shift+f")
             self.shell(f"timeout 20 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
                        f"-gt {before}; do sleep .1; done'")
             self.expect("large-search", lambda im: im.getpixel((900, 700))[2] > 40)

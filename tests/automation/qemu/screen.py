@@ -7,7 +7,8 @@ def mask(data):
     # Ignore underline and cell margins. Normalize contrast for reverse video,
     # dark themes and syntax colors. Cache repeated glyphs and blank cells.
     bg = data[0]
-    contrast = [abs(value - bg) for value in data[20:180]]
+    # The crest of LazyVim's spelling undercurl reaches row 17 of 20.
+    contrast = [abs(value - bg) for value in data[20:170]]
     peak = max(contrast)
     if peak < 22:
         return 0
