@@ -7,15 +7,21 @@ use glow::HasContext;
 use khronos_egl as egl;
 use std::time::Instant;
 
+// The benchmark terminates the shared display after its worker exits.
+// Keep other tests alive in parallel, but never during termination.
+static DISPLAY_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn bench_egl() -> &'static BenchEgl {
+    static EGL: std::sync::OnceLock<BenchEgl> = std::sync::OnceLock::new();
+    // SAFETY: keep the system library loaded through driver thread teardown.
+    EGL.get_or_init(|| unsafe { BenchEgl::load_required().unwrap() })
+}
+
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and a monospace font"]
 fn bench_gpu_text() -> anyhow::Result<()> {
-    // SAFETY: use the system EGL library and the default native display
-    // required by EGL_MESA_platform_surfaceless. Lists are terminated.
-    // Keep the library loaded through thread-local driver teardown.
-    static EGL: std::sync::OnceLock<egl::DynamicInstance<egl::EGL1_5>> = std::sync::OnceLock::new();
-    let egl = EGL
-        .get_or_init(|| unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required().unwrap() });
+    let _exclusive = DISPLAY_USE.write().unwrap_or_else(|e| e.into_inner());
+    let egl = bench_egl();
     // Let thread-local driver destructors run while the display is alive.
     // Some WSL drivers unload their callbacks during eglTerminate.
     let result = std::thread::spawn(move || render_text(egl)).join();
@@ -34,9 +40,27 @@ fn surfaceless(egl: &BenchEgl) -> anyhow::Result<egl::Display> {
     })
 }
 
-fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
-    const W: u32 = 1024;
-    const H: u32 = 768;
+struct BenchContext<'a> {
+    egl: &'a BenchEgl,
+    display: egl::Display,
+    ctx: egl::Context,
+    surface: Option<egl::Surface>,
+}
+
+impl Drop for BenchContext<'_> {
+    fn drop(&mut self) {
+        // Also run when a graphics assertion unwinds or setup fails.
+        let unbind = self.egl.make_current(self.display, None, None, None);
+        let surface = self.surface.map_or(Ok(()), |s| self.egl.destroy_surface(self.display, s));
+        let context = self.egl.destroy_context(self.display, self.ctx);
+        let release = self.egl.release_thread();
+        if !std::thread::panicking() {
+            unbind.and(surface).and(context).and(release).expect("EGL test cleanup");
+        }
+    }
+}
+
+fn bench_context(egl: &BenchEgl, width: i32, height: i32) -> anyhow::Result<BenchContext<'_>> {
     let display = surfaceless(egl)?;
     egl.initialize(display)?;
     egl.bind_api(egl::OPENGL_ES_API)?;
@@ -64,12 +88,21 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         None,
         &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
     )?;
+    let mut current = BenchContext { egl, display, ctx, surface: None };
     let surface = egl.create_pbuffer_surface(
         display,
         config,
-        &[egl::WIDTH, W as i32, egl::HEIGHT, H as i32, egl::NONE],
+        &[egl::WIDTH, width, egl::HEIGHT, height, egl::NONE],
     )?;
+    current.surface = Some(surface);
     egl.make_current(display, Some(surface), Some(surface), Some(ctx))?;
+    Ok(current)
+}
+
+fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
+    const W: u32 = 1024;
+    const H: u32 = 768;
+    let _current = bench_context(egl, W as i32, H as i32)?;
     // SAFETY: the GLES3 context stays current on this thread for all GL
     // calls. Readback storage covers the complete RGBA8 surface.
     unsafe {
@@ -661,10 +694,6 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         tr.destroy(&gl);
         atlas.destroy(&gl);
     }
-    egl.make_current(display, None, None, None)?;
-    egl.destroy_surface(display, surface)?;
-    egl.destroy_context(display, ctx)?;
-    egl.release_thread()?;
     Ok(())
 }
 
@@ -1350,18 +1379,10 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
 
 #[cfg(test)]
 pub(crate) fn with_gl(f: impl FnOnce(&glow::Context) + Send + 'static) {
-    static EGL: std::sync::OnceLock<egl::DynamicInstance<egl::EGL1_5>> = std::sync::OnceLock::new();
-    let egl = EGL.get_or_init(|| unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required().unwrap() });
+    let _shared = DISPLAY_USE.read().unwrap_or_else(|e| e.into_inner());
+    let egl = bench_egl();
     std::thread::spawn(move || {
-        let display = surfaceless(egl).unwrap();
-        egl.initialize(display).unwrap();
-        egl.bind_api(egl::OPENGL_ES_API).unwrap();
-        let config = egl.choose_first_config(display, &[egl::SURFACE_TYPE, egl::PBUFFER_BIT,
-            egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::RED_SIZE, 8, egl::GREEN_SIZE, 8,
-            egl::BLUE_SIZE, 8, egl::NONE]).unwrap().unwrap();
-        let ctx = egl.create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE]).unwrap();
-        let surface = egl.create_pbuffer_surface(display, config, &[egl::WIDTH, 256, egl::HEIGHT, 256, egl::NONE]).unwrap();
-        egl.make_current(display, Some(surface), Some(surface), Some(ctx)).unwrap();
+        let _current = bench_context(egl, 256, 256).unwrap();
         // SAFETY: the context stays current on this thread for the closure.
         let gl = unsafe { glow::Context::from_loader_function(|n| egl.get_proc_address(n).map_or(std::ptr::null(), |f| f as *const _)) };
         unsafe { gl.viewport(0, 0, 256, 256); }
