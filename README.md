@@ -12,6 +12,7 @@ GPU-accelerated terminal emulator for Linux console (TTY) — no X11/Wayland req
 - **Sixel & Kitty graphics** — display images directly in your terminal
 - **Built-in panes & tabs** — no tmux needed, no graphics passthrough issues
 - **Japanese input** — use Fcitx5 on the Linux console
+  - Experimental input for [Simplified Chinese (Pinyin)](docs/chinese.md#pinyin), [Traditional Chinese (Zhuyin)](docs/chinese.md#zhuyin) and [Korean (Hangul)](docs/korean.md)
 
 ![bcon — Claude Code, yazi with image preview, and vim running in split panes on Linux TTY](demo/screenshot-split-panes.png)
 
@@ -99,6 +100,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Keyboard** settings let you change the layout and remap keys such as Caps Lock.
 - **Kitty Keyboard Protocol**: Progressive enhancement for Neovim, Helix, and other modern TUI apps
 - **[Japanese input](docs/configuration.md#japanese-input)** with Fcitx5.
+  - Experimental Fcitx5 support covers both [Pinyin](docs/chinese.md#pinyin) and [Zhuyin (Chewing)](docs/chinese.md#zhuyin) for Chinese, plus [Hangul](docs/korean.md) for Korean.
 - **Key Repeat**: Configurable key repeat delay/rate
 
 ### Split Panes & Tabs

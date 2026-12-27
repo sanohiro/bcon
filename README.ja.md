@@ -12,6 +12,7 @@ Linux コンソール (TTY) 用 GPU アクセラレーション対応ターミ�
 - **Sixel & Kitty グラフィックス** — ターミナル上で直接画像を表示
 - **内蔵ペイン分割 & タブ** — tmux 不要、グラフィックスパススルー問題なし
 - **日本語入力** — Linux コンソールで Fcitx5 を利用可能
+  - 中国語の[拼音（簡体字）](docs/chinese.md#pinyin)・[注音（繁体字）](docs/chinese.md#zhuyin)と[韓国語のハングル入力](docs/korean.md)にも試験対応
 
 ![bcon — Linux TTY 上で Claude Code、yazi（画像プレビュー付き）、vim を分割ペインで表示](demo/screenshot-split-panes.png)
 
@@ -97,6 +98,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **キーボード**の配列や Caps Lock などのキーの動作を変更できます。
 - **Kitty キーボードプロトコル**: モダンエディタ向けプログレッシブキーボードプロトコル (CSI u)
 - **[日本語入力](docs/configuration.ja.md#日本語入力)** に Fcitx5 を使えます。
+  - 中国語は[拼音（Pinyin）](docs/chinese.md#pinyin)と[注音（Zhuyin）](docs/chinese.md#zhuyin)の両方に、韓国語は[ハングル入力](docs/korean.md)に試験対応しています（ガイドは英語）。
 - **キーリピート**: 設定可能な遅延/レート
 
 ### 画面分割 & タブ
