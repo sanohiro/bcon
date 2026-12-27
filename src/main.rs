@@ -6829,7 +6829,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         text_renderer.push_glyph_with_info(&info, x, baseline, default_fg, plain_bg, plain_mix);
                         first_col += sg.cell_span as usize;
                     }
-                    if first_col >= glyph_cols { continue; }
+                    // A fully shaped ASCII row skips both loops below but
+                    // still needs overhang tracking (e.g. the Consolas pipe).
                 }
             }
 
