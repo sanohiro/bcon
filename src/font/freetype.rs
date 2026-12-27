@@ -515,9 +515,12 @@ impl FtFont {
         Ok(())
     }
 
-    pub(super) fn small_grayscale(&self) -> bool {
+    fn light_grayscale(&self) -> bool {
         self.lcd_mode == LcdMode::Grayscale && self.hinting_mode == HintingMode::Light
-            && (14..=18).contains(&self.size_px)
+    }
+
+    pub(super) fn small_grayscale(&self) -> bool {
+        self.light_grayscale() && (14..=18).contains(&self.size_px)
     }
 
     pub(super) fn heavy_grayscale(&self) -> bool {
@@ -764,8 +767,9 @@ impl FtFont {
         // Up to 3/4 em includes monospaced letters and
         // digits while keeping full-em Han on their existing path.
         let narrow = (1..=i64::from(self.size_px) * 48).contains(&metrics.horiAdvance);
-        let curve_tone = narrow && self.small_grayscale();
-        if curve_tone {
+        // Keep 4× sampling and diagonal adjustments at 14–18 px. Native
+        // masks can use the same dark-on-light contrast curve on their own.
+        if narrow && self.small_grayscale() {
             if let Some(data) = super::curves::rasterize(glyph, None) {
                 return Some(data);
             }
@@ -774,7 +778,7 @@ impl FtFont {
         glyph.render_glyph(mode).ok()?;
         let (width, height, data) = unpack_bitmap(&glyph.bitmap(), self.lcd_mode)?;
         Some(FtGlyph {
-            curve_tone,
+            curve_tone: narrow && self.light_grayscale() && (12..=32).contains(&self.size_px),
             bitmap: data,
             width,
             height,
@@ -992,11 +996,15 @@ mod bitmap_tests {
 fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
     let finder = super::fontconfig::FontFinder::new().unwrap();
     for (size, mode, hinting, expected) in [
-        (13, LcdMode::Grayscale, HintingMode::Light, false),
+        (11, LcdMode::Grayscale, HintingMode::Light, false),
+        (12, LcdMode::Grayscale, HintingMode::Light, true),
+        (13, LcdMode::Grayscale, HintingMode::Light, true),
         (14, LcdMode::Grayscale, HintingMode::Light, true),
         (16, LcdMode::Grayscale, HintingMode::Light, true),
         (18, LcdMode::Grayscale, HintingMode::Light, true),
-        (19, LcdMode::Grayscale, HintingMode::Light, false),
+        (19, LcdMode::Grayscale, HintingMode::Light, true),
+        (32, LcdMode::Grayscale, HintingMode::Light, true),
+        (33, LcdMode::Grayscale, HintingMode::Light, false),
         (16, LcdMode::Grayscale, HintingMode::Normal, false),
         (16, LcdMode::LcdHorizontal, HintingMode::Light, false),
     ] {
@@ -1004,7 +1012,7 @@ fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
             FaceSource::File(finder.find_font("DejaVu Sans Mono").unwrap()),
             size, mode, LcdFilterMode::Default, None, hinting,
         ).unwrap();
-        for ch in ['4', '8', 'r', 'L', '=', 'é', 'Ω'] {
+        for ch in ['4', '8', 'r', 'L', '=', 'é', 'Ω', 'Ж', 'ї'] {
             let id = font.get_glyph_index(ch).unwrap();
             let shaped = font.rasterize_glyph_id(id).unwrap();
             let regular = font.rasterize(ch).unwrap();
@@ -1021,7 +1029,7 @@ fn small_gray_text_uses_the_same_tone_for_characters_and_glyph_ids() {
                 assert_eq!((regular.bearing_x, regular.bearing_y),
                     (slot.bitmap_left(), slot.bitmap_top()));
                 assert_eq!(regular.advance, (slot.metrics().horiAdvance >> 6) as f32);
-                if !expected || matches!(ch, 'L' | '=') {
+                if !expected || !(14..=18).contains(&size) || matches!(ch, 'L' | '=') {
                     assert_eq!(regular.bitmap, native.buffer());
                 } else if ch == '8' {
                     assert_ne!(regular.bitmap, native.buffer());
