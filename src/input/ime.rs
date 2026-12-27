@@ -1086,15 +1086,22 @@ mod launcher_tests {
         std::fs::create_dir_all(dir.join(".config/fcitx5"))?;
         std::fs::write(dir.join(".config/fcitx5/profile"), "")?;
         let _socket = UnixListener::bind(dir.join("bus"))?;
+        // A package build may supply sh and coreutils only on PATH.
+        let path = std::env::var_os("PATH").unwrap();
+        let sh = std::env::split_paths(&path).map(|dir| dir.join("sh"))
+            .find(|p| p.is_absolute() && p.is_file()
+                && nix::unistd::access(p, nix::unistd::AccessFlags::X_OK).is_ok())
+            .expect("sh on PATH");
+        let stub = format!("#!{}\ntrap '' TERM\necho $$ > \"$0.pid\"\nexec sleep 5\n", sh.display());
         for name in ["fcitx5", "dbus-daemon"] {
             let script = dir.join(name);
-            std::fs::write(&script, "#!/bin/sh\ntrap '' TERM\necho $$ > \"$0.pid\"\nexec sleep 5\n")?;
+            std::fs::write(&script, &stub)?;
             std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700))?;
         }
-        let mut child = Command::new("/bin/sh")
+        let mut child = Command::new(sh)
             .args(["-c", include_str!("start-user-ime.sh"), "test"])
             .arg(dir).arg(nix::unistd::Uid::effective().to_string())
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("PATH", std::env::join_paths(std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path)))?)
             .env("HOME", dir)
             .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", dir.display()))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -1336,7 +1343,7 @@ mod launcher_tests {
     fn physical_key_does_not_authorize_a_later_ime_commit() -> Result<()> {
         let (event_tx, client) = test_client()?;
         let mut state = PaneIme { client: Some(client), ..Default::default() };
-        let mut term = crate::terminal::Terminal::new(10, 3)?;
+        let mut term = crate::terminal::Terminal::for_test(10, 3);
         // A root session without a logged-in owner cannot accept generated text.
         event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
             alternate: None,

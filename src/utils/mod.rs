@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn service_exec_drops_inheritable_fds_and_reports_exec_errors() {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "test ! -e /proc/self/fd/42"]);
         // Simulate an inheritable driver descriptor in the child only.
         unsafe {
@@ -99,7 +99,7 @@ mod tests {
         isolate_child_fds(&mut cmd).unwrap();
         assert!(cmd.status().unwrap().success());
 
-        let mut fallback = Command::new("/bin/sh");
+        let mut fallback = Command::new("sh");
         fallback.args(["-c", "test ! -e /proc/self/fd/42"]);
         unsafe {
             fallback.pre_exec(|| {

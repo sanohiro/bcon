@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn completion_wakes_the_display_and_preserves_following_bytes() {
-        let mut pane = Terminal::new(10, 3).unwrap();
+        let mut pane = Terminal::for_test(10, 3);
         let (release, blocked) = std::sync::mpsc::channel();
         pane.start_file(request(kitty::KittyAction::Query), 5, move || {
             blocked.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -162,7 +162,7 @@ mod tests {
     }
 
     fn check_stalled_read(action: kitty::KittyAction) {
-        let mut pane = Terminal::new(10, 3).unwrap();
+        let mut pane = Terminal::for_test(10, 3);
         let (release, blocked) = std::sync::mpsc::channel();
         pane.start_file(request(action), 5, move || {
             let _ = blocked.recv_timeout(Duration::from_secs(10));

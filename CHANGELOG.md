@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Package builders without pseudo-terminals can run `cargo test --locked -- --skip requires_pty_`. Parser, layout and image tests no longer start a login shell.
 - Japanese monospace fonts and automatically selected Japanese fallbacks use matching native bold faces when available. Variable fonts can use named instances with multiple axes for both shaping and rendering. This keeps the width and weight of faces such as Recursive and Inconsolata consistent.
 - Small Mincho and Gothic text keeps more space between crowded horizontal strokes. Thin strokes in bold kanji stay visible. Small letters, digits and punctuation have more even curves and diagonals.
 - With light hinting and grayscale rendering, thin Mincho horizontals stay clearer and tight kana curves have more even weight. Some dense kanji keep a more even lower edge or gain space between their left and right parts.

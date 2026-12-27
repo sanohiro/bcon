@@ -757,7 +757,7 @@ mod navigation_tests {
     use super::*;
 
     fn terminal() -> Terminal {
-        Terminal::new(40, 12).unwrap()
+        Terminal::for_test(40, 12)
     }
 
     #[test]

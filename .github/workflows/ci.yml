@@ -50,6 +50,9 @@ jobs:
           BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
           sudo env BCON_TEST_USER="$(id -un)" "$test_bin" --ignored --exact "$test_case"
 
+      - name: Check package tests without a usable login shell
+        run: SHELL=/dev/null/no-shell cargo test --locked -- --skip requires_pty_
+
       - name: Render COLRv1 emoji
         run: |
           curl -fsSL --retry 3 https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/Noto-COLRv1.ttf -o "$RUNNER_TEMP/emoji.ttf"

@@ -429,6 +429,18 @@ cargo build --locked --release
 
 </details>
 
+### パッケージ作成時のテスト
+
+通常は `cargo test --locked` を実行します。疑似端末（PTY）を作成できてもビルド用ユーザーのログインシェルが使えない場合は、`SHELL="$(command -v sh)" cargo test --locked` を試してください。テストは `sh` や `sleep` などを `PATH` から探します。全件実行には Bash も必要です。
+
+PTY を作成できない隔離環境では、実際に PTY を必要とするテストだけを除外できます。
+
+```sh
+cargo test --locked -- --skip requires_pty_
+```
+
+GNU Guix の `cargo-build-system` では `#:cargo-test-flags '("--" "--skip" "requires_pty_")` を指定します。この指定に対応した版へ更新する際は、古いモジュール別の除外リストを置き換えてください。PTY が使える環境でも別途、全件を実行してください。この指定が影響するのはテストだけです。bcon の実行には引き続き PTY とシェルが必要です。
+
 ## 仮想コンソールとは？
 
 Linux では、1 台のモニターで複数の作業画面を切り替えられます。この一つひとつが仮想コンソールで、`tty1`、`tty2` のように番号が付いています。デスクトップもその一つです。
