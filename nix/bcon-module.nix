@@ -48,13 +48,6 @@ in
       description = "The bcon package to run.";
     };
 
-    src = mkOption {
-      type = types.nullOr types.path;
-      default = null;
-      example = literalExpression "inputs.bcon";
-      description = "Source tree to build bcon from.";
-    };
-
     ttys = mkOption {
       type = types.either (types.enum [ "all" ]) (types.listOf (types.strMatching "tty[0-9]+"));
       default = [ "tty2" ];
@@ -189,7 +182,7 @@ in
               "CAP_SETPCAP"
               "CAP_DAC_OVERRIDE"
               "CAP_AUDIT_WRITE"
-              "CAP_KILL" # lets bcon terminate user-owned children (PTY reaper, hand-off)
+              "CAP_KILL"
               "CAP_CHOWN"
               "CAP_FOWNER"
               "CAP_SYS_RESOURCE"
