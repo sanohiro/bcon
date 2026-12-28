@@ -136,12 +136,31 @@ in
           after = [
             "systemd-user-sessions.service"
             "plymouth-quit-wait.service"
+            "systemd-vconsole-setup.service"
             "rc-local.service"
+            "getty-pre.target"
           ];
-          before = [ "getty@%i.service" ];
-          conflicts = [ "getty@%i.service" ];
+          before = [
+            "getty@%i.service"
+            "autovt@%i.service"
+            "getty.target"
+            "rescue.service"
+          ];
+          conflicts = [
+            "getty@%i.service"
+            "autovt@%i.service"
+            "rescue.service"
+          ];
 
-          unitConfig.ConditionPathExists = "/dev/%I";
+          startLimitIntervalSec = 180;
+          startLimitBurst = 3;
+
+          onFailure = [ "bcon-recovery@%i.service" ];
+
+          unitConfig = {
+            ConditionPathExists = "/dev/%I";
+            OnFailureJobMode = "fail";
+          };
 
           environment = {
             BCON_BACKEND = "vt";
@@ -170,23 +189,10 @@ in
             TTYVTDisallocate = true;
 
             Restart = "always";
-            RestartSec = 1;
+            RestartSec = 5;
 
             LimitNOFILE = 65535;
 
-            CapabilityBoundingSet = [
-              "CAP_SYS_TTY_CONFIG"
-              "CAP_SYS_ADMIN"
-              "CAP_SETUID"
-              "CAP_SETGID"
-              "CAP_SETPCAP"
-              "CAP_DAC_OVERRIDE"
-              "CAP_AUDIT_WRITE"
-              "CAP_KILL"
-              "CAP_CHOWN"
-              "CAP_FOWNER"
-              "CAP_SYS_RESOURCE"
-            ];
             AmbientCapabilities = [ "CAP_SYS_TTY_CONFIG" ];
           };
         };
