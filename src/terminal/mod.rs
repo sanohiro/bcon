@@ -8459,10 +8459,16 @@ mod review_regression_tests {
             reply[0] == "\x1b_Gi=7;OK\x1b\\"
         };
         for medium in ['f', 't', 's'] {
-            let dir = if medium == 's' { "/dev/shm" } else { "/tmp" };
+            let staging = tempfile::tempdir_in("/tmp").unwrap();
+            let dir: &std::path::Path = if medium == 's' {
+                std::path::Path::new("/dev/shm")
+            } else {
+                staging.path()
+            };
             let image = tempfile::Builder::new()
                 .prefix("tty-graphics-protocol-")
-                .tempfile_in(dir).unwrap();
+                .tempfile_in(dir)
+                .unwrap();
             let path = image.path();
             std::fs::write(path, b"RGB").unwrap();
             let rgb = "f=24,s=1,v=1";
