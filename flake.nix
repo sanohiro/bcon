@@ -17,9 +17,7 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          bconPackage = pkgs.callPackage ./nix/bcon.nix {
-            bconSrc = self;
-          };
+          bconPackage = pkgs.callPackage ./nix/bcon.nix { };
         in
         {
           packages = {

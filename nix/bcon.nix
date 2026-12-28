@@ -16,14 +16,13 @@
   freetype,
   libgbm,
   libglvnd,
-  bconSrc,
 }:
 
 rustPlatform.buildRustPackage rec {
   pname = "bcon";
   version = "1.12.0";
 
-  src = bconSrc;
+  src = ../.;
 
   cargoLock = {
     lockFile = "${src}/Cargo.lock";
@@ -52,7 +51,7 @@ rustPlatform.buildRustPackage rec {
     seatd
     wayland
     dbus
-    systemd # libudev
+    systemd
     fontconfig
     freetype
     libgbm
