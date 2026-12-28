@@ -66,11 +66,16 @@ rustPlatform.buildRustPackage rec {
     "--pop-state"
   ];
 
-  # bcons tests check real DRM/GPU/TTY which arent allowed in the nix sandbox
-  doCheck = false;
+  doCheck = true;
+  cargoTestFlags = [
+    "--locked"
+    "--"
+    "--skip"
+    "requires_pty_"
+  ];
 
   meta = {
-    description = "GPU-accelerated terminal emulator for the Linux console (TTY), no X11/Wayland required";
+    description = "GPU-accelerated terminal emulator for the Linux console";
     homepage = "https://github.com/sanohiro/bcon";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
