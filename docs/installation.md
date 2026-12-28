@@ -206,6 +206,106 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 
 </details>
 
+<details>
+<summary><strong>NixOS</strong></summary>
+
+Available through the package output of the flake in the repo or through the NixOS module also exposed through the flake in the repo. This requires building bcon from source.
+
+Adding the flake to flake inputs.
+```nix
+{
+    inputs = {
+        bcon.url = "github:sanohiro/bcon";
+    };
+}
+```
+
+Then (if using the module) in any NixOS configuration file.
+```nix
+imports = [ inputs.bcon.nixosModules.bcon ];
+```
+
+Then you can use the module in any NixOS configuration file (only if using the module, having done the step above).
+```nix
+programs.bcon = {
+    enable = true; # Enables bcon
+    # An array of names in the format tty{n} showing which ttys should have bcon enabled
+    # This also accepts `all` for every tty up to logind's `NAutoVTs`
+    ttys = [ "tty2" ];
+    # The nix for settings which will be written to bcon's `/etc/bcon/config.toml`
+    # The configs below are not the default but are an example used to show how this works
+    # It maps to (in toml):
+    # [font]
+    # main = "JetBrainsMono Nerd Font Mono"
+    # emoji = "Noto Color Emoji"
+    # size = 18
+    settings = {
+        font = {
+            main = "JetBrainsMono Nerd Font Mono";
+            emoji = "Noto Color Emoji";
+            size = 18;
+        };
+    };
+    # The value of `RUST_LOG` for the systemd services setup for bcon
+    logLevel = "info";
+    # Any extra environment variables for the bcon services, merged over the module's defaults
+    extraEnvironment = { EXAMPLE = "value"; };
+    # Adds a polkit power rule which lets any user who is a member of `wheel` reboot, power off and inhibit the lid switch from bcon
+    polkitPowerRules = false;
+    # Disables WirePlumber's Bluetooth seat monitoring so Bluetooth audio keeps working from a bcon session
+    disableBluezSeatMonitoring = false;
+};
+```
+
+If not using the module (note that this means you will need to configure bcon's startup yourself, and handle its configuration yourself as the module will not be used to provide this for you).
+```nix
+environment.systemPackages = [ inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+ # This is required, and is set as default in the module (unless overridden) as bcon needs GPU/EGL access
+hardware.graphics.enable = true;
+```
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-color-emoji ];
+```
+
+And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
+```nix
+programs.bcon.settings.font.emoji = "Noto Color Emoji";
+```
+
+**Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
+
+```nix
+fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];
+```
+
+And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
+```nix
+programs.bcon.settings.font.symbols = "JetBrainsMono NF";
+```
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-cjk-sans ];
+```
+
+And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
+```nix
+programs.bcon.settings.font.cjk = "Noto Sans CJK JP";
+```
+
+**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
+
+```nix
+environment.systemPackages = with pkgs; [ dbus fcitx5 fcitx5-mozc ];
+```
+(or use a NixOS module for fcitx5 if available)
+
+</details>
+
 ---
 
 <a name="nerd-font"></a>
