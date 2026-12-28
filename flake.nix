@@ -25,6 +25,8 @@
             bcon = bconPackage;
           };
 
+          checks.default = bconPackage;
+
           devShells.default = pkgs.mkShell {
             inputsFrom = [ bconPackage ];
             nativeBuildInputs = with pkgs; [
@@ -40,6 +42,9 @@
     in
     perSystem
     // {
-      nixosModules.bcon = import ./nix/bcon-module.nix;
+      nixosModules = {
+        default = import ./nix/bcon-module.nix;
+        bcon = import ./nix/bcon-module.nix;
+      };
     };
 }
