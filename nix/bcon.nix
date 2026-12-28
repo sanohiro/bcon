@@ -16,6 +16,7 @@
   freetype,
   libgbm,
   libglvnd,
+  shadow,
 }:
 
 rustPlatform.buildRustPackage rec {
@@ -31,9 +32,8 @@ rustPlatform.buildRustPackage rec {
   };
 
   postPatch = ''
-    find . -type f -name '*.rs' -exec sed -i 's|"/bin/login"|"/run/current-system/sw/bin/login"|g' {} +
-    grep -q '/run/current-system/sw/bin/login' src/terminal/pty.rs \
-      || { echo "bcon patch: login path not found in src/terminal/pty.rs" >&2; exit 1; }
+    substituteInPlace src/terminal/pty.rs src/terminal/pty/session.rs \
+      --replace-fail "/bin/login" "${lib.getExe' shadow "login"}"
   '';
 
   nativeBuildInputs = [
