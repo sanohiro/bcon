@@ -26,39 +26,14 @@
           };
 
           devShells.default = pkgs.mkShell {
+            inputsFrom = [ bconPackage ];
             nativeBuildInputs = with pkgs; [
               cargo
               rustc
               clippy
               rustfmt
-              pkg-config
-              cmake
-              rustPlatform.bindgenHook
             ];
-
-            buildInputs = with pkgs; [
-              mesa
-              libGL
-              libdrm
-              libinput
-              libxkbcommon
-              seatd
-              wayland
-              dbus
-              systemd
-              fontconfig
-              freetype
-              libgbm
-              libglvnd
-            ];
-
-            NIX_LDFLAGS = [
-              "--push-state"
-              "--no-as-needed"
-              "-lEGL"
-              "-lGLESv2"
-              "--pop-state"
-            ];
+            NIX_LDFLAGS = bconPackage.NIX_LDFLAGS;
           };
         }
       );
