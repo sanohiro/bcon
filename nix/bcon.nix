@@ -2,7 +2,7 @@
   cmake,
   coreutils,
   dbus,
-  fctix5,
+  fcitx5,
   fontconfig,
   freetype,
   lib,
@@ -40,7 +40,7 @@ rustPlatform.buildRustPackage rec {
     substituteInPlace src/input/ime.rs \
       --replace-fail '"/usr/local/bin:/usr/bin:/bin"' '"${
         lib.makeBinPath [
-          fctix5
+          fcitx5
           dbus
           coreutils
         ]
