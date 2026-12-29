@@ -312,6 +312,15 @@ And remember to add it in bcon.settings.terminal (if using the module) or /etc/b
 programs.bcon.settings.terminal.ime = true;
 ```
 
+Without the module, also pass the input method to the package so bcon can start Fcitx5 with its addons.
+```nix
+environment.systemPackages = [
+    (inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
+        imePackage = config.i18n.inputMethod.package;
+    })
+];
+```
+
 </details>
 
 ---

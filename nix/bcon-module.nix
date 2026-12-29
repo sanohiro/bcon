@@ -127,19 +127,10 @@ let
 
   im = config.i18n.inputMethod;
 
-  bconBasePackage = pkgs.callPackage ./bcon.nix { };
-
-  bconDefaultPackage =
-    if im.enable && im.type == "fcitx5" then
-      bconBasePackage.overrideAttrs (old: {
-        postPatch = (old.postPatch or "") + ''
-          substituteInPlace src/input/start-user-ime.sh \
-            --replace-fail '/usr/share/fcitx5/addon' \
-              '${im.package}/share/fcitx5/addon'
-        '';
-      })
-    else
-      bconBasePackage;
+  # Mozc and other addons load only through the configured fcitx5 wrapper.
+  bconDefaultPackage = pkgs.callPackage ./bcon.nix {
+    imePackage = if im.enable && im.type == "fcitx5" then im.package else null;
+  };
 in
 {
   options.programs.bcon = {

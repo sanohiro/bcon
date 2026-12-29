@@ -2,9 +2,11 @@
   cmake,
   coreutils,
   dbus,
-  fcitx5,
   fontconfig,
   freetype,
+  # fcitx5 with its addons, such as config.i18n.inputMethod.package.
+  # The bare pkgs.fcitx5 cannot load Mozc.
+  imePackage ? null,
   lib,
   libdrm,
   libgbm,
@@ -39,12 +41,18 @@ rustPlatform.buildRustPackage rec {
 
     substituteInPlace src/input/ime.rs \
       --replace-fail '"/usr/local/bin:/usr/bin:/bin"' '"${
-        lib.makeBinPath [
-          fcitx5
-          dbus
-          coreutils
-        ]
+        lib.makeBinPath (
+          lib.optional (imePackage != null) imePackage
+          ++ [
+            dbus
+            coreutils
+          ]
+        )
       }"'
+  ''
+  + lib.optionalString (imePackage != null) ''
+    substituteInPlace src/input/start-user-ime.sh \
+      --replace-fail '/usr/share/fcitx5/addon' '${imePackage}/share/fcitx5/addon'
   '';
 
   nativeBuildInputs = [
