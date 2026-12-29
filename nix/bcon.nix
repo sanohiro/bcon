@@ -23,17 +23,13 @@
   wayland,
 }:
 
-rustPlatform.buildRustPackage rec {
+rustPlatform.buildRustPackage {
   pname = "bcon";
   version = (lib.importTOML ../Cargo.toml).package.version;
 
   src = ../.;
 
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    # Let nix fetch and git create deps in lockfile without having to add hashes for each
-    allowBuiltinFetchGit = true;
-  };
+  cargoLock.lockFile = ../Cargo.lock;
 
   postPatch = ''
     substituteInPlace src/terminal/pty.rs src/terminal/pty/session.rs \
