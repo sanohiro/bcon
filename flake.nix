@@ -15,7 +15,10 @@
     let
       perSystem =
         flake-utils.lib.eachSystem
-          (builtins.filter (system: builtins.match ".*-linux" system != null) flake-utils.lib.allSystems)
+          [
+            "x86_64-linux"
+            "aarch64-linux"
+          ]
           (
             system:
             let

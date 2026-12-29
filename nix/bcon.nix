@@ -30,7 +30,7 @@ rustPlatform.buildRustPackage rec {
   src = ../.;
 
   cargoLock = {
-    lockFile = "${src}/Cargo.lock";
+    lockFile = ../Cargo.lock;
     # Let nix fetch and git create deps in lockfile without having to add hashes for each
     allowBuiltinFetchGit = true;
   };
