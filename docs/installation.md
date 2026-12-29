@@ -297,12 +297,20 @@ And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/
 programs.bcon.settings.font.cjk = "Noto Sans CJK JP";
 ```
 
-**Optional** · Packages for Japanese input ([configure Fcitx5 later](#japanese-input))
+**Optional** · Configuration for Japanese input ([configure Fcitx5 later](#japanese-input))
 
 ```nix
-environment.systemPackages = with pkgs; [ dbus fcitx5 fcitx5-mozc ];
+i18n.inputMethod = {
+  enable = true;
+  type = "fcitx5";
+  fcitx5.addons = [ pkgs.fcitx5-mozc ];
+};
 ```
-(or use a NixOS module for fcitx5 if available)
+
+And remember to add it in bcon.settings.terminal (if using the module) or /etc/bcon/config.toml (if not using the module).
+```nix
+programs.bcon.settings.terminal.ime = true;
+```
 
 </details>
 
