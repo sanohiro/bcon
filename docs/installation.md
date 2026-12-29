@@ -209,9 +209,10 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 <details>
 <summary><strong>NixOS</strong></summary>
 
-Available through the package output of the flake in the repo or through the NixOS module also exposed through the flake in the repo. This requires building bcon from source.
+The repository's flake provides a NixOS module and a package. Both build bcon from source.
 
-Adding the flake to flake inputs.
+Add the flake to your inputs.
+
 ```nix
 {
     inputs = {
@@ -220,12 +221,28 @@ Adding the flake to flake inputs.
 }
 ```
 
-Then (if using the module) in any NixOS configuration file.
+**With the module (recommended)**
+
+Import the module and enable bcon in any NixOS configuration file.
+
 ```nix
 imports = [ inputs.bcon.nixosModules.bcon ];
+programs.bcon.enable = true;
 ```
 
-Then you can use the module in any NixOS configuration file (only if using the module, having done the step above).
+bcon then replaces the login on `tty2`. The module does the setup described in [Use bcon at the login prompt (systemd)](#systemd), so skip those steps.
+
+To use other consoles, set `programs.bcon.ttys`, for example to `[ "tty3" ]`. If you use a display manager or a desktop, choose consoles they do not use. [What is a virtual console?](#what-is-a-virtual-console) explains how to check.
+
+If bcon fails to start three times in three minutes, a plain login starts on that console instead. After fixing the cause, reboot or run these commands from another console.
+
+```bash
+sudo systemctl reset-failed bcon@tty2
+sudo systemctl start bcon@tty2
+```
+
+The module has these options. The values below are examples. Copy only the options you need.
+
 ```nix
 programs.bcon = {
     enable = true; # Enables bcon
@@ -257,25 +274,10 @@ programs.bcon = {
 };
 ```
 
-bcon replaces the login on each console in `ttys`. If you use a display manager or a desktop, choose consoles they do not use. [What is a virtual console?](#what-is-a-virtual-console) explains how to check.
-
-If bcon fails to start three times in three minutes, the module starts a plain login on that console. After fixing the cause, log out of it. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`.
-
-If not using the module (note that this means you will need to configure bcon's startup yourself, and handle its configuration yourself as the module will not be used to provide this for you).
-```nix
-environment.systemPackages = [ inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default ];
- # This is required, and is set as default in the module (unless overridden) as bcon needs GPU/EGL access
-hardware.graphics.enable = true;
-```
-
 **Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
 
 ```nix
 fonts.packages = [ pkgs.noto-fonts-color-emoji ];
-```
-
-And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
-```nix
 programs.bcon.settings.font.emoji = "Noto Color Emoji";
 ```
 
@@ -283,10 +285,6 @@ programs.bcon.settings.font.emoji = "Noto Color Emoji";
 
 ```nix
 fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];
-```
-
-And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
-```nix
 programs.bcon.settings.font.symbols = "JetBrainsMono NF";
 ```
 
@@ -294,10 +292,6 @@ programs.bcon.settings.font.symbols = "JetBrainsMono NF";
 
 ```nix
 fonts.packages = [ pkgs.noto-fonts-cjk-sans ];
-```
-
-And remember to add it in bcon.settings.font (if using the module) or /etc/bcon/config.toml (if not using the module).
-```nix
 programs.bcon.settings.font.cjk = "Noto Sans CJK JP";
 ```
 
@@ -309,14 +303,23 @@ i18n.inputMethod = {
   type = "fcitx5";
   fcitx5.addons = [ pkgs.fcitx5-mozc ];
 };
-```
-
-And remember to add it in bcon.settings.terminal (if using the module) or /etc/bcon/config.toml (if not using the module).
-```nix
 programs.bcon.settings.terminal.ime = true;
 ```
 
-Without the module, also pass the input method to the package so bcon can start Fcitx5 with its addons.
+**Without the module**
+
+You can install only the package and set up startup and configuration yourself.
+
+```nix
+environment.systemPackages = [ inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+# bcon needs GPU and EGL access. The module sets this by default.
+hardware.graphics.enable = true;
+```
+
+Write your settings to `/etc/bcon/config.toml` instead of `programs.bcon.settings`.
+
+To use an input method, replace the package line with this one so bcon can start Fcitx5 with its addons.
+
 ```nix
 environment.systemPackages = [
     (inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
