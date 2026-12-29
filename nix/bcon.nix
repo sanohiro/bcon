@@ -78,9 +78,8 @@ rustPlatform.buildRustPackage rec {
   ];
 
   doCheck = true;
-  cargoTestFlags = [
-    "--locked"
-    "--"
+  cargoTestFlags = [ "--locked" ];
+  checkFlags = [
     "--skip"
     "requires_pty_"
   ];
