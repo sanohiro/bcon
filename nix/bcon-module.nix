@@ -127,6 +127,57 @@ in
       hardware.graphics.enable = mkDefault true;
 
       systemd.services = {
+        "bcon-recovery@" =
+          let
+            systemctl = lib.getExe' config.systemd.package "systemctl";
+          in
+          {
+            description = "Restore a plain login on %I after repeated bcon failures";
+            after = [ "bcon@%i.service" ];
+            unitConfig.ConditionPathExists = "/dev/%I";
+            restartIfChanged = false;
+            serviceConfig = {
+              Type = "oneshot";
+              ExecCondition = "${systemctl} is-failed --quiet bcon@%i.service";
+              ExecStart = "${systemctl} --no-block --job-mode=fail start bcon-fallback@%i.service";
+            };
+          };
+        # Use: `systemctl reset-failed bcon@ttyN && systemctl start bcon@ttyN` to try to get bcon back
+        "bcon-fallback@" = {
+          description = "Emergency agetty login on %I (bcon recovery)";
+          after = [
+            "bcon@%i.service"
+            "systemd-user-sessions.service"
+            "systemd-vconsole-setup.service"
+          ];
+          before = [ "getty.target" ];
+          conflicts = [
+            "bcon@%i.service"
+            "rescue.service"
+          ];
+          unitConfig.ConditionPathExists = "/dev/%I";
+          startLimitIntervalSec = 0; # the emergency console must never rate limit itself away
+          restartIfChanged = false;
+          serviceConfig = {
+            Type = "idle";
+            ExecStart =
+              "${lib.getExe' pkgs.util-linux "agetty"} "
+              + "--login-program ${lib.getExe' pkgs.shadow "login"} "
+              + "--noclear --keep-baud %I 115200,38400,9600 linux";
+            Restart = "always";
+            RestartSec = 0;
+            UtmpIdentifier = "%I";
+            StandardInput = "tty";
+            StandardOutput = "tty";
+            StandardError = "journal";
+            TTYPath = "/dev/%I";
+            TTYReset = true;
+            TTYVHangup = true;
+            TTYVTDisallocate = true;
+            IgnoreSIGPIPE = false;
+            SendSIGHUP = true;
+          };
+        };
         "bcon@" = {
           description = "bcon terminal emulator on %I";
           documentation = [ "https://github.com/sanohiro/bcon" ];
@@ -145,11 +196,13 @@ in
             "autovt@%i.service"
             "getty.target"
             "rescue.service"
+            "bcon-fallback@%i.service"
           ];
           conflicts = [
             "getty@%i.service"
             "autovt@%i.service"
             "rescue.service"
+            "bcon-fallback@%i.service"
           ];
 
           startLimitIntervalSec = 180;
