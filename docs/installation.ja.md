@@ -206,6 +206,130 @@ QEMU で Leap 16.0 と Tumbleweed 20261210 の Minimal VM Cloud（x86_64）を�
 
 </details>
 
+<details>
+<summary><strong>NixOS</strong></summary>
+
+リポジトリの flake が NixOS モジュールとパッケージを提供します。どちらも bcon をソースからビルドします。
+
+flake の inputs に追加します。
+
+```nix
+{
+    inputs = {
+        bcon.url = "github:sanohiro/bcon";
+    };
+}
+```
+
+**モジュールを使う（推奨）**
+
+NixOS の設定ファイルでモジュールを読み込み、bcon を有効にします。
+
+```nix
+imports = [ inputs.bcon.nixosModules.bcon ];
+programs.bcon.enable = true;
+```
+
+これで `tty2` のログインが bcon に置き換わります。[ログイン画面から bcon を使う（systemd）](#systemd) の手順はモジュールが行うので、実行する必要はありません。
+
+ほかのコンソールで使うには、`programs.bcon.ttys` を `[ "tty3" ]` のように設定します。ディスプレイマネージャーやデスクトップを使っている場合は、それらが使っていないコンソールを選んでください。確認方法は [仮想コンソールとは？](#仮想コンソールとは) にあります。
+
+bcon が 3 分間に 3 回起動に失敗すると、そのコンソールでは代わりに通常のログインが起動します。原因を直したら、再起動するか、別のコンソールで次のコマンドを実行してください。
+
+```bash
+sudo systemctl reset-failed bcon@tty2
+sudo systemctl start bcon@tty2
+```
+
+モジュールには次のオプションがあります。値は例です。必要なオプションだけをコピーしてください。
+
+```nix
+programs.bcon = {
+    enable = true; # bcon を有効にする
+    # bcon を有効にする tty を tty{n} の形式で並べる
+    # `all` を指定すると、logind の `NAutoVTs` までのすべての tty が対象になる（logind が予約している tty は除く。既定では tty6）
+    ttys = [ "tty2" ];
+    # bcon の `/etc/bcon/config.toml` に書き出される設定
+    # 以下は既定値ではなく、書き方を示すための例
+    # TOML では次のようになる
+    # [font]
+    # main = "JetBrainsMono Nerd Font Mono"
+    # emoji = "Noto Color Emoji"
+    # size = 18
+    settings = {
+        font = {
+            main = "JetBrainsMono Nerd Font Mono";
+            emoji = "Noto Color Emoji";
+            size = 18;
+        };
+    };
+    # bcon の systemd サービスに設定する `RUST_LOG` の値
+    logLevel = "info";
+    # bcon のサービスに追加する環境変数。モジュールの既定値に重ねて設定される
+    extraEnvironment = { EXAMPLE = "value"; };
+    # `wheel` グループのユーザーが bcon から再起動、電源オフ、ふたを閉じたときの動作の抑止を行えるようにする polkit ルールを追加する
+    polkitPowerRules = false;
+    # WirePlumber の Bluetooth シート監視を無効にして、bcon のセッションでも Bluetooth オーディオを使えるようにする
+    disableBluezSeatMonitoring = false;
+};
+```
+
+**推奨** ・ 絵文字フォント（例：Noto Color Emoji）。お好みの絵文字フォントがすでに入っていれば、この手順は不要です。
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-color-emoji ];
+programs.bcon.settings.font.emoji = "Noto Color Emoji";
+```
+
+**推奨** ・ Yazi や `eza --icons`、Starship のアイコンや記号を表示するには、Nerd Font を導入します。bcon は起動時にインストール済みのフォントを検出します。
+
+```nix
+fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];
+programs.bcon.settings.font.symbols = "JetBrainsMono NF";
+```
+
+**任意** ・ 日本語・中国語・韓国語の表示用フォント（CJK）
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-cjk-sans ];
+programs.bcon.settings.font.cjk = "Noto Sans CJK JP";
+```
+
+**任意** ・ 日本語入力の設定（[Fcitx5 の設定は後で行います](#japanese-input)）
+
+```nix
+i18n.inputMethod = {
+  enable = true;
+  type = "fcitx5";
+  fcitx5.addons = [ pkgs.fcitx5-mozc ];
+};
+programs.bcon.settings.terminal.ime = true;
+```
+
+**モジュールを使わない場合**
+
+パッケージだけを導入し、起動と設定を自分で用意することもできます。
+
+```nix
+environment.systemPackages = [ inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+# bcon は GPU と EGL を使う。モジュールでは既定で有効になる
+hardware.graphics.enable = true;
+```
+
+設定は `programs.bcon.settings` ではなく `/etc/bcon/config.toml` に書きます。
+
+入力メソッドを使う場合は、bcon が Fcitx5 をアドオン込みで起動できるように、パッケージの行を次のように置き換えます。
+
+```nix
+environment.systemPackages = [
+    (inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
+        imePackage = config.i18n.inputMethod.package;
+    })
+];
+```
+
+</details>
+
 ---
 
 <a name="nerd-font"></a>
