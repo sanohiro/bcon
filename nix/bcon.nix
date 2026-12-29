@@ -23,7 +23,7 @@
 
 rustPlatform.buildRustPackage rec {
   pname = "bcon";
-  version = "1.12.0";
+  version = (lib.importTOML ../Cargo.toml).package.version;
 
   src = ../.;
 
