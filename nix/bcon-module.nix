@@ -38,86 +38,6 @@ let
 
   vtNumbers = map (t: lib.toInt (lib.removePrefix "tty" t)) activeTtys;
 
-  dm = config.services.displayManager;
-  xdm = config.services.xserver.displayManager;
-
-  # greetd's terminal.vt is TOML: upstream also allows "next"/"current"
-  greetdVT = config.services.greetd.settings.terminal.vt or 1;
-
-  # option only exists on newer nixpkgs
-  plmEnabled = lib.attrByPath [
-    "services"
-    "displayManager"
-    "plasma-login-manager"
-    "enable"
-  ] false config;
-
-  # DMs whose VT is fixed and visible at eval time
-  pinnedVTs =
-    lib.optional (config.services.greetd.enable && lib.isInt greetdVT) {
-      name = "greetd";
-      vt = greetdVT;
-    }
-    ++ lib.optional dm.gdm.enable {
-      name = "gdm greeter";
-      vt = 1;
-    }
-    ++ lib.optional xdm.lightdm.enable {
-      name = "lightdm minimum-vt";
-      vt = 1;
-    }
-    ++ lib.optional dm.ly.enable {
-      name = "ly";
-      vt = lib.toInt (toString (dm.ly.settings.x_vt or 1));
-    }
-    ++ lib.optional dm.lemurs.enable {
-      name = "lemurs";
-      vt = lib.toInt (toString (dm.lemurs.settings.tty or 1));
-    };
-
-  collisions = lib.filter (e: lib.elem e.vt vtNumbers) pinnedVTs;
-
-  # DMs that pick a free VT at runtime - only the runtime guard can catch these
-  dynamicDMs =
-    lib.optional dm.sddm.enable "sddm"
-    ++ lib.optional plmEnabled "plasma-login-manager"
-    ++ lib.optional dm.gdm.enable "gdm (user session)"
-    ++ lib.optional xdm.lightdm.enable "lightdm (above minimum-vt)"
-    ++ lib.optional (
-      config.services.greetd.enable && !lib.isInt greetdVT
-    ) "greetd (vt = ${toString greetdVT})";
-
-  # Never hang up / deallocate a VT that a display manager might own
-  politeVT = cfg.guardVTs && dm.enable;
-
-  vtGuard = pkgs.writeShellApplication {
-    name = "bcon-vt-guard";
-    runtimeInputs = [ config.systemd.package ];
-    text = ''
-      vt="''${1#tty}"
-
-      # dont block bcon if logind is not reachable
-      loginctl list-sessions --no-legend >/dev/null 2>&1 || exit 0
-
-      while read -r line; do
-        id="''${line%% *}"
-        [ -n "$id" ] || continue
-        vtnr=$(loginctl show-session "$id" -p VTNr --value 2>/dev/null || true)
-        [ "$vtnr" = "$vt" ] || continue
-        type=$(loginctl show-session "$id" -p Type --value 2>/dev/null || true)
-        class=$(loginctl show-session "$id" -p Class --value 2>/dev/null || true)
-        case "$type:$class" in
-          x11:*|wayland:*|mir:*|*:greeter)
-            echo "bcon: $1 is owned by session $id ($type/$class), not starting" >&2
-            exit 1
-            ;;
-        esac
-      done < <(loginctl list-sessions --no-legend)
-
-      exit 0
-    '';
-  };
-
   # bcon dlopens EGL/GLES at runtime
   graphicsLibs = lib.makeLibraryPath [
     pkgs.libglvnd
@@ -152,7 +72,8 @@ in
       description = ''
         Virtual terminals bcon takes over. Either a list of tty names, or
         `"all"` for tty1 (inclusive) up to logind's `NAutoVTs` (6 by default)
-        excluding logind's ReserveVT.
+        excluding logind's ReserveVT. Choose VTs that your display manager
+        and desktop session do not use.
       '';
     };
 
@@ -192,17 +113,6 @@ in
       description = "Extra environment variables for the bcon services. Merged over the module's defaults.";
     };
 
-    guardVTs = mkOption {
-      type = types.bool;
-      default = true;
-      description = ''
-        Back off instead of fighting for a VT. Refuse to start when logind
-        already has a graphical session or greeter on the target VT, and stop
-        hanging up / disallocating VTs that a display manager may own.
-        Start manually (`systemctl start bcon@ttyN`) once the VT is free again.
-      '';
-    };
-
     polkitPowerRules = mkEnableOption ''
       a polkit rule letting members of `wheel` reboot, power off and inhibit
       the lid switch from a bcon session.
@@ -227,13 +137,6 @@ in
           message = "programs.bcon.ttys: tty0 is not a real VT, use tty1 and up.";
         }
         {
-          assertion = collisions == [ ];
-          message =
-            "programs.bcon.ttys claims VTs owned by a display manager: "
-            + lib.concatMapStringsSep ", " (e: "tty${toString e.vt} (${e.name})") collisions
-            + ". Use other VTs, or disable that display manager.";
-        }
-        {
           assertion = !(lib.elem reserveVT vtNumbers);
           message =
             "programs.bcon.ttys claims tty${toString reserveVT}, which logind reserves for an "
@@ -242,25 +145,6 @@ in
             + "(or 0 to disable it and rely on bcon-fallback@).";
         }
       ];
-
-      warnings =
-        lib.optional (cfg.guardVTs && dynamicDMs != [ ]) (
-          "programs.bcon: "
-          + lib.concatStringsSep ", " dynamicDMs
-          + " pick a free VT at runtime and may land on "
-          + lib.concatStringsSep ", " activeTtys
-          + "; bcon@ will skip those VTs while they are in use."
-        )
-        ++ lib.optional (xdm.startx.enable || xdm.sx.enable) (
-          "programs.bcon: startx/sx run X on the VT they are launched from, or on an explicit vtN. "
-          + "Launching them with vtN targeting "
-          + lib.concatStringsSep ", " activeTtys
-          + " will fight bcon for that VT."
-        )
-        ++ lib.optional (dm.sddm.enable && lib.elem 1 vtNumbers) (
-          "programs.bcon: sddm insists on tty1 in some configurations and will restart-loop "
-          + "if bcon holds it; prefer tty2+ when sddm is enabled."
-        );
 
       environment.systemPackages = [ cfg.package ];
 
@@ -333,7 +217,6 @@ in
             "systemd-user-sessions.service"
             "plymouth-quit-wait.service"
             "systemd-vconsole-setup.service"
-            "systemd-logind.service"
             "rc-local.service"
             "getty-pre.target"
           ];
@@ -382,12 +265,10 @@ in
             StandardOutput = "tty";
             StandardError = "journal";
 
-            ExecCondition = mkIf cfg.guardVTs "${lib.getExe vtGuard} %I";
-
             TTYPath = "/dev/%I";
-            TTYReset = !politeVT;
-            TTYVHangup = !politeVT;
-            TTYVTDisallocate = !politeVT;
+            TTYReset = true;
+            TTYVHangup = true;
+            TTYVTDisallocate = true;
 
             Restart = "always";
             RestartSec = 5;
@@ -404,22 +285,6 @@ in
 
       systemd.targets.multi-user.wants = map (tty: "bcon@${tty}.service") activeTtys;
     }
-
-    (mkIf cfg.guardVTs {
-      systemd.services =
-        let
-          bconUnits = map (tty: "bcon@${tty}.service") activeTtys;
-        in
-        {
-          # real unit: gdm/sddm/lightdm/ly/lemurs (and custom execCmd DMs)
-          display-manager = mkIf (dm.generic.enable || dm.generic.execCmd != null) {
-            after = bconUnits;
-          };
-          # alias only DMs: order the unit that actually exists
-          greetd = mkIf config.services.greetd.enable { after = bconUnits; };
-          plasmalogin = mkIf plmEnabled { after = bconUnits; };
-        };
-    })
 
     (mkIf cfg.disableBluezSeatMonitoring {
       environment.etc."wireplumber/wireplumber.conf.d/51-disable-bluez-seat-monitoring.conf".text = ''

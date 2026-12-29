@@ -230,7 +230,7 @@ Then you can use the module in any NixOS configuration file (only if using the m
 programs.bcon = {
     enable = true; # Enables bcon
     # An array of names in the format tty{n} showing which ttys should have bcon enabled
-    # This also accepts `all` for every tty up to logind's `NAutoVTs`
+    # This also accepts `all` for every tty up to logind's `NAutoVTs`, except the one logind reserves (tty6 by default)
     ttys = [ "tty2" ];
     # The nix for settings which will be written to bcon's `/etc/bcon/config.toml`
     # The configs below are not the default but are an example used to show how this works
@@ -256,6 +256,10 @@ programs.bcon = {
     disableBluezSeatMonitoring = false;
 };
 ```
+
+bcon replaces the login on each console in `ttys`. If you use a display manager or a desktop, choose consoles they do not use. [What is a virtual console?](#what-is-a-virtual-console) explains how to check.
+
+If bcon fails to start three times in three minutes, the module starts a plain login on that console. After fixing the cause, log out of it. From a different console, run `sudo systemctl reset-failed bcon@tty2` and then `sudo systemctl start bcon@tty2`.
 
 If not using the module (note that this means you will need to configure bcon's startup yourself, and handle its configuration yourself as the module will not be used to provide this for you).
 ```nix
