@@ -206,6 +206,130 @@ Tested on Leap 16.0 and Tumbleweed 20261210 Minimal VM Cloud (x86_64) in QEMU. I
 
 </details>
 
+<details>
+<summary><strong>NixOS</strong></summary>
+
+The repository's flake provides a NixOS module and a package. Both build bcon from source.
+
+Add the flake to your inputs.
+
+```nix
+{
+    inputs = {
+        bcon.url = "github:sanohiro/bcon";
+    };
+}
+```
+
+**With the module (recommended)**
+
+Import the module and enable bcon in any NixOS configuration file.
+
+```nix
+imports = [ inputs.bcon.nixosModules.bcon ];
+programs.bcon.enable = true;
+```
+
+bcon then replaces the login on `tty2`. The module does the setup described in [Use bcon at the login prompt (systemd)](#systemd), so skip those steps.
+
+To use other consoles, set `programs.bcon.ttys`, for example to `[ "tty3" ]`. If you use a display manager or a desktop, choose consoles they do not use. [What is a virtual console?](#what-is-a-virtual-console) explains how to check.
+
+If bcon fails to start three times in three minutes, a plain login starts on that console instead. After fixing the cause, reboot or run these commands from another console.
+
+```bash
+sudo systemctl reset-failed bcon@tty2
+sudo systemctl start bcon@tty2
+```
+
+The module has these options. The values below are examples. Copy only the options you need.
+
+```nix
+programs.bcon = {
+    enable = true; # Enables bcon
+    # An array of names in the format tty{n} showing which ttys should have bcon enabled
+    # This also accepts `all` for every tty up to logind's `NAutoVTs`, except the one logind reserves (tty6 by default)
+    ttys = [ "tty2" ];
+    # The nix for settings which will be written to bcon's `/etc/bcon/config.toml`
+    # The configs below are not the default but are an example used to show how this works
+    # It maps to (in toml):
+    # [font]
+    # main = "JetBrainsMono Nerd Font Mono"
+    # emoji = "Noto Color Emoji"
+    # size = 18
+    settings = {
+        font = {
+            main = "JetBrainsMono Nerd Font Mono";
+            emoji = "Noto Color Emoji";
+            size = 18;
+        };
+    };
+    # The value of `RUST_LOG` for the systemd services setup for bcon
+    logLevel = "info";
+    # Any extra environment variables for the bcon services, merged over the module's defaults
+    extraEnvironment = { EXAMPLE = "value"; };
+    # Adds a polkit power rule which lets any user who is a member of `wheel` reboot, power off and inhibit the lid switch from bcon
+    polkitPowerRules = false;
+    # Disables WirePlumber's Bluetooth seat monitoring so Bluetooth audio keeps working from a bcon session
+    disableBluezSeatMonitoring = false;
+};
+```
+
+**Recommended** · Install an emoji font such as Noto Color Emoji. Skip this step if you already have an emoji font you like.
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-color-emoji ];
+programs.bcon.settings.font.emoji = "Noto Color Emoji";
+```
+
+**Recommended** · Install a Nerd Font for icons and symbols in Yazi, `eza --icons` and Starship. bcon detects installed fonts at startup.
+
+```nix
+fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];
+programs.bcon.settings.font.symbols = "JetBrainsMono NF";
+```
+
+**Optional** · CJK fonts for Chinese, Japanese and Korean text
+
+```nix
+fonts.packages = [ pkgs.noto-fonts-cjk-sans ];
+programs.bcon.settings.font.cjk = "Noto Sans CJK JP";
+```
+
+**Optional** · Configuration for Japanese input ([configure Fcitx5 later](#japanese-input))
+
+```nix
+i18n.inputMethod = {
+  enable = true;
+  type = "fcitx5";
+  fcitx5.addons = [ pkgs.fcitx5-mozc ];
+};
+programs.bcon.settings.terminal.ime = true;
+```
+
+**Without the module**
+
+You can install only the package and set up startup and configuration yourself.
+
+```nix
+environment.systemPackages = [ inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+# bcon needs GPU and EGL access. The module sets this by default.
+hardware.graphics.enable = true;
+```
+
+Write your settings to `/etc/bcon/config.toml` instead of `programs.bcon.settings`.
+
+To use an input method, replace the package line with this one so bcon can start Fcitx5 with its addons.
+
+```nix
+environment.systemPackages = [
+    (inputs.bcon.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
+        imePackage = config.i18n.inputMethod.package;
+    })
+];
+```
+
+</details>
+
 ---
 
 <a name="nerd-font"></a>

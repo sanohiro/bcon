@@ -1,0 +1,57 @@
+name: Nix
+
+# Checks the flake and builds the package with its tests in the Nix sandbox.
+# Runs only for changes that can affect the Nix build. nix/bcon.nix patches
+# the listed source files by exact string.
+on:
+  push:
+    branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - Cargo.toml
+      - Cargo.lock
+      - src/terminal/pty.rs
+      - src/terminal/pty/session.rs
+      - src/input/ime.rs
+      - src/input/start-user-ime.sh
+      - .github/workflows/nix.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - Cargo.toml
+      - Cargo.lock
+      - src/terminal/pty.rs
+      - src/terminal/pty/session.rs
+      - src/input/ime.rs
+      - src/input/start-user-ime.sh
+      - .github/workflows/nix.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: Check the flake and build the package
+        run: nix flake check -L

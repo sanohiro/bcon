@@ -8458,24 +8458,40 @@ mod review_regression_tests {
             assert_eq!(reply.len(), 1);
             reply[0] == "\x1b_Gi=7;OK\x1b\\"
         };
-        for medium in ['f', 't', 's'] {
-            let dir = if medium == 's' { "/dev/shm" } else { "/tmp" };
+        let run = |t: &mut Terminal, medium: char, dir: &std::path::Path, removed: bool| {
             let image = tempfile::Builder::new()
                 .prefix("tty-graphics-protocol-")
-                .tempfile_in(dir).unwrap();
+                .tempfile_in(dir)
+                .unwrap();
             let path = image.path();
             std::fs::write(path, b"RGB").unwrap();
             let rgb = "f=24,s=1,v=1";
             t.allow_kitty_remote = false;
-            assert!(!send(&mut t, path, medium, rgb));
+            assert!(!send(t, path, medium, rgb));
             t.allow_kitty_remote = true;
             for invalid in ["f=100", "f=24,s=1,v=1,o=z", "f=24,s=2,v=1"] {
-                assert!(!send(&mut t, path, medium, invalid));
+                assert!(!send(t, path, medium, invalid));
                 assert!(path.exists());
             }
-            assert!(send(&mut t, path, medium, rgb));
-            assert_eq!(path.exists(), medium == 'f');
-        }
+            assert!(send(t, path, medium, rgb));
+            assert_eq!(path.exists(), !removed);
+        };
+        // Probe the same protected parent policy as session_image::open_staged
+        // The Nix build sandbox's /tmp belongs to no one so a t=t file placed directly in it is read and shown but must be left behind
+        let tmp_protected = std::fs::metadata("/tmp")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                let uid = m.uid();
+                (uid == 0 || uid == nix::unistd::Uid::effective().as_raw())
+                    && (m.mode() & 0o022 == 0 || m.mode() & libc::S_ISVTX != 0)
+            })
+            .unwrap_or(false);
+        run(&mut t, 't', std::path::Path::new("/tmp"), tmp_protected);
+        // A private staging dir is cleanable in every environment
+        let staging = tempfile::tempdir_in("/tmp").unwrap();
+        run(&mut t, 't', staging.path(), true);
+        run(&mut t, 'f', std::path::Path::new("/tmp"), false);
+        run(&mut t, 's', std::path::Path::new("/dev/shm"), true);
     }
 
     #[test]
