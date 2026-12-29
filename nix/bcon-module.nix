@@ -36,6 +36,22 @@ let
     pkgs.mesa
     pkgs.libGL
   ];
+
+  im = config.i18n.inputMethod;
+
+  bconBasePackage = pkgs.callPackage ./bcon.nix { };
+
+  bconDefaultPackage =
+    if im.enable && im.type == "fcitx5" then
+      bconBasePackage.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace src/input/start-user-ime.sh \
+            --replace-fail '/usr/share/fcitx5/addon' \
+              '${im.package}/share/fcitx5/addon'
+        '';
+      })
+    else
+      bconBasePackage;
 in
 {
   options.programs.bcon = {
@@ -43,8 +59,7 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ./bcon.nix { };
-      defaultText = literalExpression "pkgs.callPackage ./bcon.nix { }";
+      default = bconDefaultPackage;
       description = "The bcon package to run.";
     };
 

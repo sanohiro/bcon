@@ -1,22 +1,24 @@
 {
-  lib,
-  rustPlatform,
-  pkg-config,
   cmake,
-  mesa,
-  libGL,
-  libdrm,
-  libinput,
-  libxkbcommon,
-  seatd,
-  wayland,
+  coreutils,
   dbus,
-  systemd,
+  fctix5,
   fontconfig,
   freetype,
+  lib,
+  libdrm,
   libgbm,
+  libGL,
   libglvnd,
+  libinput,
+  libxkbcommon,
+  mesa,
+  pkg-config,
+  rustPlatform,
+  seatd,
   shadow,
+  systemd,
+  wayland,
 }:
 
 rustPlatform.buildRustPackage rec {
@@ -34,6 +36,15 @@ rustPlatform.buildRustPackage rec {
   postPatch = ''
     substituteInPlace src/terminal/pty.rs src/terminal/pty/session.rs \
       --replace-fail "/bin/login" "${lib.getExe' shadow "login"}"
+
+    substituteInPlace src/input/ime.rs \
+      --replace-fail '"/usr/local/bin:/usr/bin:/bin"' '"${
+        lib.makeBinPath [
+          fctix5
+          dbus
+          coreutils
+        ]
+      }"'
   '';
 
   nativeBuildInputs = [
