@@ -114,7 +114,8 @@ in
 
     polkitPowerRules = mkEnableOption ''
       a polkit rule letting members of `wheel` reboot, power off and inhibit
-      the lid switch from a bcon session
+      the lid switch from a bcon session.
+      Note that this rule applies to any session of a wheel user, including SSH
     '';
 
     disableBluezSeatMonitoring = mkEnableOption ''
