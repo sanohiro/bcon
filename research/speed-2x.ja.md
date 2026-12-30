@@ -72,3 +72,27 @@ Docker Linux ARM64、rustc 1.100.1、release の bench_shaped_rows を ABBA BAAB
 レビューで空の継続セル、結合文字、特殊描画の全コードポイントは従来経路に残ることを確認。
 単体 812 件、CLI 2 件、Fira Code での整形 7 件と Parallels virgl の
 native_style_operators_respect_grid_and_highlight_boundaries が成功。
+
+## 4. 履歴の区間配列を最初に 2 個だけ確保する案は不採用
+
+基準は df66b30。[Konsole の CompactHistoryScroll](https://github.com/KDE/konsole/blob/master/src/history/compact/CompactHistoryScroll.cpp)
+は文字列の領域と行境界を分けている。bcon の行ごとの余りを確認したところ、
+1 個 32 バイトの Span を初回に 4 個分確保していた。各行の先頭で
+reserve_exact(2) を試し、再利用時の容量は維持した。
+
+Docker ARM64 release、bench_history_rows の 200 列・履歴 1 万行。
+ABBA BAAB 各 4 回の中央値。出力のみの 1 行あたりの確保量と履歴が満杯のときの速度。
+
+| 入力 | B/行 | MB/s |
+| --- | ---: | ---: |
+| 無装飾 | 304 → 304 | 433 → 470 |
+| 日本語 | 448 → 384 | 348 → 389 |
+| リンク付き | 688 → 624 | 85 → 68 |
+| 色付き ASCII | 448 → 448 | 190 → 168 |
+| 色付き日本語 | 576 → 577 | 189 → 138 |
+
+初回確保も別に 32 バイト要素の Vec を 2 万行作って確認した。
+3 個の場合は 47 → 79 ns/行、5 個の場合は 78 → 184 ns/行（ABBA 4 周の上側中央値）。
+レビューで 3 個目の追加確保と、再利用される配列では最初の確保量が効かないことを確認。
+実行負荷の変動を考慮しても、色付き行で節約できず初回の負担も増すため戻した。
+単体 812 件と CLI 2 件は成功。
