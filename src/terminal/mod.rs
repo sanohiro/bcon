@@ -6261,6 +6261,34 @@ mod animation_tests {
     }
 
     #[test]
+    #[ignore = "local direct RGBA transfer benchmark"]
+    fn bench_direct_rgba() {
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080)] {
+            let mut t = Terminal::for_test(100, 37);
+            t.set_cell_size(10, 20);
+            let first = format!("\x1b_Ga=T,s={w},v={h},f=32,C=1,q=2,m=1;\x1b\\");
+            let chunk = format!("\x1b_Gm=1;{}\x1b\\", "/".repeat(4096));
+            let mut times = Vec::new();
+            let len = w * h * 4;
+            assert_eq!(len % 3072, 0);
+            for n in 0..23 {
+                let start = std::time::Instant::now();
+                feed_output(&mut t, first.as_bytes());
+                for _ in 0..len / 3072 { feed_output(&mut t, chunk.as_bytes()); }
+                feed_output(&mut t, b"\x1b_Gm=0;\x1b\\");
+                if n >= 3 { times.push(start.elapsed()); }
+                assert_eq!(t.images.images.len(), 1);
+                let image = t.images.images.values().next().unwrap();
+                assert_eq!(image.data.len(), len);
+                assert_eq!(image.data[len-1], 255);
+            }
+            times.sort_unstable();
+            let cap = t.images.images.values().next().unwrap().data.capacity();
+            eprintln!("rgba {w} {} {cap} {}", times[9].as_micros(), t.images.video_spare.capacity());
+        }
+    }
+
+    #[test]
     fn truncated_rgb_replacement_does_not_expose_the_old_tail() {
         let mut term = Terminal::for_test(10, 4);
         term.set_cell_size(10, 20);
