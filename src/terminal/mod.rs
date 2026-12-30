@@ -4862,7 +4862,7 @@ impl Terminal {
         while let Some(row) = self.grid.display_row(line, history) {
             // Keep compact history compact, even when a delimiter is unmatched.
             columns.clear();
-            let content = if let Some(ascii) = row.ascii() {
+            let content = if let Some(ascii) = row.search_ascii() {
                 std::str::from_utf8(ascii).unwrap_or_default()
             } else {
                 text.clear();
@@ -4881,8 +4881,16 @@ impl Terminal {
                 else { depth -= 1; }
                 false
             };
-            let mut chars = content.char_indices();
-            let found = if forward { chars.find(&mut matches) } else { chars.rfind(&mut matches) };
+            let found = if start.is_ascii() && target.is_ascii() {
+                // ASCII delimiters cannot occur inside a multibyte UTF-8 character.
+                let bytes = content.as_bytes();
+                let mut hits = memchr::memchr2_iter(start as u8, target as u8, bytes)
+                    .map(|i| (i, bytes[i] as char));
+                if forward { hits.find(&mut matches) } else { hits.rfind(&mut matches) }
+            } else {
+                let mut chars = content.char_indices();
+                if forward { chars.find(&mut matches) } else { chars.rfind(&mut matches) }
+            };
             if let Some((byte, _)) = found {
                 self.copy_mode_move(line as isize - first as isize, column(byte) as isize - cm.cursor_col as isize);
                 return;
@@ -6644,6 +6652,39 @@ mod animation_tests {
     }
 
     #[test]
+    #[ignore = "local copy mode benchmark"]
+    fn bench_copy_rows() {
+        for (name, row) in [
+            ("plain", "sample output"),
+            ("styled", "\x1b[32msample\x1b[m output"),
+            ("mixed", "日本語 sample output"),
+            ("nested", "(sample) output"),
+        ] {
+            let mut t = Terminal::test_with_scrollback(100, 37, 20000);
+            let chunk = format!("{row}\r\n").repeat(100);
+            for _ in 0..210 { feed_output(&mut t, chunk.as_bytes()); }
+            feed_output(&mut t, b")\r");
+            t.enter_copy_mode();
+            let mut copy = [std::time::Duration::ZERO; 31];
+            let mut jump = copy;
+            for i in 0..copy.len() {
+                let start = std::time::Instant::now();
+                let text = t.range_text(0, 0, 0, 19999, 100);
+                copy[i] = start.elapsed();
+                assert_eq!(text.lines().count(), 20000);
+                let start = std::time::Instant::now();
+                t.copy_mode_matching_bracket();
+                jump[i] = start.elapsed();
+                assert_eq!(t.scroll_offset, 0);
+            }
+            copy.sort();
+            jump.sort();
+            eprintln!("{name} copy {:?}", copy[15]);
+            eprintln!("{name} jump {:?}", jump[15]);
+        }
+    }
+
+    #[test]
     #[ignore = "local search throughput benchmark"]
     fn bench_search_rows() {
         for (name, text) in [
@@ -7996,6 +8037,17 @@ mod review_regression_tests {
         assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
         t.copy_mode_glyph(true);
         assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
+    }
+
+    #[test]
+    fn bracket_jump_skips_styled_pairs_and_maps_utf8_in_both_directions() {
+        let mut t = term(12, 2, "(\r\n\x1b[32m(a)\x1b[m\r\n日(x)語)\r\nok".as_bytes());
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        t.copy_mode_matching_bracket();
+        assert_eq!(t.copy_mode.unwrap().cursor_col, 7);
+        t.copy_mode_matching_bracket();
+        assert_eq!((t.scroll_offset, t.copy_mode.unwrap().cursor_col), (2, 0));
     }
 
     #[test]
