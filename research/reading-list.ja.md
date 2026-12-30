@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [新興・実験的 OSS](#新興実験的-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [新興・実験的 OSS](#新興実験的-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -196,6 +196,21 @@
 | [入力から表示完了まで](../src/latency.rs) | [DXVK の DXGI 実装](https://github.com/doitsujin/dxvk/tree/master/src/dxgi) のフレーム遅延制御 | 大量出力中に表示待ちのフレーム数を制限すると、打鍵の遅延と出力速度はどう変わるか。 |
 | [起動時の環境確認](../src/main.rs) | [Steam Linux Runtime](https://github.com/ValveSoftware/steam-runtime) の依存関係管理 | ディストリビューション間で初期化の成否が分かれたとき、ホストの GPU ドライバーと共有ライブラリのどの版を記録するか。 |
 | [再現試験](../tests/automation/README.md) | [Proton](https://github.com/ValveSoftware/Proton) のログ出力と環境変数による設定 | 特定の環境だけで起きる描画不具合を、既定設定から一つずつ条件を変えて再現するには何をログに残すか。 |
+
+## 端末の応答性と TTY の信頼性
+
+まず大量出力中の別ペインへの打鍵、画面幅を往復させたときの文字とカーソル、VT 切替後の入力復帰を調べる。上流の数値は測定範囲が異なる。パーサー単体、PTY を含む処理、表示完了までの時間を分け、同じ入力と画面サイズで bcon の変更前後を比較する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 出力中の打鍵 [`process_all_pty`](../src/pane/tab.rs) | [Alacritty の `pty_read` と `MAX_LOCKED_READ`](https://github.com/alacritty/alacritty/blob/master/alacritty_terminal/src/event_loop.rs)・[ghostty-xterm-bench の負荷試験](https://github.com/mxschmitt/ghostty-xterm-bench) | 一つのペインに色付きログを流し、別ペインで入力をエコーする。読み取りを一度に処理する量を変え、毎秒の処理量と打鍵から表示完了までの p99 を併記する。 |
+| 分割入力 [VT パーサー](../src/terminal/parser.rs) | [vtty の差分試験](https://github.com/pindash-io/vtty#testing)と[ベンチマーク](https://github.com/pindash-io/vtty/tree/main/bench)・[xutf の文字幅計算](https://github.com/can1357/xutf) | 絵文字、結合文字、CSI を含む短い列を各バイト位置で分割する。一括入力と画面・表示幅・端末応答が一致するか確認してから解析速度を測る。 |
+| VT の互換性 [`csi_dispatch`](../src/terminal/parser.rs) | [termemu の tmux 差分試験](https://github.com/ricochet1k/termemu/blob/HEAD/docs/semantics.md#differential-testing-against-tmux)・[vt55](https://github.com/hazyhaar/vt55)・[Ntilde の適合試験表](https://github.com/benyblack/ntilde/blob/main/docs/ghostty-gaps/vt_conformance_tooling.md) | 右端での折り返し待ち、部分消去、代替画面からの復帰を短い入力列にする。画面とカーソルの差を記録し、仕様上の違いと不具合を分ける。 |
+| 幅変更と選択範囲 [グリッド](../src/terminal/grid.rs) | [tmux の `grid_reflow`](https://github.com/tmux/tmux/blob/master/grid.c)・[xterm.js の BufferReflow](https://github.com/xtermjs/xterm.js/blob/master/src/common/buffer/BufferReflow.ts)・[Tessera](https://github.com/takispanag/tessera) | 全角文字を右端に置き、履歴をまたいで選択したまま 80 → 39 → 80 桁に戻す。明示的な改行、コピー結果、カーソルの論理位置を比較する。 |
+| 履歴の常駐量 [`compact_history`](../src/terminal/grid.rs) | [Phosphor の比較実験と棄却した試行](https://github.com/2018kguo/phosphor/blob/HEAD/docs/benchmarks.md) | 同じメモリ上限で残る行数と、同じ内容を保持したときの RSS を別々に測る。ASCII、漢字、結合文字で最古の行と検索結果も照合する。 |
+| セッション再接続 [PTY](../src/terminal/pty.rs) | [Forgetty](https://github.com/vikgmdev/forgetty) の PTY 所有プロセスと表示の分離・[ptyd の保存と復元の計測](https://github.com/2018kguo/ptyd/blob/HEAD/bench/README.md) | 再接続を試作する場合、切断中に出力とサイズ変更が重なっても末尾の欠落や二重表示がないか。シェルの生存と代替画面の復元を別々に判定する。 |
+| VT 切替と再検出 [DRM デバイス](../src/drm/device.rs) | [opalterm](https://github.com/OpalAayan/opalterm) の libseat とモニター再検出 | 別 VT で画面構成を変えて戻ったとき、入力が二重に届かず、各ペインの端末サイズと表示領域が一致するか。 |
+| ログインと復旧 [QEMU 試験](../tests/automation/qemu/console_recovery.py) | [ghostty-kms のコンソール試験](https://github.com/KritR/ghostty-kms/blob/main/tests/qemu/e2e-console.sh)・[Linux の TTY 時刻更新試験](https://github.com/torvalds/linux/blob/master/tools/testing/selftests/tty/tty_tstamp_update.c) | QEMU 内で描画初期化に失敗した VT から通常のログインに戻れるか確認する。別試験で入力と出力を分け、TTY の時刻更新と logind のアイドル判定を照合する。 |
 
 ## 新興・実験的 OSS
 
