@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -84,6 +84,21 @@
 | 小さな更新の集約 [`upload_if_dirty`](../src/font/lcd_atlas.rs) | [wgpu の StagingBelt](https://github.com/gfx-rs/wgpu/blob/trunk/wgpu/src/util/belt.rs) は小さな書き込みに中継バッファを再利用する | GLES で利用可能な場合にピクセル転送バッファ（PBO）を交替で使い、現行の直接転送と比べる。追加コピーと再利用時の待ちを含めて、どの転送量から有利か。 |
 | 画像の部分更新 [`CachedTexture`](../src/gpu/image_renderer.rs) | [ANGLE の TextureGL](https://github.com/google/angle/blob/main/src/libANGLE/renderer/gl/TextureGL.cpp) の行単位転送とパディング処理 | 奇数幅の画像と行末に余白のある切り出しで、行の長さを GL に指定する場合と連続領域に詰め直す場合を比べる。右端の色ずれや行ずれも確認する。 |
 | 画像の直接出力 [`prepare_pixels`](../src/drm/scanout.rs) | [Smithay の DRM コンポジター](https://github.com/Smithay/smithay/blob/master/src/backend/drm/compositor/mod.rs) のバッファ選択と同期 | 全画面画像の直接出力と GPU 合成でコピー回数と完了待ちを比べる。カーソルを重ねて合成に戻すとき、色や表示順が変わらないか実機で確認する。直接出力の確認には合成前の画面キャプチャだけでは足りない。 |
+
+### 実機なしで試せる GPU 描画
+
+[現行の LCD 描画](../src/gpu/lcd_renderer_instanced.rs)は GLES 3.0 のインスタンス描画で複数の字形をまとめて送る。[GPU 研究計画](../docs/text-plan/gpu.ja.md)に沿い、まず現行経路を対照に、拡大時の一文字と画像の縮小から試す。追加機能を無効にした場合も同じ入力で確認する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 拡大時の字形 [R06・R08](../docs/text-plan/gpu.ja.md) | HarfBuzz の [hb-gpu](https://github.com/harfbuzz/harfbuzz/blob/main/src/hb-gpu.cc) は CPU で符号化した輪郭をフラグメントシェーダーで画素化する。[GLSL 版](https://github.com/harfbuzz/harfbuzz/blob/main/src/hb-gpu.h) は GLES 3.0 に対応する。 | 対応版の HarfBuzz で「警」を拡大し、FreeType で目標サイズに描き直した結果と比べる。斜線の段差、横画の隙間、初回の準備時間、再描画時の転送量を記録する。小さい本文でも同じ利点があるか。 |
+| タイルごとの描画準備 [R09](../docs/text-plan/gpu.ja.md) | [Pathfinder](https://github.com/servo/pathfinder) の CPU で描画を準備する方式と計算シェーダーを使う方式 | 罫線や曲線が密な画面で、空のタイルを飛ばすと描画量がどれだけ減るか。カーソルだけの更新ではタイル分けのコストも含める。 |
+| 画像の補間 [`filtered_image`](../src/gpu/image_renderer.rs) | [Khronos VK-GL-CTS の GLES 3.0 テクスチャ試験](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/modules/gles3/functional/es3fTextureFilteringTests.cpp) | 半透明の境界を持つ画像を端数倍率で縮小し、CPU で計算した参照色との差を測る。切り出しの外側を原色で塗り、隣の画素の混入を検出する。 |
+| 大きな画像の縮小 [画像レンダラー](../src/gpu/image_renderer.rs) | [ANGLE の計算シェーダー試験](https://github.com/google/angle/blob/main/src/tests/gl_tests/ComputeShaderTest.cpp)・[Khronos のワークグループ試験](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/modules/gles31/functional/es31fComputeShaderBuiltinVarTests.cpp) | GLES 3.1 以上で必要な形式と上限を確認できた場合に、縮小結果を事前生成して再利用する。奇数寸法で端の書き込みと同期後の読み出しを確認し、現行方式と初回・反復表示の時間、追加メモリを比較する。 |
+
+[既存の試験手順](../tests/automation/README.md)に従い、まず `tests/automation/gpu-bench llvmpipe` で基準を取る。`BCON_TEST_TEXT_DIR` に空のディレクトリを指定すると、書体を準備した環境で 12・14・16・20 px の比較画像を保存できる。新しい方式は別途試験に加え、使用したレンダラー、GLES の版、実際に通った描画経路を記録する。未対応時は GLES 3.0 の通常描画に戻ることも確認する。
+
+[過去の GLES 試験](../docs/performance.md#eight-gles-rendering-experiments)では llvmpipe と実 GPU で差分描画の効果が異なった。ソフトウェア描画では画素の正しさ、転送量、描画命令数を確認できる。実 GPU での速度と消費電力、パネル上の色は実機での評価に残す。
 
 ## 画像と動画
 
