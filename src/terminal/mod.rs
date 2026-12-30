@@ -4477,12 +4477,12 @@ impl Terminal {
                 return;
             }
             let index = row - evicted;
-            // A complete plain row needs no byte-to-cell map. Only a
+            // A complete ASCII row needs no byte-to-cell map. Only a
             // single byte is safe to match independently across soft wraps.
             let continues = row + 1 < total && self.grid.line_wrapped(index);
             if pattern.is_none() && line.is_empty() && (query.len() == 1 || !continues) {
                 if let Some(bytes) = self.grid.display_row(index, self.grid.scrollback_len())
-                    .and_then(|r| r.ascii())
+                    .and_then(|r| r.search_ascii())
                 {
                     if query.len() == 1 {
                         s.matches.ascii_hits(row, bytes, query.as_bytes()[0]);
@@ -6639,6 +6639,36 @@ mod animation_tests {
     }
 
     #[test]
+    #[ignore = "local search throughput benchmark"]
+    fn bench_search_rows() {
+        for (name, text) in [
+            ("plain", "PASS sample output"),
+            ("styled", "\x1b[32mPASS\x1b[m sample output"),
+            ("mixed", "\x1b[32mPASS\x1b[m 開発中 ✅ sample output"),
+            ("wrapped", &"PASS sample output ".repeat(7)),
+        ] {
+            let mut t = Terminal::test_with_scrollback(100, 37, 20000);
+            let chunk = format!("{text}\r\n").repeat(100);
+            for _ in 0..210 { feed_output(&mut t, chunk.as_bytes()); }
+            t.start_search();
+            for (query, regex) in [("missing", false), ("PASS", false), ("^PASS", true)] {
+                let s = t.search.as_mut().unwrap();
+                s.query = query.into();
+                s.regex = regex;
+                let mut times = [std::time::Duration::ZERO; 31];
+                for time in &mut times {
+                    let start = std::time::Instant::now();
+                    t.execute_search();
+                    *time = start.elapsed();
+                }
+                times.sort();
+                let count = t.search.as_ref().unwrap().matches.len();
+                eprintln!("{name} {query} {count} {:?}", times[15]);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "local history allocation and search benchmark"]
     fn bench_history_memory() {
         fn rss() -> usize {
@@ -6750,6 +6780,22 @@ mod animation_tests {
         t.scroll_back(t.grid.scrollback_len());
         assert_eq!(t.get_search_matches_for_display_row(0).last(), Some(&(78, 80, 39)));
         assert_eq!(t.get_search_matches_for_display_row(1)[0], (0, 4, 39));
+    }
+
+    #[test]
+    fn styled_ascii_search_preserves_overlaps_and_link_text() {
+        let mut t = Terminal::test_with_scrollback(8, 2, 8);
+        feed_output(&mut t, b"\x1b[32maa\x1b[ma\x1b]8;;https://example.org\x1b\\b\x1b]8;;\x1b\\\r\n2\r\n3");
+        let row = t.grid.display_row(0, t.grid.scrollback_len()).unwrap();
+        assert_eq!(row.ascii(), None);
+        assert_eq!(row.search_ascii(), Some(b"aaab    ".as_slice()));
+        t.start_search();
+        t.append_search_text("aa");
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 0, 0, 2), (0, 1, 0, 3)]);
+        t.search.as_mut().unwrap().query = "ab".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 2, 0, 4)]);
     }
 
     #[test]

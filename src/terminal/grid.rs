@@ -670,6 +670,16 @@ impl<'a> DisplayRow<'a> {
         self.0.plain().map(|bytes| &bytes[..self.1])
     }
 
+    /// Styles and links preserve byte offsets. Wrap padding is omitted from search text.
+    pub(super) fn search_ascii(self) -> Option<&'a [u8]> {
+        if self.0.cells.get().is_some() || !self.0.spans.iter().all(|span| matches!(span,
+            Span::Styled { pen, .. } if !pen.attrs.contains(CellAttrs::WIDE_SPACER)))
+        {
+            return None;
+        }
+        Some(&self.0.ascii[..self.1])
+    }
+
     /// The pane clear covers these runs. Compact ASCII cannot contain
     /// hyperlinks or transition glyphs. Dense rows need the cell scan.
     pub fn foreground_only(self) -> bool {
