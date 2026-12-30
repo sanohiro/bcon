@@ -17,6 +17,9 @@ use std::str::FromStr;
 fn regular_char(cell: &Cell) -> char {
     if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT) {
         ' '
+    } else if let [byte] = cell.grapheme.as_bytes() {
+        // A one-byte grapheme cannot be a cluster or a custom-drawn symbol.
+        char::from(*byte)
     } else {
         let ch = cell.ch();
         // A multi-scalar cell needs its own glyphs and offsets. Keep it out
