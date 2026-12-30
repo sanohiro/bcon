@@ -1207,6 +1207,12 @@ fn single_line_paste(text: &str) -> String {
     result
 }
 
+/// Skip full blocks of terminal padding before the caller trims the remainder.
+fn skip_padding_blocks(mut text: &str) -> &str {
+    while let Some(prefix) = text.strip_suffix("        ") { text = prefix; }
+    text
+}
+
 fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
     // Preserve word boundaries without forwarding terminal controls to the PTY.
     let replace = |ch: char| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t');
@@ -3497,7 +3503,7 @@ impl Terminal {
             if let Some(line) = self.grid.display_row(index, self.grid.scrollback_len())
                 .filter(|_| col_start < col_end)
             {
-                if let Some(bytes) = line.ascii() {
+                if let Some(bytes) = line.search_ascii() {
                     // History keeps its old width while the alternate screen is resized.
                     let end = col_end.min(bytes.len());
                     result.push_str(std::str::from_utf8(&bytes[col_start.min(end)..end]).unwrap());
@@ -3513,7 +3519,7 @@ impl Terminal {
                 }
             }
             if row == er || !self.grid.line_wrapped(first_line + row) {
-                result.truncate(line_start + result[line_start..].trim_end().len());
+                result.truncate(line_start + skip_padding_blocks(&result[line_start..]).trim_end().len());
                 if row < er { result.push('\n'); }
             }
         }
@@ -4513,12 +4519,7 @@ impl Terminal {
             };
             if let Some(re) = pattern.as_ref() {
                 // A regex end anchor refers to visible text, not right-side padding.
-                let mut text = line.as_str();
-                if s.regex {
-                    // Short log lines often have dozens of padding cells.
-                    while let Some(prefix) = text.strip_suffix("        ") { text = prefix; }
-                    text = text.trim_end_matches(' ');
-                }
+                let text = if s.regex { skip_padding_blocks(line).trim_end_matches(' ') } else { line.as_str() };
                 for m in re.find_iter(text).filter(|m| !m.is_empty()) {
                     record(m.start(), m.end() - 1);
                 }
@@ -6826,6 +6827,21 @@ mod animation_tests {
         t.scroll_back(t.grid.scrollback_len());
         assert_eq!(t.get_search_matches_for_display_row(0).last(), Some(&(78, 80, 39)));
         assert_eq!(t.get_search_matches_for_display_row(1)[0], (0, 4, 39));
+    }
+
+    #[test]
+    fn copying_styled_history_keeps_wrap_spaces_and_trims_unicode_at_line_end() {
+        let mut t = Terminal::test_with_scrollback(16, 2, 8);
+        feed_output(&mut t, "\x1b[32mabc             def\x1b[m　\r\n2\r\n3".as_bytes());
+        assert_eq!(t.range_text(0, 0, 1, 1, 16), "bc             def");
+        assert_eq!(t.range_text(0, 0, 1, 0, 16), "bc");
+        assert_eq!(t.range_text(0, 0, 4, 0, 15), "");
+        t.start_search();
+        let s = t.search.as_mut().unwrap();
+        s.regex = true;
+        s.query = "def　$".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(1, 0, 1, 5)]);
     }
 
     #[test]
