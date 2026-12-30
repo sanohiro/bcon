@@ -29,6 +29,8 @@ struct PhasedGlyphKey {
 }
 
 pub const ATLAS_SIDE: u32 = 2048;
+// NEAREST samples the glyph itself. Leave one clear texel on each side.
+const GLYPH_GAP: u32 = 2;
 const _: () = assert!(ATLAS_SIDE * 2 <= u16::MAX as u32);
 
 /// Glyph information
@@ -544,7 +546,7 @@ impl LcdGlyphAtlas {
         let mut glyphs = HashMap::default();
 
         // Shelf packing initial position
-        let pad = 4u32;
+        let pad = GLYPH_GAP;
         let mut cursor_x = 4u32;
         let mut cursor_y = 0u32;
         let mut row_height = 0u32;
@@ -918,7 +920,7 @@ impl LcdGlyphAtlas {
             bh -= (bearing_y - self.ascent) as u32;
             bearing_y = self.ascent;
         }
-        let pad = 4u32;
+        let pad = GLYPH_GAP;
 
         if self.cursor_x + bw + pad > self.atlas_width {
             self.cursor_y += self.row_height + pad;

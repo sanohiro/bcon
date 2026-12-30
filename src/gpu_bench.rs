@@ -2260,3 +2260,31 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
         fbo.destroy(gl);
     });
 }
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans Mono and Noto Sans CJK JP"]
+fn bench_cjk_atlas_capacity() {
+    use crate::font::{fontconfig::FontFinder, freetype::FaceSource, FtFont};
+    with_gl(|gl| {
+        let finder = FontFinder::new().unwrap();
+        for size in [16, 24, 48] {
+            let mode = LcdMode::Grayscale;
+            let load = |name| FtFont::load(FaceSource::File(finder.find_font(name).unwrap()),
+                size, mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), size,
+                None, Some(load("Noto Sans CJK JP")), mode, LcdFilterMode::Default,
+                None, false, HintingMode::Light).unwrap();
+            let mut count = 0;
+            for ch in '一'..='鿿' {
+                atlas.ensure_glyph(ch);
+                if atlas.is_full() { break; }
+                count += 1;
+            }
+            assert!(atlas.is_full(), "check CJK font coverage");
+            eprintln!("{size}px: {count} ideographs before recycling");
+            atlas.upload_if_dirty(gl);
+            assert!(atlas.recycle_if_full());
+            atlas.destroy(gl);
+        }
+    });
+}
