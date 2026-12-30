@@ -5565,7 +5565,7 @@ impl Grid {
             && !self.scrollback_wrapped.iter().chain(&self.wrapped_lines).any(|&v| v)
             && self.scrollback.iter().chain(&self.cells).all(|row| {
                 if let Some(cells) = row.cells.get() {
-                    return cells.get(new_cols..).is_none_or(|tail| row_content_len(tail) == 0)
+                    return cells.get(new_cols..).is_none_or(|tail| !tail.iter().any(is_content_cell))
                         && cells.get(new_cols - 1).is_none_or(|cell| cell.width != 2);
                 }
                 row.rich_end() <= new_cols
@@ -5664,7 +5664,7 @@ impl Grid {
                 reflowed_rows.resize_with(reflowed_rows.len() + extra, || Row::blank(new_cols));
                 reflowed_wrapped.resize(reflowed_rows.len(), false);
             } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && !old_row(start).bookmark && here.is_empty()
-                && end == start + 1 && row_content_len(&logical.cells) == 0
+                && end == start + 1 && !logical.cells.iter().any(is_content_cell)
                 && !marks[..4].iter().flatten().any(|&(row, _)| row == start)
             {
                 continue;
@@ -5739,7 +5739,7 @@ impl Grid {
 
             let first_chunk = reflowed_rows.len();
             for (i, chunk) in chunks.into_iter().enumerate() {
-                if row_content_len(&chunk) != 0 { content_end = content_end.max(reflowed_rows.len() + 1); }
+                if chunk.iter().any(is_content_cell) { content_end = content_end.max(reflowed_rows.len() + 1); }
                 reflowed_rows.push(Row::from_reflow(chunk));
                 reflowed_wrapped.push(i < n_chunks - 1);
             }
@@ -5981,18 +5981,15 @@ fn trailing_fill(cells: &[Cell]) -> Option<&Cell> {
     cells.last().filter(|c| c.bg != Color::Default && **c == (Cell { bg: c.bg, ..Cell::default() }))
 }
 
-/// Count the number of meaningful (non-empty) cells from the start of a row.
-/// Returns the position after the last non-default cell.
+fn is_content_cell(cell: &Cell) -> bool {
+    cell.grapheme.as_str() != " " || cell.bg != Color::Default || cell.fg != Color::Default
+        || !cell.attrs.difference(CellAttrs::WIDE_SPACER).is_empty() || cell.width != 1 || cell.hyperlink.is_some()
+        || cell.underline_style != UnderlineStyle::None || cell.underline_color.is_some()
+}
+
+/// Position after the last meaningful cell, including styled blanks.
 fn row_content_len(cells: &[Cell]) -> usize {
-    let mut last_non_empty = 0;
-    for (i, cell) in cells.iter().enumerate() {
-        if cell.grapheme.as_str() != " " || cell.bg != Color::Default || cell.fg != Color::Default
-            || !cell.attrs.difference(CellAttrs::WIDE_SPACER).is_empty() || cell.width != 1 || cell.hyperlink.is_some()
-            || cell.underline_style != UnderlineStyle::None || cell.underline_color.is_some() {
-            last_non_empty = i + 1;
-        }
-    }
-    last_non_empty
+    cells.iter().rposition(is_content_cell).map_or(0, |i| i + 1)
 }
 
 #[cfg(test)]

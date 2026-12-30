@@ -156,3 +156,17 @@ ABBA BAAB 各 4 回の中央値。
 
 Parallels の bench_terminal_scroll でも CJK 1 万行の第 3 バッチは 828 → 848 µs。
 端末で安定した改善がなく、全角区間の二重管理も避けたいので試作を戻した。
+
+## 8. リフローで行の内容を見つけ次第、走査を終える案を採用
+
+基準は 543291e。[Ghostty の PageList](https://github.com/ghostty-org/ghostty/blob/main/src/terminal/PageList.zig)
+は行末の空白を右から探す。bcon では内容の有無を知りたいだけの 3 箇所でも
+全セルを調べていた。末尾の位置は rposition、有無は any に分けた。
+レビューで、背景色、前景色、属性、幅、リンク、下線の判定を変えず、
+WIDE_SPACER だけの通常幅空白を従来通りに扱うことを確認した。
+
+第 5 節と同じ bench_history_memory で 100 → 20 列への変更を比較。
+ABBA BAAB 各 4 回の中央値は Docker 66.45 → 65.40 ms、Parallels CPU 1 固定
+41.93 → 38.99 ms。Docker はばらつきが大きい。Parallels で順番を反転して
+各 12 回追加しても 40.42 → 37.55 ms。分割前後の 2 枚の PNG はともに
+8aa3590 と一致。debug と release の単体各 812 件、CLI 2 件、virgl 9 件が成功。
