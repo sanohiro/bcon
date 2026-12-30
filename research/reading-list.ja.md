@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [ログインとシェル](#ログインシェルセッション管理) · [新興・実験的 OSS](#新興実験的-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [SIMD](#simdcpu高速化) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [ログインとシェル](#ログインシェルセッション管理) · [新興・実験的 OSS](#新興実験的-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -34,6 +34,31 @@
 | バイト位置からの逆引き [`search_line`](../src/terminal/grid.rs) | [Ropey が使う](https://github.com/cessen/ropey/blob/master/Cargo.toml) [str_indices の文字位置変換](https://docs.rs/str_indices/latest/str_indices/chars/index.html) | 全角や結合文字を含む区間だけ幅を補正すると、どこまで索引を省けるか。文字数とセル数が異なる行で比べる。 |
 | 正規表現検索 [`search_slice`](../src/terminal/mod.rs) | [Rust regex の戦略選択](https://github.com/rust-lang/regex/blob/master/regex-automata/src/meta/strategy.rs) の `Prefilter` | ほぼ全行が候補になる式と、まれな固定接頭辞を含む式で何が律速か。長い論理行で入力待ちを増やさず行末判定を保てるか。 |
 | 大量の検索結果 [`Run`](../src/terminal/search_matches.rs) | [roaring-rs](https://github.com/RoaringBitmap/roaring-rs) の `rank`・`select` と [Roaring の比較論文](https://roaringbitmap.org/publications/) | 等間隔の圧縮が効かない不規則な単一文字ヒットで、密度別の格納が有利か。前後移動と古い行の削除も含める。 |
+
+## SIMD・CPU高速化
+
+まず[既存の ASCII 走査](../docs/performance.md#printable-ascii-scanning)と [Kitty の RGB 復号](../docs/performance.md#direct-rgb-decoding-with-avx2-and-neon)を基準にする。同じ CPU でスカラー版、現行版、試作版を比較し、実際に使った命令セットを記録する。短い入力は 1 回の処理時間、長い連続入力は毎秒の処理量を測る。大量出力中は打鍵から表示完了までの p99 も確認する。
+
+### 文字列と検索
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 印字可能区間 [`printable_prefix`](../src/terminal/grid.rs) | [StringZilla](https://github.com/ashvardanian/StringZilla) のバイト集合検索・[memchr](https://github.com/BurntSushi/memchr) の短い入力処理・[simdjson](https://github.com/simdjson/simdjson) の構造文字をビットマスクにまとめる手法 | 先頭、中央、末尾に ESC、DEL、日本語の先頭バイトを置く。最初の境界で止める方式と複数の位置を一括で求める方式で、色付きログの再走査量と処理時間を比べる。 |
+| UTF-8 と表示幅 [`process_vte_range`](../src/terminal/mod.rs) | [simdutf](https://github.com/simdutf/simdutf)・[simdutf8](https://github.com/rusticstuff/simdutf8) の検証と [xutf](https://github.com/can1357/xutf) の書記素・文字幅処理 | 日本語、結合濁点、絵文字を各バイト位置で分割し、不正列も混ぜる。未完の末尾、置換文字の数、カーソル位置を現行版と照合し、事前検証による二度読みのコストを測る。 |
+| 履歴検索 [`scan_search`・`search_slice`](../src/terminal/mod.rs) | [bstr](https://github.com/BurntSushi/bstr) のバイト列検索・[Hyperscan](https://github.com/intel/hyperscan) の複数パターン照合 | 単一の固定文字列と複数の正規表現を分ける。初回の準備時間、繰り返し検索の時間、折り返しをまたぐ一致範囲を確認する。 |
+
+### 字形と画像
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 字形マスク [文字アトラス](../src/font/lcd_atlas.rs) | libass の [輪郭の画素化](https://github.com/libass/libass/blob/master/libass/x86/rasterizer.asm)と[マスク合成](https://github.com/libass/libass/blob/master/libass/x86/blend_bitmaps.asm) | 12〜16 px の漢字と罫線で細線や隙間が保たれるか。初回のラスタライズとキャッシュ済みの再表示を分けて測る。 |
+| CPU での描画と合成 [文字と画像の比較条件](#描画速度と画質の比較) | [Blend2D](https://github.com/blend2d/blend2d)・[Vello CPU](https://github.com/linebender/vello/tree/main/vello_cpu)・[Pixman](https://gitlab.freedesktop.org/pixman/pixman)・[tpt-raster](https://github.com/tpt-solutions/tpt-raster) | 同じ半透明の図形を重ね、初回の準備時間と反復合成の時間を分ける。同じ合成式ではスカラー版との差を画素単位で調べる。 |
+| 画像の縮小 [`weighted_sample`](../src/gpu/image_renderer.rs) | [fast_image_resize](https://github.com/Cykooz/fast_image_resize)・[pic-scale](https://github.com/awxkee/pic-scale) | フィルター、色空間、アルファの扱いを揃え、CPU で縮小してから転送する場合と現行の GPU 処理を比べる。透明な縁の色にじみ、転送量、表示までの時間を記録する。 |
+| 画素の転送 [`copy_rows`](../src/drm/video.rs)・[`decode_rgb`](../src/terminal/kitty/rgb.rs) | [libyuv](https://chromium.googlesource.com/libyuv/libyuv/) の行単位の形式変換と simdutf の Base64 復号 | 奇数幅と行末に余白のある画像で、復号とアルファ追加をまとめた現行処理と分けた場合を比較する。行末の画素、色順、コピー回数を確認する。 |
+
+### 命令セットの選択と端数処理
+
+Rust での実行時の選択は [Fearless SIMD](https://github.com/linebender/fearless_simd) と [pulp](https://docs.rs/pulp/)、ベクトル演算の表現は [wide](https://github.com/Lokathor/wide) を参照する。[Google Highway](https://github.com/google/highway)、[SIMDe](https://github.com/simd-everywhere/simde)、[Vector Class](https://github.com/vectorclass/version2) とも比較し、[AVX2](../src/terminal/grid.rs) と [NEON](../src/neon.rs) で共通に試せる入力を作る。長さ 0、各ベクトル幅の前後 1 バイト、開始位置がずれた入力で結果を照合し、短い処理では命令セットの選択にかかる時間も含める。
 
 ## 文字の形と読みやすさ
 
