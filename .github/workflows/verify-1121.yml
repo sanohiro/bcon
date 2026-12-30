@@ -15,23 +15,29 @@ jobs:
           persist-credentials: false
       - run: |
           test -c /dev/kvm
-          sudo setfacl -m u:"$(id -un)":rw /dev/kvm || sudo chown "$(id -un)" /dev/kvm
           sudo apt-get update
           sudo apt-get install -y libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev libinput-dev libudev-dev libdbus-1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libseat-dev libsystemd-dev pkg-config cmake clang python3-pil fonts-dejavu-core fonts-noto-cjk qemu-system-x86 qemu-utils genisoimage openssh-client curl binutils
+          sudo udevadm settle
+          sudo chown "$(id -un)" /dev/kvm
+          ls -l /dev/kvm
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu max -display none -S -monitor stdio <<<quit
           echo /usr/bin >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare and run main regression suite
+        id: suite
         run: tests/automation/qemu/test
       - name: Mixed workload
-        if: always() && hashFiles('work/qemu/mono.ttf') != ''
+        if: always() && steps.suite.outcome != 'skipped'
         run: tests/automation/qemu/compare --term bcon --only mixed
       - name: Console recovery
-        if: always() && hashFiles('work/qemu/mono.ttf') != ''
+        if: always() && steps.suite.outcome != 'skipped'
         run: tests/automation/qemu/test console-recovery crash
       - name: Bochs VGA
-        if: always()
+        if: always() && steps.suite.outcome != 'skipped'
         run: tests/automation/qemu/test issue58
-      - uses: actions/upload-artifact@v4
+      - if: failure()
+        run: find work/qemu -name qemu.log -exec tail -n 6 {} \;
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: input-frames
