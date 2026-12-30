@@ -15,33 +15,6 @@ jobs:
           run-id: 52674404136
           github-token: ${{ github.token }}
       - run: |
-          for f in bochs-*/input{,-bcon}.png; do
+          for f in $(find . -name input.png -o -name input-bcon.png); do
             echo "FRAME $f $(base64 -w0 "$f")"
           done
-  kvm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 65
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: 58df940eb6c5fa12b92ac7f0cb450b2c9ac326ab
-          persist-credentials: false
-      - run: |
-          test -c /dev/kvm
-          sudo apt-get update
-          sudo apt-get install -y libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev libinput-dev libudev-dev libdbus-1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libseat-dev libsystemd-dev pkg-config cmake clang python3-pil fonts-dejavu-core fonts-noto-cjk qemu-system-x86 qemu-utils genisoimage openssh-client curl binutils
-          sudo udevadm settle
-          sudo chown "$(id -un)" /dev/kvm
-          ls -l /dev/kvm
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu max -display none -S -monitor stdio <<<quit
-          echo /usr/bin >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Prepare and run main regression suite
-        id: suite
-        run: tests/automation/qemu/test
-      - name: Repeat cases in separate guests if the suite failed
-        if: failure()
-        run: |
-          tests/automation/qemu/test --only input key-modes kitty-state kitty-keys kitty-pad paste-bytes drag-history copy-history vt geometry wide-cursor row-damage history mouse wheel touchpad
-          rest=$(cd tests/automation/qemu && python3 -c 'import run; print(" ".join(run.CASES[run.CASES.index("events"):]))')
-          tests/automation/qemu/test --only $rest
