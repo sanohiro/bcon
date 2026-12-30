@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [ログインとシェル](#ログインシェルセッション管理) · [新興・実験的 OSS](#新興実験的-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -196,3 +196,49 @@
 | [入力から表示完了まで](../src/latency.rs) | [DXVK の DXGI 実装](https://github.com/doitsujin/dxvk/tree/master/src/dxgi) のフレーム遅延制御 | 大量出力中に表示待ちのフレーム数を制限すると、打鍵の遅延と出力速度はどう変わるか。 |
 | [起動時の環境確認](../src/main.rs) | [Steam Linux Runtime](https://github.com/ValveSoftware/steam-runtime) の依存関係管理 | ディストリビューション間で初期化の成否が分かれたとき、ホストの GPU ドライバーと共有ライブラリのどの版を記録するか。 |
 | [再現試験](../tests/automation/README.md) | [Proton](https://github.com/ValveSoftware/Proton) のログ出力と環境変数による設定 | 特定の環境だけで起きる描画不具合を、既定設定から一つずつ条件を変えて再現するには何をログに残すか。 |
+
+## 端末の応答性と TTY の信頼性
+
+まず大量出力中の別ペインへの打鍵、画面幅を往復させたときの文字とカーソル、VT 切替後の入力復帰を調べる。上流の数値は測定範囲が異なる。パーサー単体、PTY を含む処理、表示完了までの時間を分け、同じ入力と画面サイズで bcon の変更前後を比較する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 大量出力と描画待ち [`wait_for_activity`](../src/main.rs) | C 実装の [foot の描画ワーカー](https://codeberg.org/dnkl/foot/src/branch/master/render.c)・[st の `minlatency` と `maxlatency`](https://git.suckless.org/st/file/x.c.html)・[xterm の `jumpScroll`](https://github.com/ThomasDickey/xterm-snapshots/blob/master/charproc.c) | まず短い出力をまとめる待ち時間だけを変え、次に連続スクロールの描画回数と行ごとの処理分担を調べる。単発入力と連続出力で、打鍵から表示までの p99、CPU 使用率、最終画面の一致を確認する。 |
+| 出力中の打鍵 [`process_all_pty`](../src/pane/tab.rs) | [Alacritty の `pty_read` と `MAX_LOCKED_READ`](https://github.com/alacritty/alacritty/blob/master/alacritty_terminal/src/event_loop.rs)・[ghostty-xterm-bench の負荷試験](https://github.com/mxschmitt/ghostty-xterm-bench) | 一つのペインに色付きログを流し、別ペインで入力をエコーする。読み取りを一度に処理する量を変え、毎秒の処理量と打鍵から表示完了までの p99 を併記する。 |
+| 分割入力 [VT パーサー](../src/terminal/parser.rs) | [vtty の差分試験](https://github.com/pindash-io/vtty#testing)と[ベンチマーク](https://github.com/pindash-io/vtty/tree/main/bench)・[xutf の文字幅計算](https://github.com/can1357/xutf) | 絵文字、結合文字、CSI を含む短い列を各バイト位置で分割する。一括入力と画面・表示幅・端末応答が一致するか確認してから解析速度を測る。 |
+| VT の互換性 [`csi_dispatch`](../src/terminal/parser.rs) | [termemu の tmux 差分試験](https://github.com/ricochet1k/termemu/blob/HEAD/docs/semantics.md#differential-testing-against-tmux)・[vt55](https://github.com/hazyhaar/vt55)・[Ntilde の適合試験表](https://github.com/benyblack/ntilde/blob/main/docs/ghostty-gaps/vt_conformance_tooling.md) | 右端での折り返し待ち、部分消去、代替画面からの復帰を短い入力列にする。画面とカーソルの差を記録し、仕様上の違いと不具合を分ける。 |
+| 幅変更と選択範囲 [グリッド](../src/terminal/grid.rs) | [tmux の `grid_reflow`](https://github.com/tmux/tmux/blob/master/grid.c)・[xterm.js の BufferReflow](https://github.com/xtermjs/xterm.js/blob/master/src/common/buffer/BufferReflow.ts)・[Tessera](https://github.com/takispanag/tessera) | 全角文字を右端に置き、履歴をまたいで選択したまま 80 → 39 → 80 桁に戻す。明示的な改行、コピー結果、カーソルの論理位置を比較する。 |
+| 履歴の常駐量 [`compact_history`](../src/terminal/grid.rs) | [Phosphor の比較実験と棄却した試行](https://github.com/2018kguo/phosphor/blob/HEAD/docs/benchmarks.md) | 同じメモリ上限で残る行数と、同じ内容を保持したときの RSS を別々に測る。ASCII、漢字、結合文字で最古の行と検索結果も照合する。 |
+| セッション再接続 [PTY](../src/terminal/pty.rs) | [Forgetty](https://github.com/vikgmdev/forgetty) の PTY 所有プロセスと表示の分離・[ptyd の保存と復元の計測](https://github.com/2018kguo/ptyd/blob/HEAD/bench/README.md) | 再接続を試作する場合、切断中に出力とサイズ変更が重なっても末尾の欠落や二重表示がないか。シェルの生存と代替画面の復元を別々に判定する。 |
+| VT 切替と再検出 [DRM デバイス](../src/drm/device.rs) | [opalterm](https://github.com/OpalAayan/opalterm) の libseat とモニター再検出 | 別 VT で画面構成を変えて戻ったとき、入力が二重に届かず、各ペインの端末サイズと表示領域が一致するか。 |
+| ログインと復旧 [QEMU 試験](../tests/automation/qemu/console_recovery.py) | [ghostty-kms のコンソール試験](https://github.com/KritR/ghostty-kms/blob/main/tests/qemu/e2e-console.sh)・[Linux の TTY 時刻更新試験](https://github.com/torvalds/linux/blob/master/tools/testing/selftests/tty/tty_tstamp_update.c) | QEMU 内で描画初期化に失敗した VT から通常のログインに戻れるか確認する。別試験で入力と出力を分け、TTY の時刻更新と logind のアイドル判定を照合する。 |
+
+## ログイン・シェル・セッション管理
+
+[ログイン用ラッパー](../packaging/bcon-login.c)は環境を整えて `/bin/login` に引き継ぐ。[シェル監視処理](../src/terminal/pty/session.rs)を使う場合も PAM セッションは login が管理する。通常の VT ログインを対照に、最初のペインと追加ペインで起動時の環境、ジョブ制御、終了時の挙動を比べる。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| ログインシェルの起動 [`supports_shell`](../src/terminal/pty/session.rs) | [util-linux の login](https://github.com/util-linux/util-linux/blob/master/login-utils/login.c)・[shadow-utils](https://github.com/shadow-maint/shadow/blob/master/src/login.c)・[uutils/shadow](https://github.com/uutils/shadow)・[BusyBox](https://github.com/mirror/busybox/tree/master/loginutils) | `login --shell` の有無で起動経路を分け、登録シェル、`argv[0]`、`HOME`、`SHELL`、`TERM`、作業ディレクトリを照合する。 |
+| VT の引き継ぎ [サービス](../bcon@.service) | [kmscon](https://github.com/kmscon/kmscon)・[greetd](https://git.sr.ht/~kennylevinsen/greetd)・[tuigreet](https://github.com/tuigreet/tuigreet)・[Ly](https://github.com/fairyglade/ly) | 起動の中断、ログアウト、再ログインを繰り返し、同じ VT に入力待ちのプロンプトが二つ残らないか。端末のエコーと画面が復帰するか。 |
+| 最後のペインとセッション寿命 [`start_session`](../src/terminal/pty/session.rs) | [systemd の pam_systemd](https://github.com/systemd/systemd/blob/main/src/login/pam_systemd.c)・[tmux](https://github.com/tmux/tmux)・[Zellij](https://github.com/zellij-org/zellij) | 主シェルを先に閉じた場合と最後に閉じた場合で、子プロセスの終了と logind セッションの終了を別々に追う。同じユーザーの別 VT も確認する。 |
+| 初期化と初回表示 [シェル起動](../src/terminal/pty/session.rs) | [Bash の起動ファイル](https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html)・[Zsh の初期化](https://github.com/zsh-users/zsh/blob/master/Src/init.c)・[dash](https://git.kernel.org/pub/scm/utils/dash/dash.git/)・[Nushell](https://github.com/nushell/nushell) | シェルごとに初期化ファイルの読み込み順と回数を記録する。最小設定と普段の設定で、プロセス起動から最初のプロンプト表示までを測る。 |
+| ログインとジョブ再開 [シェル監視処理](../src/terminal/pty/session.rs) | [ksh93 の初期化](https://github.com/ksh93/ksh/blob/dev/src/cmd/ksh93/sh/main.c)と[ジョブ制御](https://github.com/ksh93/ksh/blob/dev/src/cmd/ksh93/sh/jobs.c) | 通常の VT、最初のペイン、追加ペインで `.profile` と `ENV` が指すファイルの読み込み順を比べる。対話ジョブの停止と `fg` の前後で前景プロセスグループと端末のエコー設定を確認する。 |
+| ジョブ制御 [PTY](../src/terminal/pty.rs) | [fish の前景プロセスグループ制御](https://github.com/fish-shell/fish-shell/blob/master/src/exec.rs)・[brush](https://github.com/reubeno/brush)・[Yash](https://github.com/magicant/yash)・[yash-rs](https://github.com/magicant/yash-rs) | パイプラインを Ctrl+Z で停止し、`bg`、`fg`、Ctrl+C の順に操作する。前景グループと端末設定が戻り、隣のペインで動くジョブに影響しないか。 |
+| 作業ディレクトリとコマンド境界 [端末パーサー](../src/terminal/parser.rs) | [Ghostty](https://ghostty.org/docs/features/shell-integration)・[kitty](https://sw.kovidgoyal.net/kitty/shell-integration/)・[WezTerm](https://wezterm.org/shell-integration.html) | OSC 7 と OSC 133 の通知を別々に記録する。空白や日本語を含むパス、複数行の入力、コマンド中断後に、作業ディレクトリと出力範囲を正しく判断できるか。 |
+| プロンプトと履歴 [自動試験](../tests/automation/README.md) | [Starship](https://github.com/starship/starship)・[Atuin](https://github.com/atuinsh/atuin) | 同じシェルで各ツールを個別に有効化し、初回表示とコマンド終了後の再表示を測る。履歴検索を取り消したときに入力行とカーソル位置が戻るか。 |
+
+## 新興・実験的 OSS
+
+AI の利用状況は各プロジェクトの README で作者が説明した範囲を記す。以下は bcon で未検証の候補。まず同じ入力でアトラスの転送量と打鍵の遅延を測り、効果が出なかった条件も残す。
+
+| 参考にする実装・資料 | AI の利用とライセンス | bcon で次に比べること |
+| --- | --- | --- |
+| [tenebraetermy](https://github.com/tenebraemiles/tenebraetermy) の [字形アトラス](https://github.com/tenebraemiles/tenebraetermy/blob/main/src/atlas.rs) | AI 支援による学習用の実装。GPL v3 | [文字](../src/font/lcd_atlas.rs)と[絵文字](../src/font/emoji.rs)を交互に追加し、アトラスを作り直す直前の転送予約が古い領域に書き込まれないか確認する。 |
+| [stvt](https://github.com/SteVioDE/stvt) の [変更範囲の集約](https://github.com/SteVioDE/stvt/blob/main/src/font.zig) | Claude Code で試作。MIT | [`upload_if_dirty`](../src/font/lcd_atlas.rs) で離れた字形を一つの矩形にまとめる場合と分ける場合の転送バイト数と呼び出し回数を比べる。 |
+| [zt](https://github.com/midasdf/zt) の描画頻度の調整と [zt-bench](https://github.com/midasdf/zt-bench) | 両方とも LLM 生成コードを含む。各 README に MIT と記載 | [自動試験](../tests/automation/README.md)で CPU を 1 コアに固定し、大量出力中の処理量、最大 RSS、打鍵から表示完了までの p99 を測る。Xvfb と DRM の測定値は別に記録する。 |
+| [yaft-drm](https://github.com/gprocunier/yaft-drm) の VT 上の Sixel 表示 | AI 利用は未確認。MIT | 同じ仮想端末の画面条件で Sixel 画像と罫線を混ぜ、スクロール後の画像の欠けや残像を[比較する](../tests/automation/README.md)。 |
+| [GlyphView](https://github.com/arpnghosh/glyphview) の Slug 方式の CPU 実装 | 初期に Claude を一部利用。MIT | [輪郭描画の試験](../docs/text-plan/gpu.ja.md)で単純な輪郭の字形を拡大し、曲線の端と細線を比較する。複合グリフは上流の未対応項目。 |
+| [AffineUI](https://github.com/affineui/affineui) の fontstash と stb_truetype | 作者によると大半が AI 生成。MIT、同梱ライブラリは個別条件 | [字形キャッシュ](../src/font/lcd_atlas.rs)で英数字と漢字を混ぜた場合の初回描画時間と再表示時のキャッシュ命中率を比べる。 |
+
+関連資料の [CowTerm](https://github.com/jamierpond/CowTerm) は作者が AI を使った個人開発と説明している。ライセンスは未確認のため、公開説明にある CoreText の字形アトラスと GPU 合成を調査候補に留める。選択範囲とカーソルだけが動いたとき、bcon で再利用できる描画データを調べる。
