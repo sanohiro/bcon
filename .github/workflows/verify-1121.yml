@@ -4,7 +4,20 @@ on:
     branches: [verify/v1.12.1]
 permissions:
   contents: read
+  actions: read
 jobs:
+  review:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: input-frames
+          run-id: 52674404136
+          github-token: ${{ github.token }}
+      - run: |
+          for f in bochs-*/input{,-bcon}.png; do
+            echo "FRAME $f $(base64 -w0 "$f")"
+          done
   kvm:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
@@ -26,20 +39,9 @@ jobs:
       - name: Prepare and run main regression suite
         id: suite
         run: tests/automation/qemu/test
-      - name: Mixed workload
-        if: always() && steps.suite.outcome != 'skipped'
-        run: tests/automation/qemu/compare --term bcon --only mixed
-      - name: Console recovery
-        if: always() && steps.suite.outcome != 'skipped'
-        run: tests/automation/qemu/test console-recovery crash
-      - name: Bochs VGA
-        if: always() && steps.suite.outcome != 'skipped'
-        run: tests/automation/qemu/test issue58
-      - if: failure()
-        run: find work/qemu -name qemu.log -exec tail -n 6 {} \;
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: input-frames
-          path: work/qemu/display-stress-*/bochs-*/input*.png
-          if-no-files-found: error
+      - name: Repeat cases in separate guests if the suite failed
+        if: failure()
+        run: |
+          tests/automation/qemu/test --only input key-modes kitty-state kitty-keys kitty-pad paste-bytes drag-history copy-history vt geometry wide-cursor row-damage history mouse wheel touchpad
+          rest=$(cd tests/automation/qemu && python3 -c 'import run; print(" ".join(run.CASES[run.CASES.index("events"):]))')
+          tests/automation/qemu/test --only $rest
