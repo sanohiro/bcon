@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-30
+
+### NixOS support
+
+Thank you to [@ChaosTheChaotic](https://github.com/ChaosTheChaotic) for contributing the Nix flake, package, NixOS module and build checks in [#148](https://github.com/sanohiro/bcon/pull/148).
+
+The module starts bcon on `tty2` by default. Set `programs.bcon.ttys` to choose other consoles. If bcon fails to start three times in three minutes, the console falls back to a standard login prompt. See the installation guide in [English](https://github.com/sanohiro/bcon/blob/v1.12.1/docs/installation.md) or [Japanese](https://github.com/sanohiro/bcon/blob/v1.12.1/docs/installation.ja.md).
+
+### Dependency update
+
+Thank you to [@vroby65](https://github.com/vroby65) for reporting [RUSTSEC-2026-0097](https://rustsec.org/advisories/RUSTSEC-2026-0097.html) and updating the locked version of `rand` from 0.8.5 to 0.8.6 in [#149](https://github.com/sanohiro/bcon/pull/149). The conditions described in the advisory have not been confirmed in bcon.
+
 ## [1.12.0] - 2026-12-27
 
 bcon 1.12.0 improves small text and reduces the memory needed for long terminal histories. On a 200-column terminal, a line of colored Japanese text in scrollback now takes 576 bytes, down from 9,911 bytes in our [ARM64 measurements](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/performance.md#december-22-2026-memory-of-history-fonts-and-shaders).
