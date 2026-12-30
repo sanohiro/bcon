@@ -166,6 +166,8 @@ Rust での実行時の選択は [Fearless SIMD](https://github.com/linebender/f
 
 ## 入力とペイン
 
+[2.x の研究候補 #156　キーテーブルの仕様案と研究計画](keytables.ja.md)
+
 [日本語入力と復旧の試験候補](../docs/follow-up.ja.md)・[マウスとタッチパッドの復旧記録](../docs/tty-reliability.ja.md#マウスとタッチパッドの中断と復旧)
 
 | 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
