@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [新興・実験的 OSS](#新興実験的-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [端末と TTY](#端末の応答性と-tty-の信頼性) · [ログインとシェル](#ログインシェルセッション管理) · [新興・実験的 OSS](#新興実験的-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -211,6 +211,20 @@
 | セッション再接続 [PTY](../src/terminal/pty.rs) | [Forgetty](https://github.com/vikgmdev/forgetty) の PTY 所有プロセスと表示の分離・[ptyd の保存と復元の計測](https://github.com/2018kguo/ptyd/blob/HEAD/bench/README.md) | 再接続を試作する場合、切断中に出力とサイズ変更が重なっても末尾の欠落や二重表示がないか。シェルの生存と代替画面の復元を別々に判定する。 |
 | VT 切替と再検出 [DRM デバイス](../src/drm/device.rs) | [opalterm](https://github.com/OpalAayan/opalterm) の libseat とモニター再検出 | 別 VT で画面構成を変えて戻ったとき、入力が二重に届かず、各ペインの端末サイズと表示領域が一致するか。 |
 | ログインと復旧 [QEMU 試験](../tests/automation/qemu/console_recovery.py) | [ghostty-kms のコンソール試験](https://github.com/KritR/ghostty-kms/blob/main/tests/qemu/e2e-console.sh)・[Linux の TTY 時刻更新試験](https://github.com/torvalds/linux/blob/master/tools/testing/selftests/tty/tty_tstamp_update.c) | QEMU 内で描画初期化に失敗した VT から通常のログインに戻れるか確認する。別試験で入力と出力を分け、TTY の時刻更新と logind のアイドル判定を照合する。 |
+
+## ログイン・シェル・セッション管理
+
+[ログイン用ラッパー](../packaging/bcon-login.c)は環境を整えて `/bin/login` に引き継ぐ。[シェル監視処理](../src/terminal/pty/session.rs)を使う場合も PAM セッションは login が管理する。通常の VT ログインを対照に、最初のペインと追加ペインで起動時の環境、ジョブ制御、終了時の挙動を比べる。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| ログインシェルの起動 [`supports_shell`](../src/terminal/pty/session.rs) | [util-linux の login](https://github.com/util-linux/util-linux/blob/master/login-utils/login.c)・[shadow-utils](https://github.com/shadow-maint/shadow/blob/master/src/login.c)・[uutils/shadow](https://github.com/uutils/shadow)・[BusyBox](https://github.com/mirror/busybox/tree/master/loginutils) | `login --shell` の有無で起動経路を分け、登録シェル、`argv[0]`、`HOME`、`SHELL`、`TERM`、作業ディレクトリを照合する。 |
+| VT の引き継ぎ [サービス](../bcon@.service) | [kmscon](https://github.com/kmscon/kmscon)・[greetd](https://git.sr.ht/~kennylevinsen/greetd)・[tuigreet](https://github.com/tuigreet/tuigreet)・[Ly](https://github.com/fairyglade/ly) | 起動の中断、ログアウト、再ログインを繰り返し、同じ VT に入力待ちのプロンプトが二つ残らないか。端末のエコーと画面が復帰するか。 |
+| 最後のペインとセッション寿命 [`start_session`](../src/terminal/pty/session.rs) | [systemd の pam_systemd](https://github.com/systemd/systemd/blob/main/src/login/pam_systemd.c)・[tmux](https://github.com/tmux/tmux)・[Zellij](https://github.com/zellij-org/zellij) | 主シェルを先に閉じた場合と最後に閉じた場合で、子プロセスの終了と logind セッションの終了を別々に追う。同じユーザーの別 VT も確認する。 |
+| 初期化と初回表示 [シェル起動](../src/terminal/pty/session.rs) | [Bash の起動ファイル](https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html)・[Zsh の初期化](https://github.com/zsh-users/zsh/blob/master/Src/init.c)・[dash](https://git.kernel.org/pub/scm/utils/dash/dash.git/)・[Nushell](https://github.com/nushell/nushell) | シェルごとに初期化ファイルの読み込み順と回数を記録する。最小設定と普段の設定で、プロセス起動から最初のプロンプト表示までを測る。 |
+| ジョブ制御 [PTY](../src/terminal/pty.rs) | [fish の前景プロセスグループ制御](https://github.com/fish-shell/fish-shell/blob/master/src/exec.rs)・[brush](https://github.com/reubeno/brush)・[Yash](https://github.com/magicant/yash)・[yash-rs](https://github.com/magicant/yash-rs) | パイプラインを Ctrl+Z で停止し、`bg`、`fg`、Ctrl+C の順に操作する。前景グループと端末設定が戻り、隣のペインで動くジョブに影響しないか。 |
+| 作業ディレクトリとコマンド境界 [端末パーサー](../src/terminal/parser.rs) | [Ghostty](https://ghostty.org/docs/features/shell-integration)・[kitty](https://sw.kovidgoyal.net/kitty/shell-integration/)・[WezTerm](https://wezterm.org/shell-integration.html) | OSC 7 と OSC 133 の通知を別々に記録する。空白や日本語を含むパス、複数行の入力、コマンド中断後に、作業ディレクトリと出力範囲を正しく判断できるか。 |
+| プロンプトと履歴 [自動試験](../tests/automation/README.md) | [Starship](https://github.com/starship/starship)・[Atuin](https://github.com/atuinsh/atuin) | 同じシェルで各ツールを個別に有効化し、初回表示とコマンド終了後の再表示を測る。履歴検索を取り消したときに入力行とカーソル位置が戻るか。 |
 
 ## 新興・実験的 OSS
 
