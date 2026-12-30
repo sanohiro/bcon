@@ -1,0 +1,39 @@
+name: Verify bcon 1.12.1 on KVM
+on:
+  push:
+    branches: [verify/v1.12.1]
+permissions:
+  contents: read
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 58df940eb6c5fa12b92ac7f0cb450b2c9ac326ab
+          persist-credentials: false
+      - run: |
+          test -c /dev/kvm
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm || sudo chown "$(id -un)" /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev libinput-dev libudev-dev libdbus-1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libseat-dev libsystemd-dev pkg-config cmake clang python3-pil fonts-dejavu-core fonts-noto-cjk qemu-system-x86 qemu-utils genisoimage openssh-client curl binutils
+          echo /usr/bin >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare and run main regression suite
+        run: tests/automation/qemu/test
+      - name: Mixed workload
+        if: always() && hashFiles('work/qemu/mono.ttf') != ''
+        run: tests/automation/qemu/compare --term bcon --only mixed
+      - name: Console recovery
+        if: always() && hashFiles('work/qemu/mono.ttf') != ''
+        run: tests/automation/qemu/test console-recovery crash
+      - name: Bochs VGA
+        if: always()
+        run: tests/automation/qemu/test issue58
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: input-frames
+          path: work/qemu/display-stress-*/bochs-*/input*.png
+          if-no-files-found: error
