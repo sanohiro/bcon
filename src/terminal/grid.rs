@@ -5854,25 +5854,24 @@ impl Grid {
             let mut line = LogicalLine { cells: Vec::new(), start_row, row_offsets: Vec::new() };
             for (_, (row, &wrapped)) in rows.by_ref() {
                 line.row_offsets.push(line.cells.len());
-                // A temporary expansion avoids populating the source OnceCell
-                // for every row while the new history is being built.
                 if let Some(cells) = row.cells.get() {
-                    extend_logical(&mut line.cells, cells, wrapped);
+                    line.cells.extend_from_slice(cells);
+                } else if line.cells.is_empty() {
+                    // Keep the temporary expansion as the logical line instead
+                    // of cloning its cells or filling the history cache.
+                    line.cells = row.expand();
                 } else {
-                    extend_logical(&mut line.cells, &row.expand(), wrapped);
+                    line.cells.extend(row.expand());
                 }
                 if !wrapped { break; }
+                // Reflow inserts fresh padding if a wide character wraps again.
+                if line.cells.last().is_some_and(|c| c.attrs.contains(CellAttrs::WIDE_SPACER)) {
+                    line.cells.pop();
+                }
             }
             Some(line)
         })
     }
-}
-
-/// Append a physical row to a logical line. The padding before a wide
-/// character that wrapped is dropped, so reflow can place it afresh.
-fn extend_logical(line: &mut Vec<Cell>, row: &[Cell], wrapped: bool) {
-    let padded = wrapped && row.last().is_some_and(|c| c.attrs.contains(CellAttrs::WIDE_SPACER));
-    line.extend_from_slice(&row[..row.len() - usize::from(padded)]);
 }
 
 /// A logical line: one or more physical rows joined by soft wraps
