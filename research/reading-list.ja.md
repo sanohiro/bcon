@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -52,6 +52,18 @@
 | COLRv1 の色と切り抜き [`render_colrv1`](../src/font/emoji.rs) | [Google Fonts の COLRv1 試験書体](https://github.com/googlefonts/color-fonts#colrv1-test-font) は静的・可変と ClipList の有無を比較できる | 端が欠ける原因を、色レイヤーのクリップ、字形の配置、セルへの切り抜きのどこまで絞れるか。 |
 | 罫線のつなぎ目 [`arms`](../src/drawing/box_lines.rs) | [Ghostty の方向別描画](https://github.com/ghostty-org/ghostty/blob/main/src/font/sprite/draw/box.zig)・[Unicode 罫線表](https://www.unicode.org/charts/PDF/U2500.pdf) | 細線・太線・二重線が交差するとき、奇数幅でも隣のセルと中心がそろい、二重線の内側がつぶれないか。 |
 | ブロックの面積 [`sextant`](../src/drawing/geometry.rs) | [GNOME VTE の自前描画 `sextant`](https://github.com/GNOME/vte/blob/master/src/minifont.cc) | 高さが 3 で割り切れないセルを六分割するとき、互いに補う図形を合わせると隙間も二重塗りもなく埋まるか。 |
+
+### 端末とエディタの文字描画
+
+まず同じ書体の 12・14・16 px で「警が」「!=」「→」と結合濁点を含む行を用意する。白地と黒地での静止画に加え、一文字編集、選択範囲の移動、同じ行が繰り返し現れるスクロールを比べる。補正は一度に一つだけ変え、初回と再表示を分けて、再整形した文字数・キャッシュの使用量・フレーム時間の p99 を記録する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 細線の濃さ [`LCD_FRAGMENT_SHADER`](../src/gpu/lcd_renderer_instanced.rs) | [kitty の `foreground_contrast_new`](https://github.com/kovidgoyal/kitty/blob/master/kitty/shaders/cell.slang) は前景と背景の輝度に応じて補正量を変える | 現行のガンマとコントラスト設定を基準に、白黒を反転しても細線の太さが揃い、漢字の隙間が残るか。補正を切った場合の描画時間も測る。 |
+| 配色と可読性 [LCD 文字の合成](../src/gpu/lcd_renderer_instanced.rs) | [Ghostty の文字頂点シェーダー](https://github.com/ghostty-org/ghostty/blob/main/src/renderer/shaders/glsl/cell_text.v.glsl) は最低コントラストを判定し、対象外の指定も扱う | 淡いコメント文字だけを読みやすくできるか。意図的に同色にした文字、選択色、罫線を含めて配色が変わる範囲を確認する。 |
+| 行の再整形 [`shape_render_row`](../src/font/shaper.rs) | [WezTerm の `line_to_ele_shape_cache`](https://github.com/wezterm/wezterm/blob/main/wezterm-gui/src/termwindow/render/screen_line.rs) | bcon の行キャッシュで選択色やカーソルだけが変わるときに何を再計算しているか。カーソル位置で合字を分ける場合も確認する。 |
+| 繰り返す文字列 [行のキャッシュ](../src/font/shaper.rs) | [Neovide の `CachingShaper`](https://github.com/neovide/neovide/blob/main/src/renderer/fonts/caching_shaper.rs) は文字列とスタイルをキーに描画用の TextBlob を再利用する | 行番号だけが変わるログで、行全体と同じ書式の部分文字列のどちらを再利用すると有利か。分割位置で合字や結合文字が崩れないか。 |
+| 字形の端数位置 [字形アトラス](../src/font/lcd_atlas.rs) | [cosmic-text の `SubpixelBin`](https://github.com/pop-os/cosmic-text/blob/main/src/glyph_cache.rs) は画素内の位置を軸ごとに 4 段階に分ける | セル幅は固定したまま、端数のある字形オフセットを整数に丸めた場合と比べる。結合記号の位置改善に対してアトラスの消費量がどれだけ増えるか。 |
 
 ## GPU 描画と合成
 
