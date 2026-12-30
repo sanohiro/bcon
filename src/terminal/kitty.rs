@@ -488,7 +488,26 @@ impl KittyDecoder {
             }
         }
         // Reserve geometrically before decode_append to avoid growing per chunk.
-        self.payload_buffer.reserve(upper);
+        let len = self.payload_buffer.len();
+        let cap = self.payload_buffer.capacity();
+        if len + upper > cap {
+            // Cap the last doubling at the raw frame size. Do not trust
+            // dimensions to allocate ahead of normal geometric growth.
+            let p = &self.params;
+            let mut needed = upper;
+            if len >= 64 * 1024 && p.transmission == KittyTransmission::Direct
+                && p.format == KittyFormat::Rgba && p.compression.is_none()
+            {
+                // Padding can put the upper bound two bytes past a full frame.
+                needed -= bytes.iter().rev().take(2).take_while(|&&b| b == b'=').count();
+                if let Ok(size) = rgba_size(p.width, p.height) {
+                    if len + needed <= size && size < cap * 2 {
+                        self.payload_buffer.reserve_exact(size - len);
+                    }
+                }
+            }
+            self.payload_buffer.reserve(needed);
+        }
         crate::latency::video(crate::latency::VideoStage::Decode, || {
             base64_simd::STANDARD.decode_append(bytes, &mut self.payload_buffer).is_ok()
         })
@@ -1866,6 +1885,21 @@ mod tests {
         assert_eq!(d.rgb.as_ref().unwrap().consumed, 3072);
         d.expire(std::time::Instant::now() + std::time::Duration::from_secs(61));
         assert_eq!(d.try_continuation(&data), None);
+    }
+
+    #[test]
+    fn direct_rgba_growth_stops_at_the_padded_frame_size() {
+        let mut d = KittyDecoder::new();
+        assert!(!d.process(b"a=T,f=32,s=257,v=257,m=1;").0);
+        assert_eq!(d.payload_buffer.capacity(), 0);
+        let input = vec![0x85; 257 * 257 * 4];
+        for chunk in input.chunks(3072) {
+            assert!(!d.process(format!("m=1;{}", b64_encode(chunk)).as_bytes()).0);
+        }
+        assert_eq!(d.payload_buffer, input);
+        assert!(d.payload_buffer.capacity() < input.len() * 3 / 2);
+        assert!(d.process(b"m=0;AAAA").0);
+        assert!(d.finish(1, false, Vec::new(), |_, _, _, _| unreachable!()).is_err());
     }
 
     #[test]
