@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -70,6 +70,20 @@
 | 画像の上の LCD 文字 [`z < 0`](../src/main.rs) → `text_renderer.flush` | [WebRender の文字シェーダー](https://github.com/mozilla-firefox/firefox/blob/main/gfx/wr/webrender/res/ps_text_run.glsl)・[合成式](https://github.com/servo/webrender/blob/main/webrender/doc/text-rendering.md)・[EXT_blend_func_extended](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_blend_func_extended.txt) | 画像も同じ FBO に描く場合、対応 GPU の二出力ブレンドとグレースケールを比べると、字幕の色縁と読みやすさはどう違うか。 |
 | 半透明画像の縮小 [`weighted_sample`](../src/gpu/image_renderer.rs)・`filtered_image` | [libplacebo の `pl_shader_set_alpha`・`pl_shader_linearize`](https://github.com/haasn/libplacebo/blob/master/src/shaders/colorspace.c)・[W3C の合成式](https://www.w3.org/TR/compositing-1/) | 透明部分に白や黒が入った PNG で、現行のアルファ事前乗算に加えて補間前に色を線形化すると、輪郭の明るさがどう変わるか。 |
 | 画面の読み戻し [`capture`](../src/screenshot.rs) | [Google Filament の `readPixels`](https://github.com/google/filament/blob/main/filament/backend/src/opengl/OpenGLDriver.cpp) と `GL_PIXEL_PACK_BUFFER` | PNG 化は既に子プロセスが担当。読み戻しの完了待ちもずらした場合、指定したフレームを保ったまま次のキー入力への遅れを減らせるか。 |
+
+### 描画速度と画質の比較
+
+まず同じ GPU・解像度・リフレッシュレートで、初めて表示する字形が多い場合とキャッシュ済みの場合を分ける。現行版と試作版で同じ入力を繰り返し、転送バイト数・転送回数・フレーム間隔の p50 と p99・打鍵からフリップ完了までの p99 を記録する。GPU の処理時間を測る場合は CPU が描画命令を発行する時間と分ける。
+
+画質は同じ書体・サイズ・背景色で静止画とスクロール中の連続フレームを保存し、等倍で比べる。転送方法だけを変えた場合は画素一致を確認する。描画方式を変えた場合は 12〜16 px の「警」「が」の隙間、罫線の継ぎ目、半透明画像の縁、移動時のちらつきを見る。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 字形の描画と [LCD 文字の合成](../src/gpu/lcd_renderer_instanced.rs) | [Vello の Sparse Strips](https://github.com/linebender/vello)・[ベンチマーク](https://github.com/linebender/vello/tree/main/vello_bench)・[画像の回帰試験](https://github.com/linebender/vello/tree/main/vello_tests) | 同じ字形の輪郭を並べた SVG で CPU と GPU の描画を比較する。端末では別途、字形アトラスを再利用する現行方式と、拡大時に輪郭から描き直す方式を比べる。 |
+| 拡大時の角と細線 [文字シェーダー](../src/gpu/shader.rs) | [msdfgen の多チャンネル距離場](https://github.com/Chlumsky/msdfgen) | 拡大時に角を保てるか。小さい漢字で線が潰れないか。距離場の生成時間とアトラスの占有量も測る。 |
+| 小さな更新の集約 [`upload_if_dirty`](../src/font/lcd_atlas.rs) | [wgpu の StagingBelt](https://github.com/gfx-rs/wgpu/blob/trunk/wgpu/src/util/belt.rs) は小さな書き込みに中継バッファを再利用する | GLES で利用可能な場合にピクセル転送バッファ（PBO）を交替で使い、現行の直接転送と比べる。追加コピーと再利用時の待ちを含めて、どの転送量から有利か。 |
+| 画像の部分更新 [`CachedTexture`](../src/gpu/image_renderer.rs) | [ANGLE の TextureGL](https://github.com/google/angle/blob/main/src/libANGLE/renderer/gl/TextureGL.cpp) の行単位転送とパディング処理 | 奇数幅の画像と行末に余白のある切り出しで、行の長さを GL に指定する場合と連続領域に詰め直す場合を比べる。右端の色ずれや行ずれも確認する。 |
+| 画像の直接出力 [`prepare_pixels`](../src/drm/scanout.rs) | [Smithay の DRM コンポジター](https://github.com/Smithay/smithay/blob/master/src/backend/drm/compositor/mod.rs) のバッファ選択と同期 | 全画面画像の直接出力と GPU 合成でコピー回数と完了待ちを比べる。カーソルを重ねて合成に戻すとき、色や表示順が変わらないか実機で確認する。直接出力の確認には合成前の画面キャプチャだけでは足りない。 |
 
 ## 画像と動画
 
