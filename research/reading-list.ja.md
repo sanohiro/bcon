@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -53,6 +53,18 @@
 | 罫線のつなぎ目 [`arms`](../src/drawing/box_lines.rs) | [Ghostty の方向別描画](https://github.com/ghostty-org/ghostty/blob/main/src/font/sprite/draw/box.zig)・[Unicode 罫線表](https://www.unicode.org/charts/PDF/U2500.pdf) | 細線・太線・二重線が交差するとき、奇数幅でも隣のセルと中心がそろい、二重線の内側がつぶれないか。 |
 | ブロックの面積 [`sextant`](../src/drawing/geometry.rs) | [GNOME VTE の自前描画 `sextant`](https://github.com/GNOME/vte/blob/master/src/minifont.cc) | 高さが 3 で割り切れないセルを六分割するとき、互いに補う図形を合わせると隙間も二重塗りもなく埋まるか。 |
 
+### 端末とエディタの文字描画
+
+まず同じ書体の 12・14・16 px で「警が」「!=」「→」と結合濁点を含む行を用意する。白地と黒地での静止画に加え、一文字編集、選択範囲の移動、同じ行が繰り返し現れるスクロールを比べる。補正は一度に一つだけ変え、初回と再表示を分けて、再整形した文字数・キャッシュの使用量・フレーム時間の p99 を記録する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 細線の濃さ [`LCD_FRAGMENT_SHADER`](../src/gpu/lcd_renderer_instanced.rs) | [kitty の `foreground_contrast_new`](https://github.com/kovidgoyal/kitty/blob/master/kitty/shaders/cell.slang) は前景と背景の輝度に応じて補正量を変える | 現行のガンマとコントラスト設定を基準に、白黒を反転しても細線の太さが揃い、漢字の隙間が残るか。補正を切った場合の描画時間も測る。 |
+| 配色と可読性 [LCD 文字の合成](../src/gpu/lcd_renderer_instanced.rs) | [Ghostty の文字頂点シェーダー](https://github.com/ghostty-org/ghostty/blob/main/src/renderer/shaders/glsl/cell_text.v.glsl) は最低コントラストを判定し、対象外の指定も扱う | 淡いコメント文字だけを読みやすくできるか。意図的に同色にした文字、選択色、罫線を含めて配色が変わる範囲を確認する。 |
+| 行の再整形 [`shape_render_row`](../src/font/shaper.rs) | [WezTerm の `line_to_ele_shape_cache`](https://github.com/wezterm/wezterm/blob/main/wezterm-gui/src/termwindow/render/screen_line.rs) | bcon の行キャッシュで選択色やカーソルだけが変わるときに何を再計算しているか。カーソル位置で合字を分ける場合も確認する。 |
+| 繰り返す文字列 [行のキャッシュ](../src/font/shaper.rs) | [Neovide の `CachingShaper`](https://github.com/neovide/neovide/blob/main/src/renderer/fonts/caching_shaper.rs) は文字列とスタイルをキーに描画用の TextBlob を再利用する | 行番号だけが変わるログで、行全体と同じ書式の部分文字列のどちらを再利用すると有利か。分割位置で合字や結合文字が崩れないか。 |
+| 字形の端数位置 [字形アトラス](../src/font/lcd_atlas.rs) | [cosmic-text の `SubpixelBin`](https://github.com/pop-os/cosmic-text/blob/main/src/glyph_cache.rs) は画素内の位置を軸ごとに 4 段階に分ける | セル幅は固定したまま、端数のある字形オフセットを整数に丸めた場合と比べる。結合記号の位置改善に対してアトラスの消費量がどれだけ増えるか。 |
+
 ## GPU 描画と合成
 
 [アトラス満杯時の記録](../docs/text-rendering.md#atlas-pressure-2026-12-23)・[頂点バッファの実測](../docs/performance.md#streaming-vertex-buffers-on-december-19-2026)・[GLES の比較実験](../docs/performance.md#eight-gles-rendering-experiments)・[色出力と拡縮の検討](../docs/text-plan/gpu.ja.md)
@@ -70,6 +82,35 @@
 | 画像の上の LCD 文字 [`z < 0`](../src/main.rs) → `text_renderer.flush` | [WebRender の文字シェーダー](https://github.com/mozilla-firefox/firefox/blob/main/gfx/wr/webrender/res/ps_text_run.glsl)・[合成式](https://github.com/servo/webrender/blob/main/webrender/doc/text-rendering.md)・[EXT_blend_func_extended](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_blend_func_extended.txt) | 画像も同じ FBO に描く場合、対応 GPU の二出力ブレンドとグレースケールを比べると、字幕の色縁と読みやすさはどう違うか。 |
 | 半透明画像の縮小 [`weighted_sample`](../src/gpu/image_renderer.rs)・`filtered_image` | [libplacebo の `pl_shader_set_alpha`・`pl_shader_linearize`](https://github.com/haasn/libplacebo/blob/master/src/shaders/colorspace.c)・[W3C の合成式](https://www.w3.org/TR/compositing-1/) | 透明部分に白や黒が入った PNG で、現行のアルファ事前乗算に加えて補間前に色を線形化すると、輪郭の明るさがどう変わるか。 |
 | 画面の読み戻し [`capture`](../src/screenshot.rs) | [Google Filament の `readPixels`](https://github.com/google/filament/blob/main/filament/backend/src/opengl/OpenGLDriver.cpp) と `GL_PIXEL_PACK_BUFFER` | PNG 化は既に子プロセスが担当。読み戻しの完了待ちもずらした場合、指定したフレームを保ったまま次のキー入力への遅れを減らせるか。 |
+
+### 描画速度と画質の比較
+
+まず同じ GPU・解像度・リフレッシュレートで、初めて表示する字形が多い場合とキャッシュ済みの場合を分ける。現行版と試作版で同じ入力を繰り返し、転送バイト数・転送回数・フレーム間隔の p50 と p99・打鍵からフリップ完了までの p99 を記録する。GPU の処理時間を測る場合は CPU が描画命令を発行する時間と分ける。
+
+画質は同じ書体・サイズ・背景色で静止画とスクロール中の連続フレームを保存し、等倍で比べる。転送方法だけを変えた場合は画素一致を確認する。描画方式を変えた場合は 12〜16 px の「警」「が」の隙間、罫線の継ぎ目、半透明画像の縁、移動時のちらつきを見る。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 字形の描画と [LCD 文字の合成](../src/gpu/lcd_renderer_instanced.rs) | [Vello の Sparse Strips](https://github.com/linebender/vello)・[ベンチマーク](https://github.com/linebender/vello/tree/main/vello_bench)・[画像の回帰試験](https://github.com/linebender/vello/tree/main/vello_tests) | 同じ字形の輪郭を並べた SVG で CPU と GPU の描画を比較する。端末では別途、字形アトラスを再利用する現行方式と、拡大時に輪郭から描き直す方式を比べる。 |
+| 拡大時の角と細線 [文字シェーダー](../src/gpu/shader.rs) | [msdfgen の多チャンネル距離場](https://github.com/Chlumsky/msdfgen) | 拡大時に角を保てるか。小さい漢字で線が潰れないか。距離場の生成時間とアトラスの占有量も測る。 |
+| 小さな更新の集約 [`upload_if_dirty`](../src/font/lcd_atlas.rs) | [wgpu の StagingBelt](https://github.com/gfx-rs/wgpu/blob/trunk/wgpu/src/util/belt.rs) は小さな書き込みに中継バッファを再利用する | GLES で利用可能な場合にピクセル転送バッファ（PBO）を交替で使い、現行の直接転送と比べる。追加コピーと再利用時の待ちを含めて、どの転送量から有利か。 |
+| 画像の部分更新 [`CachedTexture`](../src/gpu/image_renderer.rs) | [ANGLE の TextureGL](https://github.com/google/angle/blob/main/src/libANGLE/renderer/gl/TextureGL.cpp) の行単位転送とパディング処理 | 奇数幅の画像と行末に余白のある切り出しで、行の長さを GL に指定する場合と連続領域に詰め直す場合を比べる。右端の色ずれや行ずれも確認する。 |
+| 画像の直接出力 [`prepare_pixels`](../src/drm/scanout.rs) | [Smithay の DRM コンポジター](https://github.com/Smithay/smithay/blob/master/src/backend/drm/compositor/mod.rs) のバッファ選択と同期 | 全画面画像の直接出力と GPU 合成でコピー回数と完了待ちを比べる。カーソルを重ねて合成に戻すとき、色や表示順が変わらないか実機で確認する。直接出力の確認には合成前の画面キャプチャだけでは足りない。 |
+
+### 実機なしで試せる GPU 描画
+
+[現行の LCD 描画](../src/gpu/lcd_renderer_instanced.rs)は GLES 3.0 のインスタンス描画で複数の字形をまとめて送る。[GPU 研究計画](../docs/text-plan/gpu.ja.md)に沿い、まず現行経路を対照に、拡大時の一文字と画像の縮小から試す。追加機能を無効にした場合も同じ入力で確認する。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 拡大時の字形 [R06・R08](../docs/text-plan/gpu.ja.md) | HarfBuzz の [hb-gpu](https://github.com/harfbuzz/harfbuzz/blob/main/src/hb-gpu.cc) は CPU で符号化した輪郭をフラグメントシェーダーで画素化する。[GLSL 版](https://github.com/harfbuzz/harfbuzz/blob/main/src/hb-gpu.h) は GLES 3.0 に対応する。 | 対応版の HarfBuzz で「警」を拡大し、FreeType で目標サイズに描き直した結果と比べる。斜線の段差、横画の隙間、初回の準備時間、再描画時の転送量を記録する。小さい本文でも同じ利点があるか。 |
+| タイルごとの描画準備 [R09](../docs/text-plan/gpu.ja.md) | [Pathfinder](https://github.com/servo/pathfinder) の CPU で描画を準備する方式と計算シェーダーを使う方式 | 罫線や曲線が密な画面で、空のタイルを飛ばすと描画量がどれだけ減るか。カーソルだけの更新ではタイル分けのコストも含める。 |
+| 画像の補間 [`filtered_image`](../src/gpu/image_renderer.rs) | [Khronos VK-GL-CTS の GLES 3.0 テクスチャ試験](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/modules/gles3/functional/es3fTextureFilteringTests.cpp) | 半透明の境界を持つ画像を端数倍率で縮小し、CPU で計算した参照色との差を測る。切り出しの外側を原色で塗り、隣の画素の混入を検出する。 |
+| 大きな画像の縮小 [画像レンダラー](../src/gpu/image_renderer.rs) | [ANGLE の計算シェーダー試験](https://github.com/google/angle/blob/main/src/tests/gl_tests/ComputeShaderTest.cpp)・[Khronos のワークグループ試験](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/modules/gles31/functional/es31fComputeShaderBuiltinVarTests.cpp) | GLES 3.1 以上で必要な形式と上限を確認できた場合に、縮小結果を事前生成して再利用する。奇数寸法で端の書き込みと同期後の読み出しを確認し、現行方式と初回・反復表示の時間、追加メモリを比較する。 |
+
+[既存の試験手順](../tests/automation/README.md)に従い、まず `tests/automation/gpu-bench llvmpipe` で基準を取る。`BCON_TEST_TEXT_DIR` に空のディレクトリを指定すると、書体を準備した環境で 12・14・16・20 px の比較画像を保存できる。新しい方式は別途試験に加え、使用したレンダラー、GLES の版、実際に通った描画経路を記録する。未対応時は GLES 3.0 の通常描画に戻ることも確認する。
+
+[過去の GLES 試験](../docs/performance.md#eight-gles-rendering-experiments)では llvmpipe と実 GPU で差分描画の効果が異なった。ソフトウェア描画では画素の正しさ、転送量、描画命令数を確認できる。実 GPU での速度と消費電力、パネル上の色は実機での評価に残す。
 
 ## 画像と動画
 
@@ -140,3 +181,18 @@
 | GPU メモリ [`discard_retired`](../src/gpu/image_renderer.rs) | [DRM の fdinfo 出力](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_file.c)・[ドライバー別統計の定義](https://docs.kernel.org/gpu/drm-usage-stats.html) | 対応ドライバーで `drm-total-*` と `drm-resident-*` を追うと、画像切替やペイン閉鎖でどの領域が残るか。共有バッファの二重計上に注意する。 |
 | GPU の実行時間 [`bench_gpu_text`](../src/gpu_bench.rs) | [mpv の `gl_timer`](https://github.com/mpv-player/mpv/blob/master/video/out/opengl/ra_gl.c)・[EXT_disjoint_timer_query](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt) | 対応 GPU で結果を後から読み、時計が不連続な標本を除くと、`glFinish` までの時間のうち実際の描画はどれだけか。 |
 | 入力後に CPU が動いていない時間 [`key`](../src/latency.rs) → `flip_done` | [BCC の offcputime](https://github.com/iovisor/bcc/blob/master/tools/offcputime.py)・[Brendan Gregg の解説](https://www.brendangregg.com/FlameGraphs/offcpuflamegraphs.html)・[Perfetto のシステムトレース](https://perfetto.dev/docs/getting-started/system-tracing) | 遅いキー入力の外れ値は PTY 待ち、スレッドが実行可能になってからの待ち、フリップ待ちのどこに集まるか。 |
+
+## Steam と周辺の OSS
+
+[Gamescope の調査記録](../docs/gamescope.ja.md)には画像の補間、絵文字の透明度、入力、KMS の表示間隔をまとめた。次は実機で VRR の消費電力と複数 GPU 環境での復帰を調べる。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 描画開始時刻 [`wait_for_activity`](../src/main.rs) | [Gamescope の垂直同期予測](https://github.com/ValveSoftware/gamescope/blob/master/src/vblankmanager.cpp) | 同じ画面で VRR を有効・無効にし、静止時の消費電力と打鍵から表示完了までの p99 を比べる。 |
+| 画像の合成と [KMS 出力](../src/drm/scanout.rs) | [libliftoff のプレーン割り当て](https://gitlab.freedesktop.org/emersion/libliftoff) | 画像を別プレーンに載せられる条件は何か。文字や選択範囲が重なったときに GPU 合成へ戻しても表示順を保てるか。 |
+| [端子の再検出](../src/drm/hotplug.rs) | [SDL3 の KMSDRM バックエンド](https://github.com/libsdl-org/SDL/tree/main/src/video/kmsdrm) | 複数 GPU の実機で外部画面を外して復帰したとき、どのデバイスと表示モードを選び直すか。 |
+| [表示間隔の計測](../src/latency.rs) | [MangoHud](https://github.com/flightlessmango/MangoHud) のフレーム時間と電力の記録 | 連続スクロール中に計測周期を変え、記録処理自体が表示間隔の p99 に与える影響を測る。 |
+| [表示バッファの再利用](../src/drm/scanout.rs) | [Mesa の RADV](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/vulkan) の同期処理 | GPU の書き込み完了と KMS の表示終了をそれぞれどこで確認し、いつバッファを再利用できるか。 |
+| [入力から表示完了まで](../src/latency.rs) | [DXVK の DXGI 実装](https://github.com/doitsujin/dxvk/tree/master/src/dxgi) のフレーム遅延制御 | 大量出力中に表示待ちのフレーム数を制限すると、打鍵の遅延と出力速度はどう変わるか。 |
+| [起動時の環境確認](../src/main.rs) | [Steam Linux Runtime](https://github.com/ValveSoftware/steam-runtime) の依存関係管理 | ディストリビューション間で初期化の成否が分かれたとき、ホストの GPU ドライバーと共有ライブラリのどの版を記録するか。 |
+| [再現試験](../tests/automation/README.md) | [Proton](https://github.com/ValveSoftware/Proton) のログ出力と環境変数による設定 | 特定の環境だけで起きる描画不具合を、既定設定から一つずつ条件を変えて再現するには何をログに残すか。 |
