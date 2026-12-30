@@ -3741,15 +3741,18 @@ impl Grid {
             }
             return;
         }
+        // Between non-ASCII spans each byte occupies exactly one column.
+        let append_ascii = |start: usize, end: usize, line: &mut String, columns: &mut Vec<_>| {
+            if start == end { return; }
+            line.push_str(std::str::from_utf8(&row.ascii[start..end]).unwrap());
+            columns.extend((start..end).map(|col| bounds(col, col + 1)));
+        };
         let mut col = 0;
         for span in &row.spans {
             let spacer = span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::WIDE_SPACER));
             if matches!(span, Span::Styled { .. }) && !spacer { continue; }
-            while col < span.start() {
-                line.push(row.ascii[col] as char);
-                columns.push(bounds(col, col + 1));
-                col += 1;
-            }
+            append_ascii(col, span.start(), line, columns);
+            col = span.start();
             match span {
                 // Wrap padding is not text.
                 _ if spacer => col = span.end(),
@@ -3777,11 +3780,7 @@ impl Grid {
                 }
             }
         }
-        for &byte in &row.ascii[col..] {
-            line.push(byte as char);
-            columns.push(bounds(col, col + 1));
-            col += 1;
-        }
+        append_ascii(col, row.ascii.len(), line, columns);
     }
 
     #[cfg(test)]
