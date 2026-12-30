@@ -4513,7 +4513,12 @@ impl Terminal {
             };
             if let Some(re) = pattern.as_ref() {
                 // A regex end anchor refers to visible text, not right-side padding.
-                let text = if s.regex { line.trim_end_matches(' ') } else { line.as_str() };
+                let mut text = line.as_str();
+                if s.regex {
+                    // Short log lines often have dozens of padding cells.
+                    while let Some(prefix) = text.strip_suffix("        ") { text = prefix; }
+                    text = text.trim_end_matches(' ');
+                }
                 for m in re.find_iter(text).filter(|m| !m.is_empty()) {
                     record(m.start(), m.end() - 1);
                 }
