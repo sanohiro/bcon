@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [GPU 描画](#gpu-描画と合成) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -140,3 +140,18 @@
 | GPU メモリ [`discard_retired`](../src/gpu/image_renderer.rs) | [DRM の fdinfo 出力](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_file.c)・[ドライバー別統計の定義](https://docs.kernel.org/gpu/drm-usage-stats.html) | 対応ドライバーで `drm-total-*` と `drm-resident-*` を追うと、画像切替やペイン閉鎖でどの領域が残るか。共有バッファの二重計上に注意する。 |
 | GPU の実行時間 [`bench_gpu_text`](../src/gpu_bench.rs) | [mpv の `gl_timer`](https://github.com/mpv-player/mpv/blob/master/video/out/opengl/ra_gl.c)・[EXT_disjoint_timer_query](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt) | 対応 GPU で結果を後から読み、時計が不連続な標本を除くと、`glFinish` までの時間のうち実際の描画はどれだけか。 |
 | 入力後に CPU が動いていない時間 [`key`](../src/latency.rs) → `flip_done` | [BCC の offcputime](https://github.com/iovisor/bcc/blob/master/tools/offcputime.py)・[Brendan Gregg の解説](https://www.brendangregg.com/FlameGraphs/offcpuflamegraphs.html)・[Perfetto のシステムトレース](https://perfetto.dev/docs/getting-started/system-tracing) | 遅いキー入力の外れ値は PTY 待ち、スレッドが実行可能になってからの待ち、フリップ待ちのどこに集まるか。 |
+
+## Steam と周辺の OSS
+
+[Gamescope の調査記録](../docs/gamescope.ja.md)には画像の補間、絵文字の透明度、入力、KMS の表示間隔をまとめた。次は実機で VRR の消費電力と複数 GPU 環境での復帰を調べる。
+
+| 処理と bcon の入口 | 参考にする実装・資料 | 次に比べること |
+| --- | --- | --- |
+| 描画開始時刻 [`wait_for_activity`](../src/main.rs) | [Gamescope の垂直同期予測](https://github.com/ValveSoftware/gamescope/blob/master/src/vblankmanager.cpp) | 同じ画面で VRR を有効・無効にし、静止時の消費電力と打鍵から表示完了までの p99 を比べる。 |
+| 画像の合成と [KMS 出力](../src/drm/scanout.rs) | [libliftoff のプレーン割り当て](https://gitlab.freedesktop.org/emersion/libliftoff) | 画像を別プレーンに載せられる条件は何か。文字や選択範囲が重なったときに GPU 合成へ戻しても表示順を保てるか。 |
+| [端子の再検出](../src/drm/hotplug.rs) | [SDL3 の KMSDRM バックエンド](https://github.com/libsdl-org/SDL/tree/main/src/video/kmsdrm) | 複数 GPU の実機で外部画面を外して復帰したとき、どのデバイスと表示モードを選び直すか。 |
+| [表示間隔の計測](../src/latency.rs) | [MangoHud](https://github.com/flightlessmango/MangoHud) のフレーム時間と電力の記録 | 連続スクロール中に計測周期を変え、記録処理自体が表示間隔の p99 に与える影響を測る。 |
+| [表示バッファの再利用](../src/drm/scanout.rs) | [Mesa の RADV](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/vulkan) の同期処理 | GPU の書き込み完了と KMS の表示終了をそれぞれどこで確認し、いつバッファを再利用できるか。 |
+| [入力から表示完了まで](../src/latency.rs) | [DXVK の DXGI 実装](https://github.com/doitsujin/dxvk/tree/master/src/dxgi) のフレーム遅延制御 | 大量出力中に表示待ちのフレーム数を制限すると、打鍵の遅延と出力速度はどう変わるか。 |
+| [起動時の環境確認](../src/main.rs) | [Steam Linux Runtime](https://github.com/ValveSoftware/steam-runtime) の依存関係管理 | ディストリビューション間で初期化の成否が分かれたとき、ホストの GPU ドライバーと共有ライブラリのどの版を記録するか。 |
+| [再現試験](../tests/automation/README.md) | [Proton](https://github.com/ValveSoftware/Proton) のログ出力と環境変数による設定 | 特定の環境だけで起きる描画不具合を、既定設定から一つずつ条件を変えて再現するには何をログに残すか。 |
