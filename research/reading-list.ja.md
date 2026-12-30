@@ -1,6 +1,6 @@
 # bcon の処理別に次に読むソースと資料
 
-[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss)
+[文字列](#文字列と制御シーケンス) · [履歴と検索](#履歴と検索) · [文字の形](#文字の形と読みやすさ) · [端末とエディタ](#端末とエディタの文字描画) · [GPU 描画](#gpu-描画と合成) · [速度と画質](#描画速度と画質の比較) · [実機なしの試験](#実機なしで試せる-gpu-描画) · [画像と動画](#画像と動画) · [応答性](#pty-と表示のタイミング) · [入力とペイン](#入力とペイン) · [画面と TTY](#drm-と-tty-の復旧) · [起動と計測](#起動と計測) · [Steam 関連](#steam-と周辺の-oss) · [新興・実験的 OSS](#新興実験的-oss)
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。bcon での効果は未検証。
 
@@ -196,3 +196,18 @@
 | [入力から表示完了まで](../src/latency.rs) | [DXVK の DXGI 実装](https://github.com/doitsujin/dxvk/tree/master/src/dxgi) のフレーム遅延制御 | 大量出力中に表示待ちのフレーム数を制限すると、打鍵の遅延と出力速度はどう変わるか。 |
 | [起動時の環境確認](../src/main.rs) | [Steam Linux Runtime](https://github.com/ValveSoftware/steam-runtime) の依存関係管理 | ディストリビューション間で初期化の成否が分かれたとき、ホストの GPU ドライバーと共有ライブラリのどの版を記録するか。 |
 | [再現試験](../tests/automation/README.md) | [Proton](https://github.com/ValveSoftware/Proton) のログ出力と環境変数による設定 | 特定の環境だけで起きる描画不具合を、既定設定から一つずつ条件を変えて再現するには何をログに残すか。 |
+
+## 新興・実験的 OSS
+
+AI の利用状況は各プロジェクトの README で作者が説明した範囲を記す。以下は bcon で未検証の候補。まず同じ入力でアトラスの転送量と打鍵の遅延を測り、効果が出なかった条件も残す。
+
+| 参考にする実装・資料 | AI の利用とライセンス | bcon で次に比べること |
+| --- | --- | --- |
+| [tenebraetermy](https://github.com/tenebraemiles/tenebraetermy) の [字形アトラス](https://github.com/tenebraemiles/tenebraetermy/blob/main/src/atlas.rs) | AI 支援による学習用の実装。GPL v3 | [文字](../src/font/lcd_atlas.rs)と[絵文字](../src/font/emoji.rs)を交互に追加し、アトラスを作り直す直前の転送予約が古い領域に書き込まれないか確認する。 |
+| [stvt](https://github.com/SteVioDE/stvt) の [変更範囲の集約](https://github.com/SteVioDE/stvt/blob/main/src/font.zig) | Claude Code で試作。MIT | [`upload_if_dirty`](../src/font/lcd_atlas.rs) で離れた字形を一つの矩形にまとめる場合と分ける場合の転送バイト数と呼び出し回数を比べる。 |
+| [zt](https://github.com/midasdf/zt) の描画頻度の調整と [zt-bench](https://github.com/midasdf/zt-bench) | 両方とも LLM 生成コードを含む。各 README に MIT と記載 | [自動試験](../tests/automation/README.md)で CPU を 1 コアに固定し、大量出力中の処理量、最大 RSS、打鍵から表示完了までの p99 を測る。Xvfb と DRM の測定値は別に記録する。 |
+| [yaft-drm](https://github.com/gprocunier/yaft-drm) の VT 上の Sixel 表示 | AI 利用は未確認。MIT | 同じ仮想端末の画面条件で Sixel 画像と罫線を混ぜ、スクロール後の画像の欠けや残像を[比較する](../tests/automation/README.md)。 |
+| [GlyphView](https://github.com/arpnghosh/glyphview) の Slug 方式の CPU 実装 | 初期に Claude を一部利用。MIT | [輪郭描画の試験](../docs/text-plan/gpu.ja.md)で単純な輪郭の字形を拡大し、曲線の端と細線を比較する。複合グリフは上流の未対応項目。 |
+| [AffineUI](https://github.com/affineui/affineui) の fontstash と stb_truetype | 作者によると大半が AI 生成。MIT、同梱ライブラリは個別条件 | [字形キャッシュ](../src/font/lcd_atlas.rs)で英数字と漢字を混ぜた場合の初回描画時間と再表示時のキャッシュ命中率を比べる。 |
+
+関連資料の [CowTerm](https://github.com/jamierpond/CowTerm) は作者が AI を使った個人開発と説明している。ライセンスは未確認のため、公開説明にある CoreText の字形アトラスと GPU 合成を調査候補に留める。選択範囲とカーソルだけが動いたとき、bcon で再利用できる描画データを調べる。
