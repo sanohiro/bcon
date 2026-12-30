@@ -6783,6 +6783,27 @@ mod animation_tests {
     }
 
     #[test]
+    fn ascii_pattern_search_distinguishes_padding_and_soft_wraps() {
+        let mut t = Terminal::test_with_scrollback(6, 2, 10);
+        feed_output(&mut t, b"\x1b[32mPASS\x1b[m\r\nxxPASSmore\r\n2\r\n3");
+        t.start_search();
+        let s = t.search.as_mut().unwrap();
+        s.regex = true;
+        s.query = "PASS$|$".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 0, 0, 4)]);
+        let s = t.search.as_mut().unwrap();
+        s.regex = false;
+        s.ignore_case = true;
+        s.query = "pass ".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(0, 0, 0, 5)]);
+        t.search.as_mut().unwrap().query = "passmore".into();
+        t.execute_search();
+        assert_eq!(t.search.as_ref().unwrap().matches, [(1, 2, 2, 4)]);
+    }
+
+    #[test]
     fn styled_ascii_search_preserves_overlaps_and_link_text() {
         let mut t = Terminal::test_with_scrollback(8, 2, 8);
         feed_output(&mut t, b"\x1b[32maa\x1b[ma\x1b]8;;https://example.org\x1b\\b\x1b]8;;\x1b\\\r\n2\r\n3");
