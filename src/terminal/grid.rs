@@ -6561,6 +6561,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local scrollback span retention and reuse measurement"]
+    fn bench_history_switch() {
+        for rows in [10000, 10001] {
+            let mut grid = Grid::with_scrollback(100, 37, rows);
+            for (name, period) in [("styled", 1), ("plain", 0), ("alternating", 2), ("sparse", 10)] {
+                let start = std::time::Instant::now();
+                for i in 0..200_000 {
+                    if period != 0 && i % period == 0 {
+                        grid.cells[36].style(0, 4, &Pen { fg: Color::Indexed(2), ..Pen::default() });
+                    }
+                    grid.scroll_up(1);
+                }
+                let elapsed = start.elapsed();
+                let slots: usize = grid.scrollback.iter().map(|r| r.spans.capacity()).sum();
+                eprintln!("switch {rows} {name} {} {}", slots * std::mem::size_of::<Span>(), elapsed.as_micros());
+            }
+        }
+    }
+
+    #[test]
     fn history_releases_large_buffers_on_erase_and_refills() {
         let mut grid = Grid::with_scrollback(12, 3, 513);
         for _ in 0..2 {
