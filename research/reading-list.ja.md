@@ -4,7 +4,7 @@
 
 2026-12-29、bcon [`97bebf3`](https://github.com/sanohiro/bcon/commit/97bebf3) 時点の開発用候補。実際の採用先、比較実験、上流の試験、仕様との対応を手掛かりに選んだ。右欄は次にソースを読むときの問い。初版では bcon での効果は未検証。
 
-2.x での採否と測定結果は[履歴検索とコピー](search-2x.ja.md)、[ASCII 走査と数字列](ascii-2x.ja.md)、[図形描画と動画転送](geometry-2x.ja.md)に記録した。
+2.x での採否と測定結果は[履歴検索とコピー](search-2x.ja.md)、[ASCII 走査と数字列](ascii-2x.ja.md)、[図形描画と動画転送](geometry-2x.ja.md)、[速度改善の第 2 回検証](speed-2x.ja.md)に記録した。
 
 上流のリンクは原則として開発ブランチを指す。ファイルが移ったら記載の識別子で探す。既存の調査は [実装別の参照先](../docs/implementation-references.ja.md) と [他端末との比較](../docs/terminal-review.ja.md) からたどれる。
 
