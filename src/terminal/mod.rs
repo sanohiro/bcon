@@ -5258,6 +5258,28 @@ mod animation_tests {
     }
 
     #[test]
+    fn extended_colors_match_bytewise_parsing_at_every_split() {
+        for params in [
+            "38;2;0;32;255", "48;2;255;004;1", "38;5;0", "48;5;255",
+            "38;2;256;3;4", "48;5;999", "38;2;;1;2", "38;5;0001",
+            "48;2;1;2;3;1", "38;5;4;48;5;3", "38:2::1:2:3", "38;2;1;2",
+        ] {
+            let data = format!("A\x1b[{params}m日Z");
+            let run = |parts: &[&[u8]]| {
+                let mut term = Terminal::for_test(8, 2);
+                for part in parts { feed_output(&mut term, part); }
+                (term.grid.screen_row(0).to_vec(), term.grid.pen_sgr(), term.grid.cursor_col)
+            };
+            let bytes = data.as_bytes();
+            let expected = run(&bytes.chunks(1).collect::<Vec<_>>());
+            for i in 1..=bytes.len() {
+                let (a, b) = bytes.split_at(i);
+                assert_eq!(run(&[a, b]), expected, "{params} split at {i}");
+            }
+        }
+    }
+
+    #[test]
     fn mixed_pty_reads_match_single_byte_delivery() {
         // Exercise both the bulk paths and transitions between protocols.
         let data = concat!(
@@ -6617,6 +6639,8 @@ mod animation_tests {
             ("color ascii", "\x1b[32mfn\x1b[m main() { \x1b[1;34mlet\x1b[m x = \x1b[33m42\x1b[m; } // comment".into()),
             ("japanese", "日本語の文章をたくさん出力して速度を測ります。abc 漢字かな交じり".into()),
             ("color japanese", "\x1b[32m✔ 成功\x1b[m 日本語の出力 \x1b[1;31mエラー\x1b[m: ファイルが見つかりません".into()),
+            ("rgb text", "\x1b[38;2;9;128;255mfunction\x1b[m \x1b[48;2;36;44;51mtest()\x1b[m".into()),
+            ("palette text", "\x1b[38;5;214mfunction\x1b[m \x1b[48;5;8mtest()\x1b[m".into()),
             ("color box", format!("\x1b[38;2;80;80;80m│\x1b[m {:<60} \x1b[38;2;80;80;80m│ {} │\x1b[m", "table cell", "─".repeat(40))),
             ("links", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[34mmain.rs\x1b[m\x1b]8;;\x1b\\  12 KiB".into()),
             ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),

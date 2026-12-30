@@ -2786,6 +2786,29 @@ impl Grid {
 
     // ========== Character writing ==========
 
+    // Match one complete semicolon-form color. Leave omitted components,
+    // extra attributes and unusual spellings to the regular parser.
+    fn sgr_color(mode: u8, input: &[u8]) -> Option<(Color, usize)> {
+        let mut pos = 0;
+        let mut component = |end| {
+            let start = pos;
+            let mut value = 0u16;
+            while pos - start < 3 && input.get(pos)?.is_ascii_digit() {
+                value = value * 10 + u16::from(input[pos] - b'0');
+                pos += 1;
+            }
+            if pos == start || *input.get(pos)? != end { return None; }
+            pos += 1;
+            u8::try_from(value).ok()
+        };
+        let color = match mode {
+            b'5' => Color::Indexed(component(b'm')?),
+            b'2' => Color::Rgb(component(b';')?, component(b';')?, component(b'm')?),
+            _ => return None,
+        };
+        Some((color, pos))
+    }
+
     /// Ground-state shortcut for common log colors. Consume only complete
     /// SGR sequences, leaving all other CSI syntax to the VT parser.
     pub(super) fn simple_sgr(&mut self, bytes: &[u8]) -> usize {
@@ -2801,6 +2824,11 @@ impl Grid {
                 self.set_attr(CellAttrs::BOLD);
                 self.set_fg(Color::Indexed(color - b'0'));
                 7
+            }
+            [kind @ (b'3' | b'4'), b'8', b';', mode, b';', rest @ ..] => {
+                let Some((color, len)) = Self::sgr_color(*mode, rest) else { return 0 };
+                if *kind == b'3' { self.set_fg(color); } else { self.set_bg(color); }
+                7 + len
             }
             _ => 0,
         }
