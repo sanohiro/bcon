@@ -5258,13 +5258,14 @@ mod animation_tests {
     }
 
     #[test]
-    fn extended_colors_match_bytewise_parsing_at_every_split() {
+    fn sgr_colors_match_bytewise_parsing_at_every_split() {
         for params in [
+            "40", "47", "39", "49", "44;1", "48",
             "38;2;0;32;255", "48;2;255;004;1", "38;5;0", "48;5;255",
             "38;2;256;3;4", "48;5;999", "38;2;;1;2", "38;5;0001",
             "48;2;1;2;3;1", "38;5;4;48;5;3", "38:2::1:2:3", "38;2;1;2",
         ] {
-            let data = format!("A\x1b[{params}m日Z");
+            let data = format!("\x1b[1;31;42mA\x1b[{params}m日Z");
             let run = |parts: &[&[u8]]| {
                 let mut term = Terminal::for_test(8, 2);
                 for part in parts { feed_output(&mut term, part); }

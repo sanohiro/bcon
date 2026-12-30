@@ -2820,6 +2820,12 @@ impl Grid {
                 self.set_fg(Color::Indexed(color - b'0'));
                 5
             }
+            [b'4', color @ b'0'..=b'7', b'm', ..] => {
+                self.set_bg(Color::Indexed(color - b'0'));
+                5
+            }
+            [b'3', b'9', b'm', ..] => { self.set_fg(Color::Default); 5 }
+            [b'4', b'9', b'm', ..] => { self.set_bg(Color::Default); 5 }
             [b'1', b';', b'3', color @ b'0'..=b'7', b'm', ..] => {
                 self.set_attr(CellAttrs::BOLD);
                 self.set_fg(Color::Indexed(color - b'0'));
