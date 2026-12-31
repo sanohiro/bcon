@@ -925,6 +925,21 @@ unsafe fn decode_wide_avx2(bytes: &[u8], dst: &mut [u8]) -> (usize, u16) {
     (n, last)
 }
 
+/// Decode one complete two- or three-byte UTF-8 sequence.
+#[inline]
+fn decode_bmp(bytes: &[u8]) -> Option<(u16, usize)> {
+    let bits = |b: u8| u16::from(b & 63);
+    match *bytes {
+        [a @ 0xc2..=0xdf, b @ 0x80..=0xbf, ..] => Some((u16::from(a & 31) << 6 | bits(b), 2)),
+        [a @ 0xe0..=0xef, b @ 0x80..=0xbf, c @ 0x80..=0xbf, ..] => {
+            let cp = u16::from(a & 15) << 12 | bits(b) << 6 | bits(c);
+            // Reject overlong encodings and surrogates.
+            (cp >= 0x800 && !(0xd800..=0xdfff).contains(&cp)).then_some((cp, 3))
+        }
+        _ => None,
+    }
+}
+
 const WIDE_RANGES: [(u16, u16); 5] = [
     (0x3000, 0x3002), (0x3041, 0x3096), (0x30a1, 0x30ff),
     (0x3400, 0x4dbf), (0x4e00, 0x9fff),
@@ -1407,6 +1422,29 @@ impl Row {
             *last_char = char::from_u32(last.into()).unwrap();
         }
         (end - start) / 2 * 3
+    }
+
+    /// Append other BMP characters that fill one or two cells on their own.
+    /// Combining marks, emoji and split sequences go through put_char.
+    /// Return the bytes and columns written.
+    fn append_bmp(&mut self, start: usize, bytes: &[u8], pen: &Pen, last: &mut char) -> (usize, usize) {
+        let (mut used, mut col) = (0, start);
+        while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
+            let Some(ch) = char::from_u32(cp.into()) else { break };
+            // Box drawing, block elements and Braille need no table lookup.
+            let width = if matches!(cp, 0x2500..=0x259f | 0x2800..=0x28ff) { 1 } else {
+                // append_emoji looks for a selector after these bases.
+                if is_emoji_presentation(cp.into()) || (used != 0 && has_emoji_variation(ch)) { break; }
+                match ch.width() { Some(width @ 1..=2) => width, _ => break }
+            };
+            if col + width > self.ascii.len() { break; }
+            if width == 2 { self.push_wide(col, cp, pen); }
+            else { self.push_glyph(col, ch, Shape::empty(), pen); }
+            col += width;
+            used += len;
+            *last = ch;
+        }
+        (used, col - start)
     }
 
     fn mark_wide(&mut self, start: usize, end: usize, pen: &Pen) {
@@ -2988,17 +3026,21 @@ impl Grid {
         while used < bytes.len() && col < self.cols {
             let rest = &bytes[used..];
             match rest[0] {
-                0xe3..=0xe9 => {
-                    let n = line.append_wide(col, rest, &self.pen, &mut self.last_char);
+                0xc2..=0xf0 => {
+                    let ruled = matches!(rest, [0xe2, 0x94..=0x95 | 0xa0..=0xa3, ..]);
+                    let (mut n, mut width) = match rest[0] {
+                        0xe3..=0xe9 => {
+                            let n = line.append_wide(col, rest, &self.pen, &mut self.last_char);
+                            (n, n / 3 * 2)
+                        }
+                        0xe2 | 0xf0 if !ruled && col + 1 < self.cols =>
+                            (line.append_emoji(col, rest, &self.pen, &mut self.last_char), 2),
+                        _ => (0, 0),
+                    };
+                    if n == 0 { (n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char); }
                     if n == 0 { break; }
                     used += n;
-                    col += n / 3 * 2;
-                }
-                0xe2 | 0xf0 if col + 1 < self.cols => {
-                    let n = line.append_emoji(col, rest, &self.pen, &mut self.last_char);
-                    if n == 0 { break; }
-                    used += n;
-                    col += 2;
+                    col += width;
                 }
                 b' '..=b'~' if matches!(charset, Charset::Ascii) => {
                     let n = printable_prefix(&rest[..rest.len().min(self.cols - col)]);
@@ -6306,8 +6348,9 @@ mod tests {
                 g.put_char(' ');
                 let len = g.put_mixed_prefix(text.as_bytes());
                 if len == 0 { continue; }
-                assert_eq!(len, text.len());
-                accepted += 1;
+                // The base may be consumed alone when the suffix needs put_char.
+                accepted += usize::from(len == text.len());
+                for ch in text[len..].chars() { g.put_char(ch); }
                 let actual = snapshot(&g);
 
                 g.scroll_up(2);
@@ -6319,6 +6362,40 @@ mod tests {
             }
         }
         assert!(accepted > 3000);
+    }
+
+    #[test]
+    fn batched_bmp_characters_match_scalar_writes() {
+        for a in 0..=255 {
+            for b in 0..=255 {
+                for c in [0, 0x7f, 0x80, 0x9f, 0xa0, 0xbf, 0xc0, 0xff] {
+                    let len = match a { 0xc0..=0xdf => 2, 0xe0..=0xef => 3, _ => 0 };
+                    let expected = std::str::from_utf8(&[a, b, c][..len]).ok()
+                        .and_then(|s| s.chars().next()).map(|ch| (ch as u16, len));
+                    assert_eq!(decode_bmp(&[a, b, c]), expected, "{a:x} {b:x} {c:x}");
+                    if len != 0 { assert_eq!(decode_bmp(&[a, b, c][..len - 1]), None); }
+                }
+            }
+        }
+        let mut grids = [0; 2].map(|_| Grid::with_scrollback(6, 2, 0));
+        for ch in ('\u{80}'..='\u{ffff}').filter(|&ch| ch != '\u{200d}') {
+            // Include repeats, a following mark and the right edge.
+            for text in [format!("{ch}{ch}"), format!("x{ch}\u{301}y"), format!("abcd{ch}")] {
+                let states = [0, 1].map(|i| {
+                    let g = &mut grids[i];
+                    g.scroll_up(2);
+                    g.move_cursor_to(1, 1);
+                    let mut rest = text.as_str();
+                    while let Some(ch) = rest.chars().next() {
+                        let n = if i == 0 { g.put_mixed_prefix(rest.as_bytes()) } else { 0 };
+                        if n == 0 { g.put_char(ch); }
+                        rest = &rest[if n == 0 { ch.len_utf8() } else { n }..];
+                    }
+                    (g.cursor_row, g.cursor_col, g.last_char, g.cells.iter().map(Row::expand).collect::<Vec<_>>())
+                });
+                assert!(states[0] == states[1], "{text:?}");
+            }
+        }
     }
 
     #[test]
@@ -6439,7 +6516,8 @@ mod tests {
     #[test]
     fn compact_rows_match_dense_cells_under_random_edits() {
         let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
-            "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}"];
+            "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}",
+            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย"];
         let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
         for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -6453,7 +6531,7 @@ mod tests {
             // Compact, dense before each operation, and read before some.
             let mut grids = [0; 3].map(|_| Grid::with_scrollback(cols, 4, 6));
             for step in 0..150 {
-                let (op, a, b, c) = (rand(48), rand(45), rand(6), rand(256));
+                let (op, a, b, c) = (rand(48), rand(55), rand(6), rand(256));
                 let read = rand(3) == 0;
                 for (i, g) in grids.iter_mut().enumerate() {
                     if i == 1 { for row in g.cells.iter_mut() { let _ = row.as_mut_slice(); } }
@@ -6469,7 +6547,7 @@ mod tests {
                                 let n = match rest.as_bytes()[0] {
                                     _ if c % 4 == 0 => 0,
                                     b' '..=b'~' => g.put_ascii_prefix(rest.as_bytes()),
-                                    0xe2..=0xe9 | 0xf0 => g.put_mixed_prefix(rest.as_bytes()),
+                                    0xc2..=0xf0 => g.put_mixed_prefix(rest.as_bytes()),
                                     _ => 0,
                                 };
                                 if n == 0 { g.put_char(ch); }

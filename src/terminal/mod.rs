@@ -1838,7 +1838,7 @@ impl Terminal {
                         }
                         0x1b => performer.grid.simple_sgr(bytes),
                         b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
-                        0xe2..=0xe9 | 0xf0 => performer.grid.put_mixed_prefix(bytes),
+                        0xc2..=0xf0 => performer.grid.put_mixed_prefix(bytes),
                         _ => break,
                     };
                     if len == 0 { break; }
