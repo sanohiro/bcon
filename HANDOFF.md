@@ -1,6 +1,17 @@
 # Agent Handoff
 
-## No active task
+## Active task: input speed and feel
+
+Decided by the user on December 31. Claude Code on the Mac is working on it.
+
+1. Recheck on ARM64 the commits listed under the x86-64 results below.
+2. Implement and measure candidates 1 to 11 and the `natural_scroll` fix from
+   the [input survey](research/input-2x.ja.md#進める順番), in the order listed
+   there. Drop anything that slows typing or feels worse.
+3. Tune scrolling and gestures from the cited studies and synthetic touchpad
+   runs first. The user makes the final call on a physical touchpad.
+
+## x86-64 and GPU measurements, December 31
 
 The x86-64 and GPU measurements on 2.x are complete. See the
 [Japanese results](research/x86-2x.ja.md) for the environment, ABBA results,
