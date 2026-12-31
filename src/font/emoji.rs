@@ -1399,6 +1399,50 @@ pub struct EmojiAtlas {
     dirty: bool,
 }
 
+/// Lanczos3 source positions and weights for each output position.
+fn lanczos_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
+    let sinc = |t: f32| if t == 0.0 { 1.0 } else { (t * std::f32::consts::PI).sin() / (t * std::f32::consts::PI) };
+    let ratio = from as f32 / to as f32;
+    let scale = ratio.max(1.0);
+    let support = 3.0 * scale;
+    (0..to).map(|out| {
+        let center = (out as f32 + 0.5) * ratio;
+        let left = ((center - support).floor() as i64).clamp(0, i64::from(from) - 1);
+        let right = ((center + support).ceil() as i64).clamp(left + 1, i64::from(from));
+        let mut weights: Vec<f32> = (left..right).map(|i| {
+            let x = (i as f32 - (center - 0.5)) / scale;
+            if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+        }).collect();
+        let sum = weights.iter().fold(0.0, |sum, w| sum + w);
+        weights.iter_mut().for_each(|w| *w /= sum);
+        (left as usize, weights)
+    }).collect()
+}
+
+/// Resize RGBA pixels exactly like `image::imageops::resize` with Lanczos3.
+/// Working on whole rows lets the compiler vectorize the sums.
+fn resize_rgba(data: &[u8], from: [u32; 2], to: [u32; 2]) -> Option<Vec<u8>> {
+    let stride = from[0] as usize * 4;
+    if stride == 0 || data.len() < stride * from[1] as usize { return None; }
+    let columns = lanczos_weights(from[0], to[0]);
+    let mut out = Vec::with_capacity(to[0] as usize * to[1] as usize * 4);
+    let mut row = vec![0.0f32; stride];
+    for (top, weights) in lanczos_weights(from[1], to[1]) {
+        row.fill(0.0);
+        for (src, w) in data[top * stride..].chunks_exact(stride).zip(weights) {
+            for (sum, &value) in row.iter_mut().zip(src) { *sum += f32::from(value) * w; }
+        }
+        for (left, weights) in &columns {
+            let mut sums = [0.0f32; 4];
+            for (pixel, w) in row[left * 4..].chunks_exact(4).zip(weights) {
+                for (sum, value) in sums.iter_mut().zip(pixel) { *sum += value * w; }
+            }
+            out.extend(sums.map(|sum| sum.clamp(0.0, 255.0).round() as u8));
+        }
+    }
+    Some(out)
+}
+
 impl EmojiAtlas {
     /// Create a new emoji atlas
     pub fn new(emoji_font: Option<(&str, u32)>) -> Self {
@@ -1532,8 +1576,6 @@ impl EmojiAtlas {
         glyph: EmojiGlyph,
         cell_height: u32,
     ) -> Option<EmojiGlyphInfo> {
-        use image::{ImageBuffer, Rgba};
-
         let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
         if side == 0 || side > self.width.min(self.height)
             || glyph.width == 0 || glyph.height == 0 {
@@ -1562,15 +1604,11 @@ impl EmojiAtlas {
         let x = self.cursor_x;
         let y = self.cursor_y;
 
-        // Create ImageBuffer from source image
-        let src_img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(glyph.width, glyph.height, glyph.data)?;
-
         // High-quality resize (Lanczos3 - sharp and high quality)
-        let resized = if src_img.dimensions() == (render_w, render_h) {
-            src_img
+        let mut scaled_data = if (glyph.width, glyph.height) == (render_w, render_h) {
+            glyph.data
         } else {
-            image::imageops::resize(&src_img, render_w, render_h, image::imageops::FilterType::Lanczos3)
+            resize_rgba(&glyph.data, [glyph.width, glyph.height], [render_w, render_h])?
         };
 
         // Store only populated shelves plus one zero row for linear sampling.
@@ -1579,7 +1617,6 @@ impl EmojiAtlas {
         if required > self.data.len() {
             self.data.resize(required, 0);
         }
-        let mut scaled_data = resized.into_raw();
         // Filtering must weight color by alpha. Store linear premultiplied
         // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
         for pixel in scaled_data.chunks_exact_mut(4) {
@@ -1907,6 +1944,23 @@ mod tests {
             let hit = atlas.ensure_glyph('😀', 20).unwrap();
             assert_eq!((hit.uv_x, hit.uv_y), (first.uv_x, first.uv_y));
             assert_eq!(atlas.glyphs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn resizing_matches_the_image_crate() {
+        let mut seed = 7u32;
+        for (from, to) in [([136, 128], [40, 38]), ([136, 128], [64, 60]), ([1, 1], [5, 3]), ([7, 90], [50, 4]),
+            ([20, 20], [20, 31]), ([109, 109], [1, 1])] {
+            let data: Vec<u8> = (0..from[0] * from[1] * 4).map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Hard edges overshoot and have to be clamped.
+                if i / 64 % 3 == 0 { [0, 255][(seed >> 31) as usize] } else { (seed >> 24) as u8 }
+            }).collect();
+            let image = image::RgbaImage::from_raw(from[0], from[1], data.clone()).unwrap();
+            let expected = image::imageops::resize(&image, to[0], to[1], image::imageops::FilterType::Lanczos3);
+            assert_eq!(resize_rgba(&data, from, to).unwrap(), expected.into_raw(), "{from:?} {to:?}");
+            assert!(resize_rgba(&data[1..], from, to).is_none());
         }
     }
 
