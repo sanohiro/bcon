@@ -52,7 +52,7 @@ const fn cursor_style_from_decscusr(param: u16) -> Option<(CursorStyle, bool)> {
     }
 }
 
-use super::grid::{CellAttrs, Color, CursorStyle, Grid, Hyperlink, UnderlineStyle};
+use super::grid::{CellAttrs, Color, CursorStyle, Grid, UnderlineStyle};
 use super::sixel::SixelDecoder;
 use super::{
     DcsHandler, ImageRegistry, Notification, NotificationProgress, TerminalImage,
@@ -1557,34 +1557,9 @@ impl<'a> Performer<'a> {
             .map(str::to_owned);
     }
 
-    /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`;
-    /// an empty URI ends the link.
+    /// OSC 8 (hyperlink): `8 ; params ; URI`. The URI may contain `;`.
     fn handle_osc_8(&mut self, params: &[&[u8]]) {
-        // Each cell keeps its link through the scrollback, so bound it as
-        // VTE does (2083 bytes); a longer link is not a link.
-        const MAX_URI: usize = 2083;
-        let raw = osc_rest(params, 2);
-        let uri = String::from_utf8_lossy(&raw);
-        if uri.is_empty() || uri.len() > MAX_URI {
-            self.grid.current_hyperlink = None;
-            return;
-        }
-        let meta = String::from_utf8_lossy(params.get(1).copied().unwrap_or_default());
-        let id = meta.split(':').find_map(|p| p.strip_prefix("id="))
-            .filter(|id| id.len() <= MAX_URI);
-        // Compare borrowed fields before allocating. OSC 8 closure ends the
-        // active span, but the previous row may still own the same link.
-        let same = |link: &Arc<Hyperlink>| link.id.as_deref() == id && link.url == uri;
-        if self.grid.current_hyperlink.as_ref().is_some_and(same) {
-            return;
-        }
-        if let Some(link) = self.grid.last_hyperlink.upgrade().filter(same) {
-            self.grid.current_hyperlink = Some(link);
-            return;
-        }
-        let link = Arc::new(Hyperlink { id: id.map(str::to_owned), url: uri.into_owned() });
-        self.grid.last_hyperlink = Arc::downgrade(&link);
-        self.grid.current_hyperlink = Some(link);
+        self.grid.set_hyperlink(params.get(1).copied().unwrap_or_default(), &osc_rest(params, 2));
     }
 
     fn handle_pointer_shape(&mut self, spec: &[u8]) {

@@ -1817,12 +1817,6 @@ impl Terminal {
 
         let mut next = range.start;
         while next < range.end {
-            let byte = self.read_buf[next];
-            // vte calls unhook before executing CAN/SUB.
-            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
-            advance_vte(&mut self.vt_parser, &mut performer, byte);
-            next += 1;
-            if performer.grid.frame_complete { break; }
             // Work on whole runs while VTE is in ground. A CRLF stays in
             // ground. Keep all other controls and split pairs on the parser
             // path. Before the first visible change every character must
@@ -1854,6 +1848,13 @@ impl Terminal {
                     next += len;
                 }
             }
+            if next == range.end { break; }
+            let byte = self.read_buf[next];
+            // vte calls unhook before executing CAN/SUB.
+            if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
+            advance_vte(&mut self.vt_parser, &mut performer, byte);
+            next += 1;
+            if performer.grid.frame_complete { break; }
         }
 
         drop(performer);
@@ -1895,6 +1896,13 @@ impl Terminal {
                 if end != 0 {
                     i = self.process_vte_range(i..i + end);
                     continue;
+                }
+                if self.grid.vt_ground && self.dcs_handler.is_none() {
+                    let len = self.grid.simple_link(bytes);
+                    if len != 0 {
+                        i += len;
+                        continue;
+                    }
                 }
             }
             // Copy the printable portion of an APC in one pass. Leave
@@ -9480,6 +9488,33 @@ mod review_regression_tests {
         assert_eq!(t.progress.visible().unwrap().1, 75);
         feed(&mut t, b"\x1b]9;hello;world;;\x07");
         assert_eq!(t.notifications.back().unwrap().title, "hello;world;;");
+    }
+
+    #[test]
+    fn whole_links_match_bytewise_parsing() {
+        let long = "x".repeat(2084);
+        for link in [
+            "\x1b]8;;file:a\x1b\\", "\x1b]8;;file:a\x07", "\x1b]8;id=1;file:a;b\x07", "\x1b]8;x=1:id=2;file:a\x07",
+            "\x1b]8;;\x07", "\x1b]8;file:a\x07", "\x1b]8;\x07", "\x1b]8;;日本\x07", "\x1b]8;;a\x7fb\x07", "\x1b]8;;a\tb\x07",
+            "\x1b]8;;file:a\x1b[31m", "\x1b]8;;file:a\x18", &format!("\x1b]8;;{long}\x07"), &format!("\x1b]8;;{}\x07", &long[1..]),
+        ] {
+            // A truncated character or CSI before the link must be dropped.
+            for before in ["ab", "a\x1b[3", "a\x1b", "é"] {
+                let mut data = format!("p\x1b]8;id=0;file:z\x07q{before}").into_bytes();
+                if before == "é" { data.pop(); }
+                data.extend_from_slice(link.as_bytes());
+                data.extend_from_slice("c日\x1b[2bd\x1b]8;;\x1b\\e".as_bytes());
+                let whole = term(30, 2, &data);
+                let mut bytewise = term(30, 2, b"");
+                for byte in &data { feed(&mut bytewise, &[*byte]); }
+                for col in 0..30 {
+                    let (a, b) = (whole.grid.cell(0, col), bytewise.grid.cell(0, col));
+                    assert!(a == b, "{link:?} after {before:?} at {col}");
+                    let url = |c: &grid::Cell| c.hyperlink.as_ref().map(|l| (l.id.clone(), l.url.clone()));
+                    assert_eq!(url(a), url(b), "{link:?} after {before:?} at {col}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -3076,6 +3076,55 @@ impl Grid {
         }
     }
 
+    /// Start or end the OSC 8 link for the following text. An empty URI
+    /// ends the link.
+    pub(super) fn set_hyperlink(&mut self, meta: &[u8], uri: &[u8]) {
+        // Each cell keeps its link through the scrollback, so bound it as
+        // VTE does (2083 bytes); a longer link is not a link.
+        const MAX_URI: usize = 2083;
+        if uri.is_empty() {
+            self.current_hyperlink = None;
+            return;
+        }
+        let uri = String::from_utf8_lossy(uri);
+        if uri.len() > MAX_URI {
+            self.current_hyperlink = None;
+            return;
+        }
+        let meta = String::from_utf8_lossy(meta);
+        let id = meta.split(':').find_map(|p| p.strip_prefix("id="))
+            .filter(|id| id.len() <= MAX_URI);
+        // Compare borrowed fields before allocating. OSC 8 closure ends the
+        // active span, but the previous row may still own the same link.
+        let same = |link: &Arc<Hyperlink>| link.id.as_deref() == id && link.url == uri;
+        if self.current_hyperlink.as_ref().is_some_and(same) {
+            return;
+        }
+        if let Some(link) = self.last_hyperlink.upgrade().filter(same) {
+            self.current_hyperlink = Some(link);
+            return;
+        }
+        let link = Arc::new(Hyperlink { id: id.map(str::to_owned), url: uri.into_owned() });
+        self.last_hyperlink = Arc::downgrade(&link);
+        self.current_hyperlink = Some(link);
+    }
+
+    /// Apply an OSC 8 that is complete in `bytes` and return its length.
+    /// Leave split, long and non-ASCII commands to the string state machine.
+    pub(super) fn simple_link(&mut self, bytes: &[u8]) -> usize {
+        let Some(data) = bytes.strip_prefix(b"\x1b]8;") else { return 0 };
+        let data = &data[..data.len().min(4096)];
+        let len = printable_prefix(data);
+        let end = match data[len..] {
+            [7, ..] => 1,
+            [0x1b, b'\\', ..] => 2,
+            _ => return 0,
+        };
+        let Some(split) = memchr::memchr(b';', &data[..len]) else { return 0 };
+        self.set_hyperlink(&data[..split], &data[split + 1..len]);
+        4 + len + end
+    }
+
     /// Cursor movement and erasure with at most two short parameters. Leave
     /// private, incomplete and unusual sequences to the VT parser.
     pub(super) fn simple_csi(&mut self, bytes: &[u8]) -> usize {
