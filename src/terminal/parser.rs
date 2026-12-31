@@ -166,10 +166,7 @@ impl<'a> Perform for Performer<'a> {
             0x09 => self.grid.tab(),       // HT
             0x0A | 0x0B | 0x0C => {
                 // LF, VT, FF (with LNM set, also a carriage return)
-                self.grid.linefeed();
-                if self.grid.modes.linefeed_newline {
-                    self.grid.carriage_return();
-                }
+                self.line_feed(false);
             }
             0x0D => self.grid.carriage_return(),     // CR
             0x0E => self.grid.shift_out(),           // SO - activate G1 charset
@@ -1282,6 +1279,14 @@ impl<'a> Performer<'a> {
         }
 
         self.apply_sgr(params.iter());
+    }
+
+    /// LF, or a whole CRLF. With LNM set LF is also a carriage return.
+    #[inline]
+    pub(super) fn line_feed(&mut self, crlf: bool) {
+        if crlf { self.grid.carriage_return(); }
+        self.grid.linefeed();
+        if self.grid.modes.linefeed_newline { self.grid.carriage_return(); }
     }
 
     /// Apply a complete SGR made only of short numbers and semicolons.

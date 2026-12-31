@@ -3050,6 +3050,16 @@ impl Grid {
         })
     }
 
+    /// Take the pending wrap of a full row before a run of text. Return
+    /// false if there is none or put_char has to handle the first character.
+    #[cold]
+    fn wrap_before_run(&mut self) -> bool {
+        let wrap = self.cursor_col >= self.cols && self.modes.auto_wrap && !self.modes.insert_mode
+            && self.zwj_cursor.is_none();
+        if wrap { self.soft_wrap(); }
+        wrap
+    }
+
     fn soft_wrap(&mut self) {
         self.cursor_col = 0;
         if self.cursor_row == self.scroll_bottom {
@@ -3390,7 +3400,9 @@ impl Grid {
         if col + 1 >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
             || self.sixel_on_cursor_row()
         {
-            return 0;
+            // A combining mark would still belong to the full row.
+            let wide = decode_bmp(bytes).is_some_and(|(cp, _)| ordinary_wide(cp));
+            return if wide && self.wrap_before_run() { self.put_mixed_prefix(bytes) } else { 0 };
         }
         let start = col;
         let styled = self.pen != Pen::default();
@@ -3488,7 +3500,7 @@ impl Grid {
         if self.cursor_col >= self.cols || self.modes.insert_mode || self.zwj_cursor.is_some()
             || self.sixel_on_cursor_row() || !matches!(charset, Charset::Ascii)
         {
-            return 0;
+            return if self.wrap_before_run() { self.put_ascii_prefix(bytes) } else { 0 };
         }
         let Some((row, start)) = self.cell_index(self.cursor_row, self.cursor_col) else { return 0 };
         let end = start + (self.cols - self.cursor_col).min(bytes.len());

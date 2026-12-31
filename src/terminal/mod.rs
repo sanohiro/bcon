@@ -1801,31 +1801,42 @@ impl Terminal {
 
         let mut next = range.start;
         while next < range.end {
-            // Work on whole runs while VTE is in ground. A CRLF stays in
-            // ground. Keep all other controls and split pairs on the parser
-            // path. Before the first visible change every character must
-            // reach print, which skips identical text.
+            // Work on whole runs while VTE is in ground. Line ends and the
+            // charset in the attribute reset of ncurses stay in ground.
+            // Keep all other controls on the parser path. Before the first
+            // visible change every character must reach print, which skips
+            // identical text.
             if performer.grid.vt_ground && performer.grid.output_changed {
                 while next < range.end {
                     let bytes = &self.read_buf[next..range.end];
                     let len = match bytes[0] {
                         b'\r' if bytes.get(1) == Some(&b'\n') => {
-                            performer.grid.carriage_return();
-                            performer.grid.linefeed();
-                            if performer.grid.modes.linefeed_newline {
-                                performer.grid.carriage_return();
-                            }
+                            performer.line_feed(true);
                             2
                         }
                         0x1b => match performer.grid.simple_sgr(bytes) {
                             0 => match performer.grid.simple_csi(bytes) {
-                                0 => performer.short_sgr(bytes),
+                                0 => match performer.short_sgr(bytes) {
+                                    0 if bytes.starts_with(b"\x1b(B") => {
+                                        performer.grid.set_charset_g0(grid::Charset::Ascii);
+                                        3
+                                    }
+                                    len => len,
+                                },
                                 len => len,
                             },
                             len => len,
                         },
                         b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
                         0xc2..=0xf4 => performer.grid.put_mixed_prefix(bytes),
+                        b'\r' => {
+                            performer.grid.carriage_return();
+                            1
+                        }
+                        b'\n' => {
+                            performer.line_feed(false);
+                            1
+                        }
                         _ => break,
                     };
                     if len == 0 { break; }
@@ -5603,7 +5614,12 @@ mod animation_tests {
             "\x1b]8;;https://example.org\x1b\\link text\x1b]8;;\x07",
             "\x1b(0lqqqqk\x1b(B\r\n\x1b[4hinsert\x1b[4l",
             "👩‍💻1234e\u{301}plain\x1b[?7lmore-than-one-row\x1b[?7h",
-            "\x1b]2;not printed\x07\x1bP$qm\x1b\\end",
+            "\x1b]2;not printed\x07\x1bP$qm\x1b\\end\r\n",
+            "one long line of text over several rows, then\rover\n\nbelow\r\n",
+            "0123456789\u{301}x0123456789日本語の長い文章をここに書いて折り返す\u{3099}。x長い行をさらに続ける\r\n",
+            "\x1b[1;7mbold\x1b(B\x1b[m \x1b(0qq\x1b(Bqq\x1b)0\x0eqq\x1b(Bqq\x0f\x1b)Bqq\r\n",
+            "0123456789\x1b(0qqqqqqqqqqqq\x1b(B\x1b[2;3r\x1b[3;1Hinside the region\x1b[4;1Hbelow the region\x1b[r",
+            "\x1b[20h\x1b[4;1Hnew\nline\r\n\x1b[20l",
         );
         let mut reference = Terminal::for_test(10, 4);
         for byte in data.as_bytes() {
@@ -5624,7 +5640,8 @@ mod animation_tests {
                 for row in 0..grid.rows() {
                     rows.push(format!("{:?}", grid.screen_row(row)));
                 }
-                (grid.cursor_row, grid.cursor_col, rows)
+                let wrapped = (0..grid.rows()).map(|row| grid.is_line_wrapped(row)).collect::<Vec<_>>();
+                (grid.cursor_row, grid.cursor_col, wrapped, rows)
             };
             assert_eq!(snapshot(&actual.grid), snapshot(&reference.grid), "chunk {size}");
         }
@@ -6757,6 +6774,9 @@ mod animation_tests {
             ("thai", "ระบบได้เริ่มต้นใหม่หลังจากการอัปเดตและพร้อมใช้งาน".into()),
             ("hindi", "सिस्टम अपडेट के बाद फिर से शुरू हो गया है और उपयोग के लिए तैयार है".into()),
             ("icons", "\x1b[33m\u{f024b} src\x1b[m  \x1b[34m\u{f0a6f} main.rs\x1b[m  \u{f0219} notes.txt".into()),
+            ("ncurses", "\x1b[1m  PID\x1b(B\x1b[m \x1b[32mroot\x1b(B\x1b[m  0.3 \x1b[7mS\x1b(B\x1b[m bash".into()),
+            ("long ascii", "0123456789 the quick brown fox ".repeat(20)),
+            ("long japanese", "折り返しの多い長い日本語の文章です。".repeat(20)),
             ("graph", "cpu \x1b[32m⣀⣄⣤⣦⣶⣷⣿⣿⣷⣦⣤⣄⣀⡀\x1b[m mem \x1b[33m▁▂▃▄▅▆▇█▇▆▅▄▃▂▁\x1b[m".into()),
             ("tree", "│   ├── src → lib • “ok” ✓".into()),
             ("ls", "\x1b[0m\x1b[01;34msrc\x1b[0m  \x1b[01;32mrun.sh\x1b[0m  README.md  \x1b[01;36mlink\x1b[0m".into()),
