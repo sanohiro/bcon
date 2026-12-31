@@ -193,20 +193,32 @@ impl PointerState {
     }
 }
 
+/// The first press of a click sequence. Later presses act on its cell.
+#[derive(Clone, Copy)]
+struct Click {
+    stream: u64,
+    at: (f64, f64),
+    cell: (usize, usize),
+}
+
+impl Click {
+    fn near(&self, (x, y): (f64, f64), slop: f64) -> bool {
+        (x - self.at.0).hypot(y - self.at.1) <= slop
+    }
+}
+
 #[derive(Default)]
 pub struct Clicks {
-    last: Option<(u64, usize, usize)>,
+    first: Option<Click>,
     divider: Option<(u64, crate::pane::layout::Divider)>,
     time: u64,
     count: u8,
 }
 
 impl Clicks {
-    /// A drag that returns to the original cell is still a drag.
-    pub fn motion(&mut self, col: usize, row: usize) {
-        if self.last.is_some_and(|(_, x, y)| (x, y) != (col, row)) {
-            self.last = None;
-        }
+    /// A drag that returns to its start is still a drag.
+    pub fn motion(&mut self, at: (f64, f64), slop: f64) {
+        self.first.take_if(|first| !first.near(at, slop));
     }
 
     fn close_in_time(&self, time: u64) -> bool {
@@ -221,17 +233,16 @@ impl Clicks {
         *self = Self { time, divider: (!drag.center_on_click).then_some(key), ..Self::default() };
     }
 
-    pub fn press(&mut self, stream: u64, time: u64, col: usize, row: usize) -> u8 {
-        let key = (stream, col, row);
+    /// Count a press and return the cell it acts on. Hands move a little
+    /// between clicks, so compare distances and keep the first cell.
+    pub fn press(&mut self, stream: u64, time: u64, at: (f64, f64), cell: (usize, usize), slop: f64) -> (u8, (usize, usize)) {
         self.divider = None;
-        self.count = if self.last == Some(key) && self.close_in_time(time) {
-            self.count % 3 + 1
-        } else {
-            1
-        };
-        self.last = Some(key);
+        let first = self.first.filter(|first| {
+            self.count < 3 && first.stream == stream && first.near(at, slop) && self.close_in_time(time)
+        });
+        self.count = if first.is_some() { self.count + 1 } else { 1 };
         self.time = time;
-        self.count
+        (self.count, self.first.insert(first.unwrap_or(Click { stream, at, cell })).cell)
     }
 }
 
@@ -272,20 +283,27 @@ mod tests {
     }
 
     #[test]
-    fn clicks_require_one_source_cell_and_physical_time_window() {
+    fn clicks_require_one_source_place_and_physical_time_window() {
         let mut clicks = Clicks::default();
-        assert_eq!(clicks.press(1, 10, 0, 0), 1);
-        assert_eq!(clicks.press(1, 30, 0, 0), 2);
-        assert_eq!(clicks.press(1, 40, 0, 0), 3);
-        assert_eq!(clicks.press(1, 41, 0, 0), 1);
-        clicks.motion(0, 0);
-        assert_eq!(clicks.press(1, 42, 0, 0), 2);
-        clicks.motion(1, 0);
-        clicks.motion(0, 0);
-        assert_eq!(clicks.press(1, 43, 0, 0), 1);
-        assert_eq!(clicks.press(2, 50, 0, 0), 1);
-        assert_eq!(clicks.press(2, 60, 1, 0), 1);
-        assert_eq!(clicks.press(2, 400_000, 1, 0), 1);
-        assert_eq!(clicks.press(2, 0, 1, 0), 1);
+        // Cells are 10 by 20 pixels, so half a cell height is allowed.
+        let press = |clicks: &mut Clicks, stream, time, x: f64, y: f64| {
+            clicks.press(stream, time, (x, y), ((x / 10.) as usize, (y / 20.) as usize), 10.)
+        };
+        assert_eq!(press(&mut clicks, 1, 10, 9., 19.), (1, (0, 0)));
+        // One pixel across a cell corner continues in the first cell.
+        assert_eq!(press(&mut clicks, 1, 30, 10., 20.), (2, (0, 0)));
+        assert_eq!(press(&mut clicks, 1, 40, 9., 25.), (3, (0, 0)));
+        assert_eq!(press(&mut clicks, 1, 41, 10., 20.), (1, (1, 1)));
+        clicks.motion((14., 24.), 10.);
+        assert_eq!(press(&mut clicks, 1, 42, 10., 20.).0, 2);
+        // Small steps cannot walk the sequence away from its first press.
+        assert_eq!(press(&mut clicks, 1, 43, 21., 20.), (1, (2, 1)));
+        clicks.motion((40., 20.), 10.);
+        clicks.motion((21., 20.), 10.);
+        assert_eq!(press(&mut clicks, 1, 44, 21., 20.).0, 1);
+        assert_eq!(press(&mut clicks, 2, 50, 21., 20.).0, 1);
+        assert_eq!(press(&mut clicks, 2, 399_000, 21., 20.).0, 2);
+        assert_eq!(press(&mut clicks, 2, 799_000, 21., 20.).0, 1);
+        assert_eq!(press(&mut clicks, 2, 0, 21., 20.).0, 1);
     }
 }

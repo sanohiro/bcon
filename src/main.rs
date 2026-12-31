@@ -5388,9 +5388,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         } else if *button == input::MouseButton::Left {
                             pointer.clicks = previous_clicks;
-                            let click_count = pointer.clicks.press(*stream, *time, col, row);
-                            let clamped_row = row.min(last_row);
-                            let clamped_col = col.min(last_col);
+                            let (click_count, (clamped_col, clamped_row)) = pointer.clicks.press(*stream, *time,
+                                (*x, *y), (col.min(last_col), row.min(last_row)), cell_h as f64 / 2.0);
 
                             term.clear_selection();
                             match click_count {
@@ -5427,7 +5426,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if let Some(drag) = &mut pointer.drag {
                             let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                             let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
-                            pointer.clicks.motion(col, row);
+                            pointer.clicks.motion((*x, *y), cell_h as f64 / 2.0);
                             // A horizontal selection in the first/last row must not
                             // scroll. Arm only in the outer quarter of a cell.
                             let y = *y - mouse_offset_y;

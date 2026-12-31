@@ -950,14 +950,14 @@ exec 4>&-""")
     click()
     guest.key("ctrl", "pgup")
     click()
-    time.sleep(.4)
+    time.sleep(.5)
     assert guest.frame("cross-tab").crop(box).tobytes() == before
     click()
     click()
     guest.expect("word", lambda im: im.crop(box).tobytes() != before)
     print("PASS double click within one tab only", flush=True)
     for label, buttons in (("interrupted", ("left", "right", "left")), ("fourth", ("left",) * 4)):
-        time.sleep(.4)
+        time.sleep(.5)
         for button in buttons:
             click(button)
         time.sleep(.15)

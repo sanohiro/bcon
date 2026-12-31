@@ -10,7 +10,7 @@
 // ============================================================================
 
 /// Double-click detection threshold in milliseconds
-pub const DOUBLE_CLICK_THRESHOLD_MS: u128 = 300;
+pub const DOUBLE_CLICK_THRESHOLD_MS: u128 = 400;
 
 /// Visual bell flash duration in milliseconds
 pub const BELL_FLASH_DURATION_MS: u64 = 100;
