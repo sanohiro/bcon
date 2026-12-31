@@ -6751,6 +6751,9 @@ mod animation_tests {
             ("russian", "Система была перезагружена после обновления и готова к работе".into()),
             ("graph", "cpu \x1b[32m⣀⣄⣤⣦⣶⣷⣿⣿⣷⣦⣤⣄⣀⡀\x1b[m mem \x1b[33m▁▂▃▄▅▆▇█▇▆▅▄▃▂▁\x1b[m".into()),
             ("tree", "│   ├── src → lib • “ok” ✓".into()),
+            ("ls", "\x1b[0m\x1b[01;34msrc\x1b[0m  \x1b[01;32mrun.sh\x1b[0m  README.md  \x1b[01;36mlink\x1b[0m".into()),
+            ("grep", "\x1b[35m\x1b[Ksrc/main.rs\x1b[m\x1b[K\x1b[36m\x1b[K:\x1b[m\x1b[Kfn \x1b[01;31m\x1b[Kmain\x1b[m\x1b[K() {".into()),
+            ("bright", "\x1b[2m12:00\x1b[22m \x1b[1;92mINFO\x1b[0m \x1b[3mmodule\x1b[23m \x1b[0;4;38;5;45mready\x1b[0m".into()),
         ];
         for (name, line) in cases {
             let line = line + "\r\n";
