@@ -6425,6 +6425,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local row expansion measurement, run with --release --ignored --nocapture"]
+    fn bench_row_expand() {
+        for (name, text, color) in [
+            ("short", "ls -la", false),
+            ("ascii", "the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox jumps over the lazy dog", false),
+            ("styled", "the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox jumps over the lazy dog", true),
+            ("japanese", "日本語の文章をたくさん出力して速度を測ります。漢字かな交じり文を表示する", false),
+            ("russian", "Система была перезагружена после обновления и готова к работе", false),
+        ] {
+            let mut g = Grid::new(120, 2);
+            if color { g.set_fg(Color::Rgb(1, 2, 3)); }
+            for ch in text.chars() { g.put_char(ch); }
+            let mut times = [0.0; 41];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..1000 { std::hint::black_box(g.cells[0].expand()); }
+                *time = start.elapsed().as_secs_f64() * 1e6;
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!("expand {name}: {:.0}ns", times[20]);
+        }
+    }
+
+    #[test]
     fn batched_bmp_characters_match_scalar_writes() {
         for a in 0..=255 {
             for b in 0..=255 {
