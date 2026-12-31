@@ -2985,6 +2985,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     };
 
     let mut pacing = drm::pacing::Pacing::default();
+    let mut image_changed: Option<Instant> = None;
     // The helpers of the startup above keep normal priority.
     utils::priority::raise_thread("main");
     'main_loop: loop {
@@ -6072,6 +6073,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
         }
+        if tab_mgr.active_tab().panes.values().any(|p| !p.terminal.dirty_image_ids.is_empty()) {
+            image_changed = Some(Instant::now());
+        }
         // Overlap a large image upload with the previous flip. Only a
         // complete, single-image frame is stable until the next draw.
         if scanout.deadline().is_some() && restore.master && visible_changed
@@ -6087,8 +6091,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let now = Instant::now();
         let mut pace = None;
         if needs_redraw && scanout.deadline().is_none() && present_retry.is_none() && glide.is_none()
-            && tab_mgr.active_tab().panes.values()
-                .all(|p| p.terminal.scroll_offset == 0 && p.terminal.grid.image_placements.is_empty())
+            && tab_mgr.active_tab().panes.values().all(|p| p.terminal.scroll_offset == 0)
+            // Uploads need the whole period, images at rest do not. One that
+            // arrives halfway misses the refresh, so expect more for a second.
+            && image_changed.is_none_or(|at| now - at > Duration::from_secs(1))
         {
             pace = pacing.start(now, refresh_period(&display_config));
             // Joining more output must not cost the refresh.

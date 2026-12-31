@@ -4,8 +4,9 @@
 //! and then waits for the next refresh. Input arriving meanwhile has to wait
 //! for the frame after it. Drawing shortly before the refresh shortens that.
 //! The first change after a pause is still drawn at once, as in Mutter.
-//! Scrolling and images are left out: a changing distance between drawing and
-//! refresh would make motion uneven, and uploads need the whole period.
+//! Scrolling and changing images are left out: a changing distance between
+//! drawing and refresh would make motion uneven, and uploads need the whole
+//! period.
 use std::time::{Duration, Instant};
 
 const MIN_SLACK: Duration = Duration::from_micros(1500);
