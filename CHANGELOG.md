@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Half-page scrolling with the keyboard shows the way to the new position. Set `terminal.smooth_scroll = false` to jump at once.
 - High-resolution wheels move the history by pixels.
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
+- Kitty graphics accept Zstandard compressed pixels (`o=s`) and the planar filter (`o=p`), which upcoming versions of kitty's tools use. They decode faster than PNG.
 
 ### Changed
 
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Text being composed and its candidates appear in the same frame.
 - Scrolling history by pixels redraws only the part that comes into view. Without a GPU, colorful and mixed-script text now scrolls much more smoothly.
 - Screens full of emoji, kanji or Hangul that have not been shown before appear with a shorter pause. bcon prepares them on several CPU cores.
+- PNG images decode up to twice as fast and zlib compressed Kitty images about three times as fast. Large images appear sooner.
 - While output keeps the screen changing, frames are drawn shortly before the refresh and include newer input.
 
 ### Fixed

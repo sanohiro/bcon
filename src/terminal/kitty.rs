@@ -42,6 +42,7 @@
 mod rgb;
 
 use super::session_image::Source;
+use crate::utils::decode;
 use log::{trace, warn};
 
 pub(super) type DecodedImage = (u32, u32, Vec<u8>);
@@ -693,7 +694,7 @@ impl KittyDecoder {
                         self.params.more = value == "1";
                     }
                     "o" => {
-                        self.params.compression = Some(if value == "z" { 'z' } else { '?' });
+                        self.params.compression = Some(match value { "z" => 'z', "s" => 's', "p" => 'p', _ => '?' });
                     }
                     "q" => {
                         self.params.quiet = value.parse().unwrap_or(0);
@@ -794,7 +795,7 @@ impl KittyDecoder {
         if params.format == KittyFormat::Unsupported {
             return Err("EINVAL:unsupported format".into());
         }
-        if !matches!(params.compression, None | Some('z')) {
+        if !matches!(params.compression, None | Some('z' | 's' | 'p')) {
             return Err("EINVAL:unsupported compression".into());
         }
 
@@ -922,7 +923,7 @@ impl KittyDecoder {
         }))
     }
 
-    /// Direct PNG or zlib data large enough to delay a frame.
+    /// Direct PNG or compressed data large enough to delay a frame.
     pub fn slow_to_decode(&self) -> bool {
         if self.params.transmission != KittyTransmission::Direct
             || (self.params.format != KittyFormat::Png && self.params.compression.is_none())
@@ -1080,9 +1081,25 @@ fn select_range(len: usize, offset: u32, size: u32) -> Result<std::ops::Range<us
 // Complete validation before authorizing removal of a named image. Encoded
 // and compressed data cannot be validated from the file length alone.
 pub(super) fn decode_payload(params: &KittyParams, mut data: Vec<u8>) -> Result<DecodedImage, String> {
+    if let Some(compression @ ('s' | 'p')) = params.compression {
+        return decode_zstd(params, &data, compression == 'p');
+    }
     if params.compression == Some('z') {
-        let limit = pixel_bytes(params)?.unwrap_or(MAX_IMAGE_DATA_SIZE);
-        data = decompress_zlib(&data, limit)?;
+        let bytes = pixel_bytes(params)?;
+        if let (KittyFormat::Rgb, Some(bytes)) = (params.format, bytes) {
+            let mut pixels = vec![0; bytes / 3 * 4];
+            if decode::zlib(&data, &mut pixels[bytes / 3..]) == Some(bytes) {
+                decode::expand(&mut pixels, 3);
+                return Ok((params.width, params.height, pixels));
+            }
+        } else if let Some(bytes) = bytes {
+            let mut pixels = vec![0; bytes];
+            if decode::zlib(&data, &mut pixels) == Some(bytes) {
+                return Ok((params.width, params.height, pixels));
+            }
+        }
+        // PNG data, or pixels that do not match their layout.
+        data = decompress_zlib(&data, bytes.unwrap_or(MAX_IMAGE_DATA_SIZE))?;
     }
     // Do not acknowledge a truncated probe just because the regular video
     // path tolerates and pads partial frames.
@@ -1092,6 +1109,23 @@ pub(super) fn decode_payload(params: &KittyParams, mut data: Vec<u8>) -> Result<
         validate_pixel_size(params, data.len())?;
     }
     decode_image_data(params, data)
+}
+
+fn decode_zstd(params: &KittyParams, data: &[u8], planar: bool) -> Result<DecodedImage, String> {
+    let einval = |e| format!("EINVAL:{e}");
+    let bytes = pixel_bytes(params)?.ok_or("EINVAL:zstd compression cannot be used with PNG images")?;
+    let pixels = params.width as usize * params.height as usize;
+    let channels = bytes / pixels;
+    if planar && channels < 3 {
+        return Err("EINVAL:the planar filter cannot be used with indexed images".into());
+    }
+    let expand = channels == 3 && !planar;
+    let mut out = vec![0; if expand { pixels * 4 } else { bytes }];
+    let start = out.len() - bytes;
+    decode::zstd(data, &mut out[start..]).map_err(einval)?;
+    if planar { out = decode::planar(&mut out, params.width as usize, channels); }
+    if expand { decode::expand(&mut out, 3); }
+    Ok((params.width, params.height, out))
 }
 
 fn decode_image_data(params: &KittyParams, data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1213,7 +1247,12 @@ fn fix_png_checksums(data: &mut Vec<u8>) {
 }
 
 /// PNG decode
-fn decode_png(mut data: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png(data: Vec<u8>) -> Result<DecodedImage, String> {
+    decode::png(&data, MAX_IMAGE_DATA_SIZE).map_or_else(|| decode_other_image(data), Ok)
+}
+
+/// Decode 16-bit and damaged PNGs, and other image formats.
+pub(crate) fn decode_other_image(mut data: Vec<u8>) -> Result<DecodedImage, String> {
     use image::io::Reader as ImageReader;
     use std::io::Cursor;
 
@@ -1301,7 +1340,7 @@ fn decode_png_pixels(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// Only expand complete pixels, leaving any truncated image tail transparent.
-fn expand_rgb(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn expand_rgb(dst: &mut [u8], src: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     if src.len() >= 64 && std::is_x86_feature_detected!("ssse3") {
         // SAFETY: guard each implementation with its CPU feature check.
@@ -1625,7 +1664,7 @@ fn feature_supported(action: char, key: &str, value: &str) -> bool {
     let display = matches!(action, 'T' | 'p');
     match (key, action) {
         ("t", _) if transmit => matches!(value, "d" | "f" | "t" | "s"),
-        ("o", _) if transmit => value == "z",
+        ("o", _) if transmit => matches!(value, "z" | "s" | "p"),
         ("f", 'f') => matches!(value, "24" | "32" | "100"),
         ("f", _) if transmit => matches!(value, "8" | "16" | "24" | "32" | "100"),
         ("s" | "v" | "S" | "O", _) if transmit => uint(),
@@ -1973,6 +2012,46 @@ mod tests {
             let result = decoder.finish(1, false, Vec::new(), |_, _, _, _| unreachable!());
             assert_eq!(result.is_ok(), size == format / 8);
         }
+    }
+
+    #[test]
+    fn zstd_pixels_match_for_every_format_and_filter() {
+        let decode = |keys: &str, data: &[u8]| {
+            let mut decoder = KittyDecoder::new();
+            decoder.process(format!("a=t,s=7,v=5,{keys};{}", b64_encode(data)).as_bytes());
+            decoder.finish(1, false, Vec::new(), |_, _, _, _| unreachable!())
+        };
+        let compress = |data: &[u8]| zstd::bulk::compress(data, 3).unwrap();
+        for channels in [1, 2, 3, 4] {
+            let pixels: Vec<u8> = (0..35 * channels).map(|i| (i * i * 7 + i / 3) as u8).collect();
+            let format = channels * 8;
+            let raw = decode(&format!("f={format}"), &pixels);
+            let Ok(KittyDecodeResult::Image(raw)) = raw else { panic!() };
+            let keys = format!("f={format},o=s");
+            let Ok(KittyDecodeResult::Image(image)) = decode(&keys, &compress(&pixels)) else { panic!("{keys}") };
+            assert_eq!(image.data, raw.data, "{keys}");
+            // The size must match exactly.
+            for data in [&pixels[1..], &[&pixels[..], &[0]].concat()] {
+                assert!(matches!(decode(&keys, &compress(data)), Err(e) if e.starts_with("EINVAL")));
+            }
+            assert!(matches!(decode(&keys, &pixels), Err(e) if e.starts_with("EINVAL")));
+
+            // Apply the filter as the specification describes it.
+            let mut planes = Vec::new();
+            for channel in 0..channels {
+                let plane: Vec<u8> = pixels.chunks_exact(channels)
+                    .map(|p| if channel % 2 == 0 && channels > 2 { p[channel].wrapping_sub(p[1]) } else { p[channel] }).collect();
+                planes.extend((0..35).map(|i| if i < 7 { plane[i] } else { plane[i].wrapping_sub(plane[i - 7]) }));
+            }
+            let result = decode(&format!("f={format},o=p"), &compress(&planes));
+            if channels < 3 {
+                assert!(matches!(result, Err(e) if e.starts_with("EINVAL")));
+            } else {
+                let Ok(KittyDecodeResult::Image(image)) = result else { panic!("planar {channels}") };
+                assert_eq!(image.data, raw.data, "planar {channels}");
+            }
+        }
+        assert!(matches!(decode("f=100,o=s", &compress(b"PNG")), Err(e) if e.starts_with("EINVAL")));
     }
 
     #[test]

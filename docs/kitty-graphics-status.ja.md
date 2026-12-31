@@ -78,6 +78,7 @@ bcon は `r` で指定した1フレームだけを削除します。省略時は
 |------|------|-------|---------|---------|
 | チャンク転送 (`m=1`) | Yes | Yes | Yes | Yes |
 | zlib圧縮 (`o=z`) | Yes | Yes | Yes | Yes |
+| Zstandard圧縮 (`o=s`、`o=p`) | Yes | Yes (未リリースの1.0.0) | No | No |
 | レスポンス (`q=0/1/2`) | Yes | Yes | Yes | Yes |
 | カーソル移動 (`C=0/1`) | Yes | Yes | Yes | Yes |
 | セル内オフセット (`X`, `Y`) | Yes | Yes | Yes | ? |

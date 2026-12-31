@@ -4,6 +4,7 @@
 
 pub(crate) mod background;
 pub mod color;
+pub(crate) mod decode;
 pub(crate) mod priority;
 pub(crate) mod service;
 

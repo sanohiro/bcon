@@ -639,6 +639,20 @@ impl EmSlot {
     }
 }
 
+const MAX_BITMAP_SIDE: u32 = 4096;
+const MAX_BITMAP_BYTES: usize = 64 * 1024 * 1024;
+
+fn premultiply(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let a = u16::from(pixel[3]);
+        if a != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 impl EmojiLoader {
     /// Load emoji from font file
     pub fn load<P: AsRef<Path>>(path: P, face_index: u32, target_size: u32) -> Option<Self> {
@@ -994,14 +1008,28 @@ impl EmojiLoader {
     }
 
     fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
+        // PNG stores straight color. A transparent texel must contribute
+        // neither black nor its hidden RGB to a Lanczos filter footprint.
+        if let Some(mut image) = crate::utils::decode::IndexedPng::decode(png_data, MAX_BITMAP_BYTES / 4) {
+            premultiply(image.palette.as_flattened_mut());
+            let (width, height, data) = image.into_rgba();
+            if width.max(height) > MAX_BITMAP_SIDE { return None; }
+            return Some(EmojiGlyph { width, height, data });
+        }
+        let (width, height, mut data) = Self::decode_other_png(png_data)?;
+        premultiply(&mut data);
+        Some(EmojiGlyph { width, height, data })
+    }
+
+    fn decode_other_png(png_data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         use image::io::Reader as ImageReader;
         use std::io::Cursor;
 
         let mut reader = ImageReader::with_format(Cursor::new(png_data), image::ImageFormat::Png);
         let mut limits = image::io::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(MAX_BITMAP_SIDE);
+        limits.max_image_height = Some(MAX_BITMAP_SIDE);
+        limits.max_alloc = Some(MAX_BITMAP_BYTES as u64);
         reader.limits(limits);
 
         let img = match reader.decode() {
@@ -1011,26 +1039,8 @@ impl EmojiLoader {
                 return None;
             }
         };
-
-        // PNG stores straight color. A transparent texel must contribute
-        // neither black nor its hidden RGB to a Lanczos filter footprint.
-        let mut rgba = img.into_rgba8();
-        for pixel in rgba.chunks_exact_mut(4) {
-            let a = u16::from(pixel[3]);
-            if a != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
-                }
-            }
-        }
-        let width = rgba.width();
-        let height = rgba.height();
-
-        Some(EmojiGlyph {
-            width,
-            height,
-            data: rgba.into_raw(),
-        })
+        let rgba = img.into_rgba8();
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
     }
 
     /// Parse CPAL table (color palette)

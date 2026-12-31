@@ -82,6 +82,7 @@ bcon deletes the single frame selected by `r`. Omitting it selects the first fra
 |---------|------|-------|---------|---------|
 | Chunked transfer (`m=1`) | Yes | Yes | Yes | Yes |
 | zlib compression (`o=z`) | Yes | Yes | Yes | Yes |
+| Zstandard compression (`o=s`, `o=p`) | Yes | Yes (unreleased 1.0.0) | No | No |
 | Response (`q=0/1/2`) | Yes | Yes | Yes | Yes |
 | Cursor movement (`C=0/1`) | Yes | Yes | Yes | Yes |
 | Cell offset (`X`, `Y`) | Yes | Yes | Yes | ? |

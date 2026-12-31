@@ -7,7 +7,7 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 
 - Done: candidates 1 to 3 and 6 to 11, the `natural_scroll` fix, a console
   switching race and jerky scrolling during synchronized updates. Pixel
-  scrolling through history now copies the previous frame. 849 unit and two
+  scrolling through history now copies the previous frame. 854 unit and two
   CLI tests pass on ARM64 as root and as a user.
 - Candidate 2 draws continuous frames shortly before the refresh. Typing
   beside steady output on 60 Hz vkms went from 25.6 to 13.9 ms (median). On a
@@ -30,6 +30,18 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   and 200 emoji from 56 to 39 ms. See [the results](research/first-glyphs-2x.ja.md).
   The ignored tests `glyph_batches_match_single_glyphs` and
   `bench_new_glyphs` need Noto fonts and surfaceless EGL. Not run on x86-64.
+- PNG images decode with zune-png, 256-color PNGs (nearly all emoji bitmaps)
+  with `IndexedPng` and libdeflate, and zlib pixels of known size with
+  libdeflate, all in `src/utils/decode.rs`. Everything else
+  and all errors use the previous decoders. Zstandard pixels (`o=s`, `o=p`)
+  from the unreleased kitty protocol 1.0.0 are new. On Parallels a zlib web
+  page of 1920x1080 is ready in 13 instead of 28 ms. Receiving the data over
+  the PTY now takes most of the time for photos. See
+  [the results](research/images-2x.ja.md). The ignored test
+  `png_files_match_the_general_decoder` compares a directory such as PngSuite.
+- Kitty protocol 1.0.0 also adds verified files (`t=F`, `t=T`, `t=S`), a
+  placement key (`k`), reading images back (`a=r`) and rules for resizing.
+  bcon has none of them. Wait for a kitty release before deciding.
 - The user postponed reliability work (long runs, component failures) and
   the feature candidates below.
 
