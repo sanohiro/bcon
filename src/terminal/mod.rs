@@ -5643,6 +5643,47 @@ mod animation_tests {
         }
     }
 
+    /// Full-screen applications repaint rows in place instead of scrolling.
+    #[test]
+    #[ignore = "local throughput measurement, run with --release --ignored --nocapture"]
+    fn bench_screen_redraw() {
+        let page = |line: &dyn Fn(usize) -> String| {
+            (0..50).map(|row| format!("\x1b[{};1H{}", row + 1, line(row))).collect::<String>()
+        };
+        let cases: [(&str, [String; 2]); 5] = [
+            ("editor", std::array::from_fn(|i| page(&|row| format!(
+                "\x1b[33m{:4} \x1b[m    \x1b[1;34mlet\x1b[m value = \x1b[32m\"text {}\"\x1b[m;\x1b[K", row + i, row * 7 + i)))),
+            ("japanese", std::array::from_fn(|i| page(&|row| format!(
+                "{:4} 日本語の文章を画面いっぱいに表示する。{}\x1b[K", row + i, if (row + i) % 2 == 0 { "確認" } else { "入力した" })))),
+            ("panel", std::array::from_fn(|i| page(&|row| if row % 10 == 0 {
+                format!("\x1b[38;2;80;80;80m╭{}╮\x1b[m", "─".repeat(118))
+            } else {
+                format!("\x1b[38;2;80;80;80m│\x1b[m {:<116} \x1b[38;2;80;80;80m│\x1b[m", format!("item {}", row + i))
+            }))),
+            ("graph", std::array::from_fn(|i| page(&|row| (0..12).map(|n| format!(
+                "\x1b[38;2;{};200;90m⣿⣷⣄⡀{}\x1b[m", (row * n) % 256, ["▁▂▃▄", "▅▆▇█"][(row + n + i) % 2])).collect()))),
+            ("status", std::array::from_fn(|i| page(&|row| format!(
+                "\x1b[{}G\x1b[7m {:3}% \x1b[27m\x1b[0;38;5;{}mrunning\x1b[0m", 20 + row % 3, (row + i) % 100, 100 + row)))),
+        ];
+        for (name, frames) in cases {
+            let mut report = format!("{name:10}");
+            for drawn in [false, true] {
+                let mut t = Terminal::test_with_scrollback(120, 50, 100);
+                feed_output(&mut t, b"\x1b[?1049h");
+                let mut times = [std::time::Duration::ZERO; 401];
+                for (i, time) in times.iter_mut().enumerate() {
+                    let start = std::time::Instant::now();
+                    for chunk in frames[i % 2].as_bytes().chunks(4096) { feed_output(&mut t, chunk); }
+                    *time = start.elapsed();
+                    if drawn { for row in 0..50 { let _ = t.grid.screen_row(row); } }
+                }
+                times.sort();
+                report += &format!("  {} {:?}", if drawn { "drawn" } else { "unread" }, times[200]);
+            }
+            eprintln!("{report}  ({} bytes)", frames[0].len());
+        }
+    }
+
     #[test]
     #[ignore = "local image bookkeeping measurement, run with --release --ignored --nocapture"]
     fn bench_unchanged_placements() {
@@ -6697,6 +6738,10 @@ mod animation_tests {
             ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),
             ("open background", "\x1b[44mstatus: 28 columns of text ok".into()),
             ("emoji", "✅ done ❤️ 👩‍💻 🇯🇵 finished 🎉".into()),
+            ("french", "Le système a été redémarré après la mise à jour, prêt à être utilisé".into()),
+            ("russian", "Система была перезагружена после обновления и готова к работе".into()),
+            ("graph", "cpu \x1b[32m⣀⣄⣤⣦⣶⣷⣿⣿⣷⣦⣤⣄⣀⡀\x1b[m mem \x1b[33m▁▂▃▄▅▆▇█▇▆▅▄▃▂▁\x1b[m".into()),
+            ("tree", "│   ├── src → lib • “ok” ✓".into()),
         ];
         for (name, line) in cases {
             let line = line + "\r\n";
