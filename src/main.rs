@@ -3270,10 +3270,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 needs_redraw = true;
                             }
                         }
-                        // Acknowledge acquire.
-                        if let Err(e) = vt_switcher.ack_acquire() {
-                            log::warn!("Failed to acknowledge VT acquire: {}", e);
-                        }
+                        vt_switcher.acquired();
 
                         scanout.require_modeset();
 

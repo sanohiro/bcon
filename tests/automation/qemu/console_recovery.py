@@ -878,6 +878,15 @@ exec 4>&-""")
     suspend(guest, "deep", 0)
     assert release() == enlarged
     print("PASS gesture interruption across tab, VT and suspend", flush=True)
+    # Leave again while bcon is still resuming. The switch must wait until
+    # bcon has given up the display and answered the release request.
+    for delay in ("0", ".05", ".1", ".2"):
+        sh(f"sudo chvt 3; sleep .5; sudo chvt 2; sleep {delay}; sudo chvt 3; sleep .5")
+    sh("sudo chvt 2; sleep 1")
+    log = sh("sudo journalctl -b -u bcon@tty2 --no-pager")
+    assert "VT released" in log and "Failed to acknowledge VT release" not in log
+    assert state() == enlarged
+    print("PASS leaving the VT while it resumes", flush=True)
     guest.key("ctrl", "shift", "n")
     hold("swipe")
     guest.key("esc")

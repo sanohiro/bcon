@@ -520,7 +520,6 @@ fn query_active_vt(tty_fd: RawFd) -> std::io::Result<u16> {
 // VT_SETMODE constants
 const VT_AUTO: libc::c_char = 0;
 const VT_PROCESS: libc::c_char = 1;
-const VT_ACKACQ: libc::c_int = 2;
 
 // KDSETMODE constants (from linux/kd.h)
 const KDSETMODE: libc::c_ulong = 0x4B3A;
@@ -871,17 +870,12 @@ impl VtSwitcher {
         Ok(())
     }
 
-    pub fn ack_acquire(&mut self) -> Result<()> {
-        let ret = unsafe { libc::ioctl(self.tty_fd, VT_RELDISP, VT_ACKACQ) };
-        if ret < 0 {
-            return Err(anyhow!(
-                "VT_RELDISP(VT_ACKACQ) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    /// Linux ignores VT_ACKACQ unless another switch is already waiting. It
+    /// then takes any answer as our release and switches while we still hold
+    /// DRM master, so do not send it.
+    pub fn acquired(&mut self) {
         self.active = true;
         info!("VT acquired");
-        Ok(())
     }
 
     /// Request switch to another VT
