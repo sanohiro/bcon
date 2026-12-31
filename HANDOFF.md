@@ -7,7 +7,7 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 
 - Done: candidates 1 to 3 and 6 to 11, the `natural_scroll` fix, a console
   switching race and jerky scrolling during synchronized updates. Pixel
-  scrolling through history now copies the previous frame. 855 unit and two
+  scrolling through history now copies the previous frame. 856 unit and two
   CLI tests pass on ARM64 as root and as a user.
 - Candidate 2 draws continuous frames shortly before the refresh. Typing
   beside steady output on 60 Hz vkms went from 25.6 to 13.9 ms (median). On a
@@ -38,6 +38,16 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   page of 1920x1080 is ready in 13 instead of 28 ms. See
   [the results](research/images-2x.ja.md). The ignored test
   `png_files_match_the_general_decoder` compares a directory such as PngSuite.
+- New emoji take half the CPU time: `Resizer` in `src/font/emoji.rs` reuses
+  weights and buffers and adds whole rows in both directions, and
+  `linear_coverage` remembers color results. Pixels are identical. The main
+  thread no longer waits for the helper threads. 200 new emoji on Parallels
+  went from 40 to 29 ms, still more than one refresh.
+- Late frame starts (`src/drm/pacing.rs`) pause for one second after an image
+  changes, not while any image exists. Typing next to a still photo reaches
+  the screen in about 13 instead of 25 ms on Parallels.
+- Parallels itself finishes one page flip every 3.0 seconds about 20 ms late.
+  See [the frame check](research/pty-2x.ja.md).
 - Bulk PTY output moves to the normal-priority reader thread after 64 KiB of
   reads of 2 KiB or more (`relay_output`, `refilled` in
   `src/terminal/pty.rs`). It yields for up to 100 µs between reads instead of

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use log::{info, trace, warn};
 use memmap2::Mmap;
@@ -573,7 +573,7 @@ pub struct EmojiLoader {
     /// Glyph ID -> bitmap map (CBDT)
     glyphs: HashMap<u16, BitmapEntry>,
     /// Color fonts take about 10 MB. Only pages of drawn glyphs are read.
-    data: Rc<Mmap>,
+    data: Arc<Mmap>,
     /// Look up Unicode mappings in place, without expanding ranges into a map.
     cmap: std::ops::Range<usize>,
     bitmap_tables: Option<(usize, usize)>,
@@ -711,11 +711,11 @@ impl EmojiLoader {
     }
 
     fn parse_font_at_offset(bytes: Mmap, font_offset: usize, face_index: u32, target_size: u32) -> Option<Self> {
-        let bytes = Rc::new(bytes);
+        let bytes = Arc::new(bytes);
         let data = &bytes[..];
         let mut loader = Self {
             glyphs: HashMap::new(),
-            data: Rc::clone(&bytes),
+            data: Arc::clone(&bytes),
             face_index,
             cmap: 0..0,
             bitmap_tables: None,
@@ -996,6 +996,10 @@ impl EmojiLoader {
 
     /// The PNG of a glyph if its entry is complete.
     fn png(&self, glyph_id: u16) -> Option<&[u8]> {
+        self.data.get(self.png_range(glyph_id)?)
+    }
+
+    fn png_range(&self, glyph_id: u16) -> Option<std::ops::Range<usize>> {
         let data = &self.data[..];
         let &(offset, format) = self.glyphs.get(&glyph_id)?;
         let offset = offset as usize;
@@ -1004,7 +1008,7 @@ impl EmojiLoader {
         let start = length.checked_add(4)?;
         let size = u32::from_be_bytes(data.get(length..start)?.try_into().ok()?) as usize;
         let end = start.checked_add(size)?;
-        data.get(start..end).filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+        data.get(start..end)?.starts_with(b"\x89PNG\r\n\x1a\n").then_some(start..end)
     }
 
     fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
@@ -1413,28 +1417,90 @@ fn lanczos_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
     }).collect()
 }
 
-/// Resize RGBA pixels exactly like `image::imageops::resize` with Lanczos3.
-/// Working on whole rows lets the compiler vectorize the sums.
-fn resize_rgba(data: &[u8], from: [u32; 2], to: [u32; 2]) -> Option<Vec<u8>> {
-    let stride = from[0] as usize * 4;
-    if stride == 0 || data.len() < stride * from[1] as usize { return None; }
-    let columns = lanczos_weights(from[0], to[0]);
-    let mut out = Vec::with_capacity(to[0] as usize * to[1] as usize * 4);
-    let mut row = vec![0.0f32; stride];
-    for (top, weights) in lanczos_weights(from[1], to[1]) {
-        row.fill(0.0);
-        for (src, w) in data[top * stride..].chunks_exact(stride).zip(weights) {
-            for (sum, &value) in row.iter_mut().zip(src) { *sum += f32::from(value) * w; }
-        }
-        for (left, weights) in &columns {
-            let mut sums = [0.0f32; 4];
-            for (pixel, w) in row[left * 4..].chunks_exact(4).zip(weights) {
-                for (sum, value) in sums.iter_mut().zip(pixel) { *sum += value * w; }
-            }
-            out.extend(sums.map(|sum| sum.clamp(0.0, 255.0).round() as u8));
-        }
+/// Add weighted rows to `out`. Four at a time save loads and stores while
+/// keeping the order of the additions.
+fn add_rows(out: &mut [f32], rows: &[f32], stride: usize, weights: &[f32]) {
+    let n = out.len();
+    let mut rows = rows.chunks(stride).map(|row| &row[..n]);
+    let mut fours = weights.chunks_exact(4);
+    for w in &mut fours {
+        let [Some(a), Some(b), Some(c), Some(d)] = std::array::from_fn(|_| rows.next()) else { return };
+        for i in 0..n { out[i] = out[i] + a[i] * w[0] + b[i] * w[1] + c[i] * w[2] + d[i] * w[3]; }
     }
-    Some(out)
+    for (w, row) in fours.remainder().iter().zip(rows) {
+        for (sum, v) in out.iter_mut().zip(row) { *sum += v * w; }
+    }
+}
+
+/// Resizes RGBA pixels exactly like `image::imageops::resize` with Lanczos3.
+/// Keep one for several images: nearly all bitmaps of a font share one size.
+#[derive(Default)]
+struct Resizer {
+    size: ([u32; 2], [u32; 2]),
+    columns: Vec<(usize, Vec<f32>)>,
+    lines: Vec<(usize, Vec<f32>)>,
+    pixels: Vec<f32>,
+    turned: Vec<f32>,
+}
+
+impl Resizer {
+    fn resize(&mut self, data: &[u8], from: [u32; 2], to: [u32; 2]) -> Option<Vec<u8>> {
+        let stride = from[0] as usize * 4;
+        let data = data.get(..stride.checked_mul(from[1] as usize)?)?;
+        if data.is_empty() || to.contains(&0) { return None; }
+        if self.size != (from, to) {
+            self.columns = lanczos_weights(from[0], to[0]);
+            self.lines = lanczos_weights(from[1], to[1]);
+            self.size = (from, to);
+        }
+        let (wide, tall) = (to[0] as usize * 4, to[1] as usize * 4);
+        self.pixels.clear();
+        self.pixels.extend(data.iter().map(|&v| f32::from(v)));
+        self.turned.resize(stride * to[1] as usize, 0.0);
+        // Swap x and y in between, so that both passes add whole rows.
+        let mut sums = vec![0.0; stride.max(tall)];
+        for (y, (top, weights)) in self.lines.iter().enumerate() {
+            let sums = &mut sums[..stride];
+            sums.fill(0.0);
+            add_rows(sums, &self.pixels[top * stride..], stride, weights);
+            for (pixel, column) in sums.chunks_exact(4).zip(self.turned.chunks_exact_mut(tall)) {
+                column[y * 4..][..4].copy_from_slice(pixel);
+            }
+        }
+        let mut out = vec![0; wide * to[1] as usize];
+        let mut bytes = vec![0u8; tall];
+        for (x, (left, weights)) in self.columns.iter().enumerate() {
+            let sums = &mut sums[..tall];
+            sums.fill(0.0);
+            add_rows(sums, &self.turned[left * tall..], tall, weights);
+            for (byte, sum) in bytes.iter_mut().zip(sums) {
+                // f32::round, but without a call per value on x86-64.
+                let value = sum.clamp(0.0, 255.0);
+                let whole = value as i32;
+                *byte = (whole + i32::from(value - whole as f32 >= 0.5)) as u8;
+            }
+            for (pixel, line) in bytes.chunks_exact(4).zip(out.chunks_exact_mut(wide)) {
+                line[x * 4..][..4].copy_from_slice(pixel);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Apply coverage in linear light to an already premultiplied sRGB level.
+fn linear_coverage(channel: u8, alpha: u8) -> u8 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Results are kept with a marker, as emoji edges repeat a few thousand pairs.
+    static KNOWN: [AtomicU16; 1 << 16] = [const { AtomicU16::new(0) }; 1 << 16];
+    let slot = &KNOWN[usize::from(alpha) << 8 | usize::from(channel)];
+    let known = slot.load(Ordering::Relaxed);
+    if known != 0 { return known as u8; }
+    let a = f32::from(alpha) / 255.0;
+    let straight = (f32::from(channel) / 255.0 / a).min(1.0);
+    let linear = crate::srgb_to_linear(straight) * a;
+    let level = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
+    slot.store(1 << 8 | u16::from(level), Ordering::Relaxed);
+    level
 }
 
 /// An emoji fitted into its atlas slot, with premultiplied colors.
@@ -1447,7 +1513,7 @@ struct ScaledEmoji {
 }
 
 /// High-quality pre-scaling with 2x supersampling.
-fn scale_emoji(glyph: EmojiGlyph, cell_height: u32) -> Option<ScaledEmoji> {
+fn scale_emoji(glyph: EmojiGlyph, cell_height: u32, resizer: &mut Resizer) -> Option<ScaledEmoji> {
     let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
     if side == 0 || glyph.width == 0 || glyph.height == 0 { return None; }
     let longest = glyph.width.max(glyph.height) as u64;
@@ -1457,48 +1523,59 @@ fn scale_emoji(glyph: EmojiGlyph, cell_height: u32) -> Option<ScaledEmoji> {
     let mut data = if (glyph.width, glyph.height) == (width, height) {
         glyph.data
     } else {
-        resize_rgba(&glyph.data, [glyph.width, glyph.height], [width, height])?
+        resizer.resize(&glyph.data, [glyph.width, glyph.height], [width, height])?
     };
     // Filtering must weight color by alpha. Store linear premultiplied
     // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
     for pixel in data.chunks_exact_mut(4) {
-        let a = f32::from(pixel[3]) / 255.0;
-        if a == 0.0 {
-            pixel[..3].fill(0);
-        } else if a != 1.0 {
-            for channel in &mut pixel[..3] {
-                let straight = (f32::from(*channel) / 255.0 / a).min(1.0);
-                let linear = crate::srgb_to_linear(straight) * a;
-                *channel = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
-            }
+        match pixel[3] {
+            0 => pixel[..3].fill(0),
+            255 => {}
+            a => for channel in &mut pixel[..3] { *channel = linear_coverage(*channel, a); }
         }
     }
     Some(ScaledEmoji { side, width, height, data })
 }
 
-/// Decode and scale PNGs on several cores, in order.
-fn scale_pngs(pngs: &[&[u8]], cell_height: u32) -> Vec<Option<ScaledEmoji>> {
-    use std::sync::{atomic::{AtomicUsize, Ordering}, OnceLock};
+/// Decode and scale PNGs of a font on several cores, in order.
+fn scale_pngs(font: &Arc<Mmap>, pngs: Vec<std::ops::Range<usize>>, cell_height: u32) -> Vec<Option<ScaledEmoji>> {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc, OnceLock};
     static CORES: OnceLock<usize> = OnceLock::new();
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
-    let next = AtomicUsize::new(0);
-    let done: Vec<OnceLock<Option<ScaledEmoji>>> = pngs.iter().map(|_| OnceLock::new()).collect();
-    let work = || while let Some((png, slot)) = {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        pngs.get(i).zip(done.get(i))
-    } {
-        let glyph = EmojiLoader::decode_png_auto_size(png);
-        let _ = slot.set(glyph.and_then(|glyph| scale_emoji(glyph, cell_height)));
+    let scale = move |font: &Mmap, png: &std::ops::Range<usize>, resizer: &mut Resizer| {
+        scale_emoji(EmojiLoader::decode_png_auto_size(&font[png.clone()])?, cell_height, resizer)
     };
-    std::thread::scope(|scope| {
-        // Every thread should save more than the time to start it.
-        for _ in 1..cores.min(pngs.len() / 2) {
-            // This thread does all the work if no other can start.
-            let _ = std::thread::Builder::new().name("emoji".into()).spawn_scoped(scope, work);
-        }
-        work();
-    });
-    done.into_iter().map(|slot| slot.into_inner().flatten()).collect()
+    let job = Arc::new((font.clone(), pngs, AtomicUsize::new(0)));
+    let (done, results) = mpsc::channel();
+    // Every thread should save more than the time to start it. This one does
+    // all the work if no other can start.
+    for _ in 1..cores.min(job.1.len() / 2) {
+        let (job, done) = (job.clone(), done.clone());
+        let _ = std::thread::Builder::new().name("emoji".into()).spawn(move || {
+            let (font, pngs, next) = &*job;
+            let mut resizer = Resizer::default();
+            while let Some((i, png)) = {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                pngs.get(i).map(|png| (i, png))
+            } {
+                if done.send((i, scale(font, png, &mut resizer))).is_err() { break; }
+            }
+        });
+    }
+    let (font, pngs, next) = &*job;
+    let mut resizer = Resizer::default();
+    let mut scaled: Vec<Option<Option<ScaledEmoji>>> = Vec::new();
+    scaled.resize_with(pngs.len(), || None);
+    while let Some((slot, png)) = {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        scaled.get_mut(i).zip(pngs.get(i))
+    } {
+        *slot = Some(scale(font, png, &mut resizer));
+    }
+    for (i, emoji) in results.try_iter() { scaled[i] = Some(emoji); }
+    // Repeat the last ones of the other threads instead of waiting, as for
+    // glyphs. They have a lower priority and may not run again soon.
+    scaled.into_iter().zip(pngs).map(|(done, png)| done.unwrap_or_else(|| scale(font, png, &mut resizer))).collect()
 }
 
 impl EmojiAtlas {
@@ -1660,8 +1737,8 @@ impl EmojiAtlas {
             if !self.glyphs.contains_key(&(0, id)) && !keys.contains(&id) { keys.push(id); }
         }
         let Some(loader) = self.loaders.first() else { return };
-        let pngs: Vec<_> = keys.iter().filter_map(|&id| loader.png(id)).collect();
-        let scaled = scale_pngs(&pngs, cell_height);
+        let pngs = keys.iter().filter_map(|&id| loader.png_range(id)).collect();
+        let scaled = scale_pngs(&loader.data, pngs, cell_height);
         for (id, scaled) in keys.into_iter().zip(scaled) {
             if self.full { return; }
             if let Some(scaled) = scaled { self.place((0, id), scaled, cell_height); }
@@ -1680,7 +1757,7 @@ impl EmojiAtlas {
 
     fn store(&mut self, id: (usize, u16), glyph: EmojiGlyph, cell_height: u32) -> Option<EmojiGlyphInfo> {
         if cell_height.checked_mul(EMOJI_RENDER_SCALE)? > self.width.min(self.height) { return None; }
-        self.place(id, scale_emoji(glyph, cell_height)?, cell_height)
+        self.place(id, scale_emoji(glyph, cell_height, &mut Resizer::default())?, cell_height)
     }
 
     fn place(&mut self, id: (usize, u16), glyph: ScaledEmoji, cell_height: u32) -> Option<EmojiGlyphInfo> {
@@ -1854,7 +1931,7 @@ impl EmojiAtlas {
             if new_cell_height != 0 && new_cell_height != loader.target_size {
                 loader.target_size = new_cell_height;
                 if let Some((cblc, cbdt)) = loader.bitmap_tables {
-                    let data = Rc::clone(&loader.data);
+                    let data = Arc::clone(&loader.data);
                     loader.glyphs.clear();
                     loader.parse_cblc_cbdt(&data, cblc, cbdt);
                 }
@@ -1883,7 +1960,7 @@ mod tests {
     #[test]
     fn empty_bitmap_slots_do_not_alias_the_next_glyph() {
         let mut loader = EmojiLoader {
-            glyphs: HashMap::new(), data: Rc::new(memmap2::MmapMut::map_anon(64).unwrap().make_read_only().unwrap()),
+            glyphs: HashMap::new(), data: Arc::new(memmap2::MmapMut::map_anon(64).unwrap().make_read_only().unwrap()),
             cmap: 0..0, bitmap_tables: None, target_size: 16, face_index: 0, has_colrv1: false,
             colr_layers: HashMap::new(), cpal_colors: Vec::new(), fontdue_font: None,
         };
@@ -2031,7 +2108,8 @@ mod tests {
     #[test]
     fn resizing_matches_the_image_crate() {
         let mut seed = 7u32;
-        for (from, to) in [([136, 128], [40, 38]), ([136, 128], [64, 60]), ([1, 1], [5, 3]), ([7, 90], [50, 4]),
+        let mut resizer = Resizer::default();
+        for (from, to) in [([136, 128], [40, 38]), ([136, 128], [40, 38]), ([136, 128], [64, 60]), ([1, 1], [5, 3]), ([7, 90], [50, 4]),
             ([20, 20], [20, 31]), ([109, 109], [1, 1])] {
             let data: Vec<u8> = (0..from[0] * from[1] * 4).map(|i| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -2040,8 +2118,18 @@ mod tests {
             }).collect();
             let image = image::RgbaImage::from_raw(from[0], from[1], data.clone()).unwrap();
             let expected = image::imageops::resize(&image, to[0], to[1], image::imageops::FilterType::Lanczos3);
-            assert_eq!(resize_rgba(&data, from, to).unwrap(), expected.into_raw(), "{from:?} {to:?}");
-            assert!(resize_rgba(&data[1..], from, to).is_none());
+            assert_eq!(resizer.resize(&data, from, to).unwrap(), expected.into_raw(), "{from:?} {to:?}");
+            assert!(resizer.resize(&data[1..], from, to).is_none());
+        }
+    }
+
+    #[test]
+    fn remembered_coverage_matches_the_formula() {
+        for (alpha, channel) in (1..=255).flat_map(|a| (0..=255).map(move |c| (a, c))) {
+            let a = f32::from(alpha) / 255.0;
+            let linear = crate::srgb_to_linear((f32::from(channel) / 255.0 / a).min(1.0)) * a;
+            let expected = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
+            for _ in 0..2 { assert_eq!(linear_coverage(channel, alpha), expected, "{channel} {alpha}"); }
         }
     }
 
