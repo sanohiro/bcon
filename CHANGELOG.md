@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `mouse.natural_scroll` applies to touchpads only, as documented. If you relied on it for a mouse, also set `mouse.wheel_natural_scroll = true`.
-- A short, quick three-finger flick switches tabs. Flicking back before lifting cancels the switch.
+- A short, quick three-finger flick switches tabs. Moving back before lifting cancels the switch.
 - Double and triple clicks allow 400 ms between presses, up from 300 ms, and small movements across cell borders.
 - Text being composed and its candidates appear in the same frame.
 - While output keeps the screen changing, frames are drawn shortly before the refresh and include newer input.

@@ -139,7 +139,7 @@ select_left = []
 - High-resolution wheels move the history by pixels as well and complete the row when they rest.
 - Half-page scrolling with the keyboard shows the way to the new position in 150 ms. Set `terminal.smooth_scroll = false` to jump at once.
 - Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
-- Swipe left or right with three fingers to switch bcon tabs. A short, quick flick is enough. Flick back before lifting to cancel. A swipe that starts vertically does not switch tabs if it turns sideways.
+- Swipe left or right with three fingers to switch bcon tabs. A short, quick flick is enough. Move back before lifting to cancel. A swipe that starts vertically does not switch tabs if it turns sideways.
 - Double and triple clicks allow 400 ms between presses and small movements of up to half a row.
 - Side buttons depend on the application. For example, a browser can use them for Back and Forward.
 

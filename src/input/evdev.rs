@@ -409,6 +409,8 @@ struct Swipe {
     dx: f64,
     dy: f64,
     horizontal: Option<bool>,
+    /// Greatest distance from the start, to either side.
+    farthest: f64,
     trail: Trail,
 }
 
@@ -416,6 +418,7 @@ impl Swipe {
     fn update(&mut self, time: u64, dx: f64, dy: f64) {
         self.dx += dx;
         self.dy += dy;
+        self.farthest = self.farthest.max(self.dx.abs());
         self.trail.push(time, dx);
         // Ignore initial jitter. Once a vertical swipe is established,
         // a sideways turn must not redirect typing to another tab.
@@ -425,8 +428,7 @@ impl Swipe {
     }
 
     /// Where the swipe would come to rest if it slowed by 0.3% per
-    /// millisecond, as in GNOME Shell and niri. A pause before lifting
-    /// counts, and flicking back cancels the swipe.
+    /// millisecond, as in GNOME Shell and niri. A pause before lifting counts.
     fn target(&mut self, lifted: u64) -> f64 {
         self.dx - self.trail.average(lifted) / 1000.0 / 0.997f64.ln()
     }
@@ -458,8 +460,13 @@ fn tab_swipe_requires_horizontal_intent_and_a_horizontal_finish() {
     assert_eq!(swipe(&[(-30., 0., 60)], 0, false), next);
     assert_eq!(swipe(&[(-30., 0., 60)], 200, false), None);
     assert_eq!(swipe(&[(-12., 0., 40)], 0, false), None);
-    // Flicking back cancels, however far the fingers went before.
-    assert_eq!(swipe(&[(-140., 0., 300), (60., 0., 60)], 0, false), None);
+    // Moving back cancels at any speed and never selects the other neighbour.
+    for (back, ms) in [(60., 60), (60., 400), (140., 90), (170., 90), (140., 400)] {
+        assert_eq!(swipe(&[(-140., 0., 300), (back, 0., ms)], 0, false), None, "{back} in {ms} ms");
+    }
+    // Fingers often slip back a little while lifting.
+    assert_eq!(swipe(&[(-140., 0., 200), (10., 0., 20)], 0, false), next);
+    assert_eq!(swipe(&[(-50., 0., 100), (8., 0., 20)], 0, false), next);
 }
 
 impl Gesture {
@@ -468,7 +475,8 @@ impl Gesture {
         match self {
             Self::Swipe(mut swipe) if swipe.horizontal == Some(true) => {
                 let (dx, target) = (swipe.dx, swipe.target(time));
-                (dx.abs() > swipe.dy.abs() && dx.abs() > 20.0 && target * dx.signum() > 50.0).then_some(
+                let returned = dx.abs() < swipe.farthest * 0.7;
+                (!returned && dx.abs() > swipe.dy.abs() && dx.abs() > 20.0 && target * dx.signum() > 50.0).then_some(
                     if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
             }
             Self::Pinch(scale) if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 0.2 =>
