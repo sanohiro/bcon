@@ -822,7 +822,7 @@ Over 38 transfers per limit the median was 3.93 ms for 8 KiB and
 3.93–4.02 ms for 64 KiB. This Python probe includes scheduling and
 copying. It ran without bcon, image decoding or rendering.
 
-### Explicit CPU paths on December 19, 2026
+### Explicit CPU paths on December 31, 2026
 
 This inventory covers bcon's own runtime dispatch. It excludes
 compiler auto-vectorization and dependency internals.
@@ -832,12 +832,44 @@ compiler auto-vectorization and dependency internals.
 | Direct Base64 RGB to RGBA | AVX2 | NEON | [decode_into_spare](../src/terminal/kitty.rs) |
 | RGB to RGBA expansion | AVX2 or SSSE3 | NEON | [expand_rgb](../src/terminal/kitty.rs) |
 | DRM channel swap and opacity check | AVX2 | NEON | [copy_rows](../src/drm/video.rs) |
-| Ordinary wide UTF-8 | SSSE3 | NEON | [decode_wide](../src/terminal/grid.rs) |
+| Ordinary wide UTF-8 | AVX2 or SSSE3 | NEON | [append_wide](../src/terminal/grid.rs) |
 | Printable ASCII in text and OSC | AVX2 or 8-byte word scan | NEON | [printable_prefix](../src/terminal/grid.rs) |
 
-Every explicit AVX2 operation has a NEON counterpart. Each NEON
-operation also has an x86 SIMD implementation, including SSSE3
-for wide text.
+All five operations have both AVX2 and NEON implementations. Short
+inputs and tails can still use scalar code. The dispatch thresholds
+depend on the architecture.
+
+#### Ordinary wide UTF-8 on x86-64
+
+AVX2 and NEON decode eight three-byte characters at a time. AVX2
+loads bytes 0..16 and 8..24 so even the final group needs no padding.
+It checks the UTF-8 tags and the five ordinary wide ranges before
+writing any part of the group. The scalar loop resumes at the first
+rejected group, including when a combining mark interrupts a run.
+The four-character SSSE3 decoder remains available on older CPUs.
+
+The shared test covers all Unicode scalars encoded in three bytes,
+short output buffers and combining marks in each lane. It ran on a
+Ryzen 9 5950X under WSL and in a standalone AArch64 test under QEMU
+(Cortex-A53). No native ARM timing was taken for this change.
+
+Compared with `22f1bca`, using rustc 1.96.0 and the locked release
+profile, we ran `bench_terminal_scroll` in ABBA order for 20 rounds
+per logical CPU. Each value is the median of batches 2 and 3 across
+40 runs (80 samples), in microseconds per 10,000 lines. This measures
+terminal input and scrollback without GPU rendering.
+
+| Case | CPU 6 before | CPU 6 after | CPU 12 before | CPU 12 after |
+| --- | ---: | ---: | ---: | ---: |
+| CJK | 969 | 841 | 938 | 742 |
+| ASCII | 499 | 523 | 470 | 483 |
+| Emoji | 2120 | 2300 | 2037 | 2069 |
+
+The CJK case improved on both CPUs. ASCII and emoji took longer in
+this test, though neither contains an eight-character wide run.
+In `bench_history_rows` on CPU 6 (four ABBA rounds, median of eight
+reported flood rates), Japanese rose from 953 to 993 MB/s, ASCII
+from 1204 to 1225 MB/s and emoji from 316 to 317 MB/s.
 
 ## NEON benchmarks on Parallels
 

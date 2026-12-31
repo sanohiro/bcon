@@ -95,34 +95,3 @@ pub unsafe fn decode_wide(
     }
     (n, last)
 }
-
-#[test]
-fn wide_blocks_leave_unaccepted_groups_untouched() {
-    if !available() {
-        return;
-    }
-    let text = "日本語の表示と入力を確認します。";
-    let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    for capacity in 0..=expected.len() {
-        let mut dst = [0xa5; 34];
-        // SAFETY: NEON was detected above. Both slices may be unaligned.
-        let (n, last) =
-            unsafe { decode_wide(text.as_bytes(), &mut dst[1..1 + capacity], |_| true) };
-        assert_eq!(n, capacity / 16 * 8);
-        assert_eq!(last, text.encode_utf16().take(n).last().unwrap_or(0));
-        assert_eq!(&dst[1..1 + n * 2], &expected[..n * 2]);
-        assert_eq!(dst[0], 0xa5);
-        assert!(dst[1 + n * 2..].iter().all(|&b| b == 0xa5));
-    }
-    for lane in 0..16 {
-        let mut bytes = text.as_bytes().to_vec();
-        // A well-formed combining mark still belongs to scalar rendering.
-        bytes[lane * 3..lane * 3 + 3].copy_from_slice("\u{3099}".as_bytes());
-        let mut dst = [0xa5; 32];
-        // SAFETY: NEON was detected above.
-        let (n, _) = unsafe { decode_wide(&bytes, &mut dst, |cp| cp != 0x3099) };
-        assert_eq!(n, lane / 8 * 8);
-        assert_eq!(&dst[..n * 2], &expected[..n * 2]);
-        assert!(dst[n * 2..].iter().all(|&b| b == 0xa5));
-    }
-}

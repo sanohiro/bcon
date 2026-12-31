@@ -881,9 +881,114 @@ unsafe fn decode_wide(bytes: &[u8], dst: &mut [u8]) -> (usize, u16) {
     (n, last)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_wide_avx2(bytes: &[u8], dst: &mut [u8]) -> (usize, u16) {
+    use std::arch::x86_64::*;
+    let (mut n, mut last) = (0, 0);
+    for (input, out) in bytes.chunks_exact(24).zip(dst.chunks_exact_mut(16)) {
+        // SAFETY: two overlapping loads cover exactly bytes 0..24.
+        let data = unsafe {
+            _mm256_loadu2_m128i(input.as_ptr().add(8).cast(), input.as_ptr().cast())
+        };
+        // Each half has four triples, starting at offsets 0 and 4 respectively.
+        // Reverse each triple into a zero-extended 32-bit lane.
+        let triples = _mm256_shuffle_epi8(data, _mm256_setr_epi8(
+            2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1,
+            6, 5, 4, -1, 9, 8, 7, -1, 12, 11, 10, -1, 15, 14, 13, -1,
+        ));
+        // Check 1110xxxx 10xxxxxx 10xxxxxx. The range check below restricts
+        // the lead to E3..E9, excluding overlong encodings and surrogates.
+        let tags = _mm256_and_si256(triples, _mm256_set1_epi32(0xf0c0c0));
+        let valid = _mm256_cmpeq_epi32(tags, _mm256_set1_epi32(0xe08080));
+        if _mm256_movemask_epi8(valid) != -1 { break; }
+
+        // Combine the payload as low + 64 * middle + 4096 * high.
+        let bits = _mm256_and_si256(triples, _mm256_set1_epi32(0x0f3f3f));
+        let pairs = _mm256_maddubs_epi16(bits, _mm256_set1_epi32(0x00014001));
+        let codes = _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x10000001));
+        let cps = _mm_packus_epi32(_mm256_castsi256_si128(codes), _mm256_extracti128_si256::<1>(codes));
+        // For each range, (cp - start) wrapping in u16 is at most
+        // end - start exactly when cp is inside. Saturate matches to zero.
+        let mut outside = _mm_set1_epi16(-1);
+        for (start, end) in WIDE_RANGES {
+            let offset = _mm_sub_epi16(cps, _mm_set1_epi16(start as i16));
+            let excess = _mm_subs_epu16(offset, _mm_set1_epi16((end - start) as i16));
+            outside = _mm_min_epu16(outside, excess);
+        }
+        if _mm_testz_si128(outside, outside) == 0 { break; }
+        // SAFETY: out holds eight little-endian u16s. Commit only accepted groups.
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), cps); }
+        last = _mm_extract_epi16::<7>(cps) as u16;
+        n += 8;
+    }
+    (n, last)
+}
+
+const WIDE_RANGES: [(u16, u16); 5] = [
+    (0x3000, 0x3002), (0x3041, 0x3096), (0x30a1, 0x30ff),
+    (0x3400, 0x4dbf), (0x4e00, 0x9fff),
+];
+
 fn ordinary_wide(cp: u16) -> bool {
-    matches!(cp, 0x3000..=0x3002 | 0x3041..=0x3096 | 0x30a1..=0x30ff
-        | 0x3400..=0x4dbf | 0x4e00..=0x9fff)
+    WIDE_RANGES.iter().any(|&(start, end)| (start..=end).contains(&cp))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn wide_blocks_leave_unaccepted_groups_untouched() {
+    #[cfg(target_arch = "x86_64")]
+    let decode = |bytes: &[u8], dst: &mut [u8]| {
+        // SAFETY: the test checks AVX2 support before calling this closure.
+        unsafe { decode_wide_avx2(bytes, dst) }
+    };
+    #[cfg(target_arch = "x86_64")]
+    if !is_x86_feature_detected!("avx2") { return; }
+    #[cfg(target_arch = "aarch64")]
+    let decode = |bytes: &[u8], dst: &mut [u8]| {
+        // SAFETY: the test checks NEON support before calling this closure.
+        unsafe { crate::neon::decode_wide(bytes, dst, ordinary_wide) }
+    };
+    #[cfg(target_arch = "aarch64")]
+    if !crate::neon::available() { return; }
+
+    let text = "日本語の表示と入力を確認します。";
+    let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for capacity in 0..=expected.len() {
+        let mut dst = [0xa5; 34];
+        let (n, last) = decode(text.as_bytes(), &mut dst[1..1 + capacity]);
+        assert_eq!(n, capacity / 16 * 8);
+        assert_eq!(last, text.encode_utf16().take(n).last().unwrap_or(0));
+        assert_eq!(&dst[1..1 + n * 2], &expected[..n * 2]);
+        assert_eq!(dst[0], 0xa5);
+        assert!(dst[1 + n * 2..].iter().all(|&b| b == 0xa5));
+    }
+    for lane in 0..16 {
+        let mut bytes = text.as_bytes().to_vec();
+        // A well-formed combining mark still belongs to scalar rendering.
+        bytes[lane * 3..lane * 3 + 3].copy_from_slice("\u{3099}".as_bytes());
+        let mut dst = [0xa5; 32];
+        let (n, _) = decode(&bytes, &mut dst);
+        assert_eq!(n, lane / 8 * 8);
+        assert_eq!(&dst[..n * 2], &expected[..n * 2]);
+        assert!(dst[n * 2..].iter().all(|&b| b == 0xa5));
+    }
+    // Exercise every three-byte BMP scalar against the scalar classifier.
+    for cp in 0x800..=0xffff {
+        let Some(ch) = char::from_u32(cp) else { continue };
+        let mut bytes = *b"........................";
+        for triple in bytes.chunks_exact_mut(3) {
+            ch.encode_utf8(triple);
+        }
+        let mut dst = [0xa5; 16];
+        if ordinary_wide(cp as u16) {
+            assert_eq!(decode(&bytes, &mut dst), (8, cp as u16));
+            assert!(dst.chunks_exact(2).all(|v| v == (cp as u16).to_le_bytes()));
+        } else {
+            assert_eq!(decode(&bytes, &mut dst), (0, 0));
+            assert_eq!(dst, [0xa5; 16]);
+        }
+    }
 }
 
 #[test]
@@ -1262,10 +1367,15 @@ impl Row {
         let mut end = start;
         let mut last = 0;
         #[cfg(target_arch = "x86_64")]
-        if bytes.len() >= 32 && bytes[6] >= 0xe3
+        if bytes.len() >= 24 && self.ascii.len() - start >= 16 && bytes[6] >= 0xe3
             && (0xe3..=0xe9).contains(&bytes[9]) && is_x86_feature_detected!("ssse3") {
-            // SAFETY: runtime feature check above. The decoder bounds each load and store.
-            let (n, ch) = unsafe { decode_wide(bytes, &mut self.ascii[start..]) };
+            // SAFETY: both decoders check slice bounds and run only on supported CPUs.
+            let dst = &mut self.ascii[start..];
+            let (n, ch) = if is_x86_feature_detected!("avx2") {
+                unsafe { decode_wide_avx2(bytes, dst) }
+            } else {
+                unsafe { decode_wide(bytes, dst) }
+            };
             end += n * 2;
             last = ch;
         }
