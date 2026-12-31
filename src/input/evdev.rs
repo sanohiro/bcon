@@ -409,43 +409,67 @@ struct Swipe {
     dx: f64,
     dy: f64,
     horizontal: Option<bool>,
+    trail: Trail,
 }
 
 impl Swipe {
-    fn update(&mut self, dx: f64, dy: f64) {
+    fn update(&mut self, time: u64, dx: f64, dy: f64) {
         self.dx += dx;
         self.dy += dy;
+        self.trail.push(time, dx);
         // Ignore initial jitter. Once a vertical swipe is established,
         // a sideways turn must not redirect typing to another tab.
         if self.horizontal.is_none() && self.dx.abs().max(self.dy.abs()) >= 5.0 {
             self.horizontal = Some(self.dx.abs() >= self.dy.abs());
         }
     }
+
+    /// Where the swipe would come to rest if it slowed by 0.3% per
+    /// millisecond, as in GNOME Shell and niri. A pause before lifting
+    /// counts, and flicking back cancels the swipe.
+    fn target(&mut self, lifted: u64) -> f64 {
+        self.dx - self.trail.average(lifted) / 1000.0 / 0.997f64.ln()
+    }
 }
 
 #[test]
 fn tab_swipe_requires_horizontal_intent_and_a_horizontal_finish() {
-    let swipe = |first, second, cancelled| {
-        let mut motion = Swipe::default();
-        let (x, y) = first;
-        motion.update(x, y);
-        let (x, y) = second;
-        motion.update(x, y);
-        Gesture::Swipe(motion).finish(cancelled)
+    // Each leg moves at a steady pace in 10 ms steps, then the fingers rest.
+    let swipe = |legs: &[(f64, f64, u64)], rest: u64, cancelled| {
+        let (mut motion, mut time) = (Swipe::default(), 1_000_000);
+        for &(x, y, ms) in legs {
+            for _ in 0..ms / 10 {
+                time += 10_000;
+                motion.update(time, x * 10. / ms as f64, y * 10. / ms as f64);
+            }
+        }
+        Gesture::Swipe(motion).finish(time + rest * 1000, cancelled)
     };
-    assert!(swipe((0., -10.), (-90., 0.), false).is_none());
-    assert!(swipe((-10., 0.), (-80., 120.), false).is_none());
-    assert!(swipe((10., 0.), (90., 0.), true).is_none());
-    assert!(matches!(swipe((0., 1.), (-90., 0.), false), Some(GestureAction::SwipeNextTab)));
-    assert!(matches!(swipe((0., -1.), (90., 0.), false), Some(GestureAction::SwipePrevTab)));
+    let next = Some(GestureAction::SwipeNextTab);
+    let previous = Some(GestureAction::SwipePrevTab);
+    assert_eq!(swipe(&[(0., -10., 50), (-90., 0., 200)], 0, false), None);
+    assert_eq!(swipe(&[(-10., 0., 50), (-80., 120., 200)], 0, false), None);
+    assert_eq!(swipe(&[(100., 0., 200)], 0, true), None);
+    assert_eq!(swipe(&[(0., 1., 10), (-90., 0., 200)], 0, false), next);
+    assert_eq!(swipe(&[(0., -1., 10), (90., 0., 200)], 0, false), previous);
+    // A slow, long swipe still counts after the fingers stop.
+    assert_eq!(swipe(&[(-60., 0., 600)], 300, false), next);
+    // A quick flick needs less distance, but not after a pause or a nudge.
+    assert_eq!(swipe(&[(-30., 0., 60)], 0, false), next);
+    assert_eq!(swipe(&[(-30., 0., 60)], 200, false), None);
+    assert_eq!(swipe(&[(-12., 0., 40)], 0, false), None);
+    // Flicking back cancels, however far the fingers went before.
+    assert_eq!(swipe(&[(-140., 0., 300), (60., 0., 60)], 0, false), None);
 }
 
 impl Gesture {
-    fn finish(self, cancelled: bool) -> Option<GestureAction> {
+    fn finish(self, time: u64, cancelled: bool) -> Option<GestureAction> {
         if cancelled { return None; }
         match self {
-            Self::Swipe(Swipe { dx, dy, horizontal: Some(true) }) if dx.abs() > dy.abs() && dx.abs() > 50.0 => {
-                Some(if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
+            Self::Swipe(mut swipe) if swipe.horizontal == Some(true) => {
+                let (dx, target) = (swipe.dx, swipe.target(time));
+                (dx.abs() > swipe.dy.abs() && dx.abs() > 20.0 && target * dx.signum() > 50.0).then_some(
+                    if dx > 0.0 { GestureAction::SwipePrevTab } else { GestureAction::SwipeNextTab })
             }
             Self::Pinch(scale) if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 0.2 =>
                 Some(GestureAction::PinchZoom(scale)),
@@ -1047,7 +1071,8 @@ impl EvdevKeyboard {
                     }
                 }
                 Event::Gesture(gesture_event) => {
-                    if gesture_event.time_usec() < since { continue; }
+                    let time = gesture_event.time_usec();
+                    if time < since { continue; }
                     let device = gesture_event.device();
                     // One gesture owns the seat. A new begin supersedes the old
                     // sequence. Orphan updates and ends cannot trigger actions.
@@ -1069,7 +1094,7 @@ impl EvdevKeyboard {
                         _ if self.gesture.as_ref().is_none_or(|(owner, _)| *owner != device) => continue,
                         GestureEvent::Swipe(GestureSwipeEvent::Update(u)) => {
                             if let Some((_, Gesture::Swipe(swipe))) = &mut self.gesture {
-                                swipe.update(u.dx(), u.dy());
+                                swipe.update(time, u.dx(), u.dy());
                             }
                             continue;
                         }
@@ -1083,7 +1108,7 @@ impl EvdevKeyboard {
                             if matches!(self.gesture, Some((_, Gesture::Pinch(_)))) => e.cancelled(),
                         _ => continue,
                     };
-                    if let Some(action) = self.gesture.take().and_then(|(_, g)| g.finish(cancelled)) {
+                    if let Some(action) = self.gesture.take().and_then(|(_, g)| g.finish(time, cancelled)) {
                         if self.devices.disconnected(&device) { continue; }
                         events.push_back(InputEvent::Mouse(MouseEvent::Gesture(action, device)));
                     }
