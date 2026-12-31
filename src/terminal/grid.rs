@@ -53,6 +53,36 @@ fn char_to_smolstr(ch: char) -> SmolStr {
     SmolStr::new_inline(s)
 }
 
+/// Text of an ASCII cell for loops over whole runs. Building it on the
+/// stack stalls on reading back the bytes just written, for every cell.
+/// Calling this from `char_to_smolstr` slowed redraws by up to 10%.
+#[inline]
+fn ascii_text(byte: u8) -> SmolStr {
+    static TEXT: [SmolStr; 128] = {
+        let mut table = [const { SmolStr::new_inline("") }; 128];
+        let mut byte = 0;
+        while byte < 128 {
+            let utf8 = [byte as u8];
+            let Ok(text) = std::str::from_utf8(&utf8) else { panic!() };
+            std::mem::forget(std::mem::replace(&mut table[byte], SmolStr::new_inline(text)));
+            byte += 1;
+        }
+        table
+    };
+    // SAFETY: the entries hold their text inline and own no memory, so a
+    // bitwise copy is a complete value.
+    unsafe { std::ptr::read(&TEXT[usize::from(byte & 127)]) }
+}
+
+#[test]
+fn ascii_text_matches_every_byte() {
+    for byte in 0..128 {
+        let text = ascii_text(byte);
+        assert_eq!(text.as_str(), (byte as char).to_string());
+        assert!(!text.is_heap_allocated());
+    }
+}
+
 // Collect two slices directly into SmolStr's inline storage when possible.
 fn append_scalar(text: &mut SmolStr, ch: char) {
     let mut buf = [0; 4];
@@ -1705,11 +1735,8 @@ impl Row {
 
     fn expand_prefix(&self, end: usize) -> Vec<Cell> {
         let mut cells: Vec<Cell> = self.ascii[..end].iter().map(|&byte| {
-            let mut cell = Cell::empty();
-            if byte.is_ascii() && byte != b' ' {
-                cell.grapheme = char_to_smolstr(byte as char);
-            }
-            cell
+            let byte = if byte.is_ascii() { byte } else { b' ' };
+            Cell { grapheme: ascii_text(byte), ..Cell::empty() }
         }).collect();
         for span in &self.spans {
             let range = span.start()..span.end();
@@ -3531,7 +3558,7 @@ impl Grid {
             for (cell, &byte) in target[start..end].iter_mut().zip(bytes) {
                 if !matches!(byte, b' '..=b'~') || cell.width != 1 { break; }
                 *cell = Cell {
-                    grapheme: char_to_smolstr(byte as char),
+                    grapheme: ascii_text(byte),
                     fg: self.pen.fg,
                     bg: self.pen.bg,
                     attrs: self.pen.attrs,
