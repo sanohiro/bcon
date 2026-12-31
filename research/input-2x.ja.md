@@ -1,0 +1,256 @@
+# 入力の速さと操作感の調査
+
+2.x の速度改善は出力の解析と描画が中心で、キー、IME、マウス、表示待ちの経路は
+[2f7e3cc](https://github.com/sanohiro/bcon/commit/2f7e3cc) から変えていない。
+参考になる OSS を読み、bcon の現状と比べて候補をまとめた。
+表示までの速さに加え、スクロール、ジェスチャー、クリック、キーリピートの操作感も対象にする。
+
+2026-12-31、[48cd3b1](https://github.com/sanohiro/bcon/commit/48cd3b1) 時点。bcon のコードは変更していない。
+実装は [x86-64 と GPU の測定](../HANDOFF.md)が終わってから始める。
+
+## 現状の測定
+
+Apple M1 上の Parallels Ubuntu ARM64、2 vCPU、カーネル 6.8。uinput から 57〜87 ms の不規則な間隔で打鍵し、
+`BCON_LATENCY=1` で入力イベントからフリップ完了までを測った。IME は無効。単位は ms。
+
+| 画面 | 条件 | 打鍵 | 中央値 | p95 | p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| virtio | 他の出力なし | 150 | 2.25 | 5.88 | 8.39 |
+| virtio | 隣のペインに毎秒 200 行 | 150 | 2.78 | 5.72 | 15.25 |
+| virtio | Neovim の挿入モード | 150 | 3.19 | 5.07 | 18.00 |
+| vkms 60 Hz | 他の出力なし | 99 | 11.86 | 19.12 | — |
+| vkms 60 Hz | 隣のペインに毎秒 20 行 | 100 | 22.81 | 44.59 | — |
+| vkms 60 Hz | 隣のペインに毎秒 200 行 | 96 | 49.05 | 66.01 | — |
+
+virtio には実際の表示周期がなく、フリップが約 1 ms で終わる。実機の待ち時間を表すのは vkms の方だが、
+vkms はソフトウェア描画なので描画も遅い。毎秒 200 行では描画と swap の中央値が 11.3 ms と 9.8 ms かかった。
+各条件 1 回だけの測定で、vkms は件数が少ないため p99 を省いた。
+
+## 優先して試す候補
+
+### 1. CPU が混んでいるときの優先度
+
+bcon はスケジューリングの優先度を設定していない。[sway](https://github.com/swaywm/sway/blob/master/sway/realtime.c) と
+[KWin](https://github.com/KDE/kwin/blob/master/src/utils/realtime.cpp) は最低優先度の `SCHED_RR` で動く。
+KWin は `SCHED_RESET_ON_FORK`、sway は `pthread_atfork` を使い、子プロセスには引き継がせない。
+
+同じバイナリの優先度を外から変えて効果を見積もった。隣のペインで無限ループを 4 本動かし、
+順番を反転して 2 回ずつ、合計 140 打鍵。画面は virtio。
+
+| 優先度 | 中央値 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| 現状 | 4.70 | 10.36 | 13.63 |
+| `nice -10` | 2.78 | 9.80 | 11.76 |
+| `SCHED_RR` 1 | 1.72 | 6.59 | 9.04 |
+
+実装時に確かめること。
+
+- 大量出力の解析もメインスレッドで動く。CPU 1 個の環境で、出力する側のプログラムが遅くならないか。
+- シェルと子プロセスに引き継がれないこと。`SCHED_RESET_ON_FORK` では後から作るスレッドも通常優先度に戻るので、
+  IME スレッドには別に設定が要る。
+- 一般ユーザーで動かすと `RLIMIT_RTPRIO` で拒否されることが多い。失敗しても起動を続ける。
+  新しいカーネルでは、権限なしで短いタイムスライスを
+  [`sched_setattr` から要求できる](https://github.com/torvalds/linux/blob/master/Documentation/scheduler/sched-eevdf.rst)。範囲は 0.1〜100 ms。
+  使える最初の版は未確認で、カーネル 6.8 の VM では試していない。
+
+### 2. 出力が続く間だけ描画を遅らせる
+
+bcon は前のフリップが終わるとすぐに次を描く。直後に届いた打鍵の反映は、その次のフレームまで待つ。
+描画が短い 60 Hz の画面では、この待ちが 16.7〜33.3 ms、平均 25 ms になる計算。
+次の表示の 3 ms 前まで描画を遅らせると、3〜19.7 ms、平均約 11 ms になる。
+[kitty が公開した測定](https://github.com/kovidgoyal/kitty/blob/master/docs/performance.rst)でも、
+毎秒 60 回画面を描き直す条件では kitty、foot、Alacritty がそろって中央値 23 ms、p95 32 ms で、この計算に近い。
+
+| 実装 | 方法 |
+| --- | --- |
+| [Mutter](https://gitlab.gnome.org/GNOME/mutter/-/blob/main/clutter/clutter/clutter-frame-clock.c) | 静止後の最初の更新はすぐ描く。連続する更新だけ、実測した所要時間から逆算して遅らせる |
+| [KWin](https://github.com/KDE/kwin/blob/master/src/core/renderjournal.cpp) | 描画時間の平均に、ばらつきの 2 倍を足して見積もる。1 回の記録は最低 2 ms とする |
+| [Gamescope](https://github.com/ValveSoftware/gamescope/blob/master/src/vblankmanager.cpp) | 遅いフレームにはすぐ合わせ、速くなったときは見積もりをゆっくり下げる |
+| [kitty (macOS)](https://github.com/kovidgoyal/kitty/blob/master/kitty/glfw.c) | 遅らせるのは最大 4 ms かつ周期の半分まで。処理が長引いた後の 20 ms は遅らせない |
+| [Weston](https://gitlab.freedesktop.org/wayland/weston/-/blob/main/libweston/compositor.c) | 既定では表示の 7 ms 前に描く |
+
+Mutter の「静止後はすぐ描く」を基本にし、見積もりが周期の半分を超えたら遅らせない形から試す。
+
+[以前の試作](../docs/performance.md#drm-trial-results)では、出力をまとめる既存の待ち時間を予測で縮めたところ、
+ソフトウェア描画の p95 が 20.89 → 28.67 ms に悪化した。描画開始そのものを遅らせる今回の案とは異なるが、
+描画が遅い環境で悪化しないことを先に確かめる。
+
+`poll` の待ち時間は 1 ms 単位に切り上げているため、この案には `ppoll` か timerfd が要る。
+
+予測が外れて 1 周期遅れるのを避ける別案もある。[KWin の送信スレッド](https://github.com/KDE/kwin/blob/master/src/backends/drm/drm_commit_thread.cpp)は、
+描き終えたフレームを締め切り直前まで送らず、後から来た更新とまとめる。Mesa の GBM はバッファを 4 枚持つので
+枚数は足りそうだが、差分描画とバッファの再利用が複雑になる。まず描画を遅らせる方を試す。
+
+### 3. 変換中の文字と候補を同じフレームに出す
+
+[fcitx5](https://github.com/fcitx/fcitx5/blob/master/src/lib/fcitx/instance.cpp) は 1 打鍵に対し、変換中の文字、候補一覧、
+キーへの返答の順に送る。bcon の IME スレッドは返答を受けてから両方を転送するが、
+[`EventSender::send`](../src/input/ime.rs) は最初の 1 件でメインスレッドを起こす。
+メインスレッドが先に動くと、変換中の文字だけを描き、候補は次の表示周期になる。
+
+返答までの分をまとめて積み、最後に 1 回だけ起こせば防げる。変更は小さい。
+実際にどのくらい起きているかは未確認なので、変換中の 1 打鍵あたりのフレーム数を先に数える。
+
+## 実機の画面が必要な候補
+
+### 4. 小さな変更は表示周期を待たずに切り替える
+
+`DRM_MODE_PAGE_FLIP_ASYNC` を使うと、走査の途中でも画面を切り替えられる。打鍵で変わるのは数セルなので、
+画面のずれが見えるとしても、その行の 1 周期分に限られるはず。計算上の短縮は画面の下ほど大きく、
+60 Hz の最下行で最大約 16 ms、最上行ではほぼ 0。
+
+調べた範囲では、変更の大きさで切り替えを選ぶ実装は見つからなかった。wlroots は呼び出し側が指定したときだけ使う。
+
+- [Intel](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/intel_plane.c) の第 9 世代以降では、最初の 1 回は通常の切り替えになる。
+- [AMD](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c) では画面の自己リフレッシュを止めるため、消費電力も測る。
+- vkms のソースには対応を示すコードがなく、仮想環境では確かめられない見込み。
+
+### 5. 可変リフレッシュレート
+
+静止後の打鍵を次の周期まで待たせずに表示できる。[既存の課題](../docs/performance.md#drm-scheduling-and-plane-experiments)と同じく、
+対応モニターでのちらつきと消費電力の確認が残る。
+
+## 操作感の候補
+
+コンポジター、端末、libinput、GTK のほか、[casty](https://github.com/sanohiro/casty/blob/main/docs/oss-references.md) と
+[tonari](https://github.com/sanohiro/tonari-shell/blob/main/src/editor/input.rs) の入力処理、クラウドゲームのクライアントを読んだ。
+
+### 6. キーを離したらすぐ止まる
+
+bcon は一定の間隔でキーリピートを送る。アプリの処理が追いつかないと未処理の入力がたまり、
+キーを離した後もカーソルが動き続ける。
+
+Linux では、bcon が開いた PTY の反対側に `FIONREAD` を使うと、アプリがまだ読んでいないバイト数が分かる。
+未読があるときだけリピートを送らない処理を Python で模擬した。30 ms 間隔で 1.5 秒押し続け、
+1 文字の処理時間を変えて離した後の動きを数えた。前述の VM で各 1 回。
+
+| 1 文字の処理 | すべて送る | 未読があれば送らない |
+| --- | ---: | ---: |
+| 10 ms | 0 文字 | 0 文字 |
+| 40 ms | 14 文字、567 ms | 1 文字、21 ms |
+| 60 ms | 26 文字、1565 ms | 1 文字、47 ms |
+
+見送るのはリピートだけで、最初の押下と解放は必ず送る。
+[Moonlight Web](https://github.com/linckosz/moonlight-web/blob/bc508449abdbcc1ae1a7d3fbf3339443d7328939/backend/native-host/src/core/InputAdmit.h#L32-L68) も押し始めとリピートを区別し、
+[Moonlight](https://github.com/moonlight-stream/moonlight-common-c/blob/master/src/InputStream.c) は連続する移動をまとめても、押下と解放はまとめない。
+casty は、処理が詰まって古くなったホイール入力を捨てる。bcon のホイール報告にも同じ判定を使える。
+
+- 効くのは、アプリが 1 文字ずつ読む場合。先に全部読んで内部にためるアプリでは未読が 0 になる。
+  Vim、Neovim、less、tmux の中で実際にどうなるかを先に測る。
+- 行単位で読むモードでは、改行まで未読が 0 と報告される。
+- 反対側は [`TIOCGPTPEER`](https://man7.org/linux/man-pages/man2/TIOCGPTPEER.2const.html) で開ける。開いたままにすると、アプリ側がすべて閉じたことを検出できなくなる。確認のたびに閉じる。
+
+### 7. 指を離した後の慣性スクロール
+
+bcon の履歴は 2 本指の動きに画素単位で追従するが、指を離すと最寄りの行に揃えて止まる。
+libinput は慣性を付けず、[受け取る側での実装を求めている](https://wayland.freedesktop.org/libinput/doc/latest/scrolling.html)。
+
+| 実装 | 方法 |
+| --- | --- |
+| [kitty](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/glfw/momentum-scroll.c#L129) | 直近 150 ms の移動を、新しいものほど重くして平均する。8 ms ごとに 0.96 倍に減速する |
+| [GTK](https://gitlab.gnome.org/GNOME/gtk/-/blob/main/gtk/gtkkineticscrolling.c) | 直近 150 ms の速度から、経過時間の指数関数で位置を求める。惰性中にもう一度はじくと加速する |
+| [Ghostty (Linux)](https://github.com/ghostty-org/ghostty/blob/4ec11bdae3f03915107a4903ec0b3ad8e9725e1f/src/apprt/gtk/class/surface_scrolled_window.zig#L72) | GTK の慣性を無効にしている |
+
+描画が遅れても進む距離が変わらないよう、GTK と同じく経過時間から位置を求める。
+止まる位置を先に行の境界に合わせれば、最後に行へ揃えるときの小さな跳ねもなくせる。
+
+動き方と同じくらい、止まり方が大切になる。
+
+- 指を置いたら止める。kitty は[静止を表すジェスチャー](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/glfw/wl_init.c#L782)を使う。libinput の
+  [hold](https://wayland.freedesktop.org/libinput/doc/latest/gestures.html) は bcon では未処理。
+- キー、クリック、ペインやタブの切り替え、履歴の端で止める。キーを押したときは、止めてから文字を送る。
+- 別のペインや代替画面には続きを送らない。kitty は[開始時の対象と照合する](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/kitty/mouse.c#L2675)。
+- 短い移動では始めない。kitty は[合計 10 を超える移動](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/glfw/momentum-scroll.c#L212)が条件。
+
+まず履歴だけで試す。Vim などのアプリに慣性を送ると、処理が遅いときに行き過ぎるため、候補 6 の判定が前提になる。
+
+### 8. 3 本指のタブ切り替えを速さでも判定する
+
+bcon は横に 50 を超えて動いたかどうかだけを、指を離した時点で判定する。素早く短くはじいても切り替わらず、
+途中で止めて考え直しても、50 を超えていれば切り替わる。
+
+[niri](https://github.com/niri-wm/niri/blob/3f60840880056a66f33aba950c3b2d46b3351ded/src/input/swipe_tracker.rs#L69) と [GNOME Shell](https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/main/js/ui/swipeTracker.js) は直近 150 ms の速度も使う。
+niri は減速して止まる位置を予測し、[離す直前に止まっていた時間](https://github.com/niri-wm/niri/blob/3f60840880056a66f33aba950c3b2d46b3351ded/src/layout/monitor.rs#L2060)も速度に含める。変更は小さい。
+指に合わせてタブを横に動かす表示は、2 つのタブを同時に描く必要があるので別に考える。
+
+### 9. ダブルクリックの条件を緩める
+
+bcon は 300 ms 以内で、同じセルの中に限る。セルの境目では、1 画素ずれただけでダブルクリックにならない。
+
+| 実装 | 間隔 | 許すずれ |
+| --- | --- | --- |
+| bcon | 300 ms | 同じセルの中 |
+| [kitty](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/kitty/mouse.c#L789) | システムの設定。なければ 500 ms | セルの高さの半分 |
+| [Alacritty](https://github.com/alacritty/alacritty/blob/407c3980a89f5e938d0bc3facfa2222fe0af2a79/alacritty/src/input/mod.rs#L71) | 400 ms | 未確認 |
+
+400 ms とセルの高さの半分を試す。選択する単語は最初に押したセルで決める。
+間隔を延ばすと、別々のつもりの 2 回のクリックが 1 組に数えられやすくなる。
+
+### 10. 高分解能ホイールで画素単位に動かす
+
+1 段を細かく分けて報告するマウスでも、bcon の履歴は 1 行ずつ動く。
+kitty は[ホイールの端数も画素単位で反映する](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/kitty/mouse.c#L2664)。2 本指スクロールの描画を使えるが、
+ホイールには終わりの通知がないため、止まったと見なして行に揃える時間を決める必要がある。
+
+### すでに対応しているもの
+
+| 項目 | bcon の動作 |
+| --- | --- |
+| 最初の反応 | アプリへの 2 本指スクロールは、半行分の移動で最初の 1 回を送る |
+| 斜めの揺れ | libinput の補正に加え、縦より小さい横の動きを除く。casty の `WheelAxis` も同じ問題を扱う |
+| 端数の持ち越し | 機器、操作、ペインが変わると捨て、別の相手に混ざらない |
+| キーリピート | 400 ms 後に 30 ms 間隔。niri の既定は 600 ms 後に毎秒 25 回。遅れたときも周期を保ち、まとめて送らない |
+
+### 設定の確認が必要なもの
+
+`natural_scroll` はコード上の説明ではタッチパッド用だが、対応するすべての機器に適用している。
+libinput は[通常のマウスにもこの設定を用意する](https://gitlab.freedesktop.org/libinput/libinput/-/blob/030755f59ad359c99d9b664f861026b572544232/src/evdev-fallback.c#L1878)ので、マウスのホイールも逆になるはず。niri は機器の種類ごとに設定を分けている。
+実機で確かめ、マウスを対象から外すか、設定を分けるかを決める。
+
+### クラウドゲームと Gamescope
+
+速さに効く考え方は候補 1 と 2 に重なる。[Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt/blob/master/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp) は表示待ちと描画のスレッドの優先度を上げ、
+描画できる状態になってから使うフレームを選ぶ。Gamescope の表示時刻の予測は候補 2 の表に入れた。
+Gamescope が libinput を直接読む処理は値を渡すだけで、操作感の調整はなかった。[以前の調査](../docs/gamescope.ja.md)も参照。
+
+## 効果が限られる候補
+
+| 候補 | 根拠と見込み |
+| --- | --- |
+| GPU の優先度を上げる | [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/render/egl.c) と [KWin](https://github.com/KDE/kwin/blob/master/src/opengl/eglcontext.cpp) は `EGL_IMG_context_priority` で高優先度を求める。bcon は未使用。同じ GPU で計算や動画処理が動くときに効く可能性がある |
+| CPU が混んでいるときの IME | 1 打鍵で dbus-daemon と fcitx5 を往復するため、候補 1 だけでは速くならない。負荷中の往復時間を測ってから決める |
+| IME を許可するか調べる処理 | キーごとに `/proc` の全プロセスを調べる。同じ走査を C で再現すると、141 プロセスで平均 0.09〜0.10 ms、541 プロセスで 0.23〜0.25 ms。変換中は返答を受けたときにも走る |
+| 押した時刻からリピートを数える | bcon は処理した時刻から数えるので、描画で待たされた分だけ始まりが遅れる。libinput の時刻を使えば揃う |
+| アプリの画素単位スクロール | kitty の開発版に、[細かいスクロール量の報告](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/docs/misc-protocol.rst)と[領域をずらす命令](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/docs/smooth-scrolling-protocol.rst)がある。アプリ側の対応が要るので、普及を待つ |
+| 描画スレッドの分離 | [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/src/renderer/Thread.zig) の構成。virtio では描画と swap が合計 1 ms 未満で効果は小さい。vkms の毎秒 200 行ではキーの処理開始まで中央値 5.6 ms 待っており、ソフトウェア描画なら効く可能性がある。変更は大きい |
+
+## 見送るもの
+
+| 方法 | 理由 |
+| --- | --- |
+| 出力を少し待ってから描く ([foot](https://codeberg.org/dnkl/foot/src/branch/master/terminal.c)、WezTerm、st) | 打鍵の反映も遅れる。bcon は単発の出力をすぐ描き、連続スクロールだけまとめている。kitty は同じ目的の `input_delay` を廃止した |
+| `ProcessKeyEventBatch` への移行 | 候補一覧は返答に含まれず別に届くため、候補 3 の解決にならない。確定した文字と変換中の文字の順序は現状でも保たれる |
+| 英数字を fcitx5 に送らない | 切り替えキーや補助機能が働かなくなる。GTK 用のクライアントもすべてのキーを送っている |
+| マウスカーソルの描画 | ハードウェアカーソルは、すでにフレームを描かずに動かしている |
+| GPU に表示の締め切りを伝える | [カーネルの共通処理](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_atomic_helper.c)が、フリップ時に次の表示時刻を設定する |
+| ボタンのチャタリング除去とタップ判定の時間 | libinput 内部の固定値 |
+| ssh 先の返事を待たずに文字を仮表示する | 遅れの原因は通信で、bcon の速度とは別の話。[mosh](https://github.com/mobile-shell/mosh/blob/master/src/frontend/terminaloverlay.cc)、[VS Code](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/terminalContrib/typeAhead/browser/terminalTypeAheadAddon.ts)、[WezTerm](https://github.com/wezterm/wezterm/blob/main/wezterm-client/src/pane/renderable.rs) にはあるが、WezTerm では自身がリモートに接続した画面だけで働く。kitty、Alacritty、Ghostty、kmscon では見つからなかった。foot は一部のソースしか確認できていない |
+
+| 描画の直前に入力をもう一度読む | [以前の試作](../docs/performance.md#what-changed-1)で、スクロール中の打鍵が 24.5〜24.9 ms に延びたため外した。tonari は重い補完を始める前に未処理の入力を確認する。考え方は近いが、bcon では効果が出なかった |
+| ポインターの動きの予測 | [Android](https://android.googlesource.com/platform/frameworks/native/+/android-14.0.0_r1/libs/input/InputTransport.cpp#1153) は移動を補正するために 5 ms 遅らせる。bcon のカーソルはフレームを待たずに動く |
+
+## 進める順番
+
+1. 優先度。CPU 負荷中の打鍵に加え、大量出力の所要時間と CPU 1 個の環境を比べる。
+2. キーを離した後の行き過ぎ。実際のアプリで未読が残るかを測り、残るならリピートとホイールに判定を入れる。
+3. IME のフレーム数を数え、2 回描いていれば起こし方を直す。
+4. タブ切り替えの速さの判定と、ダブルクリックの条件。どちらも変更が小さい。
+5. 待ち時間の精度を上げてから、描画を遅らせる案を試す。vkms の 60 Hz で、描画が軽い条件と重い条件の両方を見る。
+6. 履歴の慣性スクロール。続けて高分解能ホイール。描画の間隔が揃っているほど滑らかに見えるので、5 の後にする。
+7. GPU の優先度と、負荷中の IME を測る。
+8. 即時の切り替えと可変リフレッシュレートは、実機の画面で確かめる。
+
+慣性の距離や止まり方は、uinput の仮想タッチパッドで確かめられる。心地よいかどうかは、実機のタッチパッドで触って決める。
+
+5 の最終判断にも実機が要る。virtio には表示周期がなく、vkms はソフトウェア描画になるため、
+GPU で速く描いて一定の周期で表示する条件は、どちらの環境でも再現できていない。
