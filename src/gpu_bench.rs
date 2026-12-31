@@ -1403,7 +1403,7 @@ pub(crate) fn test_atlas(gl: &glow::Context, size: u32) -> LcdGlyphAtlas {
 }
 
 #[cfg(test)]
-fn test_atlas_mode(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
+pub(crate) fn test_atlas_mode(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
     let face = crate::font::fontconfig::FontFinder::new().unwrap().find_font("DejaVu Sans Mono").unwrap();
     let font = crate::font::FtFont::load(crate::font::freetype::FaceSource::File(face), size,
         mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();

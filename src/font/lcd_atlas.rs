@@ -971,13 +971,18 @@ impl LcdGlyphAtlas {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             if damage.end() > self.texture_rows {
-                self.texture_rows = super::texture_rows(damage.end(), self.atlas_height);
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D, 0, format.internal as i32, self.atlas_width as i32,
-                    self.texture_rows as i32, 0, format.external, glow::UNSIGNED_BYTE, None,
-                );
-                // Redefining the texture discards every previous shelf.
-                damage = super::AtlasDamage::full(self.atlas_width, damage.end());
+                let rows = super::texture_rows(damage.end(), self.atlas_height);
+                let copy = self.texture_rows >= 128
+                    && format.prefer_copy(&gl.get_parameter_string(glow::RENDERER));
+                if !copy || !self.grow_by_copy(gl, rows, format) {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D, 0, format.internal as i32, self.atlas_width as i32,
+                        rows as i32, 0, format.external, glow::UNSIGNED_BYTE, None,
+                    );
+                    damage = super::AtlasDamage::full(self.atlas_width, damage.end());
+                }
+                self.texture_rows = rows;
             }
             damage.upload(gl, self.atlas_width, format.external, &self.atlas_data);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1611,7 +1616,25 @@ impl LcdGlyphAtlas {
         let rows = (atlas_data.len() / (atlas_width as usize * format.channels)) as u32;
         let texture_rows = super::texture_rows(rows, atlas_height);
 
-        // Create OpenGL texture
+        let texture = Self::allocate_texture(gl, atlas_width, texture_rows, format)?;
+        // SAFETY: allocate_texture left the new texture bound in this context.
+        unsafe {
+            // Only packed shelves and the solid-color texel are sampled (NEAREST).
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
+                format.external, glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(atlas_data),
+            );
+
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        Ok((texture, texture_rows))
+    }
+
+    /// Leave the new texture bound for the initial upload or GPU copy.
+    fn allocate_texture(gl: &glow::Context, atlas_width: u32, texture_rows: u32,
+                        format: AtlasFormat) -> Result<glow::Texture> {
+        // SAFETY: the atlas is created or grown with a current GLES context.
         let texture = unsafe {
             let tex = gl
                 .create_texture()
@@ -1635,13 +1658,6 @@ impl LcdGlyphAtlas {
                 glow::UNSIGNED_BYTE,
                 None,
             );
-            // Only packed shelves and the solid-color texel are sampled (NEAREST).
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 0, atlas_width as i32, rows as i32,
-                format.external, glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(atlas_data),
-            );
-
             // LCD subpixel uses NEAREST for accurate sampling
             // LINEAR causes RGB to mix and blur
             gl.tex_parameter_i32(
@@ -1665,10 +1681,41 @@ impl LcdGlyphAtlas {
                 glow::CLAMP_TO_EDGE as i32,
             );
 
-            gl.bind_texture(glow::TEXTURE_2D, None);
             tex
         };
-        Ok((texture, texture_rows))
+        Ok(texture)
+    }
+
+    /// Keep the old texture until the copy succeeds. The caller uploads
+    /// all dirty rectangles afterwards, including edits inside the copied area.
+    fn grow_by_copy(&mut self, gl: &glow::Context, rows: u32, format: AtlasFormat) -> bool {
+        // SAFETY: both textures belong to the current context. Only the
+        // read FBO changes, and the source fits entirely in the new storage.
+        unsafe {
+            let Ok(dst) = Self::allocate_texture(gl, self.atlas_width, rows, format) else { return false };
+            let Ok(fbo) = gl.create_framebuffer() else {
+                gl.delete_texture(dst);
+                return false;
+            };
+            let previous = std::num::NonZeroU32::new(gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32)
+                .map(glow::NativeFramebuffer);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D, Some(self.texture), 0);
+            let complete = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+            if complete {
+                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0,
+                    self.atlas_width as i32, self.texture_rows as i32);
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+            gl.delete_framebuffer(fbo);
+            if gl.get_error() != glow::NO_ERROR || !complete {
+                gl.delete_texture(dst);
+                return false;
+            }
+            gl.delete_texture(std::mem::replace(&mut self.texture, dst));
+            true
+        }
     }
 
     /// Mark texture as needing re-upload (call after GPU state loss, e.g., suspend/resume)
@@ -1778,6 +1825,11 @@ struct AtlasFormat {
 }
 
 impl AtlasFormat {
+    fn prefer_copy(self, renderer: &str) -> bool {
+        renderer.starts_with("D3D12") || renderer.starts_with("virgl (D3D12")
+            || (self.external == glow::RGB && renderer.starts_with("llvmpipe"))
+    }
+
     fn new(mode: LcdMode) -> Self {
         if mode == LcdMode::Grayscale {
             Self { channels: 1, internal: glow::R8, external: glow::RED }
@@ -1814,6 +1866,65 @@ impl AtlasFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_growth_only_on_measured_renderers() {
+        let gray = AtlasFormat::new(LcdMode::Grayscale);
+        let lcd = AtlasFormat::new(LcdMode::LcdHorizontal);
+        assert!(!gray.prefer_copy("llvmpipe (LLVM 19)"));
+        assert!(lcd.prefer_copy("llvmpipe (LLVM 19)"));
+        for format in [gray, lcd] {
+            assert!(format.prefer_copy("D3D12 (NVIDIA GeForce RTX 4070 Ti)"));
+            assert!(format.prefer_copy("virgl (D3D12 (NVIDIA GeForce RTX 4070 Ti))"));
+            assert!(!format.prefer_copy("virgl (other)"));
+            assert!(!format.prefer_copy("NVIDIA GeForce RTX 4070 Ti"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires surfaceless EGL and DejaVu Sans Mono"]
+    fn atlas_growth_preserves_pixels_and_framebuffers() {
+        crate::gpu_bench::with_gl(|gl| {
+            // SAFETY: the test owns a current GLES context. Read back RGBA8
+            // into a buffer large enough for every populated row.
+            unsafe {
+                let renderer = gl.get_parameter_string(glow::RENDERER);
+                eprintln!("Renderer {renderer}");
+                let read = gl.create_framebuffer().unwrap();
+                let draw = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+                for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal] {
+                    let mut atlas = crate::gpu_bench::test_atlas_mode(gl, 16, mode);
+                    let format = AtlasFormat::new(mode);
+                    let width = atlas.atlas_width;
+                    let stride = width as usize * format.channels;
+                    atlas.atlas_data.resize(stride * 128, 17);
+                    atlas.damage = super::super::AtlasDamage::full(width, 128);
+                    atlas.upload_if_dirty(gl);
+                    let old = atlas.texture;
+                    atlas.atlas_data.resize(stride * 140, 0);
+                    atlas.atlas_data[stride * 124..].fill(91);
+                    atlas.damage.add(0..width, 124..140);
+                    atlas.upload_if_dirty(gl);
+                    assert_eq!(atlas.texture != old, format.prefer_copy(&renderer));
+                    assert_eq!(gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32, read.0.get());
+                    assert_eq!(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32, draw.0.get());
+                    gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D, Some(atlas.texture), 0);
+                    let mut pixels = vec![0; width as usize * 140 * 4];
+                    gl.read_pixels(0, 0, width as i32, 140, glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(&mut pixels));
+                    assert!(pixels.chunks_exact(4).zip(atlas.atlas_data.chunks_exact(format.channels))
+                        .all(|(gpu, cpu)| &gpu[..format.channels] == cpu));
+                    atlas.destroy(gl);
+                }
+                gl.delete_framebuffer(read);
+                gl.delete_framebuffer(draw);
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+        });
+    }
 
     #[test]
     fn fitting_a_detached_top_mark_preserves_the_gap_and_body() {
