@@ -574,13 +574,65 @@ struct EventSender {
 
 impl EventSender {
     fn send(&self, event: ImeEvent) -> Result<(), mpsc::SendError<ImeEvent>> {
-        use std::io::Write;
         self.events.send(event)?;
-        // The channel owns every event. One byte wakes the entire batch.
+        self.notify();
+        Ok(())
+    }
+
+    /// The channel owns every event. One byte wakes the entire batch.
+    fn notify(&self) {
+        use std::io::Write;
         if !self.notified.swap(true, Ordering::AcqRel) {
             let _ = (&self.wake).write_all(&[1]);
         }
-        Ok(())
+    }
+
+    /// Queue the signals that already arrived and wake the main thread once.
+    /// The text being composed and its candidates belong in the same frame.
+    fn forward(&self, first: Option<zbus::Message>, signals: &mut (impl futures_util::Stream<Item = zbus::Message> + Unpin)) {
+        let mut next = first;
+        let mut queued = false;
+        while let Some(signal) = next.take().or_else(|| signals.next().now_or_never().flatten()) {
+            queued |= self.queue_signal(&signal);
+        }
+        if queued { self.notify(); }
+    }
+
+    fn queue_signal(&self, signal: &zbus::Message) -> bool {
+        let event = if let Some(signal) = CommitString::from_message(signal.clone()) {
+            signal.args().map(|args| ImeEvent::Commit(args.text().to_string()))
+        } else if let Some(signal) = UpdateFormattedPreedit::from_message(signal.clone()) {
+            signal.args().map(|args| {
+                if args.preedit().is_empty() { return ImeEvent::PreeditClear; }
+                let segments = args.preedit().iter()
+                    .map(|(text, format)| PreeditSegment { text: text.clone(), format: *format })
+                    .collect();
+                ImeEvent::Preedit { segments, cursor: *args.cursor_pos() }
+            })
+        } else if let Some(signal) = ForwardKey::from_message(signal.clone()) {
+            signal.args().map(|args| ImeEvent::ForwardKey {
+                keysym: *args.keysym(),
+                state: *args.state(),
+                is_release: *args.is_release(),
+            })
+        } else if let Some(signal) = UpdateClientSideUI::from_message(signal.clone()) {
+            signal.args().map(|args| {
+                if args.candidates().is_empty() { return ImeEvent::ClearCandidates; }
+                ImeEvent::UpdateCandidates(CandidateState {
+                    candidates: args.candidates().clone(),
+                    selected_index: *args.candidate_index(),
+                    layout_hint: *args.layout_hint(),
+                    has_prev: *args.has_prev(),
+                    has_next: *args.has_next(),
+                })
+            })
+        } else {
+            return false;
+        };
+        match event {
+            Ok(event) => self.events.send(event).is_ok(),
+            Err(e) => { warn!("IME signal parse error: {e}"); false }
+        }
     }
 }
 
@@ -839,44 +891,6 @@ fn ime_thread(
     });
 }
 
-/// Pass one input context signal to the main thread.
-fn forward_signal(events: &EventSender, signal: &zbus::Message) {
-    let event = if let Some(signal) = CommitString::from_message(signal.clone()) {
-        signal.args().map(|args| ImeEvent::Commit(args.text().to_string()))
-    } else if let Some(signal) = UpdateFormattedPreedit::from_message(signal.clone()) {
-        signal.args().map(|args| {
-            if args.preedit().is_empty() { return ImeEvent::PreeditClear; }
-            let segments = args.preedit().iter()
-                .map(|(text, format)| PreeditSegment { text: text.clone(), format: *format })
-                .collect();
-            ImeEvent::Preedit { segments, cursor: *args.cursor_pos() }
-        })
-    } else if let Some(signal) = ForwardKey::from_message(signal.clone()) {
-        signal.args().map(|args| ImeEvent::ForwardKey {
-            keysym: *args.keysym(),
-            state: *args.state(),
-            is_release: *args.is_release(),
-        })
-    } else if let Some(signal) = UpdateClientSideUI::from_message(signal.clone()) {
-        signal.args().map(|args| {
-            if args.candidates().is_empty() { return ImeEvent::ClearCandidates; }
-            ImeEvent::UpdateCandidates(CandidateState {
-                candidates: args.candidates().clone(),
-                selected_index: *args.candidate_index(),
-                layout_hint: *args.layout_hint(),
-                has_prev: *args.has_prev(),
-                has_next: *args.has_next(),
-            })
-        })
-    } else {
-        return;
-    };
-    match event {
-        Ok(event) => { let _ = events.send(event); }
-        Err(e) => warn!("IME signal parse error: {e}"),
-    }
-}
-
 /// IME thread async main
 async fn ime_async_main(
     event_tx: &EventSender,
@@ -1009,7 +1023,7 @@ async fn ime_async_main(
                     Err(_) => { warn!("IME focus update timed out"); break; }
                 }
             }
-            Some(signal) = signals.next() => forward_signal(event_tx, &signal),
+            Some(signal) = signals.next() => event_tx.forward(Some(signal), &mut signals),
             _ = owner.next() => {
                 info!("fcitx5 left the bus");
                 break;
@@ -1034,9 +1048,7 @@ async fn ime_async_main(
                 )).await.unwrap_or_else(|_| Err(zbus::Error::Failure("fcitx5 did not answer".into())));
                 // Fcitx sends the text a key committed before its reply. The
                 // stream already holds those signals. Deliver them first.
-                while let Some(Some(signal)) = signals.next().now_or_never() {
-                    forward_signal(event_tx, &signal);
-                }
+                event_tx.forward(None, &mut signals);
                 match reply {
                     Ok(handled) => {
                         let elapsed = start.map(|at| at.elapsed());
@@ -1238,6 +1250,7 @@ mod launcher_tests {
         let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
         let client = ImeClient::try_new(Endpoint { address, launching: false })?;
         let mut misordered = [0, 0];
+        let mut split = 0;
         for round in 0..100 {
             let space = round % 2 == 1;
             assert!(client.send_key(&RawKeyEvent {
@@ -1248,8 +1261,10 @@ mod launcher_tests {
                 mods_shift: false, mods_ctrl: false, mods_alt: false,
             }));
             let mut order = Vec::new();
+            let mut wakes = 0;
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while order.len() < 2 {
+                wakes += 1;
                 assert!(std::time::Instant::now() < deadline, "missing IME events: {order:?}");
                 let mut poll = [crate::read_pollfd(client.wake_fd())];
                 crate::wait_for_activity(&mut poll, deadline);
@@ -1260,12 +1275,15 @@ mod launcher_tests {
                     _ => "other",
                 }));
             }
+            split += u32::from(!space && wakes > 1);
             if order != ["commit", if space { "key" } else { "preedit" }] { misordered[space as usize] += 1; }
         }
         drop(client);
         let _ = stop.send(());
         server.join().unwrap();
         assert_eq!(misordered, [0, 0], "misordered [preedit, unhandled key] out of 50 each");
+        // Separate wakeups could put the parts of one update in two frames.
+        assert_eq!(split, 0, "updates that arrived in parts out of 50");
         Ok(())
     }
 
