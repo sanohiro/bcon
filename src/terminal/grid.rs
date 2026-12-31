@@ -689,6 +689,21 @@ impl<'a> DisplayRow<'a> {
         Self(self.0, self.1.min(cols))
     }
 
+    /// Leave out spaces at the end that need neither a glyph nor a line
+    /// through or above them. Backgrounds and underlines do not count.
+    pub fn without_trailing_blanks(self) -> Self {
+        let lines = CellAttrs::OVERLINE | CellAttrs::STRIKE;
+        let end = match self.0.edited_cells() {
+            Some(cells) => cells[..self.1].iter().rposition(|c| !c.is_space() || c.attrs.intersects(lines)).map_or(0, |i| i + 1),
+            None => {
+                let ink = self.0.spans.iter().rev().find(|span| !matches!(span,
+                    Span::Styled { pen, .. } if !pen.attrs.intersects(lines))).map_or(0, Span::end);
+                ink.min(self.1).max(self.0.ascii[..self.1].trim_ascii_end().len())
+            }
+        };
+        Self(self.0, end)
+    }
+
     pub fn ascii(self) -> Option<&'a [u8]> {
         self.0.plain().map(|bytes| &bytes[..self.1])
     }
@@ -6968,6 +6983,12 @@ mod tests {
                         }
                     }
                     let rows = g.scrollback.iter().chain(&g.cells).map(|row| row.expand_or_cells()).collect::<Vec<_>>();
+                    for (row, cells) in g.scrollback.iter().chain(&g.cells).zip(&rows) {
+                        let end = DisplayRow::new(row).without_trailing_blanks().len();
+                        let blank = |c: &Cell| c.is_space() && !c.attrs.intersects(CellAttrs::OVERLINE | CellAttrs::STRIKE);
+                        assert!(cells[end..].iter().all(blank), "seed {seed} step {step}: text after {end}");
+                        assert!(end == 0 || !blank(&cells[end - 1]), "seed {seed} step {step}: blank before {end}");
+                    }
                     let mut found = (String::new(), Vec::new());
                     for i in 0..rows.len() { g.search_line(i, &mut found.0, &mut found.1); }
                     (rows, found, g.cursor_row, g.cursor_col, g.wrapped_lines.clone(), g.scrollback_wrapped.clone(), flags, color)

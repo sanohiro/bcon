@@ -463,7 +463,7 @@ fn draw_block_text(
                 continue;
             }
         }
-        if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
+        if let Some(sg) = shaped.and_then(|map| *map.get(col)?).filter(|g| g.glyph_id != 0) {
             let key = font::lcd_atlas::GlyphKey::shaped(style, sg.glyph_id);
             if let Some(info) = atlas.get_glyph_by_id(&key) {
                 let info = sg.placed(*info);
@@ -6818,10 +6818,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Keep shaping the complete line for ligatures, but skip trailing
             // spaces in the glyph loop and skip blank lines entirely.
             let Some(source) = grid.display_row(row, term.scroll_offset) else { continue };
-            let source = source.clipped(max_cols);
+            let source = source.clipped(max_cols).without_trailing_blanks();
             let plain = source.ascii();
-            let glyph_cols = plain.map_or(source.len(), |bytes| bytes.trim_ascii_end().len());
-            if glyph_cols == 0 { continue; }
+            let glyph_cols = source.len();
+            // Other blank rows may still have underlines.
+            if glyph_cols == 0 && plain.is_some() { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
             let row_selection = term.selection_cols(row);
@@ -8919,7 +8920,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     let shaped = text_shaper.as_mut()
                                         .filter(|_| cell.width == 1 && cell.ch() != ' ')
                                         .map(|shaper| shaper.shape_render_row(
-                                            grid.display_row(cursor_row, 0).unwrap(), Some(cursor_col),
+                                            grid.display_row(cursor_row, 0).unwrap().without_trailing_blanks(), Some(cursor_col),
                                             term.selection_cols(cursor_row),
                                             &term.get_search_matches_for_display_row(cursor_row),
                                             Some(&mut glyph_atlas),
