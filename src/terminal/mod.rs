@@ -1825,7 +1825,7 @@ impl Terminal {
                             len => len,
                         },
                         b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
-                        0xc2..=0xf0 => performer.grid.put_mixed_prefix(bytes),
+                        0xc2..=0xf4 => performer.grid.put_mixed_prefix(bytes),
                         _ => break,
                     };
                     if len == 0 { break; }
@@ -6756,6 +6756,7 @@ mod animation_tests {
             ("nfd latin", "He\u{323}\u{302} tho\u{302}\u{301}ng đa\u{303} kho\u{31b}\u{309}i đo\u{323}\u{302}ng la\u{323}i sau khi ca\u{323}\u{302}p nha\u{323}\u{302}t".into()),
             ("thai", "ระบบได้เริ่มต้นใหม่หลังจากการอัปเดตและพร้อมใช้งาน".into()),
             ("hindi", "सिस्टम अपडेट के बाद फिर से शुरू हो गया है और उपयोग के लिए तैयार है".into()),
+            ("icons", "\x1b[33m\u{f024b} src\x1b[m  \x1b[34m\u{f0a6f} main.rs\x1b[m  \u{f0219} notes.txt".into()),
             ("graph", "cpu \x1b[32m⣀⣄⣤⣦⣶⣷⣿⣿⣷⣦⣤⣄⣀⡀\x1b[m mem \x1b[33m▁▂▃▄▅▆▇█▇▆▅▄▃▂▁\x1b[m".into()),
             ("tree", "│   ├── src → lib • “ok” ✓".into()),
             ("ls", "\x1b[0m\x1b[01;34msrc\x1b[0m  \x1b[01;32mrun.sh\x1b[0m  README.md  \x1b[01;36mlink\x1b[0m".into()),
@@ -9495,7 +9496,8 @@ mod review_regression_tests {
         let zalgo = format!("a{}b", "\u{316}\u{301}".repeat(40));
         for text in [
             "か\u{3099}フ\u{309a}漢\u{3099}x", "e\u{302}\u{323}e\u{323}\u{302} o\u{31b}\u{309}", "\u{212b}\u{301}\u{2126}\u{301}",
-            "\u{1112}\u{1161}\u{11ab}한", "น้ำที่", "क्षि\u{200c}हिं", " \u{301}|\u{301}─\u{301}ж\u{301}⣿\u{301}", "✅\u{301}e\u{301}", &zalgo,
+            "\u{1112}\u{1161}\u{11ab}한", "น้ำที่", "क्षि\u{200c}हिं", " \u{301}|\u{301}─\u{301}ж\u{301}⣿\u{301}", "✅\u{301}e\u{301}",
+            "\u{f024b} src \u{f0a6f}𠮷\u{301}𝒳\u{10ffff}", &zalgo,
         ] {
             for style in ["", "\x1b[31m", "\x1b[44m\x1b[K", "\x1b]8;;http://a\x1b\\"] {
                 for split in 0..=text.len() {

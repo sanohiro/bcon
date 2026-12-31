@@ -1011,6 +1011,14 @@ fn decode_mark(bytes: &[u8]) -> Option<(char, usize)> {
     (!matches!(ch, '\u{200d}' | '\u{20e3}' | '\u{fe0e}' | '\u{fe0f}') && ch.width() == Some(0)).then_some((ch, len))
 }
 
+/// A character outside the BMP that fills one or two cells on its own, such
+/// as a Nerd Font icon or a rare ideograph.
+fn decode_astral(bytes: &[u8]) -> Option<(char, usize)> {
+    let ch = std::str::from_utf8(bytes.get(..4)?).ok()?.chars().next()?;
+    let width = ch.width().filter(|width| (1..=2).contains(width))?;
+    (ch.len_utf8() == 4 && !is_emoji_presentation(ch as u32)).then_some((ch, width))
+}
+
 /// Graphs mix the whole Braille block, so one window holds all of it.
 const BRAILLE: u16 = 0x2800 >> 7;
 
@@ -1637,6 +1645,23 @@ impl Row {
         }
         if run != col { self.mark_narrow(run, col, window, pen); }
         (used, col - start)
+    }
+
+    /// Append a combining mark or a character outside the BMP. Return the
+    /// bytes and columns written.
+    #[inline(never)]
+    fn append_rare(&mut self, col: usize, bytes: &[u8], pen: &Pen, last: &mut char) -> (usize, usize) {
+        if let Some((mark, len)) = decode_mark(bytes) {
+            return if self.append_mark(col, mark) { (len, 0) } else { (0, 0) };
+        }
+        match decode_astral(bytes) {
+            Some((ch, width)) if col + width <= self.ascii.len() => {
+                self.push_glyph(col, ch, Shape::new(width as u8, false, false), pen);
+                *last = ch;
+                (4, width)
+            }
+            _ => (0, 0),
+        }
     }
 
     #[inline]
@@ -3403,14 +3428,13 @@ impl Grid {
                     col += n;
                     continue;
                 }
-                0xc2..=0xef => {}
+                0xc2..=0xf4 => {}
                 _ => break,
             }
-            let (mut n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char);
+            let (mut n, mut width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char);
             if n == 0 {
-                let Some((mark, len)) = decode_mark(rest) else { break };
-                if !line.append_mark(col, mark) { break; }
-                n = len;
+                (n, width) = line.append_rare(col, rest, &self.pen, &mut self.last_char);
+                if n == 0 { break; }
             }
             used += n;
             col += width;
@@ -6945,7 +6969,7 @@ mod tests {
     fn compact_rows_match_dense_cells_under_random_edits() {
         let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
             "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}",
-            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย", "été à ", "мир и "];
+            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย", "été à ", "мир и ", "\u{f024b} ", "𠮷"];
         let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
         for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -6975,7 +6999,7 @@ mod tests {
                                 let n = match rest.as_bytes()[0] {
                                     _ if c % 4 == 0 => 0,
                                     b' '..=b'~' => g.put_ascii_prefix(rest.as_bytes()),
-                                    0xc2..=0xf0 => g.put_mixed_prefix(rest.as_bytes()),
+                                    0xc2..=0xf4 => g.put_mixed_prefix(rest.as_bytes()),
                                     _ => 0,
                                 };
                                 if n == 0 { g.put_char(ch); }
