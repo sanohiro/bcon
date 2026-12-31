@@ -1648,9 +1648,6 @@ impl Terminal {
         let end = self.pending_output.end.min(start.saturating_add(budget));
         if start == end { return Ok(0); }
         let range = start..end;
-        let bytes = &self.read_buf[range.clone()];
-        let needs_slow = !matches!(self.apc_state, ApcState::Normal)
-            || memchr::memchr_iter(0x1b, bytes).any(|i| matches!(bytes.get(i + 1), Some(b'_' | b'P' | b']')));
         let initial_cursor = (self.grid.cursor_row, self.grid.cursor_col);
         let previous_total = self.grid.scrollback_total();
         let placements = self.grid.image_placements.len();
@@ -1659,11 +1656,7 @@ impl Terminal {
         let image_count = self.images.images.len();
         self.grid.edited_from = u64::MAX;
         self.grid.follow_output_pending = false;
-        let consumed = if needs_slow {
-            self.process_pty_output_slow(range)
-        } else {
-            self.process_pty_output_fast(range)
-        };
+        let consumed = self.process_output_range(range);
         self.pending_output.start = consumed;
         self.finish_reset();
         self.finish_output_batch(initial_cursor, previous_total, colors);
@@ -1782,17 +1775,8 @@ impl Terminal {
         self.pty.master_fd()
     }
 
-    /// Fast path: process all bytes with single Performer (no APC)
-    fn process_pty_output_fast(&mut self, range: std::ops::Range<usize>) -> usize {
-        let end = range.end;
-        let trailing_escape = self.read_buf[end - 1] == 0x1b;
-        let body_end = end - usize::from(trailing_escape);
-        let next = self.process_vte_range(range.start..body_end);
-        if self.grid.frame_complete { return next; }
-        if trailing_escape { self.apc_state = ApcState::Escape; }
-        end
-    }
-
+    /// Process text and CSI until a frame ends or a string command starts.
+    /// Return the position of its ESC, or of an ESC that ends the range.
     fn process_vte_range(&mut self, range: std::ops::Range<usize>) -> usize {
         self.pty_response.clear();
 
@@ -1850,6 +1834,15 @@ impl Terminal {
             }
             if next == range.end { break; }
             let byte = self.read_buf[next];
+            if byte == 0x1b {
+                let bytes = &self.read_buf[next..range.end];
+                if matches!(bytes.get(1), None | Some(b']' | b'_' | b'P')) {
+                    let len = if performer.grid.vt_ground { performer.grid.simple_link(bytes) } else { 0 };
+                    if len == 0 { break; }
+                    next += len;
+                    continue;
+                }
+            }
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
             advance_vte(&mut self.vt_parser, &mut performer, byte);
@@ -1875,34 +1868,27 @@ impl Terminal {
         }
     }
 
-    /// Slow path: byte-by-byte processing with APC/DCS state machine.
+    /// Dispatch text and CSI in bulk, and APC, DCS and OSC through a state
+    /// machine that also accepts them split across reads.
     ///
     /// When in DcsData state (sixel streaming), uses a tight inner loop
     /// that scans for ESC/0x9C and feeds everything else to the decoder
     /// in bulk — avoiding per-byte match + Option check overhead.
-    fn process_pty_output_slow(&mut self, range: std::ops::Range<usize>) -> usize {
+    fn process_output_range(&mut self, range: std::ops::Range<usize>) -> usize {
         let n = range.end;
         self.pty_response.clear();
         let mut i = range.start;
         while i < n && !self.grid.frame_complete && !self.file_pending() {
             if matches!(self.apc_state, ApcState::Normal) {
-                // Keep CSI and text together even when this read also contains
-                // OSC, DCS or APC. Leave all other escapes (including a final
-                // lone ESC) and pending DCS cancellation to the state machine.
-                let bytes = &self.read_buf[i..n];
-                let end = memchr::memchr_iter(0x1b, bytes)
-                    .find(|&pos| self.dcs_handler.is_some() || bytes.get(pos + 1) != Some(&b'['))
-                    .unwrap_or(bytes.len());
-                if end != 0 {
-                    i = self.process_vte_range(i..i + end);
+                // Leave string commands and a final lone ESC to the state
+                // machine, and every ESC while a DCS can still be cancelled.
+                let end = if self.dcs_handler.is_none() { n } else {
+                    memchr::memchr(0x1b, &self.read_buf[i..n]).map_or(n, |pos| i + pos)
+                };
+                let next = self.process_vte_range(i..end);
+                if next != i {
+                    i = next;
                     continue;
-                }
-                if self.grid.vt_ground && self.dcs_handler.is_none() {
-                    let len = self.grid.simple_link(bytes);
-                    if len != 0 {
-                        i += len;
-                        continue;
-                    }
                 }
             }
             // Copy the printable portion of an APC in one pass. Leave
@@ -5269,6 +5255,9 @@ mod animation_tests {
             "A\x1bPq#1;2;100;0;0~\x1b\\B",
             // A control inside an escape hands the string to vte itself.
             "A\x1b\x07]0;x\x1b[1mB\x1b[2;3HC\x1b[K",
+            "A\x1b\x1b]2;t\x07B\x1b[3\x1b]8;;http://a\x07C\x1b[1;\x1b]2;u\x1b\\D",
+            "\x1b[?2026hA\x1b[?2026l\x1b]8;;http://b\x1b\\B\x1b7\x1b]8;;\x07\x1b8C\x1b",
+            "A\x1b\\B\x1bc\x1b]2;v\x07\x1b[1mC\x1b_x\x1b\\D\x1b\x18E",
             "A\x1b[2;4H日本\x1b[1;2f\x1b[;3HB\x1b[3G\x1b[X\x1b[0;0HC\x1b[2d\x1b[9CD\x1b[1K",
             "\x1b[2;3r\x1b[?6hA\x1b[9;9HB\x1b[2A\x1b[3DC\x1b[B\x1b[12345HD\x1b[1;2;3HE\x1b[?2KF\x1b[2K",
         ] {
@@ -6548,7 +6537,7 @@ mod animation_tests {
         fn feed(term: &mut Terminal, data: &[u8]) {
             for chunk in data.chunks(4093) {
                 term.read_buf[..chunk.len()].copy_from_slice(chunk);
-                term.process_pty_output_slow(0..chunk.len());
+                term.process_output_range(0..chunk.len());
             }
         }
         for prefix in [b"\x1b]5".as_slice(), b"2", b";c;"] { feed(&mut term, prefix); }
@@ -6575,7 +6564,7 @@ mod animation_tests {
         let data = format!("\x1b]52;c;{}\x1b\\", "QUJD".repeat(1500));
         for chunk in data.as_bytes().chunks(317) {
             term.read_buf[..chunk.len()].copy_from_slice(chunk);
-            term.process_pty_output_slow(0..chunk.len());
+            term.process_output_range(0..chunk.len());
         }
         assert_eq!(term.clipboard.read().unwrap(), "ABC".repeat(1500));
     }
