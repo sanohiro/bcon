@@ -61,6 +61,7 @@ pub struct Blitter {
     blit_program: glow::Program,
     blit_vao: glow::VertexArray,
     u_texture: glow::UniformLocation,
+    narrow_bands: bool,
 }
 
 /// Enable a scissor for a logical (rotated screen) rectangle, rounded out to
@@ -109,7 +110,8 @@ impl Blitter {
             let blit_vao = gl.create_vertex_array()
                 .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
             cleanup.disarm();
-            Ok(Rc::new(Self { blit_program, blit_vao, u_texture }))
+            let narrow_bands = gl.get_parameter_string(glow::RENDERER).starts_with("llvmpipe");
+            Ok(Rc::new(Self { blit_program, blit_vao, u_texture, narrow_bands }))
         }
     }
 }
@@ -298,6 +300,9 @@ impl Fbo {
 
             // Draw full screen quad
             gl.bind_vertex_array(Some(self.blit.blit_vao));
+            let bands = bands.and_then(|(damage, margin, step)| {
+                damage.limit(self.blit.narrow_bands, step, screen_height).map(|d| (d, margin, step))
+            });
             if let Some((BlitDamage { mut rows, pointer }, margin, step)) = bands {
                 gl.enable(glow::SCISSOR_TEST);
                 // Restore the software pointer left in this particular back
@@ -380,6 +385,22 @@ pub struct BlitDamage {
     pub pointer: Option<[i32; 4]>,
 }
 
+impl BlitDamage {
+    fn limit(self, narrow_bands: bool, step: f32, height: u32) -> Option<Self> {
+        let runs = (self.rows & !(self.rows << 1)).count_ones();
+        if runs <= 4 { return Some(self); }
+        // Only llvmpipe benefited from one scissor spanning scattered rows.
+        // Include both overhang rows when checking the half-screen budget.
+        let first = self.rows.trailing_zeros();
+        let last = self.rows.leading_zeros();
+        if !narrow_bands || (66 - first - last) as f32 * step > height as f32 * 0.5 {
+            return None;
+        }
+        let rows = (u64::MAX << first) & (u64::MAX >> last);
+        Some(Self { rows, ..self })
+    }
+}
+
 /// Up to 64 groups of rows across four successful EGL swaps. Include
 /// changed rows since the buffer was used, but only its own old overlays.
 #[derive(Default)]
@@ -399,8 +420,7 @@ impl BlitHistory {
         // Join runs separated by one or two rows (glyph overhang).
         let expanded = mask | (mask << 1) | (mask >> 1);
         let merged = mask | (expanded & (expanded << 1) & (expanded >> 1));
-        let runs = (merged & !(merged << 1)).count_ones();
-        (runs <= 4).then_some(BlitDamage { rows: merged, pointer: old.pointer })
+        Some(BlitDamage { rows: merged, pointer: old.pointer })
     }
 }
 
@@ -417,5 +437,21 @@ fn blit_history_includes_old_cursors_and_ignores_unknown_buffers() {
     assert_eq!(history.record(1, 0, 64, None).unwrap().rows, 120);
     assert_eq!(history.record(4, 0, 8, None).unwrap().pointer, edge);
     assert_eq!(history.record(5, 0, 1, None), None);
-    assert_eq!(history.record(1, 0x111111, 1, None), None);
+    let scattered = history.record(1, 0x111111, 1, None).unwrap();
+    assert_eq!(scattered.limit(false, 20., 1080), None);
+    assert_eq!(scattered.limit(true, 20., 768), None);
+    assert_eq!(scattered.limit(true, 20., 1080).unwrap().rows, 0x1fffff);
+}
+
+#[test]
+fn scattered_band_keeps_the_old_pointer_and_both_edge_rows() {
+    let pointer = Some([1, 2, 3, 4]);
+    for shift in [0, 47] {
+        let damage = BlitDamage { rows: 0x11111 << shift, pointer };
+        assert_eq!(damage.limit(true, 20., 760), Some(BlitDamage { rows: 0x1ffff << shift, pointer }));
+        assert_eq!(damage.limit(true, 20., 759), None);
+        assert_eq!(damage.limit(false, 20., 760), None);
+    }
+    let four = BlitDamage { rows: 0x1111, pointer };
+    assert_eq!(four.limit(true, 20., 200), Some(four));
 }
