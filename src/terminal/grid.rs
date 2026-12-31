@@ -3055,6 +3055,42 @@ impl Grid {
         }
     }
 
+    /// Cursor movement and erasure with at most two short parameters. Leave
+    /// private, incomplete and unusual sequences to the VT parser.
+    pub(super) fn simple_csi(&mut self, bytes: &[u8]) -> usize {
+        let [0x1b, b'[', rest @ ..] = bytes else { return 0 };
+        let mut params = [0usize; 2];
+        let (mut index, mut digits) = (0, 0);
+        for (i, &byte) in rest.iter().take(10).enumerate() {
+            match byte {
+                b'0'..=b'9' if digits < 4 => {
+                    params[index] = params[index] * 10 + usize::from(byte - b'0');
+                    digits += 1;
+                }
+                b';' if index == 0 => (index, digits) = (1, 0),
+                _ => {
+                    // Zero and an omitted count both mean one.
+                    let [first, second] = params.map(|n| n.max(1));
+                    match byte {
+                        b'H' => self.move_cursor_to(first, second),
+                        _ if index != 0 => return 0,
+                        b'A' => self.move_cursor_up(first),
+                        b'B' => self.move_cursor_down(first),
+                        b'C' => self.move_cursor_forward(first),
+                        b'D' => self.move_cursor_backward(first),
+                        b'G' => self.move_cursor_to_col(first),
+                        b'd' => self.move_cursor_to(first, self.cursor_col + 1),
+                        b'K' => self.erase_in_line(params[0] as u16),
+                        b'X' => self.erase_chars(first),
+                        _ => return 0,
+                    }
+                    return i + 3;
+                }
+            }
+        }
+        0
+    }
+
     /// Once a wide run starts, keep the same compact row borrowed across
     /// changes of script. Stop before any operation needing full grid state.
     pub(super) fn put_mixed_prefix(&mut self, bytes: &[u8]) -> usize {

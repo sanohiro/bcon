@@ -1252,6 +1252,8 @@ fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
     }
     performer.printed = false;
     parser.advance(performer, byte);
+    // ESC also ends a string, but its terminator still has to arrive.
+    if byte == 0x1b { performer.grid.vt_ground = false; }
     // Printing DEL leaves the last character alone, so it must not replay.
     if performer.printed && byte & 0xc0 != 0x80 && byte != 0x7f && performer.grid.last_printed() == '\u{fffd}' {
         // The replay may leave the ground state.
@@ -1821,10 +1823,11 @@ impl Terminal {
             advance_vte(&mut self.vt_parser, &mut performer, byte);
             next += 1;
             if performer.grid.frame_complete { break; }
-            // VTE returns to ground after print, including a complete UTF-8
-            // scalar. A CRLF in ground stays in ground. Keep all other
-            // controls and split pairs on the parser path.
-            if performer.printed {
+            // Work on whole runs while VTE is in ground. A CRLF stays in
+            // ground. Keep all other controls and split pairs on the parser
+            // path. Before the first visible change every character must
+            // reach print, which skips identical text.
+            if performer.grid.vt_ground && performer.grid.output_changed {
                 while next < range.end {
                     let bytes = &self.read_buf[next..range.end];
                     let len = match bytes[0] {
@@ -1836,7 +1839,10 @@ impl Terminal {
                             }
                             2
                         }
-                        0x1b => performer.grid.simple_sgr(bytes),
+                        0x1b => match performer.grid.simple_sgr(bytes) {
+                            0 => performer.grid.simple_csi(bytes),
+                            len => len,
+                        },
                         b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
                         0xc2..=0xf0 => performer.grid.put_mixed_prefix(bytes),
                         _ => break,
@@ -5237,7 +5243,6 @@ mod animation_tests {
 
     #[test]
     fn all_split_points_preserve_state_and_replies() {
-        let mut total = 0;
         for s in [
             "日本語e\u{301}👩‍💻🇯🇵❤️ABC",
             "ab\x1b[4:3;38:2::10:20:30m赤\x1b[mZ",
@@ -5251,25 +5256,28 @@ mod animation_tests {
             "A\x1b[?25l\x1b[?25$p\x1b[?25hB\x1b[18t",
             "A\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\B",
             "A\x1bPq#1;2;100;0;0~\x1b\\B",
+            // A control inside an escape hands the string to vte itself.
+            "A\x1b\x07]0;x\x1b[1mB\x1b[2;3HC\x1b[K",
+            "A\x1b[2;4H日本\x1b[1;2f\x1b[;3HB\x1b[3G\x1b[X\x1b[0;0HC\x1b[2d\x1b[9CD\x1b[1K",
+            "\x1b[2;3r\x1b[?6hA\x1b[9;9HB\x1b[2A\x1b[3DC\x1b[B\x1b[12345HD\x1b[1;2;3HE\x1b[?2KF\x1b[2K",
         ] {
-            let run = |i| {
+            let run = |parts: &[&[u8]]| {
                 let mut t = Terminal::for_test(10, 4);
-                let (a, b) = s.as_bytes().split_at(i);
-                feed_output(&mut t, a);
-                if !b.is_empty() { feed_output(&mut t, b); }
+                for part in parts { feed_output(&mut t, part); }
                 let g = &t.grid;
                 ((0..4).map(|r| format!("{:?}", g.screen_row(r))).collect::<Vec<_>>(),
                  g.cursor_row, g.cursor_col, g.pen_sgr(), g.keyboard.kitty_flags,
                  g.synchronized_update(), g.scrollback_len(), g.image_placements.len(),
                  t.replies.into_inner(), g.window_title.clone(), t.current_directory)
             };
-            let expected = run(s.len());
-            for i in 1..s.len() {
-                total += 1;
-                assert_eq!(run(i), expected, "{s:?} at {i}");
+            let bytes = s.as_bytes();
+            // Single bytes never reach the shortcuts for whole sequences.
+            let expected = run(&bytes.chunks(1).collect::<Vec<_>>());
+            for i in 1..=bytes.len() {
+                let (a, b) = bytes.split_at(i);
+                assert_eq!(if b.is_empty() { run(&[a]) } else { run(&[a, b]) }, expected, "{s:?} at {i}");
             }
         }
-        assert_eq!(total, 350);
     }
 
     #[test]
