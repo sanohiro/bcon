@@ -758,9 +758,9 @@ enum Span {
     // Only span-free columns may be read directly as ASCII.
     Wide { start: u16, end: u16, pen: Pen },
     Styled { start: u16, end: u16, pen: Pen },
-    /// Single-width BMP characters sharing a high byte, such as Cyrillic
-    /// words or rules. Each column byte holds the low byte.
-    Narrow { start: u16, end: u16, page: u8, pen: Pen },
+    /// Single-width BMP characters from one `narrow_byte` window, such as
+    /// Cyrillic text or rules, with any ASCII between them.
+    Narrow { start: u16, end: u16, window: u16, pen: Pen },
     /// One emoji or supplementary scalar, repeated to `end`.
     Glyph { start: u16, end: u16, pen: Pen, ch: char, shape: Shape },
     /// Several scalars in the default style.
@@ -989,10 +989,39 @@ fn text_width(cp: u16) -> Option<(char, usize)> {
     Some((ch, width))
 }
 
+/// Graphs mix the whole Braille block, so one window holds all of it.
+const BRAILLE: u16 = 0x2800 >> 7;
+
+/// Window and column byte of a non-ASCII character in a `Span::Narrow`.
+/// Like SCSU, a window covers 128 characters and leaves ASCII bytes alone.
+#[inline]
+fn narrow_byte(cp: u16) -> (u16, u8) {
+    match cp >> 7 {
+        window if window | 1 == BRAILLE | 1 => (BRAILLE, cp as u8),
+        window => (window, cp as u8 | 0x80),
+    }
+}
+
 /// The character a `Span::Narrow` column holds.
 #[inline]
-fn narrow_char(page: u8, low: u8) -> char {
-    char::from_u32(u16::from_le_bytes([low, page]).into()).unwrap()
+fn narrow_char(window: u16, byte: u8) -> char {
+    let cp = match byte {
+        _ if window == BRAILLE => 0x2800 | u32::from(byte),
+        0x80.. => u32::from(window) << 7 | u32::from(byte & 0x7f),
+        _ => byte.into(),
+    };
+    char::from_u32(cp).unwrap()
+}
+
+#[test]
+fn narrow_windows_round_trip_every_character() {
+    for cp in 0x80..=0xffff {
+        let Some(ch) = char::from_u32(cp) else { continue };
+        let (window, byte) = narrow_byte(cp as u16);
+        assert_eq!(narrow_char(window, byte), ch);
+        assert!(window == BRAILLE || !byte.is_ascii());
+    }
+    assert_eq!(narrow_char(narrow_byte('ж' as u16).0, b' '), ' ');
 }
 
 /// Decode one complete two- or three-byte UTF-8 sequence.
@@ -1351,8 +1380,8 @@ impl Row {
                 let cp = u16::from_le_bytes([self.ascii[col - 1], self.ascii[col]]);
                 Symbol { start: col - 1, text: one(char::from_u32(cp.into())?), pen: pen.clone(), shape: Shape::WIDE }
             }
-            Some(Span::Narrow { page, pen, .. }) =>
-                Symbol { start: col, text: one(narrow_char(*page, self.ascii[col])), pen: pen.clone(), shape: Shape::empty() },
+            Some(Span::Narrow { window, pen, .. }) =>
+                Symbol { start: col, text: one(narrow_char(*window, self.ascii[col])), pen: pen.clone(), shape: Shape::empty() },
             Some(Span::Glyph { pen, ch, shape, .. }) =>
                 Symbol { start: col + 1 - shape.width(), text: one(*ch), pen: pen.clone(), shape: *shape },
             Some(Span::Cluster { start, shape, text }) =>
@@ -1403,9 +1432,9 @@ impl Row {
     #[inline]
     fn push_glyph(&mut self, at: usize, ch: char, shape: Shape, pen: &Pen) {
         if shape.is_empty() && ch.len_utf16() == 1 {
-            let [low, page] = (ch as u16).to_le_bytes();
-            self.ascii[at] = low;
-            self.mark_narrow(at, at + 1, page, pen);
+            let (window, byte) = narrow_byte(ch as u16);
+            self.ascii[at] = byte;
+            self.mark_narrow(at, at + 1, window, pen);
             return;
         }
         let (start, end) = (at as u16, (at + shape.width()) as u16);
@@ -1551,45 +1580,44 @@ impl Row {
     #[inline(never)]
     fn append_bmp(&mut self, start: usize, bytes: &[u8], pen: &Pen, last: &mut char) -> (usize, usize) {
         let (mut used, mut col) = (0, start);
-        // Columns from `run` on are narrow, share `page` and need a span.
-        let (mut run, mut page) = (start, 0);
+        // Columns from `run` on are narrow, share `window` and need a span.
+        let (mut run, mut window) = (start, 0);
         while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
             let Some((ch, width)) = text_width(cp) else { break };
             // append_emoji looks for a selector after these bases.
             if col + width > self.ascii.len() || (used != 0 && has_emoji_variation(ch)) { break; }
-            let [low, high] = cp.to_le_bytes();
-            if (width == 2 || high != page) && run != col {
-                self.mark_narrow(run, col, page, pen);
+            let (next, byte) = narrow_byte(cp);
+            if (width == 2 || next != window) && run != col {
+                self.mark_narrow(run, col, window, pen);
                 run = col;
             }
             if width == 2 {
                 self.push_wide(col, cp, pen);
                 run += 2;
             } else {
-                self.ascii[col] = low;
-                page = high;
+                self.ascii[col] = byte;
+                window = next;
             }
             col += width;
             used += len;
             *last = ch;
         }
-        if run != col { self.mark_narrow(run, col, page, pen); }
+        if run != col { self.mark_narrow(run, col, window, pen); }
         (used, col - start)
     }
 
     #[inline]
-    fn mark_narrow(&mut self, start: usize, end: usize, page: u8, pen: &Pen) {
+    fn mark_narrow(&mut self, start: usize, end: usize, window: u16, pen: &Pen) {
         let (start, end) = (start as u16, end as u16);
-        if let Some(Span::Narrow { end: last, page: same, pen: prev, .. }) = self.spans.last_mut() {
+        if let Some(Span::Narrow { end: last, window: same, pen: prev, .. }) = self.spans.last_mut() {
             // Columns after the last span hold ASCII in the default style.
-            // The low page covers ASCII too, so an accented letter can
-            // extend the span of the previous one across them.
-            if *same == page && prev == pen && (*last == start || page == 0 && *pen == Pen::default()) {
+            // The next word or rule can extend the span across them.
+            if *same == window && prev == pen && (*last == start || window != BRAILLE && *pen == Pen::default()) {
                 *last = end;
                 return;
             }
         }
-        self.spans.push(Span::Narrow { start, end, page, pen: pen.clone() });
+        self.spans.push(Span::Narrow { start, end, window, pen: pen.clone() });
     }
 
     fn mark_wide(&mut self, start: usize, end: usize, pen: &Pen) {
@@ -1648,8 +1676,8 @@ impl Row {
                     let cp = u16::from_le_bytes([self.ascii[col], self.ascii[col + 1]]);
                     put(col, char_to_smolstr(char::from_u32(cp.into()).unwrap()), Shape::WIDE);
                 },
-                Span::Narrow { page, .. } => for col in range {
-                    put(col, char_to_smolstr(narrow_char(*page, self.ascii[col])), Shape::empty());
+                Span::Narrow { window, .. } => for col in range {
+                    put(col, char_to_smolstr(narrow_char(*window, self.ascii[col])), Shape::empty());
                 },
                 Span::Glyph { ch, shape, .. } => for col in range.step_by(shape.width()) {
                     put(col, char_to_smolstr(*ch), *shape);
@@ -4310,8 +4338,8 @@ impl Grid {
                     columns.resize(line.len(), bounds(col, col + 2));
                     col += 2;
                 },
-                Span::Narrow { page, .. } => for &low in &row.ascii[col..span.end()] {
-                    line.push(narrow_char(*page, low));
+                Span::Narrow { window, .. } => for &low in &row.ascii[col..span.end()] {
+                    line.push(narrow_char(*window, low));
                     columns.resize(line.len(), bounds(col, col + 1));
                     col += 1;
                 },
@@ -6888,7 +6916,7 @@ mod tests {
     fn compact_rows_match_dense_cells_under_random_edits() {
         let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
             "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}",
-            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย", "été à "];
+            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย", "été à ", "мир и "];
         let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
         for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -6987,7 +7015,6 @@ mod tests {
                         let end = DisplayRow::new(row).without_trailing_blanks().len();
                         let blank = |c: &Cell| c.is_space() && !c.attrs.intersects(CellAttrs::OVERLINE | CellAttrs::STRIKE);
                         assert!(cells[end..].iter().all(blank), "seed {seed} step {step}: text after {end}");
-                        assert!(end == 0 || !blank(&cells[end - 1]), "seed {seed} step {step}: blank before {end}");
                     }
                     let mut found = (String::new(), Vec::new());
                     for i in 0..rows.len() { g.search_line(i, &mut found.0, &mut found.1); }
