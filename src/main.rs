@@ -3026,17 +3026,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             toast_notifications.retain(|t| t.show_until != close.deadline);
             needs_redraw = true;
         }
-        let interrupted = |id: pane::PaneId, coasting: bool| {
+        let interrupted = |id: pane::PaneId| {
             !restore.master || mouse_pane != Some(current_active_pid)
                 || trial_until.is_some() || notification_panel_open
                 || tab_mgr.active_tab().panes.get(&id).is_none_or(|p| {
                     p.terminal.scroll_offset == 0 || p.terminal.mouse_mode_enabled()
                         || p.terminal.grid.is_alternate_screen()
-                        || (p.terminal.is_synchronized_update() && !coasting)
                 })
         };
-        glide.take_if(|g| interrupted(g.pane, true));
-        if let Some(slide) = history_slide.take_if(|s| interrupted(s.pane, glide.is_some())) {
+        glide.take_if(|g| interrupted(g.pane));
+        if let Some(slide) = history_slide.take_if(|s| interrupted(s.pane)) {
             slide.finish(&mut tab_mgr);
             needs_redraw = true;
         }
@@ -4582,7 +4581,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let rows = (term.grid.rows() / 2).max(1);
                         if cfg.terminal.smooth_scroll && !term.grid.is_alternate_screen() && !term.mouse_mode_enabled()
                             && term.search.is_none() && term.copy_mode.is_none() && term.selection.is_none()
-                            && !term.is_synchronized_update()
                         {
                             let now = Instant::now();
                             let left = glide.take().and_then(|g| g.left()).unwrap_or(0.0);
@@ -5595,7 +5593,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if smooth && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
                             && !term.grid.is_alternate_screen() && term.search.is_none()
                             && term.copy_mode.is_none() && term.selection.is_none()
-                            && pointer.drag.is_none() && (*lines == 0.0 || !term.is_synchronized_update())
+                            && pointer.drag.is_none()
                         {
                             let now = Instant::now();
                             if *lines == 0.0 {

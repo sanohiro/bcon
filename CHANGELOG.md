@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Leaving a console within a fraction of a second after returning to it no longer hands over the display too early, which could stop the program on the other console from starting.
 - Programs that fall behind stop soon after a held key is released instead of working through the queued repeats.
+- Scrolling history with two fingers no longer jerks back and forth while the program sends synchronized updates.
 
 ## [1.12.1] - 2026-12-30
 
