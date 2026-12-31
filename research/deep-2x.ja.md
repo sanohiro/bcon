@@ -22,3 +22,28 @@ bench_search_rows、2 万行、31 回の中央値を ABBA BAAB で比較。
 ^PASS は 2.12 → 2.66 ms。レビューでは退避した行の列復元、再開、
 混在行への移行と長い行の部分破棄を確認。単体 815 件、CLI 2 件成功。
 混在行の負担と状態管理が増すので戻した。
+
+## 2. OSC 等と同じ読み取りに入った CSI もまとめて処理する案を採用
+
+[Contour の parseFragment](https://github.com/contour-terminal/contour/blob/master/src/vtparser/Parser-impl.hpp#L388)
+は現在の状態ごとに一括走査を選び、処理できない 1 バイトだけを状態機械へ戻す。
+[BulkScan](https://github.com/contour-terminal/contour/blob/master/src/vtparser/BulkScan.hpp)
+では逐次処理を比較対象にしている。bcon は OSC、DCS、APC が同じ入力に一つでもあると、
+通常部分でも ESC のたびに区切り、CSI を 1 バイトずつ別の Performer に渡していた。
+通常状態で ESC [ を含めて process_vte_range へ渡す。これで第 3 回の色指定の
+処理を同じ読み取りの中でも使える。末尾の ESC、別の導入子、処理中の DCS が
+ある場合は従来処理に残す。レビューで応答の順序、同期更新の完了で止まる位置と
+ESC の取り消しを確認した。
+
+084c887 に測定行だけを加えた版と比較。bench_history_rows の 1 万行を保持した後の
+出力のみ、ABBA BAAB 各 4 回の中央値、MB/s。描画時間は含まない。
+
+| 入力 | Parallels | Docker |
+| --- | ---: | ---: |
+| OSC 133 と 3 色のログ | 81.3 → 193.2 | 75.2 → 163.2 |
+| OSC 8 と RGB 色付きリンク | 114.0 → 144.8 | 92.0 → 121.2 |
+| OSC 8 と通常色リンク | 138.2 → 152.1 | 111.8 → 116.3 |
+
+リンク・色・端末応答の混在を 1 バイト、全体、乱数 32 通りの分割で比較。
+単体 814 件と CLI 2 件が成功。Parallels で OSC 8、RGB、背景色、日本語、
+絵文字を含む 2 万行の PNG は開始版と 100 列、分割後の 49 列とも一致した。

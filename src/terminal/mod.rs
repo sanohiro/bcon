@@ -1875,10 +1875,18 @@ impl Terminal {
         self.pty_response.clear();
         let mut i = range.start;
         while i < n && !self.grid.frame_complete && !self.file_pending() {
-            if matches!(self.apc_state, ApcState::Normal) && self.read_buf[i] != 0x1b {
-                let end = memchr::memchr(0x1b, &self.read_buf[i..n]).map_or(n, |offset| i+offset);
-                i = self.process_vte_range(i..end);
-                continue;
+            if matches!(self.apc_state, ApcState::Normal) {
+                // Keep CSI and text together even when this read also contains
+                // OSC, DCS or APC. Leave all other escapes (including a final
+                // lone ESC) and pending DCS cancellation to the state machine.
+                let bytes = &self.read_buf[i..n];
+                let end = memchr::memchr_iter(0x1b, bytes)
+                    .find(|&pos| self.dcs_handler.is_some() || bytes.get(pos + 1) != Some(&b'['))
+                    .unwrap_or(bytes.len());
+                if end != 0 {
+                    i = self.process_vte_range(i..i + end);
+                    continue;
+                }
             }
             // Copy the printable portion of an APC in one pass. Leave
             // ESC, CAN, SUB and C1 ST to the state machine below, including
@@ -5286,6 +5294,8 @@ mod animation_tests {
         let data = concat!(
             "\x1b[?9h\x1b[?9$p\x1b[?1000h\x1b[?9$p\x1b[?1000$p",
             "\x1b]7;kitty-shell-cwd:///日本;%20?#\x1b\\",
+            "\x1b]8;;https://example.org\x07\x1b[32mlink\x1b[39m\x1b]8;;\x1b\\",
+            "A\x1b[38;2;88;5;100mB\x1b[m\x1b[6n\x1b]2;demo\x07\x1b[48;5;4mZ\x1b[m",
             "\x1b]777;notify;test;one;二;\x07\x1b]9;4;1;73\x1b\\",
             "\x1bP+q6B444335;6B555039\x1b\\",
             "\x1b[?7l123456789❤\u{fe0f}\r\n\x1b[?7h123456789❤\u{fe0f}",
@@ -6671,6 +6681,8 @@ mod animation_tests {
             ("rgb text", "\x1b[38;2;9;128;255mfunction\x1b[m \x1b[48;2;36;44;51mtest()\x1b[m".into()),
             ("palette text", "\x1b[38;5;214mfunction\x1b[m \x1b[48;5;8mtest()\x1b[m".into()),
             ("color box", format!("\x1b[38;2;80;80;80m│\x1b[m {:<60} \x1b[38;2;80;80;80m│ {} │\x1b[m", "table cell", "─".repeat(40))),
+            ("color link", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[38;2;91;142;229mmain.rs\x1b[m\x1b]8;;\x1b\\  \x1b[32mPASS\x1b[m".into()),
+            ("prompt log", "\x1b]133;A\x07\x1b[32mPASS\x1b[m \x1b[38;5;124merror\x1b[m \x1b[38;2;125;91;255msrc/main.rs\x1b[m".into()),
             ("links", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[34mmain.rs\x1b[m\x1b]8;;\x1b\\  12 KiB".into()),
             ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),
             ("open background", "\x1b[44mstatus: 28 columns of text ok".into()),
