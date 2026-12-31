@@ -11,7 +11,7 @@ use input::event::keyboard::{KeyState, KeyboardEventTrait};
 use input::event::pointer::{Axis, ButtonState, PointerEventTrait, PointerScrollEvent};
 use input::event::gesture::{
     GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GesturePinchEventTrait, GestureSwipeEvent,
-    GesturePinchEvent,
+    GesturePinchEvent, GestureHoldEvent,
 };
 use input::event::{Event, EventTrait, GestureEvent, PointerEvent};
 use input::{Device as LibinputDevice, Libinput, LibinputInterface};
@@ -29,6 +29,7 @@ use crate::session::SeatSession;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::glide::Trail;
 use crate::config::{KeyboardInputConfig, MouseConfig};
 
 // Borrow the already authorized descriptors only between libinput's open and
@@ -463,7 +464,11 @@ pub enum MouseEvent {
     /// Button release
     ButtonRelease { button: MouseButton, x: f64, y: f64 },
     /// Negative values scroll up or left. Local history uses lines.
-    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, x: f64, y: f64, stream: u64 },
+    /// `release` holds the lines per second of fingers that left in motion,
+    /// and how long ago they last moved.
+    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, release: Option<(f64, Duration)>, x: f64, y: f64, stream: u64 },
+    /// Fingers rest on the touchpad (true) or stopped resting (false).
+    Hold(bool),
     /// libinput was suspended after a dispatch error.
     Cancel,
     /// Gesture action (resolved from swipe/pinch)
@@ -599,6 +604,8 @@ pub struct EvdevKeyboard {
     stream: u64,
     source: Option<(LibinputDevice, PointerSource)>,
     last_wheel_us: Option<u64>,
+    /// Vertical finger motion of the current two-finger scroll.
+    trail: Trail,
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
@@ -702,6 +709,7 @@ impl EvdevKeyboard {
             stream: 0,
             source: None,
             last_wheel_us: None,
+            trail: Trail::default(),
             gesture: None,
             rotation: 0,
         })
@@ -780,7 +788,7 @@ impl EvdevKeyboard {
     /// Convenience wrapper that returns the current mouse position in logical
     /// coordinates.
     #[inline]
-    fn logical_mouse(&self) -> (f64, f64) {
+    pub fn logical_mouse(&self) -> (f64, f64) {
         self.physical_to_logical(self.mouse_x, self.mouse_y)
     }
 
@@ -996,7 +1004,9 @@ impl EvdevKeyboard {
                                     self.source = None;
                                 }
                             }
+                            let previous = self.stream;
                             let stream = self.pointer_stream(scroll.device(), source);
+                            if stream != previous { self.trail = Trail::default(); }
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
@@ -1015,8 +1025,18 @@ impl EvdevKeyboard {
                                 };
                                 // Finger/continuous scrolls end with a zero-valued stop event.
                                 if notches.is_finite() && (notches != 0.0 || !matches!(scroll, PointerEvent::ScrollWheel(_))) {
+                                    let mut release = None;
+                                    if finger && axis == Axis::Vertical {
+                                        // Rest and distance limits apply to libinput units.
+                                        if notches == 0.0 {
+                                            release = std::mem::take(&mut self.trail).release(scroll.time_usec())
+                                                .map(|(speed, rest)| (speed / 15.0, rest));
+                                        } else {
+                                            self.trail.push(scroll.time_usec(), notches * 15.0);
+                                        }
+                                    }
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                        axis, finger, lines: notches * lines_per_notch, notches, x, y, stream,
+                                        axis, finger, lines: notches * lines_per_notch, notches, release, x, y, stream,
                                     }));
                                 }
                             }
@@ -1039,6 +1059,11 @@ impl EvdevKeyboard {
                         }
                         GestureEvent::Pinch(GesturePinchEvent::Begin(_)) => {
                             self.gesture = Some((device, Gesture::Pinch(1.0)));
+                            continue;
+                        }
+                        GestureEvent::Hold(hold) => {
+                            let resting = matches!(hold, GestureHoldEvent::Begin(_));
+                            events.push_back(InputEvent::Mouse(MouseEvent::Hold(resting)));
                             continue;
                         }
                         _ if self.gesture.as_ref().is_none_or(|(owner, _)| *owner != device) => continue,
@@ -1103,7 +1128,7 @@ impl EvdevKeyboard {
                             // A disappearing pad may never send its final axis stop.
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                axis: Axis::Vertical, finger: true, lines: 0.0, notches: 0.0,
+                                axis: Axis::Vertical, finger: true, lines: 0.0, notches: 0.0, release: None,
                                 x, y, stream: self.stream,
                             }));
                         }

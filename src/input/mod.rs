@@ -8,6 +8,7 @@
 pub mod compose;
 pub mod evdev;
 pub mod display_keys;
+pub mod glide;
 pub mod ime;
 pub mod keyboard;
 pub mod pointer;

@@ -2799,8 +2799,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_fds = Vec::new();
 
     // Mouse state
-    use input::pointer::{HistorySlide, WheelTarget};
+    use input::{glide::Glide, pointer::{HistorySlide, WheelTarget}};
     let mut history_slide: Option<HistorySlide> = None;
+    // Motion after the fingers left, and the speed of one they just caught.
+    let mut glide: Option<Glide> = None;
+    let mut glide_next = Instant::now();
+    let mut caught: Option<(f64, Instant)> = None;
     let mut pointer = input::pointer::PointerState::default();
     let mut mouse_x: f64 = (screen_w / 2) as f64;
     let mut mouse_y: f64 = (screen_h / 2) as f64;
@@ -3022,14 +3026,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             toast_notifications.retain(|t| t.show_until != close.deadline);
             needs_redraw = true;
         }
-        if let Some(slide) = history_slide.take_if(|s| {
+        let interrupted = |id: pane::PaneId, coasting: bool| {
             !restore.master || mouse_pane != Some(current_active_pid)
                 || trial_until.is_some() || notification_panel_open
-                || tab_mgr.active_tab().panes.get(&s.pane).is_none_or(|p| {
+                || tab_mgr.active_tab().panes.get(&id).is_none_or(|p| {
                     p.terminal.scroll_offset == 0 || p.terminal.mouse_mode_enabled()
-                        || p.terminal.grid.is_alternate_screen() || p.terminal.is_synchronized_update()
+                        || p.terminal.grid.is_alternate_screen()
+                        || (p.terminal.is_synchronized_update() && !coasting)
                 })
-        }) {
+        };
+        glide.take_if(|g| interrupted(g.pane, true));
+        if let Some(slide) = history_slide.take_if(|s| interrupted(s.pane, glide.is_some())) {
             slide.finish(&mut tab_mgr);
             needs_redraw = true;
         }
@@ -4215,16 +4222,47 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             };
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                if let input::evdev::InputEvent::Mouse(input::MouseEvent::Hold(resting)) = event {
+                    // A touch stops the motion where it is. Lifting without
+                    // another scroll lets the clipped row settle.
+                    let now = Instant::now();
+                    if resting {
+                        // A hand resting on the pad does not cut a page step short.
+                        caught = glide.take_if(|g| g.left().is_none()).and_then(|g| g.caught(now)).or(caught);
+                    } else if glide.is_none() {
+                        glide = history_slide.as_ref()
+                            .and_then(|s| Glide::new(s.pane, s.stream, s.pointer, 0.0, s.clipped, now));
+                    }
+                    continue;
+                }
                 // Settle before hit testing, switching devices or handing input
                 // to an application. The finger stop carries no wheel motion.
-                if let Some(slide) = history_slide.take_if(|s| !matches!(&event,
-                    input::evdev::InputEvent::Mouse(input::MouseEvent::Scroll {
-                        finger: true, stream, x, y, axis, lines, ..
-                    }) if *stream == s.stream && (!tab_bar_visible || (*y as f32) < tab_bar_y)
-                        && (*axis != input::ScrollAxis::Vertical || *lines != 0.0)
-                        && (!multi_pane_mouse || pane_hit_rects.iter().any(|(id, r)|
-                            *id == s.pane && r.contains(*x as f32, *y as f32)))
-                )) {
+                let same_scroll = |pane: pane::PaneId, from: u64| matches!(&event,
+                    input::evdev::InputEvent::Mouse(input::MouseEvent::Scroll { stream, x, y, .. })
+                        if *stream == from && (!tab_bar_visible || (*y as f32) < tab_bar_y)
+                            && (!multi_pane_mouse || pane_hit_rects.iter().any(|(id, r)|
+                                *id == pane && r.contains(*x as f32, *y as f32))));
+                // Lifting the fingers can nudge the pointer, and keys held
+                // before the flick are released during it.
+                let keeps_going = |g: &Glide| match &event {
+                    input::evdev::InputEvent::Mouse(input::MouseEvent::Move { x, y }) =>
+                        g.left().is_some() || (x - g.pointer.0).hypot(y - g.pointer.1) <= 8.0,
+                    input::evdev::InputEvent::Key(raw) => !raw.is_press || input::is_modifier_keysym(raw.keysym)
+                        || (g.left().is_some() && (raw.matches_binding(&bindings.scroll_up)
+                            || raw.matches_binding(&bindings.scroll_down))),
+                    _ => same_scroll(g.pane, g.stream),
+                };
+                if let Some(g) = glide.take_if(|g| !keeps_going(g)) {
+                    caught = None;
+                    // Another key finishes a page step at once.
+                    let pane = tab_mgr.active_tab_mut().panes.get_mut(&g.pane);
+                    if let (Some(pane), Some(left), input::evdev::InputEvent::Key(_)) = (pane, g.left(), &event) {
+                        needs_redraw |= HistorySlide::scroll(&mut history_slide, &mut pane.terminal, g.pane, g.stream,
+                            g.pointer, left, cell_h as f64).0;
+                    }
+                    term = tab_mgr.active_terminal_mut();
+                }
+                if let Some(slide) = history_slide.take_if(|s| glide.is_none() && !same_scroll(s.pane, s.stream)) {
                     slide.finish(&mut tab_mgr);
                     term = tab_mgr.active_terminal_mut();
                     needs_redraw = true;
@@ -4538,16 +4576,30 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         continue;
                     }
-                    // Scroll up (configurable)
-                    if raw.matches_binding(&bindings.scroll_up) {
-                        needs_redraw |= term.scroll_back((term.grid.rows() / 2).max(1));
-                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
-                        continue;
-                    }
-                    // Scroll down (configurable)
-                    if raw.matches_binding(&bindings.scroll_down) {
-                        needs_redraw |= term.scroll_forward((term.grid.rows() / 2).max(1));
-                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
+                    // Scroll by half a page (configurable)
+                    let back = raw.matches_binding(&bindings.scroll_up);
+                    if back || raw.matches_binding(&bindings.scroll_down) {
+                        let rows = (term.grid.rows() / 2).max(1);
+                        if cfg.terminal.smooth_scroll && !term.grid.is_alternate_screen() && !term.mouse_mode_enabled()
+                            && term.search.is_none() && term.copy_mode.is_none() && term.selection.is_none()
+                            && !term.is_synchronized_update()
+                        {
+                            let now = Instant::now();
+                            let left = glide.take().and_then(|g| g.left()).unwrap_or(0.0);
+                            let rows = if back { -(rows as f64) } else { rows as f64 };
+                            let at = evdev_kb.logical_mouse();
+                            // Show the first part of the way in this frame.
+                            let interval = Duration::from_micros(1_000_000 / display_config.mode.vrefresh().max(1) as u64);
+                            let mut step = Glide::page(current_active_pid, at, rows, left, now.checked_sub(interval).unwrap_or(now));
+                            let (changed, stuck) = HistorySlide::scroll(&mut history_slide, term, step.pane, step.stream,
+                                at, step.advance(now), cell_h as f64);
+                            needs_redraw |= changed;
+                            glide = (!stuck).then_some(step);
+                            glide_next = now + interval * 3 / 4;
+                        } else {
+                            needs_redraw |= if back { term.scroll_back(rows) } else { term.scroll_forward(rows) };
+                            if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
+                        }
                         continue;
                     }
 
@@ -5340,6 +5392,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let last_row = term.grid.rows().saturating_sub(1);
                 match mouse {
                     input::MouseEvent::Cancel => pointer.cancel(term),
+                    // Handled before routing.
+                    input::MouseEvent::Hold(_) => {}
                     input::MouseEvent::ButtonPress { button, x, y, stream, time } => {
                         // Account for terminal margin when converting to cell coordinates
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
@@ -5520,7 +5574,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                         pointer.held.retain(|held| held != button);
                     }
-                    input::MouseEvent::Scroll { axis, finger, lines, notches, x, y, stream } => {
+                    input::MouseEvent::Scroll { axis, finger, lines, notches, release, x, y, stream } => {
                         let (mouse_offset_x, mouse_offset_y, target) = if multi_pane_mouse && !captured {
                             let Some((pid, rect)) = pane_at(*x, *y) else { continue };
                             term = &mut tab_mgr.active_tab_mut().panes.get_mut(pid).unwrap().terminal;
@@ -5535,23 +5589,36 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Keep scrolling local until the live screen is restored.
                         let use_mouse_wheel = term.mouse_mode_enabled() && term.scroll_offset == 0;
 
-                        if *finger && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
+                        // Some wheels report parts of a notch. Follow them by pixels too.
+                        let smooth = *finger || notches.fract() != 0.0
+                            || history_slide.as_ref().is_some_and(|s| s.stream == *stream);
+                        if smooth && *axis == input::ScrollAxis::Vertical && !use_mouse_wheel
                             && !term.grid.is_alternate_screen() && term.search.is_none()
                             && term.copy_mode.is_none() && term.selection.is_none()
-                            && pointer.drag.is_none() && !term.is_synchronized_update()
+                            && pointer.drag.is_none() && (*lines == 0.0 || !term.is_synchronized_update())
                         {
-                            let clipped = history_slide.as_ref().map_or(0.0, |s| s.clipped);
-                            let (top, next) = HistorySlide::position(term.scroll_offset, clipped,
-                                *lines, term.grid.scrollback_len());
-                            if top != term.scroll_offset || (clipped * cell_h as f64).round()
-                                != (next * cell_h as f64).round()
-                            {
-                                term.move_view(top);
-                                needs_redraw = true;
+                            let now = Instant::now();
+                            if *lines == 0.0 {
+                                if *finger {
+                                    let clipped = history_slide.as_ref().map_or(0.0, |s| s.clipped);
+                                    let (speed, rest) = release.filter(|_| cfg.mouse.kinetic_scroll).unwrap_or_default();
+                                    // The fingers last moved one report ago. Cover that time too, so
+                                    // that no frame stands still, but do not jump after a longer rest.
+                                    let rest = rest.min(Duration::from_millis(16));
+                                    glide = Glide::new(target, *stream, (*x, *y), input::glide::boost(speed, caught.take(), now),
+                                        clipped, now.checked_sub(rest).unwrap_or(now));
+                                    glide_next = now;
+                                }
+                                term = tab_mgr.active_terminal_mut();
+                                continue;
                             }
-                            history_slide = (next > 0.0).then_some(HistorySlide {
-                                pane: target, stream: *stream, clipped: next,
-                            });
+                            caught = glide.take().and_then(|g| g.caught(now)).or(caught);
+                            needs_redraw |= HistorySlide::scroll(&mut history_slide, term, target, *stream,
+                                (*x, *y), *lines, cell_h as f64).0;
+                            if let Some(slide) = history_slide.as_ref().filter(|_| !*finger) {
+                                glide_next = now + Duration::from_millis(300);
+                                glide = Some(Glide::align(target, *stream, (*x, *y), *lines, slide.clipped, glide_next));
+                            }
                             term = tab_mgr.active_terminal_mut();
                             continue;
                         }
@@ -5687,6 +5754,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             true
         });
+        // Move with the frames. A display without a real refresh would
+        // otherwise draw far more of them than anyone can see.
+        let can_draw = scanout.deadline().is_none() && present_retry.is_none();
+        if let Some(motion) = glide.as_mut().filter(|_| can_draw && Instant::now() >= glide_next) {
+            let now = Instant::now();
+            glide_next = now + Duration::from_micros(750_000 / display_config.mode.vrefresh().max(1) as u64);
+            let pane = tab_mgr.active_tab_mut().panes.get_mut(&motion.pane);
+            if let Some(term) = pane.map(|p| &mut p.terminal).filter(|t| !t.is_synchronized_update()) {
+                let (changed, stuck) = HistorySlide::scroll(&mut history_slide, term, motion.pane, motion.stream,
+                    motion.pointer, motion.advance(now), cell_h as f64);
+                needs_redraw |= changed;
+                if stuck || motion.finished(now) { glide = None; }
+            }
+        }
         if !cfg.terminal.ime {
             ime_buses.clear();
         } else if is_root && !ime_buses.is_empty() && Instant::now() >= next_ime_cleanup {
@@ -6054,6 +6135,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                          evdev_keyboard.as_ref().and_then(|kb| kb.display_keys.deadline()),
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, virtual_repaint,
                          pointer_deadline, pointer.drag.as_ref().and_then(|d| d.deadline()),
+                         glide.as_ref().filter(|_| scanout.deadline().is_none() && present_retry.is_none()).map(|_| glide_next),
                          scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);

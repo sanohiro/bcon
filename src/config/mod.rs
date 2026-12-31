@@ -175,6 +175,8 @@ pub struct ColorsConfig {
 pub struct TerminalConfig {
     /// Scrollback line count
     pub scrollback_lines: usize,
+    /// Show the way between half-page scroll steps (default: true)
+    pub smooth_scroll: bool,
     /// Open new rootless panes in the foreground login shell's directory.
     pub inherit_cwd: bool,
     /// Return to live output on keyboard, IME and paste input.
@@ -239,6 +241,8 @@ pub struct MouseConfig {
     pub natural_scroll: bool,
     /// Reverse the wheel of mice and other pointing devices (default: false)
     pub wheel_natural_scroll: bool,
+    /// Keep scrolling history after a flick on a touchpad (default: true)
+    pub kinetic_scroll: bool,
     /// Disable touchpad while typing (default: true)
     pub disable_while_typing: bool,
     pub hide_when_typing: bool,
@@ -256,6 +260,7 @@ impl Default for MouseConfig {
             tap_to_click: true,
             natural_scroll: false,
             wheel_natural_scroll: false,
+            kinetic_scroll: true,
             disable_while_typing: true,
             hide_when_typing: false,
             hide_after_ms: 0,
@@ -720,6 +725,7 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             scrollback_lines: 10000,
+            smooth_scroll: true,
             inherit_cwd: false,
             scroll_on_input: true,
             confirm_multiline_paste: false,
@@ -1528,6 +1534,7 @@ impl Config {
 # =============================================================================
 {terminal_section}
 # scrollback_lines = 10000
+# smooth_scroll = true      # Animate half-page scrolling through history
 # inherit_cwd = false
 # confirm_close_tab = false
 
@@ -1550,6 +1557,7 @@ impl Config {
 # tap_to_click = true        # Enable tap-to-click on touchpads
 # natural_scroll = false     # Reverse two-finger scrolling on touchpads
 # wheel_natural_scroll = false # Reverse the mouse wheel
+# kinetic_scroll = true      # Coast through history after a touchpad flick
 # disable_while_typing = true # Disable touchpad while typing
 # hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
 

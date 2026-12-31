@@ -28,6 +28,7 @@ impl MouseModifiers {
 pub struct HistorySlide {
     pub pane: PaneId,
     pub stream: u64,
+    pub pointer: (f64, f64),
     pub clipped: f64,
 }
 
@@ -42,6 +43,21 @@ impl HistorySlide {
         };
         let top = position.ceil();
         (top as usize, top - position)
+    }
+
+    /// Scroll by a fraction of rows. Returns whether the picture changes,
+    /// and whether the view was already as far as it goes.
+    pub fn scroll(
+        slide: &mut Option<Self>, term: &mut Terminal,
+        pane: PaneId, stream: u64, pointer: (f64, f64), lines: f64, cell_h: f64,
+    ) -> (bool, bool) {
+        let clipped = slide.as_ref().map_or(0.0, |s| s.clipped);
+        let old = (term.scroll_offset, clipped);
+        let (top, next) = Self::position(old.0, clipped, lines, term.grid.scrollback_len());
+        let changed = top != old.0 || (clipped * cell_h).round() != (next * cell_h).round();
+        if changed { term.move_view(top); }
+        *slide = (next > 0.0).then_some(Self { pane, stream, pointer, clipped: next });
+        (changed, lines != 0.0 && (top, next) == old)
     }
 
     pub fn finish(self, tabs: &mut crate::pane::tab::TabManager) {
