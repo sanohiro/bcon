@@ -7,7 +7,7 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 
 - Done: candidates 1 to 3 and 6 to 11, the `natural_scroll` fix, a console
   switching race and jerky scrolling during synchronized updates. Pixel
-  scrolling through history now copies the previous frame. 854 unit and two
+  scrolling through history now copies the previous frame. 855 unit and two
   CLI tests pass on ARM64 as root and as a user.
 - Candidate 2 draws continuous frames shortly before the refresh. Typing
   beside steady output on 60 Hz vkms went from 25.6 to 13.9 ms (median). On a
@@ -35,10 +35,16 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   libdeflate, all in `src/utils/decode.rs`. Everything else
   and all errors use the previous decoders. Zstandard pixels (`o=s`, `o=p`)
   from the unreleased kitty protocol 1.0.0 are new. On Parallels a zlib web
-  page of 1920x1080 is ready in 13 instead of 28 ms. Receiving the data over
-  the PTY now takes most of the time for photos. See
+  page of 1920x1080 is ready in 13 instead of 28 ms. See
   [the results](research/images-2x.ja.md). The ignored test
   `png_files_match_the_general_decoder` compares a directory such as PngSuite.
+- Bulk PTY output moves to the normal-priority reader thread after 64 KiB of
+  reads of 2 KiB or more (`relay_output`, `refilled` in
+  `src/terminal/pty.rs`). It yields for up to 100 µs between reads instead of
+  sleeping. On Parallels an 11 MB RGBA photo went from about 110 to 40 ms and
+  a text flood from about 80 to 300 MB/s on a quiet host. Reply times under a
+  flood stayed similar. Not measured on physical hardware. See
+  [the results](research/pty-2x.ja.md).
 - Kitty protocol 1.0.0 also adds verified files (`t=F`, `t=T`, `t=S`), a
   placement key (`k`), reading images back (`a=r`) and rules for resizing.
   bcon has none of them. Wait for a kitty release before deciding.

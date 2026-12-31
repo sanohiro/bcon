@@ -258,9 +258,26 @@ fn login_environment(mut cmd: Command) -> Command {
     cmd
 }
 
+/// The kernel hands over at most 4 KiB at a time. A read of at least this
+/// size means that the program waits for the terminal.
+const BULK_READ: usize = 2048;
+
+/// Wait up to 100 µs for the program to refill the PTY. Three threads take
+/// turns for every 4 KiB, and waking a sleeping CPU for each turn takes far
+/// longer than copying the data. Yielding keeps this one awake while the
+/// other threads can use it. FIONREAD does not sleep, unlike read and poll.
+fn refilled(fd: RawFd) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_micros(100) {
+        if fd_has_unread_bytes(fd) { return true; }
+        std::thread::yield_now();
+    }
+    false
+}
+
 /// The socket bounds the backlog and applies backpressure only to this
 /// reader. Closing the receiving end interrupts both poll and write_all.
-fn relay_scroll(master: OwnedFd, mut tx: std::os::unix::net::UnixStream) {
+fn relay_output(master: OwnedFd, mut tx: std::os::unix::net::UnixStream) {
     use std::io::{Read, Write};
     let mut fds = [
         libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -274,7 +291,10 @@ fn relay_scroll(master: OwnedFd, mut tx: std::os::unix::net::UnixStream) {
             match master.read(&mut buf[n..]) {
                 Ok(0) if n == 0 => return,
                 Ok(0) => break,
-                Ok(size) => n += size,
+                Ok(size) => {
+                    n += size;
+                    if size >= BULK_READ && n < buf.len() && !refilled(master.as_raw_fd()) { break; }
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if n == 0 && err.kind() != io::ErrorKind::WouldBlock => return,
                 Err(_) => break,
@@ -304,6 +324,8 @@ pub struct Pty {
     master: ManuallyDrop<OwnedFd>,
     relay: Option<std::os::unix::net::UnixStream>,
     short_reads: u8,
+    /// Bytes from consecutive large reads.
+    bulk: usize,
     reader: Option<std::thread::JoinHandle<()>>,
     listener: Option<std::os::unix::net::UnixListener>,
     shared: Option<session::Pane>,
@@ -486,6 +508,7 @@ impl Pty {
             master: ManuallyDrop::new(master),
             relay: None,
             short_reads: 0,
+            bulk: 0,
             reader: None,
             child_pid,
             state: std::cell::Cell::new(ChildState::Running),
@@ -518,16 +541,23 @@ impl Pty {
     }
 
     /// Keep draining a burst of small writes while the main thread draws.
-    /// Large transfers and interactive output normally stay on the direct path.
+    /// Interactive output stays on the direct path.
     pub fn start_scroll_reader(&mut self) {
-        if self.relay.is_some() || self.short_reads < 4 { return; }
+        if self.short_reads >= 4 { self.start_relay(); }
+    }
+
+    /// Read on a thread with normal priority. Yielding on the main thread
+    /// would not let the program run if bcon has real-time priority.
+    fn start_relay(&mut self) {
+        if self.relay.is_some() { return; }
         self.short_reads = 0;
+        self.bulk = 0;
         let start = || -> io::Result<_> {
             let master = self.master.try_clone()?;
             let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
             rx.set_nonblocking(true)?;
-            let reader = std::thread::Builder::new().name("pty-scroll".into())
-                .spawn(move || relay_scroll(master, tx))?;
+            let reader = std::thread::Builder::new().name("pty-read".into())
+                .spawn(move || relay_output(master, tx))?;
             Ok((rx, reader))
         };
         match start() {
@@ -547,10 +577,12 @@ impl Pty {
             match nix::unistd::read(self.output_fd(), buf) {
                 Ok(0) if self.relay.is_some() => self.relay = None,
                 Ok(n) => {
-                    if self.relay.is_none() {
-                        self.short_reads = if n < 2048 && n < buf.len() {
+                    if self.relay.is_none() && n > 0 {
+                        self.short_reads = if n < BULK_READ && n < buf.len() {
                             self.short_reads.saturating_add(1)
                         } else { 0 };
+                        self.bulk = if n < BULK_READ { 0 } else { self.bulk + n };
+                        if self.bulk >= 64 * 1024 { self.start_relay(); }
                     }
                     return Ok(n);
                 }
@@ -1104,7 +1136,7 @@ pub fn finish_reaping() {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.send_sighup();
-        // Wake the scroll reader before releasing our copy of the master.
+        // Wake the reader thread before releasing our copy of the master.
         if let Some(relay) = self.relay.take() {
             let _ = relay.shutdown(std::net::Shutdown::Both);
         }
@@ -1350,6 +1382,34 @@ mod tests {
         assert!(out[..131072].iter().all(|&b| b == 0));
         assert_eq!(&out[131072..], b"tail");
         assert_eq!(pty.output_fd(), pty.master_fd());
+        Ok(())
+    }
+
+    #[test]
+    fn requires_pty_bulk_output_uses_the_reader_thread_and_stays_complete() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("sh");
+        // A pause in the middle ends the first use of the thread.
+        cmd.args(["-c", "stty raw; echo r; seq 1 300000; sleep 0.2; printf half; seq 1 300000; printf end"]);
+        unsafe { cmd.pre_exec(prepare_child_tty); }
+        let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (mut out, mut buf, mut switches, mut relayed) = (Vec::new(), [0; 65536], 0, false);
+        while pty.is_alive() || pty.unread_output() {
+            assert!(std::time::Instant::now() < deadline);
+            let n = pty.read(&mut buf)?;
+            if n == 0 { std::thread::sleep(std::time::Duration::from_micros(200)); }
+            out.extend_from_slice(&buf[..n]);
+            if std::mem::replace(&mut relayed, pty.relay.is_some()) != relayed { switches += 1; }
+        }
+        let numbers: String = (1..=300000).map(|i| format!("{i}\n")).collect();
+        let text = String::from_utf8(out)?;
+        // The echo runs before or after the mode change reaches the terminal.
+        let text = text.trim_start_matches(['r', '\r', '\n']);
+        assert!(text == format!("{numbers}half{numbers}end"), "{} bytes", text.len());
+        assert!(switches >= 3, "{switches}");
         Ok(())
     }
 
