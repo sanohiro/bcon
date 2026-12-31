@@ -23,6 +23,9 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   the current swipe values and adjust them if people complain. The thresholds
   are in `Gesture::finish` in `src/input/evdev.rs`.
 
+Next candidates outside speed are in the [feature survey](research/features-2x.ja.md).
+Input device settings come first. The user has not picked one yet.
+
 Repeated the eight x86-64 KVM cases on `7917356` after the swipe, pixel
 scrolling and frame timing changes. All passed, as on `0eae2ec`. Inspected
 the PNGs and confirmed all five VT releases. See the [input results](research/input-2x.ja.md#x86-64-kvm-での入力とコンソールの確認).
