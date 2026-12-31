@@ -10,19 +10,20 @@ No pending edits or running benchmarks. Older entries below are historical.
   one candidate, implement and benchmark against its parent, check correctness,
   keep the change if worthwhile or record the rejection, review and commit,
   then repeat until the user stops or no meaningful gains remain.
-- The [latest round](research/repaint-2x.ja.md) starts at `ee5bbc4` and ends at
-  the accented Latin span change: symbols, accented text, Hangul, short CSI,
-  compound SGR and repaints in place. Rejected: keeping overwritten rows compact and copying
-  prebuilt cells when expanding rows.
-- Next leads: OSC 8 lines remain slower than other colored text. Atlas growth
-  needs a physical GPU.
-- Linux ARM64 debug passed 819 unit and two CLI tests in Docker. Screenshots on
+- The [latest round](research/frame-2x.ja.md) starts at `38fe341`: OSC 8, frame
+  preparation, unchanged row skipping and one pass over ESC. The
+  [previous round](research/repaint-2x.ja.md) covers symbols, short CSI, SGR
+  and repaints, with two rejected trials.
+- Next leads: atlas growth and upload waits need a physical GPU. Startup is
+  already covered in [performance](docs/performance.md).
+- Linux ARM64 debug passed 820 unit and two CLI tests in Docker. Screenshots on
   Parallels matched the start. Not run: key latency, physical GPUs, x86_64 and
-  the KVM suite. AVX2 wide text from `ee5bbc4` shows no clear ARM regression.
+  the KVM suite.
 - In the Parallels guest `local_transfers_honor_policy_changes_and_only_clean_up_valid_images`
   also fails at the start of the round. It passes in Docker.
 - Local scripts in `work/round6`: `build [-q] NAME [REV]`, `test NAME`,
-  `pair A B "FILTERS" ROUNDS` and `screen.py LABEL=NAME`. The quick profile
+  `pair A B "FILTERS" ROUNDS`, `screen.py LABEL=NAME`, `debugtest`, `fullbin NAME`
+  and `costpair A B "scroll type log ink"` for CPU per frame on tty8. The quick profile
   hid an 18% emoji regression, so confirm results with the full profile.
   Do not run tests during a measurement. Parallels is allowed. The guest is
   back on tty2. Keep its installed bcon intact.
