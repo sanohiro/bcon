@@ -5,12 +5,14 @@
 Decided by the user on December 31. Claude Code on the Mac is working on it.
 The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 
-- Done: candidates 1, 3 and 6 to 11, the `natural_scroll` fix, a console
-  switching race and jerky scrolling during synchronized updates. 839 unit and two CLI tests pass on ARM64 as root and as a user.
-- In progress: candidate 2, delaying continuous frames until shortly before
-  the refresh. A prototype on 60 Hz vkms cut typing beside steady output from
-  25.1 to 16.5 ms (median). Then GPU priority and typing Japanese under load.
-- Candidates 4 and 5 (immediate flips and VRR) need a physical display.
+- Done: candidates 1 to 3 and 6 to 11, the `natural_scroll` fix, a console
+  switching race and jerky scrolling during synchronized updates. 847 unit and two CLI tests pass on ARM64 as root and as a user.
+- Candidate 2 draws continuous frames shortly before the refresh. Typing
+  beside steady output on 60 Hz vkms went from 25.6 to 13.9 ms (median). On a
+  physical GPU, check that `yes | head -n 1000000` in one pane and typing in
+  another stay smooth and that `BCON_LATENCY=1` shows a shorter flip time.
+- Next: GPU priority. Candidates 4 and 5 (immediate flips and VRR) need a
+  physical display.
 - The user makes the final call on coasting strength, the 150 ms half-page
   step and tab swipes with a physical touchpad.
 

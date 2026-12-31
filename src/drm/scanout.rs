@@ -131,6 +131,7 @@ pub struct Scanout {
     flip_timeouts: u32,
     bochs_retried: bool,
     repaint: bool,
+    flipped_at: Option<Instant>,
 }
 
 impl Scanout {
@@ -154,6 +155,7 @@ impl Scanout {
             flip_timeouts: 0,
             bochs_retried: false,
             repaint: false,
+            flipped_at: None,
         }
     }
 
@@ -338,6 +340,11 @@ impl Scanout {
             self.spare = None;
             self.spare_since = None;
         }
+    }
+
+    /// When the last completed page flip reached the screen.
+    pub fn take_flip(&mut self) -> Option<Instant> {
+        self.flipped_at.take()
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -592,6 +599,17 @@ impl Scanout {
                     _ => None,
                 }) {
                     crate::latency::drm_flip(flip.frame, flip.duration);
+                    // The kernel stamps the refresh itself, on the clock Instant
+                    // uses. The event can arrive slightly before that time.
+                    let now = (Instant::now(), crate::latency::monotonic_usec());
+                    self.flipped_at = now.1.and_then(|usec| {
+                        let usec = Duration::from_micros(usec);
+                        let limit = Duration::from_millis(100);
+                        match flip.duration.checked_sub(usec) {
+                            Some(ahead) => Some(now.0 + ahead.min(limit)),
+                            None => now.0.checked_sub((usec - flip.duration).min(limit)),
+                        }
+                    });
                     self.retire();
                     // Only consecutive timeouts give flips up for good.
                     self.flip_timeouts = 0;

@@ -105,6 +105,10 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
     }
 }
 
+fn refresh_period(display: &drm::DisplayConfig) -> Duration {
+    Duration::from_micros(1_000_000 / display.mode.vrefresh().max(1) as u64)
+}
+
 fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
     wait_unless_live(fds, deadline, |_| false);
 }
@@ -126,9 +130,17 @@ fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl 
         if remaining.is_zero() {
             return;
         }
-        let timeout_ms = remaining.as_micros().div_ceil(1000) as i32;
         // The owners of all descriptors live on this thread throughout the wait.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+        #[cfg(target_os = "linux")]
+        let ready = unsafe {
+            let timeout = libc::timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            libc::ppoll(fds.as_mut_ptr(), fds.len() as _, &timeout, std::ptr::null())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, remaining.as_micros().div_ceil(1000) as i32) };
         if ready <= 0
             || fds.iter().any(|p| {
                 if p.revents & libc::POLLRDHUP != 0 { return true; }
@@ -2968,6 +2980,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         Ok(!seat.is_active())
     };
 
+    let mut pacing = drm::pacing::Pacing::default();
     // The helpers of the startup above keep normal priority.
     utils::priority::raise_thread("main");
     'main_loop: loop {
@@ -4587,7 +4600,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let rows = if back { -(rows as f64) } else { rows as f64 };
                             let at = evdev_kb.logical_mouse();
                             // Show the first part of the way in this frame.
-                            let interval = Duration::from_micros(1_000_000 / display_config.mode.vrefresh().max(1) as u64);
+                            let interval = refresh_period(&display_config);
                             let mut step = Glide::page(current_active_pid, at, rows, left, now.checked_sub(interval).unwrap_or(now));
                             let (changed, stuck) = HistorySlide::scroll(&mut history_slide, term, step.pane, step.stream,
                                 at, step.advance(now), cell_h as f64);
@@ -5757,7 +5770,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let can_draw = scanout.deadline().is_none() && present_retry.is_none();
         if let Some(motion) = glide.as_mut().filter(|_| can_draw && Instant::now() >= glide_next) {
             let now = Instant::now();
-            glide_next = now + Duration::from_micros(750_000 / display_config.mode.vrefresh().max(1) as u64);
+            glide_next = now + refresh_period(&display_config) * 3 / 4;
             let pane = tab_mgr.active_tab_mut().panes.get_mut(&motion.pane);
             if let Some(term) = pane.map(|p| &mut p.terminal).filter(|t| !t.is_synchronized_update()) {
                 let (changed, stuck) = HistorySlide::scroll(&mut history_slide, term, motion.pane, motion.stream,
@@ -5990,6 +6003,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 startup.finish();
                 latency::flip_done();
+                if let Some(at) = scanout.take_flip() { pacing.flipped(at, refresh_period(&display_config)); }
             }
         }
         let awaiting_echo = echo_wait_until.is_some();
@@ -6066,8 +6080,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         if display_request.is_some() && scanout.deadline().is_none() { continue 'main_loop; }
+        let now = Instant::now();
+        let mut pace = None;
+        if needs_redraw && scanout.deadline().is_none() && present_retry.is_none() && glide.is_none()
+            && tab_mgr.active_tab().panes.values()
+                .all(|p| p.terminal.scroll_offset == 0 && p.terminal.grid.image_placements.is_empty())
+        {
+            pace = pacing.start(now, refresh_period(&display_config));
+            // Joining more output must not cost the refresh.
+            if let Some(at) = pace { scroll_poll = scroll_poll.map(|poll| poll.min(at)).filter(|_| now < at); }
+            pace = pace.filter(|at| now < *at);
+        }
         if display_paused || !needs_redraw || present_retry.is_some() || scanout.deadline().is_some()
-            || paste_poll.is_some() || scroll_poll.is_some()
+            || paste_poll.is_some() || scroll_poll.is_some() || pace.is_some()
         {
             if drm::shutdown_requested() {
                 info!("Shutdown signal received, exiting...");
@@ -6134,6 +6159,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                          trial_until, output_retry, probe_retry, scanout.deadline(), present_retry, virtual_repaint,
                          pointer_deadline, pointer.drag.as_ref().and_then(|d| d.deadline()),
                          glide.as_ref().filter(|_| scanout.deadline().is_none() && present_retry.is_none()).map(|_| glide_next),
+                         pace,
                          scroll_poll, paste_poll, bell_flash_until, echo_wait_until, evdev_keyboard.as_ref().and_then(|kb| kb.next_repeat()),
                          toast_notifications.iter().map(|t| t.show_until).min()].into_iter().flatten() {
                 deadline = deadline.min(when);
@@ -6169,6 +6195,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         needs_redraw = false;
         startup.mark("frame_start");
         latency::frame_start();
+        pacing.started(Instant::now(), refresh_period(&display_config));
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
             for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
@@ -9246,6 +9273,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                     if std::mem::take(&mut reclaim_compiler_heap) { trim_heap(); }
                     latency::presented(scanout.deadline().is_none());
+                    pacing.submitted(Instant::now(), refresh_period(&display_config));
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
                     }

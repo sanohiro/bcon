@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A short, quick three-finger flick switches tabs. Flicking back before lifting cancels the switch.
 - Double and triple clicks allow 400 ms between presses, up from 300 ms, and small movements across cell borders.
 - Text being composed and its candidates appear in the same frame.
+- While output keeps the screen changing, frames are drawn shortly before the refresh and include newer input.
 
 ### Fixed
 
