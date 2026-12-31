@@ -3,13 +3,33 @@
 ## Active task: input speed and feel
 
 Decided by the user on December 31. Claude Code on the Mac is working on it.
+The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 
-1. Recheck on ARM64 the commits listed under the x86-64 results below.
-2. Implement and measure candidates 1 to 11 and the `natural_scroll` fix from
-   the [input survey](research/input-2x.ja.md#進める順番), in the order listed
-   there. Drop anything that slows typing or feels worse.
-3. Tune scrolling and gestures from the cited studies and synthetic touchpad
-   runs first. The user makes the final call on a physical touchpad.
+- Done: candidates 1, 3 and 6 to 11, the `natural_scroll` fix, a console
+  switching race and jerky scrolling during synchronized updates. 839 unit and two CLI tests pass on ARM64 as root and as a user.
+- In progress: candidate 2, delaying continuous frames until shortly before
+  the refresh. A prototype on 60 Hz vkms cut typing beside steady output from
+  25.1 to 16.5 ms (median). Then GPU priority and typing Japanese under load.
+- Candidates 4 and 5 (immediate flips and VRR) need a physical display.
+- The user makes the final call on coasting strength, the 150 ms half-page
+  step and tab swipes with a physical touchpad.
+
+Please run on x86-64 KVM: `tests/automation/qemu/test --only wheel touchpad mouse
+history vt` and the `console-recovery` cases `pointer`, `tabs` and `routing`.
+`pointer` gained a check that leaves the VT while bcon is still resuming.
+It should fail before `VT_ACKACQ` was dropped. None of the KVM cases have run
+with the new scrolling, clicks and swipes.
+
+ARM64 rechecks of the commits listed below, on the M1:
+
+- `edc380e` holds up. Scrolling one row at a time is faster for blank (25%),
+  Japanese (14%), colored (12%), emoji (9%) and ASCII (5%) rows. Links and
+  icons moved both ways between two builds. Plain Japanese bulk output was
+  about 4% slower in all three comparisons, at about 1 GB/s.
+- `atlas_growth_preserves_pixels_and_framebuffers` passes on llvmpipe and
+  Parallels virgl. `bench_gpu_text` completes on llvmpipe with `b450373`.
+  Timings of `176e6cd`, `2e180c6` and `c3549cd` were not compared with their
+  parents. The one attempt overlapped with a build.
 
 ## x86-64 and GPU measurements, December 31
 
@@ -19,14 +39,8 @@ pixel checks, remaining slow cases and rejected experiments. The host was
 Ryzen 9 5950X on WSL2. D3D12 and virgl over D3D12 on the RTX 4070 Ti say
 nothing conclusive about native Intel, AMD or NVIDIA scanout.
 
-- On ARM64 hardware, please recheck `edc380e` against its parent for history
-  and scrolling, preserving the [M1 gains](research/replay-2x.ja.md).
-  Repeat on another test build if a single case moves.
-- Recheck `176e6cd` (narrow band), `2e180c6` (atlas growth) and `c3549cd`
-  (LCD staging) with ARM64 llvmpipe. Run the ignored release tests
-  `atlas_growth_preserves_pixels_and_framebuffers` and `bench_gpu_text`
-  including the test fix `b450373`. Check the fallback on Parallels virgl.
-  No ARM64 hardware or native GPU console was available here.
+- The ARM64 rechecks requested here are done, see above. No native GPU
+  console was available here.
 - User and root passed 828 unit and two CLI tests each. KVM passed 62 cases
   and both issue58 modes after the link test fix `1b274d9`. PNGs inspected.
   The virgl app and output groups passed. Stock mpv shm30 failed on both
