@@ -710,7 +710,9 @@ struct Row {
     cells: std::cell::OnceCell<Vec<Cell>>,
 }
 
-type Links = Vec<(u16, u16, Arc<Hyperlink>)>;
+// The common single-link row needs only the outer Box. Keep rows
+// without links pointer-sized here, and spill longer lists as needed.
+type Links = smallvec::SmallVec<[(u16, u16, Arc<Hyperlink>); 1]>;
 
 #[derive(Clone)]
 enum Span {

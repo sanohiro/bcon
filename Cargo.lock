@@ -233,6 +233,7 @@ dependencies = [
  "serde",
  "sigilbuzz",
  "sigilbuzz-render",
+ "smallvec",
  "smol_str",
  "tempfile",
  "thiserror",

@@ -41,6 +41,7 @@ unicode-width = "0.2.3"
 unicode-segmentation = "1.10"
 unicode-normalization = "0.1"
 vte = "0.13"  # VT parser reference/fallback
+smallvec = "1.15"
 smol_str = "0.2"  # Inline small strings (no heap alloc for short strings)
 
 # Image handling
