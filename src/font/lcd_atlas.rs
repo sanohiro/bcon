@@ -212,6 +212,11 @@ fn is_wide_cjk(ch: char) -> bool {
         && unicode_width::UnicodeWidthChar::width(ch) == Some(2)
 }
 
+/// Characters that tend to appear many at a time.
+fn is_batched(ch: char) -> bool {
+    matches!(ch, 'ぁ'..='ヺ' | '\u{3400}'..='\u{4dbf}' | '一'..='鿿' | '가'..='힣')
+}
+
 // Center the CJK fallback by its metrics, never by the ink bounds.
 // Keep a common origin for punctuation, kana and synthetic bold variants.
 fn place_cjk(mut glyph: FtGlyph, ch: char, cell: f32, em: u32) -> FtGlyph {
@@ -313,7 +318,7 @@ fn open_italic_counters(mask: &mut [u8], width: usize) {
 // A named ExtraBold or Black instance can itself be the regular face.
 // Open its Han counters once, just as wide_bold does for a real sibling.
 // Keep the two paths separate so their adjustments never stack.
-fn base_glyph(
+pub(super) fn base_glyph(
     font: &mut FtFont, ch: char, phase: SubpixelPhase, cell: Option<(f32, f32, f32)>,
 ) -> Option<FtGlyph> {
     let mut glyph = if phase == SubpixelPhase::Phase0 {
@@ -493,6 +498,8 @@ pub struct LcdGlyphAtlas {
 
     /// Enable subpixel phase rendering
     subpixel_positioning: bool,
+    missed: bool,
+    helpers: super::helpers::Helpers,
 }
 
 // Some faces reserve an unusually large descent, yet put even the
@@ -661,6 +668,8 @@ impl LcdGlyphAtlas {
             row_height,
             atlas_data,
             subpixel_positioning,
+            missed: false,
+            helpers: Default::default(),
             damage: Default::default(),
             texture_rows,
             texture_format: format,
@@ -765,6 +774,64 @@ impl LcdGlyphAtlas {
         Some(glyph)
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_same_glyphs(&self, other: &Self) {
+        // The order in the atlas may differ, but neither ink nor placement.
+        let glyph = |atlas: &Self, ch| {
+            let info = atlas.glyphs[ch];
+            let bytes = AtlasFormat::new(atlas.lcd_mode).channels;
+            let [x, y, w, h] = info.atlas.map(|v| usize::from(v) / 2);
+            let ink: Vec<u8> = (y..y + h).flat_map(|row| {
+                let start = (row * atlas.atlas_width as usize + x) * bytes;
+                atlas.atlas_data[start..start + w * bytes].iter().copied()
+            }).collect();
+            (format!("{:?}", GlyphInfo { atlas: [0; 4], ..info }), ink)
+        };
+        assert_eq!(self.glyphs.len(), other.glyphs.len());
+        for ch in self.glyphs.keys() { assert!(glyph(self, ch) == glyph(other, ch), "{ch}"); }
+    }
+
+    /// Whether a CJK glyph was prepared since the last call.
+    pub fn take_missed(&mut self) -> bool {
+        std::mem::take(&mut self.missed)
+    }
+
+    /// Prepare the CJK glyphs that a frame is about to need on several cores.
+    /// Whatever this skips is prepared when it is drawn.
+    pub fn prepare(&mut self, chars: impl Iterator<Item = char>) {
+        // About 1 ms of work. Fewer glyphs are not worth waking the helpers.
+        const WORTHWHILE: usize = 32;
+        let mut seen = std::collections::HashSet::new();
+        // Take the face of the first one. Usually it has all the others.
+        let mut from_main = None;
+        let chars: std::sync::Arc<[char]> = chars.filter(|&ch| {
+            is_batched(ch) && self.get_glyph(ch).is_none() && seen.insert(ch) && {
+                let main = self.font_main.has_glyph(ch);
+                *from_main.get_or_insert(main) == main
+                    && (main || !self.font_symbols.as_ref().is_some_and(|font| font.has_glyph(ch)))
+            }
+        }).collect();
+        if self.full || chars.is_empty() { return; }
+        let main = from_main == Some(true);
+        let cell = if main { self.main_cell() } else { Some((self.cell_width, self.ascent, self.cell_height)) };
+        let Some(font) = (if main { Some(&mut self.font_main) } else { self.font_cjk.as_mut() }) else { return };
+        let settings = super::helpers::Settings {
+            face: font.source.clone(), size: self.font_size, lcd_mode: self.lcd_mode,
+            lcd_filter: self.lcd_filter, lcd_weights: self.lcd_weights, hinting: self.hinting_mode,
+        };
+        // The next screen of text may bring many more.
+        if chars.len() < WORTHWHILE { return self.helpers.warm_up(settings); }
+        let glyphs = self.helpers.rasterize(settings, cell, chars.clone(), font);
+        for (&ch, glyph) in chars.iter().zip(glyphs) {
+            if self.full { return; }
+            let Some(mut glyph) = glyph else { continue };
+            if !main { glyph = place_cjk(glyph, ch, self.cell_width, self.font_size); }
+            if let Some(info) = self.pack_glyph(&glyph, format_args!("U+{:04X}", ch as u32)) {
+                self.cache_glyph(ch, info);
+            }
+        }
+    }
+
     pub(crate) fn add_fallback(&mut self, key: FallbackKey, font: FtFont) {
         const MAX_FALLBACK_FONTS: usize = 32;
         if self.font_fallbacks.len() >= MAX_FALLBACK_FONTS {
@@ -783,6 +850,7 @@ impl LcdGlyphAtlas {
 
         // Normal glyph (Phase0 or without phase)
         if self.get_glyph(ch).is_none() {
+            self.missed |= is_batched(ch);
             let mut nerd = NerdSymbol::Other;
             let ft_glyph = if super::braille::is_pattern(ch) {
                 super::braille::rasterize(

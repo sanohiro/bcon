@@ -2293,3 +2293,122 @@ fn bench_cjk_atlas_capacity() {
         }
     });
 }
+
+/// The first frame with new characters prepares all of them before it is drawn.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans Mono and Noto fonts"]
+fn bench_new_glyphs() {
+    use crate::font::{fontconfig::FontFinder, freetype::FaceSource, FtFont};
+    use crate::font::{emoji::EmojiAtlas, lcd_atlas::FontStyle};
+    use std::time::{Duration, Instant};
+    with_gl(|gl| {
+        let finder = FontFinder::new().unwrap();
+        for size in [16, 32] {
+            let mode = LcdMode::Grayscale;
+            let load = |name| FtFont::load(FaceSource::File(finder.find_font(name).unwrap()),
+                size, mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+            let mut atlas = LcdGlyphAtlas::new(gl, load("DejaVu Sans Mono"), size,
+                None, Some(load("Noto Sans CJK JP")), mode, LcdFilterMode::Default,
+                None, false, HintingMode::Light).unwrap();
+            let mut run = |name: &str, chars: &mut dyn Iterator<Item = char>| {
+                let mut times: Vec<_> = chars.map(|ch| {
+                    let start = Instant::now();
+                    atlas.ensure_glyph(ch);
+                    start.elapsed()
+                }).collect();
+                let start = Instant::now();
+                atlas.upload_if_dirty(gl);
+                unsafe { gl.finish(); }
+                let upload = start.elapsed();
+                let total: Duration = times.iter().sum();
+                let first = times[0];
+                times.sort_unstable();
+                eprintln!("{size}px {name}: {} glyphs {:.2} ms, first {:.3}, median {:.4}, worst {:.3}, upload {:.2}",
+                    times.len(), total.as_secs_f64() * 1e3, first.as_secs_f64() * 1e3,
+                    times[times.len() / 2].as_secs_f64() * 1e3, times[times.len() - 1].as_secs_f64() * 1e3,
+                    upload.as_secs_f64() * 1e3);
+            };
+            run("ASCII", &mut ('!'..='~'));
+            run("kana", &mut ('ぁ'..='ヺ'));
+            run("kanji", &mut ('一'..='鿿').step_by(20));
+            run("hangul", &mut ('가'..='힣').step_by(20));
+            for (name, range) in [("Arabic", 'ا'..='ي'), ("Devanagari", 'अ'..='ह'), ("Thai", 'ก'..='ฮ'),
+                ("Georgian", 'ა'..='ჰ'), ("Cuneiform", '\u{12000}'..='\u{12020}'), ("missing", '\u{e800}'..='\u{e820}')] {
+                run(name, &mut { range });
+            }
+            for (name, style) in [("bold", FontStyle::Bold), ("italic", FontStyle::Italic), ("bold italic", FontStyle::BoldItalic)] {
+                let start = Instant::now();
+                for ch in ('一'..='鿿').step_by(20) { atlas.ensure_glyph_styled(ch, style, 0.); }
+                eprintln!("{size}px {name} kanji: 1050 glyphs {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut emoji = EmojiAtlas::new(None);
+            let mut times: Vec<_> = ('\u{1f600}'..='\u{1f64f}').map(|ch| {
+                let start = Instant::now();
+                assert!(emoji.ensure_glyph(ch, size * 5 / 4).is_some());
+                start.elapsed().as_secs_f64() * 1e3
+            }).collect();
+            let (first, total) = (times[0], times.iter().sum::<f64>());
+            times.sort_unstable_by(f64::total_cmp);
+            let start = Instant::now();
+            emoji.upload_if_dirty(gl);
+            unsafe { gl.finish(); }
+            eprintln!("{size}px emoji: {} glyphs {total:.2} ms, first {first:.2}, median {:.3}, worst {:.2}, upload {:.2}",
+                times.len(), times[times.len() / 2], times[times.len() - 1], start.elapsed().as_secs_f64() * 1e3);
+            emoji.destroy(gl);
+            for count in [2, 4, 8, 20, 80] {
+                let mut emoji = EmojiAtlas::new(None);
+                let texts: Vec<_> = ('\u{1f5ff}'..).take(count + 1).map(String::from).collect();
+                emoji.ensure_grapheme(&texts[0], size * 5 / 4);
+                let start = Instant::now();
+                emoji.prepare(texts.iter().map(|s| &s[..]), size * 5 / 4);
+                eprintln!("{size}px emoji together: {count} in {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+                emoji.destroy(gl);
+            }
+            atlas.destroy(gl);
+        }
+    });
+}
+
+/// Glyphs prepared together must match those prepared one by one.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL, DejaVu Sans Mono and Noto fonts"]
+fn glyph_batches_match_single_glyphs() {
+    use crate::font::{emoji::EmojiAtlas, fontconfig::FontFinder, freetype::FaceSource, FtFont};
+    use std::time::Instant;
+    with_gl(|gl| {
+        let finder = FontFinder::new().unwrap();
+        for (size, mode, face) in [(16, LcdMode::Grayscale, "Noto Sans CJK JP"), (16, LcdMode::Grayscale, "main"), (12, LcdMode::Grayscale, "Noto Serif CJK JP"),
+            (32, LcdMode::Grayscale, "Noto Sans CJK JP"), (16, LcdMode::LcdHorizontal, "Noto Sans CJK JP")] {
+            let make = || {
+                let load = |name| FtFont::load(FaceSource::File(finder.find_font(name).unwrap()),
+                    size, mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+                let (main, cjk) = if face == "main" { ("Noto Sans Mono CJK JP", None) } else { ("DejaVu Sans Mono", Some(load(face))) };
+                LcdGlyphAtlas::new(gl, load(main), size, None, cjk, mode,
+                    LcdFilterMode::Default, None, false, HintingMode::Light).unwrap()
+            };
+            let (mut together, mut single) = (make(), make());
+            for (name, step, skip) in [("cold", 60, 0), ("warm", 60, 1), ("many", 20, 5), ("few", 400, 9)] {
+                let chars: Vec<_> = ('ぁ'..='ヺ').step_by(3).chain('一'..='鿿').chain('가'..='힣').skip(skip).step_by(step).collect();
+                let start = Instant::now();
+                together.prepare(chars.iter().copied());
+                let batch = start.elapsed();
+                for &ch in &chars { together.ensure_glyph(ch); }
+                let start = Instant::now();
+                for &ch in &chars { single.ensure_glyph(ch); }
+                eprintln!("{size}px {mode:?} {face} {name}: {} glyphs, together {:.2} ms, one by one {:.2} ms",
+                    chars.len(), batch.as_secs_f64() * 1e3, start.elapsed().as_secs_f64() * 1e3);
+                together.assert_same_glyphs(&single);
+            }
+            together.destroy(gl);
+            single.destroy(gl);
+        }
+        let texts: Vec<_> = ('\u{1f600}'..='\u{1f64f}').map(String::from)
+            .chain(["🇯🇵", "👩‍💻", "👍🏽"].map(String::from)).collect();
+        let (mut together, mut single) = (EmojiAtlas::new(None), EmojiAtlas::new(None));
+        together.prepare(texts.iter().map(|s| &s[..]), 20);
+        for atlas in [&mut together, &mut single] {
+            for text in &texts { assert!(atlas.ensure_grapheme(text, 20).is_some()); }
+        }
+        together.assert_same_glyphs(&single);
+    });
+}

@@ -6962,6 +6962,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Pass 2: Text rendering (FreeType LCD mode) ===
         let max_cols = grid.cols();
+        let (mut emoji_prepared, mut glyphs_prepared) = (false, false);
 
         for row in 0..view_rows {
             // Skip non-dirty rows when partial rendering is enabled
@@ -7566,6 +7567,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             );
                             emoji_drawn = true;
                         }
+                        if emoji_atlas.take_missed() && !std::mem::replace(&mut emoji_prepared, true) {
+                            let rows = (row..view_rows).filter(|&row| repaint_row(row))
+                                .filter_map(|row| grid.display_row(row, term.scroll_offset));
+                            emoji_atlas.prepare(rows.flat_map(|line| line.cells()).filter(|cell| uses_emoji_font(cell))
+                                .map(|cell| &cell.grapheme[..]), cell_h as u32);
+                        }
                     }
                     if !emoji_drawn { 'glyph: {
                         let baseline_y = (y + ascent).round();
@@ -7650,6 +7657,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     &glyph_atlas,
                                 );
                             }
+                        }
+
+                        if glyph_atlas.take_missed() && !std::mem::replace(&mut glyphs_prepared, true) {
+                            let rows = (row..view_rows).filter(|&row| repaint_row(row))
+                                .filter_map(|row| grid.display_row(row, term.scroll_offset));
+                            glyph_atlas.prepare(rows.flat_map(|line| line.cells())
+                                .filter(|cell| cell_font_style(cell.attrs) == font::lcd_atlas::FontStyle::Regular)
+                                .map(|cell| cell.ch()));
                         }
 
                         // LCD quads include their own background. Follow the

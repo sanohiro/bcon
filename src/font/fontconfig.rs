@@ -20,8 +20,31 @@ pub struct FontMatch {
 /// A font collection can contain several faces in a single file.
 #[derive(Clone)]
 pub struct FontData {
-    pub bytes: std::rc::Rc<Vec<u8>>,
+    pub bytes: FontBytes,
     pub index: u32,
+}
+
+/// Immutable font file contents, shared by all threads that use the font
+#[derive(Clone)]
+pub struct FontBytes(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl FontBytes {
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other)
+    }
+}
+
+impl std::ops::Deref for FontBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { (*self.0).as_ref() }
+}
+
+impl std::borrow::Borrow<[u8]> for FontBytes {
+    fn borrow(&self) -> &[u8] { self }
+}
+
+impl<T: AsRef<[u8]> + Send + Sync + 'static> From<T> for FontBytes {
+    fn from(bytes: T) -> Self { Self(std::sync::Arc::new(bytes)) }
 }
 
 impl FontMatch {

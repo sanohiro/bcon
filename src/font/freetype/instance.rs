@@ -1,6 +1,6 @@
 //! Use the named instance selected by Fontconfig for shaping and style checks.
 //! FreeType applies it to the outline but can keep the base face's style flags.
-use super::{Library, Rc, StyleFlag};
+use super::{FontBytes, Library, StyleFlag};
 use freetype::ffi;
 use rustybuzz::ttf_parser::Tag;
 
@@ -16,7 +16,7 @@ pub(super) struct Instance {
 }
 
 impl Instance {
-    pub(super) fn read(face: &mut freetype::Face<Rc<Vec<u8>>>, library: &Library) -> Option<Self> {
+    pub(super) fn read(face: &mut freetype::Face<FontBytes>, library: &Library) -> Option<Self> {
         // The low 16 bits encode the face within a collection.
         if face.raw().face_index <= 0xffff { return None; }
         // ttf-parser 0.20 rejects variation changes at 32 axes.

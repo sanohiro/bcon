@@ -601,7 +601,7 @@ fn ligature_boundaries_match_individual_glyph_pixels() {
     use super::freetype::{FaceSource, FtFont, HintingMode, LcdFilterMode, LcdMode};
     use crate::terminal::grid::Color;
 
-    let bytes = std::rc::Rc::new(crate::load_test_font().unwrap());
+    let bytes = crate::font::fontconfig::FontBytes::from(crate::load_test_font().unwrap());
     let font = FtFont::load(
         FaceSource::Memory(FontData { bytes: bytes.clone(), index: 0 }),
         20, LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light,
@@ -641,7 +641,7 @@ fn report_shaping_positions() {
     use super::fontconfig::FontData;
     use super::freetype::{FaceSource, FtFont, HintingMode, LcdFilterMode, LcdMode};
     let path = std::env::var("BCON_FONT").unwrap();
-    let bytes = std::rc::Rc::new(std::fs::read(&path).unwrap());
+    let bytes = crate::font::fontconfig::FontBytes::from(std::fs::read(&path).unwrap());
     let index = std::env::var("BCON_FONT_INDEX").map_or(0, |s| s.parse().unwrap());
     let data = FontData { bytes, index };
     let font = FtFont::load(

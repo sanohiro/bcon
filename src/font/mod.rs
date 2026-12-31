@@ -15,6 +15,7 @@ pub mod emoji;
 pub mod fontconfig;
 pub mod freetype;
 mod han;
+mod helpers;
 pub mod lcd_atlas;
 mod progress;
 pub mod shaper;
@@ -39,6 +40,24 @@ fn can_map(file: &std::fs::File, path: &std::path::Path) -> bool {
         && file.metadata().is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
         && std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .is_ok_and(|actual| actual.starts_with(PACKAGED))
+}
+
+/// Map a packaged font file, or read one that could change while in use.
+fn map_font(mut file: &std::fs::File, path: &std::path::Path) -> std::io::Result<memmap2::Mmap> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "expected a font file")); }
+    if can_map(file, path) {
+        // SAFETY: nobody can truncate or modify the mapped inode.
+        return unsafe { memmap2::Mmap::map(file) };
+    }
+
+    let len = usize::try_from(meta.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
+    let mut data = memmap2::MmapMut::map_anon(len)?;
+    file.read_exact(&mut data)?;
+    data.make_read_only()
 }
 
 // Glyph UVs refer to a square logical atlas. Back only occupied shelves

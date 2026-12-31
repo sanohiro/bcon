@@ -1,12 +1,11 @@
 //! Support thin horizontal strokes in small, high-contrast Han faces.
-use super::{unpack_bitmap, FtGlyph, LcdMode};
+use super::{unpack_bitmap, FontBytes, FtGlyph, LcdMode};
 use freetype::{face::LoadFlag, render_mode::RenderMode, Face};
-use std::rc::Rc;
 
 // A quarter of the way across 田, either axis crosses three straight
 // strokes. Measure the unhinted mask once per face and size, independent
 // of the phase of the first real glyph. Skip missing or unusual outlines.
-pub(super) fn measure(face: &Face<Rc<Vec<u8>>>) -> Option<u8> {
+pub(super) fn measure(face: &Face<FontBytes>) -> Option<u8> {
     let index = face.get_char_index('田' as usize).filter(|&id| id != 0)?;
     let flags = LoadFlag::NO_HINTING | LoadFlag::NO_BITMAP | LoadFlag::IGNORE_TRANSFORM;
     face.load_glyph(index, flags).ok()?;

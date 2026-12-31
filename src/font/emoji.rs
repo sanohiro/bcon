@@ -4,7 +4,7 @@
 //! - CBDT/CBLC: Bitmap format (Noto Color Emoji, etc.)
 //! - COLR/CPAL: Vector format (layer compositing)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 use std::rc::Rc;
@@ -639,23 +639,6 @@ impl EmSlot {
     }
 }
 
-fn font_data(mut file: &File, path: &Path) -> std::io::Result<Mmap> {
-    use std::io::{Error, ErrorKind, Read};
-
-    let meta = file.metadata()?;
-    if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "expected a font file")); }
-    if super::can_map(file, path) {
-        // SAFETY: nobody can truncate or modify the mapped inode.
-        return unsafe { Mmap::map(file) };
-    }
-
-    let len = usize::try_from(meta.len())
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
-    let mut data = memmap2::MmapMut::map_anon(len)?;
-    file.read_exact(&mut data)?;
-    data.make_read_only()
-}
-
 impl EmojiLoader {
     /// Load emoji from font file
     pub fn load<P: AsRef<Path>>(path: P, face_index: u32, target_size: u32) -> Option<Self> {
@@ -668,7 +651,7 @@ impl EmojiLoader {
                 return None;
             }
         };
-        let data = match font_data(&file, path.as_ref()) {
+        let data = match super::map_font(&file, path.as_ref()) {
             Ok(data) => data,
             Err(e) => {
                 warn!("EmojiLoader: failed to map file: {}", e);
@@ -1397,6 +1380,7 @@ pub struct EmojiAtlas {
     searched_system: bool,
     /// GPU re-upload flag
     dirty: bool,
+    missed: bool,
 }
 
 /// Lanczos3 source positions and weights for each output position.
@@ -1443,6 +1427,70 @@ fn resize_rgba(data: &[u8], from: [u32; 2], to: [u32; 2]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// An emoji fitted into its atlas slot, with premultiplied colors.
+struct ScaledEmoji {
+    /// Side of the square slot
+    side: u32,
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+/// High-quality pre-scaling with 2x supersampling.
+fn scale_emoji(glyph: EmojiGlyph, cell_height: u32) -> Option<ScaledEmoji> {
+    let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
+    if side == 0 || glyph.width == 0 || glyph.height == 0 { return None; }
+    let longest = glyph.width.max(glyph.height) as u64;
+    let fit = |n: u32| ((n as u64 * side as u64 + longest / 2) / longest).max(1) as u32;
+    let (width, height) = (fit(glyph.width), fit(glyph.height));
+    // Lanczos3 keeps the result sharp.
+    let mut data = if (glyph.width, glyph.height) == (width, height) {
+        glyph.data
+    } else {
+        resize_rgba(&glyph.data, [glyph.width, glyph.height], [width, height])?
+    };
+    // Filtering must weight color by alpha. Store linear premultiplied
+    // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
+    for pixel in data.chunks_exact_mut(4) {
+        let a = f32::from(pixel[3]) / 255.0;
+        if a == 0.0 {
+            pixel[..3].fill(0);
+        } else if a != 1.0 {
+            for channel in &mut pixel[..3] {
+                let straight = (f32::from(*channel) / 255.0 / a).min(1.0);
+                let linear = crate::srgb_to_linear(straight) * a;
+                *channel = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
+            }
+        }
+    }
+    Some(ScaledEmoji { side, width, height, data })
+}
+
+/// Decode and scale PNGs on several cores, in order.
+fn scale_pngs(pngs: &[&[u8]], cell_height: u32) -> Vec<Option<ScaledEmoji>> {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, OnceLock};
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+    let next = AtomicUsize::new(0);
+    let done: Vec<OnceLock<Option<ScaledEmoji>>> = pngs.iter().map(|_| OnceLock::new()).collect();
+    let work = || while let Some((png, slot)) = {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        pngs.get(i).zip(done.get(i))
+    } {
+        let glyph = EmojiLoader::decode_png_auto_size(png);
+        let _ = slot.set(glyph.and_then(|glyph| scale_emoji(glyph, cell_height)));
+    };
+    std::thread::scope(|scope| {
+        // Every thread should save more than the time to start it.
+        for _ in 1..cores.min(pngs.len() / 2) {
+            // This thread does all the work if no other can start.
+            let _ = std::thread::Builder::new().name("emoji".into()).spawn_scoped(scope, work);
+        }
+        work();
+    });
+    done.into_iter().map(|slot| slot.into_inner().flatten()).collect()
+}
+
 impl EmojiAtlas {
     /// Create a new emoji atlas
     pub fn new(emoji_font: Option<(&str, u32)>) -> Self {
@@ -1487,6 +1535,7 @@ impl EmojiAtlas {
             next_candidate: 0,
             searched_system: false,
             dirty: false,
+            missed: false,
         }
     }
 
@@ -1561,7 +1610,57 @@ impl EmojiAtlas {
         let (face, id) = key;
         let loader = self.loaders.get(face)?;
         let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height.checked_mul(EMOJI_RENDER_SCALE)?))?;
+        self.missed = true;
         self.store(key, glyph, cell_height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_same_glyphs(&self, other: &Self) {
+        assert_eq!(self.glyphs.len(), other.glyphs.len());
+        for (key, info) in &self.glyphs {
+            let other = &other.glyphs[key];
+            assert_eq!((info.uv_x, info.uv_y), (other.uv_x, other.uv_y));
+        }
+        assert!(self.data == other.data);
+    }
+
+    /// Whether an emoji was prepared since the last call.
+    pub fn take_missed(&mut self) -> bool {
+        std::mem::take(&mut self.missed)
+    }
+
+    /// Prepare the bitmaps that a frame is about to need. One takes about
+    /// 0.6 ms, so a screen with many new ones would miss several refreshes.
+    /// Whatever this skips is prepared when it is drawn.
+    pub fn prepare<'a>(&mut self, texts: impl Iterator<Item = &'a str>, cell_height: u32) {
+        if self.full || cell_height.saturating_mul(EMOJI_RENDER_SCALE) > self.width.min(self.height) { return; }
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        let mut sequences = Vec::new();
+        for text in texts {
+            if self.sequences.contains_key(text) || !seen.insert(text) { continue; }
+            let mut chars = text.chars();
+            let Some(first) = chars.next() else { continue };
+            let single = chars.next().is_none();
+            // Only the preferred font. Drawing handles the fallbacks.
+            let Some(loader) = self.face(0, cell_height) else { return };
+            let id = if single { loader.codepoint_to_glyph_id(first as u32) } else { loader.shape_grapheme(text) };
+            let Some(id) = id.filter(|&id| id != 0 && loader.png(id).is_some()) else { continue };
+            if !single { sequences.push((text, id)); }
+            if !self.glyphs.contains_key(&(0, id)) && !keys.contains(&id) { keys.push(id); }
+        }
+        let Some(loader) = self.loaders.first() else { return };
+        let pngs: Vec<_> = keys.iter().filter_map(|&id| loader.png(id)).collect();
+        let scaled = scale_pngs(&pngs, cell_height);
+        for (id, scaled) in keys.into_iter().zip(scaled) {
+            if self.full { return; }
+            if let Some(scaled) = scaled { self.place((0, id), scaled, cell_height); }
+        }
+        for (text, id) in sequences {
+            if self.glyphs.contains_key(&(0, id)) && self.sequences.len() < 4096 {
+                self.sequences.insert(text.into(), Some((0, id)));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1569,24 +1668,17 @@ impl EmojiAtlas {
         self.store((0, id), glyph, height)
     }
 
-    /// Add glyph to atlas (high-quality pre-scaling + 2x supersampling)
-    fn store(
-        &mut self,
-        id: (usize, u16),
-        glyph: EmojiGlyph,
-        cell_height: u32,
-    ) -> Option<EmojiGlyphInfo> {
-        let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
-        if side == 0 || side > self.width.min(self.height)
-            || glyph.width == 0 || glyph.height == 0 {
-            return None;
-        }
+    fn store(&mut self, id: (usize, u16), glyph: EmojiGlyph, cell_height: u32) -> Option<EmojiGlyphInfo> {
+        if cell_height.checked_mul(EMOJI_RENDER_SCALE)? > self.width.min(self.height) { return None; }
+        self.place(id, scale_emoji(glyph, cell_height)?, cell_height)
+    }
+
+    fn place(&mut self, id: (usize, u16), glyph: ScaledEmoji, cell_height: u32) -> Option<EmojiGlyphInfo> {
+        if glyph.side > self.width.min(self.height) { return None; }
         // Keep a square slot for all renderers, with transparent padding
         // around non-square bitmap strikes. New atlas space is zero-filled.
-        let (w, h) = (side, side);
-        let longest = glyph.width.max(glyph.height) as u64;
-        let fit = |n: u32| ((n as u64 * side as u64 + longest / 2) / longest).max(1) as u32;
-        let (render_w, render_h) = (fit(glyph.width), fit(glyph.height));
+        let (w, h) = (glyph.side, glyph.side);
+        let (render_w, render_h) = (glyph.width, glyph.height);
         // Check if atlas has space
         if self.cursor_x + w > self.width {
             // Move to next row
@@ -1604,36 +1696,15 @@ impl EmojiAtlas {
         let x = self.cursor_x;
         let y = self.cursor_y;
 
-        // High-quality resize (Lanczos3 - sharp and high quality)
-        let mut scaled_data = if (glyph.width, glyph.height) == (render_w, render_h) {
-            glyph.data
-        } else {
-            resize_rgba(&glyph.data, [glyph.width, glyph.height], [render_w, render_h])?
-        };
-
         // Store only populated shelves plus one zero row for linear sampling.
         let end = (y + h + 1).min(self.height);
         let required = (end * self.width * 4) as usize;
         if required > self.data.len() {
             self.data.resize(required, 0);
         }
-        // Filtering must weight color by alpha. Store linear premultiplied
-        // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
-        for pixel in scaled_data.chunks_exact_mut(4) {
-            let a = f32::from(pixel[3]) / 255.0;
-            if a == 0.0 {
-                pixel[..3].fill(0);
-            } else if a != 1.0 {
-                for channel in &mut pixel[..3] {
-                    let straight = (f32::from(*channel) / 255.0 / a).min(1.0);
-                    let linear = crate::srgb_to_linear(straight) * a;
-                    *channel = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
-                }
-            }
-        }
         let left = x + (w - render_w) / 2;
         let top = y + (h - render_h) / 2;
-        for (row, pixels) in scaled_data.chunks_exact(render_w as usize * 4).enumerate() {
+        for (row, pixels) in glyph.data.chunks_exact(render_w as usize * 4).enumerate() {
             let dst = ((top as usize + row) * self.width as usize + left as usize) * 4;
             self.data[dst..dst + pixels.len()].copy_from_slice(pixels);
         }
@@ -1820,7 +1891,7 @@ mod tests {
     fn user_font_data_survives_in_place_updates() -> std::io::Result<()> {
         let font = tempfile::NamedTempFile::new()?;
         std::fs::write(font.path(), b"original")?;
-        let data = font_data(font.as_file(), font.path())?;
+        let data = crate::font::map_font(font.as_file(), font.path())?;
         std::fs::write(font.path(), b"modified")?;
         assert_eq!(&data[..], b"original");
         Ok(())

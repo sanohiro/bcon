@@ -23,6 +23,16 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   the current swipe values and adjust them if people complain. The thresholds
   are in `Gesture::finish` in `src/input/evdev.rs`.
 
+- First appearance of many emoji, kanji or Hangul: the rest of the visible
+  rows is prepared on up to four cores (`src/font/helpers.rs`,
+  `EmojiAtlas::prepare`). Pixels are identical. On Parallels a new page of
+  Japanese text went from 15 to 8 ms, 1,100 different kanji from 40 to 27 ms
+  and 200 emoji from 56 to 39 ms. See [the results](research/first-glyphs-2x.ja.md).
+  The ignored tests `glyph_batches_match_single_glyphs` and
+  `bench_new_glyphs` need Noto fonts and surfaceless EGL. Not run on x86-64.
+- The user postponed reliability work (long runs, component failures) and
+  the feature candidates below.
+
 Next candidates outside speed are in the [feature survey](research/features-2x.ja.md).
 Input device settings come first. The user has not picked one yet.
 

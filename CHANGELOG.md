@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Double and triple clicks allow 400 ms between presses, up from 300 ms, and small movements across cell borders.
 - Text being composed and its candidates appear in the same frame.
 - Scrolling history by pixels redraws only the part that comes into view. Without a GPU, colorful and mixed-script text now scrolls much more smoothly.
+- Screens full of emoji, kanji or Hangul that have not been shown before appear with a shorter pause. bcon prepares them on several CPU cores.
 - While output keeps the screen changing, frames are drawn shortly before the refresh and include newer input.
 
 ### Fixed

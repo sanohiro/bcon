@@ -13,7 +13,7 @@ use freetype::ffi::FT_Library;
 use freetype::render_mode::RenderMode;
 use freetype::{LcdFilter, Library};
 use log::info;
-use std::rc::Rc;
+use super::fontconfig::{FontBytes, FontData};
 use std::sync::Arc;
 
 // Directly declare functions not exported by freetype-sys
@@ -367,8 +367,10 @@ fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
 /// FreeType font
 #[allow(dead_code)]
 pub struct FtFont {
+    /// Other threads open their own face from the same bytes
+    pub(super) source: FontData,
     library: Arc<Library>,
-    face: freetype::Face<Rc<Vec<u8>>>,
+    face: freetype::Face<FontBytes>,
     nerd_family: bool,
     instance: Option<instance::Instance>,
     hairline: std::cell::OnceCell<u8>,
@@ -381,7 +383,7 @@ pub struct FtFont {
 }
 
 pub enum FaceSource {
-    Memory(super::fontconfig::FontData),
+    Memory(FontData),
     File(super::fontconfig::FontMatch),
 }
 
@@ -420,21 +422,16 @@ impl FtFont {
             }
         }
 
-        // Keep shaping data shared in memory. Let FreeType page in large
-        // fallback collections on demand, preserving the selected TTC face.
-        let mut face = match source {
-            FaceSource::Memory(data) => library.new_memory_face(data.bytes, data.index as isize),
-            FaceSource::File(data) => {
-                let mut file = std::fs::File::open(&data.path)?;
-                if super::can_map(&file, &data.path) {
-                    library.new_face(data.path, data.index as isize)
-                } else {
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(&mut file, &mut bytes)?;
-                    library.new_memory_face(bytes, data.index as isize)
-                }
+        // Keep shaping data shared in memory. Page in large packaged
+        // collections on demand, preserving the selected TTC face.
+        let source = match source {
+            FaceSource::Memory(data) => data,
+            FaceSource::File(face) => {
+                let file = std::fs::File::open(&face.path)?;
+                FontData { bytes: super::map_font(&file, &face.path)?.into(), index: face.index }
             }
-        }
+        };
+        let mut face = library.new_memory_face2(source.bytes.clone(), source.index as isize)
             .map_err(|e| anyhow!("FreeType font loading failed: {:?}", e))?;
 
         // Set pixel size
@@ -449,6 +446,7 @@ impl FtFont {
         );
 
         Ok(Self {
+            source,
             instance: instance::Instance::read(&mut face, &library),
             hairline: Default::default(),
             library: Arc::new(library),
@@ -465,7 +463,7 @@ impl FtFont {
     }
 
     pub(crate) fn shaping_face<'a>(
-        &self, data: &'a super::fontconfig::FontData,
+        &self, data: &'a FontData,
     ) -> Option<rustybuzz::Face<'a>> {
         // Keep the base face for main fonts whose variation coordinates
         // cannot be represented by the shaper. Styled operators require
@@ -476,7 +474,7 @@ impl FtFont {
     }
 
     pub(super) fn exact_shaping_face<'a>(
-        &self, data: &'a super::fontconfig::FontData,
+        &self, data: &'a FontData,
     ) -> Option<rustybuzz::Face<'a>> {
         let mut face = rustybuzz::Face::from_slice(&data.bytes, data.index & 0xffff)?;
         if data.index > 0xffff && !self.instance.as_ref()?.apply(&mut face) {
@@ -541,6 +539,10 @@ impl FtFont {
         if let Some(&limit) = self.hairline.get() {
             hairline::support(data, limit);
         }
+    }
+
+    pub(super) fn has_glyph(&self, ch: char) -> bool {
+        self.face.get_char_index(ch as usize).is_some_and(|index| index != 0)
     }
 
     /// Rasterize character
@@ -829,7 +831,7 @@ impl FtFont {
         filter: LcdFilterMode,
         weights: Option<[u8; 5]>,
         shape: bool,
-    ) -> Option<(Self, Option<super::fontconfig::FontData>)> {
+    ) -> Option<(Self, Option<FontData>)> {
         if !self.style_flags().is_empty() { return None; }
         let family = self.face.family_name()?;
         let matched = super::fontconfig::FontFinder::new().ok()?.find_style(&family, bold, italic)?;
@@ -896,7 +898,7 @@ impl FtFont {
         italic: bool,
         filter: LcdFilterMode,
         weights: Option<[u8; 5]>,
-    ) -> Option<(Self, Option<super::fontconfig::FontData>)> {
+    ) -> Option<(Self, Option<FontData>)> {
         let (font, data) = self.load_sibling(bold, italic, filter, weights, true)?;
         // Check grid compatibility without rendering or allocating bitmaps.
         let width = self.advance_px('M')?;
@@ -1392,7 +1394,7 @@ fn small_curves_follow_the_hinted_outline_at_native_size() {
 #[ignore = "requires BCON_FONT pointing to a Japanese TrueType face"]
 fn quadratic_curves_follow_the_hinted_outline_at_native_size() {
     let path = std::env::var_os("BCON_FONT").unwrap();
-    let data = super::fontconfig::FontData { bytes: std::fs::read(path).unwrap().into(), index: 0 };
+    let data = FontData { bytes: std::fs::read(path).unwrap().into(), index: 0 };
     // The loops in す and ぱ have implicit starting points in Droid Sans Fallback.
     check_small_curves(FaceSource::Memory(data), "すぱヴのつ永");
 }
