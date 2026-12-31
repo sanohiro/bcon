@@ -10637,6 +10637,7 @@ mod view_model_tests {
     fn random_edits_mark_every_changed_row() {
         let mut fails = std::collections::BTreeMap::<String, Vec<String>>::new();
         let mut copies = 0;
+        let mut skipped = 0;
         for seed in 1..=12u64 {
             let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
             let mut t = Terminal::test_with_scrollback(6 + r.n(20), 3 + r.n(12), 20);
@@ -10655,7 +10656,12 @@ mod view_model_tests {
                 t.grid.output_changed = false;
                 let mut log = vec![format!("{}x{} cur {},{}", t.grid.cols(), t.grid.rows(), t.grid.cursor_row, t.grid.cursor_col)];
                 for _ in 0..1 + r.n(4) {
-                    let s = op(&mut r, t.grid.cols(), t.grid.rows());
+                    // Often print a row again as it was before.
+                    let s = match r.n(6) {
+                        0 | 1 => { let row = 1 + r.n(t.grid.rows()); format!("\x1b[m\x1b[{row}H\x1b[2Krow {row}漢") }
+                        2 => { let row = 1 + r.n(t.grid.rows()); format!("\x1b[m\x1b[{row}Hcell\x1b[31m{row}\x1b[m\x1b[K") }
+                        _ => op(&mut r, t.grid.cols(), t.grid.rows()),
+                    };
                     log.push(s.clone());
                     feed(&mut t, s.as_bytes());
                 }
@@ -10667,6 +10673,10 @@ mod view_model_tests {
                 if blink(&after) && t.grid.no_blink_at.is_some() {
                     fails.entry("blink".into()).or_default().push(format!("{log:?}"));
                 }
+                let damage = |t: &Terminal| (0..t.grid.rows()).filter(|&row| t.grid.is_row_dirty(row)).count();
+                let edited = damage(&t);
+                t.grid.skip_unchanged_rows(r.n(8) != 0);
+                skipped += edited - damage(&t);
                 let shift = if track { t.grid.plan_scroll_copy() } else { 0 };
                 if shift > 0 { copies += 1; t.grid.scroll_copied(shift); }
                 for row in 0..t.grid.rows() {
@@ -10680,7 +10690,8 @@ mod view_model_tests {
             println!("{k}: {}", v.len());
             for line in v.iter().take(8) { println!("   {line}"); }
         }
-        println!("copies {copies}");
+        println!("copies {copies} skipped {skipped}");
+        assert!(skipped > 1000);
         assert!(fails.is_empty());
     }
 

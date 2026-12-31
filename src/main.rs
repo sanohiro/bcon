@@ -6118,6 +6118,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
+            let term = &mut pane.terminal;
+            if term.is_synchronized_update() { continue; }
+            let plain = term.scroll_offset == 0 && term.selection.is_none() && term.search.is_none()
+                && term.copy_mode.is_none();
+            term.grid.skip_unchanged_rows(plain);
+        }
+
         // Drop the active terminal borrow before rendering
         // (We'll re-borrow per-pane for multi-pane rendering)
         image_renderer.sync_textures(gl, |pane, id| {

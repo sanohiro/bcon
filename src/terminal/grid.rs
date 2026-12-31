@@ -412,7 +412,7 @@ pub fn placeholder_tile(
 }
 
 /// Text color
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub enum Color {
     /// Default color (foreground: white, background: black)
     Default,
@@ -423,6 +423,14 @@ pub enum Color {
 }
 
 impl Color {
+    fn bits(self) -> u32 {
+        match self {
+            Self::Default => 0,
+            Self::Indexed(i) => 1 << 24 | u32::from(i),
+            Self::Rgb(r, g, b) => u32::from_be_bytes([2, r, g, b]),
+        }
+    }
+
     /// Convert to RGBA float array (for shaders)
     pub fn to_rgba(&self, is_foreground: bool) -> [f32; 4] {
         match self {
@@ -507,7 +515,7 @@ fn index_to_rgba(idx: u8) -> [f32; 4] {
 }
 
 /// Underline style (CSI 4:x m)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum UnderlineStyle {
     #[default]
     None,
@@ -525,7 +533,7 @@ pub enum UnderlineStyle {
 
 bitflags! {
     /// Cell character attributes
-    #[derive(Debug, Clone, Copy, PartialEq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Default, Hash)]
     pub struct CellAttrs: u16 {
         const BOLD      = 0b0000_0000_0001;
         const DIM       = 0b0000_0000_0010;
@@ -729,7 +737,7 @@ struct Row {
 // without links pointer-sized here, and spill longer lists as needed.
 type Links = smallvec::SmallVec<[(u16, u16, Arc<Hyperlink>); 1]>;
 
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 enum Span {
     // A double-width BMP scalar fits exactly in its two column bytes.
     // Only span-free columns may be read directly as ASCII.
@@ -748,7 +756,7 @@ enum Span {
 const _: () = assert!(std::mem::size_of::<Span>() == 32);
 
 bitflags! {
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, PartialEq, Hash)]
     struct Shape: u8 {
         const WIDE = 1;
         const EMOJI = 2;
@@ -1067,6 +1075,39 @@ impl Row {
     #[inline]
     fn edited_cells(&self) -> Option<&Vec<Cell>> {
         self.cells.get().filter(|_| self.ascii.is_empty())
+    }
+
+    /// Hash of everything the renderer draws from this row. The same text
+    /// can hash differently after an edit, which only costs a repaint.
+    /// Return 0 for blinking text, whose pixels also depend on the time.
+    fn drawn_hash(&self, state: &impl std::hash::BuildHasher) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = state.build_hasher();
+        match self.edited_cells() {
+            Some(cells) => for c in cells {
+                if c.attrs.contains(CellAttrs::BLINK) { return 0; }
+                let text = c.grapheme.as_bytes();
+                let short = if text.len() <= 4 {
+                    let mut bytes = [0; 4];
+                    bytes[..text.len()].copy_from_slice(text);
+                    u32::from_le_bytes(bytes)
+                } else {
+                    text.hash(&mut h);
+                    u32::MAX
+                };
+                h.write_u64(u64::from(short) | u64::from(c.fg.bits()) << 32);
+                h.write_u64(u64::from(c.bg.bits()) | u64::from(c.attrs.bits()) << 32 | u64::from(c.width) << 48
+                    | u64::from(c.hyperlink.is_some()) << 56 | (c.underline_style as u64) << 57);
+                if let Some(color) = c.underline_color { h.write_u32(color.bits()); }
+            },
+            None => {
+                if DisplayRow::new(self).blinking() { return 0; }
+                self.ascii.hash(&mut h);
+                self.spans.hash(&mut h);
+                for (start, end, _) in self.links.iter().flat_map(|links| links.iter()) { (start, end).hash(&mut h); }
+            }
+        }
+        h.finish().max(1)
     }
 
     fn has_color_symbols(&self) -> bool {
@@ -1637,7 +1678,7 @@ impl std::ops::DerefMut for Row {
 }
 
 /// Pen state (current drawing attributes)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 struct Pen {
     fg: Color,
     bg: Color,
@@ -2027,6 +2068,15 @@ pub struct Grid {
     row_pool: Vec<Row>,
     /// Dirty row flags (true = row needs redraw)
     dirty_rows: Vec<bool>,
+    /// Dirty rows whose only damage is an edit of their text.
+    only_edited: Vec<bool>,
+    /// Hash of the content on the display by row, or 0 if unknown.
+    drawn: Vec<u64>,
+    /// Hashes that become `drawn` when the current frame is finished.
+    drawing: Vec<u64>,
+    /// Frames to draw without comparing rows after most of them changed.
+    skip_pause: u8,
+    row_hasher: foldhash::fast::RandomState,
     /// Rows whose drawn ink reached into a neighbor, by screen position.
     overhang: Vec<std::cell::Cell<bool>>,
     // Image damage still invalidates the GL grid, but need not invalidate
@@ -2172,6 +2222,11 @@ impl Grid {
             row_pool: Vec::new(),
             pending_scroll: None,
             dirty_rows: vec![true; rows], // All rows dirty initially
+            only_edited: Vec::new(),
+            drawn: Vec::new(),
+            drawing: Vec::new(),
+            skip_pause: 0,
+            row_hasher: Default::default(),
             overhang: Vec::new(),
             all_dirty: true,
             text_dirty: true,
@@ -2355,6 +2410,7 @@ impl Grid {
         if row < self.rows {
             self.invalidate_text();
             self.dirty_rows[row] = true;
+            if let Some(only) = self.only_edited.get_mut(row) { *only = false; }
         }
     }
 
@@ -2369,7 +2425,11 @@ impl Grid {
     #[inline]
     fn mark_edited(&mut self, row: usize) {
         self.note_edit(row);
-        self.mark_dirty(row);
+        if row >= self.rows { return; }
+        self.invalidate_text();
+        if !std::mem::replace(&mut self.dirty_rows[row], true) {
+            if let Some(only) = self.only_edited.get_mut(row) { *only = true; }
+        }
     }
 
     /// Mark all rows as dirty
@@ -2440,11 +2500,56 @@ impl Grid {
     /// Clear all dirty flags (call after rendering)
     #[inline]
     pub fn clear_dirty(&mut self) {
+        // A frame that did not copy the scrolled rows drew all of them.
+        self.shift_drawn(self.pending_scroll.unwrap_or(0));
+        self.drawn.resize(self.rows, 0);
+        self.drawing.resize(self.rows, 0);
+        for ((drawn, new), dirty) in self.drawn.iter_mut().zip(&self.drawing).zip(&self.dirty_rows) {
+            if *dirty || self.all_dirty { *drawn = *new; }
+        }
+        self.drawing.clear();
+        self.only_edited.clear();
+        self.only_edited.resize(self.rows, false);
         self.region_scrolled = 0;
         self.pending_scroll = None;
         self.text_dirty = false;
         self.all_dirty = false;
         self.dirty_rows.fill(false);
+    }
+
+    fn shift_drawn(&mut self, rows: usize) {
+        self.drawn.drain(..rows.min(self.drawn.len()));
+        self.drawn.resize(self.rows, 0);
+    }
+
+    /// Clear damage of rows that were rewritten with what the display already
+    /// shows. Programs such as Ink erase and print their whole output again
+    /// for each update. Call right before drawing, with `plain` unset if
+    /// anything but the text decides how the live rows look.
+    pub fn skip_unchanged_rows(&mut self, plain: bool) {
+        self.drawing.clear();
+        self.drawing.resize(self.rows, 0);
+        if !plain || self.all_dirty || !self.image_placements.is_empty() { return; }
+        if self.skip_pause > 0 {
+            self.skip_pause -= 1;
+            return;
+        }
+        let shift = self.pending_scroll.unwrap_or(0);
+        let (mut same, mut changed) = (0, 0);
+        for row in 0..self.rows {
+            if !self.dirty_rows[row] { continue; }
+            let hash = self.cells[row].drawn_hash(&self.row_hasher);
+            self.drawing[row] = hash;
+            let drawn = self.drawn.get(row + shift).copied().unwrap_or(0);
+            if hash != 0 && hash == drawn && self.only_edited.get(row) == Some(&true) {
+                self.dirty_rows[row] = false;
+                same += 1;
+            } else if drawn != 0 {
+                changed += 1;
+            }
+        }
+        // Scrolling through a file rewrites every row with other text.
+        if changed >= 8 && same < changed / 4 { self.skip_pause = 7; }
     }
 
     pub fn track_scroll(&mut self) {
@@ -2473,6 +2578,7 @@ impl Grid {
     /// The renderer moved the drawn rows up by `shift`.
     pub fn scroll_copied(&mut self, shift: usize) {
         self.pending_scroll = None;
+        self.shift_drawn(shift);
         self.overhang.resize_with(self.rows, Default::default);
         // The last row that left may have drawn into the new first row, and
         // ink of that row above its cells was not part of the copy.
@@ -3872,6 +3978,7 @@ impl Grid {
             let bottom = (row + height as u64).saturating_sub(self.scrollback_total) as usize;
             for screen_row in top..bottom.min(self.rows) {
                 self.dirty_rows[screen_row] = true;
+                if let Some(only) = self.only_edited.get_mut(screen_row) { *only = false; }
             }
         }
     }
@@ -4080,6 +4187,10 @@ impl Grid {
                 if previous + n <= self.rows / 4 {
                     self.dirty_rows.copy_within(n.., 0);
                     self.dirty_rows[self.rows - n..].fill(true);
+                    if self.only_edited.len() == self.rows {
+                        self.only_edited.copy_within(n.., 0);
+                        self.only_edited[self.rows - n..].fill(false);
+                    }
                     self.pending_scroll = Some(previous + n);
                 } else {
                     self.mark_all_dirty();
