@@ -1778,6 +1778,12 @@ impl std::ops::DerefMut for Row {
     }
 }
 
+/// Blank whole cells. Building each one from constants avoids the branches
+/// of cloning its text.
+fn erase_cells(cells: &mut [Cell], bg: Color) {
+    cells.fill_with(|| Cell { grapheme: const { SmolStr::new_inline(" ") }, bg, ..Cell::empty() });
+}
+
 /// Pen state (current drawing attributes)
 #[derive(Debug, Clone, PartialEq, Hash)]
 struct Pen {
@@ -4033,9 +4039,7 @@ impl Grid {
                         *self.cell_mut(row, self.cursor_col - 1) = blank.clone();
                     }
                 }
-                for col in self.cursor_col..self.cols {
-                    *self.cell_mut(row, col) = blank.clone();
-                }
+                erase_cells(&mut self.cells[row][start..], self.pen.bg);
                 // The line no longer runs on into the next one (xterm).
                 self.wrapped_lines[row] = false;
                 self.remove_images_at_cell(row, self.cursor_col, self.cols.saturating_sub(self.cursor_col));
@@ -4046,9 +4050,7 @@ impl Grid {
                 if self.cell(row, end).width == 2 && end + 1 < self.cols {
                     *self.cell_mut(row, end + 1) = blank.clone();
                 }
-                for col in 0..=end {
-                    *self.cell_mut(row, col) = blank.clone();
-                }
+                erase_cells(&mut self.cells[row][..=end], self.pen.bg);
                 self.remove_images_at_cell(row, 0, end + 1);
             }
             2 => {
@@ -4832,9 +4834,8 @@ impl Grid {
         }
 
         // Fill right end with spaces (using current background)
-        for c in (self.cols - n)..self.cols {
-            *self.cell_mut(row, c) = blank.clone();
-        }
+        let end = self.cols;
+        erase_cells(&mut self.cells[row][end - n..end], self.pen.bg);
 
         self.mark_edited(row);
     }
@@ -4876,9 +4877,7 @@ impl Grid {
         }
 
         // Fill insertion position with spaces (using current background)
-        for c in col..(col + n) {
-            *self.cell_mut(row, c) = blank.clone();
-        }
+        erase_cells(&mut self.cells[row][col..col + n], self.pen.bg);
 
         self.mark_edited(row);
     }
@@ -4909,10 +4908,7 @@ impl Grid {
             *self.cell_mut(row, end_col) = self.blank_cell();
         }
 
-        let blank = self.blank_cell();
-        for c in col..(col + n) {
-            *self.cell_mut(row, c) = blank.clone();
-        }
+        erase_cells(&mut self.cells[row][col..end_col], self.pen.bg);
 
         self.mark_edited(row);
     }
