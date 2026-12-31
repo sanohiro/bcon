@@ -1,30 +1,117 @@
 # Agent Handoff
 
+## Open task: x86-64 and GPU measurements of 2.x
+
+For an agent on the user's x86-64 WSL2 host with QEMU and a usable GPU.
+Everything below is in the repository. `work/` is ignored and stays on the Mac.
+
+All 2.x speed decisions since v1.12.1 (`2f7e3cc`) come from ARM64 on an Apple
+M1. The notes contain no x86-64 timing, and this round ran the AVX2 paths only
+under emulation. Find out whether the changes also help there, fix what got
+slower and run the GPU experiments that were waiting for a real GPU.
+
+1. Update `2.x`. Note the CPU, WSL kernel, Mesa version and whether `/dev/kvm`
+   and `/dev/dxg` exist. Run `cargo test --locked` natively, as root and as a user.
+2. Measure CPU throughput with the host otherwise idle. `replay.py` builds
+   both revisions with the release profile and alternates them on one CPU.
+   Run each comparison twice, and once with the same revision on both sides
+   to see the noise.
+
+   ```sh
+   tests/automation/replay.py record
+   tests/automation/replay.py compare 2f7e3cc HEAD bench_history_rows bench_terminal_scroll bench_sixel_decode
+   tests/automation/replay.py compare 866c2f9 HEAD bench_history_rows bench_screen_redraw bench_sixel_decode
+   ```
+
+   Look at these first, because their gains may be specific to the M1:
+   - `8a8c1e5` Sixel columns. x86-64 builds vectorize it for SSE2 only. That
+     code was read as assembly but never timed.
+   - `58a270c` ASCII cell table and `0dc73e7` erasing. Both avoid store
+     forwarding stalls and branches seen on the M1.
+   - `ee5bbc4` AVX2 decoding of wide characters.
+   - `d2e07db` emoji bitmaps (`new emoji` lines, needs Noto Color Emoji).
+3. If a case is more than 3% slower in the best and median columns of both
+   runs, compare the suspect commits with their parents. Fix it without losing
+   the ARM64 gain, or record why it stays. A new AVX path needs its NEON
+   equivalent in the same change. Ask for an ARM64 check of the result here.
+4. Run the KVM suite, which 2.x has not had yet, and inspect the PNGs. Confirm
+   that `result.json` says `kvm: true`. See the
+   [setup](tests/automation/README.md) for packages and the first preparation.
+
+   ```sh
+   tests/automation/qemu/test
+   tests/automation/qemu/test issue58
+   tests/automation/qemu/compare --term bcon --bench
+   ```
+
+   `--bench` includes key latency (`typing`). Run it on `2f7e3cc` as well, from
+   a second clone with its own `work/qemu`.
+5. Run the GPU experiments. This is the main reason to use that host: the Mac
+   only has llvmpipe and Parallels virgl, and they disagreed. Take a baseline of
+   both revisions first, with the expected renderer set to the adapter in use.
+
+   ```sh
+   BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
+   tests/automation/gpu-bench llvmpipe
+   tests/automation/qemu/check virgl
+   ```
+
+   Then try each candidate against its parent, in `src/gpu_bench.rs` first:
+   - Scattered damage. From five changed spans on, `BlitHistory` copies the whole
+     screen. One scissored band from the first to the last changed row took
+     about half the time on llvmpipe but was slower on virgl. See
+     [section 2](research/speed-2x.ja.md).
+   - Glyph instance buffers in `lcd_renderer_instanced.rs`. virgl rotates 16
+     buffers, others refill one with `glBufferData`. Rotation with
+     `glBufferSubData` did not help on virgl or llvmpipe. Compare it again, and
+     mapped ranges with fences, where the GPU runs asynchronously. See
+     [section 4](research/structure-2x.ja.md).
+   - Atlas growth. When new glyphs pass the end of the texture,
+     `LcdGlyphAtlas::upload_if_dirty` doubles its height and uploads every row
+     again, up to 4 MiB in grayscale and 12 MiB with LCD. Compare with copying
+     the old texture on the GPU.
+   - Uploads of new glyphs. Damage is merged into at most two rectangles and
+     sent directly. Compare more rectangles and alternating pixel buffers on a
+     first screen of Japanese text and on single new glyphs.
+
+   The [GPU table](research/reading-list.ja.md#gpu-描画と合成) names the
+   upstream sources and further ideas. Report p50 and p95 with `glFinish`
+   and the CPU time of submission separately, in ABBA order, and check that pixels
+   match. If renderers disagree, choose by renderer automatically. Do not add
+   settings. D3D12 and virgl are translation layers and do not settle native
+   Intel, AMD or NVIDIA displays, so name the renderer with each number.
+6. Write the results, including rejected trials, to `research/x86-2x.ja.md` in
+   Japanese. Link it from the [reading list](research/reading-list.ja.md),
+   replace this section with the outcome and push `2.x`. Do not tag or release.
 ## 2.x performance research, December 31
 
 Resume on `2.x` when requested. Check `git status -sb` and the branch tip first.
-No pending edits or running benchmarks. Older entries below are historical.
+No pending edits or running benchmarks on the Mac. Older entries below are historical.
 
 - Goal: use the [OSS source list](research/reading-list.ja.md) to improve existing
   performance. Read the linked experiments before repeating a trial. Investigate
   one candidate, implement and benchmark against its parent, check correctness,
   keep the change if worthwhile or record the rejection, review and commit,
   then repeat until the user stops or no meaningful gains remain.
-- The [latest round](research/recordings-2x.ja.md) starts at `deb6259`: combining
-  marks, icons and controls found by replaying recorded programs. The
-  [previous round](research/frame-2x.ja.md) covers OSC 8, frame preparation and
-  unchanged row skipping. Both list rejected trials.
-- Next leads: atlas growth and upload waits need a physical GPU. Startup is
-  already covered in [performance](docs/performance.md).
-- Linux ARM64 debug passed 822 unit tests as root and as a user with umask 002,
-  and two CLI tests, in Docker. Screenshots on Parallels matched the start.
-  Not run: key latency, physical GPUs, x86_64 and the KVM suite.
-- Local scripts in `work/round6`: `build [-q] NAME [REV]`, `test NAME`,
-  `pair A B "FILTERS" ROUNDS`, `screen.py LABEL=NAME`, `debugtest`, `fullbin NAME`
-  and `costpair A B "scroll type log ink"` for CPU per frame on tty8. The quick profile
+- The [latest round](research/replay-2x.ja.md) starts at `866c2f9` and replays
+  recorded programs: erasing, ASCII cells, Sixel columns and emoji bitmaps.
+  The rounds before it covered [text and controls](research/recordings-2x.ja.md)
+  and [frame preparation](research/frame-2x.ja.md). All list rejected trials.
+- No candidate with a likely gain is left in this environment. Atlas growth and
+  upload waits need a physical GPU. Startup is already covered in
+  [performance](docs/performance.md).
+- 826 unit tests and two CLI tests pass in debug builds on Linux ARM64, as root
+  and as a user with umask 002, and as root on emulated x86-64 with AVX2.
+  Screenshots on Parallels match `a2b020a`. Not run: x86-64 hardware, key
+  latency, physical GPUs and the KVM suite. The open task above covers these.
+- Local scripts in `work/round6`: `build [-q] NAME [REV]`, `fullbin NAME [REV]`,
+  `pair A B "FILTERS" ROUNDS`, `screen.py LABEL=NAME`, `debugtest`, `x86test`,
+  `fuzz [SECS] [SEED]`, `fuzzrev REV RUNS` and
+  `costpair A B "scroll type log ink"` for CPU per frame on tty8. The quick profile
   hid an 18% emoji regression, so confirm results with the full profile.
   Do not run tests during a measurement. Parallels is allowed. The guest is
-  back on tty2. Keep its installed bcon intact.
+  back on tty2. Keep its installed bcon intact. The portable replay tool is
+  `tests/automation/replay.py`.
 
 ```sh
 cargo test --locked --release --bin bcon bench_history_rows bench_screen_redraw bench_terminal_scroll -- --ignored --nocapture --test-threads=1
