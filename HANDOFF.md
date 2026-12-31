@@ -1,32 +1,34 @@
 # Agent Handoff
 
-## Paused for handoff — 2.x performance research, December 31
+## 2.x performance research, December 31
 
 Resume on `2.x` when requested. Check `git status -sb` and the branch tip first.
-All work through `1991e78` is committed. No pending edits or running benchmarks.
-Older entries below are historical.
+No pending edits or running benchmarks. Older entries below are historical.
 
 - Goal: use the [OSS source list](research/reading-list.ja.md) to improve existing
   performance. Read the linked experiments before repeating a trial. Investigate
   one candidate, implement and benchmark against its parent, check correctness,
   keep the change if worthwhile or record the rejection, review and commit,
   then repeat until the user stops or no meaningful gains remain.
-- The [latest round](research/deep-2x.ja.md) covers seven adoptions and two
-  rejections since `2db9058`. CSI batching, OSC 8 storage, parser reuse, Sixel
-  and reflow improved. Plain ASCII results varied across environments.
-- Next lead: profile atlas growth frequency and upload stalls on a physical GPU
-  before trying glyphon's texture copy approach. Sparse uploads already split
-  in `src/font/mod.rs`. Previous virgl and llvmpipe results diverged.
-  AVX2 parity with NEON was deferred by the user. No native x86_64 results.
-- Linux ARM64 debug and release each passed 818 unit tests. Two CLI and nine
-  Parallels virgl tests passed. Split and unsplit screenshots matched baseline.
-  Parallels is allowed. The guest is back on tty2. Keep its installed bcon intact.
-- Reproduce on Linux from each revision with the same release build settings,
-  alternating order and comparing medians. For the original baseline add only
-  the benchmark inputs from the later revision.
+- The [latest round](research/repaint-2x.ja.md) starts at `ee5bbc4` and ends at
+  `07d27fc`: symbols, accented text, Hangul, short CSI, compound SGR and
+  repaints in place. Rejected: keeping overwritten rows compact and copying
+  prebuilt cells when expanding rows.
+- Next leads: accented Latin rows still take one span per run, and OSC 8 lines
+  remain slower than other colored text. Atlas growth needs a physical GPU.
+- Linux ARM64 debug passed 819 unit and two CLI tests in Docker. Screenshots on
+  Parallels matched the start. Not run: key latency, physical GPUs, x86_64 and
+  the KVM suite. AVX2 wide text from `ee5bbc4` shows no clear ARM regression.
+- In the Parallels guest `local_transfers_honor_policy_changes_and_only_clean_up_valid_images`
+  also fails at the start of the round. It passes in Docker.
+- Local scripts in `work/round6`: `build [-q] NAME [REV]`, `test NAME`,
+  `pair A B "FILTERS" ROUNDS` and `screen.py LABEL=NAME`. The quick profile
+  hid an 18% emoji regression, so confirm results with the full profile.
+  Do not run tests during a measurement. Parallels is allowed. The guest is
+  back on tty2. Keep its installed bcon intact.
 
 ```sh
-cargo test --locked --release --bin bcon bench_history_rows bench_history_memory bench_sixel_decode -- --ignored --nocapture --test-threads=1
+cargo test --locked --release --bin bcon bench_history_rows bench_screen_redraw bench_terminal_scroll -- --ignored --nocapture --test-threads=1
 ```
 
 ## Source audit of December 25
