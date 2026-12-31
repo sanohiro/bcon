@@ -10753,6 +10753,47 @@ mod view_model_tests {
         assert!(fails.is_empty());
     }
 
+    /// Runs written in bulk must leave the state that vte leaves when it
+    /// takes every byte, wherever a read ends and whichever rows were drawn.
+    #[test]
+    fn random_output_matches_vte_byte_by_byte() {
+        let more = ["\x1b(B", "\x1b(0", "\x1b)0", "\x0e", "\x0f", "\x1b[38;5;200m", "\x1b[01;34m", "\x1b[58;5;3m", "\x1b[20h", "\x1b[20l",
+            "ж", "мир и ", "\u{f024b} ", "𠮷", "──│┼", "⣿⣀ ", "→ ✓", "ก็", "\u{338}", "日本語の長い文章を折り返して次の行へ。", "\n", "\r", "\x18"];
+        for seed in 1..=200u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+            let (cols, rows) = (2 + r.n(30), 2 + r.n(6));
+            let [mut bulk, mut single] = [(); 2].map(|_| Terminal::test_with_scrollback(cols, rows, 12));
+            let mut log = Vec::new();
+            for _ in 0..60 {
+                let mut bytes = Vec::new();
+                for _ in 0..1 + r.n(6) {
+                    let s = if r.n(3) == 0 { more[r.n(more.len())].into() } else { op(&mut r, cols, rows) };
+                    // Strings are taken out before vte.
+                    if !s.contains("\x1b]") { bytes.extend(s.bytes()); }
+                }
+                bytes.truncate(bytes.len() - usize::from(r.n(6) == 0).min(bytes.len()));
+                feed(&mut bulk, &bytes);
+                for &byte in &bytes {
+                    // Expand the row, as a drawn one, before each byte.
+                    let _ = single.grid.screen_row(single.grid.cursor_row);
+                    single.process_byte_with_vte(byte);
+                }
+                if r.n(3) == 0 { let _ = bulk.grid.screen_row(r.n(rows)); }
+                if r.n(4) == 0 { bulk.grid.output_changed = false; }
+                log.push(bytes.escape_ascii().to_string());
+                // The terminal keeps a final ESC until the next byte.
+                if bytes.last() == Some(&0x1b) { continue; }
+                let state = |t: &Terminal| {
+                    let g = &t.grid;
+                    let history: Vec<_> = (0..g.scrollback_len()).map(|i| g.scrollback_row(i).unwrap().to_vec()).collect();
+                    let wrapped: Vec<_> = (0..rows).map(|row| g.is_line_wrapped(row)).collect();
+                    ((g.cursor_row, g.cursor_col, g.last_printed()), wrapped, history, snap(t))
+                };
+                assert!(state(&bulk) == state(&single), "seed {seed} {cols}x{rows}: {log:?}");
+            }
+        }
+    }
+
     #[test]
     fn kept_search_matches_equal_a_fresh_search() {
         let mut bad = Vec::new();
