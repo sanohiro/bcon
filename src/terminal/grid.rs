@@ -647,7 +647,7 @@ pub(crate) struct DisplayRow<'a>(&'a Row, usize);
 
 impl<'a> DisplayRow<'a> {
     pub(super) fn blinking(self) -> bool {
-        match self.0.cells.get() {
+        match self.0.edited_cells() {
             Some(cells) => cells.iter().any(|cell| cell.attrs.contains(CellAttrs::BLINK)),
             None => self.0.spans.iter().any(|span|
                 span.pen().is_some_and(|pen| pen.attrs.contains(CellAttrs::BLINK))),
@@ -675,7 +675,7 @@ impl<'a> DisplayRow<'a> {
 
     /// Styles and links preserve byte offsets. Wrap padding is omitted from search text.
     pub(super) fn search_ascii(self) -> Option<&'a [u8]> {
-        if self.0.cells.get().is_some() || !self.0.spans.iter().all(|span| matches!(span,
+        if self.0.edited_cells().is_some() || !self.0.spans.iter().all(|span| matches!(span,
             Span::Styled { pen, .. } if !pen.attrs.contains(CellAttrs::WIDE_SPACER)))
         {
             return None;
@@ -686,7 +686,7 @@ impl<'a> DisplayRow<'a> {
     /// The pane clear covers these runs. Compact ASCII cannot contain
     /// hyperlinks or transition glyphs. Dense rows need the cell scan.
     pub fn foreground_only(self) -> bool {
-        self.0.cells.get().is_none() && self.0.links.is_none() && self.0.spans.iter().all(|span| matches!(span,
+        self.0.edited_cells().is_none() && self.0.links.is_none() && self.0.spans.iter().all(|span| matches!(span,
             Span::Styled { pen, .. } if pen.bg == Color::Default
                 && !pen.attrs.contains(CellAttrs::INVERSE)
                 && pen.underline_style == UnderlineStyle::None))
@@ -1050,10 +1050,18 @@ fn wide_run_classification_matches_single_char() {
 }
 
 impl Row {
+    /// The cells if they are the only copy. Cells expanded for reading
+    /// leave the bytes and spans valid, and those are faster to test.
+    #[inline]
+    fn edited_cells(&self) -> Option<&Vec<Cell>> {
+        self.cells.get().filter(|_| self.ascii.is_empty())
+    }
+
     fn has_color_symbols(&self) -> bool {
-        match self.cells.get() {
+        match self.edited_cells() {
+            // The first two bytes of U+1F000 and later compare above these.
             Some(cells) => cells.iter().any(|c| c.attrs.contains(CellAttrs::IS_EMOJI)
-                || c.ch() as u32 >= 0x1f000),
+                || c.grapheme.as_bytes().get(..2).is_some_and(|lead| lead >= &[0xf0, 0x9f][..])),
             None => self.spans.iter().any(|s| match s {
                 Span::Styled { .. } | Span::Wide { .. } | Span::Narrow { .. } => false,
                 Span::Glyph { shape, ch, .. } => shape.contains(Shape::EMOJI) || *ch as u32 >= 0x1f000,
@@ -1067,7 +1075,7 @@ impl Row {
 
     /// The text of a row without styles, links or other scripts.
     fn plain(&self) -> Option<&[u8]> {
-        (self.cells.get().is_none() && self.spans.is_empty() && self.links.is_none()).then_some(self.ascii.as_slice())
+        (self.edited_cells().is_none() && self.spans.is_empty() && self.links.is_none()).then_some(self.ascii.as_slice())
     }
 
     /// First column after the last span or link.
