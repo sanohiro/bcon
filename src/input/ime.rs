@@ -812,6 +812,8 @@ fn ime_thread(
     cancelled: tokio::sync::oneshot::Receiver<()>,
     focused: tokio::sync::watch::Receiver<bool>,
 ) {
+    // Every key passes through this thread while the input method is on.
+    crate::utils::priority::raise_thread("IME");
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

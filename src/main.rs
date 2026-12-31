@@ -2962,6 +2962,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         Ok(!seat.is_active())
     };
 
+    // The helpers of the startup above keep normal priority.
+    utils::priority::raise_thread("main");
     'main_loop: loop {
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
