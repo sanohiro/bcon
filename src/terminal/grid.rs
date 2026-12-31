@@ -620,7 +620,10 @@ impl Cell {
 
     /// Backward compatible: returns first character
     pub fn ch(&self) -> char {
-        self.grapheme.chars().next().unwrap_or(' ')
+        match self.grapheme.as_bytes() {
+            [byte] => char::from(*byte),
+            _ => self.grapheme.chars().next().unwrap_or(' '),
+        }
     }
 }
 

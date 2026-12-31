@@ -278,6 +278,15 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+/// Linear value of a color channel. Terminal colors are 8-bit levels, so
+/// only blended colors need the power function.
+fn srgb_level(c: f32) -> f32 {
+    static LEVELS: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let level = (c * 255.0).round() as u8;
+    if f32::from(level) / 255.0 != c { return srgb_to_linear(c); }
+    LEVELS.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))[usize::from(level)]
+}
+
 /// Linear to sRGB conversion (same calculation as shader)
 #[allow(dead_code)]
 fn linear_to_srgb(c: f32) -> f32 {
@@ -6504,8 +6513,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut luma = |slot: usize, color: &[f32]| {
             let rgb = [color[0], color[1], color[2]];
             if last_luma[slot].0 != rgb {
-                last_luma[slot] = (rgb, 0.2126 * srgb_to_linear(rgb[0])
-                    + 0.7152 * srgb_to_linear(rgb[1]) + 0.0722 * srgb_to_linear(rgb[2]));
+                last_luma[slot] = (rgb, 0.2126 * srgb_level(rgb[0])
+                    + 0.7152 * srgb_level(rgb[1]) + 0.0722 * srgb_level(rgb[2]));
             }
             last_luma[slot].1
         };
@@ -6584,13 +6593,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             {
                 continue;
             }
+            let cells = grid.display_row(row, term.scroll_offset).map_or(&[][..], |line| line.cells());
+            // The last cell that joined the current run. Selections and
+            // images can change the color between cells of the same style.
+            let mut previous: Option<&terminal::grid::Cell> = None;
+            let uniform = row_selection.is_none() && !has_z_neg_images;
             for col in 0..grid.cols() {
-                let cell = term.display_cell(row, col);
+                let cell = cells.get(col).unwrap_or_else(|| terminal::grid::Cell::empty_ref());
 
                 // Skip continuation cells (width==0)
                 if cell.width == 0 {
                     continue;
                 }
+
+                if previous.is_some_and(|p| cell.grapheme.len() == 1 && cell.bg == p.bg && cell.fg == p.fg
+                    && cell.attrs == p.attrs && cell.hyperlink.is_none()
+                    && cell.underline_style == terminal::grid::UnderlineStyle::None)
+                {
+                    continue;
+                }
+                previous = uniform.then_some(cell);
 
                 if cell.underline_style != terminal::grid::UnderlineStyle::None || cell.hyperlink.is_some() {
                     row_paint[row].first_underline = row_paint[row].first_underline.min(col);
@@ -6608,6 +6630,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // The background will be handled specially in Pass 2
                 // Use floor() for x2 to avoid overlap with transition cell
                 if is_transition {
+                    previous = None;
                     if let Some((start, run_color)) = run_start.take() {
                         if run_color[3] > 0.0 {
                             let x1 = (margin_x + start as f32 * cell_w).floor();
@@ -6905,9 +6928,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let mut ligature_skip_until: usize = 0;
             // The placeholder cell directly to the left, for inheritance
             let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
+            // Neighboring cells usually share a style. Reuse its colors
+            // unless a highlight makes them depend on the column.
+            let uniform = row_selection.is_none() && row_search_matches.is_empty();
+            let mut last_colors: Option<(&terminal::grid::Cell, [f32; 4], [f32; 3], f32)> = None;
+            let cells = if first_col < glyph_cols { source.cells() } else { &[] };
             for col in first_col..glyph_cols {
-                let cell = term.display_cell(row, col);
+                let cell = &cells[col];
                 if cell.width == 0 {
+                    continue;
+                }
+                if cell.grapheme == " " && !cell.attrs.intersects(
+                    terminal::grid::CellAttrs::OVERLINE | terminal::grid::CellAttrs::STRIKE)
+                {
                     continue;
                 }
 
@@ -6941,7 +6974,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // Strikethrough: deferred to after glyph rendering (drawn on top of text)
 
                 let grapheme = &cell.grapheme;
-                let first_ch = grapheme.chars().next().unwrap_or(' ');
+                let first_ch = cell.ch();
+                // One byte is always a letter from a text font. Skip the
+                // checks for drawn symbols, icons and emoji.
+                let ascii = grapheme.len() == 1;
 
                 // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
                 if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
@@ -6981,19 +7017,26 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         break 'cell_ink;
                     }
                     // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
-                    let fg = dim(cell, col, foreground_at(cell, col));
-
-                    let bg_rgba = if is_inverse {
-                        effective_fg(&cell.fg)
-                    } else {
-                        effective_bg(&cell.bg)
+                    let (fg, bg, lcd_mix) = match last_colors {
+                        Some((last, fg, bg, mix)) if last.fg == cell.fg && last.bg == cell.bg
+                            && last.attrs == cell.attrs => (fg, bg, mix),
+                        _ => {
+                            let fg = dim(cell, col, foreground_at(cell, col));
+                            let bg_rgba = if is_inverse {
+                                effective_fg(&cell.fg)
+                            } else {
+                                effective_bg(&cell.bg)
+                            };
+                            let bg = highlighted_bg(col, bg_rgba);
+                            let mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
+                            if uniform { last_colors = Some((cell, fg, bg, mix)); }
+                            (fg, bg, mix)
+                        }
                     };
-
-                    let bg = highlighted_bg(col, bg_rgba);
-                    let first_char = cell.ch();
+                    let first_char = first_ch;
 
                     // Use the final cell background for antialiased corners.
-                    if ('─'..='╿').contains(&first_char)
+                    if !ascii && ('─'..='╿').contains(&first_char)
                         && draw_box_drawing(
                             first_char, x, y, cell_pixel_w, cell_h, fg, bg,
                             &glyph_atlas, &mut text_renderer,
@@ -7005,7 +7048,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Half-block and Powerline characters: draw as pixel-perfect rectangles
                     // This prevents visible lines caused by font glyph antialiasing
                     let cp = first_char as u32;
-                    if is_transition_char(first_char) {
+                    if !ascii && is_transition_char(first_char) {
                         let cell_pixel_w = cell.width as f32 * cell_w;
                         let is_powerline = constants::is_powerline(cp);
                         let is_block_element = constants::is_block_element(cp);
@@ -7317,8 +7360,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 glyph_atlas.ensure_glyph(first_char);
                                 let baseline_y = (y + ascent).round();
 
-                                let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
-
                                 text_renderer.push_text_with_bg_lcd(
                                     grapheme,
                                     x,
@@ -7362,14 +7403,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if !emoji_drawn { 'glyph: {
                         let baseline_y = (y + ascent).round();
 
-                        let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
-
-                        if let Some(bar) = progress_bar(cell, &mut glyph_atlas) {
+                        if let Some(bar) = (!ascii).then(|| progress_bar(cell, &mut glyph_atlas)).flatten() {
                             text_renderer.push_glyph_with_info(&bar, x, baseline_y, fg, bg, lcd_mix);
                             break 'glyph;
                         }
-                        let font_style = rendered_style(cell, &mut glyph_atlas);
-                        if is_narrow_icon(cell, font_style) {
+                        let font_style = if ascii { cell_font_style(cell.attrs) }
+                            else { rendered_style(cell, &mut glyph_atlas) };
+                        if !ascii && is_narrow_icon(cell, font_style) {
                             let boundary = |start: usize, end: usize| {
                                 start == col + 1 || end == col + 1
                             };
@@ -7392,7 +7432,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let glyph_start = text_renderer.instance_count();
                         // Try ligature rendering via shaped glyph map
                         let mut shaped_drawn = false;
-                        if grapheme.len() > first_char.len_utf8() {
+                        if !ascii && grapheme.len() > first_char.len_utf8() {
                             if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, font_style, &font_data) {
                                 for glyph in glyphs {
                                     text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);

@@ -14,11 +14,18 @@ pub fn is_selector(ch: char) -> bool {
 }
 
 /// Glyph ID based lookup key
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct GlyphKey {
     pub font_idx: u8,
     pub glyph_id: u16,
+}
+
+// Looked up for every drawn glyph, so mix both fields in one step.
+impl std::hash::Hash for GlyphKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(u32::from(self.font_idx) << 16 | u32::from(self.glyph_id));
+    }
 }
 
 /// Glyph key with subpixel phase
