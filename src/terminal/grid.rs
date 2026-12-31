@@ -1311,7 +1311,21 @@ impl Row {
     }
 
     fn expand(&self) -> Vec<Cell> {
-        let mut cells: Vec<Cell> = self.ascii.iter().map(|&byte| {
+        self.expand_prefix(self.ascii.len())
+    }
+
+    fn expand_for_reflow(&self, wrapped: bool) -> Vec<Cell> {
+        if wrapped { return self.expand(); }
+        // Only plain trailing spaces can be omitted. Keep one after a
+        // styled suffix so trailing_fill cannot extend its background.
+        let mut end = self.ascii.len();
+        let keep = self.rich_end() + 1;
+        while end > keep && self.ascii[end - 1] == b' ' { end -= 1; }
+        self.expand_prefix(end)
+    }
+
+    fn expand_prefix(&self, end: usize) -> Vec<Cell> {
+        let mut cells: Vec<Cell> = self.ascii[..end].iter().map(|&byte| {
             let mut cell = Cell::empty();
             if byte.is_ascii() && byte != b' ' {
                 cell.grapheme = char_to_smolstr(byte as char);
@@ -5898,9 +5912,9 @@ impl Grid {
                 } else if line.cells.is_empty() {
                     // Keep the temporary expansion as the logical line instead
                     // of cloning its cells or filling the history cache.
-                    line.cells = row.expand();
+                    line.cells = row.expand_for_reflow(wrapped);
                 } else {
-                    line.cells.extend(row.expand());
+                    line.cells.extend(row.expand_for_reflow(wrapped));
                 }
                 if !wrapped { break; }
                 // Reflow inserts fresh padding if a wide character wraps again.
@@ -6246,6 +6260,22 @@ mod tests {
         assert_eq!(g.cell(0, 12).ch(), '二');
         assert_eq!(g.cell(0, 13).width, 0);
         assert_eq!(g.cell(0, 14).ch(), ' ');
+    }
+
+    #[test]
+    fn reflow_trims_only_unwrapped_plain_padding() {
+        let mut cells = vec![Cell::default(); 80];
+        cells[4].bg = Color::Indexed(3);
+        let row = Row::from_cells(&cells).unwrap();
+        assert_eq!(row.expand_for_reflow(true), cells);
+        assert_eq!(row.expand_for_reflow(false), cells[..6]);
+        cells[13].hyperlink = Some(Arc::new(Hyperlink { id: None, url: "file:a".into() }));
+        let row = Row::from_cells(&cells).unwrap();
+        assert_eq!(row.expand_for_reflow(false), cells[..15]);
+        for width in 2..=100 {
+            assert_eq!(reflow_line(row.expand_for_reflow(false), width, 0),
+                       reflow_line(cells.clone(), width, 0));
+        }
     }
 
     #[test]
