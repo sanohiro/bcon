@@ -833,6 +833,14 @@ unsafe fn printable_avx2(bytes: &[u8]) -> usize {
     }
 }
 
+/// Colored grep output and prompts erase the rest of the row many times.
+#[inline]
+fn all_spaces(bytes: &[u8]) -> bool {
+    let mut blocks = bytes.chunks_exact(16);
+    blocks.by_ref().all(|block| u128::from_ne_bytes(block.try_into().unwrap()) == u128::from_ne_bytes([b' '; 16]))
+        && blocks.remainder().iter().all(|&b| b == b' ')
+}
+
 // With the high bit set, each subtraction stays in its own byte.
 #[inline]
 fn printable_words(bytes: &[u8]) -> usize {
@@ -1237,7 +1245,7 @@ impl Row {
         let bg = pen.bg;
         if usize::from(*end) != self.ascii.len() || usize::from(*end) <= col || usize::from(*start) > col
             || *pen != (Pen { bg, ..Pen::default() }) || self.links.as_ref().is_some_and(|l| l.last().is_some_and(|l| usize::from(l.1) > col))
-            || self.ascii[col..].iter().any(|&b| b != b' ') { return None; }
+            || !all_spaces(&self.ascii[col..]) { return None; }
         if usize::from(*start) == col { self.spans.pop(); } else { *end = col as u16; }
         Some(bg)
     }
@@ -3581,7 +3589,7 @@ impl Grid {
         let same = line.rich_end() <= start && bg == Color::Default
             || line.links.is_none() && matches!(line.spans.last(), Some(Span::Styled { start: first, end: last, pen })
                 if usize::from(*first) <= start && usize::from(*last) >= end && *pen == (Pen { bg, ..Pen::default() }));
-        same && line.ascii[start..end].iter().all(|&b| b == b' ')
+        same && all_spaces(&line.ascii[start..end])
     }
 
     pub fn protected(&self) -> bool {
