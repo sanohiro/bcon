@@ -106,7 +106,9 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
 }
 
 fn refresh_period(display: &drm::DisplayConfig) -> Duration {
-    Duration::from_micros(1_000_000 / display.mode.vrefresh().max(1) as u64)
+    // Some virtual modes report 0.
+    let hz = match display.mode.vrefresh() { 0 => 60, hz => hz };
+    Duration::from_micros(1_000_000 / u64::from(hz))
 }
 
 fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
