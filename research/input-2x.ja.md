@@ -118,13 +118,6 @@ Mutter の「静止後はすぐ描く」を基本にし、見積もりが周期�
 | IME を許可するか調べる処理 | キーごとに `/proc` の全プロセスを調べる。同じ走査を C で再現すると、141 プロセスで平均 0.09〜0.10 ms、541 プロセスで 0.23〜0.25 ms。変換中は返答を受けたときにも走る |
 | 描画スレッドの分離 | [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/src/renderer/Thread.zig) の構成。virtio では描画と swap が合計 1 ms 未満で効果は小さい。vkms の毎秒 200 行ではキーの処理開始まで中央値 5.6 ms 待っており、ソフトウェア描画なら効く可能性がある。変更は大きい |
 
-## 機能として判断が要るもの
-
-ssh 先の反応が遅いとき、返事を待たずに文字を仮表示する方法がある。
-[mosh](https://github.com/mobile-shell/mosh/blob/master/src/frontend/terminaloverlay.cc) は送信間隔が 30 ms を超えると表示し、20 ms 以下で止める。
-[VS Code](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/terminalContrib/typeAhead/browser/terminalTypeAheadAddon.ts) は過去の予測の正答率と遅延を見て切り替える。
-体感への効果は大きいが、外れた文字が一瞬見える。速度の調整ではなく新機能なので、入れるかどうかを先に決める。
-
 ## 見送るもの
 
 | 方法 | 理由 |
@@ -135,6 +128,7 @@ ssh 先の反応が遅いとき、返事を待たずに文字を仮表示する�
 | マウスカーソルの描画 | ハードウェアカーソルは、すでにフレームを描かずに動かしている |
 | GPU に表示の締め切りを伝える | [カーネルの共通処理](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_atomic_helper.c)が、フリップ時に次の表示時刻を設定する |
 | ボタンのチャタリング除去とタップ判定の時間 | libinput 内部の固定値 |
+| ssh 先の返事を待たずに文字を仮表示する | 遅れの原因は通信で、bcon の速度とは別の話。[mosh](https://github.com/mobile-shell/mosh/blob/master/src/frontend/terminaloverlay.cc)、[VS Code](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/terminalContrib/typeAhead/browser/terminalTypeAheadAddon.ts)、[WezTerm](https://github.com/wezterm/wezterm/blob/main/wezterm-client/src/pane/renderable.rs) にはあるが、WezTerm では自身がリモートに接続した画面だけで働く。kitty、Alacritty、Ghostty、kmscon では見つからなかった。foot は一部のソースしか確認できていない |
 
 ## 進める順番
 
