@@ -5674,8 +5674,9 @@ mod animation_tests {
                 for (i, time) in times.iter_mut().enumerate() {
                     let start = std::time::Instant::now();
                     for chunk in frames[i % 2].as_bytes().chunks(4096) { feed_output(&mut t, chunk); }
+                    // Include the cells the renderer reads, so deferred work counts.
+                    if drawn { for row in 0..50 { std::hint::black_box(t.grid.display_row(row, 0).unwrap().cells()); } }
                     *time = start.elapsed();
-                    if drawn { for row in 0..50 { let _ = t.grid.screen_row(row); } }
                 }
                 times.sort();
                 report += &format!("  {} {:?}", if drawn { "drawn" } else { "unread" }, times[200]);
