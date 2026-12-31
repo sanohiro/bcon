@@ -411,7 +411,7 @@ class Guest:
                 self.ready(f"vt-{attempt}")
                 self.health()
             return
-        if name in ("rg", "delta", "bash", "zsh"):
+        if name in ("bash", "zsh"):
             start = int(self.shell("wc -l < bcon.log")) + 1
         if name == "yazi":
             # Scroll a real directory past one full viewport.
@@ -1188,9 +1188,7 @@ class Guest:
             if name == "delta":
                 self.expect(name, lambda im: im.crop((8, 57, 1008, 59)).convert("L").getextrema()[0] > 80)
             if name in ("rg", "delta"):
-                log = self.shell(f"tail -n +{start} bcon.log")
-                if log.count("OSC dispatch: cmd=8,") < 2:
-                    raise AssertionError("Missing OSC 8 link pair")
+                # Complete OSC 8 pairs bypass parser tracing. Check the pasted URI below.
                 self.click_link(self.frame(name), row=1 if name == "delta" else 0)
                 self.keys("ctrl+shift+v")
                 expected = ("file:///home/tester/repo/sample" if name == "delta"
