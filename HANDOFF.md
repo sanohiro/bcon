@@ -15,8 +15,10 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   another stay smooth and that `BCON_LATENCY=1` shows a shorter flip time.
 - GPU priority and candidates 4 and 5 (immediate flips and VRR) need a
   physical GPU and display. Nothing else is left to measure on the Mac.
-- The user makes the final call on coasting strength, the 150 ms half-page
-  step and tab swipes with a physical touchpad.
+- On December 31 the user tried the Parallels guest and approved two-finger
+  scrolling, held keys in nvim and typing. The guest only sees a mouse with a
+  high-resolution wheel, so bcon's own coasting and three-finger tab swipes
+  still need the user's call on a physical touchpad.
 
 Repeated the eight x86-64 KVM cases on `7917356` after the swipe, pixel
 scrolling and frame timing changes. All passed, as on `0eae2ec`. Inspected
