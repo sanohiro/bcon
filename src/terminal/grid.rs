@@ -928,6 +928,21 @@ unsafe fn decode_wide_avx2(bytes: &[u8], dst: &mut [u8]) -> (usize, u16) {
     (n, last)
 }
 
+/// The columns of a character that needs no context. Emoji, controls and
+/// combining marks have none.
+#[inline]
+fn text_width(cp: u16) -> Option<(char, usize)> {
+    let ch = char::from_u32(cp.into())?;
+    let width = match cp {
+        // Box drawing, block elements and Braille need no table lookup.
+        0x2500..=0x259f | 0x2800..=0x28ff => 1,
+        _ if ordinary_wide(cp) => 2,
+        _ if is_emoji_presentation(cp.into()) => return None,
+        _ => ch.width().filter(|width| (1..=2).contains(width))?,
+    };
+    Some((ch, width))
+}
+
 /// The character a `Span::Narrow` column holds.
 #[inline]
 fn narrow_char(page: u8, low: u8) -> char {
@@ -1452,14 +1467,9 @@ impl Row {
         // Columns from `run` on are narrow, share `page` and need a span.
         let (mut run, mut page) = (start, 0);
         while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
-            let Some(ch) = char::from_u32(cp.into()) else { break };
-            // Box drawing, block elements and Braille need no table lookup.
-            let width = if matches!(cp, 0x2500..=0x259f | 0x2800..=0x28ff) { 1 } else {
-                // append_emoji looks for a selector after these bases.
-                if is_emoji_presentation(cp.into()) || (used != 0 && has_emoji_variation(ch)) { break; }
-                match ch.width() { Some(width @ 1..=2) => width, _ => break }
-            };
-            if col + width > self.ascii.len() { break; }
+            let Some((ch, width)) = text_width(cp) else { break };
+            // append_emoji looks for a selector after these bases.
+            if col + width > self.ascii.len() || (used != 0 && has_emoji_variation(ch)) { break; }
             let [low, high] = cp.to_le_bytes();
             if (width == 2 || high != page) && run != col {
                 self.mark_narrow(run, col, page, pen);
@@ -3104,7 +3114,7 @@ impl Grid {
         let styled = self.pen != Pen::default();
         let Some(line) = self.cells.get_mut(self.cursor_row) else { return 0 };
         let fill = line.open_fill(col);
-        if !line.can_append(col) { return 0; }
+        if !line.can_append(col) { return self.overwrite_cells(bytes); }
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
         let mut used = 0;
         while used < bytes.len() && col < self.cols {
@@ -3147,6 +3157,39 @@ impl Grid {
         line.close_fill(col, fill);
         if used > 0 {
             if let Some(link) = &self.current_hyperlink { line.link(start, col, link); }
+            self.cursor_col = col;
+            self.mark_edited(self.cursor_row);
+        }
+        used
+    }
+
+    /// Replace cells in the middle of a row. Leave a character that would
+    /// split a wide cell to put_char.
+    fn overwrite_cells(&mut self, bytes: &[u8]) -> usize {
+        let (mut used, mut col) = (0, self.cursor_col);
+        while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
+            let Some((ch, width)) = text_width(cp) else { break };
+            let Some(target) = self.cells[self.cursor_row].get_mut(col..col + width) else { break };
+            if !matches!((width, target[0].width), (1, 1) | (2, 2)) && target.iter().any(|c| c.width != 1) { break; }
+            let head = Cell {
+                grapheme: char_to_smolstr(ch),
+                fg: self.pen.fg,
+                bg: self.pen.bg,
+                attrs: self.pen.attrs,
+                width: width as u8,
+                hyperlink: self.current_hyperlink.clone(),
+                underline_style: self.pen.underline_style,
+                underline_color: self.pen.underline_color,
+            };
+            if let [_, tail] = target {
+                *tail = Cell { grapheme: SmolStr::new_inline(""), width: 0, ..head.clone() };
+            }
+            target[0] = head;
+            self.last_char = ch;
+            used += len;
+            col += width;
+        }
+        if used != 0 {
             self.cursor_col = col;
             self.mark_edited(self.cursor_row);
         }
