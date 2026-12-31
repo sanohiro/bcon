@@ -1,6 +1,33 @@
 # Agent Handoff
 
-## No active task
+## Paused for handoff — 2.x performance research, December 31
+
+Resume on `2.x` when requested. Check `git status -sb` and the branch tip first.
+All work through `1991e78` is committed. No pending edits or running benchmarks.
+Older entries below are historical.
+
+- Goal: use the [OSS source list](research/reading-list.ja.md) to improve existing
+  performance. Read the linked experiments before repeating a trial. Investigate
+  one candidate, implement and benchmark against its parent, check correctness,
+  keep the change if worthwhile or record the rejection, review and commit,
+  then repeat until the user stops or no meaningful gains remain.
+- The [latest round](research/deep-2x.ja.md) covers seven adoptions and two
+  rejections since `2db9058`. CSI batching, OSC 8 storage, parser reuse, Sixel
+  and reflow improved. Plain ASCII results varied across environments.
+- Next lead: profile atlas growth frequency and upload stalls on a physical GPU
+  before trying glyphon's texture copy approach. Sparse uploads already split
+  in `src/font/mod.rs`. Previous virgl and llvmpipe results diverged.
+  AVX2 parity with NEON was deferred by the user. No native x86_64 results.
+- Linux ARM64 debug and release each passed 818 unit tests. Two CLI and nine
+  Parallels virgl tests passed. Split and unsplit screenshots matched baseline.
+  Parallels is allowed. The guest is back on tty2. Keep its installed bcon intact.
+- Reproduce on Linux from each revision with the same release build settings,
+  alternating order and comparing medians. For the original baseline add only
+  the benchmark inputs from the later revision.
+
+```sh
+cargo test --locked --release --bin bcon bench_history_rows bench_history_memory bench_sixel_decode -- --ignored --nocapture --test-threads=1
+```
 
 ## Source audit of December 25
 
