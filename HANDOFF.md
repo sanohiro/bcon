@@ -15,13 +15,12 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   another stay smooth and that `BCON_LATENCY=1` shows a shorter flip time.
 - GPU priority and candidates 4 and 5 (immediate flips and VRR) need a
   physical GPU and display. Nothing else is left to measure on the Mac.
-- Please repeat the KVM cases below on the current tip. Swipes, pixel
-  scrolling and frame timing changed after `0eae2ec`.
 - The user makes the final call on coasting strength, the 150 ms half-page
   step and tab swipes with a physical touchpad.
 
-x86-64 KVM checks complete on `0eae2ec`. All eight cases passed, with PNGs
-inspected. See the [input results](research/input-2x.ja.md#x86-64-kvm-での入力とコンソールの確認).
+Repeated the eight x86-64 KVM cases on `7917356` after the swipe, pixel
+scrolling and frame timing changes. All passed, as on `0eae2ec`. Inspected
+the PNGs and confirmed all five VT releases. See the [input results](research/input-2x.ja.md#x86-64-kvm-での入力とコンソールの確認).
 The pointer test now starts bcon@tty4 for the direct VT backend and keeps
 the libseat tab and zoom check on tty2. The original test queried the journal
 of an unstarted service. With the corrected test, `625a6ae` failed two of
