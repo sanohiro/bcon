@@ -720,7 +720,10 @@ enum Span {
     // Only span-free columns may be read directly as ASCII.
     Wide { start: u16, end: u16, pen: Pen },
     Styled { start: u16, end: u16, pen: Pen },
-    /// One scalar, repeated to `end`. Rules and bars are long runs.
+    /// Single-width BMP characters sharing a high byte, such as Cyrillic
+    /// words or rules. Each column byte holds the low byte.
+    Narrow { start: u16, end: u16, page: u8, pen: Pen },
+    /// One emoji or supplementary scalar, repeated to `end`.
     Glyph { start: u16, end: u16, pen: Pen, ch: char, shape: Shape },
     /// Several scalars in the default style.
     Cluster { start: u16, shape: Shape, text: SmolStr },
@@ -762,21 +765,21 @@ struct Symbol {
 impl Span {
     fn start(&self) -> usize {
         usize::from(match self {
-            Self::Styled { start, .. } | Self::Wide { start, .. } | Self::Glyph { start, .. }
+            Self::Styled { start, .. } | Self::Wide { start, .. } | Self::Narrow { start, .. } | Self::Glyph { start, .. }
                 | Self::Cluster { start, .. } | Self::Rich { start, .. } => *start,
         })
     }
 
     fn end(&self) -> usize {
         match self {
-            Self::Styled { end, .. } | Self::Wide { end, .. } | Self::Glyph { end, .. } => usize::from(*end),
+            Self::Styled { end, .. } | Self::Wide { end, .. } | Self::Narrow { end, .. } | Self::Glyph { end, .. } => usize::from(*end),
             Self::Cluster { start, shape, .. } | Self::Rich { start, shape, .. } => usize::from(*start) + shape.width(),
         }
     }
 
     fn pen(&self) -> Option<&Pen> {
         match self {
-            Self::Styled { pen, .. } | Self::Wide { pen, .. } | Self::Glyph { pen, .. } => Some(pen),
+            Self::Styled { pen, .. } | Self::Wide { pen, .. } | Self::Narrow { pen, .. } | Self::Glyph { pen, .. } => Some(pen),
             Self::Cluster { .. } => None,
             Self::Rich { data, .. } => Some(&data.1),
         }
@@ -925,6 +928,12 @@ unsafe fn decode_wide_avx2(bytes: &[u8], dst: &mut [u8]) -> (usize, u16) {
     (n, last)
 }
 
+/// The character a `Span::Narrow` column holds.
+#[inline]
+fn narrow_char(page: u8, low: u8) -> char {
+    char::from_u32(u16::from_le_bytes([low, page]).into()).unwrap()
+}
+
 /// Decode one complete two- or three-byte UTF-8 sequence.
 #[inline]
 fn decode_bmp(bytes: &[u8]) -> Option<(u16, usize)> {
@@ -1020,7 +1029,7 @@ impl Row {
             Some(cells) => cells.iter().any(|c| c.attrs.contains(CellAttrs::IS_EMOJI)
                 || c.ch() as u32 >= 0x1f000),
             None => self.spans.iter().any(|s| match s {
-                Span::Styled { .. } | Span::Wide { .. } => false,
+                Span::Styled { .. } | Span::Wide { .. } | Span::Narrow { .. } => false,
                 Span::Glyph { shape, ch, .. } => shape.contains(Shape::EMOJI) || *ch as u32 >= 0x1f000,
                 Span::Cluster { shape, text, .. } => shape.contains(Shape::EMOJI)
                     || text.chars().next().is_some_and(|ch| ch as u32 >= 0x1f000),
@@ -1054,14 +1063,15 @@ impl Row {
         if self.rich_end() > col {
             let keep = self.spans.partition_point(|span| span.start() < col);
             let split = self.spans[..keep].last().is_some_and(|span| span.end() > col && match span {
-                Span::Styled { .. } => false,
+                Span::Styled { .. } | Span::Narrow { .. } => false,
                 Span::Wide { start, .. } => (at - start) % 2 != 0,
                 Span::Glyph { start, shape, .. } => usize::from(at - start) % shape.width() != 0,
                 Span::Cluster { .. } | Span::Rich { .. } => true,
             });
             if split { return false; }
             self.spans.truncate(keep);
-            if let Some(Span::Styled { end, .. } | Span::Wide { end, .. } | Span::Glyph { end, .. }) = self.spans.last_mut() {
+            if let Some(Span::Styled { end, .. } | Span::Wide { end, .. } | Span::Narrow { end, .. }
+                | Span::Glyph { end, .. }) = self.spans.last_mut() {
                 *end = at.min(*end);
             }
             if let Some(links) = &mut self.links {
@@ -1239,6 +1249,8 @@ impl Row {
                 let cp = u16::from_le_bytes([self.ascii[col - 1], self.ascii[col]]);
                 Symbol { start: col - 1, text: one(char::from_u32(cp.into())?), pen: pen.clone(), shape: Shape::WIDE }
             }
+            Some(Span::Narrow { page, pen, .. }) =>
+                Symbol { start: col, text: one(narrow_char(*page, self.ascii[col])), pen: pen.clone(), shape: Shape::empty() },
             Some(Span::Glyph { pen, ch, shape, .. }) =>
                 Symbol { start: col + 1 - shape.width(), text: one(*ch), pen: pen.clone(), shape: *shape },
             Some(Span::Cluster { start, shape, text }) =>
@@ -1253,7 +1265,7 @@ impl Row {
         let at = symbol.start as u16;
         if let Some(span) = self.spans.last_mut().filter(|s| s.end() > symbol.start) {
             match span {
-                Span::Styled { start, end, .. } | Span::Wide { start, end, .. }
+                Span::Styled { start, end, .. } | Span::Wide { start, end, .. } | Span::Narrow { start, end, .. }
                     | Span::Glyph { start, end, .. } if *start < at => *end = at,
                 _ => { self.spans.pop(); }
             }
@@ -1288,6 +1300,12 @@ impl Row {
 
     #[inline]
     fn push_glyph(&mut self, at: usize, ch: char, shape: Shape, pen: &Pen) {
+        if shape.is_empty() && ch.len_utf16() == 1 {
+            let [low, page] = (ch as u16).to_le_bytes();
+            self.ascii[at] = low;
+            self.mark_narrow(at, at + 1, page, pen);
+            return;
+        }
         let (start, end) = (at as u16, (at + shape.width()) as u16);
         if let Some(Span::Glyph { end: last, pen: prev, ch: same, shape: prev_shape, .. }) = self.spans.last_mut() {
             if *last == start && *same == ch && *prev_shape == shape && prev == pen {
@@ -1427,8 +1445,12 @@ impl Row {
     /// Append other BMP characters that fill one or two cells on their own.
     /// Combining marks, emoji and split sequences go through put_char.
     /// Return the bytes and columns written.
+    // Keep the hot wide and emoji arms of the text loop small.
+    #[inline(never)]
     fn append_bmp(&mut self, start: usize, bytes: &[u8], pen: &Pen, last: &mut char) -> (usize, usize) {
         let (mut used, mut col) = (0, start);
+        // Columns from `run` on are narrow, share `page` and need a span.
+        let (mut run, mut page) = (start, 0);
         while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
             let Some(ch) = char::from_u32(cp.into()) else { break };
             // Box drawing, block elements and Braille need no table lookup.
@@ -1438,13 +1460,36 @@ impl Row {
                 match ch.width() { Some(width @ 1..=2) => width, _ => break }
             };
             if col + width > self.ascii.len() { break; }
-            if width == 2 { self.push_wide(col, cp, pen); }
-            else { self.push_glyph(col, ch, Shape::empty(), pen); }
+            let [low, high] = cp.to_le_bytes();
+            if (width == 2 || high != page) && run != col {
+                self.mark_narrow(run, col, page, pen);
+                run = col;
+            }
+            if width == 2 {
+                self.push_wide(col, cp, pen);
+                run += 2;
+            } else {
+                self.ascii[col] = low;
+                page = high;
+            }
             col += width;
             used += len;
             *last = ch;
         }
+        if run != col { self.mark_narrow(run, col, page, pen); }
         (used, col - start)
+    }
+
+    #[inline]
+    fn mark_narrow(&mut self, start: usize, end: usize, page: u8, pen: &Pen) {
+        let (start, end) = (start as u16, end as u16);
+        if let Some(Span::Narrow { end: last, page: same, pen: prev, .. }) = self.spans.last_mut() {
+            if *last == start && *same == page && prev == pen {
+                *last = end;
+                return;
+            }
+        }
+        self.spans.push(Span::Narrow { start, end, page, pen: pen.clone() });
     }
 
     fn mark_wide(&mut self, start: usize, end: usize, pen: &Pen) {
@@ -1502,6 +1547,9 @@ impl Row {
                 Span::Wide { .. } => for col in range.step_by(2) {
                     let cp = u16::from_le_bytes([self.ascii[col], self.ascii[col + 1]]);
                     put(col, char_to_smolstr(char::from_u32(cp.into()).unwrap()), Shape::WIDE);
+                },
+                Span::Narrow { page, .. } => for col in range {
+                    put(col, char_to_smolstr(narrow_char(*page, self.ascii[col])), Shape::empty());
                 },
                 Span::Glyph { ch, shape, .. } => for col in range.step_by(shape.width()) {
                     put(col, char_to_smolstr(*ch), *shape);
@@ -3026,21 +3074,22 @@ impl Grid {
         while used < bytes.len() && col < self.cols {
             let rest = &bytes[used..];
             match rest[0] {
-                0xc2..=0xf0 => {
-                    let ruled = matches!(rest, [0xe2, 0x94..=0x95 | 0xa0..=0xa3, ..]);
-                    let (mut n, mut width) = match rest[0] {
-                        0xe3..=0xe9 => {
-                            let n = line.append_wide(col, rest, &self.pen, &mut self.last_char);
-                            (n, n / 3 * 2)
-                        }
-                        0xe2 | 0xf0 if !ruled && col + 1 < self.cols =>
-                            (line.append_emoji(col, rest, &self.pen, &mut self.last_char), 2),
-                        _ => (0, 0),
-                    };
-                    if n == 0 { (n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char); }
-                    if n == 0 { break; }
-                    used += n;
-                    col += width;
+                0xe3..=0xe9 => {
+                    let n = line.append_wide(col, rest, &self.pen, &mut self.last_char);
+                    if n != 0 {
+                        used += n;
+                        col += n / 3 * 2;
+                        continue;
+                    }
+                }
+                // No box, block or Braille character starts an emoji.
+                0xe2 | 0xf0 if col + 1 < self.cols && !matches!(rest.get(1), Some(0x94 | 0x95 | 0xa0..=0xa3)) => {
+                    let n = line.append_emoji(col, rest, &self.pen, &mut self.last_char);
+                    if n != 0 {
+                        used += n;
+                        col += 2;
+                        continue;
+                    }
                 }
                 b' '..=b'~' if matches!(charset, Charset::Ascii) => {
                     let n = printable_prefix(&rest[..rest.len().min(self.cols - col)]);
@@ -3049,9 +3098,15 @@ impl Grid {
                     self.last_char = rest[n - 1] as char;
                     used += n;
                     col += n;
+                    continue;
                 }
+                0xc2..=0xef => {}
                 _ => break,
             }
+            let (n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char);
+            if n == 0 { break; }
+            used += n;
+            col += width;
         }
         line.close_fill(col, fill);
         if used > 0 {
@@ -3967,6 +4022,11 @@ impl Grid {
                     line.push(char::from_u32(cp.into()).unwrap());
                     columns.resize(line.len(), bounds(col, col + 2));
                     col += 2;
+                },
+                Span::Narrow { page, .. } => for &low in &row.ascii[col..span.end()] {
+                    line.push(narrow_char(*page, low));
+                    columns.resize(line.len(), bounds(col, col + 1));
+                    col += 1;
                 },
                 Span::Glyph { ch, shape, .. } => while col < span.end() {
                     line.push(*ch);
