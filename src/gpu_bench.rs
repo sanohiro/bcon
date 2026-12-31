@@ -630,10 +630,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         // Model the next glyph overlapping a red stroke and a green background.
         // The four RGB texels are blank, below the contrast cutoff, solid, blank.
         // Use a disposable region after all other atlas tests are complete.
-        atlas.bind(&gl, 0);
-        let mask: [u8; 12] = [0, 0, 0, 8, 8, 8, 255, 255, 255, 0, 0, 0];
-        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
-            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
+        atlas.upload_test_strip(&gl, 4, &[0, 8, 255, 0]);
         let glyph = crate::font::lcd_atlas::GlyphInfo {
             atlas: [8, 0, 8, 2], width: 4, height: 1, ..Default::default()
         };
@@ -659,9 +656,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
         // columns while changing only the destination cell background.
         let mut overhang = glyph;
         overhang.bearing_x = -2.;
-        let mask = [255, 255, 255, 128, 128, 128, 128, 128, 128, 255, 255, 255];
-        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 4, 0, 4, 1, glow::RGB,
-            glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&mask));
+        atlas.upload_test_strip(&gl, 4, &[255, 128, 128, 255]);
         let mut strips = Vec::new();
         for colors in [[0., 0.], [1., 1.], [0., 1.]] {
             tr.begin();
@@ -764,14 +759,7 @@ fn check_tone(
             height: 1,
             ..Default::default()
         };
-        let (format, channels) = match mode {
-            LcdMode::Grayscale => (glow::RED, 1),
-            LcdMode::LcdHorizontal => (glow::RGB, 3),
-            _ => unreachable!(),
-        };
-        let mask: Vec<u8> = (0..=255)
-            .flat_map(|a| std::iter::repeat_n(a, channels))
-            .collect();
+        let mask: Vec<u8> = (0..=255).collect();
         gl.viewport(0, 0, W as i32, H as i32);
         gl.clear_color(1., 1., 1., 1.);
         let mut reference = None;
@@ -779,18 +767,7 @@ fn check_tone(
         for size in [16., 12., 14., 15., 20., 16.] {
             atlas.resize(size);
             atlas.upload_if_dirty(gl);
-            atlas.bind(gl, 0);
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                4,
-                0,
-                256,
-                1,
-                format,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(&mask),
-            );
+            atlas.upload_test_strip(gl, 4, &mask);
             gl.clear(glow::COLOR_BUFFER_BIT);
             tr.begin();
             tr.push_glyph_scaled(

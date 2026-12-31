@@ -965,6 +965,22 @@ impl LcdGlyphAtlas {
         })
     }
 
+    /// Write a disposable coverage strip through the actual atlas transfer path.
+    #[cfg(test)]
+    pub(crate) fn upload_test_strip(&self, gl: &glow::Context, x: u32, mask: &[u8]) {
+        let channels = self.texture_format.channels;
+        let end = x + mask.len() as u32;
+        assert!(end <= self.atlas_width);
+        let mut row = vec![0; self.atlas_width as usize * channels];
+        for (&coverage, pixel) in mask.iter().zip(row[x as usize * channels..].chunks_exact_mut(channels)) {
+            pixel.fill(coverage);
+        }
+        let mut damage = super::AtlasDamage::default();
+        damage.add(x..end, 0..1);
+        self.bind(gl, 0);
+        self.texture_format.upload(gl, self.atlas_width, damage, &row);
+    }
+
     /// Upload to GPU
     pub fn upload_if_dirty(&mut self, gl: &glow::Context) {
         if self.damage.end() == 0 { return; }
