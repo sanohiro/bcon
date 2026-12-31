@@ -11,6 +11,7 @@ pub mod display_keys;
 pub mod ime;
 pub mod keyboard;
 pub mod pointer;
+pub mod repeat;
 pub(crate) mod layout;
 pub mod keycodes;
 

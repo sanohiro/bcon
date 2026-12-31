@@ -1108,6 +1108,7 @@ pub struct Terminal {
     rendered_match: Option<usize>,
     /// Internal clipboard
     pub clipboard: Clipboard,
+    repeats: crate::input::repeat::Repeats,
     /// Image registry (Sixel, Kitty, etc.)
     pub images: ImageRegistry,
     /// DCS sequence handler (during Sixel parsing)
@@ -1330,6 +1331,7 @@ impl Terminal {
             rendered_selection: None,
             rendered_match: None,
             clipboard: Clipboard::default(),
+            repeats: Default::default(),
             images: ImageRegistry::new(),
             dcs_handler: None,
             kitty_decoder: None,
@@ -1754,6 +1756,13 @@ impl Terminal {
     }
     pub fn wants_write(&self) -> bool {
         self.pty.wants_write()
+    }
+    /// Whether the program can take another repeat of a held key.
+    pub fn allows_repeat(&mut self) -> bool {
+        self.repeats.allow(self.pty.input_unread(), std::time::Instant::now())
+    }
+    pub fn note_key(&mut self, repeat: bool) {
+        if repeat { self.repeats.sent(self.pty.input_unread(), std::time::Instant::now()) } else { self.repeats = Default::default() }
     }
     pub fn child_failed(&self) -> bool {
         self.pty.failed()

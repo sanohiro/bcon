@@ -609,6 +609,30 @@ impl Pty {
         !self.pending_input.borrow().is_empty()
     }
 
+    /// Bytes that a program reading single keys has yet to read. Lines typed
+    /// ahead, such as blank lines under `tail -f`, do not count. Programs
+    /// that queue keys themselves look idle here.
+    pub fn input_unread(&self) -> usize {
+        if self.settings().is_none_or(|s| s.c_lflag & libc::ICANON != 0) { return 0; }
+        let waiting = self.pending_input.borrow().len();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            // Close the peer right away. Holding it open would hide the exit
+            // of the last program on this terminal.
+            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+            // SAFETY: the kernel returns a new descriptor that we own.
+            let peer = unsafe {
+                let fd = libc::ioctl(self.master_fd(), libc::TIOCGPTPEER, flags);
+                if fd < 0 { return waiting; }
+                OwnedFd::from_raw_fd(fd)
+            };
+            waiting + unread_bytes(peer.as_raw_fd())
+        }
+        #[cfg(not(target_os = "linux"))]
+        waiting
+    }
+
     pub fn write_all(&self, data: &[u8]) -> Result<()> {
         self.write(data).map(|_| ())
     }
@@ -794,15 +818,19 @@ impl Pty {
         (group > 0).then_some(group)
     }
 
+    fn settings(&self) -> Option<libc::termios> {
+        let mut settings = std::mem::MaybeUninit::uninit();
+        // SAFETY: tcgetattr fills the structure when it succeeds.
+        unsafe {
+            (libc::tcgetattr(self.master_fd(), settings.as_mut_ptr()) == 0).then(|| settings.assume_init())
+        }
+    }
+
     /// Line-oriented password prompts suppress echo. Full-screen TUIs also
     /// disable echo but normally select noncanonical input. A privileged
     /// foreground job must never receive keys through a user's input method.
     pub fn ime_group(&self) -> Option<i32> {
-        let mut settings = std::mem::MaybeUninit::uninit();
-        if unsafe { libc::tcgetattr(self.master_fd(), settings.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let flags = unsafe { settings.assume_init() }.c_lflag;
+        let flags = self.settings()?.c_lflag;
         if flags & (libc::ICANON | libc::ECHO) == libc::ICANON {
             return None;
         }
@@ -881,8 +909,13 @@ fn resolve_shell(mut shell: std::path::PathBuf, path: Option<&std::ffi::OsStr>) 
 }
 
 pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
+    unread_bytes(fd) > 0
+}
+
+fn unread_bytes(fd: RawFd) -> usize {
     let mut count = 0i32;
-    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) == 0 && count > 0 }
+    let known = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) } == 0;
+    if known { count.max(0) as usize } else { 0 }
 }
 
 fn child_state(pid: Pid) -> ChildState {
@@ -1182,6 +1215,51 @@ mod tests {
         assert!(matches!(waitpid(child.child_pid, None)?,
             nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)));
         child.state.set(ChildState::Exited);
+        Ok(())
+    }
+
+    #[test]
+    fn requires_pty_unread_input_is_visible_until_the_program_reads_it() -> Result<()> {
+        let spawn = |script: &str| -> Result<Pty> {
+            let mut cmd = Command::new("bash");
+            cmd.args(["--norc", "-c", script]);
+            unsafe { cmd.pre_exec(prepare_child_tty); }
+            let pty = Pty::spawn_command(cmd, open_pty(&Winsize {
+                ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+            })?, "xterm", &[])?;
+            let mut fd = libc::pollfd { fd: pty.master_fd(), events: libc::POLLIN, revents: 0 };
+            // Each script prints once its terminal mode is set.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+            Ok(pty)
+        };
+        let settles = |pty: &Pty, unread: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while pty.input_unread() != unread {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let busy = spawn("stty raw -echo; echo r; read -rsn1 -t 5 key; echo $key; sleep 5")?;
+        settles(&busy, 0);
+        busy.write(b"jj")?;
+        // The program reads only one of the two keys.
+        settles(&busy, 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(busy.input_unread(), 1);
+        // Holding Enter while a command runs still adds blank lines.
+        let lines = spawn("echo r; sleep 5")?;
+        lines.write(b"\n\n")?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(lines.input_unread(), 0);
+        // Checking must not keep the terminal open for a program that left.
+        let gone = spawn("stty raw -echo; echo r; sleep 0.1")?;
+        for _ in 0..40 {
+            gone.input_unread();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut fd = libc::pollfd { fd: gone.master_fd(), events: 0, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+        assert_ne!(fd.revents & libc::POLLHUP, 0);
         Ok(())
     }
 

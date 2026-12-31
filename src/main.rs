@@ -1320,11 +1320,13 @@ fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent)
     match raw.action {
         input::KeyAction::Press => term.grid.keyboard.note_press(raw.keycode),
         input::KeyAction::Release if !term.grid.keyboard.take_release(raw.keycode) => return,
+        input::KeyAction::Repeat if !term.allows_repeat() => return,
         _ => {}
     }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
         raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
         raw.num_lock);
+    if raw.action != input::KeyAction::Release { term.note_key(raw.action == input::KeyAction::Repeat); }
 }
 
 fn write_key(
