@@ -8779,8 +8779,13 @@ mod review_regression_tests {
             })
             .unwrap_or(false);
         run(&mut t, 't', std::path::Path::new("/tmp"), tmp_protected);
-        // A private staging dir is cleanable in every environment
-        let staging = tempfile::tempdir_in("/tmp").unwrap();
+        // A private staging dir is cleanable in every environment, including
+        // the group-writable umask of Ubuntu logins.
+        use std::os::unix::fs::PermissionsExt;
+        let staging = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         run(&mut t, 't', staging.path(), true);
         run(&mut t, 'f', std::path::Path::new("/tmp"), false);
         run(&mut t, 's', std::path::Path::new("/dev/shm"), true);
