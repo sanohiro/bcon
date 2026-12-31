@@ -30,10 +30,14 @@ slower and run the GPU experiments that were waiting for a real GPU.
      forwarding stalls and branches seen on the M1.
    - `ee5bbc4` AVX2 decoding of wide characters.
    - `d2e07db` emoji bitmaps (`new emoji` lines, needs Noto Color Emoji).
+
+   ARM64 results to compare with are in [section 7](research/replay-2x.ja.md).
 3. If a case is more than 3% slower in the best and median columns of both
    runs, compare the suspect commits with their parents. Fix it without losing
    the ARM64 gain, or record why it stays. A new AVX path needs its NEON
    equivalent in the same change. Ask for an ARM64 check of the result here.
+   Code layout alone moved a single case by 7% between two test builds. Before
+   changing code for one case, check that a build of another commit agrees.
 4. Run the KVM suite, which 2.x has not had yet, and inspect the PNGs. Confirm
    that `result.json` says `kvm: true`. See the
    [setup](tests/automation/README.md) for packages and the first preparation.
