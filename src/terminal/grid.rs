@@ -5718,7 +5718,7 @@ impl Grid {
             if anchor_end > logical.cells.len() {
                 logical.cells.resize_with(anchor_end, Cell::default);
             }
-            let (chunks, starts) = reflow_line(&logical.cells, new_cols, anchor_end);
+            let (chunks, starts) = reflow_line(std::mem::take(&mut logical.cells), new_cols, anchor_end);
             let n_chunks = chunks.len();
 
             for &(row, i) in here {
@@ -5934,85 +5934,53 @@ impl LogicalLine {
 
 /// Re-wrap a logical line's cells to fit within `new_cols` columns.
 /// Returns a Vec of rows, each row is a Vec<Cell> of exactly `new_cols` length.
-fn reflow_line(cells: &[Cell], new_cols: usize, anchor_end: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
+fn reflow_line(cells: Vec<Cell>, new_cols: usize, anchor_end: usize) -> (Vec<Vec<Cell>>, Vec<usize>) {
     // A uniform background-only suffix fills the remainder of the final
     // row. It must not create extra rows when the pane gets narrower.
-    let fill = trailing_fill(cells);
-    let content_len = if let Some(fill) = fill {
+    let fill = trailing_fill(&cells).cloned();
+    let content_len = if let Some(fill) = &fill {
         cells.iter().rposition(|c| c != fill).map_or(0, |i| i + 1)
     } else {
-        row_content_len(cells)
+        row_content_len(&cells)
     }.max(anchor_end);
 
-    if content_len == 0 {
-        // Empty line -> single empty row
-        return (vec![vec![fill.cloned().unwrap_or_default(); new_cols]], vec![0]);
-    }
-
-    let mut rows: Vec<Vec<Cell>> = Vec::new();
-    // Index in `cells` of the first cell on each output row
+    // Move each cell out of the temporary logical line. Only the last
+    // row needs padding, and only a wide character needs a new tail.
+    let mut rows = Vec::new();
     let mut starts = vec![0];
-    let mut col = 0usize;
-    let mut current_row = vec![Cell::default(); new_cols];
-    let mut i = 0usize;
-
-    while i < content_len {
-        let cell = &cells[i];
-        let w = cell.width.max(1) as usize;
-
-        // Skip continuation cells (width=0) - they're part of previous wide char
-        if cell.width == 0 {
-            i += 1;
-            continue;
+    let mut row = Vec::with_capacity(new_cols);
+    let mut source = cells.into_iter().take(content_len).enumerate();
+    while let Some((i, cell)) = source.next() {
+        if cell.width == 0 { continue; }
+        let wide = cell.width == 2;
+        if wide && row.len() + 1 == new_cols {
+            row.push(Cell::wide_spacer(cell.fg, cell.bg, cell.attrs));
         }
-
-        // Wide character doesn't fit at right edge
-        if w == 2 && col + 1 >= new_cols {
-            // Fill remaining with space and wrap
-            if col < new_cols {
-                current_row[col] = Cell::wide_spacer(cell.fg, cell.bg, cell.attrs);
-            }
-            rows.push(current_row);
+        if row.len() == new_cols {
+            rows.push(row);
             starts.push(i);
-            current_row = vec![Cell::default(); new_cols];
-            col = 0;
+            row = Vec::with_capacity(new_cols);
         }
-
-        // Check if we need to wrap
-        if col >= new_cols {
-            rows.push(current_row);
-            starts.push(i);
-            current_row = vec![Cell::default(); new_cols];
-            col = 0;
-        }
-
-        // Write cell
-        current_row[col] = cell.clone();
-        if w == 2 && col + 1 < new_cols {
-            // Write continuation cell
-            let mut cont = Cell::default();
-            cont.width = 0;
-            cont.grapheme = SmolStr::new_inline("");
-            cont.fg = cell.fg;
-            cont.bg = cell.bg;
-            cont.attrs = cell.attrs;
-            cont.hyperlink = cell.hyperlink.clone();
-            cont.underline_style = cell.underline_style;
-            cont.underline_color = cell.underline_color;
-            current_row[col + 1] = cont;
-        }
-        col += w;
-        i += 1;
-        // Skip the continuation cell in source
-        if w == 2 {
-            i += 1;
+        if wide {
+            let tail = Cell {
+                width: 0,
+                grapheme: SmolStr::new_inline(""),
+                fg: cell.fg,
+                bg: cell.bg,
+                attrs: cell.attrs,
+                hyperlink: cell.hyperlink.clone(),
+                underline_style: cell.underline_style,
+                underline_color: cell.underline_color,
+            };
+            row.push(cell);
+            row.push(tail);
+            source.next();
+        } else {
+            row.push(cell);
         }
     }
-
-    if let Some(fill) = fill {
-        current_row[col..].fill(fill.clone());
-    }
-    rows.push(current_row);
+    row.resize(new_cols, fill.unwrap_or_default());
+    rows.push(row);
     (rows, starts)
 }
 
