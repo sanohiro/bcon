@@ -158,6 +158,7 @@ select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
+smooth_scroll = true         # Animate half-page scrolling through history
 # inherit_cwd = true         # Rootless splits and tabs follow the foreground login shell
 # confirm_close_tab = true   # Repeat within four seconds to close multiple panes, Esc cancels
 # ime = true                 # Enable Japanese input
@@ -175,6 +176,9 @@ hide_when_typing = false
 hide_after_ms = 0           # Idle pointer timeout in ms. Zero disables it.
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)
+natural_scroll = false       # Reverse two-finger scrolling on touchpads
+wheel_natural_scroll = false # Reverse the wheel of mice
+kinetic_scroll = true        # Coast through history after a touchpad flick
 
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal

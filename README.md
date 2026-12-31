@@ -87,7 +87,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 ### Terminal
 - **Scrollback**: Configurable scrollback buffer (default: 10,000 lines)
 - **Mouse support** includes text selection, side buttons, and vertical and horizontal scrolling in applications that enable mouse tracking. [Mouse controls](docs/keybinds.md#mouse-controls)
-- **Touchpad Support**: Tap-to-click, natural scroll, disable-while-typing (via libinput)
+- **Touchpad Support**: Tap-to-click, kinetic history scrolling, natural scroll, disable-while-typing (via libinput)
 - **Touchpad Gestures**: Pinch-to-zoom font size, 3-finger swipe for tab switching
 - **OSC 52 Clipboard** supports copying from apps and pasting with Ctrl+V in casty out of the box.
 - **Bracketed Paste**: Secure paste mode support

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- History keeps moving after a two-finger flick, slows down and stops on a whole row. Touching the pad, clicking or typing stops it. Set `mouse.kinetic_scroll = false` to turn it off.
+- Half-page scrolling with the keyboard shows the way to the new position. Set `terminal.smooth_scroll = false` to jump at once.
+- High-resolution wheels move the history by pixels.
+- `mouse.wheel_natural_scroll` reverses the wheel of mice.
+
+### Changed
+
+- `mouse.natural_scroll` applies to touchpads only, as documented. If you relied on it for a mouse, also set `mouse.wheel_natural_scroll = true`.
+- A short, quick three-finger flick switches tabs. Flicking back before lifting cancels the switch.
+- Double and triple clicks allow 400 ms between presses, up from 300 ms, and small movements across cell borders.
+- Text being composed and its candidates appear in the same frame.
+
+### Fixed
+
+- Leaving a console within a fraction of a second after returning to it no longer hands over the display too early, which could stop the program on the other console from starting.
+- Programs that fall behind stop soon after a held key is released instead of working through the queued repeats.
+
 ## [1.12.1] - 2026-12-30
 
 ### NixOS support

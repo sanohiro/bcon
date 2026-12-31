@@ -289,9 +289,10 @@ We also moved both contacts five times by 0.6 mm and immediately
 retraced the path before lifting them. Over 20 such gestures the
 prototype delivered 60 reports compared with 20 on the control.
 The prototype sent one step out and two back, the control one back.
-Even with the same net movement, a program can act on each step.
-We kept the original threshold. These synthetic reversals also show why
-a return to the starting position cannot guarantee zero reports.
+Even with the same net movement, a program can act on each step. These
+synthetic reversals also show why a return to the starting position
+cannot guarantee zero reports. Commit `b50c3cc` later adopted the
+half-unit first step for its shorter delay. The table above predates it.
 
 ### Local scrolling and diagonal input
 

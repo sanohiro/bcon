@@ -135,9 +135,12 @@ select_left = []
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
-- Slide two fingers vertically to move through bcon's history pixel by pixel. Lifting your fingers aligns the nearest row. Selection, search and copy mode keep whole-row steps.
+- Slide two fingers vertically to move through bcon's history pixel by pixel. After a flick the history keeps moving, slows down and stops on a whole row. Touch the pad, click or type to stop it. Flick again to add speed. If you rest your fingers before lifting them, the nearest row is aligned instead. Selection, search and copy mode keep whole-row steps. Set `mouse.kinetic_scroll = false` to stop when you lift your fingers.
+- High-resolution wheels move the history by pixels as well and complete the row when they rest.
+- Half-page scrolling with the keyboard shows the way to the new position in 150 ms. Set `terminal.smooth_scroll = false` to jump at once.
 - Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
-- Swipe left or right with three fingers to switch bcon tabs. A swipe that starts vertically does not switch tabs if it turns sideways.
+- Swipe left or right with three fingers to switch bcon tabs. A short, quick flick is enough. Flick back before lifting to cancel. A swipe that starts vertically does not switch tabs if it turns sideways.
+- Double and triple clicks allow 400 ms between presses and small movements of up to half a row.
 - Side buttons depend on the application. For example, a browser can use them for Back and Forward.
 
 ## Numeric keypad

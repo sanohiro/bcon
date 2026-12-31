@@ -158,6 +158,7 @@ select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
+smooth_scroll = true         # 半画面スクロールを動きで見せる
 # inherit_cwd = true         # 一般ユーザーの直接起動で、分割・新規タブに前景のログインシェルの作業場所を引き継ぐ
 # confirm_close_tab = true   # 複数ペインを含むタブの閉鎖は4秒以内に再押下。Esc で取消
 # ime = true                 # 日本語入力を使う場合
@@ -174,6 +175,9 @@ select_quoted = false
 hide_when_typing = false
 hide_after_ms = 0           # ポインターを隠すまでの待ち時間（ミリ秒）。0 で無効。
 speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、4K では 1.5〜2.0 推奨)
+natural_scroll = false       # タッチパッドの 2 本指スクロールの向きを逆にする
+wheel_natural_scroll = false # マウスホイールの向きを逆にする
+kinetic_scroll = true        # はじいた後も履歴を動かし続ける
 
 [display]
 prefer_external = true       # 外部モニター優先 (HDMI/DP > 内蔵)
