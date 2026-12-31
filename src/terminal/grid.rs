@@ -59,6 +59,20 @@ fn append_scalar(text: &mut SmolStr, ch: char) {
     *text = [text.as_str(), ch.encode_utf8(&mut buf)].into_iter().collect();
 }
 
+/// `base` and a combining mark in NFC, or None if a cell cannot hold them.
+fn with_mark(base: &str, mark: char) -> Option<SmolStr> {
+    use unicode_normalization::{char::compose, is_nfc_quick, IsNormalized};
+    if base.is_empty() || base.len() + mark.len_utf8() > MAX_GRAPHEME_BYTES { return None; }
+    let mut chars = base.chars();
+    if let (Some(first), None) = (chars.next(), chars.next()) {
+        if let Some(ch) = compose(first, mark) { return Some(char_to_smolstr(ch)); }
+    }
+    let mut text = SmolStr::new(base);
+    append_scalar(&mut text, mark);
+    if is_nfc_quick(text.chars()) != IsNormalized::Yes { text = text.nfc().collect(); }
+    Some(text)
+}
+
 /// Cursor style (DECSCUSR)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorStyle {
@@ -989,6 +1003,14 @@ fn text_width(cp: u16) -> Option<(char, usize)> {
     Some((ch, width))
 }
 
+/// A combining mark that only extends the text of the previous cell.
+/// Joiners, selectors and keycaps can also change its width.
+fn decode_mark(bytes: &[u8]) -> Option<(char, usize)> {
+    let (cp, len) = decode_bmp(bytes)?;
+    let ch = char::from_u32(cp.into())?;
+    (!matches!(ch, '\u{200d}' | '\u{20e3}' | '\u{fe0e}' | '\u{fe0f}') && ch.width() == Some(0)).then_some((ch, len))
+}
+
 /// Graphs mix the whole Braille block, so one window holds all of it.
 const BRAILLE: u16 = 0x2800 >> 7;
 
@@ -1403,6 +1425,17 @@ impl Row {
         }
         self.ascii[symbol.start..symbol.start + symbol.shape.width()].fill(b' ');
         self.push_symbol(symbol);
+    }
+
+    /// Add a combining mark to the character before `col`. Return false if
+    /// the row needs its cells for that.
+    fn append_mark(&mut self, col: usize, mark: char) -> bool {
+        let Some(mut symbol) = col.checked_sub(1).and_then(|last| self.last_symbol(last)) else { return false };
+        if let Some(text) = with_mark(&symbol.text, mark) {
+            symbol.text = text;
+            self.replace_last_symbol(symbol);
+        }
+        true
     }
 
     fn push_symbol(&mut self, symbol: Symbol) {
@@ -3014,15 +3047,7 @@ impl Grid {
             return;
         };
 
-        let normalize = |base: &str| {
-            // Add combining character to grapheme, then NFC normalization
-            (!base.is_empty() && base.len() + combining.len_utf8() <= MAX_GRAPHEME_BYTES)
-                .then(|| SmolStr::new(base.chars().chain([combining]).nfc().collect::<String>()))
-        };
-        if let Some(mut symbol) = self.cells[row].last_symbol(col) {
-            let Some(text) = normalize(&symbol.text) else { return };
-            symbol.text = text;
-            self.cells[row].replace_last_symbol(symbol);
+        if self.cells[row].append_mark(col + 1, combining) {
             self.mark_edited(row);
             return;
         }
@@ -3034,7 +3059,7 @@ impl Grid {
             col
         };
 
-        let Some(text) = normalize(&self.cell(row, col).grapheme) else { return };
+        let Some(text) = with_mark(&self.cell(row, col).grapheme, combining) else { return };
         self.cell_mut(row, col).grapheme = text;
         self.mark_edited(row);
     }
@@ -3381,14 +3406,18 @@ impl Grid {
                 0xc2..=0xef => {}
                 _ => break,
             }
-            let (n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char);
-            if n == 0 { break; }
+            let (mut n, width) = line.append_bmp(col, rest, &self.pen, &mut self.last_char);
+            if n == 0 {
+                let Some((mark, len)) = decode_mark(rest) else { break };
+                if !line.append_mark(col, mark) { break; }
+                n = len;
+            }
             used += n;
             col += width;
         }
         line.close_fill(col, fill);
         if used > 0 {
-            if let Some(link) = &self.current_hyperlink { line.link(start, col, link); }
+            if let Some(link) = self.current_hyperlink.as_ref().filter(|_| col > start) { line.link(start, col, link); }
             self.cursor_col = col;
             self.mark_edited(self.cursor_row);
         }
@@ -6836,7 +6865,7 @@ mod tests {
     fn wide_runs_stop_before_partial_or_invalid_scalars() {
         let mut g = Grid::with_scrollback(15, 2, 3);
         g.scroll_up(2);
-        for suffix in [b"\xe3".as_slice(), b"\xe3\x81", b"\xe3\x81\x1b", b"\xe4\xff\x80", b"\xe3\x82\x99"] {
+        for suffix in [b"\xe3".as_slice(), b"\xe3\x81", b"\xe3\x81\x1b", b"\xe4\xff\x80", "\u{200d}".as_bytes()] {
             let bytes = ["字".as_bytes(), suffix].concat();
             assert_eq!(g.put_mixed_prefix(&bytes), 3);
         }
