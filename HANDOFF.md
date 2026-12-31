@@ -1,92 +1,28 @@
 # Agent Handoff
 
-## Open task: x86-64 and GPU measurements of 2.x
+## No active task
 
-For an agent on the user's x86-64 WSL2 host with QEMU and a usable GPU.
-Everything below is in the repository. `work/` is ignored and stays on the Mac.
+The x86-64 and GPU measurements on 2.x are complete. See the
+[Japanese results](research/x86-2x.ja.md) for the environment, ABBA results,
+pixel checks, remaining slow cases and rejected experiments. The host was
+Ryzen 9 5950X on WSL2. D3D12 and virgl over D3D12 on the RTX 4070 Ti say
+nothing conclusive about native Intel, AMD or NVIDIA scanout.
 
-All 2.x speed decisions since v1.12.1 (`2f7e3cc`) come from ARM64 on an Apple
-M1. The notes contain no x86-64 timing, and this round ran the AVX2 paths only
-under emulation. Find out whether the changes also help there, fix what got
-slower and run the GPU experiments that were waiting for a real GPU.
+- On ARM64 hardware, please recheck `edc380e` against its parent for history
+  and scrolling, preserving the [M1 gains](research/replay-2x.ja.md).
+  Repeat on another test build if a single case moves.
+- Recheck `176e6cd` (narrow band), `2e180c6` (atlas growth) and `c3549cd`
+  (LCD staging) with ARM64 llvmpipe. Run the ignored release tests
+  `atlas_growth_preserves_pixels_and_framebuffers` and `bench_gpu_text`
+  including the test fix `b450373`. Check the fallback on Parallels virgl.
+  No ARM64 hardware or native GPU console was available here.
+- User and root passed 828 unit and two CLI tests each. KVM passed 62 cases
+  and both issue58 modes after the link test fix `1b274d9`. PNGs inspected.
+  The virgl app and output groups passed. Stock mpv shm30 failed on both
+  revisions. The existing producer patch passed all 120 frames.
+- No further GPU candidate stood out on these paths. Keep the measurements
+  renderer-specific and compare submission and completion separately.
 
-1. Update `2.x`. Note the CPU, WSL kernel, Mesa version and whether `/dev/kvm`
-   and `/dev/dxg` exist. Run `cargo test --locked` natively, as root and as a user.
-2. Measure CPU throughput with the host otherwise idle. `replay.py` builds
-   both revisions with the release profile and alternates them on one CPU.
-   Run each comparison twice, and once with the same revision on both sides
-   to see the noise.
-
-   ```sh
-   tests/automation/replay.py record
-   tests/automation/replay.py compare 2f7e3cc HEAD bench_history_rows bench_terminal_scroll bench_sixel_decode
-   tests/automation/replay.py compare 866c2f9 HEAD bench_history_rows bench_screen_redraw bench_sixel_decode
-   ```
-
-   Look at these first, because their gains may be specific to the M1:
-   - `8a8c1e5` Sixel columns. x86-64 builds vectorize it for SSE2 only. That
-     code was read as assembly but never timed.
-   - `58a270c` ASCII cell table and `0dc73e7` erasing. Both avoid store
-     forwarding stalls and branches seen on the M1.
-   - `ee5bbc4` AVX2 decoding of wide characters.
-   - `d2e07db` emoji bitmaps (`new emoji` lines, needs Noto Color Emoji).
-
-   ARM64 results to compare with are in [section 7](research/replay-2x.ja.md).
-3. If a case is more than 3% slower in the best and median columns of both
-   runs, compare the suspect commits with their parents. Fix it without losing
-   the ARM64 gain, or record why it stays. A new AVX path needs its NEON
-   equivalent in the same change. Ask for an ARM64 check of the result here.
-   Code layout alone moved a single case by 7% between two test builds. Before
-   changing code for one case, check that a build of another commit agrees.
-4. Run the KVM suite, which 2.x has not had yet, and inspect the PNGs. Confirm
-   that `result.json` says `kvm: true`. See the
-   [setup](tests/automation/README.md) for packages and the first preparation.
-
-   ```sh
-   tests/automation/qemu/test
-   tests/automation/qemu/test issue58
-   tests/automation/qemu/compare --term bcon --bench
-   ```
-
-   `--bench` includes key latency (`typing`). Run it on `2f7e3cc` as well, from
-   a second clone with its own `work/qemu`.
-5. Run the GPU experiments. This is the main reason to use that host: the Mac
-   only has llvmpipe and Parallels virgl, and they disagreed. Take a baseline of
-   both revisions first, with the expected renderer set to the adapter in use.
-
-   ```sh
-   BCON_EXPECT_RENDERER=NVIDIA tests/automation/gpu-bench d3d12
-   tests/automation/gpu-bench llvmpipe
-   tests/automation/qemu/check virgl
-   ```
-
-   Then try each candidate against its parent, in `src/gpu_bench.rs` first:
-   - Scattered damage. From five changed spans on, `BlitHistory` copies the whole
-     screen. One scissored band from the first to the last changed row took
-     about half the time on llvmpipe but was slower on virgl. See
-     [section 2](research/speed-2x.ja.md).
-   - Glyph instance buffers in `lcd_renderer_instanced.rs`. virgl rotates 16
-     buffers, others refill one with `glBufferData`. Rotation with
-     `glBufferSubData` did not help on virgl or llvmpipe. Compare it again, and
-     mapped ranges with fences, where the GPU runs asynchronously. See
-     [section 4](research/structure-2x.ja.md).
-   - Atlas growth. When new glyphs pass the end of the texture,
-     `LcdGlyphAtlas::upload_if_dirty` doubles its height and uploads every row
-     again, up to 4 MiB in grayscale and 12 MiB with LCD. Compare with copying
-     the old texture on the GPU.
-   - Uploads of new glyphs. Damage is merged into at most two rectangles and
-     sent directly. Compare more rectangles and alternating pixel buffers on a
-     first screen of Japanese text and on single new glyphs.
-
-   The [GPU table](research/reading-list.ja.md#gpu-描画と合成) names the
-   upstream sources and further ideas. Report p50 and p95 with `glFinish`
-   and the CPU time of submission separately, in ABBA order, and check that pixels
-   match. If renderers disagree, choose by renderer automatically. Do not add
-   settings. D3D12 and virgl are translation layers and do not settle native
-   Intel, AMD or NVIDIA displays, so name the renderer with each number.
-6. Write the results, including rejected trials, to `research/x86-2x.ja.md` in
-   Japanese. Link it from the [reading list](research/reading-list.ja.md),
-   replace this section with the outcome and push `2.x`. Do not tag or release.
 ## 2.x performance research, December 31
 
 Resume on `2.x` when requested. Check `git status -sb` and the branch tip first.
@@ -107,7 +43,7 @@ No pending edits or running benchmarks on the Mac. Older entries below are histo
 - 826 unit tests and two CLI tests pass in debug builds on Linux ARM64, as root
   and as a user with umask 002, and as root on emulated x86-64 with AVX2.
   Screenshots on Parallels match `a2b020a`. Not run: x86-64 hardware, key
-  latency, physical GPUs and the KVM suite. The open task above covers these.
+  latency, physical GPUs and the KVM suite. See the subsequent WSL2 results above.
 - Local scripts in `work/round6`: `build [-q] NAME [REV]`, `fullbin NAME [REV]`,
   `pair A B "FILTERS" ROUNDS`, `screen.py LABEL=NAME`, `debugtest`, `x86test`,
   `fuzz [SECS] [SEED]`, `fuzzrev REV RUNS` and
