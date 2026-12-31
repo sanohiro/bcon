@@ -1928,6 +1928,13 @@ impl Terminal {
                             // Need to drop the mutable borrow before calling finish
                             break;
                         }
+                        if (b'?'..=b'~').contains(&byte) {
+                            let used = dec.push_literals(&self.read_buf[i..n]);
+                            if used != 0 {
+                                i += used;
+                                continue;
+                            }
+                        }
                         dec.push(byte);
                         i += 1;
                     }

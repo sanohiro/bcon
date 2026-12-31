@@ -226,6 +226,43 @@ impl SixelDecoder {
         }
     }
 
+    /// Paint consecutive literal columns inside an allocated six-row band.
+    /// Leave color changes, repeats, growth and terminators to the caller.
+    pub(super) fn push_literals(&mut self, bytes: &[u8]) -> usize {
+        let y = self.y * 6;
+        if self.state != State::Normal || !self.started || self.rle_count.is_some()
+            || y + 6 > self.height || self.x >= self.width
+        {
+            return 0;
+        }
+        let w = self.width;
+        let limit = bytes.len().min((w - self.x) as usize);
+        let start = self.x;
+        let mut last = 0;
+        let mut mask = 0u8;
+        for &byte in &bytes[..limit] {
+            let mut bits = byte.wrapping_sub(b'?');
+            if bits >= 64 { break; }
+            if bits != 0 {
+                mask |= bits;
+                last = self.x + 1;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    self.pixels[((y + bit) * w + self.x) as usize] = self.current_color;
+                    bits &= bits - 1;
+                }
+            }
+            self.x += 1;
+        }
+        if mask != 0 {
+            self.drew = true;
+            self.used_w = self.used_w.max(last);
+            self.painted_w = self.painted_w.max(last);
+            self.painted_h = self.painted_h.max(y + 8 - mask.leading_zeros());
+        }
+        (self.x - start) as usize
+    }
+
     /// Handle normal state
     #[inline(always)]
     fn handle_normal(&mut self, byte: u8) {
@@ -877,6 +914,36 @@ mod tests {
         decoder.finish(1).unwrap()
     }
 
+    fn decode_runs(params: &[u16], data: &[u8], chunk: usize) -> SixelImage {
+        let mut decoder = SixelDecoder::with_params(params);
+        for mut bytes in data.chunks(chunk) {
+            while !bytes.is_empty() {
+                let n = decoder.push_literals(bytes);
+                if n == 0 { decoder.push(bytes[0]); }
+                bytes = &bytes[n.max(1)..];
+            }
+        }
+        decoder.finish(1).unwrap()
+    }
+
+    #[test]
+    fn sixel_literal_runs_match_individual_columns() {
+        for header in [b"".as_slice(), b"\"1;1;19;11", b"\"1;1;180;24"] {
+            let mut data = header.to_vec();
+            data.extend_from_slice(b"#1!3~???");
+            data.extend(b'?'..=b'~');
+            data.extend_from_slice(b"???$#1;2;100;20;0????@!2~-#3???@A??-#4!3~?@???");
+            for params in [[0, 0], [0, 1]] {
+                let a = decode(&params, &data);
+                for chunk in [1, 5, 17, 4096] {
+                    let b = decode_runs(&params, &data, chunk);
+                    assert_eq!((a.width, a.height), (b.width, b.height));
+                    assert_eq!(a.data, b.data);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "Sixel decode timing"]
     fn bench_sixel_decode() {
@@ -902,7 +969,7 @@ mod tests {
                 let mut times = Vec::new();
                 for _ in 0..9 {
                     let start = std::time::Instant::now();
-                    let image = decode(&[0, 1], &bytes);
+                    let image = decode_runs(&[0, 1], &bytes, 4096);
                     times.push(start.elapsed());
                     assert_eq!(image.data, reference.data);
                 }
