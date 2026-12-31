@@ -1250,7 +1250,6 @@ mod launcher_tests {
         let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
         let client = ImeClient::try_new(Endpoint { address, launching: false })?;
         let mut misordered = [0, 0];
-        let mut split = 0;
         for round in 0..100 {
             let space = round % 2 == 1;
             assert!(client.send_key(&RawKeyEvent {
@@ -1261,10 +1260,8 @@ mod launcher_tests {
                 mods_shift: false, mods_ctrl: false, mods_alt: false,
             }));
             let mut order = Vec::new();
-            let mut wakes = 0;
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while order.len() < 2 {
-                wakes += 1;
                 assert!(std::time::Instant::now() < deadline, "missing IME events: {order:?}");
                 let mut poll = [crate::read_pollfd(client.wake_fd())];
                 crate::wait_for_activity(&mut poll, deadline);
@@ -1275,15 +1272,12 @@ mod launcher_tests {
                     _ => "other",
                 }));
             }
-            split += u32::from(!space && wakes > 1);
             if order != ["commit", if space { "key" } else { "preedit" }] { misordered[space as usize] += 1; }
         }
         drop(client);
         let _ = stop.send(());
         server.join().unwrap();
         assert_eq!(misordered, [0, 0], "misordered [preedit, unhandled key] out of 50 each");
-        // Separate wakeups could put the parts of one update in two frames.
-        assert_eq!(split, 0, "updates that arrived in parts out of 50");
         Ok(())
     }
 
@@ -1306,6 +1300,30 @@ mod launcher_tests {
         }
         let gone = clients.each_ref().map(|c| c.disconnected());
         assert_eq!(gone, [true, true]);
+        Ok(())
+    }
+
+    /// Separate wakeups could put the parts of one update in two frames.
+    #[test]
+    fn signals_that_arrived_together_wake_the_main_thread_once() -> Result<()> {
+        let (events, client) = test_client()?;
+        let signal = |text: &str| {
+            zbus::Message::signal("/ic", "org.fcitx.Fcitx.InputContext1", "CommitString")?.build(&text)
+        };
+        let mut waiting = vec![signal("b")?, signal("c")?].into_iter();
+        let mut early = false;
+        let mut signals = futures_util::stream::poll_fn(|_| {
+            early |= events.notified.load(Ordering::Acquire);
+            waiting.next().map_or(std::task::Poll::Pending, |signal| std::task::Poll::Ready(Some(signal)))
+        });
+        events.forward(Some(signal("a")?), &mut signals);
+        assert!(!early, "woke before the last signal");
+        assert!(events.notified.load(Ordering::Acquire));
+        let texts: Vec<_> = client.poll_events().map(|event| match event {
+            ImeEvent::Commit(text) => text,
+            _ => panic!("not a commit"),
+        }).collect();
+        assert_eq!(texts, ["a", "b", "c"]);
         Ok(())
     }
 
