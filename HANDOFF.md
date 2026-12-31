@@ -17,8 +17,11 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
   physical GPU and display. Nothing else is left to measure on the Mac.
 - On December 31 the user tried the Parallels guest and approved two-finger
   scrolling, held keys in nvim and typing. The guest only sees a mouse with a
-  high-resolution wheel, so bcon's own coasting and three-finger tab swipes
-  still need the user's call on a physical touchpad.
+  high-resolution wheel, so it cannot exercise bcon's own coasting or
+  three-finger tab swipes.
+- The user cannot try a physical touchpad for a long while. Decision: ship
+  the current swipe values and adjust them if people complain. The thresholds
+  are in `Gesture::finish` in `src/input/evdev.rs`.
 
 Repeated the eight x86-64 KVM cases on `7917356` after the swipe, pixel
 scrolling and frame timing changes. All passed, as on `0eae2ec`. Inspected
