@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Leaving a console within a fraction of a second after returning to it no longer hands over the display too early, which could stop the program on the other console from starting.
+- The last line of a program that exits right after writing it is no longer lost now and then.
 - Programs that fall behind stop soon after a held key is released instead of working through the queued repeats.
 - Scrolling history with two fingers no longer jerks back and forth while the program sends synchronized updates.
 

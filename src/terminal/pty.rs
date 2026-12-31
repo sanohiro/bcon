@@ -725,8 +725,15 @@ impl Pty {
         self.state.get() == ChildState::Failed
     }
 
+    /// Whether output is left to read, including the last bytes of a child
+    /// that has just exited.
     pub fn unread_output(&self) -> bool {
-        self.relay.is_some() || fd_has_unread_bytes(self.master_fd())
+        if self.relay.is_some() { return true; }
+        // The kernel passes written bytes on from a worker, and FIONREAD does
+        // not count them before that. poll waits for the worker.
+        let mut fd = libc::pollfd { fd: self.master_fd(), events: libc::POLLIN, revents: 0 };
+        while unsafe { libc::poll(&mut fd, 1, 0) } < 0 && nix::errno::Errno::last() == nix::errno::Errno::EINTR {}
+        fd_has_unread_bytes(self.master_fd())
     }
 
     /// Pin the directory of a local foreground login shell. Never use a
@@ -1161,6 +1168,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
+    fn readable(fd: RawFd) -> bool {
+        let mut fd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        loop {
+            let ready = unsafe { libc::poll(&mut fd, 1, 3000) };
+            if ready >= 0 || nix::errno::Errno::last() != nix::errno::Errno::EINTR { return ready == 1; }
+        }
+    }
+
     #[test]
     fn credentials_require_complete_real_and_effective_ids() {
         assert_eq!(Pty::parse_uids(b"Name:\ttest\nUid:\t1000\t0\t0\t0\nGid:"), Some((1000, 0)));
@@ -1227,9 +1242,8 @@ mod tests {
             let pty = Pty::spawn_command(cmd, open_pty(&Winsize {
                 ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
             })?, "xterm", &[])?;
-            let mut fd = libc::pollfd { fd: pty.master_fd(), events: libc::POLLIN, revents: 0 };
             // Each script prints once its terminal mode is set.
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+            assert!(readable(pty.master_fd()));
             Ok(pty)
         };
         let settles = |pty: &Pty, unread: usize| {
@@ -1351,22 +1365,35 @@ mod tests {
             pty.start_scroll_reader();
             assert_eq!(pty.output_fd(), pty.master_fd());
             nix::unistd::write(slave.as_raw_fd(), &[b'a' + i])?;
-            let mut fd = libc::pollfd { fd: pty.output_fd(), events: libc::POLLIN, revents: 0 };
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+            assert!(readable(pty.output_fd()));
             assert_eq!(pty.read(&mut buf)?, 1);
             assert_eq!(buf[0], b'a' + i);
         }
         pty.start_scroll_reader();
         assert_ne!(pty.output_fd(), pty.master_fd());
-        let mut fd = libc::pollfd { fd: pty.output_fd(), events: libc::POLLIN, revents: 0 };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        assert!(readable(pty.output_fd()));
         assert_eq!(pty.read(&mut buf)?, 0);
         assert_eq!(pty.output_fd(), pty.master_fd());
         pty.write_all(b"input\n")?;
-        fd.fd = slave.as_raw_fd();
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
-        let n = nix::unistd::read(fd.fd, &mut buf)?;
+        assert!(readable(slave.as_raw_fd()));
+        let n = nix::unistd::read(slave.as_raw_fd(), &mut buf)?;
         assert_eq!(&buf[..n], b"input\n");
+        Ok(())
+    }
+
+    #[test]
+    fn requires_pty_unread_output_includes_bytes_just_written() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let slave = pair.slave.try_clone()?;
+        let mut pty = Pty::spawn_command(Command::new("true"), pair, "xterm", &[])?;
+        for i in 0..2000 {
+            nix::unistd::write(slave.as_raw_fd(), b"x")?;
+            assert!(pty.unread_output(), "{i}");
+            assert_eq!(pty.read(&mut [0; 8])?, 1);
+        }
+        assert!(!pty.unread_output());
         Ok(())
     }
 
