@@ -158,6 +158,31 @@ pub struct SixelDecoder {
     started: bool,
 }
 
+/// Paint the first `count` of eight sixel columns at column `at` of a six-row
+/// band and return their combined bits. The compiler turns the arithmetic
+/// into vector selections; written with conditions it branches per pixel.
+#[inline]
+fn paint_columns(band: &mut [u16], width: usize, at: usize, columns: &[u8; 8], count: usize, color: u16) -> u8 {
+    const KEEP: [[u16; 8]; 9] = {
+        let mut keep = [[0; 8]; 9];
+        let mut i = 0;
+        while i < 72 {
+            if i % 8 < i / 8 { keep[i / 8][i % 8] = 63; }
+            i += 1;
+        }
+        keep
+    };
+    let mut bits = [0; 8];
+    for i in 0..8 { bits[i] = u16::from(columns[i]).wrapping_sub(63) & KEEP[count][i]; }
+    for bit in 0..6 {
+        let row: &mut [u16; 8] = band[bit * width + at..].first_chunk_mut().unwrap();
+        for (pixel, bits) in row.iter_mut().zip(bits) {
+            *pixel ^= (*pixel ^ color) & (bits >> bit & 1).wrapping_neg();
+        }
+    }
+    bits.iter().fold(0, |all, bits| all | bits) as u8
+}
+
 fn decimal(text: &str) -> u32 {
     text.bytes().fold(0u32, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as u32))
 }
@@ -226,41 +251,79 @@ impl SixelDecoder {
         }
     }
 
-    /// Paint consecutive literal columns inside an allocated six-row band.
-    /// Leave color changes, repeats, growth and terminators to the caller.
-    pub(super) fn push_literals(&mut self, bytes: &[u8]) -> usize {
-        let y = self.y * 6;
-        if self.state != State::Normal || !self.started || self.rle_count.is_some()
-            || y + 6 > self.height || self.x >= self.width
-        {
-            return 0;
-        }
-        let w = self.width;
-        let limit = bytes.len().min((w - self.x) as usize);
-        let start = self.x;
-        let mut last = 0;
-        let mut mask = 0u8;
-        for &byte in &bytes[..limit] {
-            let mut bits = byte.wrapping_sub(b'?');
-            if bits >= 64 { break; }
-            if bits != 0 {
-                mask |= bits;
-                last = self.x + 1;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros();
-                    self.pixels[((y + bit) * w + self.x) as usize] = self.current_color;
-                    bits &= bits - 1;
+    /// Handle a run of literal columns, a color selection or a repeat that
+    /// `bytes` holds completely. Return 0 to leave the byte to `push`.
+    #[inline]
+    pub(super) fn push_run(&mut self, bytes: &[u8]) -> usize {
+        if self.state != State::Normal { return 0; }
+        match bytes[0] {
+            b'?'..=b'~' => self.push_literals(bytes),
+            command @ (b'#' | b'!') => {
+                let digits = bytes[1..].iter().take(5).take_while(|b| b.is_ascii_digit()).count();
+                let Some(&next) = bytes.get(digits + 1) else { return 0 };
+                if !(1..=4).contains(&digits) { return 0; }
+                let number = bytes[1..=digits].iter().fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+                match next {
+                    b'?'..=b'~' if command == b'!' => {
+                        self.draw_sixel(next - b'?', number.max(1));
+                        digits + 2
+                    }
+                    // A parameter list defines the color.
+                    _ if command == b'#' && next != b';' => {
+                        self.select(number);
+                        digits + 1
+                    }
+                    _ => 0,
                 }
             }
-            self.x += 1;
+            _ => 0,
         }
+    }
+
+    /// Paint consecutive literal columns inside an allocated six-row band.
+    /// Leave color changes, repeats, growth and terminators to the caller.
+    fn push_literals(&mut self, bytes: &[u8]) -> usize {
+        let y = self.y * 6;
+        if !self.started || self.rle_count.is_some() || y + 6 > self.height || self.x >= self.width {
+            return 0;
+        }
+        let w = self.width as usize;
+        let color = self.current_color;
+        let start = self.x as usize;
+        let bytes = &bytes[..bytes.len().min(w - start)];
+        let band = &mut self.pixels[y as usize * w..][..6 * w];
+        let (mut len, mut last, mut mask) = (0, 0, 0u8);
+        while let Some(columns) = bytes[len..].first_chunk() {
+            const ONES: u64 = u64::MAX / 255;
+            let word = u64::from_le_bytes(*columns);
+            let low = word & (ONES * 0x7f);
+            let other = (word | (low + ONES) | !(low + ONES * 0x41)) & (ONES * 0x80);
+            let count = other.trailing_zeros() as usize / 8;
+            let bits = paint_columns(band, w, start + len, columns, count, color);
+            if bits != 0 {
+                mask |= bits;
+                last = start + len + columns[..count].iter().rposition(|&b| b != b'?').unwrap() + 1;
+            }
+            len += count;
+            if count != 8 { break; }
+        }
+        // Fewer than eight columns before the edge or the end of the input.
+        for &byte in &bytes[len..] {
+            let bits = byte.wrapping_sub(b'?');
+            if bits >= 64 { break; }
+            for bit in (0..6).filter(|bit| bits >> bit & 1 != 0) { band[bit * w + start + len] = color; }
+            mask |= bits;
+            len += 1;
+            if bits != 0 { last = start + len; }
+        }
+        self.x += len as u32;
         if mask != 0 {
             self.drew = true;
-            self.used_w = self.used_w.max(last);
-            self.painted_w = self.painted_w.max(last);
+            self.used_w = self.used_w.max(last as u32);
+            self.painted_w = self.painted_w.max(last as u32);
             self.painted_h = self.painted_h.max(y + 8 - mask.leading_zeros());
         }
-        (self.x - start) as usize
+        len
     }
 
     /// Handle normal state
@@ -360,23 +423,23 @@ impl SixelDecoder {
         }
     }
 
+    /// Select a color register. DEC terminals wrap the index.
+    #[inline]
+    fn select(&mut self, register: u32) -> u16 {
+        let register = (register as usize % COLOR_REGISTERS) as u16;
+        self.used[self.register as usize] |= std::mem::take(&mut self.drew);
+        self.register = register;
+        self.current_color = self.entries[register as usize];
+        register
+    }
+
     /// Parse color command
     fn parse_color_command(&mut self) {
-        // Encoders such as Yazi can select a register for every pixel.
-        // Only definitions have a parameter list.
-        let (register, params) = self.param_buf.split_once(';')
-            .map_or((self.param_buf.as_str(), None), |(r, p)| (r, Some(p)));
-        let register = decimal(register);
-        // DEC terminals wrap register indices.
-        let color_idx = (register as usize % COLOR_REGISTERS) as u16;
-        self.used[self.register as usize] |= std::mem::take(&mut self.drew);
-        self.register = color_idx;
-        self.current_color = self.entries[color_idx as usize];
-        let Some(params) = params else { return };
-        let mut values = params.split(';').map(decimal);
-        if let (Some(pu), Some(px), Some(py), Some(pz)) =
-            (values.next(), values.next(), values.next(), values.next())
-        {
+        let mut numbers = self.param_buf.split(';').map(decimal);
+        let register = numbers.next().unwrap_or(0);
+        let values = [numbers.next(), numbers.next(), numbers.next(), numbers.next()];
+        let color_idx = self.select(register);
+        if let [Some(pu), Some(px), Some(py), Some(pz)] = values {
             // Color definition: #Pc;Pu;Px;Py;Pz (1 = HLS, 2 = RGB 0-100)
             let rgb = match pu {
                 1 => hls_to_rgb(px.min(360), py.min(100), pz.min(100)),
@@ -918,7 +981,7 @@ mod tests {
         let mut decoder = SixelDecoder::with_params(params);
         for mut bytes in data.chunks(chunk) {
             while !bytes.is_empty() {
-                let n = decoder.push_literals(bytes);
+                let n = decoder.push_run(bytes);
                 if n == 0 { decoder.push(bytes[0]); }
                 bytes = &bytes[n.max(1)..];
             }
@@ -940,6 +1003,37 @@ mod tests {
                     assert_eq!((a.width, a.height), (b.width, b.height));
                     assert_eq!(a.data, b.data);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sixel_runs_match_single_bytes_for_random_commands() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as usize % n
+        };
+        let commands = ["$", "-", "#", "!", ";", "#0", "#0012", "#1024", "#99999", "!0~", "!3#2", "!7$", "!12~", "!00005N",
+            "!300A", "#2;2;9;80;30", "#3;1;120;50", "\r\n", "\x7f", "\u{e9}", "?", "????????"];
+        for round in 0..400 {
+            let mut data = [&b""[..], b"\"1;1;40;12", b"\"1;1;7;30"][round % 3].to_vec();
+            for _ in 0..60 {
+                if next(2) == 0 {
+                    data.extend_from_slice(commands[next(commands.len())].as_bytes());
+                } else {
+                    data.extend((0..next(30)).map(|_| b'?' + next(64) as u8));
+                }
+            }
+            data.extend_from_slice(b"#1~");
+            let params = [0, (round % 2) as u16];
+            let a = decode(&params, &data);
+            for chunk in [1, 1 + next(20), 4096] {
+                let b = decode_runs(&params, &data, chunk);
+                assert_eq!((a.width, a.height), (b.width, b.height), "{:?}", data.escape_ascii().to_string());
+                assert!(a.data == b.data, "chunk {chunk}: {}", data.escape_ascii());
             }
         }
     }
