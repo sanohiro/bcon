@@ -1562,6 +1562,25 @@ Mouse input, held keys and IME toggles are not covered by the helper and
 need a manual check.
 
 
+## Replaying recorded programs
+
+```sh
+tests/automation/replay.py record
+tests/automation/replay.py compare OLD NEW bench_history_rows bench_sixel_decode
+```
+
+`record` runs the installed editors, pagers and monitors in a 160×48 PTY with an
+empty home directory and stores their output in `work/replay/rec`. `compare`
+builds two committed revisions with the release profile, appends the same test
+to both and alternates them on one CPU. The test feeds each recording to the
+terminal in 4 KiB reads and expands changed rows as the renderer does, except
+for plain ASCII rows. It excludes PTYs, shaping and the GPU. Further arguments
+name ignored timing tests that exist in both revisions. Speedups above 1 favor
+NEW. Compare the best and median columns and repeat the run on an idle host.
+Passing the same revision twice shows the noise of the host.
+`work/replay/last.log` keeps the raw output. Recordings contain local file
+names, so do not commit them.
+
 ## Offscreen GPU timing
 
 Run from the repository root on Linux with Mesa and a monospace font.
