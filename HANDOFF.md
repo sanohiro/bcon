@@ -11,11 +11,11 @@ No pending edits or running benchmarks. Older entries below are historical.
   keep the change if worthwhile or record the rejection, review and commit,
   then repeat until the user stops or no meaningful gains remain.
 - The [latest round](research/repaint-2x.ja.md) starts at `ee5bbc4` and ends at
-  `07d27fc`: symbols, accented text, Hangul, short CSI, compound SGR and
-  repaints in place. Rejected: keeping overwritten rows compact and copying
+  the accented Latin span change: symbols, accented text, Hangul, short CSI,
+  compound SGR and repaints in place. Rejected: keeping overwritten rows compact and copying
   prebuilt cells when expanding rows.
-- Next leads: accented Latin rows still take one span per run, and OSC 8 lines
-  remain slower than other colored text. Atlas growth needs a physical GPU.
+- Next leads: OSC 8 lines remain slower than other colored text. Atlas growth
+  needs a physical GPU.
 - Linux ARM64 debug passed 819 unit and two CLI tests in Docker. Screenshots on
   Parallels matched the start. Not run: key latency, physical GPUs, x86_64 and
   the KVM suite. AVX2 wide text from `ee5bbc4` shows no clear ARM regression.
