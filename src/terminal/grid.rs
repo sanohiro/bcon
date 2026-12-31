@@ -1400,9 +1400,15 @@ impl Row {
         }
         if self.links.is_some() { self.links = None; }
         self.cells.take();
-        self.ascii.clear();
-        self.ascii.resize(cols, b' ');
-        self.style(0, cols, &Pen { bg, ..Pen::default() });
+        if self.ascii.len() == cols {
+            self.ascii.fill(b' ');
+        } else {
+            self.ascii.clear();
+            self.ascii.resize(cols, b' ');
+        }
+        if bg != Pen::default().bg {
+            self.style(0, cols, &Pen { bg, ..Pen::default() });
+        }
     }
 
     /// Open the plain background fill at the end of the row for a write at `col`.
@@ -4259,15 +4265,20 @@ impl Grid {
             // Transfer ownership of each row to history. Reuse the oldest
             // allocation for the blank row without moving the outgoing cells.
             for i in 0..n {
-                let mut history = if self.scrollback.len() == self.max_scrollback {
+                if self.scrollback.len() == self.max_scrollback {
+                    // Exchange with the evicted row in place. Both rings
+                    // advance by one, even when wrap flags differ.
+                    let oldest = self.scrollback.front_mut().unwrap();
+                    std::mem::swap(oldest, &mut self.cells[i]);
+                    if oldest.cells.get().is_some() { oldest.compact(); }
+                    self.scrollback.rotate_left(1);
                     self.scrollback_wrapped.pop_front();
-                    self.scrollback.pop_front().unwrap()
+                    self.scrollback_wrapped.push_back(self.wrapped_lines[i]);
                 } else {
-                    self.row_pool.pop().unwrap_or_default()
-                };
-                history.reset(self.cols, self.pen.bg);
-                std::mem::swap(&mut self.cells[i], &mut history);
-                self.push_history(history, self.wrapped_lines[i]);
+                    let outgoing = std::mem::replace(&mut self.cells[i], self.row_pool.pop().unwrap_or_default());
+                    self.push_history(outgoing, self.wrapped_lines[i]);
+                }
+                self.cells[i].reset(self.cols, self.pen.bg);
             }
         }
 
