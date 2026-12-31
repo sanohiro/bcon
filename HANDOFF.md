@@ -14,11 +14,12 @@ The [input survey](research/input-2x.ja.md#実装した結果) has the results.
 - The user makes the final call on coasting strength, the 150 ms half-page
   step and tab swipes with a physical touchpad.
 
-Please run on x86-64 KVM: `tests/automation/qemu/test --only wheel touchpad mouse
-history vt` and the `console-recovery` cases `pointer`, `tabs` and `routing`.
-`pointer` gained a check that leaves the VT while bcon is still resuming.
-It should fail before `VT_ACKACQ` was dropped. None of the KVM cases have run
-with the new scrolling, clicks and swipes.
+x86-64 KVM checks complete on `0eae2ec`. All eight cases passed, with PNGs
+inspected. See the [input results](research/input-2x.ja.md#x86-64-kvm-での入力とコンソールの確認).
+The pointer test now starts bcon@tty4 for the direct VT backend and keeps
+the libseat tab and zoom check on tty2. The original test queried the journal
+of an unstarted service. With the corrected test, `625a6ae` failed two of
+five releases with EINVAL and `0eae2ec` passed all five.
 
 ARM64 rechecks of the commits listed below, on the M1:
 

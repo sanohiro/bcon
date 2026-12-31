@@ -68,6 +68,33 @@ uinput の仮想タッチパッドで、指を 8 ms 間隔で動かして確か�
 待っている切り替えがなければ何も起きないので、送るのをやめた。
 0〜300 ms 後に離れる 14 回のうち 12 回で起きていたのが 0 回になった。
 
+### x86-64 KVM での入力とコンソールの確認
+
+WSL2 の Ryzen 9 5950X、ゲスト Debian 13、llvmpipe (LLVM 19.1.7, 256 bits)。
+`0eae2ec` の本体で次の 8 ケースが成功した。通常試験は result.json の kvm が true、
+復旧試験は起動ごとに QMP で KVM が有効なことを確認した。
+
+```sh
+tests/automation/qemu/test --only wheel touchpad mouse history vt
+tests/automation/qemu/test console-recovery pointer
+tests/automation/qemu/test console-recovery tabs
+tests/automation/qemu/test console-recovery routing
+```
+
+通常試験ではホイール、タッチパッド、マウス選択、履歴、VT 復帰を確認した。
+復旧試験ではジェスチャー中断、連続クリック、タブ移動、ペインのサイズ変更、入力先などを確認した。
+PNG でも行途中のスクロール、全角文字と単語の選択、タブの強調、分割線、ログイン画面を確認した。
+
+最初の `pointer` の VT 検査は、tty2 で一般ユーザーの libseat セッションを使いながら、
+起動していない bcon@tty2 の journal を調べていた。この条件では本体を修正しても失敗する。
+同じゲストの tty4 に bcon@tty4 を起動し、VT を直接管理する経路の解放応答を検査するように直した。
+tty2 では連続切り替え後も選択タブと文字サイズが保たれることを確認する。
+
+tty4 から tty3 への初回の移動と、tty4 に戻って 0、50、100、200 ms の待ちを指定して再び離れる
+4 回の計 5 回を調べた。同じ試験で `6cf73d2` の親 `625a6ae` は 5 回中 2 回、
+`VT_RELDISP(1)` が EINVAL で失敗し、`0eae2ec` は 5 回とも解放に成功した。
+慣性の強さやスワイプの操作感は実機のタッチパッドが必要なため未実施。
+
 ## 現状の測定
 
 Apple M1 上の Parallels Ubuntu ARM64、2 vCPU、カーネル 6.8。uinput から 57〜87 ms の不規則な間隔で打鍵し、

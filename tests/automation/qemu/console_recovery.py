@@ -516,6 +516,32 @@ sudo chvt 2""")
     print("PASS", case, flush=True)
 
 
+VT_RESUME_DELAYS = ("0", ".05", ".1", ".2")
+
+
+def leave_during_resume(guest):
+    # The pointer session on tty2 uses libseat. Only the service handles
+    # VT_RELDISP itself, so exercise it on a separate VT in this overlay.
+    sh = guest.shell
+    sh("""set -e
+sudo systemctl daemon-reload
+sudo systemctl mask --runtime --now getty@tty4
+sudo chvt 4
+sudo systemctl start bcon@tty4""")
+    journal = "sudo journalctl -b -u bcon@tty4 --no-pager"
+    wait_for("VT display", lambda: "display active" in sh(journal), 10)
+    guest.expect("vt-service", lambda im: im.crop((0, 0, 640, 160)).getbbox())
+    sh("sudo chvt 3 && sleep .5")
+    for delay in VT_RESUME_DELAYS:
+        sh(f"set -e; sudo chvt 4; sleep {delay}; sudo chvt 3; sleep .5")
+    log = sh(journal)
+    (guest.artifacts / "vt-service.log").write_text(log)
+    assert "Failed to acknowledge VT release" not in log, "VT release failed"
+    assert log.count("VT released") == len(VT_RESUME_DELAYS) + 1, "missing VT release"
+    sh("sudo systemctl stop bcon@tty4")
+    print("PASS leaving the VT while it resumes", flush=True)
+
+
 def pointer_checks(guest, password, case):
     """Check real libinput end events, including unplug before finger lift."""
     from console_sleep import suspend
@@ -878,15 +904,12 @@ exec 4>&-""")
     suspend(guest, "deep", 0)
     assert release() == enlarged
     print("PASS gesture interruption across tab, VT and suspend", flush=True)
-    # Leave again while bcon is still resuming. The switch must wait until
-    # bcon has given up the display and answered the release request.
-    for delay in ("0", ".05", ".1", ".2"):
-        sh(f"sudo chvt 3; sleep .5; sudo chvt 2; sleep {delay}; sudo chvt 3; sleep .5")
-    sh("sudo chvt 2; sleep 1")
-    log = sh("sudo journalctl -b -u bcon@tty2 --no-pager")
-    assert "VT released" in log and "Failed to acknowledge VT release" not in log
+    # The libseat session must keep the selected tab and zoom as well.
+    for delay in VT_RESUME_DELAYS:
+        sh(f"set -e; sudo chvt 3; sleep .5; sudo chvt 2; sleep {delay}; sudo chvt 3; sleep .5")
+    sh("sudo chvt 2 && sleep 1")
     assert state() == enlarged
-    print("PASS leaving the VT while it resumes", flush=True)
+    print("PASS tab and zoom after rapid VT switches", flush=True)
     guest.key("ctrl", "shift", "n")
     hold("swipe")
     guest.key("esc")
@@ -999,6 +1022,8 @@ def main():
                 guest.shell("sudo install -m755 /dev/stdin /usr/local/bin/bcon", fault)
             rootless(guest, password, args.case)
         elif args.case in ("pointer", "routing", "tabs"):
+            if args.case == "pointer":
+                leave_during_resume(guest)
             pointer_checks(guest, password, args.case)
         elif args.case == "soak":
             try:
