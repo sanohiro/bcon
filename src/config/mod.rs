@@ -237,6 +237,8 @@ pub struct MouseConfig {
     pub tap_to_click: bool,
     /// Enable natural (reverse) scrolling on touchpads (default: false)
     pub natural_scroll: bool,
+    /// Reverse the wheel of mice and other pointing devices (default: false)
+    pub wheel_natural_scroll: bool,
     /// Disable touchpad while typing (default: true)
     pub disable_while_typing: bool,
     pub hide_when_typing: bool,
@@ -253,6 +255,7 @@ impl Default for MouseConfig {
             speed: 1.0,
             tap_to_click: true,
             natural_scroll: false,
+            wheel_natural_scroll: false,
             disable_while_typing: true,
             hide_when_typing: false,
             hide_after_ms: 0,
@@ -1545,7 +1548,8 @@ impl Config {
 # speed = 1.0                # Cursor speed multiplier (default: 1.0)
 #                            # Recommended: 1.5-2.0 for 4K displays
 # tap_to_click = true        # Enable tap-to-click on touchpads
-# natural_scroll = false     # Enable natural (reverse) scrolling
+# natural_scroll = false     # Reverse two-finger scrolling on touchpads
+# wheel_natural_scroll = false # Reverse the mouse wheel
 # disable_while_typing = true # Disable touchpad while typing
 # hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
 

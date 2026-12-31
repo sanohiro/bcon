@@ -522,10 +522,13 @@ fn device_name(device: &LibinputDevice) -> String {
         .to_string_lossy().into_owned()
 }
 
-/// Apply touchpad-related libinput settings to a device
-fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
+/// Apply the user's libinput settings to a device
+fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
+    // Only touchpads can tap. libinput has no other test for them.
+    let touchpad = device.config_tap_finger_count() > 0;
+
     // Tap-to-click
-    if device.config_tap_finger_count() > 0 {
+    if touchpad {
         let name = device_name(device);
         if let Err(e) = device.config_tap_set_enabled(mouse_config.tap_to_click) {
             warn!("Failed to set tap-to-click on '{}': {:?}", name, e);
@@ -540,12 +543,11 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
     // Natural scrolling
     if device.config_scroll_has_natural_scroll() {
         let name = device_name(device);
-        if let Err(e) =
-            device.config_scroll_set_natural_scroll_enabled(mouse_config.natural_scroll)
-        {
+        let natural = if touchpad { mouse_config.natural_scroll } else { mouse_config.wheel_natural_scroll };
+        if let Err(e) = device.config_scroll_set_natural_scroll_enabled(natural) {
             warn!("Failed to set natural scroll on '{}': {:?}", name, e);
-        } else if mouse_config.natural_scroll {
-            info!("Touchpad '{}': natural_scroll=true", name);
+        } else if natural {
+            info!("Pointer '{}': natural scrolling", name);
         }
     }
 
@@ -740,7 +742,7 @@ impl EvdevKeyboard {
         }
         self.mouse_config = mouse.clone();
         self.resize_display(self.screen_width as u32, self.screen_height as u32, mouse.speed);
-        for device in &mut self.pointing_devices { configure_touchpad(device, mouse); }
+        for device in &mut self.pointing_devices { configure_pointer(device, mouse); }
     }
 
     pub fn has_pointer(&self) -> bool {
@@ -1073,7 +1075,7 @@ impl EvdevKeyboard {
                             && device.keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards += 1;
                         }
-                        configure_touchpad(&mut device, &self.mouse_config);
+                        configure_pointer(&mut device, &self.mouse_config);
                         if device.has_capability(input::DeviceCapability::Keyboard) {
                             // Import before translating the first key in this batch.
                             if is_typing_keyboard(&device) && !self.keyboards.iter().any(is_typing_keyboard) {
