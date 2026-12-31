@@ -1689,6 +1689,8 @@ pub struct Grid {
     pub bell_triggered: bool,
     /// Current hyperlink (OSC 8)
     pub current_hyperlink: Option<Arc<Hyperlink>>,
+    /// Reopen a repeated OSC 8 link without keeping its URL alive.
+    pub(super) last_hyperlink: std::sync::Weak<Hyperlink>,
     /// Image placement list
     pub image_placements: Vec<ImagePlacement>,
     pub(super) palette_changed: bool,
@@ -1872,6 +1874,7 @@ impl Grid {
             alternate_screen: None,
             bell_triggered: false,
             current_hyperlink: None,
+            last_hyperlink: std::sync::Weak::new(),
             image_placements: Vec::new(),
             palette_changed: true,
             placement_added: true,

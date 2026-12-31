@@ -6683,6 +6683,9 @@ mod animation_tests {
             ("color box", format!("\x1b[38;2;80;80;80m│\x1b[m {:<60} \x1b[38;2;80;80;80m│ {} │\x1b[m", "table cell", "─".repeat(40))),
             ("color link", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[38;2;91;142;229mmain.rs\x1b[m\x1b]8;;\x1b\\  \x1b[32mPASS\x1b[m".into()),
             ("prompt log", "\x1b]133;A\x07\x1b[32mPASS\x1b[m \x1b[38;5;124merror\x1b[m \x1b[38;2;125;91;255msrc/main.rs\x1b[m".into()),
+            ("varying links", (0..8).map(|i| format!(
+                "\x1b]8;id={i};file:///home/user/src/{i}.rs\x1b\\{i}.rs\x1b]8;;\x1b\\"
+            )).collect::<Vec<_>>().join("\r\n")),
             ("links", "\x1b]8;;file:///home/user/src/main.rs\x1b\\\x1b[34mmain.rs\x1b[m\x1b]8;;\x1b\\  12 KiB".into()),
             ("background", "\x1b[48;5;22m+    let 名前 = value;\x1b[K\x1b[m".into()),
             ("open background", "\x1b[44mstatus: 28 columns of text ok".into()),
@@ -9351,6 +9354,22 @@ mod review_regression_tests {
         let reply = t.replies.take();
         assert!(reply.starts_with(b"\x1b]4;1;rgb:"));
         assert!(reply.ends_with(b"\x1b\\"));
+    }
+
+    #[test]
+    fn reopening_links_shares_only_live_matching_targets() {
+        let mut t = term(12, 3, b"\x1b]8;id=1;https://a\x07a\x1b]8;;\x07 ");
+        feed(&mut t, b"\x1b]8;id=1;https://a\x07b\x1b]8;;\x07 ");
+        feed(&mut t, b"\x1b]8;id=2;https://a\x07c\x1b]8;;\x07 ");
+        feed(&mut t, b"\x1b]8;id=2;https://b\x07d\x1b]8;;\x07 ");
+        let link = |col| t.grid.cell(0, col).hyperlink.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(link(0), link(2)));
+        assert!(t.grid.cell(0, 1).hyperlink.is_none());
+        assert_eq!(link(4).id.as_deref(), Some("2"));
+        assert_eq!(link(6).url, "https://b");
+        let last = std::sync::Arc::downgrade(link(6));
+        feed(&mut t, b"\x1b[2J");
+        assert!(last.upgrade().is_none());
     }
 
     #[test]

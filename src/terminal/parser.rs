@@ -1535,22 +1535,28 @@ impl<'a> Performer<'a> {
         // Each cell keeps its link through the scrollback, so bound it as
         // VTE does (2083 bytes); a longer link is not a link.
         const MAX_URI: usize = 2083;
-        let uri = String::from_utf8_lossy(&osc_rest(params, 2)).into_owned();
+        let raw = osc_rest(params, 2);
+        let uri = String::from_utf8_lossy(&raw);
         if uri.is_empty() || uri.len() > MAX_URI {
             self.grid.current_hyperlink = None;
             return;
         }
-        let id = params.get(1).and_then(|p| {
-            // Keep the URL usable without retaining a large optional ID
-            // in each distinct scrollback link.
-            String::from_utf8_lossy(p).split(':').find_map(|p| p.strip_prefix("id="))
-                .filter(|id| id.len() <= MAX_URI).map(str::to_owned)
-        });
-        // Reuse the link when a program repeats it for every span.
-        if self.grid.current_hyperlink.as_ref().is_some_and(|link| link.id == id && link.url == uri) {
+        let meta = String::from_utf8_lossy(params.get(1).copied().unwrap_or_default());
+        let id = meta.split(':').find_map(|p| p.strip_prefix("id="))
+            .filter(|id| id.len() <= MAX_URI);
+        // Compare borrowed fields before allocating. OSC 8 closure ends the
+        // active span, but the previous row may still own the same link.
+        let same = |link: &Arc<Hyperlink>| link.id.as_deref() == id && link.url == uri;
+        if self.grid.current_hyperlink.as_ref().is_some_and(same) {
             return;
         }
-        self.grid.current_hyperlink = Some(Arc::new(Hyperlink { id, url: uri }));
+        if let Some(link) = self.grid.last_hyperlink.upgrade().filter(same) {
+            self.grid.current_hyperlink = Some(link);
+            return;
+        }
+        let link = Arc::new(Hyperlink { id: id.map(str::to_owned), url: uri.into_owned() });
+        self.grid.last_hyperlink = Arc::downgrade(&link);
+        self.grid.current_hyperlink = Some(link);
     }
 
     fn handle_pointer_shape(&mut self, spec: &[u8]) {
