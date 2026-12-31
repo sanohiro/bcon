@@ -1977,9 +1977,9 @@ impl Terminal {
                     // UTF-8 or DCS it was parsing before the intercepted ESC.
                     if matches!(byte, b']' | b'_' | b'P') {
                         self.dcs_handler = None;
-                        // CAN shows a truncated character before the reset.
+                        // CAN flushes a truncated character and returns vte
+                        // to ground. The next ESC clears its parameters.
                         self.process_byte_with_vte(0x18);
-                        self.vt_parser = vte::Parser::new();
                     }
                     if byte == b']' {
                         self.apc_buffer.clear();
@@ -7338,6 +7338,24 @@ mod review_regression_tests {
         assert!(t.images.images.contains_key(&1));
         feed(&mut t, b"\x1b[3;1H\x1b_Ga=p,i=1,C=1,q=2\x1b\\");
         assert!(t.grid.references_image(1));
+    }
+
+    #[test]
+    fn intercepted_strings_leave_vte_ready_for_text_and_new_parameters() {
+        for prefix in [b"\xe3\x81".as_slice(), b"\x1b[38;2;1;2", b"\x1bP1$qm"] {
+            for control in [b"\x1b]2;title\x07".as_slice(), b"\x1b_X\x1b\\", b"\x1bP=s\x1b\\"] {
+                let bytes = [prefix, control, b"x\x1b[3;4H\xe6\x97\xa5"].concat();
+                for cut in 1..bytes.len() {
+                    let mut t = term(10, 5, &bytes[..cut]);
+                    feed(&mut t, &bytes[cut..]);
+                    let truncated = prefix[0] == 0xe3;
+                    if truncated { assert_eq!(t.grid.cell(0, 0).ch(), '\u{fffd}'); }
+                    assert_eq!(t.grid.cell(0, usize::from(truncated)).ch(), 'x');
+                    assert_eq!(t.grid.cell(2, 3).ch(), '日');
+                    assert!(t.replies.borrow().is_empty());
+                }
+            }
+        }
     }
 
     #[test]

@@ -98,3 +98,19 @@ smallvec 1.15.1 の push → reserve_one_unchecked は、容量が足りない�
 
 レビューで 2 件のとき 32 バイト余分に確保することを確認。
 3〜4 件で有利だが 2 件を犠牲にする根拠がなく、実装は 23319ef のまま。
+
+## 6. CAN の直後に vte を作り直す処理を削除して採用
+
+Contour の一括走査で重要な復帰条件を、実際に依存する
+[vte 0.13.1 の遷移表](https://docs.rs/crate/vte/0.13.1/source/src/table.rs) と
+[advance と perform_state_change](https://docs.rs/crate/vte/0.13.1/source/src/lib.rs)
+まで追った。OSC、DCS、APC を横取りするとき、bcon は CAN を渡した後でさらに
+Parser を初期化していた。CAN で通常状態に戻り、未完の UTF-8 は置換文字を出して
+通常状態へ戻る。次の ESC で引数を消す。ここだけ再作成をやめた。
+レビューで DCS ハンドラーを先に外す順番を確認。CAN を送らない中断処理は変更しない。
+未完の UTF-8、CSI、DCS と導入子 3 種の全分割位置で後続の印字、カーソル移動、
+不要な応答がないことを検証。単体 816 件、CLI 2 件が成功。
+
+289e0dd を基準に第 2 節の条件で比較。通常色リンクは Parallels 188.6 → 198.4、
+Docker 134.5 → 160.4 MB/s。毎行変える場合は 161.6 → 169.2、98.4 → 127.7 MB/s。
+Parallels で直接 RGBA 1080p は 1557 → 1552 µs/枚とほぼ同じ。
