@@ -56,6 +56,21 @@
 bcon 本体では規則の単体テストだけを通している。
 行単位で読むモードは対象外なので、`tail -f` の途中で Enter を押し続けて空行を入れる使い方は変わらない。
 
+### 履歴を画素単位で動かすときの描画
+
+動くたびに全面を描き直していた。前の画面をずらして写し、現れた帯と隣の 1 行分だけを描くようにした。
+llvmpipe、1024x768、指を 50 mm/s で往復。4 回ずつ交互に測った中央値。
+
+| 内容 | 1 フレームの CPU 時間 | フレーム間隔 |
+| --- | ---: | ---: |
+| 英数字の短い行 | 21.8 → 15.9 ms | 17.6 → 16.7 ms |
+| 日本語、絵文字、色、装飾の混在 | 55.5 → 14.5 ms | 36.9 → 16.8 ms |
+
+- 写した画面と同じ位置の全面描画を画素ごとに比べた。1 画面、左右分割、上下分割の計 291 回で、差は最大 24 画素、256 段階の 1。
+- 画面外の行からはみ出すインクは端の行に描かれない。その欠けを写さないよう、以前の端も描き直す。
+- 選択、検索、画像の表示中、回転した画面、200 万画素を超える画面では全面を描く。
+- 塗りの時間はソフトウェア描画のもの。実機の GPU での効果は測っていない。
+
 ### 慣性スクロールの動き
 
 uinput の仮想タッチパッドで、指を 8 ms 間隔で動かして確かめた。画面は 37 行、virtio。
@@ -373,10 +388,10 @@ Gamescope が libinput を直接読む処理は値を渡すだけで、操作感
 
 | 候補 | 根拠と見込み |
 | --- | --- |
-| GPU の優先度を上げる | [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/render/egl.c) と [KWin](https://github.com/KDE/kwin/blob/master/src/opengl/eglcontext.cpp) は `EGL_IMG_context_priority` で高優先度を求める。bcon は未使用。同じ GPU で計算や動画処理が動くときに効く可能性がある |
+| GPU の優先度を上げる（実機待ち） | [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/render/egl.c) と [KWin](https://github.com/KDE/kwin/blob/master/src/opengl/eglcontext.cpp) は `EGL_IMG_context_priority` で高優先度を求める。bcon は未使用。同じ GPU で計算や動画処理が動くときに効く可能性がある |
 | CPU が混んでいるときの IME | 1 打鍵で dbus-daemon と fcitx5 を往復するため、候補 1 だけでは速くならない。負荷中の往復時間を測ってから決める |
-| IME を許可するか調べる処理 | キーごとに `/proc` の全プロセスを調べる。同じ走査を C で再現すると、141 プロセスで平均 0.09〜0.10 ms、541 プロセスで 0.23〜0.25 ms。変換中は返答を受けたときにも走る |
-| 押した時刻からリピートを数える | bcon は処理した時刻から数えるので、描画で待たされた分だけ始まりが遅れる。libinput の時刻を使えば揃う |
+| IME を許可するか調べる処理（見送り） | キーごとに `/proc` の全プロセスを調べる。同じ走査を C で再現すると、141 プロセスで平均 0.09〜0.10 ms、541 プロセスで 0.23〜0.25 ms。変換中は返答を受けたときにも走る |
+| 押した時刻からリピートを数える（見送り） | bcon は処理した時刻から数えるので、描画で待たされた分だけ始まりが遅れる。libinput の時刻を使えば揃う |
 | アプリの画素単位スクロール | kitty の開発版に、[細かいスクロール量の報告](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/docs/misc-protocol.rst)と[領域をずらす命令](https://github.com/kovidgoyal/kitty/blob/7181daf8633faf1ea088cc0fd5dd576e8df8c176/docs/smooth-scrolling-protocol.rst)がある。アプリ側の対応が要るので、普及を待つ |
 | 描画スレッドの分離 | [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/src/renderer/Thread.zig) の構成。virtio では描画と swap が合計 1 ms 未満で効果は小さい。vkms の毎秒 200 行ではキーの処理開始まで中央値 5.6 ms 待っており、ソフトウェア描画なら効く可能性がある。変更は大きい |
 

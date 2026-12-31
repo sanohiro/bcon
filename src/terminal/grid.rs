@@ -2234,6 +2234,8 @@ pub struct Grid {
     pending_scroll: Option<usize>,
     /// All rows dirty flag (optimization for full screen updates)
     all_dirty: bool,
+    /// Every row needs drawing only because the view moved over history.
+    view_moved: bool,
     /// Custom ANSI 16 colors palette (from config)
     ansi_palette: Option<[[f32; 4]; 16]>,
 }
@@ -2369,6 +2371,7 @@ impl Grid {
             row_hasher: Default::default(),
             overhang: Vec::new(),
             all_dirty: true,
+            view_moved: false,
             text_dirty: true,
             scroll_on_input: true,
             cell_baseline: 0,
@@ -2590,7 +2593,25 @@ impl Grid {
     pub fn mark_images_dirty(&mut self) {
         self.pending_scroll = None;
         self.all_dirty = true;
+        self.view_moved = false;
         self.dirty_rows.fill(true);
+    }
+
+    /// The view moved over history. Rows that changed stay marked, so that
+    /// the renderer can tell whether it may move the pixels as well.
+    pub fn mark_view_moved(&mut self) {
+        if self.pending_scroll.unwrap_or(0) > 0 || (self.all_dirty && !self.view_moved) {
+            return self.mark_all_dirty();
+        }
+        self.invalidate_text();
+        self.pending_scroll = None;
+        self.all_dirty = true;
+        self.view_moved = true;
+    }
+
+    /// Whether nothing but the view position changed since the last frame.
+    pub fn only_view_moved(&self) -> bool {
+        self.view_moved && !self.dirty_rows.contains(&true)
     }
 
     /// Check if a row is dirty
@@ -2654,6 +2675,7 @@ impl Grid {
         self.pending_scroll = None;
         self.text_dirty = false;
         self.all_dirty = false;
+        self.view_moved = false;
         self.dirty_rows.fill(false);
     }
 
@@ -4348,7 +4370,8 @@ impl Grid {
         }
 
         // A continuous stream can scroll thousands of times between draws.
-        if !self.all_dirty {
+        if !self.all_dirty || self.view_moved {
+            self.view_moved = false;
             if top == 0 && bottom + 1 == self.rows {
                 self.mark_all_dirty();
             } else {
@@ -4999,7 +5022,8 @@ impl Grid {
         self.mark_image_rows_dirty(&removed);
 
         // A continuous stream can scroll thousands of times between draws.
-        if !self.all_dirty {
+        if !self.all_dirty || self.view_moved {
+            self.view_moved = false;
             self.dirty_rows[top..=bottom].fill(true);
         }
     }

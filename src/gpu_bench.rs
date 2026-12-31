@@ -359,13 +359,12 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                         dst.bind(&gl);
                         let first = if mode != "redraw" && frame > 0 {
                             if !ring {
-                                dst.copy_rows_up(
+                                dst.copy_rows(
                                     &gl,
                                     &buffers[1 - frame % 2],
-                                    8,
-                                    740,
+                                    (0, 8, dst.size().0 as i32, 740),
                                     step as i32 * 20,
-                                    black,
+                                    Some(black),
                                 );
                             }
                             let start_row = (37 - step + offset) % 37;
@@ -1428,7 +1427,7 @@ fn scroll_copy_clears_old_margins() {
         frame.clear(gl, 0., 1., 0., 1.);
         // Ink of an older frame, for example with another font size.
         spare.clear(gl, 1., 1., 1., 1.);
-        spare.copy_rows_up(gl, &frame, 8, 200, 20, (0., 0., 1.));
+        spare.copy_rows(gl, &frame, (0, 8, 256, 200), 20, Some((0., 0., 1.)));
         let pixels = read(gl);
         for (y, row) in pixels.chunks_exact(1024).enumerate() {
             let want = match y {
@@ -1438,6 +1437,35 @@ fn scroll_copy_clears_old_margins() {
                 _ => [0, 0, 255, 255],
             };
             assert!(row.chunks_exact(4).all(|p| p == want), "row {y}: {:?}", &row[..4]);
+        }
+        frame.destroy(gl);
+        spare.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
+fn copied_rows_stay_inside_their_pane() {
+    with_gl(|gl| {
+        let frame = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        let spare = frame.spare(gl).unwrap();
+        // Every pixel row has its own shade.
+        frame.bind(gl);
+        frame.clear_regions(gl, [(0., 0., 256., 256.)], 0, (0., 0., 0.));
+        for y in 0..256 {
+            frame.clear_regions(gl, [(0., y as f32, 256., 1.)], 0, (y as f32 / 255., 0., 0.));
+        }
+        for shift in [7, -7, 60, -60] {
+            spare.clear(gl, 0., 1., 0., 1.);
+            spare.copy_rows(gl, &frame, (40, 16, 100, 128), shift, None);
+            for (y, row) in read(gl).chunks_exact(1024).enumerate() {
+                for (x, pixel) in row.chunks_exact(4).enumerate() {
+                    let from = y as i32 + shift;
+                    let inside = (40..140).contains(&x) && (16..144).contains(&y);
+                    let want = if inside && (16..144).contains(&from) { from } else { y as i32 };
+                    assert_eq!(pixel, [want as u8, 0, 0, 255], "{x},{y} shift {shift}");
+                }
+            }
         }
         frame.destroy(gl);
         spare.destroy(gl);

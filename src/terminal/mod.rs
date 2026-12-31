@@ -3401,7 +3401,7 @@ impl Terminal {
     pub fn move_view(&mut self, offset: usize) {
         let old = std::mem::replace(&mut self.scroll_offset, offset);
         self.grid.compact_history(old, offset);
-        self.grid.mark_all_dirty();
+        self.grid.mark_view_moved();
     }
 
     pub fn scroll_back(&mut self, n: usize) -> bool {
@@ -4362,9 +4362,11 @@ impl Terminal {
 
     fn mark_blinking_history_rows(&mut self) -> bool {
         let mut dirty = false;
-        for row in 0..self.grid.rows() {
+        let last = self.grid.rows() - 1;
+        // Between whole rows, a part of one more row is in view.
+        for row in 0..=last + 1 {
             if self.grid.display_row(row, self.scroll_offset).is_some_and(|line| line.blinking()) {
-                self.grid.mark_dirty(row);
+                self.grid.mark_dirty(row.min(last));
                 dirty = true;
             }
         }
@@ -6035,6 +6037,43 @@ mod animation_tests {
         assert_eq!(t.blink_deadline(None, text), Some(text));
         assert!(t.mark_visible_blinking_rows());
         assert_eq!(t.blink_deadline(Some(cursor), text), Some(text));
+    }
+
+    #[test]
+    fn a_partly_visible_row_below_the_view_blinks() {
+        let mut t = Terminal::for_test(8, 3);
+        feed_output(&mut t, b"1\r\n2\r\n3\r\n\x1b[5m4\x1b[m\r\n5\r\n6");
+        for (offset, blinks) in [(3, true), (2, true)] {
+            t.move_view(offset);
+            t.grid.clear_dirty();
+            assert_eq!(t.mark_visible_blinking_rows(), blinks);
+            assert!(t.grid.is_row_dirty(2) && !t.grid.is_row_dirty(0) && !t.grid.only_view_moved());
+        }
+    }
+
+    #[test]
+    fn only_moves_over_unchanged_history_can_reuse_pixels() {
+        let mut t = Terminal::for_test(8, 3);
+        feed_output(&mut t, b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        let moved = |t: &mut Terminal, output: &[u8]| {
+            t.grid.clear_dirty();
+            t.move_view(2);
+            feed_output(t, output);
+            t.move_view(3);
+            t.grid.only_view_moved()
+        };
+        assert!(moved(&mut t, b""));
+        // Changed cells, a scrolled region and new lines all need a redraw.
+        assert!(!moved(&mut t, b"x"));
+        assert!(!moved(&mut t, b"\x1b[1;2r\x1b[2;1H\n"));
+        assert!(!moved(&mut t, b"\x1b[r\x1b[3;1H\n"));
+        assert!(!moved(&mut t, b"\x1b[?5h"));
+        t.grid.clear_dirty();
+        t.grid.mark_all_dirty();
+        t.move_view(1);
+        assert!(!t.grid.only_view_moved());
+        t.grid.clear_dirty();
+        assert!(!t.grid.has_dirty_rows() && !t.grid.only_view_moved());
     }
 
     #[test]

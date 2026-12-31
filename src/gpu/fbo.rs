@@ -254,26 +254,35 @@ impl Fbo {
         }
     }
 
-    /// Scroll between distinct buffers. The caller redraws the exposed
-    /// rows. Clear the margins, which can hold ink from an older frame or
-    /// rows from a grid with another font size.
-    pub(crate) fn copy_rows_up(&self, gl: &glow::Context, previous: &Self,
-                               top: i32, height: i32, shift: i32, margin_color: (f32, f32, f32)) {
+    /// Copy a part of another buffer, `shift` pixels up or, if negative,
+    /// down. The caller redraws what this exposes. A single pane clears its
+    /// margins, which can hold ink from an older frame or rows from a grid
+    /// with another font size. Without a color, the rest is copied in place.
+    pub(crate) fn copy_rows(&self, gl: &glow::Context, previous: &Self,
+                            (x, top, width, height): (i32, i32, i32, i32), shift: i32,
+                            margin_color: Option<(f32, f32, f32)>) {
         assert_ne!(self.framebuffer, previous.framebuffer);
         assert_eq!(self.size(), previous.size());
-        assert!(shift > 0 && shift < height && top >= 0 && top + height <= self.height as i32);
+        assert!(shift != 0 && shift.abs() < height && top >= 0 && top + height <= self.height as i32);
+        // GL counts from the bottom. Clip the source and the target alike.
         let y = self.height as i32 - top;
-        let w = self.width as i32;
+        let (below, above) = (y - height, y);
+        let (from, to) = (below.max(below - shift), above.min(above - shift));
+        let (w, h) = (self.width as i32, self.height as i32);
         self.bind(gl);
-        let bottom = (top + height) as f32;
-        self.clear_regions(gl, [
-            (0., 0., w as f32, top as f32),
-            (0., bottom, w as f32, self.height as f32 - bottom),
-        ], 0, margin_color);
+        if let Some(color) = margin_color {
+            let bottom = (top + height) as f32;
+            self.clear_regions(gl, [
+                (0., 0., w as f32, top as f32),
+                (0., bottom, w as f32, h as f32 - bottom),
+            ], 0, color);
+        }
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(previous.framebuffer));
-            gl.blit_framebuffer(0, y - height, w, y - shift,
-                                0, y - height + shift, w, y,
+            if margin_color.is_none() {
+                gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            }
+            gl.blit_framebuffer(x, from, x + width, to, x, from + shift, x + width, to + shift,
                                 glow::COLOR_BUFFER_BIT, glow::NEAREST);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
         }

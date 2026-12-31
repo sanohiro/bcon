@@ -2899,6 +2899,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
     let mut spare_fbo: Option<gpu::Fbo> = None;
     let mut spare_expiry = None;
+    // What the retained frame shows of a pane's history, and where.
+    let mut drawn_view = None;
     // llvmpipe compiles the text pipeline on first use. Return unused
     // compiler pages once, off the input thread, after the first draw.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -6447,7 +6449,34 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
             && term.grid.image_placements.is_empty();
         let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
-        if shift > 0 {
+        // A slide over history moves the same picture by a few pixels. Reuse
+        // it between whole rows, where the grid clips the ink of its rows.
+        let clipped = history_slide.as_ref().map_or(0.0, |s| (s.clipped * cell_h as f64).round() as f32);
+        let view_pane = history_slide.as_ref().map_or(current_active_pid, |s| s.pane);
+        let view = tab_mgr.active_tab().panes.get(&view_pane).filter(|pane| {
+            let term = &pane.terminal;
+            !direct_frame && display_config.rotation == 0
+                && term.scroll_offset > 0 && !term.is_synchronized_update()
+                && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
+                && term.grid.image_placements.is_empty()
+        }).and_then(|pane| {
+            let rect = if multi_pane { pane.rect } else {
+                pane::PaneRect::new(0.0, margin_y, screen_w as f32, screen_h as f32 - margin_y)
+            };
+            let height = pane.terminal.grid.rows() as f32 * cell_h;
+            let area = (rect.x, rect.y, rect.width, height);
+            let whole = [area.0, area.1, area.2, cell_h].iter().all(|v| v.fract() == 0.0);
+            let position = pane.terminal.scroll_offset as i64 * cell_h as i64 - clipped as i64;
+            (whole && height <= rect.height).then_some((position, (view_pane, area, cell_h)))
+        });
+        let slide = view.zip(drawn_view).filter(|((_, key), (_, drawn))| {
+            reuse_scroll && !full_clear && clipped > 0.0 && key == drawn
+                && tab_mgr.active_tab().panes[&view_pane].terminal.grid.only_view_moved()
+        }).map(|((new, (_, area, _)), (old, _))| ((new - old) as f32, area))
+            .filter(|(moved, area)| *moved != 0.0 && moved.abs() <= area.3 * 0.75);
+        drawn_view = view;
+        let mut exposed = None;
+        if shift > 0 || slide.is_some() {
             let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
             if spare_fbo.is_none() {
                 match cached.spare(gl) {
@@ -6460,10 +6489,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             if let Some(dst) = &mut spare_fbo {
-                dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
-                                 shift as i32 * cell_h as i32, canvas_bg);
+                let rows = tab_mgr.active_terminal().grid.rows() as f32;
+                let (up, (x, y, w, h)) = slide.map_or(
+                    (shift as f32 * cell_h, (0.0, margin_y, screen_w as f32, rows * cell_h)),
+                    |(moved, area)| (-moved, area));
+                dst.copy_rows(gl, cached, (x as i32, y as i32, w as i32, h as i32), up as i32,
+                              (!multi_pane).then_some(canvas_bg));
                 std::mem::swap(dst, cached);
-                term.grid.scroll_copied(shift);
+                if slide.is_some() {
+                    // Ink reaching in from the row beyond the old edge was not
+                    // drawn. Repeat that row's height too.
+                    let height = (up.abs() + cell_h).min(h);
+                    let top = if up < 0.0 { y } else { y + h - height };
+                    exposed = Some((view_pane, top, height));
+                } else {
+                    tab_mgr.active_terminal_mut().grid.scroll_copied(shift);
+                }
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
             }
         }
@@ -6544,15 +6585,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             .map_or(0.0, |s| (s.clipped * cell_h as f64).round() as f32);
         let view_top = margin_y;
         let margin_y = view_top - shift;
+        let exposed = exposed.filter(|e| e.0 == render_pane_id).map(|(_, top, height)| (top, height));
         let view_rows = grid.rows() + usize::from(shift > 0.0);
         let partial_render = (reuse_edit && !text_only)
             || (shift == 0.0 && !full_clear && !grid.is_all_dirty() && !images_in_view);
         // Replay neighbours of both guard rows as well. The scissor
         // clips their ink and leaves all isolated image pixels untouched.
-        let repaint_row = |row| match edit_band {
-            Some(_) if single_preview_row => grid.is_row_dirty(row),
-            Some((first, end)) => text_only || (first.saturating_sub(2)..end + 2).contains(&row),
-            None => !partial_render || grid.is_row_dirty(row),
+        let repaint_row = |row| match (edit_band, exposed) {
+            (Some(_), _) if single_preview_row => grid.is_row_dirty(row),
+            (Some((first, end)), _) => text_only || (first.saturating_sub(2)..end + 2).contains(&row),
+            (None, Some((top, height))) => {
+                let y = margin_y + row as f32 * cell_h;
+                y + 2.0 * cell_h > top && y - cell_h < top + height
+            }
+            (None, None) => !partial_render || grid.is_row_dirty(row),
         };
         // A virtual placement can outlive the last placeholder on screen.
         // Full pane draws rebuild visibility while emitting the actual tiles.
@@ -6576,7 +6622,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 below = screen_h as f32 - rect.y - grid.rows() as f32 * cell_h;
                 rect = pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32);
             }
-            if partial_render {
+            if let Some((top, height)) = exposed {
+                // A frame at a whole row may have left ink below the grid.
+                let end = view_top + grid.rows() as f32 * cell_h;
+                let rest = (rect.x, end, rect.width, rect.y + rect.height - end);
+                fbo.clear_regions(gl, [(rect.x, top, rect.width, height), rest], 0, bg_color);
+            } else if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
                 let bands = std::iter::from_fn(|| {
                     let first = rows.next()?;
@@ -7803,7 +7854,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // the terminal grid, even for a rotated or split display.
         let r = pane.rect;
         let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
-        let clip = (r.x, r.y, r.width, h);
+        let clip = exposed.map_or((r.x, r.y, r.width, h), |(top, height)| (r.x, top, r.width, height));
         // The narrowest grid can be wider than its pane.
         let clipped = shift > 0.0 || r.width < terminal::grid::MIN_COLUMNS as f32 * cell_w;
         let clip_view = || {
