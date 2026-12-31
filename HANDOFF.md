@@ -10,17 +10,15 @@ No pending edits or running benchmarks. Older entries below are historical.
   one candidate, implement and benchmark against its parent, check correctness,
   keep the change if worthwhile or record the rejection, review and commit,
   then repeat until the user stops or no meaningful gains remain.
-- The [latest round](research/frame-2x.ja.md) starts at `38fe341`: OSC 8, frame
-  preparation, unchanged row skipping and one pass over ESC. The
-  [previous round](research/repaint-2x.ja.md) covers symbols, short CSI, SGR
-  and repaints, with two rejected trials.
+- The [latest round](research/recordings-2x.ja.md) starts at `deb6259`: combining
+  marks, icons and controls found by replaying recorded programs. The
+  [previous round](research/frame-2x.ja.md) covers OSC 8, frame preparation and
+  unchanged row skipping. Both list rejected trials.
 - Next leads: atlas growth and upload waits need a physical GPU. Startup is
   already covered in [performance](docs/performance.md).
-- Linux ARM64 debug passed 820 unit and two CLI tests in Docker. Screenshots on
-  Parallels matched the start. Not run: key latency, physical GPUs, x86_64 and
-  the KVM suite.
-- In the Parallels guest `local_transfers_honor_policy_changes_and_only_clean_up_valid_images`
-  also fails at the start of the round. It passes in Docker.
+- Linux ARM64 debug passed 822 unit tests as root and as a user with umask 002,
+  and two CLI tests, in Docker. Screenshots on Parallels matched the start.
+  Not run: key latency, physical GPUs, x86_64 and the KVM suite.
 - Local scripts in `work/round6`: `build [-q] NAME [REV]`, `test NAME`,
   `pair A B "FILTERS" ROUNDS`, `screen.py LABEL=NAME`, `debugtest`, `fullbin NAME`
   and `costpair A B "scroll type log ink"` for CPU per frame on tty8. The quick profile
