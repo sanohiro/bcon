@@ -1502,7 +1502,10 @@ impl Row {
     fn mark_narrow(&mut self, start: usize, end: usize, page: u8, pen: &Pen) {
         let (start, end) = (start as u16, end as u16);
         if let Some(Span::Narrow { end: last, page: same, pen: prev, .. }) = self.spans.last_mut() {
-            if *last == start && *same == page && prev == pen {
+            // Columns after the last span hold ASCII in the default style.
+            // The low page covers ASCII too, so an accented letter can
+            // extend the span of the previous one across them.
+            if *same == page && prev == pen && (*last == start || page == 0 && *pen == Pen::default()) {
                 *last = end;
                 return;
             }
@@ -6688,7 +6691,7 @@ mod tests {
     fn compact_rows_match_dense_cells_under_random_edits() {
         let text = ["abc", " ", "x", "日本", "語", "─", "│", "──", "é", "e\u{301}", "か\u{3099}", "✅", "❤\u{fe0f}", "✌\u{fe0f}",
             "👩\u{200d}💻", "🇯", "🇯🇵", "👍\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{200d}", "\u{fe0f}", "\u{301}", "カタカナ", "한", "𠮷", "ﾊﾟ", "\u{fe0e}", "☺\u{fe0e}", "⌚\u{fe0e}", "🇯🇵🇺", "\u{1f3fd}", "\u{20e3}", "\u{e0067}", "\u{17d8}", "\u{200d}♂\u{fe0f}", "<\u{338}", "\u{212a}\u{301}", "qqxx", "あ\u{3099}", "\u{1f1ef}",
-            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย"];
+            "Привет", "żółw", "⣀⣿▁█", "「」！", "한국어", "©\u{fe0f}", "→✔", "ไทย", "été à "];
         let link = |n: usize| (n != 0).then(|| Arc::new(Hyperlink { id: None, url: format!("file:{n}") }));
         for seed in 1..=if cfg!(debug_assertions) { 60u64 } else { 3000 } {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -6702,7 +6705,7 @@ mod tests {
             // Compact, dense before each operation, and read before some.
             let mut grids = [0; 3].map(|_| Grid::with_scrollback(cols, 4, 6));
             for step in 0..150 {
-                let (op, a, b, c) = (rand(48), rand(55), rand(6), rand(256));
+                let (op, a, b, c) = (rand(48), rand(56), rand(6), rand(256));
                 let read = rand(3) == 0;
                 for (i, g) in grids.iter_mut().enumerate() {
                     if i == 1 { for row in g.cells.iter_mut() { let _ = row.as_mut_slice(); } }
