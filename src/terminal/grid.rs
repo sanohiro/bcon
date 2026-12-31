@@ -596,6 +596,18 @@ impl Cell {
         EMPTY_CELL.get_or_init(|| Cell::empty())
     }
 
+    /// Whether this equals an erased cell with this background.
+    #[inline]
+    fn is_blank(&self, bg: Color) -> bool {
+        self.is_space() && self.bg == bg && self.fg == Color::Default && self.attrs.is_empty() && self.width == 1
+            && self.hyperlink.is_none() && self.underline_style == UnderlineStyle::None && self.underline_color.is_none()
+    }
+
+    #[inline]
+    pub fn is_space(&self) -> bool {
+        matches!(self.grapheme.as_bytes(), [b' '])
+    }
+
     /// The style of the cell. The emoji flag belongs to its text.
     #[inline]
     fn pen(&self) -> Pen {
@@ -3644,11 +3656,10 @@ impl Grid {
         if line.prompt || line.bookmark || self.wrapped_lines[row] || !self.image_placements.is_empty() {
             return false;
         }
-        if let Some(cells) = line.cells.get() {
-            let blank = self.blank_cell();
-            return cells[start..end].iter().all(|cell| cell == &blank);
-        }
         let bg = self.pen.bg;
+        if let Some(cells) = line.edited_cells() {
+            return cells[start..end].iter().all(|cell| cell.is_blank(bg));
+        }
         let same = line.rich_end() <= start && bg == Color::Default
             || line.links.is_none() && matches!(line.spans.last(), Some(Span::Styled { start: first, end: last, pen })
                 if usize::from(*first) <= start && usize::from(*last) >= end && *pen == (Pen { bg, ..Pen::default() }));

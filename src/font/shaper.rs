@@ -195,32 +195,26 @@ impl<'a> TextShaper<'a> {
                 self.row_key
                     .extend(ascii.iter().map(|&b| b as u32 | (1 << 24)));
             } else {
+                // A spare bit marks a break before this column. Cache by the
+                // resulting runs, independent of the actual highlight colors.
+                let mut previous: Option<&Cell> = None;
                 self.row_key.extend(
                     source.cells().iter().map(|cell| {
                         let key = cell_key(cell, atlas.is_some());
                         has_styled |= key & STYLE_MASK != 0 && (key as u8).is_ascii_punctuation();
-                        key
+                        let split = previous.is_some_and(|p| p.fg != cell.fg || p.attrs != cell.attrs
+                            || (p.bg != cell.bg && p.attrs.intersects(
+                                CellAttrs::INVERSE | CellAttrs::BOLD | CellAttrs::ITALIC)));
+                        previous = Some(cell);
+                        if split { key | RUN_START } else { key }
                     }),
                 );
             }
-            // A spare bit marks a break before this column. Cache by the
-            // resulting runs, independent of the actual highlight colors.
             let mut split = |col: usize| {
                 if let Some(key) = self.row_key.get_mut(col) {
                     *key |= RUN_START;
                 }
             };
-            if source.ascii().is_none() {
-                for (col, pair) in source.cells().windows(2).enumerate() {
-                    if pair[0].fg != pair[1].fg
-                        || pair[0].attrs != pair[1].attrs
-                        || (pair[0].attrs.intersects(CellAttrs::INVERSE | CellAttrs::BOLD | CellAttrs::ITALIC)
-                            && pair[0].bg != pair[1].bg)
-                    {
-                        split(col + 1);
-                    }
-                }
-            }
             if let Some(col) = cursor {
                 split(col);
                 split(col + 1);

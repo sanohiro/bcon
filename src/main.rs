@@ -6938,7 +6938,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if cell.width == 0 {
                     continue;
                 }
-                if cell.grapheme == " " && !cell.attrs.intersects(
+                if cell.is_space() && !cell.attrs.intersects(
                     terminal::grid::CellAttrs::OVERLINE | terminal::grid::CellAttrs::STRIKE)
                 {
                     continue;
