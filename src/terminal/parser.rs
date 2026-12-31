@@ -1281,8 +1281,36 @@ impl<'a> Performer<'a> {
             return;
         }
 
-        let mut iter = params.iter().peekable();
+        self.apply_sgr(params.iter());
+    }
 
+    /// Apply a complete SGR made only of short numbers and semicolons.
+    /// Return its length, or 0 to leave the sequence to the VT parser.
+    pub(super) fn short_sgr(&mut self, bytes: &[u8]) -> usize {
+        let [0x1b, b'[', rest @ ..] = bytes else { return 0 };
+        let mut params = [0u16; 16];
+        let (mut index, mut digits) = (0, 0);
+        for (i, &byte) in rest.iter().enumerate() {
+            match byte {
+                b'0'..=b'9' if digits < 3 => {
+                    params[index] = params[index] * 10 + u16::from(byte - b'0');
+                    digits += 1;
+                }
+                b';' if index + 1 < params.len() => {
+                    index += 1;
+                    digits = 0;
+                }
+                b'm' => {
+                    self.apply_sgr(params[..=index].chunks(1));
+                    return i + 3;
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+
+    fn apply_sgr<'p>(&mut self, mut iter: impl Iterator<Item = &'p [u16]>) {
         while let Some(param) = iter.next() {
             // Check for sub-parameters (colon-separated)
             if param.len() > 1 {

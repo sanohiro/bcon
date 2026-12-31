@@ -1840,7 +1840,10 @@ impl Terminal {
                             2
                         }
                         0x1b => match performer.grid.simple_sgr(bytes) {
-                            0 => performer.grid.simple_csi(bytes),
+                            0 => match performer.grid.simple_csi(bytes) {
+                                0 => performer.short_sgr(bytes),
+                                len => len,
+                            },
                             len => len,
                         },
                         b' '..=b'~' => performer.grid.put_ascii_prefix(bytes),
@@ -5287,6 +5290,8 @@ mod animation_tests {
             "38;2;0;32;255", "48;2;255;004;1", "38;5;0", "48;5;255",
             "38;2;256;3;4", "48;5;999", "38;2;;1;2", "38;5;0001",
             "48;2;1;2;3;1", "38;5;4;48;5;3", "38:2::1:2:3", "38;2;1;2",
+            "", ";", "01;34", "0;1;4;97;104", "22;39", "3;58;5;9;4", "2;53;9;7;5", "21;27;", "1;4:3;32", "0001",
+            "38;5", "38;5;300;1", "1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;3", "1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;3",
         ] {
             let data = format!("\x1b[1;31;42mA\x1b[{params}m日Z");
             let run = |parts: &[&[u8]]| {
