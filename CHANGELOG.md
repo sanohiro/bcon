@@ -57,6 +57,9 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Screens full of emoji, kanji or Hangul that have not been shown before appear with a shorter pause. bcon prepares them on several CPU cores, and each emoji takes about half the time.
 - Large images and long output arrive faster. In a virtual machine, a photo sent over the terminal takes about half the time.
 - PNG images decode up to twice as fast and zlib compressed Kitty images about three times as fast. Large images appear sooner.
+- Scrolling history with two fingers, coasting and half-page steps move evenly from frame to frame, without a stutter when the fingers leave the touchpad.
+- Large images shown at less than an eighth of their size keep fine lines and smooth edges.
+- When another program uses up the memory, bcon itself stays in memory and the first key after a pause appears sooner. This applies when bcon runs as root, as the systemd service does.
 - While output keeps the screen changing, frames are drawn shortly before the refresh and include newer input. This also works while a still image is on screen.
 
 ### Fixed

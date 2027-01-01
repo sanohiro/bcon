@@ -772,10 +772,7 @@ fn load_test_font() -> Result<Vec<u8>> {
 /// Return freed heap pages to the system without holding up input.
 fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
-        // SAFETY: glibc owns the allocator and synchronizes its arenas.
-        unsafe { libc::malloc_trim(0); }
-    });
+    let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(utils::priority::trim_heap);
 }
 
 /// Print help message
@@ -2954,6 +2951,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let mut pacing = drm::pacing::Pacing::default();
     let mut image_changed: Option<Instant> = None;
+    let mut in_memory = false;
     // The helpers of the startup above keep normal priority.
     utils::priority::raise_thread("main");
     'main_loop: loop {
@@ -6132,6 +6130,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     profiles.remember(&display_config);
                 }
                 startup.finish();
+                if !std::mem::replace(&mut in_memory, true) { utils::priority::keep_in_memory(); }
                 latency::flip_done();
                 if let Some(at) = scanout.take_flip() { pacing.flipped(at, refresh_period(&display_config)); }
             }

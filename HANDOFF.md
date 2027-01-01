@@ -54,6 +54,20 @@ the [results](research/robustness-2x.ja.md). No setting or key was added.
 - `src/terminal/random_tests.rs` runs random programs, resizes and user
   actions. `BCON_RANDOM_SECS` and `BCON_RANDOM_SEED` extend it.
 
+## Motion, previews and memory (done)
+
+On January 1, 2027 the user asked to try four ideas from mpv, Monado,
+RetroArch, libplacebo and PipeWire in order. See the
+[results](research/motion-2x.ja.md). No setting or key was added.
+
+- `Glide` also follows fingers (`Shape::Follow`). Positions use the time of the
+  display refresh from `Pacing::refresh`. The step runs after the flip check.
+- `filtered_image` takes up to 8 taps per axis and always spans the whole area.
+- `utils::priority::keep_in_memory` locks present mappings after the first
+  frame. `trim_heap` unlocks them while it returns memory.
+- Rejected: RetroArch's frame delay rule and averaging images in linear light.
+- Not checked: a real touchpad, GPU and high refresh rates.
+
 ## Settings for 2.0 (done)
 
 The next release is planned as 2.0. On January 1, 2027 the user asked for a

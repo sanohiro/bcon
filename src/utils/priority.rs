@@ -20,6 +20,42 @@ pub(crate) fn raise_thread(name: &str) {
     }
 }
 
+/// Keep the code and data of a running terminal in memory. A build that
+/// needs all of it would otherwise push them out to disk, and the next key
+/// waits until they are read back. Mappings made later, such as those for a
+/// long history, can still be swapped. Without the privilege, or if the
+/// limit is too low, nothing changes.
+pub(crate) fn keep_in_memory() {
+    #[cfg(target_os = "linux")]
+    {
+        let start = std::time::Instant::now();
+        // SAFETY: changes only how the kernel reclaims this process.
+        let locked = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) } == 0;
+        LOCKED.store(locked, std::sync::atomic::Ordering::Relaxed);
+        if locked {
+            log::info!("Keeping the terminal in memory ({:?})", start.elapsed());
+        } else {
+            log::debug!("Memory is not locked: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Return freed heap pages to the system. Locked pages do not go back.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_heap() {
+    let locked = LOCKED.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: glibc owns the allocator and synchronizes its arenas.
+    // Unlocking changes only how the kernel reclaims this process.
+    unsafe {
+        if locked { libc::munlockall(); }
+        libc::malloc_trim(0);
+    }
+    if locked { keep_in_memory(); }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn raised_threads_do_not_pass_their_priority_on() {
