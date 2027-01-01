@@ -922,7 +922,7 @@ impl LcdGlyphAtlas {
             return info;
         }
         let result = self.widen_icon(ch);
-        if !self.full {
+        if !self.full && (result.is_some() || self.glyphs.contains_key(&ch)) {
             self.wide_icons.insert(ch, result);
         }
         result

@@ -1501,6 +1501,92 @@ fn small_previews_include_every_line_of_a_large_image() {
     });
 }
 
+// Equal-sized uploads of one frame must not replace each other, as text
+// rows did on virgl. Each batch owns one row of the image.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
+fn batches_of_one_frame_keep_their_own_quads() {
+    with_gl(|gl| {
+        unsafe { eprintln!("{}", gl.get_parameter_string(glow::RENDERER)); }
+        let mut ui = crate::gpu::UiRenderer::new(gl).unwrap();
+        let mut curly = crate::gpu::CurlyRenderer::new(gl).unwrap();
+        let mut images = crate::gpu::ImageRenderer::new(gl).unwrap();
+        let mut term = crate::terminal::Terminal::for_test(8, 4);
+        for (id, color) in [(1, [255, 0, 0, 255]), (2, [0, 255, 0, 255])] {
+            term.images.insert(crate::terminal::TerminalImage::new(id, 4, 4, color.repeat(16)));
+        }
+        let color = |row: usize| if row % 2 == 0 { [1., 0., 0., 1.] } else { [0., 1., 0., 1.] };
+        for frame in 0..20 {
+            for kind in ["ui", "curly", "image"] {
+                unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
+                images.sync_textures(gl, |_, _| Some(true));
+                images.begin();
+                for row in 0..64 {
+                    let y = row as f32 * 4.;
+                    match kind {
+                        "ui" => { ui.begin(); ui.push_rounded_rect(0., y, 256., 4., 0., color(row)); ui.flush(gl, 256, 256); }
+                        "curly" => {
+                            curly.begin();
+                            curly.push_curly(0., y, 256., 4., color(row), 0., 8., 8., y + 2., (0., 256.));
+                            curly.flush(gl, 256, 256);
+                        }
+                        _ => images.draw_uv(crate::gpu::image_key(1, 1 + row as u32 % 2), [0., y, 256., 4.], (0., 0., 1., 1.), None),
+                    }
+                }
+                if kind == "image" { images.flush(gl, 256, 256, &term.images); }
+                let shown = read(gl);
+                for row in 0..64 {
+                    let p = (row * 4 + 2) * 1024 + 512;
+                    let expected = if row % 2 == 0 { [255, 0, 0] } else { [0, 255, 0] };
+                    assert_eq!(shown[p..p + 3], expected, "{kind} row {row}, frame {frame}");
+                }
+            }
+        }
+        images.destroy(gl);
+        curly.destroy(gl);
+        ui.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
+fn transparent_layers_keep_full_alpha_under_translucent_shapes() {
+    with_gl(|gl| {
+        let layer = crate::gpu::Fbo::new(gl, 256, 256).unwrap();
+        layer.bind(gl);
+        let mut ui = crate::gpu::UiRenderer::new(gl).unwrap();
+        let mut images = crate::gpu::ImageRenderer::new(gl).unwrap();
+        let mut term = crate::terminal::Terminal::for_test(8, 4);
+        term.images.insert(crate::terminal::TerminalImage::new(1, 4, 4, [255, 255, 255, 128].repeat(16)));
+        for image in [false, true] {
+            // The left half of the layer is opaque, the right half shows the video below.
+            unsafe {
+                gl.clear_color(0., 0., 0., 0.); gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.enable(glow::SCISSOR_TEST); gl.scissor(0, 0, 128, 256);
+                gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            if image {
+                images.sync_textures(gl, |_, _| Some(true));
+                images.begin();
+                images.draw_uv(crate::gpu::image_key(1, 1), [0., 0., 256., 256.], (0., 0., 1., 1.), None);
+                images.flush(gl, 256, 256, &term.images);
+            } else {
+                ui.begin();
+                ui.push_rounded_rect(0., 0., 256., 256., 0., [1., 1., 1., 0.5]);
+                ui.flush(gl, 256, 256);
+            }
+            let shown = read(gl);
+            let alpha = [64, 192].map(|x| shown[(128 * 256 + x) * 4 + 3]);
+            assert_eq!(alpha[0], 255, "image={image}");
+            assert!(alpha[1].abs_diff(128) <= 1, "image={image}: {}", alpha[1]);
+        }
+        layer.destroy(gl);
+        images.destroy(gl);
+        ui.destroy(gl);
+    });
+}
+
 #[test]
 #[ignore = "requires Mesa surfaceless EGL"]
 fn emoji_edges_do_not_darken() {

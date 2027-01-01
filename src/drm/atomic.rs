@@ -351,6 +351,27 @@ pub fn modeset(
     result
 }
 
+/// Prefer a plane above the primary one that can also show the terminal
+/// with transparency over an image.
+fn pick_overlay(mut planes: Vec<Plane>, primary: Option<u64>) -> Option<Plane> {
+    planes.retain(|p| p.z.zip(primary).is_none_or(|(a, b)| a > b));
+    let best = planes.iter().position(|p| p.argb).unwrap_or(0);
+    (best < planes.len()).then(|| planes.swap_remove(best))
+}
+
+#[test]
+fn later_overlay_planes_are_used_when_the_first_one_does_not_fit() {
+    let id = |n| std::num::NonZeroU32::new(n).unwrap();
+    let plane = |n, z, argb| Plane { id: id(n).into(), fb: id(1).into(), input: None, props: [id(1).into(); 9], argb, z };
+    let pick = |planes: &[(u32, Option<u64>, bool)], primary| {
+        pick_overlay(planes.iter().map(|&(n, z, argb)| plane(n, z, argb)).collect(), primary).map(|p| u32::from(p.id))
+    };
+    assert_eq!(pick(&[(1, Some(0), true), (2, Some(2), false), (3, Some(3), true)], Some(1)), Some(3));
+    assert_eq!(pick(&[(1, Some(0), true), (2, Some(2), false)], Some(1)), Some(2));
+    assert_eq!(pick(&[(1, Some(0), true)], Some(1)), None);
+    assert_eq!(pick(&[(1, None, false)], None), Some(1));
+}
+
 pub struct Atomic {
     primary: Plane,
     overlay: Option<Plane>,
@@ -377,7 +398,7 @@ impl Atomic {
             .ok()?;
         let crtc = config.crtc_handle;
         let mut primary = None;
-        let mut overlay = None;
+        let mut overlays = Vec::new();
         let resources = device.resource_handles().ok()?;
         for handle in device.plane_handles().ok()? {
             let info = device.get_plane(handle).ok()?;
@@ -391,18 +412,17 @@ impl Atomic {
             match lookup(&props, "type")?.1 {
                 1 if info.crtc() == Some(crtc) => primary = Plane::new(&info, &props),
                 0 if info.crtc().is_none()
-                    && overlay.is_none()
                     && lookup(&props, "alpha").is_none_or(|p| p.1 == 65535)
                     && lookup(&props, "rotation").is_none_or(|p| p.1 == 1)
                     && lookup(&props, "pixel blend mode").is_none_or(|p| p.1 == 0) =>
                 {
-                    overlay = Plane::new(&info, &props);
+                    overlays.extend(Plane::new(&info, &props));
                 }
                 _ => {}
             }
         }
         let primary = primary?;
-        let overlay = overlay.filter(|p| p.z.zip(primary.z).is_none_or(|(a, b)| a > b));
+        let overlay = pick_overlay(overlays, primary.z);
         let props = properties(device, crtc).ok()?;
         let connector = properties(device, config.connector_handle).ok()?;
         let vrr = if lookup(&connector, "vrr_capable").is_some_and(|p| p.1 == 1) {
@@ -509,7 +529,16 @@ impl Atomic {
         );
         if !self.initialized {
             if let Some((prop, _)) = self.vrr {
+                let plain = req.clone();
                 req.add_raw_property(self.crtc.into(), prop, 1);
+                // Some drivers enable it only in a modeset. Keep the planes then.
+                if device.atomic_commit(Flags::TEST_ONLY, req.clone()).is_err()
+                    && device.atomic_commit(Flags::TEST_ONLY, plain.clone()).is_ok()
+                {
+                    log::info!("The driver does not allow a variable refresh rate here");
+                    self.vrr = None;
+                    req = plain;
+                }
             }
         }
         if changed {

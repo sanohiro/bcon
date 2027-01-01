@@ -791,7 +791,7 @@ impl EmojiLoader {
 
         // Parse COLR/CPAL (vector format)
         if colr_offset > 0 && cpal_offset > 0 {
-            loader.parse_cpal(data, cpal_offset);
+            loader.cpal_colors = palette(data, cpal_offset);
             loader.parse_colr(data, colr_offset);
             loader.has_colrv1 = sigilbuzz::Face::parse_bytes(data, face_index)
                 .and_then(|face| face.colr())
@@ -847,51 +847,12 @@ impl EmojiLoader {
             return;
         }
 
-        let num_sizes = read_u32(data, cblc_offset + 4) as usize;
-        info!("CBLC: version={}, num_sizes={}", major_version, num_sizes);
-
-        // Select the optimal size strike
-        // Choose the smallest one >= target size. If none, choose the largest
-        let mut best_strike_offset = 0usize;
-        let mut best_ppem = 0u8;
-        let mut largest_ppem = 0u8;
-        let mut largest_strike_offset = 0usize;
-
-        for i in 0..num_sizes {
-            let strike_offset = cblc_offset + 8 + i * 48;
-            if strike_offset + 48 > data.len() {
-                break;
-            }
-
-            let ppem_x = data[strike_offset + 44];
-            let ppem_y = data[strike_offset + 45];
-            info!("CBLC: strike {} ppem={}x{}", i, ppem_x, ppem_y);
-
-            // Record the largest strike
-            if ppem_y > largest_ppem {
-                largest_ppem = ppem_y;
-                largest_strike_offset = strike_offset;
-            }
-
-            // Choose the smallest one >= target size
-            if ppem_y as u32 >= self.target_size {
-                if best_ppem == 0 || ppem_y < best_ppem {
-                    best_ppem = ppem_y;
-                    best_strike_offset = strike_offset;
-                }
-            }
-        }
-
-        // If none >= target size, use the largest one
-        if best_strike_offset == 0 {
-            best_strike_offset = largest_strike_offset;
-            best_ppem = largest_ppem;
-        }
-
-        if best_strike_offset == 0 {
+        // Emoji are drawn larger and then scaled down.
+        let wanted = self.target_size.saturating_mul(EMOJI_RENDER_SCALE);
+        let Some((best_strike_offset, best_ppem)) = best_strike(data, cblc_offset, wanted) else {
             warn!("CBLC: no suitable strike found");
             return;
-        }
+        };
 
         info!("CBLC: using strike with ppem={}", best_ppem);
 
@@ -1045,40 +1006,6 @@ impl EmojiLoader {
         };
         let rgba = img.into_rgba8();
         Some((rgba.width(), rgba.height(), rgba.into_raw()))
-    }
-
-    /// Parse CPAL table (color palette)
-    fn parse_cpal(&mut self, data: &[u8], offset: usize) {
-        if offset + 12 > data.len() {
-            return;
-        }
-
-        let version = read_u16(data, offset);
-        let num_palette_entries = read_u16(data, offset + 2) as usize;
-        let num_palettes = read_u16(data, offset + 4) as usize;
-        let num_color_records = read_u16(data, offset + 6) as usize;
-        let color_records_offset = offset + read_u32(data, offset + 8) as usize;
-
-        info!(
-            "CPAL: version={}, {} palette entries, {} palettes, {} colors",
-            version, num_palette_entries, num_palettes, num_color_records
-        );
-
-        // Read colors from the first palette
-        // Each color record is 4 bytes BGRA
-        for i in 0..num_palette_entries.min(num_color_records) {
-            let color_offset = color_records_offset + i * 4;
-            if color_offset + 4 > data.len() {
-                break;
-            }
-            let b = data[color_offset];
-            let g = data[color_offset + 1];
-            let r = data[color_offset + 2];
-            let a = data[color_offset + 3];
-            self.cpal_colors.push((r, g, b, a));
-        }
-
-        trace!("CPAL: loaded {} colors", self.cpal_colors.len());
     }
 
     /// Parse COLR table (color layers)
@@ -1325,6 +1252,29 @@ impl EmojiLoader {
         cmap.subtables.into_iter().filter(|table| table.is_unicode())
             .find_map(|table| table.glyph_index(codepoint).map(|id| id.0))
     }
+}
+
+/// Colors of the first palette in a CPAL table.
+fn palette(data: &[u8], offset: usize) -> Vec<(u8, u8, u8, u8)> {
+    if offset + 14 > data.len() { return Vec::new(); }
+    let entries = usize::from(read_u16(data, offset + 2));
+    let records = usize::from(read_u16(data, offset + 6));
+    // Palettes share one array of records and may start anywhere in it.
+    let first = usize::from(read_u16(data, offset + 12));
+    let start = offset + read_u32(data, offset + 8) as usize + first * 4;
+    let colors = data.get(start..).unwrap_or_default();
+    // Each record is BGRA.
+    colors.chunks_exact(4).take(entries.min(records.saturating_sub(first))).map(|c| (c[2], c[1], c[0], c[3])).collect()
+}
+
+/// Offset and size of the smallest bitmap strike that covers `wanted`
+/// pixels, or of the largest one.
+fn best_strike(data: &[u8], cblc: usize, wanted: u32) -> Option<(usize, u8)> {
+    let count = read_u32(data, cblc + 4) as usize;
+    let strikes = (0..count).map(|i| cblc + 8 + i * 48).take_while(|offset| offset + 48 <= data.len())
+        .map(|offset| (offset, data[offset + 45])).filter(|&(_, size)| size > 0);
+    strikes.clone().filter(|&(_, size)| u32::from(size) >= wanted).min_by_key(|&(_, size)| size)
+        .or_else(|| strikes.max_by_key(|&(_, size)| size))
 }
 
 // Helper functions
@@ -2151,6 +2101,30 @@ mod tests {
             }
         }
         assert!(edges > 0);
+    }
+
+    #[test]
+    fn the_first_palette_can_start_inside_the_color_records() {
+        // Two entries, one palette, three records, which start at record 1.
+        let mut cpal = vec![0xee; 5];
+        for value in [0u16, 2, 1, 3, 0, 14, 1] { cpal.extend(value.to_be_bytes()); }
+        for color in [[9, 9, 9, 9], [1, 2, 3, 255], [4, 5, 6, 128]] { cpal.extend(color); }
+        assert_eq!(palette(&cpal, 5), [(3, 2, 1, 255), (6, 5, 4, 128)]);
+        cpal.truncate(5 + 14 + 9);
+        assert_eq!(palette(&cpal, 5), [(3, 2, 1, 255)]);
+        assert!(palette(&cpal[..18], 5).is_empty());
+    }
+
+    #[test]
+    fn bitmap_strikes_cover_the_size_drawn_before_scaling_down() {
+        let sizes = [64u8, 20, 136, 40];
+        let mut cblc = vec![0; 8 + 48 * sizes.len()];
+        cblc[7] = sizes.len() as u8;
+        for (i, size) in sizes.into_iter().enumerate() { cblc[8 + i * 48 + 45] = size; }
+        for (cell, size) in [(10, 20), (20, 40), (21, 64), (60, 136), (100, 136)] {
+            assert_eq!(best_strike(&cblc, 0, cell * EMOJI_RENDER_SCALE).unwrap().1, size, "{cell}");
+        }
+        assert!(best_strike(&[0; 8], 0, 20).is_none());
     }
 
     #[test]

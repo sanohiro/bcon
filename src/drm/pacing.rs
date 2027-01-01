@@ -71,7 +71,9 @@ impl Pacing {
         // Virtual displays may finish flips without waiting for a refresh.
         let one = interval.is_some_and(|i| i > period * 9 / 10 && i < period * 11 / 10);
         self.pause = self.pause.saturating_sub(1);
-        if self.steady >= 3 && self.pause == 0 && self.aim.take().is_some_and(|aim| at > aim + period / 2) {
+        // An aim belongs to one frame, even while misses are not counted.
+        let aim = self.aim.take();
+        if self.steady >= 3 && self.pause == 0 && aim.is_some_and(|aim| at > aim + period / 2) {
             self.slack = (self.slack * 2).min(period);
             self.pause = 30;
         } else {
@@ -122,6 +124,14 @@ mod tests {
             pacing.flipped(now, PERIOD);
         }
         now
+    }
+
+    #[test]
+    fn a_flip_without_a_drawn_frame_is_not_measured_against_an_old_aim() {
+        let mut pacing = Pacing::default();
+        let now = run(&mut pacing, Instant::now(), 4, ms(2.0));
+        pacing.flipped(now + PERIOD, PERIOD);
+        assert_eq!((pacing.pause, pacing.slack), (0, MIN_SLACK));
     }
 
     #[test]
