@@ -113,6 +113,7 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `toggle_split_orientation = "ctrl+alt+o"` | Switch the nearest split around the focused pane between side by side and stacked, keeping its ratio. Does nothing while zoomed. |
 | `equalize_splits = "ctrl+alt+e"` | Give the panes that share a row or a column the same size. Does nothing while zoomed or when a pane would become smaller than one cell. |
 | `clear_history = "ctrl+alt+k"` | Erase the scrollback of the focused pane. The screen stays. Does nothing while a full-screen application runs. |
+| `history_file = "ctrl+alt+f"` | Save the scrollback and the screen of the focused pane as plain text in `/tmp`, readable only by you, and insert the path. Type `less ` or `vim `, press the key, then Enter. In Vim it also works after `:e `. |
 | `detach_pane = "ctrl+alt+t"` | Move the focused pane of a split into a new tab immediately to the right. The running process and scrollback follow the pane. |
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |

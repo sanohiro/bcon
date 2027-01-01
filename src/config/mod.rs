@@ -657,6 +657,9 @@ pub struct KeybindConfig {
     /// Erase the scrollback of the focused pane, keeping the screen
     #[serde(deserialize_with = "deserialize_keybind")]
     pub clear_history: Vec<String>,
+    /// Save the scrollback to a file and insert its path
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub history_file: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub detach_pane: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
@@ -1040,6 +1043,7 @@ impl KeybindConfig {
             toggle_split_orientation: Vec::new(),
             equalize_splits: Vec::new(),
             clear_history: Vec::new(),
+            history_file: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),
@@ -1112,6 +1116,7 @@ impl KeybindConfig {
             toggle_split_orientation: Vec::new(),
             equalize_splits: Vec::new(),
             clear_history: Vec::new(),
+            history_file: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),
@@ -1182,6 +1187,7 @@ impl KeybindConfig {
             toggle_split_orientation: Vec::new(),
             equalize_splits: Vec::new(),
             clear_history: Vec::new(),
+            history_file: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),

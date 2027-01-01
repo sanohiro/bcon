@@ -21,6 +21,7 @@ mod drm;
 mod font;
 mod gpu;
 mod hints;
+mod history_file;
 #[cfg(test)]
 mod gpu_bench;
 mod input;
@@ -1010,7 +1011,7 @@ bindings! {
     select_up, select_down, select_home, select_end, reset_terminal,
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
     detach_pane, join_tab_right, join_tab_down,
-    close_pane, swap_pane, toggle_split_orientation, equalize_splits, clear_history, pane_left, pane_right, pane_up,
+    close_pane, swap_pane, toggle_split_orientation, equalize_splits, clear_history, history_file, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, select_tab, rename_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
@@ -1109,6 +1110,7 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.toggle_split_orientation.bindings.is_empty());
         assert!(defaults.equalize_splits.bindings.is_empty());
         assert!(defaults.clear_history.bindings.is_empty());
+        assert!(defaults.history_file.bindings.is_empty());
         assert!(defaults.detach_pane.bindings.is_empty());
         assert!(defaults.join_tab_right.bindings.is_empty());
         assert!(defaults.join_tab_down.bindings.is_empty());
@@ -1641,6 +1643,9 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|arg| arg == "--write-screenshot") {
         return screenshot::write_png(&args[2..]);
+    }
+    if args.get(1).is_some_and(|arg| arg == "--write-history") {
+        return history_file::write();
     }
 
     // --help
@@ -2676,6 +2681,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Screenshot flag
     let mut screenshot_request = None;
     let mut screenshot_job: Option<Background<Result<()>>> = None;
+    let mut history_job: Option<(pane::PaneId, Background<Result<String>>)> = None;
 
     let mut mouse_hidden = false;
     let mut idle_hidden = false;
@@ -4537,6 +4543,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
+                    if raw.matches_binding(&bindings.history_file) {
+                        // The path belongs to the application, not to an open search bar.
+                        if raw.action == input::KeyAction::Press && history_job.is_none() && term.search.is_none() {
+                            let uid = if is_root { term.logged_in_uid() } else { None };
+                            match history_file::save(term.history_text(), uid) {
+                                Ok(job) => history_job = Some((current_active_pid, job)),
+                                Err(e) => warn!("Cannot save the history: {e}"),
+                            }
+                        }
+                        continue;
+                    }
+
                     // Notification mute toggle
                     if raw.matches_binding(&bindings.notification_mute) {
                         if raw.action == input::KeyAction::Repeat { continue; }
@@ -5809,8 +5827,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             term.last_notification_seq = current_seq;
         }
-        let term = tab_mgr.active_terminal_mut();
-
         if let Some(done) = screenshot_job.as_ref().and_then(Background::completion) {
             screenshot_job = None;
             match done {
@@ -5823,6 +5839,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             needs_redraw |= screenshot_request.is_some();
         }
+
+        if let Some((id, done)) = history_job.as_ref().and_then(|(id, job)| Some((*id, job.completion()?))) {
+            history_job = None;
+            match done {
+                Ok(Ok(path)) => {
+                    let pane = tab_mgr.tabs.iter_mut().find_map(|tab| tab.panes.get_mut(&id));
+                    if let Some(Err(e)) = pane.map(|pane| pane.terminal.insert_text(&path)) {
+                        warn!("Cannot insert {path}: {e}");
+                    }
+                }
+                Ok(Err(e)) => warn!("Cannot save the history: {e}"),
+                Err(_) => warn!("History worker exited unexpectedly"),
+            }
+        }
+        let term = tab_mgr.active_terminal_mut();
 
         // Expire old toast notifications
         {
@@ -6123,7 +6154,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             let ime_timer = pending_ime.as_ref().is_some_and(|(_, _, job)| !job.register(&mut idle_fds));
             let screenshot_timer = screenshot_job.as_ref().is_some_and(|job| !job.register(&mut idle_fds));
-            if ime_timer || screenshot_timer || !pending_input.is_empty() {
+            let history_timer = history_job.as_ref().is_some_and(|(_, job)| !job.register(&mut idle_fds));
+            if ime_timer || screenshot_timer || history_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
             wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);

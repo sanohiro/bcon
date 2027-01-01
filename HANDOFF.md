@@ -25,9 +25,11 @@ wait for its release.
   and `clear_history`.
 - Done: copy mode selects lines with `V` (`CopyModeState::lines`) and finds
   characters with `f`, `F`, `t`, `T`, `;` and `,` (`CopyFind`).
-- Next: opening the history in a pager or editor, key tables
-  ([plan](research/keytables.ja.md)) and moving the cursor by clicking in the
-  prompt.
+- Done: the unbound `history_file` action (`src/history_file.rs`) writes the
+  history as the session user, through the same helper as screenshots, and
+  inserts the path, as Ghostty does.
+- Next: key tables ([plan](research/keytables.ja.md)) and moving the cursor by
+  clicking in the prompt.
 
 ## How text looks (done)
 

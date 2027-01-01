@@ -17,6 +17,37 @@ fn pixel_bytes(width: u32, height: u32) -> Result<usize> {
     Ok(size as usize * 4)
 }
 
+/// The account that owns files saved for a pane.
+pub(crate) fn file_owner(login_uid: Option<u32>) -> Result<Uid> {
+    let uid = Uid::effective();
+    if !uid.is_root() { return Ok(uid); }
+    Ok(Uid::from_raw(login_uid.filter(|uid| *uid != 0).context("no non-root login for this pane")?))
+}
+
+/// Run this program again with the credentials of `uid`, reading a pipe.
+pub(crate) fn command_as(uid: Uid, mode: &str) -> Result<(Command, User)> {
+    let user = User::from_uid(uid)?.context("unknown user")?;
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg(mode).env_clear().env("HOME", &user.dir).stdin(Stdio::piped()).stdout(Stdio::null());
+    unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
+    if Uid::effective().is_root() {
+        crate::utils::isolate_child_fds(&mut cmd)?;
+        use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
+        let gid = user.gid;
+        let groups = getgrouplist(&std::ffi::CString::new(user.name.as_str())?, gid)?;
+        // Resolve groups before spawning. Failed credential changes abort exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                setgroups(&groups)?;
+                setgid(gid)?;
+                setuid(uid)?;
+                Ok(())
+            });
+        }
+    }
+    Ok((cmd, user))
+}
+
 pub fn capture(
     gl: &glow::Context,
     width: u32,
@@ -25,16 +56,7 @@ pub fn capture(
     directory: &str,
     login_uid: Option<u32>,
 ) -> Result<Background<Result<()>>> {
-    let uid = Uid::effective();
-    let uid = if uid.is_root() {
-        Uid::from_raw(
-            login_uid
-                .filter(|uid| *uid != 0)
-                .context("no non-root login for this pane")?,
-        )
-    } else {
-        uid
-    };
+    let uid = file_owner(login_uid)?;
     let mut pixels = vec![0; pixel_bytes(width, height)?];
     unsafe {
         gl.read_pixels(
@@ -54,36 +76,13 @@ pub fn capture(
         for pixel in pixels.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        let user = User::from_uid(uid)?.context("unknown screenshot user")?;
+        let (mut cmd, user) = command_as(uid, "--write-screenshot")?;
         let path = match Path::new(&directory).strip_prefix("~") {
             Ok(rest) => user.dir.join(rest),
             Err(_) => PathBuf::from(directory),
         };
         let (out_w, out_h) = if matches!(rotation, 90 | 270) { (height, width) } else { (width, height) };
-        let mut cmd = Command::new("/proc/self/exe");
-        cmd.arg("--write-screenshot")
-            .arg(&path)
-            .arg(out_w.to_string())
-            .arg(out_h.to_string())
-            .env_clear()
-            .env("HOME", &user.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null());
-        unsafe { cmd.pre_exec(crate::utils::unblock_vt_signals); }
-        if Uid::effective().is_root() {
-            crate::utils::isolate_child_fds(&mut cmd)?;
-            use nix::unistd::{getgrouplist, setgid, setgroups, setuid};
-            let groups = getgrouplist(&std::ffi::CString::new(user.name)?, user.gid)?;
-            // Resolve groups before spawning. Failed credential changes abort exec.
-            unsafe {
-                cmd.pre_exec(move || {
-                    setgroups(&groups)?;
-                    setgid(user.gid)?;
-                    setuid(uid)?;
-                    Ok(())
-                });
-            }
-        }
+        cmd.arg(&path).arg(out_w.to_string()).arg(out_h.to_string());
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().context("missing screenshot pipe")?;
         let sent = write_logical_rows(&mut stdin, &pixels, width, height, rotation);

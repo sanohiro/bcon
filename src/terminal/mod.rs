@@ -3622,6 +3622,15 @@ impl Terminal {
         (!text.is_empty()).then_some(text)
     }
 
+    /// The scrollback and the screen, without the blank rows at the end.
+    pub fn history_text(&self) -> String {
+        let last = self.grid.scrollback_len() + self.grid.rows() - 1;
+        let mut text = self.range_text(0, 0, 0, last, self.grid.cols(), false);
+        text.truncate(text.trim_end().len());
+        text.push('\n');
+        text
+    }
+
     fn range_text(&self, first_line: usize, sr: usize, sc: usize, er: usize, ec: usize, block: bool) -> String {
         let mut result = String::new();
         let cols = self.grid.cols();
@@ -3825,6 +3834,12 @@ impl Terminal {
         self.follow_input();
         self.pty.write_all(paste_payload(&text, bracketed).as_bytes())?;
         Ok(None)
+    }
+
+    /// Insert text at the prompt, as a paste would.
+    pub fn insert_text(&mut self, text: &str) -> Result<()> {
+        self.follow_input();
+        self.pty.write_all(paste_payload(text, self.grid.modes.bracketed_paste).as_bytes())
     }
 
     /// Check if mouse mode is enabled
@@ -7942,6 +7957,15 @@ mod review_regression_tests {
         assert_eq!(at(&t), (0, 1));
         t.copy_mode_find(find('z', true, false), false);
         assert_eq!(at(&t), (0, 1));
+    }
+
+    #[test]
+    fn history_text_has_every_line_without_soft_wraps() {
+        let mut t = term(6, 3, b"");
+        feed(&mut t, "一行目\r\n\r\nabcdefghij\r\n  x\r\n$ \r\n".as_bytes());
+        assert!(t.grid.scrollback_len() > 0);
+        t.scroll_back(1);
+        assert_eq!(t.history_text(), "一行目\n\nabcdefghij\n  x\n$\n");
     }
 
     #[test]

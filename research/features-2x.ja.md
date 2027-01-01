@@ -29,7 +29,7 @@ Wayland のターミナルは入力機器の設定をコンポジターに任せ
 | 矩形選択 | kitty、foot、Alacritty、WezTerm、tmux | 2027-01-01 に対応。`Ctrl+Alt+ドラッグ`（kitty、Ghostty と同じ）とコピーモードの `Ctrl+V`（Alacritty と同じ） |
 | コピーモードの行選択 `V`、文字への移動 `f` `t` | Alacritty、tmux | 2027-01-01 に対応。`V`、`f` `F` `t` `T`、`;` `,`。折り返した行は全体を選ぶ（Alacritty と同じ） |
 | ラベルで選ぶ（URL、パス、ハッシュ） | kitty hints、foot、WezTerm QuickSelect、Alacritty と Rio の Hint | 2027-01-01 に対応。`Ctrl+Shift+O`（foot、Alacritty と同じ）。パス、URL、ハッシュ、番号などを拾う。`Shift` を足すと貼り付けまで行う（WezTerm と同じ） |
-| 履歴をページャーやエディタで開く | kitty、foot、Ghostty、Zellij | ない |
+| 履歴をページャーやエディタで開く | kitty、foot、Ghostty、Zellij | 2027-01-01 に対応。`history_file`。Ghostty の `write_scrollback_file:paste` と同じく、保存したファイルのパスを入力する。既定のキーはなし |
 
 ## タブ、ペイン、通知
 

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Copy mode selects whole lines with `V` and finds a character in the line with `f`, `F`, `t` and `T`, repeated by `;` and `,`.
 - A thin bar at the right edge shows the position while viewing scrollback. Set `appearance.scrollbar = false` to hide it.
 - `appearance.inactive_pane_opacity` fades the panes without keyboard focus.
+- The optional `history_file` binding saves the scrollback to a file and inserts its path, to open it in a pager or an editor.
 - Optional bindings `equalize_splits` and `clear_history` give panes equal sizes and erase the scrollback of a pane.
 - `notifications.command_finish = "unfocused"` reports commands that ran for five seconds or more in another pane or tab, with their result and time. The shell must support OSC 133.
 - `Ctrl+Shift+O` [labels the paths, links, hashes and numbers](docs/keybinds.md#copy-with-labels) on screen. Type a label to copy the text, with `Shift` to paste it too.
